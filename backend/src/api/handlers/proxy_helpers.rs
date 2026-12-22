@@ -33531,11 +33531,40 @@ mod scan_on_upload_coverage_tests {
             "locked_quota_denial(",
             // The chunked-upload completion admits through the service call.
             "check_quota_locked(",
+            // #5188: `begin_admitted_publish` behind storage GC's commit
+            // guard. It runs `admit_publish_in_tx` on the transaction it
+            // returns; `begin_guarded_publish_admits_quota_5188` pins that.
+            "begin_guarded_publish(",
         ],
         marker: QUOTA_MARKER,
         self_covering: &["insert_artifact("],
     };
     const QUOTA_MARKER: &str = "NO-QUOTA-ADMISSION:";
+
+    /// `begin_guarded_publish(` is a quota-gate trigger only because it admits
+    /// the publish on the transaction it hands back. If it ever stops calling
+    /// `admit_publish_in_tx` before returning that transaction, the gate would
+    /// vouch for unadmitted inserts, so this fails first.
+    #[test]
+    fn begin_guarded_publish_admits_quota_5188() {
+        let source = include_str!("proxy_helpers.rs");
+        let marker = "pub async fn begin_guarded_publish(";
+        let start = source
+            .find(marker)
+            .expect("begin_guarded_publish not found");
+        let rest = &source[start..];
+        let body = &rest[..rest.find("\n}\n").expect("end of begin_guarded_publish")];
+        let admit = body
+            .find("admit_publish_in_tx(")
+            .expect("begin_guarded_publish must call admit_publish_in_tx (#4422)");
+        let ret = body
+            .find("return Ok(tx)")
+            .expect("begin_guarded_publish returns the admitted transaction");
+        assert!(
+            admit < ret,
+            "the transaction must be admitted before it is returned (#4422)"
+        );
+    }
 
     /// #4422: the same gate over the `oci_blobs` rows a `docker push` writes.
     const OCI_BLOB_QUOTA_GATE: InsertGate = InsertGate {
