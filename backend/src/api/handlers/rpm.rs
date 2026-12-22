@@ -1103,12 +1103,7 @@ async fn cached_repodata_at(
     repo: &RepoInfo,
     root: &str,
 ) -> Result<std::sync::Arc<RenderedRepodata>, Response> {
-    let depth = rpm_layout::depth(&state.db, repo.id)
-        .await
-        .map_err(IntoResponse::into_response)?;
-    rpm_layout::validate_root(root, depth).map_err(|_| {
-        (StatusCode::NOT_FOUND, "No repodata at this directory depth").into_response()
-    })?;
+    validate_repodata_root(state, repo, root).await?;
     let prefix = if root.is_empty() {
         String::new()
     } else {
@@ -1158,28 +1153,45 @@ impl RepodataSet {
     }
 }
 
-/// The repodata `root` of `repo` serves: the precomputed revision when the
-/// repository is a precomputed hosted one and the root has been built,
-/// otherwise the on-request render.
+/// A 404 unless `repo` serves repodata at `root`.
+async fn validate_repodata_root(
+    state: &SharedState,
+    repo: &RepoInfo,
+    root: &str,
+) -> Result<(), Response> {
+    let depth = rpm_layout::depth(&state.db, repo.id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    rpm_layout::validate_root(root, depth)
+        .map_err(|_| (StatusCode::NOT_FOUND, "No repodata at this directory depth").into_response())
+}
+
+/// The precomputed revision of `root`, when the repository is a precomputed
+/// hosted one and the root has been built.
+async fn stored_repodata_at(
+    state: &SharedState,
+    repo: &RepoInfo,
+    root: &str,
+) -> Result<Option<StoredRepodata>, Response> {
+    if repo.repo_type != RepositoryType::Local {
+        return Ok(None);
+    }
+    validate_repodata_root(state, repo, root).await?;
+    rpm_repodata_builder::stored_revision(&state.db, repo.id, root)
+        .await
+        .map_err(IntoResponse::into_response)
+}
+
+/// The repodata `root` of `repo` serves: the precomputed revision when there
+/// is one, otherwise the on-request render.
 async fn repodata_set_at(
     state: &SharedState,
     auth: Option<&AuthExtension>,
     repo: &RepoInfo,
     root: &str,
 ) -> Result<RepodataSet, Response> {
-    if repo.repo_type == RepositoryType::Local {
-        let depth = rpm_layout::depth(&state.db, repo.id)
-            .await
-            .map_err(IntoResponse::into_response)?;
-        rpm_layout::validate_root(root, depth).map_err(|_| {
-            (StatusCode::NOT_FOUND, "No repodata at this directory depth").into_response()
-        })?;
-        if let Some(stored) = rpm_repodata_builder::stored_revision(&state.db, repo.id, root)
-            .await
-            .map_err(IntoResponse::into_response)?
-        {
-            return Ok(RepodataSet::Stored(stored));
-        }
+    if let Some(stored) = stored_repodata_at(state, repo, root).await? {
+        return Ok(RepodataSet::Stored(stored));
     }
     cached_repodata_at(state, auth, repo, root)
         .await
@@ -1265,60 +1277,77 @@ async fn checksum_named_document(
     file: &str,
     document: &str,
 ) -> Result<Response, Response> {
-    match repodata_set_at(state, auth, repo, root).await? {
-        RepodataSet::Stored(stored) => {
-            let current = repomd_describes(&stored.repomd_xml, file);
-            let found = if current {
-                let size = stored.sizes.get(document).copied();
-                stream_stored_document(
-                    state,
-                    &stored.location,
-                    &stored.key(document),
-                    document,
-                    size,
-                )
-                .await?
-            } else {
-                previous_stored_document(state, repo, root, file, document).await?
-            };
-            if let Some(response) = found {
-                return Ok(response);
-            }
-            if current {
-                // The object is gone from storage. A render of the same
-                // packages has the same bytes; the check below makes sure.
-                warn!(
-                    repo_id = %repo.id,
-                    root,
-                    revision = stored.revision,
-                    file,
-                    "stored RPM repodata document missing; rebuilding"
-                );
-                let _ = rpm_repodata_builder::mark_dirty(&state.db, repo.id, root).await;
-                cached_repodata_at(state, auth, repo, root).await?;
-            }
+    let stored = stored_repodata_at(state, repo, root).await?;
+    if let Some(stored) = &stored {
+        let current = repomd_describes(&stored.repomd_xml, file);
+        let found = if current {
+            let size = stored.sizes.get(document).copied();
+            stream_stored_document(
+                state,
+                &stored.location,
+                &stored.key(document),
+                document,
+                size,
+            )
+            .await?
+        } else {
+            previous_stored_document(state, repo, root, file, document).await?
+        };
+        if let Some(response) = found {
+            return Ok(response);
         }
-        RepodataSet::Rendered(rendered) => {
-            if repomd_describes(&rendered.repomd_xml, file) {
-                return rendered_document(&rendered, document)
-                    .map(|bytes| repodata_bytes_response(document, bytes))
-                    .ok_or_else(metadata_not_found);
-            }
+        if current {
+            // The object is gone from storage. A render of the same
+            // packages has the same bytes; the check below makes sure.
+            warn!(
+                repo_id = %repo.id,
+                root,
+                revision = stored.revision,
+                file,
+                "stored RPM repodata document missing; rebuilding"
+            );
+            let _ = rpm_repodata_builder::mark_dirty(&state.db, repo.id, root).await;
+            cached_repodata_at(state, auth, repo, root).await?;
         }
     }
-    // Renders this process still holds, keyed by the members the caller may
-    // read (#4346) as the ones above are.
+    // Before any new render: each one replaces the oldest render held, so a
+    // client's own requests would push out the revision it is reading while
+    // packages are being uploaded.
+    if let Some(bytes) = held_document(state, auth, repo, root, file, document).await? {
+        return Ok(repodata_bytes_response(document, bytes));
+    }
+    if stored.is_none() {
+        let rendered = cached_repodata_at(state, auth, repo, root).await?;
+        if repomd_describes(&rendered.repomd_xml, file) {
+            return rendered_document(&rendered, document)
+                .map(|bytes| repodata_bytes_response(document, bytes))
+                .ok_or_else(metadata_not_found);
+        }
+    }
+    Err(metadata_not_found())
+}
+
+/// `document` from a render this process still holds whose `repomd.xml`
+/// describes `file`. Keyed by the members the caller may read (#4346), like
+/// the renders themselves.
+async fn held_document(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
+    repo: &RepoInfo,
+    root: &str,
+    file: &str,
+    document: &str,
+) -> Result<Option<Bytes>, Response> {
+    validate_repodata_root(state, repo, root).await?;
     let repo_ids = repodata_repo_ids(&state.db, auth, repo).await?;
-    let retained = state
+    let held = state
         .rpm_repodata_cache
         .retained_scoped(repo.id, root, &repo_ids)
         .await;
-    retained
+    Ok(held
         .iter()
         .find(|rendered| repomd_describes(&rendered.repomd_xml, file))
-        .and_then(|rendered| rendered_document(rendered, document))
-        .map(|bytes| repodata_bytes_response(document, bytes))
-        .ok_or_else(metadata_not_found)
+        .and_then(|rendered| rendered_document(rendered, document)))
 }
 
 /// `file` from the stored revision before the current one, when that
