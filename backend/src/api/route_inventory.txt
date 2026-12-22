@@ -1504,7 +1504,6 @@ egress services/promotion_rule_service.rs::update not-a-storage-read
 egress services/proxy_cache_cap.rs::cap_bytes not-a-storage-read
 egress services/proxy_cache_recatalog.rs::read_sidecar internal-read
 egress services/proxy_cache_rekey.rs::duplicate_sidecar cross-repo-copy
-egress services/proxy_service.rs::cached_artifact_by_path route-helper
 egress services/proxy_service.rs::evict_corrupt_cache_entry internal-read
 egress services/proxy_service.rs::fetch_buffered_with_cache_path route-helper
 egress services/proxy_service.rs::fetch_dists_with_revalidation route-helper
