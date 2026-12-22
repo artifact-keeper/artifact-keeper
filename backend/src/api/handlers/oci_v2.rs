@@ -58805,7 +58805,7 @@ mod oci_push_replication_4790_tests {
         ));
         let status = replicate_oci_blob(
             State(Arc::new(state)),
-            Extension(Some(tdh::make_auth(fx.user_id, &fx.username))),
+            Extension(Some(peer_replication_auth(&fx))),
             Path((fx.repo_key.clone(), digest.clone())),
             replication_headers(&[]),
             Body::from(layer.clone()),
@@ -58856,7 +58856,7 @@ mod oci_push_replication_4790_tests {
         state.db = outage.pool.clone();
         let resp = replicate_oci_blob(
             State(Arc::new(state)),
-            Extension(Some(tdh::make_auth(fx.user_id, &fx.username))),
+            Extension(Some(peer_replication_auth(&fx))),
             Path((fx.repo_key.clone(), digest)),
             replication_headers(&[]),
             Body::from(body.to_vec()),

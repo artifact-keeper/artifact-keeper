@@ -445,6 +445,7 @@ route POST /api/v1/peers/:id/repositories admin
 route DELETE /api/v1/peers/:id/repositories/:repo_id admin
 route GET /api/v1/peers/:id/repositories/:repo_id admin
 route POST /api/v1/peers/:id/repositories/:repo_id/sync admin
+route POST /api/v1/peers/:id/replication-token admin
 route POST /api/v1/peers/:id/sync admin
 route GET /api/v1/peers/:id/sync/tasks admin
 route GET /api/v1/peers/:id/transfer/:session_id admin
@@ -1355,11 +1356,14 @@ arm api/handlers/remote_instances.rs::send_proxy_request guard `match acquire_pr
 arm api/handlers/remote_instances.rs::send_proxy_request serves-bytes probe=/api/v1/instances/demo/proxy/api/v1/repositories `match tokio::time::timeout_at(deadline, req.send()).await => Ok(Ok(resp))`
 arm api/handlers/remote_instances.rs::send_proxy_request guard `match tokio::time::timeout_at(deadline, req.send()).await => Ok(Err(e))`
 arm api/handlers/remote_instances.rs::send_proxy_request guard `match tokio::time::timeout_at(deadline, req.send()).await => Err(_elapsed)`
+arm api/handlers/repositories.rs::delete_artifact guard `if !replication`
 arm api/handlers/repositories.rs::delete_artifact write `if query.permanent`
 arm api/handlers/repositories.rs::delete_artifact write `if query.permanent #2`
 arm api/handlers/repositories.rs::delete_artifact write `if query.permanent && crate::services::repository_service::format_handler_key(&repo.format) == "oci"`
-arm api/handlers/repositories.rs::delete_artifact write `if crate::api::handlers::proxy_helpers::promotion_only_blocks_direct_delete(repo.promotion_only, auth.is_admin || auth.is_service_account)`
-arm api/handlers/repositories.rs::delete_artifact write `if delete_blocked_by_immutability(&repo.format, &path, auth.is_admin)`
+arm api/handlers/repositories.rs::delete_artifact guard `if replication`
+arm api/handlers/repositories.rs::delete_artifact guard `if replication #2`
+arm api/handlers/repositories.rs::delete_artifact write `if crate::api::handlers::proxy_helpers::promotion_only_blocks_direct_delete(repo.promotion_only, auth.is_admin || auth.is_service_account || trusted_peer)`
+arm api/handlers/repositories.rs::delete_artifact write `if delete_blocked_by_immutability(&repo.format, &path, auth.is_admin || trusted_peer)`
 arm api/handlers/repositories.rs::delete_artifact write `if crate::services::repository_service::format_handler_key(&repo.format) == "oci"`
 arm api/handlers/repositories.rs::delete_artifact write `if matches!(repo.format, RepositoryFormat::Maven | RepositoryFormat::Gradle)`
 arm api/handlers/repositories.rs::delete_artifact write `if repo.format == RepositoryFormat::Cargo`
@@ -1382,8 +1386,12 @@ arm api/handlers/repositories.rs::get_artifact_metadata metadata-leading-to-byte
 arm api/handlers/repositories.rs::get_artifact_metadata metadata-leading-to-bytes `if let Some(artifact) = direct`
 arm api/handlers/repositories.rs::list_artifact_versions metadata-only `if mcp_generic_path_visible(&state, auth.as_ref(), &repo, &path).await?`
 arm api/handlers/repositories.rs::list_artifact_versions metadata-only `if versions.is_empty()`
+arm api/handlers/repositories.rs::upload_artifact guard `if !replication`
+arm api/handlers/repositories.rs::upload_artifact guard `if replication`
 arm api/handlers/repositories.rs::upload_artifact write `if let Some(precondition) = parse_write_precondition(&headers).map_err(|e| e.into_response())?`
 arm api/handlers/repositories.rs::upload_artifact write `if staging.on_backend(Some(&path))`
+arm api/handlers/repositories.rs::upload_artifact_multipart_with_path guard `if !replication`
+arm api/handlers/repositories.rs::upload_artifact_multipart_with_path guard `if replication`
 arm api/handlers/rpm.rs::depth_response metadata-leading-to-bytes `if let Some((root, file)) = path.split_once("/repodata/")`
 arm api/handlers/rpm.rs::depth_response guard `if let Ok(value) = axum::http::HeaderValue::from_str(&disposition)`
 arm api/handlers/rpm.rs::download_package guard `if depth > 0`

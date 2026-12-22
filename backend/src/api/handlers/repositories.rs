@@ -13141,14 +13141,20 @@ async fn authorize_generic_upload_with_replication(
     // visibility and rules-less repositories never confer write.
     // #5645: refused to a caller who cannot read the repository (a
     // publish-only or delete-only grantee), it is the unknown-key 404.
-    let write = require_repo_action_with_replication(
-        auth,
-        repo.id,
-        "write",
-        &state.permission_service,
-        replication_exempt,
-    )
-    .await;
+    // #5516: only the pinned replication receive path opts in to the peer
+    // exemption; every other caller goes through the plain action gate.
+    let write = if replication_exempt {
+        require_repo_action_with_replication(
+            auth,
+            repo.id,
+            "write",
+            &state.permission_service,
+            true,
+        )
+        .await
+    } else {
+        require_repo_action(auth, repo.id, "write", &state.permission_service).await
+    };
     hide_write_denial_from_non_readers(write, auth, &repo, &repo_service)
         .await
         .map_err(|e| e.into_response())?;
@@ -15522,14 +15528,18 @@ pub async fn delete_artifact(
     // rules-less/public repo confers no delete. Mirrors the upload `write` gate.
     // #5645: refused to a caller who cannot read the repository (a
     // publish-only or delete-only grantee), it is the unknown-key 404.
-    let delete = require_repo_action_with_replication(
-        &auth,
-        repo.id,
-        "delete",
-        &state.permission_service,
-        replication,
-    )
-    .await;
+    let delete = if replication {
+        require_repo_action_with_replication(
+            &auth,
+            repo.id,
+            "delete",
+            &state.permission_service,
+            true,
+        )
+        .await
+    } else {
+        require_repo_action(&auth, repo.id, "delete", &state.permission_service).await
+    };
     hide_write_denial_from_non_readers(delete, &auth, &repo, &repo_service).await?;
     // After the access gates (nothing is said about a repository the caller
     // cannot delete from): MCP versions are deleted through the namespace-
