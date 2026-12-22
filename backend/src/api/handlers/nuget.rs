@@ -8622,31 +8622,47 @@ mod read_db_tests {
 
     #[test]
     fn test_rewrite_v3_registration_keeps_links_distinct_with_overlapping_bases_7041() {
-        let resources = NugetUpstreamResources {
-            registration_base: Some("https://feed.example/v3/registration".into()),
-            package_base: Some("https://feed.example/v3".into()),
-            search_base: None,
-            autocomplete_base: None,
-        };
-        let doc = r#"{
-            "items": [{"@id": "https://feed.example/v3/registration/probe/page/1.0/2.0.json"}],
-            "packageContent": "https://feed.example/v3/probe/1.0/probe.1.0.nupkg"
-        }"#;
-        let out: serde_json::Value = serde_json::from_str(&rewrite_v3_registration(
-            doc,
-            &resources,
-            "https://ak.example",
-            "myfeed",
-        ))
-        .unwrap();
-        assert_eq!(
-            out["items"][0]["@id"],
-            "https://ak.example/nuget/myfeed/v3/registration/probe/page/1.0/2.0.json",
-        );
-        assert_eq!(
-            out["packageContent"],
-            "https://ak.example/nuget/myfeed/v3/flatcontainer/probe/1.0/probe.1.0.nupkg",
-        );
+        for (reg, pkg) in [
+            (
+                "https://feed.example/v3/registration",
+                "https://feed.example/v3",
+            ),
+            (
+                "https://feed.example/v3",
+                "https://feed.example/v3/flatcontainer",
+            ),
+            // A second replacement would rewrite the proxy URL itself.
+            (
+                "https://ak.example/nuget/registration",
+                "https://ak.example/nuget",
+            ),
+        ] {
+            let resources = NugetUpstreamResources {
+                registration_base: Some(reg.into()),
+                package_base: Some(pkg.into()),
+                search_base: None,
+                autocomplete_base: None,
+            };
+            let doc = serde_json::json!({
+                "items": [{"@id": format!("{reg}/probe/page/1.0/2.0.json")}],
+                "packageContent": format!("{pkg}/probe/1.0/probe.1.0.nupkg")
+            });
+            let out: serde_json::Value = serde_json::from_str(&rewrite_v3_registration(
+                &doc.to_string(),
+                &resources,
+                "https://ak.example",
+                "myfeed",
+            ))
+            .unwrap();
+            assert_eq!(
+                out["items"][0]["@id"],
+                "https://ak.example/nuget/myfeed/v3/registration/probe/page/1.0/2.0.json",
+            );
+            assert_eq!(
+                out["packageContent"],
+                "https://ak.example/nuget/myfeed/v3/flatcontainer/probe/1.0/probe.1.0.nupkg",
+            );
+        }
     }
 
     #[test]
