@@ -504,12 +504,10 @@ fn parse_oauth2_form(headers: &HeaderMap, body: &Bytes) -> Option<TokenForm> {
 }
 
 async fn validate_token(
-    db: &PgPool,
-    config: &crate::config::Config,
+    auth_service: &AuthService,
     headers: &HeaderMap,
 ) -> Result<crate::services::auth_service::Claims, OciAuthError> {
     let token = extract_bearer_token(headers).ok_or(OciAuthError::Invalid)?;
-    let auth_service = AuthService::new(db.clone(), Arc::new(config.clone()));
     // Replica-safe variant (#1173): consults the DB credential-change watermark
     // so a credential change on replica A is honoured on replica B.
     auth_service
@@ -688,7 +686,7 @@ async fn authenticate_oci_read_with_scopes(
         return Ok(None);
     }
     let (claims, token_scopes, is_service_account) =
-        match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
+        match authenticate_oci_with_scopes(state, headers).await {
             Ok(triple) => triple,
             Err(e) => return Err(oci_auth_failure(e, base_url, Some(scope))),
         };
@@ -792,7 +790,7 @@ pub(crate) async fn check_write_repository(
     let Some(authorization) = headers.get(AUTHORIZATION).cloned() else {
         return refused(None);
     };
-    let result = verify_oci_credential(&state.db, &state.config, headers).await;
+    let result = verify_oci_credential(state, headers).await;
     let preverified = Some(PreverifiedOci {
         authorization,
         result: result.clone(),
@@ -854,8 +852,7 @@ fn preverified_for_request(headers: &HeaderMap) -> Option<PreverifiedOci> {
 /// scope gating (`pull,push` for writes, `pull,push,delete` for destructive
 /// operations).
 async fn authenticate_oci_with_scopes(
-    db: &PgPool,
-    config: &crate::config::Config,
+    state: &SharedState,
     headers: &HeaderMap,
 ) -> Result<
     (
@@ -867,7 +864,7 @@ async fn authenticate_oci_with_scopes(
 > {
     let result = match preverified_result(headers) {
         Some(result) => result,
-        None => verify_oci_credential(db, config, headers).await,
+        None => verify_oci_credential(state, headers).await,
     };
     // The OCI surface authenticates in the handler rather than through the
     // auth middleware; note the principal for the `Request completed` log
@@ -880,8 +877,7 @@ async fn authenticate_oci_with_scopes(
 
 /// The credential check behind [`authenticate_oci_with_scopes`].
 async fn verify_oci_credential(
-    db: &PgPool,
-    config: &crate::config::Config,
+    state: &SharedState,
     headers: &HeaderMap,
 ) -> Result<
     (
@@ -899,7 +895,7 @@ async fn verify_oci_credential(
 
     match credential {
         OciCredential::Bearer(token) => {
-            let auth_service = AuthService::new(db.clone(), Arc::new(config.clone()));
+            let auth_service = &state.auth_service;
             // Replica-safe (#1173): same rationale as the auth middleware. A
             // Bearer token presented to OCI must be rejected if the user's
             // credentials changed on a peer replica after the token was minted.
@@ -963,7 +959,7 @@ async fn verify_oci_credential(
             Err(OciAuthError::Invalid)
         }
         OciCredential::Basic { username, password } => {
-            let auth_service = AuthService::new(db.clone(), Arc::new(config.clone()));
+            let auth_service = &state.auth_service;
 
             // The password is classified by its shape, exactly like the auth
             // middleware's `resolve_basic_pair` (#5640, #5683), cheapest check
@@ -1026,7 +1022,7 @@ async fn verify_oci_credential(
             let authenticated = if is_jwt_shape(&password) {
                 None
             } else {
-                Some(oci_basic_password(&auth_service, &username, &password).await?)
+                Some(oci_basic_password(auth_service, &username, &password).await?)
             };
             if let Some(user) = authenticated {
                 // #5484: `/v2/token` refuses a TOTP-enrolled account's
@@ -1089,7 +1085,7 @@ async fn verify_oci_credential(
                 let allowed_repo_ids = claims.allowed_repo_ids.clone();
                 let user = match sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
                     .bind(claims.sub)
-                    .fetch_one(db)
+                    .fetch_one(&state.db)
                     .await
                 {
                     Ok(user) => Some(user),
@@ -6778,8 +6774,8 @@ async fn handle_refresh_grant(state: &SharedState, form: &TokenForm) -> Response
             );
         }
     };
-    let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
-    let (_user, tokens) = match auth_service
+    let (_user, tokens) = match state
+        .auth_service
         .mint_access_from_registry_refresh(refresh)
         .await
     {
@@ -6920,7 +6916,7 @@ async fn token(
             // deactivated user's token fails here too.
             let bearer = extract_bearer_token(&headers);
             let had_bearer_header = bearer.is_some();
-            let bearer_claims = match validate_token(&state.db, &state.config, &headers).await {
+            let bearer_claims = match validate_token(&state.auth_service, &headers).await {
                 Ok(claims) => Some(claims),
                 // #4750: an outage while checking a presented JWT is a
                 // retryable 503, not "invalid credentials".
@@ -6929,8 +6925,7 @@ async fn token(
                 Err(OciAuthError::Invalid | OciAuthError::RateLimited(_)) => None,
             };
             if let Some(claims) = bearer_claims {
-                let auth_service =
-                    AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+                let auth_service = &state.auth_service;
                 // `AND is_active = true` mirrors `auth_service::authenticate`,
                 // `refresh_tokens`, and `validate_api_token`: a deactivated
                 // user must not be able to swap a still-valid Bearer JWT for
@@ -7040,12 +7035,9 @@ async fn token(
             // mirrors the content handlers, which already accept an API token
             // in the Bearer slot.
             if let Some(token) = bearer.as_deref() {
-                let auth_service =
-                    AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+                let auth_service = &state.auth_service;
                 match auth_service.validate_api_token(token).await {
-                    Ok(validation) => {
-                        return api_token_exchange_response(&auth_service, validation)
-                    }
+                    Ok(validation) => return api_token_exchange_response(auth_service, validation),
                     // #4750: validation that could not be completed is a
                     // retryable 503, never a 401.
                     Err(ref e) if OciAuthError::classify(e) == OciAuthError::Unavailable => {
@@ -7118,7 +7110,7 @@ async fn token(
         }
     };
 
-    let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+    let auth_service = &state.auth_service;
     // Classified by the password's shape, like `resolve_basic_pair` in the
     // auth middleware (#5640, #5683): cheapest check first, and never a
     // password bcrypt (or an auth-capacity permit) for an issued-token-shaped
@@ -7152,7 +7144,7 @@ async fn token(
             // OCI bearer (#2290/#2430) and cap it at the token's own expiry
             // (#3460); `api_token_exchange_response` is shared with the Bearer
             // slot so the two cannot drift.
-            Ok(validation) => return api_token_exchange_response(&auth_service, validation),
+            Ok(validation) => return api_token_exchange_response(auth_service, validation),
             // #4750: validation that could not be completed is a retryable
             // 503, not a 401.
             Err(ref e) if OciAuthError::classify(e) == OciAuthError::Unavailable => {
@@ -7332,7 +7324,7 @@ async fn version_check(
     base_url: RequestBaseUrl,
 ) -> Response {
     // Accept Bearer token (standard Docker client flow)
-    match validate_token(&state.db, &state.config, &headers).await {
+    match validate_token(&state.auth_service, &headers).await {
         Ok(_) => return version_check_ok(),
         // #4750: a presented credential that could not be checked is a
         // retryable 503, not a 401 that makes `docker login` give up.
@@ -7343,7 +7335,7 @@ async fn version_check(
 
     // Accept Basic Auth directly (curl -u user:pass, HTTP clients)
     if let Some((username, password)) = extract_basic_credentials(&headers) {
-        let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+        let auth_service = &state.auth_service;
         // Each attempt: Ok answers 200, an outage answers a retryable 503
         // (#4750), anything else tries the next credential shape.
         let outcome = |r: Result<(), AppError>| match r {
@@ -7370,7 +7362,7 @@ async fn version_check(
                     .map(|_| ()),
             )
         } else {
-            match oci_basic_password(&auth_service, &username, &password).await {
+            match oci_basic_password(auth_service, &username, &password).await {
                 Ok(_) => Some(version_check_ok()),
                 Err(OciAuthError::Invalid) => None,
                 Err(error) => Some(oci_auth_failure(error, base_url.as_str(), None)),
@@ -9210,7 +9202,7 @@ async fn handle_start_upload(
 ) -> Response {
     let scope = push_scope(image_name);
     let (claims, token_scopes, _is_service_account) =
-        match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
+        match authenticate_oci_with_scopes(state, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
         };
@@ -9673,7 +9665,7 @@ async fn handle_patch_upload(
 ) -> Response {
     let scope = push_scope(image_name);
     let (claims, token_scopes, _is_service_account) =
-        match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
+        match authenticate_oci_with_scopes(state, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
         };
@@ -9917,7 +9909,7 @@ async fn handle_cancel_upload(
 ) -> Response {
     let scope = push_scope(image_name);
     let (claims, token_scopes, _is_service_account) =
-        match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
+        match authenticate_oci_with_scopes(state, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
         };
@@ -10151,7 +10143,7 @@ async fn handle_get_upload_status(
 ) -> Response {
     let scope = push_scope(image_name);
     let (claims, token_scopes, _is_service_account) =
-        match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
+        match authenticate_oci_with_scopes(state, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
         };
@@ -10211,7 +10203,7 @@ async fn handle_complete_upload(
 ) -> Response {
     let scope = push_scope(image_name);
     let (claims, token_scopes, _is_service_account) =
-        match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
+        match authenticate_oci_with_scopes(state, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
         };
@@ -15210,7 +15202,7 @@ async fn handle_put_manifest(
 ) -> Response {
     let scope = push_scope(image_name);
     let (claims, token_scopes, _is_service_account) =
-        match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
+        match authenticate_oci_with_scopes(state, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
         };
@@ -16442,7 +16434,7 @@ async fn handle_catalog(
 ) -> Response {
     let base_url = base_url.as_str();
     let (claims, token_scopes, _is_service_account) =
-        match authenticate_oci_with_scopes(&state.db, &state.config, &headers).await {
+        match authenticate_oci_with_scopes(&state, &headers).await {
             Ok(pair) => pair,
             Err(e) => return oci_auth_failure(e, base_url, None),
         };
@@ -16712,7 +16704,7 @@ async fn handle_delete_manifest(
 ) -> Response {
     let scope = push_scope(image_name);
     let (claims, token_scopes, _is_service_account) =
-        match authenticate_oci_with_scopes(&state.db, &state.config, headers).await {
+        match authenticate_oci_with_scopes(state, headers).await {
             Ok(c) => c,
             Err(e) => return oci_auth_failure(e, base_url, Some(&scope)),
         };
@@ -17714,7 +17706,7 @@ pub(crate) async fn oci_registry_rate_limit_middleware(
             .get(AUTHORIZATION)
             .cloned()
             .expect("Authorization header was checked above");
-        let result = verify_oci_credential(&state.shared.db, &state.shared.config, &headers).await;
+        let result = verify_oci_credential(&state.shared, &headers).await;
         if let Ok((claims, _, is_service_account)) = result.as_ref() {
             auth = Some(registry_auth_from_claims(
                 claims.clone(),
@@ -22908,9 +22900,7 @@ mod tests {
                 answers.push((
                     secret.clone(),
                     v2_status(&state, headers.clone()).await,
-                    verify_oci_credential(&state.db, &state.config, &headers)
-                        .await
-                        .err(),
+                    verify_oci_credential(&state, &headers).await.err(),
                     token_status(&state, headers).await,
                 ));
             }
@@ -22956,7 +22946,7 @@ mod tests {
                 answers.push((
                     secret.clone(),
                     v2_status(&state, headers.clone()).await,
-                    verify_oci_credential(&state.db, &state.config, &headers)
+                    verify_oci_credential(&state, &headers)
                         .await
                         .map(|(claims, _, _)| claims.sub)
                         .ok(),
@@ -22964,16 +22954,15 @@ mod tests {
                 ));
             }
 
-            // A live token costs exactly its own verify on each path (each
-            // handler builds its own `AuthService`, so there is no shared
-            // token cache to hit), never a second, password bcrypt.
+            // #7248 regression: all /v2/ handlers share state.auth_service, so
+            // the live raw API token cached by the loop above is served from
+            // the token cache across endpoints instead of paying one bcrypt
+            // verify per handler (3 before the shared service).
             let headers = basic_headers(&username, &live);
             let before = verifies();
             let cached = (
                 v2_status(&state, headers.clone()).await,
-                verify_oci_credential(&state.db, &state.config, &headers)
-                    .await
-                    .is_ok(),
+                verify_oci_credential(&state, &headers).await.is_ok(),
                 token_status(&state, headers).await,
             );
             let cached_cost = verifies() - before;
@@ -22984,7 +22973,7 @@ mod tests {
                 let before = verifies();
                 let status = match path {
                     0 => v2_status(&state, headers.clone()).await,
-                    1 => match verify_oci_credential(&state.db, &state.config, &headers).await {
+                    1 => match verify_oci_credential(&state, &headers).await {
                         Ok(_) => StatusCode::OK,
                         Err(_) => StatusCode::UNAUTHORIZED,
                     },
@@ -23000,7 +22989,10 @@ mod tests {
                 assert_eq!(exchange, StatusCode::OK, "/v2/token with {secret}");
             }
             assert_eq!(cached, (StatusCode::OK, true, StatusCode::OK));
-            assert_eq!(cached_cost, 3, "a live API token costs one verify per path");
+            assert_eq!(
+                cached_cost, 0,
+                "shared OCI auth service must reuse cached raw API token verification (#7248)"
+            );
             for (path, status, cost) in wrong {
                 assert_eq!(status, StatusCode::UNAUTHORIZED, "path {path}");
                 assert_eq!(cost, 1, "a wrong password pays one bcrypt on path {path}");
@@ -23048,12 +23040,9 @@ mod tests {
                 .await
             })
             .await;
-            let verb = with_client_ip_scope(
-                Some(ip),
-                verify_oci_credential(&state.db, &state.config, &right),
-            )
-            .await
-            .err();
+            let verb = with_client_ip_scope(Some(ip), verify_oci_credential(&state, &right))
+                .await
+                .err();
             let ran = verifies() - before;
             drop_user(&pool, user_id).await;
 
@@ -26020,24 +26009,13 @@ mod token_lockout_regression_tests {
             headers
         };
 
-        let password = authenticate_oci_with_scopes(
-            &state.db,
-            &state.config,
-            &headers_for(&username, "real-test-password"),
-        )
-        .await;
-        let token = authenticate_oci_with_scopes(
-            &state.db,
-            &state.config,
-            &headers_for(&username, &api_token),
-        )
-        .await;
-        let plain = authenticate_oci_with_scopes(
-            &state.db,
-            &state.config,
-            &headers_for(&plain_name, "real-test-password"),
-        )
-        .await;
+        let password =
+            authenticate_oci_with_scopes(&state, &headers_for(&username, "real-test-password"))
+                .await;
+        let token = authenticate_oci_with_scopes(&state, &headers_for(&username, &api_token)).await;
+        let plain =
+            authenticate_oci_with_scopes(&state, &headers_for(&plain_name, "real-test-password"))
+                .await;
 
         let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
             .bind(user_id)
@@ -26112,7 +26090,7 @@ mod token_lockout_regression_tests {
         // defaults to a low number, so even 5 calls is enough to lock out
         // pre-fix.
         for _ in 0..5 {
-            let result = authenticate_oci_with_scopes(&state.db, &state.config, &headers).await;
+            let result = authenticate_oci_with_scopes(&state, &headers).await;
             assert!(
                 result.is_ok(),
                 "API-token Basic auth must succeed via authenticate_oci_with_scopes",
@@ -55341,10 +55319,9 @@ mod direct_credential_repo_scope_regression_3316 {
         let auth = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
         let token = mint_repo_scoped_token(&auth, &pool, user_id, &[repo_a]).await;
 
-        let (claims, grant, _) =
-            authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&token))
-                .await
-                .expect("authenticate scoped bearer token");
+        let (claims, grant, _) = authenticate_oci_with_scopes(&state, &bearer_headers(&token))
+            .await
+            .expect("authenticate scoped bearer token");
 
         // The load-bearing assertion: the ceiling reached the claims (was
         // `None` = unrestricted before the fix).
@@ -55404,10 +55381,9 @@ mod direct_credential_repo_scope_regression_3316 {
             .await
             .expect("mint unscoped API token");
 
-        let (claims, _grant, _) =
-            authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&token))
-                .await
-                .expect("authenticate unscoped token");
+        let (claims, _grant, _) = authenticate_oci_with_scopes(&state, &bearer_headers(&token))
+            .await
+            .expect("authenticate unscoped token");
 
         assert_eq!(
             claims.allowed_repo_ids, None,
@@ -55438,13 +55414,10 @@ mod direct_credential_repo_scope_regression_3316 {
         let token = mint_repo_scoped_token(&auth, &pool, user_id, &[repo_a]).await;
 
         // Username is deliberately NOT the token owner — it is ignored.
-        let (claims, grant, _) = authenticate_oci_with_scopes(
-            &state.db,
-            &state.config,
-            &basic_headers("nobody", &token),
-        )
-        .await
-        .expect("authenticate scoped token in Basic password slot");
+        let (claims, grant, _) =
+            authenticate_oci_with_scopes(&state, &basic_headers("nobody", &token))
+                .await
+                .expect("authenticate scoped token in Basic password slot");
 
         assert_eq!(
             claims.allowed_repo_ids,
@@ -55492,10 +55465,9 @@ mod direct_credential_repo_scope_regression_3316 {
             .await
             .expect("set deny-all repo_selector");
 
-        let (claims, _grant, _) =
-            authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&token))
-                .await
-                .expect("authenticate deny-all token");
+        let (claims, _grant, _) = authenticate_oci_with_scopes(&state, &bearer_headers(&token))
+            .await
+            .expect("authenticate deny-all token");
 
         assert_eq!(
             claims.allowed_repo_ids,
@@ -55546,7 +55518,7 @@ mod direct_credential_repo_scope_regression_3316 {
 
         // Present the JWT as the Basic password with a non-token-owner username.
         let (claims, _grant, _) =
-            authenticate_oci_with_scopes(&state.db, &state.config, &basic_headers("nobody", &jwt))
+            authenticate_oci_with_scopes(&state, &basic_headers("nobody", &jwt))
                 .await
                 .expect("authenticate JWT-as-password");
 
@@ -55816,10 +55788,9 @@ mod oci_catalog_read_scope_tests {
         let bearer = f.bearer(f.member_id).await;
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, bearer.parse().expect("bearer header"));
-        let (mut claims, _scopes, _) =
-            authenticate_oci_with_scopes(&f.state.db, &f.state.config, &headers)
-                .await
-                .expect("authenticate member bearer");
+        let (mut claims, _scopes, _) = authenticate_oci_with_scopes(&f.state, &headers)
+            .await
+            .expect("authenticate member bearer");
 
         let unscoped = authorized_catalog_repo_ids(&f.state, &claims)
             .await
@@ -57832,10 +57803,9 @@ mod token_exchange_bearer_api_token_4903 {
 
         // The minted bearer authenticates on the content surface and preserves
         // the API token's action ceiling (#2430).
-        let (claims, scopes, _) =
-            authenticate_oci_with_scopes(&state.db, &state.config, &bearer_headers(&minted))
-                .await
-                .expect("minted bearer validates");
+        let (claims, scopes, _) = authenticate_oci_with_scopes(&state, &bearer_headers(&minted))
+            .await
+            .expect("minted bearer validates");
         assert_eq!(claims.sub, user_id);
         assert_eq!(scopes, Some(vec!["read:artifacts".to_string()]));
 
