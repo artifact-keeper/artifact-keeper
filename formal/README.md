@@ -13,7 +13,7 @@ requests interleave (claims and leases, sync queues, delete ordering) are
 modelled in TLA+ instead, under [`tla/`](tla/README.md), and checked with
 `tla/check.sh`.
 
-The Maven version sort has two proofs of its own: a [Kani](https://model-checking.github.io/kani/)
+The Maven version sort (Maven 3.9's order) has two proofs of its own: a [Kani](https://model-checking.github.io/kani/)
 one about the real Rust, under `kani/maven-order/`, and an experimental one
 about a model, for lists of any length, under [`rattle/`](rattle/README.md).
 

@@ -693,6 +693,9 @@ mod tests {
     /// every pair. The proofs in `formal/rattle/maven` are about these tables.
     const RATTLE_REFERENCE: &str = include_str!("../../../formal/rattle/maven/src/Reference.antt");
 
+    /// The model's proof that the order has a cycle, over three parsed versions.
+    const RATTLE_CYCLE: &str = include_str!("../../../formal/rattle/maven/src/Cycle.antt");
+
     /// The rows of `name = [ ... ]` in `RATTLE_REFERENCE`, one per version.
     fn rattle_table(name: &str) -> Vec<&'static str> {
         let (_, table) = RATTLE_REFERENCE
@@ -730,7 +733,8 @@ mod tests {
     }
 
     /// The model in `formal/rattle/maven` is written by hand, so its proofs say
-    /// something about this file only while the two agree. If this fails, the
+    /// something about this file only while the two agree. This checks that on the
+    /// reference versions and on the versions of the cycle. If it fails, the
     /// parser or the comparison changed: update the model and its tables too.
     #[test]
     fn matches_the_rattle_model() {
@@ -756,6 +760,18 @@ mod tests {
                 model_answers[i],
                 "{name:?} compared with every version"
             );
+        }
+
+        let cycle = [("v1", "1"), ("v1_0_sp", "1.0.sp"), ("v1-0_rc", "1-0.rc")]
+            .map(|(term, version)| (term, version, MavenVersion::parse(version)));
+        for (i, (term, name, version)) in cycle.iter().enumerate() {
+            let definition = format!("\n{term} = {}\n", rattle_items(&version.items.0));
+            assert!(
+                RATTLE_CYCLE.contains(&definition),
+                "Cycle.antt does not define {name:?} as {definition:?}"
+            );
+            let (_, next_name, next) = &cycle[(i + 1) % cycle.len()];
+            assert_eq!(version.cmp(next), Ordering::Less, "{name} < {next_name}");
         }
     }
 

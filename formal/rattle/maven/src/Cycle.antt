@@ -1,10 +1,10 @@
--- Maven's order isn't transitive: 1 < 1.0.sp < 1-0.rc < 1.
+-- Maven 3.9's order isn't transitive: 1 < 1.0.sp < 1-0.rc < 1.
 
 from maven.Order use Items, Less, cmp, end, num, qual, sub
 from std.List use [], ◌∷◌
 from std.Path use refl, ◌≡◌
 
--- As `MavenVersion::parse` gives them
+-- As `MavenVersion::parse` gives them, which `matches_the_rattle_model` checks
 abbrev pub v1 : Items
 v1 = num 1 end
 
