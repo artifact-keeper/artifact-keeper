@@ -363,11 +363,14 @@ requests. Those 503s count in `ak_conda_repodata_requests_shed_total`, and
 
 Proxied metadata that has to be held in memory before it is answered (npm
 packuments, the PyPI simple index, Debian `dists`, Helm indexes, VS Code
-gallery queries, conda virtual merges) reserves bytes from one process-wide
-budget, `AK_PROXY_METADATA_BUDGET_BYTES` (default 1 GiB). When the budget is
-held by in-flight requests, a new request waits for room; the callers that
-bound their wait (conda virtual merges, VS Code gallery queries) answer `503`
-with `Retry-After` instead.
+gallery queries, conda virtual merges, Cargo sparse-index files over 8 MiB)
+reserves bytes from one process-wide budget, `AK_PROXY_METADATA_BUDGET_BYTES`
+(default 1 GiB). When the budget is held by in-flight requests, a new request
+waits for room; the callers that bound their wait (conda virtual merges, VS
+Code gallery queries) answer `503` with `Retry-After` instead. A Cargo Virtual
+never waits while it holds an earlier member's file: a later member that does
+not fit is left out, and the Virtual answers `503` with `Retry-After` only
+when no member contributed (#6621).
 
 The budget is accounted in 4 KiB units: a reservation is rounded up to a
 whole unit, and a single request larger than the whole budget holds all of it
