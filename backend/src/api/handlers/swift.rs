@@ -1564,9 +1564,13 @@ pub async fn query_identifiers_for_url(
     repository_id: uuid::Uuid,
     package_url: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let rows: Vec<(String, Option<serde_json::Value>)> = sqlx::query_as(
+    // Only the two URL fields leave the database: the metadata row also
+    // carries the full manifest, and SwiftPM calls this once per dependency.
+    let rows: Vec<IdentifierUrlRow> = sqlx::query_as(
         r#"
-        SELECT a.name, am.metadata
+        SELECT a.name,
+               am.metadata->'swift_metadata'->'repositoryURLs' AS repository_urls,
+               am.metadata->>'repository_url' AS repository_url
         FROM artifacts a
         JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
@@ -1582,41 +1586,47 @@ pub async fn query_identifiers_for_url(
     Ok(identifiers_matching_url(rows, package_url))
 }
 
+/// The URL fields of one release's metadata, as `query_identifiers_for_url`
+/// selects them.
+#[derive(Debug, Default, sqlx::FromRow)]
+struct IdentifierUrlRow {
+    name: String,
+    /// `swift_metadata.repositoryURLs`: the SE-0292 `metadata` part's list.
+    repository_urls: Option<serde_json::Value>,
+    /// Top-level `repository_url`, written by other tools.
+    repository_url: Option<String>,
+}
+
+impl IdentifierUrlRow {
+    /// The source repository URLs this release declares.
+    fn urls(&self) -> impl Iterator<Item = &str> {
+        self.repository_urls
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .chain(self.repository_url.as_deref())
+    }
+}
+
 /// Names whose metadata lists `package_url`, sorted and without duplicates
 /// (one row exists per released version).
-fn identifiers_matching_url(
-    rows: Vec<(String, Option<serde_json::Value>)>,
-    package_url: &str,
-) -> Vec<String> {
+fn identifiers_matching_url(rows: Vec<IdentifierUrlRow>, package_url: &str) -> Vec<String> {
     let Some(wanted) = normalize_package_url(package_url) else {
         return Vec::new();
     };
     let mut names: Vec<String> = rows
         .into_iter()
-        .filter(|(_, metadata)| {
-            metadata.as_ref().is_some_and(|m| {
-                metadata_repository_urls(m)
-                    .any(|u| normalize_package_url(u).as_deref() == Some(wanted.as_str()))
-            })
+        .filter(|row| {
+            row.urls()
+                .any(|u| normalize_package_url(u).as_deref() == Some(wanted.as_str()))
         })
-        .map(|(name, _)| name)
+        .map(|row| row.name)
         .collect();
     names.sort();
     names.dedup();
     names
-}
-
-/// The source repository URLs a release's stored metadata declares.
-fn metadata_repository_urls(metadata: &serde_json::Value) -> impl Iterator<Item = &str> {
-    let declared = metadata
-        .get("swift_metadata")
-        .and_then(|m| m.get("repositoryURLs"))
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str());
-    let legacy = metadata.get("repository_url").and_then(|v| v.as_str());
-    declared.chain(legacy)
 }
 
 /// Reduce a source-control URL to `host/path` so the spellings SwiftPM and
@@ -1659,29 +1669,27 @@ mod tests {
     // identifiers lookup: URL matching against stored release metadata
     // -----------------------------------------------------------------------
 
-    /// The metadata row exactly as `publish_release` writes it when the
-    /// client sends an SE-0292 `metadata` part.
-    fn published_metadata(urls: &[&str]) -> serde_json::Value {
-        serde_json::json!({
-            "scope": "alamofire",
-            "name": "alamofire",
-            "version": "5.12.2",
-            "package_id": "alamofire.alamofire",
-            "manifest": "// swift-tools-version:5.9",
-            "swift_metadata": { "repositoryURLs": urls },
-        })
+    /// A row as the lookup query selects it from a release `publish_release`
+    /// wrote with an SE-0292 `metadata` part: `repositoryURLs` comes from
+    /// `swift_metadata`, and there is no top-level `repository_url`.
+    fn published_row(name: &str, urls: &[&str]) -> IdentifierUrlRow {
+        IdentifierUrlRow {
+            name: name.to_string(),
+            repository_urls: Some(serde_json::json!(urls)),
+            repository_url: None,
+        }
     }
 
     #[test]
     fn test_identifiers_match_repository_urls_stored_by_publish() {
         // Regression (#7317): the lookup read a top-level `repository_url` that no
         // publish writes, so a published package was never found by URL.
-        let rows = vec![(
-            "alamofire.alamofire".to_string(),
-            Some(published_metadata(&[
+        let rows = vec![published_row(
+            "alamofire.alamofire",
+            &[
                 "https://github.com/Alamofire/Alamofire.git",
                 "git@github.com:Alamofire/Alamofire.git",
-            ])),
+            ],
         )];
         assert_eq!(
             identifiers_matching_url(rows, "https://github.com/Alamofire/Alamofire.git"),
@@ -1691,10 +1699,11 @@ mod tests {
 
     #[test]
     fn test_identifiers_match_legacy_top_level_repository_url() {
-        let rows = vec![(
-            "foo.bar".to_string(),
-            Some(serde_json::json!({ "repository_url": "https://github.com/foo/bar" })),
-        )];
+        let rows = vec![IdentifierUrlRow {
+            name: "foo.bar".to_string(),
+            repository_url: Some("https://github.com/foo/bar".to_string()),
+            ..Default::default()
+        }];
         assert_eq!(
             identifiers_matching_url(rows, "https://github.com/foo/bar"),
             vec!["foo.bar".to_string()]
@@ -1704,27 +1713,19 @@ mod tests {
     #[test]
     fn test_identifiers_dedup_versions_and_skip_non_matching_rows() {
         let rows = vec![
-            (
-                "b.pkg".to_string(),
-                Some(published_metadata(&["https://github.com/a/pkg"])),
-            ),
-            (
-                "b.pkg".to_string(),
-                Some(published_metadata(&["https://github.com/a/pkg.git"])),
-            ),
-            (
-                "a.pkg".to_string(),
-                Some(published_metadata(&["https://github.com/a/pkg/"])),
-            ),
-            (
-                "c.other".to_string(),
-                Some(published_metadata(&["https://github.com/a/other"])),
-            ),
-            ("d.none".to_string(), None),
-            (
-                "e.raw".to_string(),
-                Some(serde_json::json!({ "scope": "e" })),
-            ),
+            published_row("b.pkg", &["https://github.com/a/pkg"]),
+            published_row("b.pkg", &["https://github.com/a/pkg.git"]),
+            published_row("a.pkg", &["https://github.com/a/pkg/"]),
+            published_row("c.other", &["https://github.com/a/other"]),
+            IdentifierUrlRow {
+                name: "d.none".to_string(),
+                ..Default::default()
+            },
+            IdentifierUrlRow {
+                name: "e.notarray".to_string(),
+                repository_urls: Some(serde_json::json!("https://github.com/a/pkg")),
+                repository_url: None,
+            },
         ];
         assert_eq!(
             identifiers_matching_url(rows, "https://github.com/a/pkg.git"),
@@ -1734,7 +1735,7 @@ mod tests {
 
     #[test]
     fn test_identifiers_unparseable_query_url_matches_nothing() {
-        let rows = vec![("a.pkg".to_string(), Some(published_metadata(&["/"])))];
+        let rows = vec![published_row("a.pkg", &["/"])];
         assert!(identifiers_matching_url(rows, "/").is_empty());
     }
 
