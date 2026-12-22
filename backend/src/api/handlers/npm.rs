@@ -6644,8 +6644,13 @@ fn parse_npm_publish_payload(
             ))
             .into_response());
         }
-        let parsed =
-            extract_version_tarball(package_name, version, version_data.clone(), attachments_obj)?;
+        let parsed = extract_version_tarball(
+            package_name,
+            version,
+            version_data.clone(),
+            versions_obj.len() == 1,
+            attachments_obj,
+        )?;
         versions.push(parsed);
     }
 
@@ -6678,18 +6683,31 @@ fn json_contains_nul(value: &serde_json::Value) -> bool {
 ///
 /// npm keys an attachment by the full package name, scope included
 /// (`@scope/pkg-1.0.0.tgz`); the short form (`pkg-1.0.0.tgz`) is accepted too.
-/// For an unscoped package the two are the same key. An attachment under any
-/// other name is never taken for the tarball: a publish may carry more than
-/// one, and `npm publish --provenance` sends a `.sigstore` bundle beside the
-/// `.tgz` (#7389).
+/// For an unscoped package the two are the same key.
+///
+/// Some clients send another name: Bun up to 1.2.0 uses the tarball's file
+/// name (`scope-pkg-1.0.0.tgz`). Such an attachment is taken only when nothing
+/// has to be guessed: the publish has one version (`sole_version`) and one
+/// attachment besides `.sigstore` bundles, which `npm publish --provenance`
+/// sends next to the `.tgz` (#7389).
 fn find_tarball_attachment<'a>(
     package_name: &str,
     version: &str,
+    sole_version: bool,
     attachments: &'a serde_json::Map<String, serde_json::Value>,
 ) -> Option<&'a serde_json::Value> {
     attachments
         .get(&format!("{}-{}.tgz", package_name, version))
         .or_else(|| attachments.get(&build_npm_tarball_filename(package_name, version)))
+        .or_else(|| {
+            let mut others = attachments
+                .iter()
+                .filter(|(name, _)| !name.ends_with(".sigstore"));
+            match (sole_version, others.next(), others.next()) {
+                (true, Some((_, only)), None) => Some(only),
+                _ => None,
+            }
+        })
 }
 
 /// Extract and decode the tarball for a single version from the attachments map.
@@ -6698,18 +6716,24 @@ fn extract_version_tarball(
     package_name: &str,
     version: &str,
     version_data: serde_json::Value,
+    sole_version: bool,
     attachments_obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<NpmVersionToPublish, Response> {
     let tarball_filename = build_npm_tarball_filename(package_name, version);
 
-    let attachment_data = find_tarball_attachment(package_name, version, attachments_obj)
-        .ok_or_else(|| {
-            AppError::Validation(format!(
-                "No tarball attachment found for version {}: expected '{}-{}.tgz' in '_attachments'",
-                version, package_name, version
-            ))
-            .into_response()
-        })?;
+    let attachment_data = find_tarball_attachment(
+        package_name,
+        version,
+        sole_version,
+        attachments_obj,
+    )
+    .ok_or_else(|| {
+        AppError::Validation(format!(
+            "No tarball attachment found for version {}: expected '{}-{}.tgz' in '_attachments'",
+            version, package_name, version
+        ))
+        .into_response()
+    })?;
 
     let base64_data = attachment_data
         .get("data")
@@ -12370,6 +12394,7 @@ mod tests {
             "mylib",
             "1.0.0",
             serde_json::json!({"version": "1.0.0"}),
+            true,
             &attachments,
         )
         .unwrap();
@@ -12389,6 +12414,7 @@ mod tests {
                 "@babel/core",
                 "7.0.0",
                 serde_json::json!({}),
+                true,
                 &attachments,
             )
             .unwrap();
@@ -12427,8 +12453,13 @@ mod tests {
                 serde_json::json!({ "data": extra_data }),
             );
 
-            let ver =
-                extract_version_tarball(package, "1.0.0", serde_json::json!({}), &attachments);
+            let ver = extract_version_tarball(
+                package,
+                "1.0.0",
+                serde_json::json!({}),
+                true,
+                &attachments,
+            );
             let ver = ver.unwrap_or_else(|r| {
                 panic!("{package} with {extra_key} was refused: {}", r.status())
             });
@@ -12440,26 +12471,78 @@ mod tests {
         }
     }
 
-    /// #7389: a publish whose attachments do not include the version's tarball
-    /// is refused, not stored with whichever attachment sorts first.
+    /// A lone attachment is the tarball whatever its name, with or without a
+    /// bundle beside it: Bun up to 1.2.0 sends the tarball's file name.
     #[test]
-    fn test_extract_version_tarball_requires_a_named_tarball_7389() {
+    fn test_extract_version_tarball_accepts_a_lone_attachment_7389() {
         for (package, key) in [
+            ("@scope/mylib", "scope-mylib-1.0.0.tgz"),
             ("mylib", "different-name.tgz"),
-            ("mylib", "mylib-2.0.0.tgz"),
-            ("mylib", "mylib-1.0.0.sigstore"),
-            ("@scope/mylib", "@other/mylib-1.0.0.tgz"),
-            ("@scope/mylib", "@scope/mylib-1.0.0.sigstore"),
         ] {
-            let attachments = make_attachments(key, b"some bytes");
-            let refused =
-                extract_version_tarball(package, "1.0.0", serde_json::json!({}), &attachments);
+            for bundle in [false, true] {
+                let mut attachments = make_attachments(key, b"the real tarball");
+                if bundle {
+                    attachments.insert(
+                        format!("{package}-1.0.0.sigstore"),
+                        serde_json::json!({ "data": "{}" }),
+                    );
+                }
+                let ver = extract_version_tarball(
+                    package,
+                    "1.0.0",
+                    serde_json::json!({}),
+                    true,
+                    &attachments,
+                )
+                .unwrap_or_else(|r| panic!("{key}, bundle={bundle}: refused, {}", r.status()));
+                assert_eq!(ver.tarball_bytes, b"the real tarball", "{key}");
+            }
+        }
+    }
+
+    /// #7389: a publish that does not say which attachment is the version's
+    /// tarball is refused, not stored with whichever one sorts first.
+    #[test]
+    fn test_extract_version_tarball_refuses_to_guess_7389() {
+        for (package, sole_version, keys) in [
+            ("mylib", true, vec!["mylib-1.0.0.sigstore"]),
+            ("@scope/mylib", true, vec!["@scope/mylib-1.0.0.sigstore"]),
+            ("mylib", true, vec!["a.tgz", "b.tgz"]),
+            ("mylib", false, vec!["mylib-2.0.0.tgz"]),
+        ] {
+            let mut attachments = serde_json::Map::new();
+            for key in &keys {
+                attachments.extend(make_attachments(key, b"some bytes"));
+            }
+            let refused = extract_version_tarball(
+                package,
+                "1.0.0",
+                serde_json::json!({}),
+                sole_version,
+                &attachments,
+            );
             assert_eq!(
                 refused.err().map(|r| r.status()),
                 Some(StatusCode::BAD_REQUEST),
-                "{package} with only {key}"
+                "{package} with {keys:?}"
             );
         }
+    }
+
+    /// #7389: through the payload, a two-version publish with one tarball is
+    /// refused, so neither version gets the other's.
+    #[test]
+    fn test_parse_npm_publish_payload_two_versions_one_tarball_7389() {
+        let body = json_to_bytes(&serde_json::json!({
+            "name": "multi",
+            "versions": { "1.0.0": {}, "2.0.0": {} },
+            "_attachments": { "multi-2.0.0.tgz": { "data": "dGVzdA==" } }
+        }));
+        let refused = parse_npm_publish_payload(&body, "multi");
+        assert_eq!(
+            refused.err().map(|r| r.status()),
+            Some(StatusCode::BAD_REQUEST)
+        );
     }
 
     #[test]
@@ -12468,7 +12551,9 @@ mod tests {
 
         // Empty attachments map
         let empty = serde_json::Map::new();
-        assert!(extract_version_tarball("mylib", "1.0.0", version_data.clone(), &empty).is_err());
+        assert!(
+            extract_version_tarball("mylib", "1.0.0", version_data.clone(), true, &empty).is_err()
+        );
 
         // Attachment present but missing the "data" field
         let mut no_data = serde_json::Map::new();
@@ -12476,7 +12561,10 @@ mod tests {
             "mylib-1.0.0.tgz".to_string(),
             serde_json::json!({ "content_type": "application/octet-stream" }),
         );
-        assert!(extract_version_tarball("mylib", "1.0.0", version_data.clone(), &no_data).is_err());
+        assert!(
+            extract_version_tarball("mylib", "1.0.0", version_data.clone(), true, &no_data)
+                .is_err()
+        );
 
         // Attachment has a "data" field with invalid base64
         let mut bad_b64 = serde_json::Map::new();
@@ -12484,7 +12572,7 @@ mod tests {
             "mylib-1.0.0.tgz".to_string(),
             serde_json::json!({ "data": "!!!not-base64!!!" }),
         );
-        assert!(extract_version_tarball("mylib", "1.0.0", version_data, &bad_b64).is_err());
+        assert!(extract_version_tarball("mylib", "1.0.0", version_data, true, &bad_b64).is_err());
     }
 
     #[test]
@@ -12493,7 +12581,8 @@ mod tests {
         let attachments = make_attachments("pkg-1.0.0.tgz", content);
 
         let ver =
-            extract_version_tarball("pkg", "1.0.0", serde_json::json!({}), &attachments).unwrap();
+            extract_version_tarball("pkg", "1.0.0", serde_json::json!({}), true, &attachments)
+                .unwrap();
 
         let mut hasher = Sha256::new();
         hasher.update(content);
