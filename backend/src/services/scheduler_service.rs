@@ -637,6 +637,31 @@ impl ScheduledJob for JtiCleanupJob {
     }
 }
 
+/// Finish API-token revocation cascades that stopped partway
+/// (GHSA-756c-4f93-5cmr): a revoked token whose children are still live.
+/// No lease: every pass is idempotent, and two replicas racing on the same
+/// tree retry a deadlocked pass.
+struct UnfinishedRevocationSweepJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for UnfinishedRevocationSweepJob {
+    async fn tick(&mut self) {
+        match crate::services::auth_service::sweep_unfinished_revocations(&self.db).await {
+            Ok(0) => {}
+            Ok(n) => {
+                tracing::warn!(
+                    revoked = n,
+                    "Revoked API tokens minted with a token that was already revoked (a revocation cascade that had not finished)"
+                );
+            }
+            Err(e) => {
+                tracing::warn!("unfinished API token revocation sweep failed: {}", e);
+            }
+        }
+    }
+}
+
 /// Health monitoring.
 ///
 /// Singleton lease (cluster_work): without it every replica writes a
@@ -719,6 +744,20 @@ impl ScheduledJob for SsoSessionCleanupJob {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(rows_deleted = n, "Removed expired SSO login sessions"),
                     Err(e) => tracing::warn!("Expired SSO session cleanup failed: {}", e),
+                }
+                // The SAML assertion replay cache (GHSA-rppm-2gv9-j7rr).
+                match crate::services::saml_service::cleanup_expired_consumed_assertions(
+                    db,
+                    auth_config::SSO_SESSION_CLEANUP_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::info!(rows_deleted = n, "Removed expired used SAML assertions")
+                    }
+                    Err(e) => tracing::warn!("Used SAML assertion cleanup failed: {}", e),
                 }
             },
         )
@@ -1819,6 +1858,14 @@ pub fn spawn_all(
             db: db.clone(),
             grace: chrono::Duration::hours(24),
         },
+    ));
+    // At startup (which also finishes cascades an older replica skipped during
+    // a rolling upgrade), then hourly.
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(0),
+        secs(3600),
+        Delay,
+        UnfinishedRevocationSweepJob { db: db.clone() },
     ));
     tokio::spawn(run_on_interval(
         jittered_startup_delay(15),

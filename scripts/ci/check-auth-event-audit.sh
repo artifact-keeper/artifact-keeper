@@ -17,7 +17,16 @@
 #
 # This gate asserts, over PRODUCTION source (excluding `#[cfg(test)]` modules):
 #   1. Every handler file that mints tokens (`generate_api_token`) also
-#      references the shared mint/revoke audit helper `api_token_audit_entry`.
+#      references a shared token audit helper: `api_token_mint_audit_entry`
+#      (the mint, with its expiry) or `api_token_audit_entry`.
+#   1b. Revocations are audited inside `AuthService::revoke_api_token_as`
+#      (GHSA-756c-4f93-5cmr): its body writes the root's `ApiTokenRevoked`
+#      row with `api_token_audit_entry`, and `revoke_descendants` writes one
+#      per cascaded token with `api_token_cascade_audit_entry`. Every handler
+#      call of `revoke_api_token_as` passes a `Some(..)` surface (with `None`
+#      the root's row is not written), and a handler that revokes any other
+#      way (`.revoke_api_token(`, a raw `SET revoked_at`) must reference
+#      `api_token_audit_entry` itself.
 #   2. The SSO handler (`sso.rs`) references the shared federated-login audit
 #      helper `audit_federated_login`, and each production `authenticate_federated`
 #      call site is accompanied by at least one federated-login audit call.
@@ -87,12 +96,86 @@ for name in sorted(os.listdir(handlers_dir)):
         continue
     path = os.path.join(handlers_dir, name)
     prod = production_text(path)
-    if "generate_api_token" in prod and "api_token_audit_entry" not in prod:
+    if "generate_api_token" in prod and not (
+        "api_token_audit_entry" in prod or "api_token_mint_audit_entry" in prod
+    ):
         errors.append(
             f"handlers/{name} mints API tokens (generate_api_token) but does not "
-            f"call the shared audit helper `api_token_audit_entry`. Every mint and "
+            f"call a shared audit helper (`api_token_mint_audit_entry` or "
+            f"`api_token_audit_entry`). Every mint and "
             f"revoke endpoint MUST emit an ApiTokenCreated / ApiTokenRevoked audit "
             f"event (#1617 Phase 1). Add a fire-and-forget audit call."
+        )
+
+# --- 1b. Token revocation audit coverage --------------------------------------
+import re
+
+
+def fn_body(text, name):
+    """The brace-balanced body of the first `fn <name>(`, or None."""
+    m = re.search(r"\bfn\s+" + re.escape(name) + r"\s*[(<]", text)
+    if not m:
+        return None
+    i = text.find("{", m.end())
+    if i == -1:
+        return None
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[i:j + 1]
+    return None
+
+
+auth_service = os.path.join(handlers_dir, "..", "..", "services", "auth_service.rs")
+if os.path.exists(auth_service):
+    svc = production_text(auth_service)
+    revoke_as = fn_body(svc, "revoke_api_token_as")
+    cascade = fn_body(svc, "revoke_descendants")
+    if revoke_as is None or not (
+        "api_token_audit_entry(" in revoke_as and "AuditAction::ApiTokenRevoked" in revoke_as
+    ):
+        errors.append(
+            "services/auth_service.rs: AuthService::revoke_api_token_as must write the "
+            "root token's ApiTokenRevoked audit row with `api_token_audit_entry` "
+            "(#1617 Phase 1, GHSA-756c-4f93-5cmr)."
+        )
+    if cascade is None or "api_token_cascade_audit_entry(" not in cascade:
+        errors.append(
+            "services/auth_service.rs: revoke_descendants must write an ApiTokenRevoked "
+            "audit row for every cascaded token with `api_token_cascade_audit_entry` "
+            "(GHSA-756c-4f93-5cmr)."
+        )
+else:
+    errors.append(f"{auth_service} not found: the revocation audit cannot be checked.")
+
+for name in sorted(os.listdir(handlers_dir)):
+    if not name.endswith(".rs"):
+        continue
+    prod = production_text(os.path.join(handlers_dir, name))
+    for m in re.finditer(r"\.revoke_api_token_as\s*\(", prod):
+        depth, j = 1, m.end()
+        while j < len(prod) and depth:
+            depth += {"(": 1, ")": -1}.get(prod[j], 0)
+            j += 1
+        args = prod[m.end():j - 1].rstrip().rstrip(",")
+        last = args.rsplit(",", 1)[-1].strip()
+        if not last.startswith("Some("):
+            line = prod.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"handlers/{name}:{line}: revoke_api_token_as is called without a "
+                f"`Some(..)` surface, so the revoked token's ApiTokenRevoked audit row "
+                f"is not written (#1617 Phase 1)."
+            )
+    other = re.search(r"\.revoke_api_token\s*\(|SET\s+revoked_at\b", prod)
+    if other and "api_token_audit_entry" not in prod:
+        errors.append(
+            f"handlers/{name} revokes API tokens outside revoke_api_token_as but does "
+            f"not call `api_token_audit_entry`. Every revoke endpoint MUST emit an "
+            f"ApiTokenRevoked audit event (#1617 Phase 1)."
         )
 
 # --- 2. Federated (SSO) login audit coverage ---------------------------------
