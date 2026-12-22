@@ -16935,7 +16935,6 @@ mod tests {
         for path in [
             format!("/{repo_key}/noarch/shards%2F{shard}.msgpack.zst"),
             format!("/{repo_key}/noarch%2Fshards/{shard}.msgpack.zst"),
-            format!("/{repo_key}/noarch/x%5Cpkg-1.0-0.conda"),
             format!("/{repo_key}/noarch/shards%2F{shard}.msgpack.zst/attestation"),
         ] {
             let app = tdh::router_anon(router(), state.clone());
@@ -21679,6 +21678,39 @@ mod attestation_verification_tests {
         assert_eq!(audit["stored"], false, "{audit}");
         assert!(audit["method"].is_null(), "{audit}");
         fx.teardown().await;
+    }
+
+    /// #7253: on a hosted repository an encoded `\` in the file name and an
+    /// encoded `/` in an attestation PUT are a 400 (404 before the guard,
+    /// the Remote's own `\` check does not run here)
+    #[tokio::test]
+    async fn encoded_separator_on_a_hosted_repo_is_400_7253() {
+        let Some(fx) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let shard = "a".repeat(64);
+        let (download, _) = tdh::send(
+            write_router(&fx),
+            get_req(format!("/{}/noarch/x%5Cpkg-1.0-0.conda", fx.repo_key)),
+        )
+        .await;
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!(
+                "/{}/noarch/shards%2F{shard}.msgpack.zst/attestation",
+                fx.repo_key
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&bare_statement()).unwrap()))
+            .unwrap();
+        let (attestation, _) = tdh::send(write_router(&fx), request).await;
+        fx.teardown().await;
+        assert_eq!(download, StatusCode::BAD_REQUEST, "download with %5C");
+        assert_eq!(
+            attestation,
+            StatusCode::BAD_REQUEST,
+            "attestation PUT with %2F"
+        );
     }
 
     #[tokio::test]
