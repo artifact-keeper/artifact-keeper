@@ -4310,7 +4310,7 @@ jobs:
     # Not smoke-e2e, build-backend-image or build-openscap-image: they are
     # advisory (see the container-chain note in the step below), and a
     # `needs` edge would make this required context wait ~25 min for them.
-    needs: [changes, detect-changes, release-bump, check-rust, windows-cross-check, test-backend-unit-shard, test-backend-unit, workflow-contracts, shell-tests, version-pin-bump, scanner-adapter-go, go-floor-agreement, coverage-gates, security-audit]
+    needs: [changes, detect-changes, edge-tls-smoke, release-bump, check-rust, windows-cross-check, test-backend-unit-shard, test-backend-unit, workflow-contracts, shell-tests, version-pin-bump, scanner-adapter-go, go-floor-agreement, coverage-gates, security-audit]
     if: always()
     # The coverage decision reads the PR's live labels/draft state, the
     # override label's `labeled` events and `/coverage-override` comments,
@@ -4334,6 +4334,9 @@ jobs:
         # directly into the script body so a job result string can never alter
         # the shell control flow.
         env:
+          RESULT_EDGE_TLS: ${{ needs.edge-tls-smoke.result }}
+          EDGE_TLS_CHANGED: ${{ needs.detect-changes.outputs.edge_tls }}
+          RESULT_DETECT_CHANGES: ${{ needs.detect-changes.result }}
           RESULT_CHECK_RUST: ${{ needs.check-rust.result }}
           RESULT_WINDOWS_CHECK: ${{ needs.windows-cross-check.result }}
           RESULT_UNIT: ${{ needs.test-backend-unit.result }}
@@ -4370,6 +4373,21 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
 
           failed=false
+
+          # Only unrelated changes and merge groups may skip this smoke test.
+          case "$RESULT_DETECT_CHANGES:$EDGE_TLS_CHANGED:$RESULT_EDGE_TLS" in
+            success:true:success|success:false:skipped) ;;
+            skipped::skipped)
+              if [[ "$GITHUB_EVENT_NAME" != "merge_group" ]]; then
+                echo "::error::Edge TLS change detection was skipped"
+                failed=true
+              fi
+              ;;
+            *)
+              echo "::error::Unexpected edge TLS result ($RESULT_DETECT_CHANGES/$EDGE_TLS_CHANGED/$RESULT_EDGE_TLS)"
+              failed=true
+              ;;
+          esac
 
           # Docs-only PRs legitimately skip the Tier 1 jobs (see the
           # `changes` job). Version-bump-only release PRs legitimately skip

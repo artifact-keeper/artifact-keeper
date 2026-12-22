@@ -93,6 +93,12 @@ openssl s_client -connect registry.example.com:443 -servername registry.example.
   -tls1_3 -groups X25519MLKEM768 -brief </dev/null
 ```
 
+Look for both `Verification: OK` and a negotiated group line naming
+`X25519MLKEM768` (some builds print `Peer Temp Key`). The handshake fails if
+the proxy does not offer the requested group. A certificate verification
+error or hostname mismatch also stops the command, so check the trust chain
+and server name before diagnosing group support.
+
 For a private CA, add `-CAfile /path/to/ca.pem`. Repeat with `-groups X25519`
 to check classical compatibility. When configuring a supported proxy's group
 order explicitly, prefer P-384 before the other classical groups.
