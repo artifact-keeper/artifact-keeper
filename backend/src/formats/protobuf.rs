@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -118,7 +118,7 @@ impl ProtobufHandler {
         use crate::util::bounded_archive::budgeted;
 
         // Budget the decoded stream before the tar reader sees it (#3672).
-        let gz = GzDecoder::new(content);
+        let gz = MultiGzDecoder::new(content);
         let mut archive = Archive::new(budgeted(gz));
 
         for entry in archive
@@ -153,7 +153,7 @@ impl ProtobufHandler {
         use crate::util::bounded_archive::budgeted;
 
         // Budget the decoded stream before the tar reader sees it (#3672).
-        let gz = GzDecoder::new(content);
+        let gz = MultiGzDecoder::new(content);
         let mut archive = Archive::new(budgeted(gz));
 
         let entries = archive

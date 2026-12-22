@@ -604,6 +604,8 @@ route POST /api/v1/repositories/:key/rpm/repodata/rebuild write
 route GET /api/v1/repositories/:key/security metadata-only
 route PUT /api/v1/repositories/:key/security write
 route GET /api/v1/repositories/:key/security/coverage/artifacts metadata-only
+route GET /api/v1/repositories/:key/security/os-release metadata-only
+route PUT /api/v1/repositories/:key/security/os-release write
 route GET /api/v1/repositories/:key/security/proxy-sbom metadata-only
 route GET /api/v1/repositories/:key/security/proxy-scans metadata-only
 route POST /api/v1/repositories/:key/security/proxy-scans/rescan write
@@ -1317,6 +1319,7 @@ arm api/handlers/npm.rs::npm_meta_local_stub metadata-only `match endpoint => "w
 arm api/handlers/npm.rs::npm_meta_local_stub guard `match endpoint => _`
 arm api/handlers/nuget.rs::registration_subresource metadata-leading-to-bytes `if repo.repo_type == RepositoryType::Remote`
 arm api/handlers/nuget.rs::registration_subresource metadata-leading-to-bytes `if repo.repo_type == RepositoryType::Virtual`
+arm api/handlers/nuget.rs::v2_odata guard `if has_dot_segment(&odata)`
 arm api/handlers/nuget.rs::v2_odata metadata-only `if odata.eq_ignore_ascii_case("$metadata")`
 arm api/handlers/nuget.rs::v2_odata serves-bytes probe=/nuget/{repo}/v2/package/demo/1.0.0 `if let Some(rest) = odata.strip_prefix("package/")`
 arm api/handlers/nuget.rs::v2_odata metadata-leading-to-bytes `if repo.repo_type == RepositoryType::Remote`
@@ -1501,6 +1504,7 @@ egress services/oci_rootfs.rs::resolve_image_manifest internal-read
 egress services/promotion_rule_service.rs::update not-a-storage-read
 egress services/proxy_cache_cap.rs::cap_bytes not-a-storage-read
 egress services/proxy_cache_recatalog.rs::read_sidecar internal-read
+egress services/proxy_cache_rekey.rs::duplicate_sidecar cross-repo-copy
 egress services/proxy_service.rs::cached_artifact_by_path route-helper
 egress services/proxy_service.rs::evict_corrupt_cache_entry internal-read
 egress services/proxy_service.rs::fetch_buffered_with_cache_path route-helper
@@ -1532,6 +1536,8 @@ egress services/storage_scrub_service.rs::check_object internal-read
 egress services/storage_scrub_service.rs::spool_verified internal-read
 egress services/storage_service.rs::copy#3 route-helper
 egress services/storage_service.rs::copy#4 route-helper
+egress services/storage_service.rs::duplicate cross-repo-copy
+egress services/storage_service.rs::duplicate#2 cross-repo-copy
 egress services/storage_service.rs::get#4 route-helper
 egress services/storage_service.rs::get_cas route-helper
 egress services/storage_service.rs::get_stream route-helper
