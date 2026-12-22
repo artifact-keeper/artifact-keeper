@@ -529,9 +529,11 @@ struct SearchQuery {
 /// member repositories. Returns the list of recipe references
 /// (`name/version@user/channel`) for one repository matching `like_pattern`.
 ///
-/// The pattern matches the name, `name/version` or the full reference, as on
-/// a Remote and on conan_server, so `conan list "name/*"` and
-/// `conan list name/version` find a hosted recipe (#6501)
+/// The pattern matches the name, `name/version`, `name/version@user` or the
+/// full reference, as on a Remote and on conan_server (which tries every
+/// prefix of the reference), so `conan list "name/*"`, `conan list
+/// name/version` (#6501) and `conan list "name/*@user"` (#7279) find a hosted
+/// recipe
 async fn search_recipes_for_repo(
     db: &PgPool,
     repository_id: uuid::Uuid,
@@ -563,6 +565,8 @@ async fn search_recipes_for_repo(
           AND (
             a.name LIKE $2
             OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0') LIKE $2
+            OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0')
+               || '@' || COALESCE(am.metadata->>'user', '_') LIKE $2
             OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0')
                || '@' || COALESCE(am.metadata->>'user', '_')
                || '/' || COALESCE(am.metadata->>'channel', '_') LIKE $2
@@ -4218,9 +4222,22 @@ async fn remove_package_revision(
 // the tests — #2657)
 // ---------------------------------------------------------------------------
 
-/// Convert a Conan glob pattern to a SQL LIKE pattern.
+/// Convert a Conan glob pattern to a SQL LIKE pattern. Only `*` is a
+/// wildcard: a `%` or `_` in the pattern matches itself (#7279), so the
+/// `_` placeholder of `name/1.0@_/_` does not match any one character
 fn conan_glob_to_like(pattern: &str) -> String {
-    pattern.replace('*', "%")
+    let mut like = String::with_capacity(pattern.len());
+    for c in pattern.chars() {
+        match c {
+            '*' => like.push('%'),
+            '%' | '_' | '\\' => {
+                like.push('\\');
+                like.push(c);
+            }
+            _ => like.push(c),
+        }
+    }
+    like
 }
 
 /// Conan's display form of a recipe reference (`conans/model/recipe_ref.py`
@@ -5251,6 +5268,14 @@ mod tests {
     #[test]
     fn test_conan_glob_to_like_empty() {
         assert_eq!(conan_glob_to_like(""), "");
+    }
+
+    /// #7279: only `*` is a wildcard, `_` and `%` match themselves
+    #[test]
+    fn test_conan_glob_to_like_escapes_like_wildcards() {
+        assert_eq!(conan_glob_to_like("zlib/*@_/_"), r"zlib/%@\_/\_");
+        assert_eq!(conan_glob_to_like("a%b"), r"a\%b");
+        assert_eq!(conan_glob_to_like(r"a\b"), r"a\\b");
     }
 
     // -----------------------------------------------------------------------
@@ -7106,6 +7131,72 @@ mod tests {
                 assert_eq!(results, &hit, "q={q} must find the hosted recipe");
             }
             assert!(found[4].1.is_empty(), "control: another name finds nothing");
+        }
+
+        /// #7279: `conan list "name/*@user"` and `"name/*@user/channel"`, and
+        /// the version range lookup for `name/[>=1.0]@user/channel`, found
+        /// nothing on a hosted repo. conan_server matches the pattern against
+        /// every prefix of the reference, so `@user` alone finds the channels
+        /// of that user
+        #[tokio::test]
+        async fn search_matches_user_and_channel_7279() {
+            let Some(f) = TestFixture::setup("local").await else {
+                return;
+            };
+
+            for (version, user, channel) in [
+                ("1.0", "acme", "stable"),
+                ("1.1", "acme", "testing"),
+                ("2.0", "other", "stable"),
+                ("3.0", "_", "_"),
+            ] {
+                let _ = seed_recipe_row(
+                    &f.pool,
+                    f.repo_id,
+                    "t79lib",
+                    version,
+                    user,
+                    channel,
+                    "rev1",
+                    "conanfile.py",
+                )
+                .await;
+            }
+
+            let mut found = Vec::new();
+            for q in [
+                "t79lib/*@acme",
+                "t79lib/*@acme/stable",
+                "t79lib/*@acme/*",
+                "t79lib/1.0@acme/stable",
+                "t79lib/*@nobody",
+                "t79lib/*",
+            ] {
+                let (status, body) = f
+                    .get(format!(
+                        "/{}/v2/conans/search?q={}",
+                        f.repo_key,
+                        urlencoding::encode(q)
+                    ))
+                    .await;
+                assert_eq!(status, StatusCode::OK, "q={q}");
+                let mut results = parse_search_results(&body).await;
+                results.sort();
+                found.push((q, results));
+            }
+            f.teardown().await;
+
+            let acme = vec![
+                "t79lib/1.0@acme/stable".to_string(),
+                "t79lib/1.1@acme/testing".to_string(),
+            ];
+            let stable = vec!["t79lib/1.0@acme/stable".to_string()];
+            assert_eq!(found[0].1, acme, "q={}", found[0].0);
+            assert_eq!(found[1].1, stable, "q={}", found[1].0);
+            assert_eq!(found[2].1, acme, "q={}", found[2].0);
+            assert_eq!(found[3].1, stable, "q={}", found[3].0);
+            assert!(found[4].1.is_empty(), "control: another user finds nothing");
+            assert_eq!(found[5].1.len(), 4, "control: name/* finds every reference");
         }
     }
 
