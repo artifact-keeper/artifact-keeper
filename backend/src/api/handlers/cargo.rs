@@ -2093,8 +2093,11 @@ async fn publish(
 /// waiting on scans, which a `cargo fetch` reaches easily. A retry joins that
 /// scan or finds its verdict, so the refusal goes to the client as `503` with
 /// `Retry-After`, as the npm tarball routes do (#5273). A `423` no retry
-/// resolves is left as it is, and so is everything else. [`download`] itself
-/// keeps answering `423`: a Virtual walk ends on that status.
+/// resolves is left as it is, and so is everything else. The conversion is
+/// done here, on the result of [`download`], because the Virtual walk runs
+/// inside [`download`] and ends on the `423` that `serve_scanned_crate`
+/// answers: converting any earlier would let the walk fall through to the
+/// next member. A Virtual pull therefore gets the same `503`.
 async fn download_to_client(
     state: State<SharedState>,
     auth: Extension<Option<AuthExtension>>,
@@ -10770,6 +10773,66 @@ mod age_gate_tests {
                 recorded(&rig.virt.pool, member_id, &cache_path(name, version)).await,
                 0
             );
+            rig.teardown().await;
+        }
+
+        /// #7261 through a Virtual: the first member is `fail_closed` and its
+        /// scan is still running when the request stops waiting. The pull gets
+        /// the `503` with `Retry-After` the Remote route answers, and the walk
+        /// does not fall through to the lower-priority member that could serve
+        /// the crate (its download is expected zero times).
+        #[tokio::test]
+        async fn virtual_pending_scan_answers_503_without_fallthrough_7261() {
+            use crate::api::handlers::proxy_scan_inflight::REQUEST_ANSWER_BY;
+            use crate::services::scanner_service::test_helpers::{
+                MockCveRescan, VersionedCveScanner,
+            };
+
+            let (name, version) = ("vscan-pending", "1.0.0");
+            let Some(mut rig) = VirtualRig::new(false).await else {
+                return;
+            };
+            let first = rig.add_remote(1, false, true).await;
+            let second = rig.add_remote(2, false, true).await;
+            let body = crate_bytes(name, version);
+            Mock::given(wm_method("GET"))
+                .and(wm_path(format!("/api/v1/crates/{name}/{version}/download")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+                .mount(&rig.remotes[first].server)
+                .await;
+            rig.mount_download(second, name, version, &body, 0).await;
+            enable_member_scan(&rig, first, "fail_closed").await;
+            let storage_path = rig.virt.storage_dir.to_str().unwrap().to_string();
+            rig.state = tdh::build_scan_state_with_leaf_scanners(
+                &rig.virt,
+                &storage_path,
+                vec![std::sync::Arc::new(VersionedCveScanner::new(
+                    Some("grype-0.84.0-test"),
+                    MockCveRescan::Hang(std::time::Duration::from_secs(120)),
+                ))],
+            );
+
+            let (status, served, headers) = REQUEST_ANSWER_BY
+                .scope(
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                    rig.get(rig.download_uri(name, version)),
+                )
+                .await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{}",
+                String::from_utf8_lossy(&served)
+            );
+            assert_eq!(
+                headers[axum::http::header::RETRY_AFTER],
+                proxy_helpers::SCAN_PENDING_RETRY_AFTER_SECS
+                    .to_string()
+                    .as_str()
+            );
+            let json: serde_json::Value =
+                serde_json::from_slice(&served).expect("scan_pending JSON");
+            assert_eq!(json["error"], "scan_pending");
             rig.teardown().await;
         }
 

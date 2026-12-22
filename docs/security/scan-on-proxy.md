@@ -80,7 +80,7 @@ Responses:
 | Vulnerable, record-only | `200` | `X-AK-Scan: recorded` |
 | Vulnerable and blocked by the policy | `403` | `{"error": "scan_blocked", "file": ...}` |
 | No conclusive verdict under fail-closed | `423` | `{"error": "scan_pending", "file": ...}`; retry later |
-| Scan still queued or running under fail-closed, npm tarball routes | `503` | The same `scan_pending` body with `Retry-After: 5`; see [Clients that do not retry a `423`](#clients-that-do-not-retry-a-423) |
+| Scan still queued or running under fail-closed, npm tarball and Cargo download routes | `503` | The same `scan_pending` body with `Retry-After: 5`; see [Clients that do not retry a `423`](#clients-that-do-not-retry-a-423) |
 | Scan configuration unreadable (database fault) | `503` | Retry later; never served unscanned |
 | Requested through the generic download route instead of the format route | `403` | `{"error": "scan_on_proxy_route_required", "file": ..., "handler": ...}`; see [The generic download route](#the-generic-download-route) |
 
@@ -457,11 +457,14 @@ waiting on the scan get `423`, then that verdict on their retry.
 
 #### Clients that do not retry a `423`
 
-npm retries a `503` but not a `423`. The npm tarball routes
-(`/npm/{key}/{package}/-/{file}`, scoped or not, Remote and Virtual) answer `503` with `Retry-After: 5` and the same `scan_pending` body
-when the refusal is one a retry resolves:
+npm retries a `503` but not a `423`, and Cargo fails the build on a `423`
+while it retries a `503` (`net.retry`). The npm tarball routes
+(`/npm/{key}/{package}/-/{file}`, scoped or not, Remote and Virtual) and the
+Cargo download route (`/cargo/{key}/api/v1/crates/{name}/{version}/download`,
+Remote and Virtual, #7261) answer `503` with `Retry-After: 5` and the same
+`scan_pending` body when the refusal is one a retry resolves:
 
-| Why the request was refused | npm tarball routes | Every other route |
+| Why the request was refused | npm tarball and Cargo download routes | Every other route |
 | --- | --- | --- |
 | The scan was still queued or running at one of the limits above, or there was no room to start it | `503`, `Retry-After: 5` | `423` |
 | No scanner, a scan that failed, a file over the 200 MiB cap | `423` | `423` |
@@ -475,8 +478,11 @@ first retry arrives while a queued scan still has its place. An install that is
 refused three times fails with `503`, not `423`.
 
 These responses are `5xx`, so they count in whatever watches the server error
-rate; the gate's own metrics still label them `inconclusive` / `locked`. Other
-formats' routes are unchanged.
+rate; the gate's own metrics still label them `inconclusive` / `locked`. All
+other routes keep the `423`. When the client is another Artifact Keeper
+instance with a Remote pointing here, its upstream circuit counts the `503` as
+a failure (`CallOutcome::of_status`), where a `423` counted as a success, so a
+run of pending scans can open that instance's circuit for this upstream.
 
 The table of scans belongs to one backend process:
 
