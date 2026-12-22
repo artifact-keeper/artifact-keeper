@@ -898,6 +898,12 @@ async fn require_check_artifact_servable(
     }
 }
 
+/// Suppress a quality issue
+///
+/// The issue no longer counts in the artifact's issue totals or against a
+/// quality gate. This lasts until the next run of the check: it records its
+/// issues anew, not suppressed, so the same issue counts again and can block a
+/// promotion again until it is suppressed again.
 #[utoipa::path(
     post,
     path = "/issues/{id}/suppress",
