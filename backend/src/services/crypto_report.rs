@@ -179,8 +179,14 @@ fn rustls_path() -> TlsPath {
 
 /// The Postgres path: sqlx's own config on the ring provider (sqlx-core's
 /// `_tls-rustls-ring-webpki`), which the process default does not reach.
+///
+/// This reads rustls's own ring default rather than
+/// `tls_provider::ring_provider()`, because that is what sqlx-core calls: the
+/// pinned group order there does not reach the Postgres connection, and the
+/// report should show what Postgres actually offers.
+#[allow(deprecated)]
 fn postgres_path() -> TlsPath {
-    let ring = crate::tls_provider::ring_provider();
+    let ring = rustls::crypto::ring::default_provider();
     TlsPath::from_groups("ring", Ok(provider_groups(&ring)), &["postgres (sqlx)"])
 }
 

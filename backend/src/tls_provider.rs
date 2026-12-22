@@ -130,9 +130,21 @@ fn aws_lc_rs_groups(pq: bool) -> Vec<&'static dyn SupportedKxGroup> {
 /// on ring because sqlx builds its own ring config. Retiring ring belongs to
 /// the PQC work in epic #6728, not to a dependency bump, so the deprecation is
 /// allowed here and every caller goes through this function.
+///
+/// The key-exchange group order is pinned to what 1.12 shipped: X25519, then
+/// secp256r1, then secp384r1. rustls 0.23.49 reordered ring's defaults to put
+/// secp384r1 first. Following that would change what the rollback offers in
+/// its ClientHello and what the crypto report shows, so the rollback would no
+/// longer be the 1.12 behaviour. The Postgres connection is not covered: sqlx
+/// builds its own `ring::default_provider()` inside its connector and has no
+/// hook to take ours, so it follows the upstream order.
 #[allow(deprecated)]
 pub fn ring_provider() -> CryptoProvider {
-    rustls::crypto::ring::default_provider()
+    use rustls::crypto::ring::kx_group;
+    CryptoProvider {
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+        ..rustls::crypto::ring::default_provider()
+    }
 }
 
 fn ring_selected(notes: Vec<SelectionNote>) -> Selected {
