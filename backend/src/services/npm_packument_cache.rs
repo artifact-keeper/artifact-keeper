@@ -799,8 +799,18 @@ impl RedisPackumentCache {
     }
 
     fn note_error(&self, op: &str, err: &dyn Display) {
+        self.note_error_under(op, err, crate::tls_provider::installed());
+    }
+
+    fn note_error_under(
+        &self,
+        op: &str,
+        err: &dyn Display,
+        tls_selection: Option<&crate::tls_provider::TlsSelection>,
+    ) {
         self.arm_gate();
-        let tls = crate::tls_provider::required_handshake_hint(&err.to_string());
+        let tls =
+            tls_selection.and_then(|s| crate::tls_provider::handshake_hint(s, &err.to_string()));
         if burst_should_warn(&self.error_active) {
             tracing::warn!(
                 op,
@@ -1479,6 +1489,33 @@ mod tests {
         )
         .expect("valid URL");
         assert_eq!(cache.peer, "cache.example:6380");
+    }
+
+    /// The burst warning carries the Redis peer and, under
+    /// `AK_TLS_PQ=required`, the TLS hint (#6806).
+    #[test]
+    fn redis_warning_names_the_peer_and_the_tls_hint() {
+        use crate::api::handlers::test_db_helpers::LogCapture;
+        let required = crate::tls_provider::select(None, Some("required")).selection;
+        let cache =
+            RedisPackumentCache::new("rediss://cache.example:6380/0", Duration::from_secs(60))
+                .expect("valid URL");
+        let capture = LogCapture::default();
+        {
+            let _guard = capture.install(tracing::Level::WARN);
+            cache.note_error_under(
+                "get",
+                &"received fatal alert: HandshakeFailure",
+                Some(&required),
+            );
+        }
+        let text = capture.text();
+        assert!(text.contains("Redis unavailable"), "{text}");
+        assert!(text.contains("redis=cache.example:6380"), "{text}");
+        assert!(
+            text.contains("tls=\"possible cause: AK_TLS_PQ=required offers only X25519MLKEM768"),
+            "{text}"
+        );
     }
 
     fn entry(body: &'static [u8]) -> CachedPackument {
