@@ -2099,8 +2099,8 @@ impl ScanWorkspace {
     /// path component on install whatever it is called, and DefinitelyTyped
     /// packages, for example, use the package's own name. Taking all of them
     /// needs no guess about which one is the package root; a tarball normally
-    /// has exactly one. The copies together are never larger than what the
-    /// extraction ceiling ([`max_scan_extracted_bytes`]) let through.
+    /// has exactly one. More than 64 copies, or 128 MiB of them, is an error, so
+    /// a hostile archive cannot fill the workspace with copies.
     ///
     /// FAIL-CLOSED (#3004 follow-up 3): a staging failure is a HARD error. It
     /// used to warn-and-continue on the reasoning that a failed copy leaves
@@ -2114,6 +2114,8 @@ impl ScanWorkspace {
         // Generous vs any real lockfile; bounded so a hostile archive cannot
         // make us duplicate an enormous file into the workspace.
         const SHRINKWRAP_COPY_CAP: u64 = 64 * 1024 * 1024;
+        const MAX_COPIES: usize = 64;
+        const MAX_COPIED_BYTES: u64 = 2 * SHRINKWRAP_COPY_CAP;
 
         let unreadable = |e: std::io::Error| {
             AppError::Internal(format!(
@@ -2147,15 +2149,34 @@ impl ScanWorkspace {
             sources.push((label, dir));
         }
 
+        let mut found = Vec::new();
+        let mut found_bytes: u64 = 0;
         for (label, dir) in sources {
             let src = dir.join(NPM_SHRINKWRAP_NAME);
-            match tokio::fs::metadata(&src).await {
-                Ok(meta) if meta.is_file() && meta.len() <= SHRINKWRAP_COPY_CAP => {}
+            let len = match tokio::fs::metadata(&src).await {
+                Ok(meta) if meta.is_file() && meta.len() <= SHRINKWRAP_COPY_CAP => meta.len(),
                 // Nothing shipped here (or something that is not a readable
                 // regular file, e.g. a directory of that name) — nothing to
                 // grade from this location.
                 _ => continue,
-            }
+            };
+            found.push((label, src));
+            found_bytes = found_bytes.saturating_add(len);
+        }
+        // Checked before anything is copied.
+        if found.len() > MAX_COPIES || found_bytes > MAX_COPIED_BYTES {
+            return Err(AppError::Internal(format!(
+                "Too many {} files to stage for grading: {} files, {} bytes \
+                 (limit {} files, {} bytes)",
+                NPM_SHRINKWRAP_NAME,
+                found.len(),
+                found_bytes,
+                MAX_COPIES,
+                MAX_COPIED_BYTES
+            )));
+        }
+
+        for (label, src) in found {
             let dest_dir = workspace.join(NPM_SHRINKWRAP_SUBDIR).join(label);
             tokio::fs::create_dir_all(&dest_dir).await.map_err(|e| {
                 AppError::Internal(format!(
@@ -18570,7 +18591,9 @@ mod tests {
 
     /// Prepare a pinned npm workspace for a tarball holding exactly `entries`
     /// and return every lockfile staged from a shrinkwrap, sorted by content.
-    async fn staged_shrinkwraps_7416(entries: &[(&str, &[u8])]) -> Vec<String> {
+    async fn staged_shrinkwraps_7416(
+        entries: &[(&str, &[u8])],
+    ) -> crate::error::Result<Vec<String>> {
         let tmp = tempfile::tempdir().expect("tempdir");
         let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut builder = tar::Builder::new(gz);
@@ -18598,8 +18621,7 @@ mod tests {
             &content,
             Some(&pin),
         )
-        .await
-        .expect("prepare_pinned");
+        .await?;
         assert!(workspace_pins_component(&workspace, "widget", "1.0.0").await);
         for (entry_path, body) in entries {
             assert_eq!(
@@ -18611,14 +18633,14 @@ mod tests {
 
         let staging = workspace.join(NPM_SHRINKWRAP_SUBDIR);
         if !staging.exists() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut staged: Vec<String> = std::fs::read_dir(&staging)
             .unwrap()
             .map(|e| std::fs::read_to_string(e.unwrap().path().join(NPM_LOCKFILE_NAME)).unwrap())
             .collect();
         staged.sort();
-        staged
+        Ok(staged)
     }
 
     /// #7416: npm installs from a tarball whatever its top-level directory is
@@ -18635,7 +18657,8 @@ mod tests {
                 (manifest_path.as_str(), manifest.as_ref()),
                 (sw_path.as_str(), sw.as_bytes()),
             ])
-            .await;
+            .await
+            .expect("prepare_pinned");
             assert_eq!(staged, [sw], "{dir}/: staged verbatim, once");
         }
     }
@@ -18650,7 +18673,8 @@ mod tests {
             ("package/npm-shrinkwrap.json", br#"{"c":1}"#.as_ref()),
             ("root/npm-shrinkwrap.json", br#"{"d":1}"#.as_ref()),
         ])
-        .await;
+        .await
+        .expect("prepare_pinned");
         assert_eq!(
             staged,
             [r#"{"a":1}"#, r#"{"b":1}"#, r#"{"c":1}"#, r#"{"d":1}"#]
@@ -18668,8 +18692,65 @@ mod tests {
             ),
             ("foo/examples/npm-shrinkwrap.json", b"{}".as_ref()),
         ])
-        .await;
+        .await
+        .expect("prepare_pinned");
         assert!(staged.is_empty(), "{staged:?}");
+    }
+
+    /// #7416: the number of staged copies is limited. Past the limit the scan
+    /// fails instead of leaving a shrinkwrap ungraded.
+    #[tokio::test]
+    async fn test_prepare_pinned_refuses_too_many_shrinkwraps_7416() {
+        let paths: Vec<String> = (0..65)
+            .map(|n| format!("d{n}/npm-shrinkwrap.json"))
+            .collect();
+        let entries: Vec<(&str, &[u8])> = paths
+            .iter()
+            .map(|p| (p.as_str(), b"{}".as_slice()))
+            .collect();
+
+        let at_limit = staged_shrinkwraps_7416(&entries[..64])
+            .await
+            .expect("64 shrinkwraps are staged");
+        assert_eq!(at_limit.len(), 64);
+
+        let err = staged_shrinkwraps_7416(&entries)
+            .await
+            .expect_err("65 shrinkwraps must fail the scan");
+        assert!(
+            format!("{err:?}").contains("Too many npm-shrinkwrap.json files"),
+            "{err:?}"
+        );
+    }
+
+    /// #7416: the total size of the staged copies is limited too, and is
+    /// checked before the first copy. The files are sparse, so the test writes
+    /// next to nothing.
+    #[tokio::test]
+    async fn test_stage_shrinkwraps_refuses_too_many_bytes_7416() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let workspace = tmp.path().join("ws");
+        let extract_root = workspace.join(SCAN_ARCHIVE_SUBDIR);
+        for dir in ["a", "b", "c"] {
+            let dir = extract_root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::File::create(dir.join(NPM_SHRINKWRAP_NAME))
+                .unwrap()
+                .set_len(50 * 1024 * 1024)
+                .unwrap();
+        }
+
+        let err = ScanWorkspace::stage_shrinkwraps_for_grading(&workspace, &extract_root)
+            .await
+            .expect_err("150 MiB of shrinkwraps must fail the scan");
+        assert!(
+            format!("{err:?}").contains("Too many npm-shrinkwrap.json files"),
+            "{err:?}"
+        );
+        assert!(
+            !workspace.join(NPM_SHRINKWRAP_SUBDIR).exists(),
+            "nothing is copied"
+        );
     }
 
     /// #3003: the pin is written for an npm tarball so the CVE engine has a
