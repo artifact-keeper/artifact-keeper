@@ -1128,7 +1128,7 @@ fn github_codeload_source(location: &str, codeload_url: &str) -> Option<Upstream
     if git_ref.len() > 255 || !clean(&git_ref) {
         return None;
     }
-    if subdir.as_deref().is_some_and(|d| !clean(d)) {
+    if subdir.as_deref().is_some_and(|d| !subdir_is_clean(d)) {
         return None;
     }
 
@@ -1501,7 +1501,9 @@ async fn keep_module_source_record(
 }
 
 /// Drop the version's record: the registry now names a source this server
-/// does not serve.
+/// does not serve, or another location. The cached archive goes with it: it
+/// is keyed on the coordinate, not the location, and is Immutable, so the
+/// next resolution would otherwise be served the old location's bytes.
 async fn forget_module_source_record(remote: &RemoteModuleUpstream<'_>, coords: &ModuleCoords<'_>) {
     remote
         .proxy
@@ -1511,6 +1513,17 @@ async fn forget_module_source_record(remote: &RemoteModuleUpstream<'_>, coords: 
             MODULE_SOURCE_NOTE,
         )
         .await;
+    if let Err(e) = remote
+        .proxy
+        .invalidate_cache_by_key(&remote.repo.key, &coords.archive_cache_path())
+        .await
+    {
+        tracing::warn!(
+            repo = %remote.repo.key,
+            error = %e,
+            "could not drop the cached archive of a module whose location changed"
+        );
+    }
 }
 
 /// A remote module version, resolved against the upstream registry.
@@ -1575,6 +1588,11 @@ async fn resolve_remote_module(
             archive,
             absolute,
         } => {
+            // The same subdir check a kept record must pass, applied before
+            // a client is pointed here for the first time.
+            if subdir.as_deref().is_some_and(|d| !subdir_is_clean(d)) {
+                return Ok(ResolvedRemoteModule::Passthrough(absolute));
+            }
             let archive = match archive {
                 Some(archive) => Some(archive),
                 None => sniff_upstream_module_archive(remote, coords, &fetch_url).await,
@@ -1841,7 +1859,33 @@ async fn serve_remote_module_archive(
     .await;
     let mut body = std::mem::replace(&mut result.body, futures::stream::empty().boxed());
     if record.strip_top {
-        body = strip_top_directory(body).await?;
+        // A codeload tarball the repack refuses is not left in the cache: it
+        // is cached raw under the coordinate, and every later `/archive`
+        // would hit it and fail the same way. The fill caching it may still
+        // be running (it goes on when its reader stops), so the eviction
+        // waits for it first.
+        let evict = state
+            .proxy_service
+            .clone()
+            .map(|proxy| (proxy, remote.repo.key.clone(), coords.archive_cache_path()));
+        let on_refused = move || {
+            let Some((proxy, repo_key, path)) = evict else {
+                return;
+            };
+            tokio::spawn(async move {
+                if let Err(e) = proxy
+                    .invalidate_cache_after_fill(&repo_key, &path, MODULE_REFUSED_FILL_WAIT)
+                    .await
+                {
+                    tracing::warn!(
+                        repo = %repo_key,
+                        error = %e,
+                        "could not drop a refused module tarball from the cache"
+                    );
+                }
+            });
+        };
+        body = strip_top_directory(body, on_refused).await?;
         // The bytes are not the cached object's any more.
         result.content_length = None;
         result.etag = None;
@@ -1878,12 +1922,93 @@ async fn serve_remote_module_archive(
     serve_module_archive(result, coords).await
 }
 
+/// How long the eviction of a refused codeload tarball waits for the fill
+/// caching it to end.
+const MODULE_REFUSED_FILL_WAIT: std::time::Duration = std::time::Duration::from_secs(900);
+
 /// At most this many codeload tarballs are repacked at once, each on its own
 /// blocking thread (#7310).
 const MAX_CONCURRENT_MODULE_REPACKS: usize = 8;
 
 /// How long an `/archive` waits for a repack slot before answering 503.
 const MODULE_REPACK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long one repack may hold its slot, start to end. The repack runs at
+/// the pace the upstream sends and the client reads, so without a bound a
+/// slow or stalled transfer would keep its slot. Past it the transfer fails
+/// and the slot is free again.
+const MODULE_REPACK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// An async reader or writer that fails with `TimedOut` once `deadline` has
+/// passed, also while it waits for the other side. Bounds the blocking
+/// repack, whose reads and writes go through `tokio_util::io::SyncIoBridge`,
+/// so its thread and slot are released by the deadline
+/// whatever the upstream or the client do.
+struct RepackDeadline<T> {
+    inner: T,
+    deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl<T> RepackDeadline<T> {
+    fn new(inner: T, deadline: tokio::time::Instant) -> Self {
+        Self {
+            inner,
+            deadline: Box::pin(tokio::time::sleep_until(deadline)),
+        }
+    }
+
+    /// `Err` once the deadline has passed; otherwise registers the waker so
+    /// a pending read or write is woken at the deadline.
+    fn expired(&mut self, cx: &mut std::task::Context<'_>) -> std::io::Result<()> {
+        match std::future::Future::poll(self.deadline.as_mut(), cx) {
+            std::task::Poll::Ready(()) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "module archive repack took too long",
+            )),
+            std::task::Poll::Pending => Ok(()),
+        }
+    }
+}
+
+impl<T: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for RepackDeadline<T> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.expired(cx)?;
+        std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for RepackDeadline<T> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        this.expired(cx)?;
+        std::pin::Pin::new(&mut this.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        this.expired(cx)?;
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 static MODULE_REPACK_SLOTS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| {
@@ -1894,10 +2019,25 @@ static MODULE_REPACK_SLOTS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Sema
 /// so the module sits at the archive root (#7310). Streams through a blocking
 /// tar and gzip rewrite, nothing is buffered whole, at most
 /// [`MAX_CONCURRENT_MODULE_REPACKS`] at once (503 after
-/// [`MODULE_REPACK_WAIT`] when all are busy). An archive the repack refuses,
-/// or one that ends early, ends the stream with an error.
+/// [`MODULE_REPACK_WAIT`] when all are busy), each for at most
+/// [`MODULE_REPACK_DEADLINE`]. An archive the repack refuses, one that ends
+/// early, or a transfer past the deadline ends the stream with an error.
+///
+/// `on_refused` runs, from a runtime thread, when the repack refused the
+/// archive itself (not when the upstream, the client or the deadline ended
+/// it).
 async fn strip_top_directory(
     body: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
+    on_refused: impl FnOnce() + Send + 'static,
+) -> Result<futures::stream::BoxStream<'static, crate::error::Result<Bytes>>, Response> {
+    strip_top_directory_within(body, MODULE_REPACK_DEADLINE, on_refused).await
+}
+
+/// [`strip_top_directory`] with the slot held for at most `limit`.
+async fn strip_top_directory_within(
+    body: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
+    limit: std::time::Duration,
+    on_refused: impl FnOnce() + Send + 'static,
 ) -> Result<futures::stream::BoxStream<'static, crate::error::Result<Bytes>>, Response> {
     use futures::TryStreamExt;
     use tokio_util::io::{ReaderStream, StreamReader, SyncIoBridge};
@@ -1916,15 +2056,25 @@ async fn strip_top_directory(
         )
             .into_response()
     })?;
-    let input = SyncIoBridge::new(StreamReader::new(
-        body.map_err(|e| std::io::Error::other(e.to_string())),
+    // The deadline runs from the slot being granted.
+    let deadline = tokio::time::Instant::now() + limit;
+    let input = SyncIoBridge::new(RepackDeadline::new(
+        StreamReader::new(body.map_err(|e| {
+            // Its own kind, so [`repack_refused`] tells it from a refusal.
+            std::io::Error::new(std::io::ErrorKind::ConnectionAborted, e.to_string())
+        })),
+        deadline,
     ));
     let (sink, pipe) = tokio::io::duplex(64 * 1024);
-    let output = SyncIoBridge::new(sink);
+    let output = SyncIoBridge::new(RepackDeadline::new(sink, deadline));
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let _ = done_tx.send(repack_without_top_directory(input, output));
+        let outcome = repack_without_top_directory(input, output);
+        if outcome.as_ref().is_err_and(repack_refused) {
+            on_refused();
+        }
+        let _ = done_tx.send(outcome);
     });
     let verdict = futures::stream::once(async move {
         match done_rx.await {
@@ -1944,11 +2094,27 @@ async fn strip_top_directory(
         .boxed())
 }
 
+/// Whether a repack error is the repack refusing the archive (a tar or gzip
+/// reader error, or one of its own checks), not the transfer ending: the
+/// upstream body failing (`ConnectionAborted`, see
+/// [`strip_top_directory_within`]), the client gone (`BrokenPipe`,
+/// `WriteZero`) or [`MODULE_REPACK_DEADLINE`] (`TimedOut`). An archive that
+/// ends early is refused too: a body cut short without an error could
+/// otherwise be cached.
+fn repack_refused(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind as K;
+    !matches!(
+        e.kind(),
+        K::ConnectionAborted | K::BrokenPipe | K::WriteZero | K::TimedOut
+    )
+}
+
 /// [`strip_top_directory`]'s blocking half: gzip tar in, gzip tar out, every
 /// member moved up out of the one top directory. pax global headers (git's
 /// commit id) are dropped, symlinks are kept as links. Anything else than
 /// files, directories and symlinks, a second top directory, a member beside
-/// it, and a `..`, absolute or backslash path are refused.
+/// it, a `..`, absolute or backslash path, and a symlink whose target is
+/// absolute or leaves the archive are refused.
 fn repack_without_top_directory(
     input: impl std::io::Read,
     output: impl std::io::Write,
@@ -2016,6 +2182,11 @@ fn repack_without_top_directory(
                 .link_name()?
                 .ok_or_else(|| bad("a symlink without a target"))?
                 .into_owned();
+            if !symlink_stays_inside(&rest, &target) {
+                return Err(bad(
+                    "a symlink whose target is absolute or leaves the archive",
+                ));
+            }
             builder.append_link(&mut header, &rest, target)?;
         } else {
             builder.append_data(&mut header, &rest, &mut entry)?;
@@ -2023,6 +2194,30 @@ fn repack_without_top_directory(
     }
     let mut out = builder.into_inner()?.finish()?;
     std::io::Write::flush(&mut out)
+}
+
+/// Whether a symlink at `link` (relative to the repacked archive root) with
+/// `target` resolves inside the archive: a relative target with no backslash
+/// whose `..` segments never climb above the root.
+fn symlink_stays_inside(link: &std::path::Path, target: &std::path::Path) -> bool {
+    use std::path::Component;
+    if target.as_os_str().is_empty() || target.to_string_lossy().contains('\\') {
+        return false;
+    }
+    // The link's own directory: every component of `link` but its name.
+    let mut depth = link.components().count().saturating_sub(1);
+    for component in target.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -9189,12 +9384,48 @@ mod module_source_cache_7310 {
             ),
             ("backslash", vec![top, ("top/a\\..\\b", E::Regular, "")]),
             ("dot dot", vec![top, ("top/../b", E::Regular, "")]),
+            (
+                "absolute symlink target",
+                vec![top, ("top/l", E::Symlink, "/etc/passwd")],
+            ),
+            (
+                "symlink target above the root",
+                vec![top, ("top/l", E::Symlink, "../x")],
+            ),
+            (
+                "nested symlink target above the root",
+                vec![
+                    top,
+                    ("top/d/", E::Directory, ""),
+                    ("top/d/l", E::Symlink, "../../x"),
+                ],
+            ),
+            (
+                "symlink target climbing out midway",
+                vec![top, ("top/l", E::Symlink, "a/../../x")],
+            ),
+            (
+                "backslash symlink target",
+                vec![top, ("top/l", E::Symlink, "..\\x")],
+            ),
         ] {
             assert!(repack(&raw_tar(&members)).is_err(), "{what}");
         }
         // control: the same writer's plain archive repacks
         let ok = raw_tar(&[top, ("top/a", E::Regular, ""), ("top/l", E::Symlink, "a")]);
         assert_eq!(tar_paths(&repack(&ok).unwrap()), vec!["a", "l"]);
+        // a relative target that stays inside the archive repacks
+        let ok = raw_tar(&[
+            top,
+            ("top/a", E::Regular, ""),
+            ("top/d/", E::Directory, ""),
+            ("top/d/l", E::Symlink, "../a"),
+            ("top/d/m", E::Symlink, "./../d/../a"),
+        ]);
+        assert_eq!(
+            tar_paths(&repack(&ok).unwrap()),
+            vec!["a", "d", "d/l", "d/m"]
+        );
     }
 
     /// The modes a repack writes keep only the permission bits.
@@ -9361,8 +9592,34 @@ mod module_source_cache_7310 {
         assert_eq!(tar_paths(&got.3), stripped());
     }
 
-    /// A kept location that fails on a cache miss (404 or 5xx: a moved or
-    /// expired location) is resolved again, and the new location serves.
+    /// Waits for the background revalidation to drop the version's note.
+    async fn wait_for_note_dropped(state: &SharedState, fx: &tdh::Fixture, coord: &str) -> bool {
+        let repo = crate::api::handlers::proxy_helpers::build_remote_repo_with_format(
+            fx.repo_id,
+            &fx.repo_key,
+            "http://unused.invalid",
+            crate::models::repository::RepositoryFormat::Terraform,
+        );
+        let proxy = state.proxy_service.clone().unwrap();
+        let dir = format!("v1/modules/{coord}");
+        for _ in 0..200 {
+            if proxy
+                .get_cache_note(&repo, &dir, super::MODULE_SOURCE_NOTE)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    /// When the registry moves a kept version to another location (and the
+    /// old one now fails, 404 or 5xx), the background revalidation drops
+    /// the kept location and the cached archive with it, so the next
+    /// `/archive` serves the new location's bytes, not the old cached ones.
     #[tokio::test]
     async fn a_failing_recorded_location_is_resolved_again_db() {
         for status in [404, 503] {
@@ -9384,11 +9641,6 @@ mod module_source_cache_7310 {
             let warm = walk(&state, &fx.repo_key, coord).await;
             tdh::wait_for_cache_commit(cache.path(), 1).await;
 
-            let proxy = state.proxy_service.clone().unwrap();
-            proxy
-                .invalidate_cache_by_key(&fx.repo_key, &format!("v1/modules/{coord}/archive"))
-                .await
-                .unwrap();
             server.reset().await;
             let second = "git::https://github.com/acme/terraform-aws-net?ref=v8-b";
             mount_registry(&server, coord, second, "2019-05-01T10:00:00Z").await;
@@ -9403,6 +9655,17 @@ mod module_source_cache_7310 {
                 codeload_tarball_with("terraform-aws-net-v8-b", Some("moved.tf")),
             )
             .await;
+            // The kept location answers `/download` at once; the registry's
+            // new location, seen in the background, drops it.
+            let (download_status, _, _) = tdh::send_with_headers(
+                tdh::router_anon(mounted_router(), state.clone()),
+                tdh::get(format!(
+                    "{MOUNT_PREFIX}/{}/v1/modules/{coord}/download",
+                    fx.repo_key
+                )),
+            )
+            .await;
+            let dropped = wait_for_note_dropped(&state, &fx, coord).await;
             let (archive_status, body) = tdh::send(
                 tdh::router_anon(mounted_router(), state.clone()),
                 tdh::get(format!(
@@ -9414,6 +9677,8 @@ mod module_source_cache_7310 {
             fx.teardown().await;
 
             assert_eq!(warm.2, StatusCode::OK, "{status}");
+            assert_eq!(download_status, StatusCode::NO_CONTENT, "{status}");
+            assert!(dropped, "the moved location drops the note: {status}");
             assert_eq!(archive_status, StatusCode::OK, "{status}");
             assert!(
                 tar_paths(&body).contains(&"moved.tf".to_string()),
@@ -9596,6 +9861,146 @@ mod module_source_cache_7310 {
         assert_eq!(status, StatusCode::OK);
         assert!(body.is_err(), "the transfer must fail");
         assert!(outage.0.is_server_error(), "nothing kept: {}", outage.0);
+    }
+
+    /// The raw tarball the repack refused is not left in the cache: once
+    /// codeload serves a good tarball at the same location, `/archive`
+    /// serves it instead of failing on the cached refused bytes forever.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)] // to_bytes: the body error is the point
+    async fn a_refused_tarball_is_not_kept_in_the_cache_db() {
+        use tower::ServiceExt;
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let coord = "acme/net/aws/8.2.1";
+        let git = format!("git::https://github.com/acme/terraform-aws-net?ref={SHA}");
+        let tarball_at = format!("/acme/terraform-aws-net/tar.gz/{SHA}");
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        let mut junk = b"\x1f\x8b".to_vec();
+        junk.extend(std::iter::repeat_n(b'x', 4096));
+        mount_bytes(&server, &tarball_at, junk).await;
+        point_at(&fx, &server.uri()).await;
+        let (state, _cache) = state_with_codeload(&fx, &server.uri());
+        let archive = || {
+            let state = state.clone();
+            let uri = format!("{MOUNT_PREFIX}/{}/v1/modules/{coord}/archive", fx.repo_key);
+            async move {
+                let resp = tdh::router_anon(mounted_router(), state)
+                    .oneshot(tdh::get(uri))
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                (
+                    status,
+                    axum::body::to_bytes(resp.into_body(), usize::MAX).await,
+                )
+            }
+        };
+
+        let (doc, _, _) = tdh::send_with_headers(
+            tdh::router_anon(mounted_router(), state.clone()),
+            tdh::get(format!(
+                "{MOUNT_PREFIX}/{}/v1/modules/{coord}/download",
+                fx.repo_key
+            )),
+        )
+        .await;
+        let refused = archive().await;
+
+        server.reset().await;
+        mount_registry(&server, coord, &git, "2019-05-01T10:00:00Z").await;
+        mount_bytes(
+            &server,
+            &tarball_at,
+            codeload_tarball(&format!("terraform-aws-net-{SHA}")),
+        )
+        .await;
+        let mut served = None;
+        for _ in 0..100 {
+            let (status, body) = archive().await;
+            if let (StatusCode::OK, Ok(body)) = (status, body) {
+                served = Some(body);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        fx.teardown().await;
+
+        assert_eq!(doc, StatusCode::NO_CONTENT);
+        assert!(refused.1.is_err(), "the first transfer must fail");
+        let served = served.expect("the refused bytes must not be served from the cache");
+        assert_eq!(tar_paths(&served), stripped());
+    }
+
+    /// A repack that outlives its deadline (here a client that never reads)
+    /// fails and gives its slot back, instead of holding it for as long as
+    /// the client keeps the connection. A deadline is not a refusal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repack_past_its_deadline_releases_its_slot() {
+        use futures::StreamExt;
+        // Far more output than the 64 KiB pipe holds, so the repack blocks
+        // on a reader that is not there yet.
+        let big = {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+            {
+                let mut tar = tar::Builder::new(&mut gz);
+                let mut dir = tar::Header::new_gnu();
+                dir.set_entry_type(tar::EntryType::Directory);
+                dir.set_mode(0o755);
+                dir.set_size(0);
+                tar.append_data(&mut dir, "top/", &b""[..]).unwrap();
+                // Incompressible, so the repacked gzip stays large too.
+                let mut x = 0x2545_f491_u32;
+                let data: Vec<u8> = (0..1024 * 1024)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        x as u8
+                    })
+                    .collect();
+                let mut file = tar::Header::new_gnu();
+                file.set_mode(0o644);
+                file.set_size(data.len() as u64);
+                tar.append_data(&mut file, "top/big.bin", &data[..])
+                    .unwrap();
+                tar.finish().unwrap();
+            }
+            gz.finish().unwrap()
+        };
+        let body = futures::stream::iter([Ok(Bytes::from(big))]).boxed();
+        let refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = refused.clone();
+        let mut stream = super::strip_top_directory_within(
+            body,
+            std::time::Duration::from_millis(200),
+            move || seen.store(true, std::sync::atomic::Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+        // Nobody reads until well past the deadline.
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        let mut last = None;
+        let mut read = 0usize;
+        while let Some(item) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+                .await
+                .expect("the repack must have ended at its deadline")
+        {
+            match item {
+                Ok(chunk) => read += chunk.len(),
+                Err(e) => last = Some(e.to_string()),
+            }
+        }
+        assert!(read < 1024 * 1024, "the repack stopped early: {read}");
+        let last = last.expect("the stream ends with an error");
+        assert!(last.contains("took too long"), "{last}");
+        assert!(
+            !refused.load(std::sync::atomic::Ordering::SeqCst),
+            "a deadline is not a refusal: the cached tarball stays"
+        );
     }
 
     /// Through the router, with codeload on another origin than the

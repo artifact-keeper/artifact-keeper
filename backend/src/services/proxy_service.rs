@@ -10765,6 +10765,25 @@ impl ProxyService {
         self.invalidate_cache_keys(repo_key, path).await
     }
 
+    /// [`Self::invalidate_cache_by_key`] once this process's streaming fill of
+    /// the entry, if one is in flight, has ended (commit, reject or error),
+    /// waiting at most `max` for it. For a caller that found the bytes
+    /// unusable mid-stream (#7310: a module tarball the repack refuses): the
+    /// fill goes on after its reader stops, so an eviction right away could
+    /// land before the fill commits the bytes again.
+    pub async fn invalidate_cache_after_fill(
+        &self,
+        repo_key: &str,
+        path: &str,
+        max: Duration,
+    ) -> Result<()> {
+        let metadata_key = Self::cache_metadata_key(&self.cache_scope, repo_key, path)?;
+        if let Some(mut done) = tee_publish_done(&metadata_key) {
+            let _ = tokio::time::timeout(max, done.wait_for(|done| *done)).await;
+        }
+        self.invalidate_cache_keys(repo_key, path).await
+    }
+
     /// Shared invalidation core for [`Self::invalidate_cache`] (keyed off
     /// `repo.key`) and [`Self::invalidate_cache_by_key`] (keyed off a bare
     /// `repo_key`). The two public methods differ only in how they obtain the
