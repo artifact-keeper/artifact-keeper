@@ -8,8 +8,9 @@
 //!   POST /vscode/{repo_key}/api/extensions                                  - Publish extension
 //!   GET  /vscode/{repo_key}/api/extensions/{publisher}/{name}/latest         - Latest version info
 //!
-//! Hosted gallery package links use the download route above. An explicit
-//! `targetPlatform` selects that build or, if absent, the universal build.
+//! The `/gallery/...` routes are an Open VSX gateway for public Remote
+//! repositories. Hosted gallery package links use the download route above.
+//! An explicit `targetPlatform` selects that build or, if absent, the universal build.
 //! Links without a target prefer universal and can still install a lone build.
 
 use crate::api::handlers::upload_body::UploadBody;
@@ -3379,6 +3380,13 @@ fn hosted_version_json(
     repo_key: &str,
     flags: u32,
 ) -> serde_json::Value {
+    // Keep metadata for unknown stored targets, but never advertise a
+    // download through either the file list or the asset base URIs.
+    let flags = if is_known_target_platform(&version.target_platform) {
+        flags
+    } else {
+        flags & !(GALLERY_INCLUDE_FILES_FLAG | GALLERY_INCLUDE_ASSET_URI_FLAG)
+    };
     let mut entry = serde_json::json!({
         "version": version.version,
         "lastUpdated": version.last_updated.to_rfc3339(),
@@ -3405,8 +3413,7 @@ fn hosted_version_json(
     }
     // VS Code resolves an asset from `versions[].files` first, so a version
     // without this entry is not installable.
-    if flags & GALLERY_INCLUDE_FILES_FLAG != 0 && is_known_target_platform(&version.target_platform)
-    {
+    if flags & GALLERY_INCLUDE_FILES_FLAG != 0 {
         entry["files"] = serde_json::json!([{
             "assetType": GALLERY_VSIX_ASSET_TYPE,
             "source": hosted_vsix_url(
@@ -9476,14 +9483,21 @@ mod hosted_gallery_tests {
     #[test]
     fn invalid_hosted_target_has_no_package_link() {
         let mut extensions = demo();
-        extensions[0].versions[0].target_platform = "linux-x64&other".into();
-        let entry = hosted_extension_json(
-            &extensions[0],
-            &base_url(),
-            "repo",
-            GALLERY_LATEST_VERSION_QUERY_FLAGS,
-        );
-        assert!(entry["versions"][0].get("files").is_none());
+        for target in ["linux-x64&other", "unknown-x64"] {
+            extensions[0].versions[0].target_platform = target.into();
+            let entry = hosted_extension_json(
+                &extensions[0],
+                &base_url(),
+                "repo",
+                GALLERY_LATEST_VERSION_QUERY_FLAGS,
+            );
+            let version = &entry["versions"][0];
+            assert_eq!(version["targetPlatform"], target);
+            assert_eq!(version["properties"][0]["value"], "^1.75.0");
+            for field in ["files", "assetUri", "fallbackAssetUri"] {
+                assert!(version.get(field).is_none(), "{target} exposed {field}");
+            }
+        }
     }
 
     /// A client gets only what its flags asked for.
