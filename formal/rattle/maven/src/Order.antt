@@ -1,4 +1,4 @@
--- Maven's version order, as `maven_version.rs` compares parsed versions.
+-- Maven 3.9's version order, as `maven_version.rs` compares parsed versions.
 -- `Items` is `ListItem`: `num` is `Item::Int`, `sub` is `Item::List`, and `qual` is
 -- `Item::String`, which holds the bytes of its `comparable_qualifier`.
 

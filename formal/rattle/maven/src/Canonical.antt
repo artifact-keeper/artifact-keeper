@@ -43,7 +43,7 @@ mod _ {A : Type 0} (le : A → A → Bool) where
   latest-same laws latest d = ap latest (sort-same laws d)
 
   -- Sorting by insertion loses and invents nothing. This asks nothing of `le`, so it
-  -- holds of Maven's order too, cycles and all.
+  -- holds of Maven 3.9's order too, cycles and all.
   pub insert-keeps : (x : A) (l : List A) → Permᴰ (insert x l) (x ∷ l)
   insert-keeps x [] = Permᴰ.refl [ x ]
   insert-keeps x (y ∷ ys) = go (le x y) (insert-keeps x ys)

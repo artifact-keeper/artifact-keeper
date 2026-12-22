@@ -1,4 +1,4 @@
--- On dotted numbers, such as 1.2.3, Maven's order is transitive.
+-- On dotted numbers, such as 1.2.3, Maven 3.9's order is transitive.
 
 from Prim.Native.Nat use ℕ
 from maven.Laws use both, ncmp-swap, reversed-andthen

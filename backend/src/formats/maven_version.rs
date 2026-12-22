@@ -284,7 +284,7 @@ impl std::fmt::Display for ListItem {
 /// conventional versions where the ordering is total it gives the same result
 /// as `sort_by`.
 ///
-/// Versions Maven compares as equal (`1.0` and `1.0.0`) come out in text
+/// Versions Maven 3.9 compares as equal (`1.0` and `1.0.0`) come out in text
 /// order, whatever order the database returned them in (#7429).
 pub fn sort_maven_versions(versions: &[String]) -> Vec<String> {
     sort_from_text_order(
@@ -865,7 +865,7 @@ mod tests {
         }
     }
 
-    /// Versions Maven compares as equal, and versions whose order is a cycle,
+    /// Versions Maven 3.9 compares as equal, and versions whose order is a cycle,
     /// both used to come out in whatever order they went in (#7429).
     #[test]
     fn latest_and_release_ignore_the_input_order() {

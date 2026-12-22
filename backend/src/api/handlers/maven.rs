@@ -9009,7 +9009,7 @@ mod tests {
     /// The generated `maven-metadata.xml` must not depend on the order Postgres
     /// returns the version rows in, which changes with the query plan: a sort
     /// returns them in text order, a hash aggregate in hash order. The pairs
-    /// below are equal to Maven, so the row order used to pick `<latest>`,
+    /// below are equal to Maven 3.9, so the row order used to pick `<latest>`,
     /// `<release>` and the `<versions>` order (#7429).
     #[tokio::test]
     async fn test_generated_metadata_ignores_the_row_order_of_the_query_plan() {

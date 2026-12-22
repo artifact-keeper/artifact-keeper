@@ -4,7 +4,7 @@
 //! ships: the module below is the backend's own source file.
 //!
 //! The comparison is a table of arbitrary answers, so it covers orders with
-//! cycles and ties as well as Maven's own. What the proofs do not cover: lists
+//! cycles and ties as well as Maven 3.9's own. What the proofs do not cover: lists
 //! longer than the bound (`formal/rattle` proves any length, on a model), and
 //! the parsing of version strings.
 
