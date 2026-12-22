@@ -4122,6 +4122,29 @@ jobs:
             CARGO_PROFILE=ci
             GIT_SHA=${{ github.event.pull_request.head.sha || github.sha }}
 
+      # #5971: grype and its database are only in the `scanner` target.
+      # docker cp needs no shell in the image, ubi-micro has none.
+      - name: Verify grype is only in the scanner image
+        run: |
+          set -euo pipefail
+          has() { # <image> <path> -> 0 when the path exists in the image
+            local cid rc=0
+            cid=$(docker create "$1")
+            docker cp "$cid:$2" - > /dev/null 2>&1 || rc=$?
+            docker rm "$cid" > /dev/null
+            return "$rc"
+          }
+          has artifact-keeper-backend:pr-test /usr/local/bin/grype \
+            || { echo "::error::the scanner image (pr-test) has no /usr/local/bin/grype"; exit 1; }
+          db_files=$(cid=$(docker create artifact-keeper-backend:pr-test); docker cp "$cid:/home/artifact/.cache/grype" - | tar -t | grep -vc '/$' || true; docker rm "$cid" > /dev/null)
+          [ "${db_files}" -gt 0 ] \
+            || { echo "::error::the scanner image (pr-test) has no seeded grype database"; exit 1; }
+          if has artifact-keeper-backend:pr-test-runtime /usr/local/bin/grype; then
+            echo "::error::the runtime image (pr-test-runtime) ships /usr/local/bin/grype, it must not (#5971)"
+            exit 1
+          fi
+          echo "grype: in pr-test (${db_files} database files), not in pr-test-runtime"
+
       - name: Verify image starts
         run: |
           docker run --rm -d --name ak-test -p 8080:8080 \
