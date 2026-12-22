@@ -297,7 +297,7 @@ pub async fn stream_copy_artifact(
 /// drive both the block (409) and warn (attach-to-response) branches from one
 /// underlying DB query.
 ///
-/// `evaluate_quality_gate` is the most expensive call in the promotion path
+/// `evaluate_promotion_gate` is the most expensive call in the promotion path
 /// (it joins `quality_gates`, `artifact_health_scores`, and a handful of
 /// related rows). Calling it twice for the same request opens a TOCTOU window
 /// where a gate flips between calls and the second call observes a different
@@ -310,8 +310,9 @@ pub async fn stream_copy_artifact(
 ///   * `skip_policy_check = true` in the request (the admin break-glass
 ///     override, #4203)
 ///   * `quality_check_service` is not wired into application state
-///   * the repository has no enabled gate, or the artifact has no health
-///     score yet (the `AppError::NotFound` defaults, #4156)
+///   * the repository has no enabled gate, or its gate has
+///     `enforce_on_promotion = false` (#7411)
+///   * the artifact has no health score yet (`AppError::NotFound`, #4156)
 ///
 /// A GENUINE evaluation failure (a database error, say) is none of those:
 /// downgrading it to `NotEvaluated` promoted the artifact without the gate
@@ -337,11 +338,11 @@ pub enum GateOutcome {
 /// per promotion request and reduce the result to a `GateOutcome`.
 ///
 /// Skips evaluation when the caller passed `skip_policy_check = true` or when
-/// `quality_check_service` is not wired into application state. The two
-/// `AppError::NotFound` defaults (no enabled gate for the repository, no
-/// health score for the artifact) are logged at debug and downgraded to
-/// `NotEvaluated`: promotions on an ungated repository are the common case,
-/// not an error (#4156).
+/// `quality_check_service` is not wired into application state. No gate
+/// enforced on promotion (#7411) and no health score for the artifact
+/// (`AppError::NotFound`) are logged at debug and reduced to `NotEvaluated`:
+/// promotions on an ungated repository are the common case, not an error
+/// (#4156).
 ///
 /// Any OTHER evaluation error is returned as `Err` and fails the promotion
 /// closed (#4204): a gate that could not be evaluated must not silently
@@ -363,8 +364,15 @@ pub async fn evaluate_gate_once(
     let Some(qc) = quality_check_service else {
         return Ok(GateOutcome::NotEvaluated);
     };
-    match qc.evaluate_quality_gate(artifact_id, repository_id).await {
-        Ok(eval) => Ok(classify_gate_evaluation(eval)),
+    match qc.evaluate_promotion_gate(artifact_id, repository_id).await {
+        Ok(Some(eval)) => Ok(classify_gate_evaluation(eval)),
+        Ok(None) => {
+            tracing::debug!(
+                "No quality gate enforced on promotion for artifact {}",
+                artifact_id
+            );
+            Ok(GateOutcome::NotEvaluated)
+        }
         Err(e) if gate_error_is_no_op(&e) => {
             tracing::debug!(
                 "Quality gate not evaluated for artifact {}: {}",
@@ -387,11 +395,10 @@ pub async fn evaluate_gate_once(
 /// Is this evaluation error the normal "nothing to evaluate" state rather than
 /// a genuine failure?
 ///
-/// `evaluate_quality_gate` returns `AppError::NotFound` for the two default
-/// states: the repository has no enabled quality gate, and the artifact has no
-/// health score yet. Neither is an error, so logging them at WARN made every
-/// successful promotion on an ungated repository look like a failure to
-/// log-based alerting (#4156). Matching on the variant rather than on the
+/// `evaluate_promotion_gate` returns `AppError::NotFound` when the artifact has
+/// no health score yet. That is not an error, so logging it at WARN made
+/// successful promotions look like failures to log-based alerting (#4156).
+/// Matching on the variant rather than on the
 /// message keeps the classification stable if the wording changes. Anything
 /// else (a database error, say) is a real evaluation failure and propagates
 /// out of [`evaluate_gate_once`] as `Err` (#4204).
@@ -4226,7 +4233,7 @@ mod tests {
     /// Regression for #1382 review concern (1): gate evaluation must happen
     /// exactly once per request. We can't drive the full async handler from a
     /// unit test (no DB), so we assert the invariant structurally: there is
-    /// exactly one call to `evaluate_quality_gate` reachable from
+    /// exactly one call to `evaluate_promotion_gate` reachable from
     /// `promote_artifact`, routed through `evaluate_gate_once`.
     #[test]
     fn test_promote_artifact_uses_single_gate_evaluation() {
@@ -4243,12 +4250,13 @@ mod tests {
             .expect("expected a following pub async fn to bound the handler scope");
         let handler_body = &src[handler_start..handler_start + 1 + next_pub_async];
 
-        // Direct `.evaluate_quality_gate(` calls inside the handler must be
+        // Direct `.evaluate_*_gate(` calls inside the handler must be
         // zero: the handler must route through `evaluate_gate_once` instead.
-        let direct_calls = handler_body.matches(".evaluate_quality_gate(").count();
+        let direct_calls = handler_body.matches(".evaluate_quality_gate(").count()
+            + handler_body.matches(".evaluate_promotion_gate(").count();
         assert_eq!(
             direct_calls, 0,
-            "promote_artifact must not call evaluate_quality_gate directly; \
+            "promote_artifact must not evaluate the quality gate directly; \
              use evaluate_gate_once to enforce single-evaluation. Found {} direct call(s).",
             direct_calls
         );
@@ -7393,6 +7401,65 @@ mod tests {
             );
 
             cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// #7411: a gate with `enforce_on_promotion = false` does not refuse a
+        /// promotion, and the global gate does not take its place. The control
+        /// is the same gate with the flag on.
+        #[tokio::test]
+        async fn test_gate_not_enforced_on_promotion_is_ignored_7411() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let dir = std::env::temp_dir().join(format!("pr7411-gate-{}", Uuid::new_v4()));
+            let key = make_repo_key(&pool, "eop", &dir).await;
+            let repo = repo_id_for_key(&pool, &key).await;
+            let user = make_admin(&pool, "eop").await;
+            let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, repo).await;
+            let artifact = make_artifact(&pool, repo, &storage, "eop").await;
+            sqlx::query(
+                "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade) \
+                 VALUES ($1, 20, 'F')",
+            )
+            .bind(artifact)
+            .execute(&pool)
+            .await
+            .expect("health row");
+            let gate = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO quality_gates (id, repository_id, name, min_health_score, \
+                     enforce_on_promotion, action, is_enabled, accepted_grade_status) \
+                 VALUES ($1, $2, $3, 90, true, 'block', true, 'any')",
+            )
+            .bind(gate)
+            .bind(repo)
+            .bind(format!("gate-7411-{gate}"))
+            .execute(&pool)
+            .await
+            .expect("gate");
+            let qc = QualityCheckService::new(pool.clone());
+
+            let enforced = evaluate_gate_once(Some(&qc), artifact, repo, false).await;
+            sqlx::query("UPDATE quality_gates SET enforce_on_promotion = false WHERE id = $1")
+                .bind(gate)
+                .execute(&pool)
+                .await
+                .expect("flag off");
+            let ignored = evaluate_gate_once(Some(&qc), artifact, repo, false).await;
+            // `POST /quality/gates/evaluate` still answers for the gate.
+            let direct = qc.evaluate_quality_gate(artifact, repo).await;
+            cleanup(&pool, &[repo], user).await;
+
+            assert!(
+                matches!(enforced, Ok(GateOutcome::Block(_))),
+                "{enforced:?}"
+            );
+            assert!(
+                matches!(ignored, Ok(GateOutcome::NotEvaluated)),
+                "{ignored:?}"
+            );
+            assert!(!direct.expect("evaluate").passed);
         }
 
         #[tokio::test]

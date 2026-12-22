@@ -52,10 +52,13 @@ pub struct ArtifactHealthResponse {
     pub health_score: Option<i32>,
     pub health_grade: Option<String>,
     pub security_score: Option<i32>,
+    /// Always `null`: license scoring is not implemented.
     pub license_score: Option<i32>,
     pub quality_score: Option<i32>,
     pub metadata_score: Option<i32>,
+    /// Critical, high, medium and low issues that are not suppressed.
     pub total_issues: i32,
+    /// Critical issues that are not suppressed.
     pub critical_issues: i32,
     pub checks_passed: i32,
     pub checks_total: i32,
@@ -229,8 +232,12 @@ pub struct CreateGateRequest {
     pub max_medium_issues: Option<i32>,
     #[serde(default)]
     pub required_checks: Vec<String>,
+    /// Evaluate this gate when an artifact is promoted out of the repository.
+    /// `false`: a promotion ignores the gate.
     #[serde(default = "default_true")]
     pub enforce_on_promotion: bool,
+    /// Not supported: quality gates are not evaluated on download, and `true`
+    /// is refused (#7411).
     #[serde(default)]
     pub enforce_on_download: bool,
     #[serde(default = "default_warn")]
@@ -265,7 +272,10 @@ pub struct UpdateGateRequest {
     pub max_high_issues: Option<i32>,
     pub max_medium_issues: Option<i32>,
     pub required_checks: Option<Vec<String>>,
+    /// See [`CreateGateRequest::enforce_on_promotion`].
     pub enforce_on_promotion: Option<bool>,
+    /// Not supported, see [`CreateGateRequest::enforce_on_download`]. Turning
+    /// it on is refused; a gate that has it stays editable.
     pub enforce_on_download: Option<bool>,
     pub action: Option<String>,
     pub is_enabled: Option<bool>,
@@ -289,6 +299,7 @@ pub struct GateResponse {
     pub max_medium_issues: Option<i32>,
     pub required_checks: Vec<String>,
     pub enforce_on_promotion: bool,
+    /// Not enforced: no download evaluates a quality gate (#7411).
     pub enforce_on_download: bool,
     pub action: String,
     pub is_enabled: bool,

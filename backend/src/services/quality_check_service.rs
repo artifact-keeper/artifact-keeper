@@ -454,35 +454,58 @@ impl QualityCheckService {
         Ok(())
     }
 
-    /// Recalculate the composite health score for a single artifact.
-    pub async fn recalculate_artifact_health(&self, artifact_id: Uuid) -> Result<()> {
-        // 1. Get all completed quality check results for this artifact
-        //    (deduplicate by check_type, keeping latest)
-        let rows: Vec<CheckScoreRow> = sqlx::query_as(
+    /// The latest completed result of each check type of an artifact, with the
+    /// issues an administrator suppressed taken out of its severity counts
+    /// (#7411). The counts stored on `quality_check_results` are written once,
+    /// when the check runs, so the suppressed ones are subtracted here.
+    async fn latest_check_scores(&self, artifact_id: Uuid) -> Result<Vec<CheckScoreRow>> {
+        sqlx::query_as(
             r#"
-            SELECT DISTINCT ON (check_type)
-                check_type, score, passed, critical_count, high_count, medium_count, low_count
-            FROM quality_check_results
-            WHERE artifact_id = $1 AND status = 'completed'
-              -- #5656: a metadata score recorded before the check stopped
-              -- running for formats without package metadata no longer
-              -- counts.
-              AND NOT (
-                  check_type = 'metadata_completeness'
-                  AND EXISTS (
-                      SELECT 1 FROM artifacts a
-                      JOIN repositories r ON r.id = a.repository_id
-                      WHERE a.id = $1 AND r.format::text = ANY($2)
+            SELECT latest.check_type, latest.score, latest.passed,
+                   latest.critical_count - suppressed.critical AS critical_count,
+                   latest.high_count - suppressed.high AS high_count,
+                   latest.medium_count - suppressed.medium AS medium_count,
+                   latest.low_count - suppressed.low AS low_count
+            FROM (
+                SELECT DISTINCT ON (check_type)
+                    id, check_type, score, passed,
+                    critical_count, high_count, medium_count, low_count
+                FROM quality_check_results
+                WHERE artifact_id = $1 AND status = 'completed'
+                  -- #5656: a metadata score recorded before the check stopped
+                  -- running for formats without package metadata no longer
+                  -- counts.
+                  AND NOT (
+                      check_type = 'metadata_completeness'
+                      AND EXISTS (
+                          SELECT 1 FROM artifacts a
+                          JOIN repositories r ON r.id = a.repository_id
+                          WHERE a.id = $1 AND r.format::text = ANY($2)
+                      )
                   )
-              )
-            ORDER BY check_type, created_at DESC
+                ORDER BY check_type, created_at DESC
+            ) latest
+            CROSS JOIN LATERAL (
+                SELECT (COUNT(*) FILTER (WHERE i.severity = 'critical'))::int4 AS critical,
+                       (COUNT(*) FILTER (WHERE i.severity = 'high'))::int4 AS high,
+                       (COUNT(*) FILTER (WHERE i.severity = 'medium'))::int4 AS medium,
+                       (COUNT(*) FILTER (WHERE i.severity = 'low'))::int4 AS low
+                FROM quality_check_issues i
+                WHERE i.check_result_id = latest.id AND i.is_suppressed
+            ) suppressed
             "#,
         )
         .bind(artifact_id)
         .bind(FORMATS_WITHOUT_PACKAGE_METADATA)
         .fetch_all(&self.db)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Recalculate the composite health score for a single artifact.
+    pub async fn recalculate_artifact_health(&self, artifact_id: Uuid) -> Result<()> {
+        // 1. Latest completed result of each check, suppressed issues left out
+        let rows = self.latest_check_scores(artifact_id).await?;
 
         // 2. Get security score from repo_security_scores (if exists)
         let security_score: Option<i32> = sqlx::query_scalar(
@@ -688,14 +711,11 @@ impl QualityCheckService {
         Ok(())
     }
 
-    /// Evaluate an artifact against the applicable quality gate.
-    pub async fn evaluate_quality_gate(
-        &self,
-        artifact_id: Uuid,
-        repository_id: Uuid,
-    ) -> Result<QualityGateEvaluation> {
-        // 1. Get enabled quality gate for this repository (or global fallback)
-        let gate: QualityGate = sqlx::query_as(
+    /// The enabled quality gate that applies to a repository: its own, else
+    /// the global one. Among several gates of the same scope one enforced on
+    /// promotion comes first, then the oldest, so the choice is stable.
+    async fn applicable_gate(&self, repository_id: Uuid) -> Result<Option<QualityGate>> {
+        sqlx::query_as(
             r#"
             SELECT id, repository_id, name, description,
                    min_health_score, min_security_score, min_quality_score, min_metadata_score,
@@ -704,19 +724,53 @@ impl QualityCheckService {
                    action, is_enabled, accepted_grade_status, created_at, updated_at
             FROM quality_gates
             WHERE is_enabled = true AND (repository_id = $1 OR repository_id IS NULL)
-            ORDER BY repository_id NULLS LAST
+            ORDER BY repository_id NULLS LAST, enforce_on_promotion DESC, created_at, id
             LIMIT 1
             "#,
         )
         .bind(repository_id)
         .fetch_optional(&self.db)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        .ok_or_else(|| {
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Evaluate an artifact against the applicable quality gate, whatever the
+    /// gate is enforced on. A promotion uses [`Self::evaluate_promotion_gate`].
+    pub async fn evaluate_quality_gate(
+        &self,
+        artifact_id: Uuid,
+        repository_id: Uuid,
+    ) -> Result<QualityGateEvaluation> {
+        let gate = self.applicable_gate(repository_id).await?.ok_or_else(|| {
             AppError::NotFound("No enabled quality gate found for this repository".to_string())
         })?;
+        self.evaluate_against_gate(gate, artifact_id).await
+    }
 
-        // 2. Get artifact health score
+    /// Evaluate the applicable quality gate for a promotion. `None`: no gate
+    /// applies, or the one that does has `enforce_on_promotion = false`
+    /// (#7411). A repository's own gate with the flag off is not replaced by
+    /// the global gate: the repository opted out.
+    pub async fn evaluate_promotion_gate(
+        &self,
+        artifact_id: Uuid,
+        repository_id: Uuid,
+    ) -> Result<Option<QualityGateEvaluation>> {
+        match self.applicable_gate(repository_id).await? {
+            Some(gate) if gate.enforce_on_promotion => self
+                .evaluate_against_gate(gate, artifact_id)
+                .await
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    async fn evaluate_against_gate(
+        &self,
+        gate: QualityGate,
+        artifact_id: Uuid,
+    ) -> Result<QualityGateEvaluation> {
+        // 1. Get artifact health score
         let health: ArtifactHealthScore = sqlx::query_as(
             r#"
             SELECT id, artifact_id, health_score, health_grade,
@@ -737,7 +791,7 @@ impl QualityCheckService {
             )
         })?;
 
-        // 3. Check each gate condition, collecting violations
+        // 2. Check each gate condition, collecting violations
         let mut violations: Vec<QualityGateViolation> = Vec::new();
 
         // An unrated artifact (no component scored, #5656) does not meet a
@@ -748,7 +802,7 @@ impl QualityCheckService {
                 "min_health_score",
                 "Health",
                 gate.min_health_score,
-                score,
+                Some(score),
             ),
             None => {
                 if let Some(min) = gate.min_health_score {
@@ -778,7 +832,7 @@ impl QualityCheckService {
                 "min_security_score",
                 "Security",
                 gate.min_security_score,
-                health.security_score.unwrap_or(0),
+                health.security_score,
             );
         }
         check_min_score(
@@ -786,36 +840,40 @@ impl QualityCheckService {
             "min_quality_score",
             "Quality",
             gate.min_quality_score,
-            health.quality_score.unwrap_or(0),
+            health.quality_score,
         );
         check_min_score(
             &mut violations,
             "min_metadata_score",
             "Metadata",
             gate.min_metadata_score,
-            health.metadata_score.unwrap_or(0),
+            health.metadata_score,
         );
 
+        // Each limit counts its own severity, without suppressed issues, read
+        // from the checks: the health row stores no high or medium count and
+        // may predate a suppression (#7411).
+        let checks = self.latest_check_scores(artifact_id).await?;
         check_max_issues(
             &mut violations,
             "max_critical_issues",
             "Critical",
             gate.max_critical_issues,
-            health.critical_issues,
+            checks.iter().map(|c| c.critical_count).sum(),
         );
         check_max_issues(
             &mut violations,
             "max_high_issues",
             "High",
             gate.max_high_issues,
-            health.total_issues - health.critical_issues,
+            checks.iter().map(|c| c.high_count).sum(),
         );
         check_max_issues(
             &mut violations,
             "max_medium_issues",
-            "Total",
+            "Medium",
             gate.max_medium_issues,
-            health.total_issues,
+            checks.iter().map(|c| c.medium_count).sum(),
         );
 
         // #4994: the score thresholds read the repository security score,
@@ -856,7 +914,7 @@ impl QualityCheckService {
             }
         }
 
-        // 4. Determine pass/fail
+        // 3. Determine pass/fail
         let passed = violations.is_empty();
 
         let component_scores = ComponentScores {
@@ -876,7 +934,7 @@ impl QualityCheckService {
             component_scores,
         };
 
-        // 5. Persist evaluation record
+        // 4. Persist evaluation record
         let details_json = serde_json::to_value(&evaluation)
             .map_err(|e| AppError::Internal(format!("Failed to serialize evaluation: {}", e)))?;
 
@@ -1281,56 +1339,47 @@ impl QualityCheckService {
         .map_err(|e| AppError::Database(e.to_string()))
     }
 
-    /// Suppress a quality issue.
+    /// Suppress a quality issue. It no longer counts in the artifact's issue
+    /// totals or against a quality gate (#7411). The check's score stays.
     pub async fn suppress_issue(&self, issue_id: Uuid, user_id: Uuid, reason: &str) -> Result<()> {
-        let rows_affected = sqlx::query(
+        let artifact_id: Uuid = sqlx::query_scalar(
             r#"
             UPDATE quality_check_issues
             SET is_suppressed = true, suppressed_by = $2, suppressed_reason = $3, suppressed_at = NOW()
             WHERE id = $1
+            RETURNING artifact_id
             "#,
         )
         .bind(issue_id)
         .bind(user_id)
         .bind(reason)
-        .execute(&self.db)
+        .fetch_optional(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
-        .rows_affected();
-
-        if rows_affected == 0 {
-            return Err(AppError::NotFound(
-                "Quality check issue not found".to_string(),
-            ));
-        }
+        .ok_or_else(|| AppError::NotFound("Quality check issue not found".to_string()))?;
 
         info!(issue_id = %issue_id, user_id = %user_id, "Quality issue suppressed");
-        Ok(())
+        self.refresh_existing_health(artifact_id).await
     }
 
     /// Unsuppress a quality issue.
     pub async fn unsuppress_issue(&self, issue_id: Uuid) -> Result<()> {
-        let rows_affected = sqlx::query(
+        let artifact_id: Uuid = sqlx::query_scalar(
             r#"
             UPDATE quality_check_issues
             SET is_suppressed = false, suppressed_by = NULL, suppressed_reason = NULL, suppressed_at = NULL
             WHERE id = $1
+            RETURNING artifact_id
             "#,
         )
         .bind(issue_id)
-        .execute(&self.db)
+        .fetch_optional(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
-        .rows_affected();
-
-        if rows_affected == 0 {
-            return Err(AppError::NotFound(
-                "Quality check issue not found".to_string(),
-            ));
-        }
+        .ok_or_else(|| AppError::NotFound("Quality check issue not found".to_string()))?;
 
         info!(issue_id = %issue_id, "Quality issue unsuppressed");
-        Ok(())
+        self.refresh_existing_health(artifact_id).await
     }
 
     /// List quality gates, optionally filtered by repository.
@@ -1395,6 +1444,7 @@ impl QualityCheckService {
 
     /// Create a new quality gate.
     pub async fn create_gate(&self, gate: CreateQualityGateInput) -> Result<QualityGate> {
+        refuse_download_enforcement(false, gate.enforce_on_download)?;
         sqlx::query_as(
             r#"
             INSERT INTO quality_gates (
@@ -1456,6 +1506,7 @@ impl QualityCheckService {
         let enforce_on_download = input
             .enforce_on_download
             .unwrap_or(existing.enforce_on_download);
+        refuse_download_enforcement(existing.enforce_on_download, enforce_on_download)?;
         let action = input.action.unwrap_or(existing.action);
         let is_enabled = input.is_enabled.unwrap_or(existing.is_enabled);
         let accepted_grade_status = input
@@ -1551,24 +1602,50 @@ struct RepoAggregateRow {
     failing: i32,
 }
 
-/// Push a violation if `actual` is below `threshold`.
+/// Push a violation if `actual` is below `threshold`. A component nothing
+/// scored (`None`) does not meet a minimum above 0, and the violation says so
+/// instead of reporting a score of 0 (#7411).
 fn check_min_score(
     violations: &mut Vec<QualityGateViolation>,
     rule: &str,
     label: &str,
     threshold: Option<i32>,
-    actual: i32,
+    actual: Option<i32>,
 ) {
     if let Some(min) = threshold {
-        if actual < min {
+        if actual.unwrap_or(0) < min {
+            let (actual, message) = match actual {
+                Some(score) => (
+                    score.to_string(),
+                    format!("{label} score {score} is below minimum {min}"),
+                ),
+                None => (
+                    "not scored".to_string(),
+                    format!("{label} was not scored for this artifact, below minimum {min}"),
+                ),
+            };
             violations.push(QualityGateViolation {
                 rule: rule.to_string(),
                 expected: format!(">= {min}"),
-                actual: actual.to_string(),
-                message: format!("{label} score {actual} is below minimum {min}"),
+                actual,
+                message,
             });
         }
     }
+}
+
+/// Refuse to turn on `enforce_on_download` (#7411): no download route
+/// evaluates a quality gate, so the flag would promise protection that does
+/// not exist. A gate that already has it stays editable.
+fn refuse_download_enforcement(current: bool, requested: bool) -> Result<()> {
+    if requested && !current {
+        return Err(AppError::Validation(
+            "enforce_on_download is not supported: quality gates are evaluated on promotion \
+             only. Use a scan policy to refuse downloads."
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// The `min_health_score` violation for an unrated artifact (#5656): nothing
@@ -1652,6 +1729,215 @@ mod tests {
 
     fn unique_workspace() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("ak-quality-test-{}", Uuid::new_v4()))
+    }
+
+    /// Every severity limit at 0, nothing else checked.
+    fn severity_gate_7411(repository_id: Uuid) -> CreateQualityGateInput {
+        CreateQualityGateInput {
+            repository_id: Some(repository_id),
+            name: format!("gate-7411-{}", repository_id.as_simple()),
+            description: None,
+            min_health_score: None,
+            min_security_score: None,
+            min_quality_score: None,
+            min_metadata_score: None,
+            max_critical_issues: Some(0),
+            max_high_issues: Some(0),
+            max_medium_issues: Some(0),
+            required_checks: vec![],
+            enforce_on_promotion: true,
+            enforce_on_download: false,
+            action: "block".to_string(),
+            accepted_grade_status: AcceptedGradeStatus::Any,
+        }
+    }
+
+    fn raw_issue_7411(severity: &str) -> RawQualityIssue {
+        RawQualityIssue {
+            severity: severity.to_string(),
+            category: "test".to_string(),
+            title: format!("{severity} issue"),
+            description: None,
+            location: None,
+        }
+    }
+
+    /// (rule, actual) of every violation, in evaluation order.
+    fn rules_7411(eval: &QualityGateEvaluation) -> Vec<(&str, &str)> {
+        eval.violations
+            .iter()
+            .map(|v| (v.rule.as_str(), v.actual.as_str()))
+            .collect()
+    }
+
+    /// #7411: each `max_*_issues` limit counts its own severity, and a
+    /// suppressed issue leaves the counts of the gate and of the health row
+    /// until it is unsuppressed.
+    #[tokio::test]
+    async fn gate_counts_its_own_severity_without_suppressed_issues_7411() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let path = "com/example/demo/1.0/demo-1.0.jar";
+        let artifact = tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            path,
+            path,
+            "demo",
+            "1.0",
+            "application/java-archive",
+            bytes::Bytes::from_static(b"payload"),
+            fx.user_id,
+        )
+        .await;
+        let svc = QualityCheckService::new(fx.pool.clone());
+        let check = svc
+            .persist_check_result(
+                artifact,
+                fx.repo_id,
+                "metadata_completeness",
+                "1.0.0",
+                &QualityCheckOutput {
+                    score: 20,
+                    passed: false,
+                    issues: ["medium", "low", "low", "low"]
+                        .into_iter()
+                        .map(raw_issue_7411)
+                        .collect(),
+                    details: serde_json::json!({}),
+                },
+            )
+            .await
+            .expect("check result");
+        svc.recalculate_artifact_health(artifact)
+            .await
+            .expect("health");
+        svc.create_gate(severity_gate_7411(fx.repo_id))
+            .await
+            .expect("gate");
+
+        let before = svc
+            .evaluate_quality_gate(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+
+        let medium = svc
+            .list_check_issues(check)
+            .await
+            .expect("issues")
+            .into_iter()
+            .find(|i| i.severity == "medium")
+            .expect("medium issue")
+            .id;
+        svc.suppress_issue(medium, fx.user_id, "accepted")
+            .await
+            .expect("suppress");
+        let suppressed = svc
+            .evaluate_quality_gate(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+        let health_suppressed = svc
+            .get_artifact_health(artifact)
+            .await
+            .expect("health")
+            .expect("health row");
+
+        svc.unsuppress_issue(medium).await.expect("unsuppress");
+        let restored = svc
+            .evaluate_quality_gate(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+        let health_restored = svc
+            .get_artifact_health(artifact)
+            .await
+            .expect("health")
+            .expect("health row");
+        fx.teardown().await;
+
+        // One medium and three low issues: neither critical nor high.
+        assert_eq!(rules_7411(&before), [("max_medium_issues", "1")]);
+        assert!(suppressed.passed, "{:?}", suppressed.violations);
+        assert_eq!(health_suppressed.total_issues, 3);
+        assert_eq!(rules_7411(&restored), [("max_medium_issues", "1")]);
+        assert_eq!(health_restored.total_issues, 4);
+    }
+
+    /// #7411: a component nothing scored still misses a minimum above 0, but
+    /// is reported as not scored. A minimum of 0 asks for nothing.
+    #[test]
+    fn min_score_reports_an_unscored_component_7411() {
+        let check = |min, actual| {
+            let mut violations = Vec::new();
+            check_min_score(&mut violations, "min_quality_score", "Quality", min, actual);
+            violations.pop().map(|v| v.actual)
+        };
+        assert_eq!(check(Some(1), None).as_deref(), Some("not scored"));
+        assert_eq!(check(Some(0), None), None);
+        assert_eq!(check(None, None), None);
+        assert_eq!(check(Some(50), Some(49)).as_deref(), Some("49"));
+        assert_eq!(check(Some(50), Some(50)), None);
+    }
+
+    /// #7411: `enforce_on_download` enforces nothing, so it cannot be turned
+    /// on. A gate stored with it stays editable and can turn it off.
+    #[tokio::test]
+    async fn enforce_on_download_cannot_be_turned_on_7411() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let update = |enforce_on_download, action: Option<&str>| UpdateQualityGateInput {
+            name: None,
+            description: None,
+            min_health_score: None,
+            min_security_score: None,
+            min_quality_score: None,
+            min_metadata_score: None,
+            max_critical_issues: None,
+            max_high_issues: None,
+            max_medium_issues: None,
+            required_checks: None,
+            enforce_on_promotion: None,
+            enforce_on_download,
+            action: action.map(str::to_string),
+            is_enabled: None,
+            accepted_grade_status: None,
+        };
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let svc = QualityCheckService::new(fx.pool.clone());
+        let mut on = severity_gate_7411(fx.repo_id);
+        on.enforce_on_download = true;
+        let created_on = svc.create_gate(on).await;
+        let gate = svc
+            .create_gate(severity_gate_7411(fx.repo_id))
+            .await
+            .expect("gate");
+        let turned_on = svc.update_gate(gate.id, update(Some(true), None)).await;
+
+        // A gate from before the flag was refused.
+        sqlx::query("UPDATE quality_gates SET enforce_on_download = true WHERE id = $1")
+            .bind(gate.id)
+            .execute(&fx.pool)
+            .await
+            .expect("stored flag");
+        let edited = svc
+            .update_gate(gate.id, update(Some(true), Some("warn")))
+            .await;
+        let turned_off = svc.update_gate(gate.id, update(Some(false), None)).await;
+        fx.teardown().await;
+
+        assert!(
+            matches!(created_on, Err(AppError::Validation(_))),
+            "{created_on:?}"
+        );
+        assert!(
+            matches!(turned_on, Err(AppError::Validation(_))),
+            "{turned_on:?}"
+        );
+        assert_eq!(edited.expect("edit").action, "warn");
+        assert!(!turned_off.expect("turn off").enforce_on_download);
     }
 
     /// A rescan refreshes a health row that exists and creates none. An ungraded
@@ -2198,70 +2484,6 @@ mod tests {
             }
         }
         (total_issues, critical_issues, checks_passed, checks_total)
-    }
-
-    #[allow(dead_code)]
-    fn evaluate_gate_thresholds(
-        violations: &mut Vec<QualityGateViolation>,
-        health: &ArtifactHealthScore,
-        gate: &QualityGate,
-    ) {
-        match health.health_score {
-            Some(score) => check_min_score(
-                violations,
-                "min_health_score",
-                "Health",
-                gate.min_health_score,
-                score,
-            ),
-            None => {
-                if let Some(min) = gate.min_health_score {
-                    violations.push(unrated_health_violation(min));
-                }
-            }
-        }
-        check_min_score(
-            violations,
-            "min_security_score",
-            "Security",
-            gate.min_security_score,
-            health.security_score.unwrap_or(0),
-        );
-        check_min_score(
-            violations,
-            "min_quality_score",
-            "Quality",
-            gate.min_quality_score,
-            health.quality_score.unwrap_or(0),
-        );
-        check_min_score(
-            violations,
-            "min_metadata_score",
-            "Metadata",
-            gate.min_metadata_score,
-            health.metadata_score.unwrap_or(0),
-        );
-        check_max_issues(
-            violations,
-            "max_critical_issues",
-            "Critical",
-            gate.max_critical_issues,
-            health.critical_issues,
-        );
-        check_max_issues(
-            violations,
-            "max_high_issues",
-            "High",
-            gate.max_high_issues,
-            health.total_issues - health.critical_issues,
-        );
-        check_max_issues(
-            violations,
-            "max_medium_issues",
-            "Total",
-            gate.max_medium_issues,
-            health.total_issues,
-        );
     }
 
     fn health_grade_from_score(score: i32) -> String {
