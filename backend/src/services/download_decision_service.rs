@@ -1731,4 +1731,33 @@ mod tests {
             Some("old answer")
         );
     }
+    #[tokio::test]
+    async fn startup_logging_omits_endpoint_path_query_and_secret() {
+        let capture = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(capture.reopen().unwrap())
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            initialize(&DownloadDecisionConfig {
+                url: Some(
+                    url::Url::parse(
+                        "https://policy.example.com:8443/hidden-path?token=hidden-query",
+                    )
+                    .unwrap(),
+                ),
+                secret: Some("hidden-signing-secret".into()),
+                ..DownloadDecisionConfig::default()
+            })
+            .unwrap();
+        });
+        let log = std::fs::read_to_string(capture.path()).unwrap();
+        assert!(
+            log.contains("https") && log.contains("policy.example.com") && log.contains("8443"),
+            "{log}"
+        );
+        assert!(!log.contains("hidden"), "{log}");
+    }
 }
