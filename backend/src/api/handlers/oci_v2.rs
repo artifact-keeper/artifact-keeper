@@ -12470,18 +12470,21 @@ async fn handle_head_manifest(
             // quarantined image as available and a client cannot use it to
             // confirm the image exists. #5606: except to a caller who may push
             // here, so `docker push` can replace a held tag. Headers only; the
-            // GET stays refused.
-            if let Some(blocked) =
-                oci_manifest_quarantine_block(state, repo.id, &manifest_digest).await
-            {
-                if !caller_may_push(state, auth.as_ref(), &repo).await {
-                    return blocked;
+            // GET stays refused. The scanner's own pull is exempt, as on the
+            // GET path.
+            if !oci_pull_is_scan_scoped(&claims) {
+                if let Some(blocked) =
+                    oci_manifest_quarantine_block(state, repo.id, &manifest_digest).await
+                {
+                    if !caller_may_push(state, auth.as_ref(), &repo).await {
+                        return blocked;
+                    }
+                    tracing::info!(
+                        repo = %repo.key,
+                        manifest_digest = %manifest_digest,
+                        "answering a held manifest's HEAD to a caller who may push (no body)"
+                    );
                 }
-                tracing::info!(
-                    repo = %repo.key,
-                    manifest_digest = %manifest_digest,
-                    "answering a held manifest's HEAD to a caller who may push (no body)"
-                );
             }
 
             return build_local_manifest_response(&manifest_digest, &content_type, data, false);
@@ -14091,10 +14094,16 @@ async fn handle_get_manifest(
         if let Some((manifest_digest, content_type, data)) = resolved {
             // #2912: a quarantined or rejected image must not be pullable. Checked
             // before the bytes are returned and before the pull is counted.
-            if let Some(blocked) =
-                oci_manifest_quarantine_block(state, repo.id, &manifest_digest).await
-            {
-                return blocked;
+            // Only the scanner's short-lived pull token is exempt: the scan that
+            // decides about a held image has to read it, and
+            // `enforce_scan_pull_scope` above has already pinned that token to
+            // exactly this repository. Every other caller stays refused.
+            if !oci_pull_is_scan_scoped(&claims) {
+                if let Some(blocked) =
+                    oci_manifest_quarantine_block(state, repo.id, &manifest_digest).await
+                {
+                    return blocked;
+                }
             }
 
             // #3003 PR-2: inline scan gate for PROXY-CACHED content served
@@ -49507,6 +49516,108 @@ mod proxy_scan_block_tests {
             (reader_held_by_digest, writer_held_by_digest),
             (StatusCode::CONFLICT, StatusCode::CONFLICT),
             "the held digest is still not served by digest"
+        );
+    }
+
+    /// An image scanner that pulls over `/v2` must be able to read an image
+    /// under the upload hold, because its scan is what ends the hold. Only the
+    /// scan token for exactly this repository is exempt: a reader, the pushing
+    /// user and a scan token for another repository stay refused.
+    #[tokio::test]
+    async fn a_held_image_is_readable_by_the_scan_token_of_its_repository_only() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        tdh::grant_repo_actions(&fx.pool, fx.repo_id, fx.user_id, &["read", "write"]).await;
+        let auth_service = AuthService::new(fx.state.db.clone(), Arc::new(fx.state.config.clone()));
+        let mut scanner = crate::services::scanner_service::test_helpers::make_scanner_user();
+        scanner.id = fx.user_id;
+        scanner.username = fx.username.clone();
+        let scan_bearer = |repo_key: &str| {
+            let token = auth_service
+                .generate_scan_token(&scanner, repo_key, 300)
+                .expect("scan token");
+            format!("Bearer {token}")
+        };
+
+        let (manifest, _, _) = image_manifest(
+            &unique_fixture_bytes("scan-hold-cfg"),
+            &unique_fixture_bytes("scan-hold-layer"),
+        );
+        let digest = compute_sha256(&manifest);
+        let storage_key = format!("oci-manifests/{digest}");
+        fx.state
+            .storage_for_repo(&crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: fx.storage_dir.to_string_lossy().into_owned(),
+            })
+            .expect("storage")
+            .put(&storage_key, manifest.clone())
+            .await
+            .expect("put manifest");
+        sqlx::query(
+            "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, \
+                                   manifest_content_type) \
+             VALUES ($1, 'app', '1.0', $2, $3)",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .bind(IMAGE_MANIFEST_MT)
+        .execute(&fx.pool)
+        .await
+        .expect("insert tag");
+        sqlx::query(
+            "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
+                                    content_type, storage_key, quarantine_status, \
+                                    quarantine_until) \
+             VALUES ($1, $2, 'app:1.0', 'v2/app/manifests/1.0', $3, $4, $5, $6, \
+                     'quarantined', NOW() + INTERVAL '30 minutes')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(fx.repo_id)
+        .bind(manifest.len() as i64)
+        .bind(digest.trim_start_matches("sha256:"))
+        .bind(IMAGE_MANIFEST_MT)
+        .bind(&storage_key)
+        .execute(&fx.pool)
+        .await
+        .expect("insert held artifact");
+
+        let status = |method: Method, auth: String| {
+            let app = router(None).with_state(fx.state.clone());
+            let uri = format!("/{}/app/manifests/1.0", fx.repo_key);
+            async move {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(AUTHORIZATION, auth)
+                    .body(Body::empty())
+                    .unwrap();
+                app.oneshot(req).await.expect("oneshot").status()
+            }
+        };
+        let own = scan_bearer(&fx.repo_key);
+        let other = scan_bearer("another-repository");
+        let user = tdh::bearer_for(&fx.state, fx.user_id).await;
+        let scan_get = status(Method::GET, own.clone()).await;
+        let scan_head = status(Method::HEAD, own).await;
+        let other_get = status(Method::GET, other).await;
+        let user_get = status(Method::GET, user).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            (scan_get, scan_head),
+            (StatusCode::OK, StatusCode::OK),
+            "the scan of a held image must be able to read it"
+        );
+        assert!(
+            other_get.is_client_error(),
+            "a scan token for another repository must be refused, got {other_get}"
+        );
+        assert_eq!(
+            user_get,
+            StatusCode::CONFLICT,
+            "every other caller stays refused while the image is held"
         );
     }
 }

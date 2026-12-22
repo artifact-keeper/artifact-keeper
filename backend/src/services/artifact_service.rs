@@ -1022,6 +1022,10 @@ pub(crate) const CAS_COMMIT_GC_WAIT: std::time::Duration = std::time::Duration::
 /// 15 minutes the OCI blob sweep's delete claim lasts.
 const GC_DELETE_LEASE_SQL: &str = "INTERVAL '15 minutes'";
 
+/// [`GC_DELETE_LEASE_SQL`] in seconds, for the deletes that must finish
+/// within it (`storage_gc_service::delete_within_lease`, #6968).
+pub(crate) const GC_DELETE_LEASE_SECS: f64 = 900.0;
+
 /// Make an upload's commit visible to storage GC before it trusts the bytes
 /// under `storage_key` (#4980). Call it first in the transaction that inserts
 /// the `artifacts` row, and commit that transaction only on

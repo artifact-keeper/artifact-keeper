@@ -520,9 +520,11 @@ ARG TARGETARCH
 ARG GRYPE_VERSION=0.121.3
 ARG GRYPE_COMMIT=cd1f23eb50dfb52647090158f453c7359172591f
 ARG GO_MIN_PATCH=1.27.3
-# No declared divergences from upstream grype at this tag: the x/net and
-# go-jose overrides were retired by the v0.121.3 bump (#5565); see their
-# tombstones below the clone.
+# The one declared divergence from upstream grype at this tag (CVE-2026-97044;
+# see the x/net override block below the clone). The earlier x/net and go-jose
+# overrides were retired by the v0.121.3 bump (#5565); see their tombstones.
+ARG XNET_FROM=v0.62.0
+ARG XNET_TO=v0.64.0
 # Not an override: a floor asserted against the compiled binary's build info.
 # v0.120.1 shipped x/crypto v0.57.0 on its own and v0.121.3 ships v0.58.0;
 # this keeps a future tag or override from silently dropping below the
@@ -583,6 +585,70 @@ RUN set -eu; \
 # v4.1.6, so the block, its GOJOSE_FROM/GOJOSE_TO ARGs and its build-info check
 # are gone. The full history is in CHANGELOG.md under #5041.
 
+# ---- golang.org/x/net override v0.62.0 -> v0.64.0 (2026-12-20, CVE-2026-97044, #7381)
+#
+# Docker Publish's gate failed on main and on release/1.13.x, 1.12.x and
+# 1.11.x (e.g. run 50710199196, job "Security Scan") with one HIGH, fixed
+# finding against usr/local/bin/grype, usr/local/bin/buildctl and the
+# scanner-adapter's usr/local/bin/trivy:
+#   golang.org/x/net v0.62.0  CVE-2026-97044  fixed in v0.64.0
+#     (net/http denial of service via unrestricted resource use)
+# Lever 1 does not reach it: no anchore/grype release pins x/net >= v0.64.0
+# (checked 2026-12-20). v0.122.1 pins v0.62.0 and v0.124.0 (2026-12-17, the
+# newest) pins v0.63.0. A tag bump would therefore change grype's behaviour
+# without clearing the finding, so the tag stays at v0.121.3 and, as #3698
+# did, the fix is an override to the Go team's own fix release. This is the
+# same override and the same version as buildctl's XNET_TO in buildkit-bin and
+# the scanner-adapter's TRIVY_OVERRIDES, so all three Go tools in our images
+# link the same x/net. Not a .trivyignore entry: that file's bar is "no fixed
+# version we can BUILD AGAINST exists", and v0.64.0 is on the module proxy.
+# REACHABILITY: x/net is linked (grype's HTTP clients sit on net/http, whose
+# HTTP/2 support comes from x/net). AK runs grype against a DB pre-seeded at
+# build time with auto-update off, so the runtime exposure is narrow, but we
+# make no unreachability claim and the gate is not reachability-aware.
+#
+# MVS consequences, measured 2026-12-20 on the v0.121.3 tree:
+# `go get golang.org/x/net@v0.64.0` moves exactly x/crypto v0.58.0 -> v0.60.0,
+# x/net v0.62.0 -> v0.64.0, x/sync v0.24.0 -> v0.25.0, x/sys v0.49.0 -> v0.50.0,
+# x/term v0.47.0 -> v0.48.0 and x/text v0.43.0 -> v0.44.0 (x/net v0.64.0
+# requires x/crypto v0.60.0, x/sys v0.50.0, x/term v0.48.0 and x/text v0.44.0).
+# Every one is at or below what grype v0.124.0 or x/net v0.64.0 itself pins.
+# The guard below asserts that exact set.
+#
+# REMOVAL CONDITION: delete this block and the XNET_FROM/XNET_TO ARGs (and the
+# x/net check in the build-info step) when GRYPE_VERSION moves to a release
+# whose go.mod pins golang.org/x/net >= v0.64.0:
+#   git show <tag>:go.mod | grep golang.org/x/net
+# The guard fails the build when the source stops pinning ${XNET_FROM}.
+RUN set -eu; \
+    xnet_pin() { sed -n 's|^[[:space:]]*golang\.org/x/net \(v[^ ]*\).*|\1|p' go.mod | head -n1; }; \
+    have="$(xnet_pin)"; \
+    if [ "${have}" != "${XNET_FROM}" ]; then \
+      echo "ERROR: grype v${GRYPE_VERSION} pins golang.org/x/net ${have}, not ${XNET_FROM}." >&2; \
+      echo "       This override was written against ${XNET_FROM}. If upstream now" >&2; \
+      echo "       ships >= ${XNET_TO}, DELETE the override block in this stage." >&2; \
+      echo "       If it moved to some other version, re-review it." >&2; \
+      exit 1; \
+    fi; \
+    go get "golang.org/x/net@${XNET_TO}"; \
+    got="$(xnet_pin)"; \
+    if [ "${got}" != "${XNET_TO}" ]; then \
+      echo "ERROR: override did not take: go.mod pins golang.org/x/net ${got}." >&2; \
+      exit 1; \
+    fi; \
+    moved="$(git --no-pager diff --unified=0 go.mod \
+             | sed -n 's|^+[[:space:]]*\([^ ]*\) v.*|\1|p' | sort -u | tr '\n' ' ')"; \
+    expected="golang.org/x/crypto golang.org/x/net golang.org/x/sync golang.org/x/sys golang.org/x/term golang.org/x/text "; \
+    if [ "${moved}" != "${expected}" ]; then \
+      echo "ERROR: go get moved an undeclared set of modules." >&2; \
+      echo "       expected: ${expected}" >&2; \
+      echo "       actual:   ${moved}" >&2; \
+      echo "       Re-review the x/net override and update the declared set." >&2; \
+      exit 1; \
+    fi; \
+    go mod verify; \
+    echo "grype build: override applied: golang.org/x/net ${XNET_FROM} -> ${XNET_TO}"
+
 # ldflags mirror .goreleaser.yaml at this tag so the built binary reports the
 # same identity upstream's release does. buildDate is the commit timestamp
 # rather than "now": a wall-clock date would make every rebuild produce a
@@ -606,15 +672,22 @@ RUN set -eu; \
 # the gate will see. The dep-record count is a plausibility check in the same
 # spirit as the trivy repo's assert-buildinfo.sh — without it this step would
 # happily report "verified" against a binary whose build info it failed to
-# parse at all. Since #5565 there is no override left to check here, only the
-# x/crypto floor; the next override, if one is ever needed again, adds its own
-# exact-version check back to this step.
+# parse at all. #5565 retired every override and left only the x/crypto floor;
+# the CVE-2026-97044 x/net override adds its exact-version check back here.
 RUN set -eu; \
     info="$(go version -m /grype)"; \
     deps="$(printf '%s\n' "${info}" | grep -c '^[[:space:]]*dep[[:space:]]')"; \
     if [ "${deps}" -lt 50 ]; then \
       echo "ERROR: /grype reports only ${deps} dependency records; build info is" >&2; \
-      echo "       unreadable or implausible, so the x/crypto floor is unverified." >&2; \
+      echo "       unreadable or implausible, so the overrides are unverified." >&2; \
+      exit 1; \
+    fi; \
+    xnet="$(printf '%s\n' "${info}" \
+            | sed -n 's|^[[:space:]]*dep[[:space:]]*golang\.org/x/net[[:space:]]*\(v[^[:space:]]*\).*|\1|p' \
+            | head -n1)"; \
+    if [ "${xnet}" != "${XNET_TO}" ]; then \
+      echo "ERROR: compiled grype records golang.org/x/net '${xnet}', want ${XNET_TO}." >&2; \
+      echo "       The Trivy gate reads this build info; the override did not ship." >&2; \
       exit 1; \
     fi; \
     xcrypto="$(printf '%s\n' "${info}" \
@@ -626,7 +699,7 @@ RUN set -eu; \
       echo "       That re-ships CVE-2026-56855 / CVE-2026-78662 (#3698)." >&2; \
       exit 1; \
     fi; \
-    echo "grype build: build info verified: golang.org/x/crypto ${xcrypto} across ${deps} deps"
+    echo "grype build: build info verified: golang.org/x/net ${xnet}, golang.org/x/crypto ${xcrypto} across ${deps} deps"
 
 # ---------- Stage 5-bk: Build the buildctl client from source ----------
 # buildctl: the BuildKit client the image builder shells out to
@@ -734,9 +807,26 @@ RUN set -eu; \
 # requires x/mod v0.41.0 and x/sync v0.24.0). Every one of those is at or below
 # what anchore/grype v0.121.3 pins.
 #
+# RE-TARGETED v0.62.0 -> v0.64.0 (2026-12-20, CVE-2026-97044, #7381). Docker Publish's
+# gate failed on main and every release branch (e.g. run 50710199196) with
+# CVE-2026-97044 (HIGH, golang.org/x/net, fixed in v0.64.0, net/http denial of
+# service) against usr/local/bin/buildctl at v0.62.0, and against grype and
+# the scanner-adapter's trivy. Lever 1 still does not reach it: v0.33.1 is the
+# newest v0.33.x release and pins v0.58.0, and no BuildKit release on any line
+# pins x/net >= v0.64.0 (checked 2026-12-20; v0.35.2 is the newest). As at
+# #5565, XNET_FROM stays on v0.33.1's v0.58.0 and only XNET_TO moves. grype-bin
+# gains the same override to the same version in the same change.
+#
+# MVS consequences, measured 2026-12-20 on the v0.33.1 tree: the declared set
+# is unchanged, the same seven golang.org/x modules, now landing on x/crypto
+# v0.60.0, x/mod v0.42.0, x/net v0.64.0, x/sync v0.25.0, x/sys v0.50.0, x/term
+# v0.48.0 and x/text v0.44.0 (x/net v0.64.0 requires x/crypto v0.60.0, x/sys
+# v0.50.0, x/term v0.48.0 and x/text v0.44.0, which pulls x/mod and x/sync).
+#
 # REMOVAL CONDITION for the override: delete it, and the XNET_FROM/XNET_TO
 # ARGs, when BUILDKIT_VERSION moves to a release whose go.mod pins
-# golang.org/x/net >= v0.62.0 (it read v0.60.0 until #5565 raised XNET_TO):
+# golang.org/x/net >= v0.64.0 (it read v0.60.0 until #5565 and v0.62.0 until
+# the CVE-2026-97044 fix raised XNET_TO):
 #   git show <tag>:go.mod | grep golang.org/x/net
 # The guard fails the build when the source stops pinning ${XNET_FROM}, as in
 # grype-bin. Going back to copying moby/buildkit's binary is NOT the removal
@@ -808,7 +898,7 @@ ARG BUILDKIT_COMMIT=8c91502cf280bd70a0c50912ce251c46a8881d9f
 ARG GO_MIN_PATCH=1.27.3
 # The three declared divergences from upstream buildkit at this tag.
 ARG XNET_FROM=v0.58.0
-ARG XNET_TO=v0.62.0
+ARG XNET_TO=v0.64.0
 ARG CONTAINERD_FROM=v2.3.6
 ARG CONTAINERD_TO=v2.3.7
 ARG COMPRESS_FROM=v1.19.2

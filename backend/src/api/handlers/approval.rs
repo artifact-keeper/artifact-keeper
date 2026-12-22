@@ -20,7 +20,7 @@ use crate::api::handlers::promotion::validate_promotion_repos;
 use crate::api::handlers::repositories::{
     require_repo_admin, require_repo_id_visible, require_visible, require_visible_for_action,
 };
-use crate::api::middleware::auth::AuthExtension;
+use crate::api::middleware::auth::{AuthExtension, WRITE_ARTIFACTS_SCOPE};
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::services::audit_service::{
@@ -28,6 +28,9 @@ use crate::services::audit_service::{
 };
 use crate::services::promotion_policy_service::PromotionPolicyService;
 use crate::services::repository_service::RepositoryService;
+
+/// The scope of a CI token that promotes; it also files approval requests.
+const PROMOTE_ARTIFACTS_SCOPE: &str = "promote:artifacts";
 
 // ---------------------------------------------------------------------------
 // Router
@@ -509,10 +512,10 @@ async fn require_source_grant_for_request(
     {
         return Ok(());
     }
-    Err(AppError::NotFound(format!(
-        "Repository '{}' not found",
-        source.key
-    )))
+    // The same words a missing key gets, so the two cannot be told apart.
+    Err(AppError::NotFound(
+        crate::api::handlers::repositories::REPOSITORY_NOT_FOUND.to_string(),
+    ))
 }
 
 /// Request approval for promoting an artifact from staging to release.
@@ -524,7 +527,8 @@ async fn require_source_grant_for_request(
     request_body = ApprovalRequest,
     responses(
         (status = 201, description = "Approval request created", body = ApprovalResponse),
-        (status = 404, description = "Artifact or repository not found", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "The token has neither `write:artifacts` nor `promote:artifacts`", body = crate::api::openapi::ErrorResponse),
+        (status = 404, description = "Artifact not found, or the source or target repository does not exist or is not visible to the caller", body = crate::api::openapi::ErrorResponse),
         (status = 409, description = "Pending approval already exists", body = crate::api::openapi::ErrorResponse),
         (status = 422, description = "Validation error", body = crate::api::openapi::ErrorResponse),
     ),
@@ -537,8 +541,9 @@ pub async fn request_approval(
 ) -> Result<(axum::http::StatusCode, Json<ApprovalResponse>)> {
     let repo_service = RepositoryService::new(state.db.clone());
     let source_repo = repo_service.get_by_key(&req.source_repository).await?;
-    let target_repo = repo_service.get_by_key(&req.target_repository).await?;
-    validate_promotion_repos(&source_repo, &target_repo)?;
+    // A restricted token naming a repository outside its allowlist gets the
+    // missing-key 404 before any other answer about it (GHSA-v5vh-rj82-h9p9).
+    crate::api::handlers::promotion::require_repo_in_scope_or_missing(&auth, source_repo.id)?;
 
     // Close the cross-tenant existence oracle. The /approval surface resolves the
     // source repository by key with NO caller visibility filter and then probes
@@ -548,6 +553,10 @@ pub async fn request_approval(
     // gate from is_public + per-repo role-assignment membership (NotFound on a
     // private repo the caller cannot see), so the denial happens BEFORE the probe.
     //
+    // GHSA-gj2p-hv3v-g2cr: and before the shape check below, which used to
+    // run first: its 400 told a caller with no access to a private source
+    // that the key exists and how the repository is shaped.
+    //
     // GHSA-cq62-w9h8-9q63: filing a request is the first half of a promotion,
     // so `promote:artifacts` stands in for `read:artifacts` here, as it does
     // for promoting and rejecting: a CI token that promotes into an
@@ -556,9 +565,23 @@ pub async fn request_approval(
         &source_repo,
         &Some(auth.clone()),
         &repo_service,
-        "promote:artifacts",
+        PROMOTE_ARTIFACTS_SCOPE,
     )
     .await?;
+
+    // GHSA-gj2p-hv3v-g2cr: filing a request writes a `promotion_approvals`
+    // row and holds the single pending slot for the artifact, so a token
+    // needs a scope that writes. A `read:artifacts` token of a member used to
+    // pass. `promote:artifacts` is the scope of the CI token that promotes
+    // into an approval-required repository. Checked once the caller has been
+    // shown to read the source, so a token with no reading scope keeps the
+    // missing-key answer above (GHSA-cq62-w9h8-9q63) and this 403 says
+    // nothing about a repository its holder cannot see.
+    if !(auth.has_scope(WRITE_ARTIFACTS_SCOPE) || auth.has_scope(PROMOTE_ARTIFACTS_SCOPE)) {
+        return Err(AppError::Authorization(format!(
+            "Token does not have required scope: {WRITE_ARTIFACTS_SCOPE} or {PROMOTE_ARTIFACTS_SCOPE}"
+        )));
+    }
 
     // Filing a request WRITES a promotion_approvals row (and holds the single
     // pending slot for this artifact/source/target), so the read baseline that
@@ -569,6 +592,23 @@ pub async fn request_approval(
     // READ grant on it, exactly as for a `private` source. Same
     // existence-hiding 404 as the visibility gate.
     require_source_grant_for_request(&source_repo, &auth, &repo_service).await?;
+
+    let target_repo = repo_service.get_by_key(&req.target_repository).await?;
+    crate::api::handlers::promotion::require_repo_in_scope_or_missing(&auth, target_repo.id)?;
+    // GHSA-gj2p-hv3v-g2cr: the target as well. A session or an unrestricted
+    // token passed straight to the shape check, whose 400 told any signed-in
+    // caller that a private target exists and how it is shaped, and a request
+    // naming a real artifact was filed against a target its author cannot see.
+    // The answer is the missing-key 404. `promote:artifacts` stands in for
+    // `read:artifacts`, as for the source above.
+    require_visible_for_action(
+        &target_repo,
+        &Some(auth.clone()),
+        &repo_service,
+        PROMOTE_ARTIFACTS_SCOPE,
+    )
+    .await?;
+    validate_promotion_repos(&source_repo, &target_repo)?;
 
     // Verify the artifact exists in the source repo
     let artifact_exists: Option<(Uuid,)> = sqlx::query_as(
@@ -728,9 +768,10 @@ pub async fn list_pending_approvals(
 
     // Cross-repo authorization (#2443): when filtered by source repository, gate
     // on that repo's visibility. The unfiltered form spans every repo, so it is
-    // admin-only (mirrors the health dashboard aggregate).
+    // admin-only (mirrors the health dashboard aggregate), and refuses a
+    // repository-scoped token (#4273, GHSA-v5vh-rj82-h9p9).
     if query.source_repository.is_none() {
-        auth.require_admin()?;
+        auth.require_unscoped_admin("approvals across all repositories")?;
     }
 
     let (rows, total, source_repo_id): (Vec<ApprovalRow>, i64, Option<Uuid>) = if let Some(
@@ -739,15 +780,7 @@ pub async fn list_pending_approvals(
         query.source_repository
     {
         let repo_service = RepositoryService::new(state.db.clone());
-        let source = repo_service
-            .get_by_key(source_key)
-            .await
-            .map_err(|e| match e {
-                AppError::NotFound(_) => {
-                    AppError::NotFound(format!("Repository '{}' not found", source_key))
-                }
-                other => other,
-            })?;
+        let source = repo_service.get_by_key(source_key).await?;
         require_visible(&source, &Some(auth.clone()), &repo_service).await?;
 
         let rows: Vec<ApprovalRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
@@ -908,6 +941,14 @@ pub async fn approve_promotion(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("Approval request not found".to_string()))?;
+
+    // Approving executes the copy; a restricted admin token may only do so
+    // for a pair inside its allowlist (GHSA-v5vh-rj82-h9p9).
+    crate::api::handlers::promotion::require_token_scope_for_pair(
+        &auth,
+        approval.source_repo_id,
+        approval.target_repo_id,
+    )?;
 
     check_reviewable(&approval.status).map_err(AppError::Conflict)?;
 
@@ -1421,6 +1462,48 @@ pub async fn reject_promotion(
         ));
     }
 
+    let current: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT source_repo_id, target_repo_id FROM promotion_approvals WHERE id = $1",
+    )
+    .bind(approval_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    match current {
+        None => return Err(AppError::NotFound("Approval request not found".to_string())),
+        Some((source_repo_id, target_repo_id)) => {
+            // GHSA-v5vh-rj82-h9p9: as on approve, the pair must be inside a
+            // restricted token's allowlist.
+            crate::api::handlers::promotion::require_token_scope_for_pair(
+                &auth,
+                source_repo_id,
+                target_repo_id,
+            )?;
+            // Tenant gate, as on approve: a tenant-scoped admin must not
+            // reject approvals for another tenant's repositories. It runs
+            // before the guarded update below, which is the status check, and
+            // answers like a missing approval, so another tenant's approval
+            // reveals neither its existence nor whether it is still pending.
+            let repo_service = RepositoryService::new(state.db.clone());
+            let source_repo = repo_service.get_by_id(source_repo_id).await?;
+            let target_repo = repo_service.get_by_id(target_repo_id).await?;
+            crate::api::handlers::promotion::require_promotion_tenant_access(
+                &repo_service,
+                auth.user_id,
+                &source_repo,
+                &target_repo,
+            )
+            .await
+            .map_err(|e| match e {
+                AppError::Authorization(_) => {
+                    AppError::NotFound("Approval request not found".to_string())
+                }
+                other => other,
+            })?;
+        }
+    }
+
     // One guarded statement, like the approve path's claim: a reject never
     // overwrites a request an approve has claimed or executed, and waits for
     // an approve still in flight to commit or roll back.
@@ -1506,9 +1589,11 @@ pub async fn list_approval_history(
 ) -> Result<Json<ApprovalListResponse>> {
     // Cross-repo authorization (#2443): the unfiltered history spans every repo,
     // so it is admin-only (mirrors the health dashboard aggregate); the
-    // per-source-repo form is gated on that repo's visibility below.
+    // per-source-repo form is gated on that repo's visibility below. A
+    // repository-scoped token is refused the unfiltered form (#4273,
+    // GHSA-v5vh-rj82-h9p9).
     if query.source_repository.is_none() {
-        auth.require_admin()?;
+        auth.require_unscoped_admin("approvals across all repositories")?;
     }
 
     let (page, per_page, offset) = normalize_approval_pagination(query.page, query.per_page);
@@ -1519,15 +1604,7 @@ pub async fn list_approval_history(
 
     let source_repo_id: Option<Uuid> = if let Some(ref source_key) = query.source_repository {
         let repo_service = RepositoryService::new(state.db.clone());
-        let repo = repo_service
-            .get_by_key(source_key)
-            .await
-            .map_err(|e| match e {
-                AppError::NotFound(_) => {
-                    AppError::NotFound(format!("Repository '{}' not found", source_key))
-                }
-                other => other,
-            })?;
+        let repo = repo_service.get_by_key(source_key).await?;
         require_visible(&repo, &Some(auth.clone()), &repo_service).await?;
         Some(repo.id)
     } else {
@@ -3033,6 +3110,14 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("make source internal");
+            // GHSA-gj2p-hv3v-g2cr: a requester must be able to see the target
+            // too. An internal target is seen by both callers, so the source
+            // rule alone tells them apart.
+            sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+                .bind(tgt)
+                .execute(&pool)
+                .await
+                .expect("make target internal");
             let outsider = make_requester(&pool, "3812o").await;
             let reader = make_requester(&pool, "3812r").await;
             sqlx::query(
@@ -3121,6 +3206,14 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("make source public");
+            // GHSA-gj2p-hv3v-g2cr: a requester must be able to see the target
+            // too; an internal one is seen by any signed-in caller, with no
+            // grant.
+            sqlx::query("UPDATE repositories SET visibility = 'internal' WHERE id = $1")
+                .bind(tgt)
+                .execute(&pool)
+                .await
+                .expect("make target internal");
             let outsider = make_requester(&pool, "3812po").await;
             let state = tdh::build_state(pool.clone(), sdir.to_string_lossy().as_ref());
             let storage = storage_for(&state, &pool, src).await;
