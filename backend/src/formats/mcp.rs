@@ -2795,7 +2795,10 @@ pub fn external_decision_refusal(reason: &str) -> ServeDecision {
         body: problem_body(
             403,
             "external_download_decision",
-            &format!("Artifact download blocked by external decision: {reason}"),
+            &format!(
+                "{}{reason}",
+                crate::services::download_decision_service::REFUSAL_PREFIX
+            ),
             serde_json::json!({}),
         ),
         hold_class: "external_decision",

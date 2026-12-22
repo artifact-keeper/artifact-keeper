@@ -1439,7 +1439,7 @@ pub fn outcome_for_gate_error(e: &crate::error::AppError) -> GateOutcome {
     match e {
         AppError::Conflict(_) => GateOutcome::Quarantine,
         AppError::Authorization(message) => {
-            match message.strip_prefix("Artifact download blocked by external decision: ") {
+            match message.strip_prefix(crate::services::download_decision_service::REFUSAL_PREFIX) {
                 Some(reason) => GateOutcome::ExternalDecision(reason.into()),
                 None => GateOutcome::ScanPolicy,
             }

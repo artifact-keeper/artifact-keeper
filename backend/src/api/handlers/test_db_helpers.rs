@@ -3869,6 +3869,21 @@ pub(crate) async fn proxy_downloads_recorded(pool: &PgPool, repo_id: Uuid, path:
         .unwrap_or(0)
 }
 
+/// Poll [`proxy_downloads_recorded`] until it reaches `expected`, for records
+/// written by a spawned task after the response is decided.
+pub(crate) async fn proxy_downloads_recorded_eventually(
+    pool: &PgPool,
+    repo_id: Uuid,
+    path: &str,
+    expected: i64,
+) -> i64 {
+    poll_until(
+        || proxy_downloads_recorded(pool, repo_id, path),
+        |n| *n >= expected,
+    )
+    .await
+}
+
 /// Attach a new public Remote repository of `format`, proxying `upstream`, to
 /// `virtual_id` at `priority`. Returns `(id, key, storage dir)`.
 pub(crate) async fn attach_remote_member(

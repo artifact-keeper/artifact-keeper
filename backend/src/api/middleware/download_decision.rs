@@ -37,8 +37,13 @@ pub async fn download_decision_middleware(
                     error.into_response()
                 };
             }
-            for record in records {
-                record.record(&db).await;
+            if !records.is_empty() {
+                let db = db.clone();
+                tokio::spawn(async move {
+                    for record in records {
+                        record.record(&db).await;
+                    }
+                });
             }
         }
         response
@@ -268,7 +273,7 @@ mod router_tests {
                 &checksum,
             );
             assert_eq!(
-                tdh::proxy_downloads_recorded(&fx.pool, fx.repo_id, path).await,
+                tdh::proxy_downloads_recorded_eventually(&fx.pool, fx.repo_id, path, count).await,
                 count
             );
         }

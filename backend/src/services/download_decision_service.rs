@@ -181,6 +181,8 @@ pub async fn enforce_pending_proxy(db: &PgPool, pending: Vec<PendingProxyDecisio
 }
 
 static SERVICE: OnceLock<Option<DownloadDecisionService>> = OnceLock::new();
+/// Start of every external refusal message; MCP reads the reason after it.
+pub(crate) const REFUSAL_PREFIX: &str = "Artifact download blocked by external decision: ";
 const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 const MAX_REASON_CHARS: usize = 1024;
 const MAX_TTL_SECONDS: u64 = 86_400;
@@ -571,9 +573,7 @@ impl DownloadDecisionService {
                 entry = entry.user(user.id).actor_name(user.username);
             }
             audit_fire_and_forget(db.clone(), entry).await;
-            return Err(AppError::Authorization(format!(
-                "Artifact download blocked by external decision: {reason}"
-            )));
+            return Err(AppError::Authorization(format!("{REFUSAL_PREFIX}{reason}")));
         }
         Ok(())
     }
