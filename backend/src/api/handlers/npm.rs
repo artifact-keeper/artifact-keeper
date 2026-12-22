@@ -3278,7 +3278,6 @@ async fn get_version_metadata(
     headers: HeaderMap,
 ) -> Result<Response, Response> {
     let package = normalize_package_name(&package);
-    let version = normalize_package_name(&version);
     if let Some(full_name) = encoded_at_scoped_package_name(&package, &version) {
         validate_package_name(&full_name)?;
         return get_package_metadata_cached(
@@ -8053,15 +8052,13 @@ fn encoded_scoped_version_parts(decoded_scope: &str) -> Option<(&str, &str)> {
 /// `/:repo_key/:package/:version` with decoded `package == "@scope"` and
 /// `version == "pkg"`. Returns `Some("@scope/pkg")` for that shape and `None`
 /// for unscoped packages, empty scopes, or already-split `@scope%2fpkg/{version}`.
-fn encoded_at_scoped_package_name(
-    decoded_package: &str,
-    decoded_version: &str,
-) -> Option<String> {
+fn encoded_at_scoped_package_name(decoded_package: &str, decoded_version: &str) -> Option<String> {
     let scope = decoded_package.strip_prefix('@')?;
     if scope.is_empty() || scope.contains('/') {
         return None;
     }
-    Some(build_scoped_package_name(scope, decoded_version))
+    let decoded_version = normalize_package_name(decoded_version);
+    Some(build_scoped_package_name(scope, &decoded_version))
 }
 
 /// Build a scoped package name from scope and package.
