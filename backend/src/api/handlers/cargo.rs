@@ -320,6 +320,30 @@ struct CargoIndexFile {
     budget: IndexBudget,
 }
 
+impl CargoIndexFile {
+    /// The decoded document and the hold that covers it. The read cut its
+    /// reservation to the coded length, so a body stored coded that decodes
+    /// past the default ceiling tops it up. The bytes are resident already,
+    /// so the top-up never waits.
+    #[allow(clippy::result_large_err)]
+    fn decode(self) -> Result<(Bytes, IndexBudget), Response> {
+        let Self { body, mut budget } = self;
+        let decoded = decode_cargo_index_body(&body.content, body.content_encoding.as_deref())?;
+        let held = if budget.permit.is_some() {
+            body.content.len()
+        } else {
+            0
+        };
+        if decoded.len() > proxy_helpers::DEFAULT_METADATA_MAX_BYTES && decoded.len() > held {
+            budget.absorb(IndexBudget {
+                permit: index_budget().try_reserve(decoded.len() - held),
+                over_default_cap: true,
+            });
+        }
+        Ok((decoded, budget))
+    }
+}
+
 /// Fetch the sparse-index file at `index_path` through the proxy cache, for
 /// every arm that buffers one: the Remote and Virtual index, the age gate and
 /// the download checksum lookup (#6621).
@@ -917,8 +941,10 @@ fn decode_cargo_index_body(
     content: &Bytes,
     content_encoding: Option<&str>,
 ) -> Result<Bytes, Response> {
-    use crate::util::content_coding::{strip_content_coding, Decoded};
-    match strip_content_coding(content, content_encoding) {
+    use crate::util::content_coding::{strip_content_coding_to, Decoded};
+    let max = crate::util::bounded_archive::max_ingest_decompressed_bytes()
+        .min(CARGO_INDEX_MAX_BYTES as u64);
+    match strip_content_coding_to(content, content_encoding, max) {
         Ok(Decoded::Bytes(std::borrow::Cow::Borrowed(_))) => Ok(content.clone()),
         Ok(Decoded::Bytes(std::borrow::Cow::Owned(decoded))) => Ok(Bytes::from(decoded)),
         Ok(Decoded::Unsupported) => Err((
@@ -982,18 +1008,16 @@ async fn gated_remote_index_response(
     state: &SharedState,
     params: &crate::services::age_gate_service::AgeGateRepoParams,
     name_lower: &str,
-    content: &Bytes,
-    content_encoding: Option<&str>,
-    content_type: Option<String>,
-    budget_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    file: CargoIndexFile,
 ) -> Result<Response, Response> {
-    let decoded = decode_cargo_index_body(content, content_encoding)?;
+    let content_type = file.body.content_type.clone();
+    let (decoded, budget) = file.decode()?;
     let filtered = filter_cargo_index_for_age_gate(state, params, name_lower, &decoded).await?;
     Ok(index_response_budgeted(
         filtered,
         content_type,
         None,
-        budget_permit,
+        budget.permit,
     ))
 }
 
@@ -1116,15 +1140,7 @@ async fn resolve_gated_index_entry(
         return Err(unavailable());
     };
     let index_path = cargo_sparse_index_path_upstream(name_lower);
-    let CargoIndexFile {
-        body:
-            proxy_helpers::CachedBody {
-                content,
-                content_encoding,
-                ..
-            },
-        budget: _budget,
-    } = fetch_cargo_index_file(proxy, repo_id, repo_key, base_url, &index_path, true)
+    let file = fetch_cargo_index_file(proxy, repo_id, repo_key, base_url, &index_path, true)
         .await
         .map_err(|e| {
             // An upstream 404 is a definitive negative and is forwarded as such.
@@ -1136,7 +1152,7 @@ async fn resolve_gated_index_entry(
                 unavailable()
             }
         })?;
-    let decoded = decode_cargo_index_body(&content, content_encoding.as_deref())?;
+    let (decoded, _budget) = file.decode()?;
     index_entry_facts_for_version(&decoded, version).ok_or_else(|| {
         AppError::NotFound(format!(
             "Crate version {}@{} is not present in the upstream sparse index",
@@ -1336,15 +1352,7 @@ async fn gated_member_index_contribution(
     let Some(proxy) = state.proxy_service.as_ref() else {
         return Ok(None);
     };
-    let CargoIndexFile {
-        body:
-            proxy_helpers::CachedBody {
-                content,
-                content_encoding,
-                ..
-            },
-        budget,
-    } = match fetch_cargo_index_file(
+    let file = match fetch_cargo_index_file(
         proxy,
         member.id,
         &member.key,
@@ -1360,7 +1368,7 @@ async fn gated_member_index_contribution(
             return Ok(None);
         }
     };
-    let Ok(decoded) = decode_cargo_index_body(&content, content_encoding.as_deref()) else {
+    let Ok((decoded, budget)) = file.decode() else {
         tracing::warn!(
             member_key = %member.key,
             crate_name = %name_lower,
@@ -3376,6 +3384,15 @@ async fn try_remote_index(
     // #3149: the encoding-preserving variant. `proxy_fetch_capped`
     // structurally discards the upstream `Content-Encoding`, so the coded
     // bytes were re-served (and cached) advertised as plain JSON.
+    let file =
+        match fetch_cargo_index_file(proxy, repo.id, repo_key, base_url, &index_path, true).await {
+            Ok(fetched) => fetched,
+            Err(e) => return Some(Err(e)),
+        };
+
+    if let Some(params) = age_gate {
+        return Some(gated_remote_index_response(state, params, name_lower, file).await);
+    }
     let CargoIndexFile {
         body:
             proxy_helpers::CachedBody {
@@ -3385,25 +3402,7 @@ async fn try_remote_index(
                 ..
             },
         budget,
-    } = match fetch_cargo_index_file(proxy, repo.id, repo_key, base_url, &index_path, true).await {
-        Ok(fetched) => fetched,
-        Err(e) => return Some(Err(e)),
-    };
-
-    if let Some(params) = age_gate {
-        return Some(
-            gated_remote_index_response(
-                state,
-                params,
-                name_lower,
-                &content,
-                content_encoding.as_deref(),
-                content_type,
-                budget.permit,
-            )
-            .await,
-        );
-    }
+    } = file;
 
     // Only memoize UNCODED bytes. The in-process `index_cache` stores bare
     // bytes with no room for a coding, and its fast path serves them as
@@ -3618,19 +3617,10 @@ async fn try_virtual_index(
                 if let Err(ref e) = fetched {
                     member_unavailable |= proxy_helpers::is_member_unavailable_response(e);
                 }
-                if let Ok(CargoIndexFile {
-                    body:
-                        proxy_helpers::CachedBody {
-                            content,
-                            content_encoding,
-                            ..
-                        },
-                    budget,
-                }) = fetched
-                {
-                    merged_budget.absorb(budget);
-                    match decode_cargo_index_body(&content, content_encoding.as_deref()) {
-                        Ok(decoded) => {
+                if let Ok(file) = fetched {
+                    match file.decode() {
+                        Ok((decoded, budget)) => {
+                            merged_budget.absorb(budget);
                             merge_index_lines(&decoded, &mut aggregated, &mut seen_versions);
                         }
                         Err(_) => {
@@ -4608,8 +4598,10 @@ mod tests {
         // mismatching case must still not have committed when the budget
         // expires, which is what makes the negative assertion meaningful rather
         // than a race the test happens to win.
+        // Exact length, so the cached index file (over 8 MiB when padded)
+        // cannot end the wait before the `.crate` entry commits.
         for _ in 0..400 {
-            if tdh::committed_cache_entry_exists(dir.path(), body.len() as u64) {
+            if tdh::committed_cache_entry_of_len(dir.path(), body.len() as u64) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -8131,6 +8123,25 @@ mod age_gate_tests {
             .expect("a blocked version must have left a review row")
         }
 
+        /// Write every cache entry already a minute past its expiry, inside
+        /// an hour of stale-if-error grace (#6621).
+        async fn cache_entries_expired_within_grace(&self) {
+            for (key, value) in [
+                ("cache_ttl_secs", "-60"),
+                ("stale_if_error_grace_secs", "3600"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)",
+                )
+                .bind(self.fx.repo_id)
+                .bind(key)
+                .bind(value)
+                .execute(&self.fx.pool)
+                .await
+                .expect("set cache config");
+            }
+        }
+
         /// Drops the `MockServer` too, which is what verifies every `.expect(n)`.
         async fn teardown(self) {
             self.fx.teardown().await;
@@ -9674,9 +9685,12 @@ mod age_gate_tests {
 
     /// #6621: a Remote sparse-index file over the default 8 MiB metadata cap
     /// (`swc_core` is over 16 MB) is served whole, on the cold fetch and from
-    /// the proxy cache. Main answered 502.
+    /// the proxy cache. Main answered 502. The response holds a reservation
+    /// for the file until its body is read, and the file stays out of the
+    /// in-process index cache.
     #[tokio::test]
     async fn test_remote_index_over_the_default_metadata_cap_is_served_6621() {
+        use tower::ServiceExt;
         let name = "long-history-crate";
         let doc = index_over_default_cap(name, 0, &"7".repeat(64));
         let Some(remote) = setup(
@@ -9690,8 +9704,41 @@ mod age_gate_tests {
             return;
         };
 
+        let budget: &'static proxy_helpers::ProxyMetadataBudget = Box::leak(Box::new(
+            proxy_helpers::ProxyMetadataBudget::new(2 * CARGO_INDEX_MAX_BYTES),
+        ));
         for request in ["cold", "cached"] {
-            let (status, served, headers) = remote.get(remote.index_uri(name)).await;
+            let response = TEST_INDEX_BUDGET
+                .scope(
+                    budget,
+                    tdh::router_anon(mounted_router(), remote.state.clone())
+                        .oneshot(tdh::get(remote.index_uri(name))),
+                )
+                .await
+                .expect("oneshot");
+            assert!(
+                budget.total_bytes() - budget.available_bytes() >= doc.len(),
+                "{request} request: the unread body holds a reservation for the file"
+            );
+            let status = response.status();
+            let headers = response.headers().clone();
+            let served = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+                .await
+                .expect("body");
+            assert_eq!(
+                budget.available_bytes(),
+                budget.total_bytes(),
+                "{request} request: the reservation is given back once the body is read"
+            );
+            assert!(
+                index_cache_get(
+                    &remote.state.index_cache,
+                    &index_cache_key(remote.fx.repo_id, name)
+                )
+                .await
+                .is_none(),
+                "{request} request: a file over the default cap is not memoized"
+            );
             assert_eq!(
                 status,
                 StatusCode::OK,
@@ -9711,6 +9758,71 @@ mod age_gate_tests {
         }
 
         remote.teardown().await;
+    }
+
+    /// #6621: an expired index entry is reread at the large ceiling when
+    /// upstream now answers with a different file over the default cap. The
+    /// refill at 8 MiB used to fall back to the stale copy, which hid new
+    /// releases and yanks for the whole stale-if-error grace. Covers a file
+    /// that was over the cap already and one that grew past it.
+    #[tokio::test]
+    async fn test_remote_index_rereads_an_expired_entry_over_the_default_cap_6621() {
+        let cksum = "7".repeat(64);
+        for case in ["large", "grown"] {
+            let name = format!("expired-{case}");
+            let before = if case == "large" {
+                index_over_default_cap(&name, 0, &cksum)
+            } else {
+                format!("{}\n", index_line(&name, "0.1.0", &cksum, None))
+            };
+            let Some(remote) = setup(
+                &name,
+                ResponseTemplate::new(200).set_body_string(before.clone()),
+                false,
+                true,
+            )
+            .await
+            else {
+                return;
+            };
+            remote.cache_entries_expired_within_grace().await;
+            let (status, served, _) = remote.get(remote.index_uri(&name)).await;
+            assert_eq!(status, StatusCode::OK, "{case}: first read");
+            assert!(served == before.as_bytes(), "{case}: first read");
+
+            let after = index_over_default_cap(&name, 1, &cksum);
+            // The small file sits in the in-process index cache too, whose
+            // own TTL is not under test here.
+            remote.state.index_cache.write().await.clear();
+            remote.server.reset().await;
+            Mock::given(wm_method("GET"))
+                .and(wm_path(format!(
+                    "/{}",
+                    cargo_sparse_index_path_upstream(&name)
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_string(after.clone()))
+                .mount(&remote.server)
+                .await;
+
+            let (status, served, _) = remote.get(remote.index_uri(&name)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{case}: got {}",
+                String::from_utf8_lossy(&served[..served.len().min(200)])
+            );
+            assert_eq!(
+                served.len(),
+                after.len(),
+                "{case}: the changed file is served"
+            );
+            assert!(
+                served == after.as_bytes(),
+                "{case}: the changed file is served"
+            );
+
+            remote.teardown().await;
+        }
     }
 
     /// #6621: the age gate reads an index file over the default cap too, for
@@ -9868,7 +9980,15 @@ mod age_gate_tests {
             "got {}",
             String::from_utf8_lossy(&served[..served.len().min(200)])
         );
-        assert!(String::from_utf8_lossy(&served).contains("\"vers\":\"0.1.0\""));
+        let text = String::from_utf8_lossy(&served);
+        assert!(
+            text.contains("\"vers\":\"0.1.0\""),
+            "the first member is merged"
+        );
+        assert!(
+            !text.contains("\"vers\":\"1.0.0\""),
+            "the second member did not fit the budget and contributes nothing"
+        );
         assert_eq!(
             budget.available_bytes(),
             budget.total_bytes(),
@@ -9876,6 +9996,111 @@ mod age_gate_tests {
         );
 
         rig.teardown().await;
+    }
+
+    /// #6621: when the first large member contributes no lines (its gate
+    /// withholds every release) and the second does not fit the budget, the
+    /// Virtual answers the retryable 503, not a 404 or an empty index.
+    #[tokio::test]
+    async fn test_virtual_index_answers_503_when_no_large_member_fits_6621() {
+        let name = "long-history-all-held";
+        let cksum = "7".repeat(64);
+        let Some(mut rig) = VirtualRig::new(true).await else {
+            return;
+        };
+        let gated = rig.add_remote(1, true, true).await;
+        let young = pubtime_days_ago(0);
+        let mut held = String::new();
+        let mut patch = 0;
+        while held.len() <= proxy_helpers::DEFAULT_METADATA_MAX_BYTES + 64 * 1024 {
+            held.push_str(&index_line(
+                name,
+                &format!("9.9.{patch}"),
+                &cksum,
+                Some(&young),
+            ));
+            held.push('\n');
+            patch += 1;
+        }
+        rig.mount_index(
+            gated,
+            name,
+            ResponseTemplate::new(200).set_body_string(held),
+        )
+        .await;
+        let ungated = rig.add_remote(2, false, true).await;
+        rig.mount_index(
+            ungated,
+            name,
+            ResponseTemplate::new(200).set_body_string(index_over_default_cap(name, 1, &cksum)),
+        )
+        .await;
+
+        let budget: &'static proxy_helpers::ProxyMetadataBudget = Box::leak(Box::new(
+            proxy_helpers::ProxyMetadataBudget::new(CARGO_INDEX_MAX_BYTES),
+        ));
+        let (status, _, headers) = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            TEST_INDEX_BUDGET.scope(budget, rig.get(rig.index_uri(name))),
+        )
+        .await
+        .expect("the merge finishes instead of waiting on its own reservation");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            headers.get("retry-after").is_some(),
+            "503 without Retry-After"
+        );
+        assert_eq!(budget.available_bytes(), budget.total_bytes());
+
+        rig.teardown().await;
+    }
+
+    /// #6621: a gated index stored gzip-coded under the default cap that
+    /// decodes past it holds a reservation for the decoded document, not only
+    /// for the coded bytes the read buffered.
+    #[tokio::test]
+    async fn test_gated_remote_index_reserves_for_the_decoded_document_6621() {
+        use tower::ServiceExt;
+        let name = "long-history-coded";
+        let doc = index_over_default_cap(name, 0, &"7".repeat(64));
+        let coded = tdh::code_bytes("gzip", doc.as_bytes());
+        assert!(coded.len() < proxy_helpers::DEFAULT_METADATA_MAX_BYTES);
+        let Some(gated) = setup(
+            name,
+            ResponseTemplate::new(200)
+                .set_body_bytes(coded)
+                .append_header("content-encoding", "gzip"),
+            true,
+            true,
+        )
+        .await
+        else {
+            return;
+        };
+
+        let budget: &'static proxy_helpers::ProxyMetadataBudget = Box::leak(Box::new(
+            proxy_helpers::ProxyMetadataBudget::new(2 * CARGO_INDEX_MAX_BYTES),
+        ));
+        let response = TEST_INDEX_BUDGET
+            .scope(
+                budget,
+                tdh::router_anon(mounted_router(), gated.state.clone())
+                    .oneshot(tdh::get(gated.index_uri(name))),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            budget.total_bytes() - budget.available_bytes() >= doc.len(),
+            "the unread body holds a reservation for the decoded document"
+        );
+        let served = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("body");
+        assert!(String::from_utf8_lossy(&served).contains("\"vers\":\"0.1.0\""));
+        assert_eq!(budget.available_bytes(), budget.total_bytes());
+
+        gated.teardown().await;
     }
 
     /// #3937: an UNGATED member whose index body arrives (or is stored)
