@@ -1,0 +1,57 @@
+-- The fix. If the versions are first put in the order of their text, then whatever is
+-- done next, such as sorting by an order with cycles and taking the last, can't
+-- depend on the order in which the versions came.
+
+from std.Bool use Bool, cond, false, true
+from std.List use List, Permᴰ, [], ◌∷◌
+use std.List.Permᴰ
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- The text order: total, and only equal texts tie.
+pub record IsTextOrder {A : Type 0} (le : A → A → Bool) : Type 0 where
+  pub total : (x y : A) → le x y ≡ false → le y x ≡ true
+  pub antisymm : (x y : A) → le x y ≡ true → le y x ≡ true → x ≡ y
+  pub trans : (x y z : A) → le x y ≡ true → le y z ≡ true → le x z ≡ true
+
+mod _ {A : Type 0} (le : A → A → Bool) where
+  abbrev pub insert : A → List A → List A
+  insert x [] = [ x ]
+  insert x (y ∷ ys) = cond (le x y) (x ∷ y ∷ ys) (y ∷ insert x ys)
+
+  abbrev pub sort : List A → List A
+  sort [] = []
+  sort (x ∷ xs) = insert x (sort xs)
+
+  pub insert-insert : IsTextOrder le → (x y : A) (l : List A) → insert x (insert y l) ≡ insert y (insert x l)
+  insert-insert laws x y [] = grind (laws.total x y, laws.total y x, laws.antisymm x y)
+  insert-insert laws x y (z ∷ l) =
+      grind (laws.total x y, laws.total y x, laws.antisymm x y, laws.trans x y z, laws.trans y x z,
+          insert-insert laws x y l)
+
+  -- The same versions in any order sort to the same list,
+  pub sort-same : IsTextOrder le → {xs ys : List A} → Permᴰ xs ys → sort xs ≡ sort ys
+  sort-same laws Permᴰ.nil = refl
+  sort-same laws (Permᴰ.cons e d) = rw (e, sort-same laws d) refl
+  sort-same laws (Permᴰ.swap {a' = a'} {b' = b'} {l = l} e₁ e₂) =
+      rw (e₁, e₂) (insert-insert laws b' a' (sort l))
+  sort-same laws (Permᴰ.trans d₁ d₂) = sort-same laws d₁ ∙ sort-same laws d₂
+
+  -- so whatever is computed from that list is the same: Maven's sort, and its last item.
+  pub latest-same : IsTextOrder le → {B : Type 0} (latest : List A → B) {xs ys : List A}
+      → Permᴰ xs ys
+      → latest (sort xs) ≡ latest (sort ys)
+  latest-same laws latest d = ap latest (sort-same laws d)
+
+  -- Sorting by insertion loses and invents nothing. This asks nothing of `le`, so it
+  -- holds of Maven's order too, cycles and all.
+  pub insert-keeps : (x : A) (l : List A) → Permᴰ (insert x l) (x ∷ l)
+  insert-keeps x [] = Permᴰ.refl [ x ]
+  insert-keeps x (y ∷ ys) = go (le x y) (insert-keeps x ys)
+    where
+      go : (b : Bool) → Permᴰ (insert x ys) (x ∷ ys) → Permᴰ (cond b (x ∷ y ∷ ys) (y ∷ insert x ys)) (x ∷ y ∷ ys)
+      go true _ = Permᴰ.refl (x ∷ y ∷ ys)
+      go false rest = Permᴰ.trans (Permᴰ.cons refl rest) (Permᴰ.swap refl refl)
+
+  pub sort-keeps : (l : List A) → Permᴰ (sort l) l
+  sort-keeps [] = Permᴰ.nil
+  sort-keeps (x ∷ xs) = Permᴰ.trans (insert-keeps x (sort xs)) (Permᴰ.cons refl (sort-keeps xs))

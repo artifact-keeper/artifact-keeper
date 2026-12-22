@@ -9006,6 +9006,61 @@ mod tests {
         fx.teardown().await;
     }
 
+    /// The generated `maven-metadata.xml` must not depend on the order Postgres
+    /// returns the version rows in, which changes with the query plan: a sort
+    /// returns them in text order, a hash aggregate in hash order. The pairs
+    /// below are equal to Maven, so the row order used to pick `<latest>`,
+    /// `<release>` and the `<versions>` order (#7429).
+    #[tokio::test]
+    async fn test_generated_metadata_ignores_the_row_order_of_the_query_plan() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let ga = "com/example/roworder/widget";
+        for major in 1..=6 {
+            for ver in [format!("{major}.0"), format!("{major}.0.0")] {
+                let path = format!("/{}/{ga}/{ver}/widget-{ver}.jar", fx.repo_key);
+                let body = bytes::Bytes::from(format!("jar-bytes-{ver}"));
+                let router = fx.router_with_auth(super::router());
+                let (status, _) = tdh::send(router, tdh::put(path, body)).await;
+                assert_eq!(status, StatusCode::CREATED);
+            }
+        }
+
+        let mut bodies = Vec::new();
+        for disabled_plan in ["enable_hashagg", "enable_sort"] {
+            let options = (*fx.pool.connect_options())
+                .clone()
+                .options([(disabled_plan, "off")]);
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(options)
+                .await
+                .expect("connect with a planner setting");
+            let state = tdh::build_state(pool.clone(), fx.storage_dir.to_str().unwrap());
+            let auth = tdh::make_auth(fx.user_id, &fx.username);
+            let router = tdh::router_with_auth(super::router(), state, auth);
+            super::invalidate_maven_metadata_cache(fx.repo_id, "com.example.roworder", "widget")
+                .await;
+            let uri = format!("/{}/{ga}/maven-metadata.xml", fx.repo_key);
+            let (status, body) = tdh::send(router, tdh::get(uri)).await;
+            assert_eq!(status, StatusCode::OK);
+            bodies.push(String::from_utf8_lossy(&body).into_owned());
+            pool.close().await;
+        }
+        fx.teardown().await;
+
+        assert!(
+            bodies[0].contains("<latest>6.0.0</latest>"),
+            "{}",
+            bodies[0]
+        );
+        assert_eq!(bodies[0], bodies[1], "the query plan changed the metadata");
+    }
+
     /// Maven uploads must keep a physical artifact row for every uploaded
     /// asset path. The package catalog groups them into one package, but the
     /// `artifacts` table is the canonical ledger used by exact-path APIs,

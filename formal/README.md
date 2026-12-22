@@ -13,6 +13,10 @@ requests interleave (claims and leases, sync queues, delete ordering) are
 modelled in TLA+ instead, under [`tla/`](tla/README.md), and checked with
 `tla/check.sh`.
 
+The Maven version sort has two proofs of its own: a [Kani](https://model-checking.github.io/kani/)
+one about the real Rust, under `kani/maven-order/`, and an experimental one
+about a model, for lists of any length, under [`rattle/`](rattle/README.md).
+
 ## Layout
 
 ```
@@ -22,6 +26,8 @@ formal/
   ArtifactKeeper.lean         root: imports every model
   ArtifactKeeper/<Area>/<Rule>.lean
   tla/                        TLA+ models of concurrent protocols (TLC)
+  kani/maven-order/           Kani proofs of the Rust that ships
+  rattle/                     Experimental: proofs in Rattle's proof language
 ```
 
 `<Area>` follows the backend's own grouping (`Scan`, `Auth`, `Storage`, ...).
