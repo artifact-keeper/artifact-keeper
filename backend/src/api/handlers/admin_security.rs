@@ -391,7 +391,7 @@ const PROXY_COVERAGE_NOT_APPLICABLE: &str = "not_applicable";
 /// `summary` above is computed over `scan_findings` joined to `artifacts` and
 /// `download_statistics` — all three artifact-keyed. Proxy-cached bytes have no
 /// `artifacts` row by design, and their downloads land in
-/// `proxy_download_statistics` keyed by `proxy_cache_id`, so the hosted numbers
+/// `proxy_download_statistics` keyed by `(repository_id, path)`, so the hosted numbers
 /// were not merely incomplete for proxy content: they were structurally
 /// incapable of being non-zero for it. A confident zero to a security question
 /// is worse than an error, so this block exists even when it is all zeros — an
@@ -513,7 +513,9 @@ async fn proxy_blast_radius(
     // row, so they survive the eviction or purge of the cache entry they were
     // served from (a remediation purge is exactly when this report is read).
     // Rows recorded before that column existed carry no digest and are still
-    // reached through their live catalog row, as before.
+    // reached through the live catalog row of the path they were served at
+    // (#6648: not through `proxy_cache_id`, whose row may have been a
+    // placeholder since removed).
     //
     // Exposure (digests, repositories) is everything that holds or held an
     // affected digest: still cached, or pulled at some point. It is computed
@@ -526,7 +528,7 @@ async fn proxy_blast_radius(
     builder.push_bind(cve_id.as_str());
     builder.push(
         "), cached AS ( \
-             SELECT pca.id, pca.repository_id, pca.checksum_sha256 \
+             SELECT pca.repository_id, pca.path, pca.checksum_sha256 \
                FROM proxy_cache_artifacts pca \
                JOIN pf ON pca.checksum_sha256 = pf.checksum_sha256 \
          ), pulls AS ( \
@@ -537,7 +539,7 @@ async fn proxy_blast_radius(
              UNION ALL \
              SELECT pd.id, pd.user_id, pd.repository_id, c.checksum_sha256, pd.downloaded_at \
                FROM proxy_download_statistics pd \
-               JOIN cached c ON pd.proxy_cache_id = c.id \
+               JOIN cached c ON c.repository_id = pd.repository_id AND c.path = pd.path \
               WHERE pd.checksum_sha256 IS NULL \
          ), windowed AS (SELECT * FROM pulls WHERE TRUE",
     );
@@ -1893,6 +1895,62 @@ mod tests {
             resp.proxy_exposure.affected_repo_count, 1,
             "the repository that served the digest is still exposed"
         );
+    }
+
+    /// #6648: a pull recorded with no digest of its own, linked to the
+    /// placeholder of a fill that never committed (removed since), is
+    /// attributed through the catalog row of the path it was served at once
+    /// a later fill cached the affected digest there. On main the report
+    /// joined `proxy_cache_id` and lost it.
+    #[tokio::test]
+    async fn test_blast_radius_attributes_a_pull_whose_placeholder_was_removed_6648() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-6648-{}", &Uuid::new_v4().to_string()[..8]);
+        let digest = format!("{:0>64}", Uuid::new_v4().simple());
+        let (repo, _key, dir) = tdh::create_repo(&pool, "remote", "pypi").await;
+        let cache_id = seed_proxy_cache_row(&pool, repo, &digest).await;
+        crate::services::proxy_scan_service::ProxyScanService::new(pool.clone())
+            .record_findings(
+                &digest,
+                "grype",
+                &[crate::models::security::ProxyFinding {
+                    cve_id: cve.clone(),
+                    severity: "high".to_string(),
+                    package_name: Some("werkzeug".to_string()),
+                    package_version: Some("0.15.0".to_string()),
+                    fixed_version: None,
+                    title: None,
+                }],
+            )
+            .await
+            .expect("record proxy finding");
+        sqlx::query(
+            "INSERT INTO proxy_download_statistics (proxy_cache_id, repository_id, path) \
+             SELECT $1, repository_id, path FROM proxy_cache_artifacts WHERE id = $2",
+        )
+        .bind(Uuid::new_v4())
+        .bind(cache_id)
+        .execute(&pool)
+        .await
+        .expect("seed a pull of the removed placeholder");
+
+        let resp = blast_radius_core(
+            &pool,
+            BlastRadiusTarget::Cve(cve.clone()),
+            &BlastRadiusQuery::default(),
+        )
+        .await
+        .expect("cve blast radius");
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(resp.proxy_exposure.download_count, 1);
+        assert!(resp.proxy_exposure.anonymous_download_present);
     }
 
     /// The bug #3397 names, reproduced and then fixed.

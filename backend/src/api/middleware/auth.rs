@@ -3265,12 +3265,7 @@ pub(crate) fn is_non_mutating_format_post(path: &str) -> bool {
     let mut segments = trimmed.split('/');
     match segments.next() {
         // /lfs/<repo_key>/objects/batch
-        Some("lfs") => {
-            matches!(segments.next(), Some(k) if !k.is_empty())
-                && segments.next() == Some("objects")
-                && segments.next() == Some("batch")
-                && segments.next().is_none()
-        }
+        Some("lfs") => is_lfs_batch_tail(segments),
         // /conan/<repo_key>/v2/users/authenticate
         Some("conan") => {
             matches!(segments.next(), Some(k) if !k.is_empty())
@@ -3298,6 +3293,16 @@ pub(crate) fn is_non_mutating_format_post(path: &str) -> bool {
     }
 }
 
+/// `<repo_key>/objects/batch`, the remaining segments of the git-lfs batch
+/// path after the leading `lfs`. Exact match only: no empty key, nothing deeper
+/// and no trailing slash, matching the one route in `handlers::gitlfs`.
+fn is_lfs_batch_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool {
+    matches!(segments.next(), Some(k) if !k.is_empty())
+        && segments.next() == Some("objects")
+        && segments.next() == Some("batch")
+        && segments.next().is_none()
+}
+
 /// `<repo_key>/<Service>/<Method>` naming a read-only BSR RPC — the remaining
 /// segments of a Connect path after the leading `proto`. Connect sends every
 /// RPC as a `POST`, reads included, so the method cannot tell `buf dep update`
@@ -3321,6 +3326,36 @@ fn is_mcp_validate_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool
     matches!(segments.next(), Some(k) if !k.is_empty())
         && matches!(segments.next(), Some("v0" | "v0.1"))
         && segments.next() == Some("validate")
+        && segments.next().is_none()
+}
+
+/// `<repo_key>/pypi` or `<repo_key>/pypi/` — the remaining segments of the
+/// PyPI XML-RPC path after the leading `pypi` (#3783). Exactly one optional
+/// trailing empty segment is accepted, because `xmlrpc.client.ServerProxy`
+/// posts to the configured `base_url` verbatim and operators write it both
+/// ways; anything deeper (`/pypi/<repo_key>/pypi/<project>/json` is a GET
+/// route) is not this endpoint.
+fn is_pypi_xmlrpc_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool {
+    matches!(segments.next(), Some(k) if !k.is_empty())
+        && segments.next() == Some("pypi")
+        && matches!(segments.next(), None | Some(""))
+        && segments.next().is_none()
+}
+
+/// `<repo_key>/-/npm/v1/security/advisories/bulk` or
+/// `<repo_key>/-/npm/v1/security/audits/quick` — the remaining segments of an
+/// npm audit path after the leading `npm` (#4317). Exact match only: nothing
+/// deeper and no trailing slash, matching the two routes in `handlers::npm`.
+fn is_npm_audit_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool {
+    matches!(segments.next(), Some(k) if !k.is_empty())
+        && segments.next() == Some("-")
+        && segments.next() == Some("npm")
+        && segments.next() == Some("v1")
+        && segments.next() == Some("security")
+        && matches!(
+            (segments.next(), segments.next()),
+            (Some("advisories"), Some("bulk")) | (Some("audits"), Some("quick"))
+        )
         && segments.next().is_none()
 }
 
@@ -3362,46 +3397,23 @@ fn is_mcp_validate_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool
 ///   The handlers only read; every BSR write keeps its 401 here and its
 ///   `write:artifacts` check in the handler.
 ///
-/// git-lfs `objects/batch` and conan `users/authenticate` are deliberately NOT
-/// here. `batch` is an upload *and* download negotiation whose upload arm mints
-/// object hrefs, and `authenticate` is a credential exchange that requires a
-/// credential to be useful; both keep the `#508` contract of answering 401 to an
-/// anonymous caller. Widening that is a separate decision from shipping a
-/// gallery, and would need its own tests.
-/// `<repo_key>/pypi` or `<repo_key>/pypi/` — the remaining segments of the
-/// PyPI XML-RPC path after the leading `pypi` (#3783). Exactly one optional
-/// trailing empty segment is accepted, because `xmlrpc.client.ServerProxy`
-/// posts to the configured `base_url` verbatim and operators write it both
-/// ways; anything deeper (`/pypi/<repo_key>/pypi/<project>/json` is a GET
-/// route) is not this endpoint.
-fn is_pypi_xmlrpc_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool {
-    matches!(segments.next(), Some(k) if !k.is_empty())
-        && segments.next() == Some("pypi")
-        && matches!(segments.next(), None | Some(""))
-        && segments.next().is_none()
-}
-
-/// `<repo_key>/-/npm/v1/security/advisories/bulk` or
-/// `<repo_key>/-/npm/v1/security/audits/quick` — the remaining segments of an
-/// npm audit path after the leading `npm` (#4317). Exact match only: nothing
-/// deeper and no trailing slash, matching the two routes in `handlers::npm`.
-fn is_npm_audit_tail<'a>(mut segments: impl Iterator<Item = &'a str>) -> bool {
-    matches!(segments.next(), Some(k) if !k.is_empty())
-        && segments.next() == Some("-")
-        && segments.next() == Some("npm")
-        && segments.next() == Some("v1")
-        && segments.next() == Some("security")
-        && matches!(
-            (segments.next(), segments.next()),
-            (Some("advisories"), Some("bulk")) | (Some("audits"), Some("quick"))
-        )
-        && segments.next().is_none()
-}
-
+/// * **git-lfs batch**: `POST /lfs/<repo_key>/objects/batch` (#6757). `git
+///   lfs pull` and `git clone` negotiate every object download here before the
+///   anonymous object `GET`, so a public LFS repository could not be pulled
+///   without a credential. Only the download operation is served anonymously:
+///   the handler answers an `upload` batch 401 without a credential and checks
+///   the repository `write` action (and the token's repository scope) with one,
+///   and the object `PUT` keeps its 401 here.
+///
+/// conan `users/authenticate` is deliberately NOT here: it is a credential
+/// exchange that requires a credential to be useful, so it keeps the `#508`
+/// contract of answering 401 to an anonymous caller.
 fn is_anonymous_readable_format_post(path: &str) -> bool {
     let trimmed = path.strip_prefix('/').unwrap_or(path);
     let mut segments = trimmed.split('/');
     match segments.next() {
+        // /lfs/<repo_key>/objects/batch (#6757)
+        Some("lfs") => is_lfs_batch_tail(segments),
         // /vscode/<repo_key>/gallery/extensionquery
         Some("vscode") => {
             matches!(segments.next(), Some(k) if !k.is_empty())
@@ -4107,12 +4119,12 @@ pub async fn repo_visibility_middleware(
     crate::api::middleware::request_span::record_repository_key(&repo_key);
 
     let visibility = repo.visibility;
-    // The VS Code gallery query is a protocol-mandated POST that is purely a
-    // metadata search, so it must be reachable anonymously on a public repo.
-    // Only that strict subset skips the #508 anonymous-write gate: git-lfs
-    // batch and conan authenticate stay write-gated for anonymous callers
-    // exactly as before, and are exempted only from the *permission* check
-    // further down (`non_mutating_post`).
+    // A few protocol-mandated POSTs only read (the VS Code gallery query, the
+    // git-lfs download batch, ...), so they must be reachable anonymously on a
+    // public repo. Only that strict subset skips the #508 anonymous-write gate:
+    // conan authenticate stays write-gated for anonymous callers and is
+    // exempted only from the *permission* check further down
+    // (`non_mutating_post`).
     let non_mutating_post = is_non_mutating_format_post(&path);
     let anonymous_readable_post =
         request.method() == Method::POST && is_anonymous_readable_format_post(&path);
@@ -4249,15 +4261,16 @@ pub async fn repo_visibility_middleware(
     // (`non_mutating_post`), except that the qualifying subset here is
     // `anonymous_readable_post`, not `non_mutating_post`. That subset
     // (`is_anonymous_readable_format_post`) is defined as the POSTs a PUBLIC
-    // repository must serve to an ANONYMOUS caller — today only the VS Code
-    // gallery query — which is exactly the baseline this bypass restores: those
-    // requests skip the #508 write gate, carry no `auth_ext` when anonymous, and
-    // so were served with no credential while a scoped credential got 403.
-    // git-lfs `objects/batch` and conan `users/authenticate` are NOT in that
-    // subset and stay scope-gated: `batch` is an upload negotiation whose upload
-    // arm mints object hrefs, `authenticate` is a credential exchange, and both
-    // answer 401 to an anonymous caller under #508 — so neither has an anonymous
-    // baseline to have fallen below, and widening them is a separate decision.
+    // repository must serve to an ANONYMOUS caller (the VS Code gallery query,
+    // the git-lfs batch, ...), which is exactly the baseline this bypass
+    // restores: those requests skip the #508 write gate, carry no `auth_ext`
+    // when anonymous, and so were served with no credential while a scoped
+    // credential got 403. An LFS `upload` batch passing here as a read is
+    // refused by the handler, whose `require_repo_action` checks the token's
+    // repository scope too (#6757). conan `users/authenticate` is NOT in that
+    // subset and stays scope-gated: it is a credential exchange that answers
+    // 401 to an anonymous caller under #508, so it has no anonymous baseline to
+    // have fallen below.
     let scope_gate_action = if anonymous_readable_post {
         "read"
     } else {
@@ -4287,10 +4300,11 @@ pub async fn repo_visibility_middleware(
             // denies with this same 404. They stay scope-GATED (the #3648
             // exemption above is not widened); only the shape of a denial
             // that happens either way changes -- and only on a PRIVATE
-            // repository. A method-derived read never reaches this point for a
-            // public repository (the short-circuit above), but the two POSTs
-            // do, and a public repository has no existence to hide: they keep
-            // the 403 there, as `test_3648` pins.
+            // repository. A method-derived read and the git-lfs batch never
+            // reach this point for a public repository (the short-circuit
+            // above), but conan `users/authenticate` does, and a public
+            // repository has no existence to hide: it keeps the 403 there, as
+            // `test_3648` pins.
             //
             // #5458: a WRITE (or delete) outside the token's scope is refused
             // the same way on such a repository. The token cannot read it, so
@@ -11383,19 +11397,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_repo_visibility_public_lfs_batch_no_auth_still_returns_401() {
-        // Regression guard for the #508 anonymous-write contract. The gallery
-        // exemption must be a strict subset of `is_non_mutating_format_post`:
-        // widening `is_write` by that whole predicate would ALSO let an
-        // anonymous caller reach the git-lfs batch negotiation (whose upload
-        // arm mints object hrefs) on any public repository. `batch` is exempt
-        // from the *permission* check only, never from the anonymous 401.
+    async fn test_repo_visibility_public_lfs_batch_no_auth_passes_6757() {
+        // `git lfs pull` negotiates every download through the batch POST
+        // before the anonymous object GET, so a public repository must let an
+        // anonymous caller reach it. The handler refuses an anonymous upload
+        // batch itself (`gitlfs::tests`, through this middleware), and the
+        // object PUT keeps the #508 401.
         let key = "publfs";
         let cached = make_cached_repo(/* is_public */ true);
         let state = make_vis_state(Some((key.to_string(), cached))).await;
-        let req = axum::http::Request::builder()
+        let batch = axum::http::Request::builder()
             .method(Method::POST)
             .uri("/lfs/publfs/objects/batch")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = run_through_visibility(state.clone(), batch).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let put = axum::http::Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/lfs/publfs/objects/{}", "a".repeat(64)))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = run_through_visibility(state, put).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_repo_visibility_private_lfs_batch_no_auth_returns_401_6757() {
+        let key = "privlfs";
+        let cached = make_cached_repo(/* is_public */ false);
+        let state = make_vis_state(Some((key.to_string(), cached))).await;
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/lfs/privlfs/objects/batch")
             .body(axum::body::Body::empty())
             .unwrap();
         let resp = run_through_visibility(state, req).await;
@@ -11445,15 +11479,37 @@ mod tests {
             assert!(!is_anonymous_readable_format_post(path), "{path}");
             assert!(!is_non_mutating_format_post(path), "{path}");
         }
-        // Strict subset: these are non-mutating for the permission check but
-        // NOT anonymously readable.
+        // Positive: the git-lfs batch (#6757), whose upload arm the handler
+        // gates itself.
+        assert!(is_anonymous_readable_format_post(
+            "/lfs/myrepo/objects/batch"
+        ));
+        assert!(is_non_mutating_format_post("/lfs/myrepo/objects/batch"));
+        // The other LFS POSTs and near-miss shapes stay writes.
         for path in [
-            "/lfs/myrepo/objects/batch",
-            "/conan/myrepo/v2/users/authenticate",
+            "/lfs//objects/batch",
+            "/lfs/myrepo/objects/batch/",
+            "/lfs/myrepo/objects/batch/extra",
+            "/lfs/myrepo/objects",
+            "/lfs/myrepo/verify",
+            "/lfs/myrepo/locks",
+            "/lfs/myrepo/locks/verify",
+            "/npm/myrepo/objects/batch",
         ] {
-            assert!(is_non_mutating_format_post(path), "{path}");
             assert!(!is_anonymous_readable_format_post(path), "{path}");
+            assert!(!is_non_mutating_format_post(path), "{path}");
         }
+        assert!(!is_anonymous_readable_format_post(
+            "//lfs/myrepo/objects/batch"
+        ));
+        // Strict subset: non-mutating for the permission check but NOT
+        // anonymously readable.
+        assert!(is_non_mutating_format_post(
+            "/conan/myrepo/v2/users/authenticate"
+        ));
+        assert!(!is_anonymous_readable_format_post(
+            "/conan/myrepo/v2/users/authenticate"
+        ));
         // Neither, for the publish route and near-miss shapes.
         for path in [
             "/vscode/openvsx/api/extensions",
@@ -14349,16 +14405,15 @@ mod tests {
         let vscode = |key: &str| format!("/vscode/{key}/gallery/extensionquery");
         let vscode_anon = probe_uri(&state, Method::POST, vscode(&key_b), None).await;
         let vscode_scoped = probe_uri(&state, Method::POST, vscode(&key_b), Some(&bearer)).await;
-        // The two `is_non_mutating_format_post` routes that are NOT in that
-        // subset stay scope-gated, and are pinned so a later widening of the
+        // #6757: the git-lfs batch joined that subset, so it takes the same
+        // public read baseline. Its upload arm is refused by the handler,
+        // which checks the token's repository scope (`gitlfs::tests`).
+        let lfs = |key: &str| format!("/lfs/{key}/objects/batch");
+        let lfs_anon = probe_uri(&state, Method::POST, lfs(&key_b), None).await;
+        let lfs_scoped = probe_uri(&state, Method::POST, lfs(&key_b), Some(&bearer)).await;
+        // The `is_non_mutating_format_post` route that is NOT in that subset
+        // stays scope-gated, and is pinned so a later widening of the
         // exemption to all of `non_mutating_post` cannot pass silently.
-        let lfs_scoped = probe_uri(
-            &state,
-            Method::POST,
-            format!("/lfs/{key_b}/objects/batch"),
-            Some(&bearer),
-        )
-        .await;
         let conan_scoped = probe_uri(
             &state,
             Method::POST,
@@ -14478,12 +14533,14 @@ mod tests {
              scope stays refused BY THE SCOPE GATE"
         );
         assert_eq!(
-            lfs_scoped,
-            scope_denied(),
-            "#3648: git-lfs `objects/batch` is a `non_mutating_post` but NOT an \
-             `anonymous_readable_post` (it 401s anonymously under #508), so it has no anonymous \
-             baseline to fall below and stays scope-gated. Widening the exemption to all of \
-             `non_mutating_post` would open an upload negotiation across the token's scope"
+            lfs_anon.0,
+            StatusCode::OK,
+            "#6757: an anonymous caller reaches the git-lfs batch on a public repository"
+        );
+        assert_eq!(
+            lfs_scoped, lfs_anon,
+            "#6757: and an out-of-scope token gets the same middleware answer, as for the \
+             gallery search"
         );
         assert_eq!(
             conan_scoped,
@@ -14643,8 +14700,9 @@ mod tests {
 
         // The two `non_mutating_post` routes: POSTs the ACL arm reclassifies as
         // reads (git-lfs `objects/batch` is how an LFS client READS; conan
-        // `users/authenticate` is a credential exchange). They are not in the
-        // #3648 public exemption and stay scope-gated, but the SHAPE of the
+        // `users/authenticate` is a credential exchange). On a PRIVATE
+        // repository neither takes the #3648 public exemption and both stay
+        // scope-gated, but the SHAPE of the
         // denial must be the read one -- `action_for_method(POST)` is "write",
         // so a gate keyed on the method alone kept the 403 here.
         let lfs = |key: &str| format!("/lfs/{key}/objects/batch");

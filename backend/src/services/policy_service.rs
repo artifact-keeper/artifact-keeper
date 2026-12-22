@@ -440,6 +440,16 @@ fn channel_from_purl(purl: &str) -> Option<String> {
     None
 }
 
+/// Whether a conda package's declared license names a license on the
+/// policy's `denied_licenses` (GHSA-2jfp-mc9m-x79q). The declaration is often
+/// an SPDX expression (`GPL-3.0-only AND MIT`), so it is decided operand by
+/// operand, as the SBOM and promotion license policies are, not compared
+/// whole: a denied license is denied wherever it is named.
+fn conda_license_denied(preds: &CondaPolicyPredicates, declared: &str) -> bool {
+    use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+    license_standing(declared, &preds.denied_licenses, &[]) == LicenseStanding::Denied
+}
+
 /// Evaluate one policy's conda predicates against one artifact's facts (#4058).
 ///
 /// Returns one violation per fired predicate, each tagged with the predicate's
@@ -482,8 +492,9 @@ fn evaluate_conda_predicates(
         }
     }
 
-    if let Some(license) = facts.license.as_deref().map(str::to_ascii_lowercase) {
-        if preds.denied_licenses.iter().any(|d| d == &license) {
+    if let Some(declared) = facts.license.as_deref() {
+        if conda_license_denied(preds, declared) {
+            let license = declared.to_ascii_lowercase();
             violations.push(format!(
                 "Policy '{policy_name}' [conda.license]: declared license '{license}' is denied"
             ));
@@ -506,15 +517,23 @@ fn evaluate_conda_predicates(
         ));
     }
     if let Some(threshold) = &preds.max_install_script_severity {
-        let threshold_rank = script_severity_rank(threshold).unwrap_or(0);
-        if let Some(rank) = facts.max_script_finding_rank {
-            if rank >= threshold_rank {
-                violations.push(format!(
-                    "Policy '{policy_name}' [conda.install_scripts]: install-script finding \
-                     severity '{}' meets or exceeds the policy threshold '{threshold}'",
-                    SCRIPT_SEVERITY_NAMES[rank.clamp(0, 3) as usize]
-                ));
+        match script_severity_rank(threshold) {
+            Some(threshold_rank) => {
+                if let Some(rank) = facts.max_script_finding_rank {
+                    if rank >= threshold_rank {
+                        violations.push(format!(
+                            "Policy '{policy_name}' [conda.install_scripts]: install-script \
+                             finding severity '{}' meets or exceeds the policy threshold \
+                             '{threshold}'",
+                            SCRIPT_SEVERITY_NAMES[rank.clamp(0, 3) as usize]
+                        ));
+                    }
+                }
             }
+            None => violations.push(format!(
+                "Policy '{policy_name}' [conda.install_scripts]: the policy's \
+                 max_install_script_severity value is not recognised"
+            )),
         }
     }
 
@@ -536,7 +555,11 @@ fn evaluate_conda_predicates(
                  the policy requires a verified attestation"
             ));
         }
-        _ => {}
+        Some("present" | "verified") | None => {}
+        Some(_) => violations.push(format!(
+            "Policy '{policy_name}' [conda.attestation]: the policy's min_attestation_state \
+             value is not recognised"
+        )),
     }
 
     violations
@@ -572,10 +595,11 @@ fn conda_predicate_passes(
         }
     }
     if !preds.denied_licenses.is_empty() {
-        match facts.license.as_deref().map(str::to_ascii_lowercase) {
-            Some(l) if !preds.denied_licenses.iter().any(|d| d == &l) => {
-                passes.push(pass("conda.license", format!("license '{l}' is allowed")))
-            }
+        match facts.license.as_deref() {
+            Some(l) if !conda_license_denied(preds, l) => passes.push(pass(
+                "conda.license",
+                format!("license '{}' is allowed", l.to_ascii_lowercase()),
+            )),
             Some(_) => {}
             None => passes.push(pass(
                 "conda.license",
@@ -603,11 +627,12 @@ fn conda_predicate_passes(
         ));
     }
     if let Some(threshold) = &preds.max_install_script_severity {
-        let threshold_rank = script_severity_rank(threshold).unwrap_or(0);
-        if facts
-            .max_script_finding_rank
-            .is_none_or(|r| r < threshold_rank)
-        {
+        // An unrecognised threshold is a violation, never a pass.
+        if script_severity_rank(threshold).is_some_and(|threshold_rank| {
+            facts
+                .max_script_finding_rank
+                .is_none_or(|r| r < threshold_rank)
+        }) {
             passes.push(pass(
                 "conda.install_scripts",
                 format!("no install-script finding at or above '{threshold}'"),
@@ -1114,7 +1139,15 @@ impl PolicyService {
                 .fetch_all(&self.db)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
-        let scan_state = crate::services::scan_state::classify_scan_state(&scan_state_rows);
+        // What each scanner last concluded, not its latest row: a rescan that
+        // crashed has not graded a package the scan before it could not grade.
+        let latest_completed =
+            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
+                .await?;
+        let scan_state = crate::services::scan_state::classify_gated_scan_state(
+            &scan_state_rows,
+            &latest_completed,
+        );
 
         // #4994: read only when some applicable policy sets `block_uncataloged`.
         let uncataloged = if policies.iter().any(|p| p.block_uncataloged) {
@@ -1736,6 +1769,7 @@ mod tests {
         // never be blocked by this gate.
         assert!(!block_unscanned_violated(true, ScanState::Completed));
         assert!(!block_unscanned_violated(true, ScanState::NotApplicable));
+        assert!(block_unscanned_violated(true, ScanState::Inconclusive));
     }
 
     #[test]
@@ -2097,6 +2131,559 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert scan_result");
+    }
+
+    /// Migration 483 confined to one repository's scans. The migration walks
+    /// every `scan_results` row and commits as it goes (`-- no-transaction`), so
+    /// it cannot run inside a transaction that is rolled back, and run as it is
+    /// beside other tests it would rewrite and lock their rows. Only the page it
+    /// walks is narrowed here: the update under test is the file's own.
+    fn migration_483_for_repository(repository_id: Uuid) -> String {
+        const MIGRATION: &str =
+            include_str!("../../migrations/483_scan_results_os_package_not_graded.sql");
+        const PAGE: &str = "WHERE id > cursor_id";
+        assert_eq!(
+            MIGRATION.matches(PAGE).count(),
+            1,
+            "migration 483's page query changed"
+        );
+        let scoped = format!("{PAGE} AND repository_id = '{repository_id}'");
+        MIGRATION.replace(PAGE, &scoped)
+    }
+
+    /// Migration 483 on rows from before OS packages were graded: a zero-finding
+    /// unpinned scan of one stops reading as complete, and only that. The package
+    /// stays downloadable under `block_unscanned`, because the gate runs on every
+    /// download and refusing them would take the repository offline at upgrade.
+    #[tokio::test]
+    #[allow(clippy::type_complexity)]
+    async fn test_migration_483_marks_only_ungraded_os_rows_and_refuses_nothing() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        // (format, path, scan type, findings, pin, marked)
+        const CASES: &[(&str, &str, &str, i32, Option<&str>, bool)] = &[
+            (
+                "debian",
+                "pool/main/c/c/c_1-1_amd64.deb",
+                "grype",
+                0,
+                None,
+                true,
+            ),
+            ("rpm", "packages/c-1-1.x86_64.rpm", "grype", 0, None, true),
+            (
+                "alpine",
+                "v3.22/main/x86_64/c-1-r0.apk",
+                "grype",
+                0,
+                None,
+                true,
+            ),
+            ("generic", "files/c_1-1_amd64.deb", "grype", 0, None, true),
+            ("github", "files/c-1-1.x86_64.rpm", "grype", 0, None, true),
+            ("mise", "files/c-1-r0.apk", "grype", 0, None, true),
+            ("aqua", "files/c_1-1_amd64.deb", "grype", 0, None, true),
+            (
+                "debian",
+                "pool/main/c/c/d_1-1_amd64.deb",
+                "grype",
+                3,
+                None,
+                false,
+            ),
+            (
+                "debian",
+                "pool/main/c/c/e_1-1_amd64.deb",
+                "grype",
+                0,
+                Some("debian|e|1-1|debian:12"),
+                false,
+            ),
+            (
+                "debian",
+                "pool/main/c/c/x_1-1_amd64.deb",
+                "external",
+                0,
+                None,
+                false,
+            ),
+            ("debian", "dists/stable/Release", "grype", 0, None, false),
+            ("generic", "files/notes.txt", "grype", 0, None, false),
+            ("npm", "c/-/c-1.0.0.tgz", "grype", 0, None, false),
+            (
+                "maven",
+                "com/example/c/1.0/c-1.0.jar",
+                "grype",
+                0,
+                None,
+                false,
+            ),
+            // Any other format, by extension: a stray package. Not an `.apk`,
+            // which there is nearly always an Android one.
+            (
+                "maven",
+                "com/example/c/1.0/c-1.0.deb",
+                "grype",
+                0,
+                None,
+                true,
+            ),
+            (
+                "maven",
+                "com/example/c/1.0/c-1.0.apk",
+                "grype",
+                0,
+                None,
+                false,
+            ),
+            (
+                "debian",
+                "pool/main/c/c/c-1-r0.apk",
+                "grype",
+                0,
+                None,
+                false,
+            ),
+            ("pypi", "packages/c-1-1.x86_64.rpm", "grype", 0, None, true),
+        ];
+        for (format, path, scan_type, findings, pin, marked) in CASES {
+            let Some(fx) = tdh::Fixture::setup("local", format).await else {
+                return;
+            };
+            sqlx::query(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                            block_on_fail, is_enabled) \
+                 VALUES ($1, $2, 'critical', true, false, true)",
+            )
+            .bind(format!("m483-{}", fx.repo_id))
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("insert policy");
+            let artifact = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                path,
+                path,
+                "c",
+                "1.0.0",
+                "application/octet-stream",
+                bytes::Bytes::from_static(b"payload"),
+                fx.user_id,
+            )
+            .await;
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, scan_type, "completed", 60).await;
+            sqlx::query(
+                "INSERT INTO repo_security_scores (repository_id, score, grade) VALUES ($1, 100, 'A') \
+                 ON CONFLICT (repository_id) DO NOTHING",
+            )
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("seed a score");
+            sqlx::query(
+                "UPDATE scan_results SET findings_count = $2, pin_identity = $3 \
+                 WHERE artifact_id = $1",
+            )
+            .bind(artifact)
+            .bind(findings)
+            .bind(pin)
+            .execute(&fx.pool)
+            .await
+            .expect("shape the row");
+
+            sqlx::raw_sql(sqlx::AssertSqlSafe(migration_483_for_repository(
+                fx.repo_id,
+            )))
+            .execute(&fx.pool)
+            .await
+            .expect("run the migration");
+
+            let (completeness, reason): (String, Option<String>) = sqlx::query_as(
+                "SELECT scan_completeness, scan_completeness_reason FROM scan_results \
+                 WHERE artifact_id = $1",
+            )
+            .bind(artifact)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("read the row");
+            assert_eq!(completeness == "partial", *marked, "{format} {path}");
+            let expected = marked.then_some(if matches!(*format, "debian" | "rpm" | "alpine") {
+                crate::services::scan_state::OS_PACKAGE_NOT_REGRADED_REASON
+            } else {
+                crate::services::scan_state::OS_PACKAGE_IN_GENERIC_REASON
+            });
+            assert_eq!(reason.as_deref(), expected, "{format} {path}");
+            assert_ne!(
+                reason.as_deref(),
+                Some(crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON),
+                "a migrated row must not be refused at upgrade"
+            );
+            // The stored score stays: a missing row would read `unrated`
+            // and refuse the whole repository at upgrade.
+            let score: Option<i32> = sqlx::query_scalar(
+                "SELECT score FROM repo_security_scores WHERE repository_id = $1",
+            )
+            .bind(fx.repo_id)
+            .fetch_optional(&fx.pool)
+            .await
+            .expect("read the score");
+            assert_eq!(score, Some(100), "{format} {path}");
+            let result = PolicyService::new(fx.pool.clone())
+                .evaluate_artifact(artifact, fx.repo_id)
+                .await
+                .expect("evaluate");
+            assert!(
+                result.allowed || *findings > 0,
+                "{format} {path}: {:?}",
+                result.violations
+            );
+            fx.teardown().await;
+        }
+    }
+
+    /// An older row with findings must not be graded again at upgrade.
+    /// `artifact_current_scan_ids` grades the newest complete row and what came
+    /// after it, or every row when none is complete, so turning the newer
+    /// zero-finding row `partial` would count the older findings in the gate
+    /// again, and the upgrade would refuse a package it serves today. That holds
+    /// for an older complete scan and for one that failed after writing its
+    /// findings, whose `findings_count` was never set.
+    #[tokio::test]
+    async fn test_migration_483_does_not_resurrect_older_findings() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'high', true, false, true)",
+        )
+        .bind(format!("m483-old-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert policy");
+        let svc = PolicyService::new(fx.pool.clone());
+        let mut outcomes = Vec::new();
+        for (older_status, counted) in [("completed", 1), ("failed", 0)] {
+            let path = format!("pool/main/c/c/c-{older_status}_1-1_amd64.deb");
+            let artifact = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                &path,
+                &path,
+                "c",
+                "1",
+                "application/octet-stream",
+                bytes::Bytes::from(format!("payload {older_status}")),
+                fx.user_id,
+            )
+            .await;
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, "grype", older_status, 3600).await;
+            let older: Uuid =
+                sqlx::query_scalar("SELECT id FROM scan_results WHERE artifact_id = $1")
+                    .bind(artifact)
+                    .fetch_one(&fx.pool)
+                    .await
+                    .expect("older row");
+            sqlx::query(
+                "UPDATE scan_results SET findings_count = $2, high_count = $2 WHERE id = $1",
+            )
+            .bind(older)
+            .bind(counted)
+            .execute(&fx.pool)
+            .await
+            .expect("older counts");
+            sqlx::query(
+                "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, source) \
+                 VALUES ($1, $2, 'high', 'old finding', 'grype')",
+            )
+            .bind(older)
+            .bind(artifact)
+            .execute(&fx.pool)
+            .await
+            .expect("older finding");
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, "grype", "completed", 60).await;
+            let before = svc
+                .evaluate_artifact(artifact, fx.repo_id)
+                .await
+                .expect("evaluate");
+
+            sqlx::raw_sql(sqlx::AssertSqlSafe(migration_483_for_repository(
+                fx.repo_id,
+            )))
+            .execute(&fx.pool)
+            .await
+            .expect("run the migration");
+
+            let after = svc
+                .evaluate_artifact(artifact, fx.repo_id)
+                .await
+                .expect("evaluate");
+            outcomes.push((older_status, before, after));
+        }
+        fx.teardown().await;
+        for (older_status, before, after) in outcomes {
+            assert!(before.allowed, "{older_status}: {:?}", before.violations);
+            assert!(after.allowed, "{older_status}: {:?}", after.violations);
+        }
+    }
+
+    /// `block_unscanned` refuses an operating-system package whose release is
+    /// unknown, and a later scan that graded it lifts the refusal. Other formats'
+    /// incomplete scans are not touched: `partial` and `not_cataloged` rows with
+    /// their own reasons stay allowed, as do completed scans in every format.
+    #[tokio::test]
+    #[allow(clippy::type_complexity)]
+    async fn test_block_unscanned_refuses_only_an_os_release_unknown_scan() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        const CASES: &[(&str, &str, &str, &str, Option<&str>, bool)] = &[
+            (
+                "debian",
+                "pool/main/c/curl/curl_1-1_amd64.deb",
+                "complete",
+                "not_cataloged",
+                Some(OS_RELEASE_UNKNOWN_REASON),
+                false,
+            ),
+            (
+                "rpm",
+                "packages/curl-1-1.x86_64.rpm",
+                "complete",
+                "not_cataloged",
+                Some(OS_RELEASE_UNKNOWN_REASON),
+                false,
+            ),
+            (
+                "alpine",
+                "edge/main/x86_64/curl-1-r0.apk",
+                "complete",
+                "not_cataloged",
+                Some(OS_RELEASE_UNKNOWN_REASON),
+                false,
+            ),
+            (
+                "debian",
+                "pool/main/c/curl/curl_1-1+deb12u1_amd64.deb",
+                "complete",
+                "complete",
+                None,
+                true,
+            ),
+            (
+                "npm",
+                "left-pad/-/left-pad-1.0.0.tgz",
+                "complete",
+                "partial",
+                None,
+                true,
+            ),
+            (
+                "pypi",
+                "simple/foo/foo-1.0.tar.gz",
+                "complete",
+                "not_cataloged",
+                Some("Grype cataloged no components; artifact contents were not recognized"),
+                true,
+            ),
+            (
+                "maven",
+                "com/example/a/1.0/a-1.0.jar",
+                "complete",
+                "complete",
+                None,
+                true,
+            ),
+            (
+                "cargo",
+                "crates/foo/foo-1.0.0.crate",
+                "complete",
+                "partial",
+                None,
+                true,
+            ),
+            (
+                "generic",
+                "files/a.deb",
+                "complete",
+                "not_cataloged",
+                Some("no scanner cataloged this package"),
+                true,
+            ),
+        ];
+        for (format, path, older, newer, reason, allowed) in CASES {
+            let Some(fx) = tdh::Fixture::setup("local", format).await else {
+                return;
+            };
+            sqlx::query(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                            block_on_fail, is_enabled) \
+                 VALUES ($1, $2, 'critical', true, false, true)",
+            )
+            .bind(format!("os-unknown-{}", fx.repo_id))
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("insert policy");
+            let artifact = tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                path,
+                path,
+                "a",
+                "1.0.0",
+                "application/octet-stream",
+                bytes::Bytes::from_static(b"payload"),
+                fx.user_id,
+            )
+            .await;
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, "grype", "completed", 3600).await;
+            sqlx::query("UPDATE scan_results SET scan_completeness = $2 WHERE artifact_id = $1")
+                .bind(artifact)
+                .bind(older)
+                .execute(&fx.pool)
+                .await
+                .expect("older row");
+            seed_scan_3142(
+                &fx.pool,
+                artifact,
+                fx.repo_id,
+                "dependency",
+                "completed",
+                60,
+            )
+            .await;
+            sqlx::query(
+                "UPDATE scan_results SET scan_completeness = $2, scan_completeness_reason = $3 \
+                 WHERE artifact_id = $1 AND scan_type = 'dependency'",
+            )
+            .bind(artifact)
+            .bind(newer)
+            .bind(reason)
+            .execute(&fx.pool)
+            .await
+            .expect("newer row");
+
+            let svc = PolicyService::new(fx.pool.clone());
+            let result = svc
+                .evaluate_artifact(artifact, fx.repo_id)
+                .await
+                .expect("evaluate");
+            assert_eq!(
+                result.allowed, *allowed,
+                "{format} {path}: {:?}",
+                result.violations
+            );
+            if !allowed {
+                assert!(
+                    result.violations[0].contains("os_release_unknown"),
+                    "{:?}",
+                    result.violations
+                );
+                // A later scan by the same engine that graded the package.
+                seed_scan_3142(&fx.pool, artifact, fx.repo_id, "dependency", "completed", 0).await;
+                let lifted = svc
+                    .evaluate_artifact(artifact, fx.repo_id)
+                    .await
+                    .expect("evaluate");
+                assert!(lifted.allowed, "{format}: {:?}", lifted.violations);
+            }
+            fx.teardown().await;
+        }
+    }
+
+    /// A rescan that fails after a scan that could not grade an operating-system
+    /// package does not turn it back into a scanned one: with `block_on_fail` off,
+    /// `block_unscanned` still refuses it as `os_release_unknown`. Only a later
+    /// scan by that scanner that completes lifts the refusal.
+    #[tokio::test]
+    async fn test_a_failed_rescan_does_not_lift_os_release_unknown() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'critical', true, false, true)",
+        )
+        .bind(format!("os-failed-rescan-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert policy");
+        let path = "pool/main/c/curl/curl_1-1_amd64.deb";
+        let artifact = tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            path,
+            path,
+            "curl",
+            "1-1",
+            "application/octet-stream",
+            bytes::Bytes::from_static(b"payload"),
+            fx.user_id,
+        )
+        .await;
+        let svc = PolicyService::new(fx.pool.clone());
+
+        // Both scanners completed without a release to grade against.
+        for scan_type in ["dependency", "grype"] {
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, scan_type, "completed", 3600).await;
+        }
+        sqlx::query(
+            "UPDATE scan_results SET scan_completeness = 'partial', \
+                 scan_completeness_reason = $2 WHERE artifact_id = $1",
+        )
+        .bind(artifact)
+        .bind(OS_RELEASE_UNKNOWN_REASON)
+        .execute(&fx.pool)
+        .await
+        .expect("inconclusive rows");
+        let first = svc
+            .evaluate_artifact(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+
+        // The rescan fails for every scanner: each scanner's latest row is now
+        // `failed`, and the inconclusive rows are still the only completed ones.
+        for scan_type in ["dependency", "grype"] {
+            seed_scan_3142(&fx.pool, artifact, fx.repo_id, scan_type, "failed", 600).await;
+        }
+        let failed = svc
+            .evaluate_artifact(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+
+        // One scanner grades it; the other still has not.
+        seed_scan_3142(&fx.pool, artifact, fx.repo_id, "grype", "completed", 60).await;
+        let half = svc
+            .evaluate_artifact(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+        seed_scan_3142(&fx.pool, artifact, fx.repo_id, "dependency", "completed", 0).await;
+        let graded = svc
+            .evaluate_artifact(artifact, fx.repo_id)
+            .await
+            .expect("evaluate");
+        fx.teardown().await;
+
+        for (name, result) in [("first", &first), ("failed", &failed), ("half", &half)] {
+            assert!(!result.allowed, "{name}: {:?}", result.violations);
+            assert!(
+                result.violations[0].contains("os_release_unknown"),
+                "{name}: {:?}",
+                result.violations
+            );
+        }
+        assert!(graded.allowed, "{:?}", graded.violations);
     }
 
     /// End-to-end regression test for the `block_on_fail` fail-open (#3142).
@@ -3100,6 +3687,47 @@ mod tests {
         assert!(evaluate_conda_predicates("p", &preds, &conda_facts_4058()).is_empty());
     }
 
+    /// GHSA-2jfp-mc9m-x79q: a conda `denied_licenses` entry is applied to
+    /// every license a compound declaration names, not to the whole string.
+    #[test]
+    fn test_conda_denied_license_inside_a_compound_declaration_is_denied() {
+        let preds = preds_4058(CondaPolicyPredicates {
+            denied_licenses: vec!["gpl-3.0-only".to_string()],
+            ..Default::default()
+        });
+        for declared in [
+            "GPL-3.0-only AND MIT",
+            "MIT AND GPL-3.0-only",
+            "MIT OR GPL-3.0-only",
+            "GPL-3.0-only WITH GCC-exception-3.1",
+            "GPL-3.0-only+",
+            "MIT/GPL-3.0-only",
+            "gpl-3.0-only and mit",
+        ] {
+            let facts = CondaFacts {
+                license: Some(declared.to_string()),
+                ..conda_facts_4058()
+            };
+            let violations = evaluate_conda_predicates("p", &preds, &facts);
+            assert_eq!(violations.len(), 1, "{declared}: {violations:?}");
+            assert!(violations[0].contains("[conda.license]"), "{declared}");
+            let passes = conda_predicate_passes("p", &preds, &facts);
+            assert!(
+                !passes.iter().any(|p| p.contains("[conda.license]")),
+                "{declared} must not also be recorded as allowed: {passes:?}"
+            );
+        }
+        // A compound declaration that names no denied license passes.
+        let facts = CondaFacts {
+            license: Some("MIT AND BSD-3-Clause".to_string()),
+            ..conda_facts_4058()
+        };
+        assert!(evaluate_conda_predicates("p", &preds, &facts).is_empty());
+        assert!(conda_predicate_passes("p", &preds, &facts)
+            .iter()
+            .any(|p| p.contains("[conda.license]")));
+    }
+
     #[test]
     fn test_conda_undeclared_license_is_not_a_denied_license() {
         // A denylist can only judge what is declared; "about.json named no
@@ -3224,6 +3852,32 @@ mod tests {
             ..conda_facts_4058()
         };
         assert!(evaluate_conda_predicates("p", &preds, &facts).is_empty());
+    }
+
+    /// #6860: a stored predicate value outside the known set fails closed.
+    #[test]
+    fn test_conda_unrecognised_predicate_values_are_violations_6860() {
+        let facts = CondaFacts {
+            attestation: CondaAttestationFact::Verified,
+            ..conda_facts_4058()
+        };
+        let attestation = preds_4058(CondaPolicyPredicates {
+            min_attestation_state: Some("signed".to_string()),
+            ..Default::default()
+        });
+        let violations = evaluate_conda_predicates("p", &attestation, &facts);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].contains("[conda.attestation]"));
+        assert!(conda_predicate_passes("p", &attestation, &facts).is_empty());
+
+        let threshold = preds_4058(CondaPolicyPredicates {
+            max_install_script_severity: Some("bogus".to_string()),
+            ..Default::default()
+        });
+        let violations = evaluate_conda_predicates("p", &threshold, &facts);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].contains("[conda.install_scripts]"));
+        assert!(conda_predicate_passes("p", &threshold, &facts).is_empty());
     }
 
     // -- scope and parsing -------------------------------------------------------
@@ -4037,6 +4691,68 @@ mod tests {
             !failed_result.allowed,
             "a failed upload attestation must not satisfy the policy: {failed_result:?}"
         );
+    }
+
+    /// #6860: a policy row whose conda predicates were edited by hand to
+    /// values outside the known set refuses the artifact.
+    #[tokio::test]
+    async fn test_conda_unrecognised_predicate_values_refuse_6860_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let svc = PolicyService::new(fx.pool.clone());
+        let policy = svc
+            .create_policy(
+                &format!("6860-unknown-{}", fx.repo_id),
+                Some(fx.repo_id),
+                "critical",
+                false,
+                false,
+                None,
+                None,
+                false,
+                Some(PolicyPredicates {
+                    conda: CondaPolicyPredicates {
+                        min_attestation_state: Some("present".to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            )
+            .await
+            .expect("create policy");
+        sqlx::query(
+            "UPDATE scan_policies SET predicates = jsonb_build_object('conda', \
+             jsonb_build_object('min_attestation_state', 'signed', \
+                                'max_install_script_severity', 'bogus')) \
+             WHERE id = $1",
+        )
+        .bind(policy.id)
+        .execute(&fx.pool)
+        .await
+        .expect("hand-edit predicates");
+        let artifact = seed_conda_artifact_4058(
+            &fx,
+            "edited-pkg",
+            "1.0.0",
+            conda_metadata_4058("my-channel", "MIT", "MIT"),
+        )
+        .await;
+
+        let result = svc.evaluate_artifact(artifact, fx.repo_id).await;
+        delete_repo_policies_4058(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        let result = result.expect("evaluate");
+        assert!(!result.allowed, "{result:?}");
+        for token in ["[conda.attestation]", "[conda.install_scripts]"] {
+            assert!(
+                result.violations.iter().any(|v| v.contains(token)),
+                "no {token} violation in {:?}",
+                result.violations
+            );
+        }
     }
 
     #[tokio::test]

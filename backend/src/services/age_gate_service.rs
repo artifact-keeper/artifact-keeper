@@ -2485,15 +2485,23 @@ pub(crate) fn rebuild_pypi_simple_index_html(
     spans: &[PypiAnchorSpan],
     blocked: &std::collections::HashSet<String>,
 ) -> String {
+    rebuild_pypi_simple_index_html_where(html, spans, |span| match &span.version {
+        None => true,
+        Some(ver) => !blocked.contains(ver),
+    })
+}
+
+/// Rebuild HTML keeping only the anchors `keep` accepts.
+pub(crate) fn rebuild_pypi_simple_index_html_where(
+    html: &str,
+    spans: &[PypiAnchorSpan],
+    keep: impl Fn(&PypiAnchorSpan) -> bool,
+) -> String {
     let mut out = String::with_capacity(html.len());
     let mut cursor = 0usize;
     for span in spans {
         out.push_str(&html[cursor..span.start]);
-        let keep = match &span.version {
-            None => true,
-            Some(ver) => !blocked.contains(ver),
-        };
-        if keep {
+        if keep(span) {
             out.push_str(&html[span.start..span.end]);
         }
         cursor = span.end;
@@ -2515,7 +2523,7 @@ pub(crate) fn select_newest_approved_artifact(
         })
 }
 
-fn extract_href_filename(anchor: &str) -> Option<String> {
+pub(crate) fn extract_href_filename(anchor: &str) -> Option<String> {
     let href_start = anchor.find("href=\"")? + 6;
     let rest = &anchor[href_start..];
     let href_end = rest.find('"')?;
@@ -2539,8 +2547,16 @@ fn extract_href_filename(anchor: &str) -> Option<String> {
     }
 }
 
+/// A PEP 691 file entry's PEP 700 `upload-time`
+pub(crate) fn pypi_json_file_upload_time(file: &serde_json::Value) -> Option<DateTime<Utc>> {
+    file.get("upload-time")
+        .and_then(|t| t.as_str())
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc))
+}
+
 /// An anchor's `data-upload-time`, the HTML form of PEP 700 `upload-time`.
-fn pypi_anchor_upload_time(anchor: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn pypi_anchor_upload_time(anchor: &str) -> Option<DateTime<Utc>> {
     let start_tag = &anchor[..anchor.find('>').unwrap_or(anchor.len())];
     let rest = &start_tag[start_tag.find("data-upload-time=\"")? + 18..];
     let value = &rest[..rest.find('"')?];
@@ -2557,7 +2573,7 @@ fn pypi_anchor_version(anchor: &str) -> Option<String> {
 /// Extract the package version encoded in a PyPI distribution filename, if
 /// any. Shared by the HTML anchor parser and the PEP 691 JSON `files` walker
 /// so both representations classify a filename identically.
-fn pypi_filename_version(filename: &str) -> Option<String> {
+pub(crate) fn pypi_filename_version(filename: &str) -> Option<String> {
     crate::formats::pypi::PypiHandler::parse_filename(filename)
         .ok()
         .and_then(|info| info.version)
@@ -2589,12 +2605,7 @@ pub(crate) fn collect_pypi_simple_json_versions(
         else {
             continue;
         };
-        if let Some(ts) = file
-            .get("upload-time")
-            .and_then(|t| t.as_str())
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        {
-            let ts = ts.with_timezone(&Utc);
+        if let Some(ts) = pypi_json_file_upload_time(file) {
             times
                 .entry(version.clone())
                 .and_modify(|earliest| {

@@ -103,8 +103,9 @@ pub const CACHE_INVALIDATION_VERSION: u8 = 1;
 pub enum InvalidationEvent {
     /// `api_tokens.revoked_at` transitioned NULL → non-NULL.
     ApiTokenRevoked { token_id: Uuid },
-    /// The user was deactivated (`users.is_active` → false) or hard-deleted;
-    /// every cached API-token validation for them must be rejected.
+    /// The user was deactivated (`users.is_active` → false), hard-deleted, or
+    /// had `users.is_admin` changed (migration 472); no cached API-token
+    /// validation for them may be answered from the cache.
     UserApiTokensInvalidated { user_id: Uuid },
     /// An auth-relevant column of `repositories` changed (`key`, `format`,
     /// `repo_type`, `upstream_url`, `storage_backend`, `storage_path`,
@@ -120,9 +121,15 @@ pub enum InvalidationEvent {
     /// the computed packument for `package` (#2490). `repo_keys` lists the
     /// hosting repository and every virtual repository containing it; each
     /// replica drops all of its cached packument variants (full/corgi ×
-    /// gzip/identity × base URL) for those keys, so a publish handled by one
-    /// replica is immediately visible through every replica instead of only
-    /// converging per-variant via stale-while-revalidate reads.
+    /// gzip/identity × base URL) for those repositories, so a publish handled
+    /// by one replica is immediately visible through every replica instead of
+    /// only converging per-variant via stale-while-revalidate reads.
+    ///
+    /// The scopes are repository ids, the packument cache's key since
+    /// GHSA-r6vp-hhh9-xm97 (a repository key can be reused by another
+    /// repository). The field keeps its wire name so a replica on the previous
+    /// release still parses the event during a rolling upgrade; it matches
+    /// none of its key-scoped entries, which then age out by their TTL.
     ///
     /// Emitted application-side by [`notify_npm_packument_invalidated`], not
     /// by a migration-142 trigger.
@@ -159,7 +166,13 @@ pub enum InvalidationEvent {
     /// A crate's version set changed (publish or delete) in `repo_keys[0]`
     /// (#6606). `repo_keys` lists that repository and every Virtual serving
     /// it; each replica drops its cached sparse-index files of `crates`
-    /// (lowercased names) under those keys.
+    /// (lowercased names) under those scopes.
+    ///
+    /// The scopes are repository ids, the index cache's key since
+    /// GHSA-r6vp-hhh9-xm97 (a repository key can be reused by another
+    /// repository). The field keeps its wire name so a replica on the previous
+    /// release still parses the event during a rolling upgrade; it matches
+    /// none of its key-scoped entries, which then age out by their TTL.
     ///
     /// Emitted by `cargo::invalidate_crate_index_caches` on
     /// [`FORMAT_INDEX_INVALIDATION_CHANNEL`].
@@ -243,17 +256,24 @@ pub async fn apply_invalidation_event(
         InvalidationEvent::RepositoryChanged { old_key, new_key } => {
             invalidate_repo_key(&handles.repo_cache, &handles.repo_miss_cache, old_key).await;
             invalidate_repo_key(&handles.repo_cache, &handles.repo_miss_cache, new_key).await;
+            // The proxy's key lookup and sidecar memo, so a rename or a
+            // create elsewhere is not answered from them here.
+            crate::services::proxy_service::forget_repository_keys(&[old_key, new_key]).await;
         }
         InvalidationEvent::RepositoryDeleted { key } => {
             invalidate_repo_key(&handles.repo_cache, &handles.repo_miss_cache, key).await;
+            crate::services::proxy_service::forget_repository_keys(&[key]).await;
         }
         InvalidationEvent::PermissionsChanged => {
             handles.permission_service.invalidate_cache();
         }
         InvalidationEvent::NpmPackumentInvalidated { repo_keys, package } => {
             if let Some(cache) = handles.npm_packument_cache.as_ref() {
-                for repo_key in repo_keys {
-                    cache.invalidate_package(repo_key, package).await;
+                // Repository ids since GHSA-r6vp-hhh9-xm97. A scope that is not
+                // an id was sent by a replica on the previous release and names
+                // a key-scoped entry this replica never writes: nothing to drop.
+                for repo_id in repo_keys.iter().filter_map(|s| s.parse::<Uuid>().ok()) {
+                    cache.invalidate_package(repo_id, package).await;
                 }
             }
         }
@@ -307,6 +327,8 @@ pub async fn conservative_flush_all(handles: &CacheInvalidationHandles) {
     handles.repo_cache.write().await.clear();
     handles.repo_miss_cache.write().await.clear();
     handles.permission_service.invalidate_cache();
+    // Repository renames, creates and deletes may have been missed too.
+    crate::services::proxy_service::forget_all_repository_keys().await;
     // Age-gate decisions (#6345) may have been missed too: a rejected
     // version must not stay listed for the memo windows.
     crate::services::age_gate_maven::forget_all_listings();
@@ -1095,21 +1117,24 @@ mod tests {
     }
 
     /// #2490: applying the npm event must drop every cached variant of the
-    /// package in every listed repo key, and nothing else.
+    /// package in every listed repository, and nothing else. The scopes are
+    /// repository ids (GHSA-r6vp-hhh9-xm97); a key-scoped scope from a replica
+    /// on the previous release is ignored.
     #[tokio::test]
     async fn applying_npm_packument_invalidated_evicts_listed_repo_keys_only() {
         let cache = in_process_packument_cache();
         let mut handles = test_handles();
         handles.npm_packument_cache = Some(cache.clone());
+        let (local, virtual_repo, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 
         // Both Accept variants of the target package in the hosting repo and
         // a containing virtual, plus two bystanders (other package, other
         // repo).
         let mut targeted = Vec::new();
-        for repo_key in ["npm-local", "npm-virtual"] {
+        for repo_id in [local, virtual_repo] {
             for abbreviated in [false, true] {
                 let key = npm_packument_cache::cache_key(
-                    repo_key,
+                    repo_id,
                     "@acme/webapp",
                     abbreviated,
                     false,
@@ -1120,8 +1145,8 @@ mod tests {
             }
         }
         let bystanders = [
-            npm_packument_cache::cache_key("npm-virtual", "other-pkg", false, false, "http://a"),
-            npm_packument_cache::cache_key("npm-other", "@acme/webapp", false, false, "http://a"),
+            npm_packument_cache::cache_key(virtual_repo, "other-pkg", false, false, "http://a"),
+            npm_packument_cache::cache_key(other, "@acme/webapp", false, false, "http://a"),
         ];
         for key in &bystanders {
             cache.store(key, cached_packument_entry()).await;
@@ -1130,7 +1155,11 @@ mod tests {
         apply_invalidation_event(
             &handles,
             &InvalidationEvent::NpmPackumentInvalidated {
-                repo_keys: vec!["npm-local".to_string(), "npm-virtual".to_string()],
+                repo_keys: vec![
+                    local.to_string(),
+                    "npm-local-from-an-older-replica".to_string(),
+                    virtual_repo.to_string(),
+                ],
                 package: "@acme/webapp".to_string(),
             },
         )
@@ -1454,8 +1483,8 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "cargo").await;
-        let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "cargo").await;
+        let (repo_id, _repo_key, _dir) = tdh::create_repo(&pool, "local", "cargo").await;
+        let (virtual_id, _virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "cargo").await;
         sqlx::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
@@ -1467,7 +1496,8 @@ mod tests {
         .expect("virtual member");
 
         let cache_b: crate::api::IndexCache = Arc::new(RwLock::new(HashMap::new()));
-        for key in [format!("{repo_key}:serde"), format!("{virtual_key}:serde")] {
+        // Index entries are keyed by repository id (GHSA-r6vp-hhh9-xm97).
+        for key in [format!("{repo_id}:serde"), format!("{virtual_id}:serde")] {
             cache_b
                 .write()
                 .await
@@ -1491,7 +1521,6 @@ mod tests {
             &pool,
             &cache_a,
             repo_id,
-            &repo_key,
             &["Serde".to_string()],
         )
         .await;

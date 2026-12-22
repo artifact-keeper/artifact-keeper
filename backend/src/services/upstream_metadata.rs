@@ -25,10 +25,33 @@ const PYPI_CACHE_MAX_ENTRIES: usize = 4096;
 
 type PublishTimeMap = HashMap<String, DateTime<Utc>>;
 
+/// How long a failed Warehouse JSON fetch is remembered.
+const PYPI_FAILURE_TTL: Duration = Duration::from_secs(15);
+
+/// Upload times from a PyPI Warehouse JSON document: per version (its earliest
+/// file) and per filename.
+#[derive(Clone, Default, Debug)]
+pub struct PypiUploadTimes {
+    pub versions: HashMap<String, DateTime<Utc>>,
+    pub files: HashMap<String, DateTime<Utc>>,
+}
+
 #[derive(Clone)]
 struct CacheEntry {
-    times: PublishTimeMap,
+    /// `None` remembers a failed fetch.
+    times: Option<PypiUploadTimes>,
     fetched_at: Instant,
+}
+
+impl CacheEntry {
+    fn is_fresh(&self) -> bool {
+        let ttl = if self.times.is_some() {
+            PYPI_CACHE_TTL
+        } else {
+            PYPI_FAILURE_TTL
+        };
+        is_pypi_cache_fresh(self.fetched_at.elapsed(), ttl)
+    }
 }
 
 /// In-process cache for PyPI Warehouse JSON publish times.
@@ -67,49 +90,47 @@ impl UpstreamMetadataCache {
         upstream_url: &str,
         project: &str,
     ) -> Result<PublishTimeMap> {
-        let cache_key = pypi_cache_key(repo_id, project);
-        if let Some(cached) = self.get_pypi_cached(&cache_key) {
-            return Ok(cached);
-        }
-
-        let url = pypi_json_url(upstream_url, project);
-        let response = send_upstream(client.get(&url).header("Accept", "application/json"))
+        self.fetch_pypi_upload_times(client, repo_id, upstream_url, project)
             .await
-            .map_err(|e| AppError::BadGateway(format!("PyPI metadata fetch failed: {e}")))?;
-
-        if !response.status().is_success() {
-            return Err(AppError::BadGateway(format!(
-                "PyPI metadata fetch returned {}",
-                response.status()
-            )));
-        }
-
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| AppError::BadGateway(format!("PyPI metadata parse failed: {e}")))?;
-
-        let times = parse_pypi_releases_json(&body);
-        self.set_pypi_cached(cache_key, times.clone());
-        Ok(times)
+            .map(|times| times.versions)
     }
 
-    fn get_pypi_cached(&self, key: &(Uuid, String)) -> Option<PublishTimeMap> {
+    /// Fetch PyPI Warehouse JSON and extract upload times per version and per
+    /// file. The body is read up to the 128 MiB metadata cap, and a failed
+    /// fetch is remembered for [`PYPI_FAILURE_TTL`] so a listing does not ask
+    /// a broken upstream again on every request.
+    pub async fn fetch_pypi_upload_times(
+        &self,
+        client: &Client,
+        repo_id: Uuid,
+        upstream_url: &str,
+        project: &str,
+    ) -> Result<PypiUploadTimes> {
+        let cache_key = pypi_cache_key(repo_id, project);
+        match self.get_pypi_cached(&cache_key) {
+            Some(Some(cached)) => return Ok(cached),
+            Some(None) => {
+                return Err(AppError::BadGateway(
+                    "PyPI metadata fetch failed recently".to_string(),
+                ))
+            }
+            None => {}
+        }
+        let fetched = fetch_pypi_upload_times_uncached(client, upstream_url, project).await;
+        self.set_pypi_cached(cache_key, fetched.as_ref().ok().cloned());
+        fetched
+    }
+
+    fn get_pypi_cached(&self, key: &(Uuid, String)) -> Option<Option<PypiUploadTimes>> {
         let guard = self.pypi.read().ok()?;
         let entry = guard.get(key)?;
-        if is_pypi_cache_fresh(entry.fetched_at.elapsed(), PYPI_CACHE_TTL) {
-            Some(entry.times.clone())
-        } else {
-            None
-        }
+        entry.is_fresh().then(|| entry.times.clone())
     }
 
-    fn set_pypi_cached(&self, key: (Uuid, String), times: PublishTimeMap) {
+    fn set_pypi_cached(&self, key: (Uuid, String), times: Option<PypiUploadTimes>) {
         if let Ok(mut guard) = self.pypi.write() {
             if guard.len() >= PYPI_CACHE_MAX_ENTRIES {
-                guard.retain(|_, entry| {
-                    is_pypi_cache_fresh(entry.fetched_at.elapsed(), PYPI_CACHE_TTL)
-                });
+                guard.retain(|_, entry| entry.is_fresh());
                 if guard.len() >= PYPI_CACHE_MAX_ENTRIES {
                     guard.clear();
                 }
@@ -123,6 +144,36 @@ impl UpstreamMetadataCache {
             );
         }
     }
+}
+
+async fn fetch_pypi_upload_times_uncached(
+    client: &Client,
+    upstream_url: &str,
+    project: &str,
+) -> Result<PypiUploadTimes> {
+    let url = pypi_json_url(upstream_url, project);
+    let response = send_upstream(client.get(&url).header("Accept", "application/json"))
+        .await
+        .map_err(|e| AppError::BadGateway(format!("PyPI metadata fetch failed: {e}")))?;
+
+    if !response.status().is_success() {
+        return Err(AppError::BadGateway(format!(
+            "PyPI metadata fetch returned {}",
+            response.status()
+        )));
+    }
+
+    let body: serde_json::Value = http_client::read_json_capped(
+        response,
+        crate::services::proxy_service::LARGE_METADATA_MAX_BYTES,
+    )
+    .await
+    .map_err(|e| AppError::BadGateway(format!("PyPI metadata parse failed: {e}")))?;
+
+    Ok(PypiUploadTimes {
+        versions: parse_pypi_releases_json(&body),
+        files: parse_pypi_file_upload_times(&body),
+    })
 }
 
 /// Shared HTTP client for upstream metadata fetches.
@@ -178,6 +229,25 @@ pub fn parse_pypi_releases_json(body: &serde_json::Value) -> PublishTimeMap {
         }
     }
     map
+}
+
+/// Parse PyPI Warehouse `releases` JSON into filename -> upload time.
+pub fn parse_pypi_file_upload_times(body: &serde_json::Value) -> PublishTimeMap {
+    body.get("releases")
+        .and_then(|r| r.as_object())
+        .into_iter()
+        .flat_map(|releases| releases.values())
+        .filter_map(|files| files.as_array())
+        .flatten()
+        .filter_map(|file| {
+            let name = file.get("filename")?.as_str()?;
+            let uploaded = file
+                .get("upload_time_iso_8601")
+                .or_else(|| file.get("upload_time"))
+                .and_then(parse_iso_timestamp)?;
+            Some((name.to_string(), uploaded))
+        })
+        .collect()
 }
 
 pub(crate) fn parse_iso_timestamp(value: &serde_json::Value) -> Option<DateTime<Utc>> {
@@ -380,12 +450,77 @@ mod tests {
             .is_err());
     }
 
+    /// #7177: a failed fetch is remembered briefly, so a listing does not ask
+    /// a broken upstream again on every request, and an oversized body is
+    /// refused rather than buffered.
+    #[tokio::test]
+    async fn fetch_pypi_upload_times_remembers_a_failure_and_caps_the_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pypi/broken/json"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pypi/huge/json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header(
+                        "Content-Length",
+                        (crate::services::proxy_service::LARGE_METADATA_MAX_BYTES + 1)
+                            .to_string()
+                            .as_str(),
+                    )
+                    .set_body_string("{}"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pypi/files/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "releases": {"1.0": [
+                    {"filename": "files-1.0.tar.gz", "upload_time_iso_8601": "2024-01-01T00:00:00Z"},
+                    {"filename": "files-1.0-py3-none-any.whl", "upload_time_iso_8601": "2024-03-01T00:00:00Z"}
+                ]}
+            })))
+            .mount(&server)
+            .await;
+
+        let cache = UpstreamMetadataCache::new();
+        let client = metadata_http_client().expect("metadata client");
+        let repo = Uuid::new_v4();
+        for _ in 0..2 {
+            assert!(cache
+                .fetch_pypi_upload_times(&client, repo, &server.uri(), "broken")
+                .await
+                .is_err());
+        }
+        server.verify().await;
+        assert!(UpstreamMetadataCache::new()
+            .fetch_pypi_upload_times(&client, repo, &server.uri(), "huge")
+            .await
+            .is_err());
+        let times = cache
+            .fetch_pypi_upload_times(&client, repo, &server.uri(), "files")
+            .await
+            .expect("fetch");
+        assert_eq!(
+            times.versions["1.0"].to_rfc3339(),
+            "2024-01-01T00:00:00+00:00"
+        );
+        assert_eq!(
+            times.files["files-1.0-py3-none-any.whl"].to_rfc3339(),
+            "2024-03-01T00:00:00+00:00"
+        );
+    }
+
     #[test]
     fn pypi_cache_growth_is_bounded() {
         let cache = UpstreamMetadataCache::new();
         let repo = Uuid::new_v4();
         for i in 0..PYPI_CACHE_MAX_ENTRIES {
-            cache.set_pypi_cached((repo, format!("pkg-{i}")), PublishTimeMap::new());
+            cache.set_pypi_cached((repo, format!("pkg-{i}")), Some(PypiUploadTimes::default()));
         }
         assert_eq!(
             cache.pypi.read().unwrap().len(),
@@ -395,7 +530,10 @@ mod tests {
 
         // Every entry is still fresh, so the next insert must clear the map
         // rather than grow past the cap.
-        cache.set_pypi_cached((repo, "overflow".to_string()), PublishTimeMap::new());
+        cache.set_pypi_cached(
+            (repo, "overflow".to_string()),
+            Some(PypiUploadTimes::default()),
+        );
         let guard = cache.pypi.read().unwrap();
         assert_eq!(guard.len(), 1, "cap enforced even when nothing is stale");
         assert!(guard.contains_key(&(repo, "overflow".to_string())));
