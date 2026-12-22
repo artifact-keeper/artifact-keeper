@@ -366,8 +366,10 @@ pub enum RepoVisibility {
     /// Repo-scoped API token: visibility is restricted to exactly the set of
     /// repository IDs the token is allowed to access. Unlike [`Self::User`],
     /// this does NOT widen to public repos or to all of the owner's grants —
-    /// the listing must reflect only the token's scope. The IDs were already
-    /// validated against the owner's access when the token was minted.
+    /// the listing must reflect only the token's scope. The IDs are NOT
+    /// validated against the owner's access when the token is minted (a
+    /// selector may name any repository), so `list_repositories` narrows
+    /// them to what the owner lists first (GHSA-gj2p-hv3v-g2cr).
     Ids(Vec<Uuid>),
 }
 
@@ -2198,8 +2200,12 @@ impl RepositoryService {
         if result.rows_affected() == 0 {
             return Err(AppError::NotFound("Repository not found".to_string()));
         }
+        self.remove_from_search_index(id);
+        Ok(())
+    }
 
-        // Remove repository from search index (non-blocking)
+    /// Remove a deleted repository from the search index (non-blocking).
+    pub fn remove_from_search_index(&self, id: Uuid) {
         if let Some(ref search) = self.search_service {
             let search = search.clone();
             let repo_id_str = id.to_string();
@@ -2213,8 +2219,6 @@ impl RepositoryService {
                 }
             });
         }
-
-        Ok(())
     }
 
     /// Add a member repository to a virtual repository.
@@ -2546,7 +2550,28 @@ impl RepositoryService {
     /// replaces: the owning repository's own entry is still invalidated by
     /// the caller and ancestor entries age out through their TTL floor.
     pub async fn virtual_ancestor_keys(&self, repo_id: Uuid) -> Vec<String> {
-        sqlx::query_scalar(
+        self.virtual_ancestors(repo_id)
+            .await
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect()
+    }
+
+    /// The ids of the same virtual repositories [`virtual_ancestor_keys`]
+    /// names, for caches keyed by repository id (a key can be reused by a
+    /// different repository; an id cannot).
+    ///
+    /// [`virtual_ancestor_keys`]: Self::virtual_ancestor_keys
+    pub async fn virtual_ancestor_ids(&self, repo_id: Uuid) -> Vec<Uuid> {
+        self.virtual_ancestors(repo_id)
+            .await
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    async fn virtual_ancestors(&self, repo_id: Uuid) -> Vec<(Uuid, String)> {
+        sqlx::query_as(
             r#"
             WITH RECURSIVE ancestors AS (
                 SELECT vrm.virtual_repo_id
@@ -2558,7 +2583,7 @@ impl RepositoryService {
                   JOIN virtual_repo_members vrm
                     ON vrm.member_repo_id = ancestors.virtual_repo_id
             )
-            SELECT r.key
+            SELECT r.id, r.key
               FROM ancestors
               JOIN repositories r ON r.id = ancestors.virtual_repo_id
             "#,

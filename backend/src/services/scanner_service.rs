@@ -3359,6 +3359,70 @@ pub(crate) fn format_expects_pin(repository_format: &str, filename: &str) -> boo
         .is_some()
 }
 
+/// Whether a hosted `filename` in a `repository_format` repository is an
+/// operating-system package: graded only against a distribution release, so an
+/// upload with none established assessed nothing.
+pub(crate) fn hosted_file_is_os_package(repository_format: &str, filename: &str) -> bool {
+    let Some(format) = crate::models::repository::RepositoryFormat::ALL
+        .iter()
+        .find(|f| f.as_key() == repository_format)
+    else {
+        return false;
+    };
+    let lower = filename.to_ascii_lowercase();
+    match format.handler_key() {
+        "debian" => [".deb", ".udeb", ".ddeb"]
+            .iter()
+            .any(|ext| lower.ends_with(ext)),
+        "rpm" => lower.ends_with(".rpm"),
+        "alpine" => lower.ends_with(".apk"),
+        _ => false,
+    }
+}
+
+/// The `repository_config` key of a hosted repository's distribution setting.
+pub(crate) const OS_RELEASE_CONFIG_KEY: &str = "os_release";
+
+/// A hosted repository's distribution setting. `Ok(None)` when unset, or a stored
+/// value this build no longer has a feed for. A failed read is an error: a package
+/// must not be graded without the check against a setting that may exist.
+pub(crate) async fn load_os_release_setting(
+    db: &sqlx::PgPool,
+    repository_id: uuid::Uuid,
+) -> std::result::Result<Option<OsRelease>, sqlx::Error> {
+    let value: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
+    )
+    .bind(repository_id)
+    .bind(OS_RELEASE_CONFIG_KEY)
+    .fetch_optional(db)
+    .await?;
+    Ok(value
+        .as_deref()
+        .and_then(|value| value.split_once(':'))
+        .and_then(|(id, version)| OsRelease::new(id, version)))
+}
+
+/// Whether `filename` is named as an operating-system package in a repository
+/// with no distribution: `generic` and the formats that alias its handler.
+pub(crate) fn file_is_os_package_in_generic(repository_format: &str, filename: &str) -> bool {
+    crate::models::repository::RepositoryFormat::ALL
+        .iter()
+        .find(|f| f.as_key() == repository_format)
+        .is_some_and(|f| f.handler_key() == "generic")
+        && cached_path_names_os_package(filename)
+}
+
+/// Whether a cached object is named as an operating-system package, in any
+/// repository: verdicts are per digest, so a rescan through a `generic` Remote
+/// grades the same bytes.
+pub(crate) fn cached_path_names_os_package(cache_path: &str) -> bool {
+    let lower = cache_path.to_ascii_lowercase();
+    [".deb", ".udeb", ".ddeb", ".rpm", ".apk"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
 /// Whether an on-demand rescan (#3396) of the object cached at `cache_path`
 /// in a repository with `handler_key` must see the CVE engine catalog
 /// SOMETHING before a zero-finding result may be recorded as `clean`.
@@ -3468,8 +3532,11 @@ pub(crate) fn format_expects_catalog(repository_format: &str, filename: &str) ->
         "cargo" => lower.ends_with(".crate"),
         "nuget" | "chocolatey" | "powershell" => lower.ends_with(".nupkg"),
         "maven" | "gradle" => lower.ends_with(".jar"),
-        "debian" => lower.ends_with(".deb"),
+        "debian" => [".deb", ".udeb", ".ddeb"]
+            .iter()
+            .any(|ext| lower.ends_with(ext)),
         "rpm" => lower.ends_with(".rpm"),
+        "alpine" => lower.ends_with(".apk"),
         "generic" => generic_archive_expects_catalog(&lower),
         _ => false,
     }
@@ -4562,9 +4629,13 @@ fn unpack_tar_coded<R: std::io::Read>(
 ) -> Result<()> {
     match coding {
         TarCoding::Plain => unpack_tar_budgeted(reader, dst, budget, cancel),
-        TarCoding::Gzip => {
-            unpack_tar_budgeted(flate2::read::GzDecoder::new(reader), dst, budget, cancel)
-        }
+        // npm and pip decode every member of a gzip stream, not only the first
+        TarCoding::Gzip => unpack_tar_budgeted(
+            flate2::read::MultiGzDecoder::new(reader),
+            dst,
+            budget,
+            cancel,
+        ),
         // `MultiBzDecoder`, not `BzDecoder`: a parallel bzip2 (pbzip2, lbzip2)
         // writes the archive as a sequence of streams, and the single-stream
         // decoder stops at the first boundary -- silently truncating the tar
@@ -5582,7 +5653,7 @@ impl ComponentEcosystem {
     }
 
     /// The ecosystem prefix of [`ExpectedComponent::pin_identity`].
-    fn identity_token(self) -> &'static str {
+    pub(crate) fn identity_token(self) -> &'static str {
         match self {
             ComponentEcosystem::Npm => "npm",
             ComponentEcosystem::Python => "python",
@@ -5674,6 +5745,23 @@ impl OsRelease {
         }
     }
 
+    /// Whether this release still receives advisories on `today`, so that an
+    /// empty result means something. The bundled feed also covers ended releases,
+    /// which grade little or nothing, and unreleased ones (Debian's next, Fedora's
+    /// next): only an instance administrator may name either as a repository's
+    /// distribution. See [`MAINTAINED_OS_RELEASES`]. Alpine's rolling `edge` has no
+    /// end.
+    pub fn is_maintained_on(&self, today: chrono::NaiveDate) -> bool {
+        if self.id == "alpine" && self.version_id == "edge" {
+            return true;
+        }
+        MAINTAINED_OS_RELEASES
+            .iter()
+            .find(|(id, version, _)| *id == self.id && *version == self.version_id)
+            .and_then(|(_, _, end)| chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d").ok())
+            .is_some_and(|end| today <= end)
+    }
+
     /// `None` for a family outside [`Self::KNOWN_IDS`], a version that is
     /// not dotted digits (`12`, `22.04`, `3.19`; Alpine also accepts `edge`),
     /// or a release the bundled engine has no feed for
@@ -5711,6 +5799,31 @@ impl OsRelease {
         format!("{}:{}", self.id, self.version_id)
     }
 }
+
+/// Each released distribution still receiving ordinary advisories, and its last
+/// day (`endoflife.date`, read 2026-11-04). Paid or volunteer extended support does
+/// not count: Debian 11 LTS and Ubuntu 20.04 ESM are past their ends here. A release
+/// missing from this table, or past its date, only needs an instance administrator,
+/// so a table that has gone stale cannot take a repository down. Add new releases
+/// as they ship; `test_maintained_os_releases_are_current` warns when one is due.
+pub(crate) const MAINTAINED_OS_RELEASES: &[(&str, &str, &str)] = &[
+    ("debian", "12", "2028-06-30"),
+    ("debian", "13", "2030-06-30"),
+    ("ubuntu", "22.04", "2027-06-01"),
+    ("ubuntu", "24.04", "2029-05-31"),
+    ("ubuntu", "26.04", "2031-05-29"),
+    ("ubuntu", "26.10", "2027-07-01"),
+    ("rhel", "8", "2029-05-31"),
+    ("rhel", "9", "2032-05-31"),
+    ("rhel", "10", "2035-05-31"),
+    ("fedora", "43", "2026-12-01"),
+    ("fedora", "44", "2027-06-02"),
+    ("fedora", "45", "2027-12-08"),
+    ("amzn", "2023", "2029-06-30"),
+    ("alpine", "3.22", "2027-05-01"),
+    ("alpine", "3.23", "2027-11-01"),
+    ("alpine", "3.24", "2028-06-01"),
+];
 
 /// The OS-package half of an [`ExpectedComponent`] (#4111, #4112, #4113):
 /// the release it is graded against and the fields of the package's own
@@ -10644,6 +10757,67 @@ impl ScannerService {
             artifact.version.as_deref(),
         )
         .filter(|pin| pin_agrees_with_content(&content, pin, upload_filename));
+        // An operating-system package is pinned from its own metadata and the
+        // repository's distribution setting, so there is no registry coordinate
+        // to cross-check. Unreadable settings leave it ungraded, never guessed.
+        use crate::services::os_package_metadata::HostedOsIdentity;
+        let os_identity = if hosted_file_is_os_package(&repository_format, upload_filename) {
+            Some(
+                match load_os_release_setting(&self.db, artifact.repository_id).await {
+                    Ok(setting) => {
+                        crate::services::os_package_metadata::hosted_os_package_identity(
+                            &repository_format,
+                            &artifact.path,
+                            &content,
+                            setting.as_ref(),
+                        )
+                    }
+                    Err(e) => {
+                        warn!(
+                            artifact_id = %artifact_id, error = %e,
+                            "could not read the repository's distribution setting; \
+                             leaving this operating-system package ungraded"
+                        );
+                        HostedOsIdentity::Unreadable
+                    }
+                },
+            )
+        } else {
+            None
+        };
+        let os_package_unreadable = matches!(os_identity, Some(HostedOsIdentity::Unreadable));
+        let (os_not_graded, os_release_note, upload_pin) = match os_identity {
+            Some(HostedOsIdentity::Pinned { pin, source }) => {
+                let label = pin.os.as_ref().map(|os| os.release.label());
+                (
+                    None,
+                    label.map(|label| format!("graded against {label}, from {source}")),
+                    Some(*pin),
+                )
+            }
+            Some(HostedOsIdentity::Unknown | HostedOsIdentity::Unreadable) => (
+                Some(crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON),
+                None,
+                None,
+            ),
+            Some(HostedOsIdentity::Disagrees) => (
+                Some(crate::services::scan_state::OS_RELEASE_DISAGREES_REASON),
+                None,
+                None,
+            ),
+            None => (None, None, upload_pin),
+        };
+        // No distribution to grade it on: a file named as an operating-system
+        // package in the generic family, and in any other format a file that
+        // really is one. There the name alone is not enough (an Android `.apk`
+        // in a Maven repository is not an Alpine package), so the bytes decide,
+        // and bytes that do not read as a package are scanned as any other file.
+        use crate::services::os_package_metadata::content_is_os_package_named;
+        let mut os_named_in_generic =
+            file_is_os_package_in_generic(&repository_format, upload_filename);
+        if !os_named_in_generic && !hosted_file_is_os_package(&repository_format, upload_filename) {
+            os_named_in_generic = content_is_os_package_named(upload_filename, &content);
+        }
 
         // A format that SHOULD pin but produced no trustworthy pin graded
         // nothing gradeable, so its clean verdict is not authoritative: record
@@ -10683,6 +10857,9 @@ impl ScannerService {
             upload_pin.is_some(),
         );
 
+        // One quarantine decision context for the whole scanner set, so the
+        // outcome does not depend on which scanner reports last.
+        let mut quarantine_set = ScanSetQuarantine::default();
         for scanner in &self.scanners {
             // #5947: a DB-update rescan runs only the database-backed scanners.
             if let Some(r) = rescan.as_ref() {
@@ -10788,7 +10965,9 @@ impl ScannerService {
             // The bypass_dedup flag (#1469) short-circuits this so the explicit
             // "rescan now" path cannot be silently fed a cached result that was
             // exactly what the caller was trying to escape from.
-            let reusable = if bypass_dedup {
+            // A scan recorded for these bytes without a release is no answer for
+            // a package that has none either.
+            let reusable = if bypass_dedup || os_not_graded.is_some() || os_named_in_generic {
                 None
             } else {
                 self.scan_result_service
@@ -10964,10 +11143,11 @@ impl ScannerService {
                     // is a pure re-derivation from existing rows, so it is cheap and
                     // idempotent (#2912).
                     if let Err(e) = self
-                        .update_quarantine_status_of(
+                        .update_quarantine_status_in_set(
                             artifact_id,
                             Some(&artifact.checksum_sha256),
                             source_scan.findings_count,
+                            &mut quarantine_set,
                         )
                         .await
                     {
@@ -11018,10 +11198,11 @@ impl ScannerService {
                         );
                         catalog_set.record_reused(&reused.scan_completeness);
                         // Update quarantine status based on copied findings
-                        self.update_quarantine_status_of(
+                        self.update_quarantine_status_in_set(
                             artifact_id,
                             Some(&artifact.checksum_sha256),
                             reused.findings_count,
+                            &mut quarantine_set,
                         )
                         .await?;
                         continue;
@@ -11104,6 +11285,7 @@ impl ScannerService {
                     // component with 2 real vulnerabilities, and openssl
                     // (.conda) as one component with 0 findings; both were
                     // wrongly floored to F before this guard.
+                    let generic_os_ungraded = os_named_in_generic && findings.is_empty();
                     let uncataloged = expects_catalog
                         && matches!(&cataloged, Some(c) if c.is_empty())
                         && findings.is_empty()
@@ -11398,19 +11580,42 @@ impl ScannerService {
                     // PARTIAL — a pin-downgraded scan still graded cataloged
                     // content and stays gradeable, while a scan that cataloged
                     // nothing graded nothing and must fail closed.
-                    let (effective_completeness, completeness_reason) = if uncataloged {
-                        (
-                            ScanCompleteness::NotCataloged,
-                            Some(format!(
+                    let (effective_completeness, completeness_reason) =
+                        if let Some(reason) = os_not_graded {
+                            // A package nobody could read keeps its `not_cataloged`
+                            // floor on the grade (#4036). A readable one with no
+                            // release is only incomplete, whatever it cataloged.
+                            (
+                                if os_package_unreadable && uncataloged {
+                                    ScanCompleteness::NotCataloged
+                                } else {
+                                    ScanCompleteness::Partial
+                                },
+                                Some(reason.to_string()),
+                            )
+                        } else if generic_os_ungraded {
+                            (
+                                ScanCompleteness::Partial,
+                                Some(
+                                    crate::services::scan_state::OS_PACKAGE_IN_GENERIC_REASON
+                                        .to_string(),
+                                ),
+                            )
+                        } else if uncataloged {
+                            (
+                                ScanCompleteness::NotCataloged,
+                                Some(format!(
                                 "{} cataloged no components; artifact contents were not recognized",
                                 scanner.name()
                             )),
-                        )
-                    } else if pin_downgraded {
-                        (ScanCompleteness::Partial, None)
-                    } else {
-                        (scan_completeness, None)
-                    };
+                            )
+                        } else if pin_downgraded {
+                            (ScanCompleteness::Partial, None)
+                        } else {
+                            // Where a graded OS package's release came from, so the
+                            // verdict can be audited.
+                            (scan_completeness, os_release_note.clone())
+                        };
                     // #4154: provisional pessimistic write, see CatalogSetTally.
                     let provisional = CatalogSetTally::is_provisional(
                         expects_catalog,
@@ -11518,10 +11723,11 @@ impl ScannerService {
                     );
 
                     // Update quarantine status
-                    self.update_quarantine_status_of(
+                    self.update_quarantine_status_in_set(
                         artifact_id,
                         Some(&artifact.checksum_sha256),
                         total,
+                        &mut quarantine_set,
                     )
                     .await?;
                 }
@@ -11578,6 +11784,26 @@ impl ScannerService {
             }
         }
 
+        // Every scanner has reported: a release that waited for the set
+        // (GHSA-rj72-8v4h-v48g) is written now. A set that returned early
+        // above never gets here, and its hold stays.
+        // A release that cannot be written leaves the hold in place, which is
+        // the safe side; the rest of the set's bookkeeping below still runs.
+        if let Err(e) = self
+            .finish_set_quarantine(
+                artifact_id,
+                Some(&artifact.checksum_sha256),
+                &mut quarantine_set,
+            )
+            .await
+        {
+            error!(
+                "Failed to write the release a clean scan set earned for artifact {}; \
+                 its hold stays: {}",
+                artifact_id, e
+            );
+        }
+
         // #4154: the set has finished. If anything in it assessed the
         // artifact, the provisionally `not_cataloged` rows get their own
         // completeness back; otherwise they stay `not_cataloged` (see
@@ -11596,6 +11822,20 @@ impl ScannerService {
         self.scan_result_service
             .recalculate_score(artifact.repository_id)
             .await?;
+
+        // A rescan changes what an operating-system package's stored health says, and
+        // nothing else would recalculate it: a quality gate reads that row. A package
+        // with no row (RPM and Alpine uploads do not run quality checks) gets none
+        // here, so a gate still has nothing to evaluate for it.
+        if hosted_file_is_os_package(&repository_format, upload_filename) || os_named_in_generic {
+            if let Err(e) =
+                crate::services::quality_check_service::QualityCheckService::new(self.db.clone())
+                    .refresh_existing_health(artifact_id)
+                    .await
+            {
+                warn!(artifact_id = %artifact_id, error = %e, "could not refresh the artifact's health score");
+            }
+        }
 
         // Submit SBOM to Dependency-Track if integration is configured.
         // Generates a CycloneDX SBOM from the scan_packages inventory
@@ -12452,7 +12692,48 @@ impl ScannerService {
     /// from overwriting a rejection set by an admin or another scanner.
     #[cfg(test)]
     async fn update_quarantine_status(&self, artifact_id: Uuid, findings_count: i32) -> Result<()> {
-        self.update_quarantine_status_of(artifact_id, None, findings_count)
+        let mut set = ScanSetQuarantine::default();
+        self.update_quarantine_status_in_set(artifact_id, None, findings_count, &mut set)
+            .await?;
+        self.finish_set_quarantine(artifact_id, None, &mut set)
+            .await
+    }
+
+    /// [`Self::update_quarantine_status`] for one scanner of a set that scans
+    /// the same artifact (GHSA-rj72-8v4h-v48g). The decision is taken on the
+    /// findings of every scanner that has reported so far. A decision that
+    /// holds, rejects or flags is written at once. A decision that RELEASES a
+    /// hold is not: it waits for [`Self::finish_set_quarantine`], so a clean
+    /// scanner that reports first cannot make the artifact downloadable while
+    /// a later scanner of the same set is still running, and a set that stops
+    /// early leaves the hold in place. `scanned` is the sha256 hex of the
+    /// bytes the scan read (#5646).
+    async fn update_quarantine_status_in_set(
+        &self,
+        scanned_artifact_id: Uuid,
+        scanned: Option<&str>,
+        findings_count: i32,
+        set: &mut ScanSetQuarantine,
+    ) -> Result<()> {
+        set.findings = set.findings.saturating_add(findings_count.max(0));
+        self.apply_set_quarantine(scanned_artifact_id, scanned, set, false)
+            .await
+    }
+
+    /// Every scanner of the set has reported: write the release that waited
+    /// for it, if one did. Decided again on the row's state now, so a hold or
+    /// rejection written since (by a later scanner of the set, or an admin)
+    /// stands.
+    async fn finish_set_quarantine(
+        &self,
+        scanned_artifact_id: Uuid,
+        scanned: Option<&str>,
+        set: &mut ScanSetQuarantine,
+    ) -> Result<()> {
+        if !std::mem::take(&mut set.release_deferred) {
+            return Ok(());
+        }
+        self.apply_set_quarantine(scanned_artifact_id, scanned, set, true)
             .await
     }
 
@@ -12520,16 +12801,20 @@ impl ScannerService {
         )
     }
 
-    /// [`Self::update_quarantine_status`] for the bytes `scanned` (sha256
-    /// hex) the scan read (#5646): see [`Self::scan_hold_row`]. The policy is
-    /// evaluated on `artifact_id`, whose scan results these are; the state
-    /// read and written is that of the row the verdict lands on.
-    async fn update_quarantine_status_of(
+    /// Decide and write the quarantine status for what `set` has established
+    /// so far, for the bytes `scanned` (sha256 hex) the scan read (#5646): see
+    /// [`Self::scan_hold_row`]. The policy is evaluated on
+    /// `scanned_artifact_id`, whose scan results these are; the state read and
+    /// written is that of the row the verdict lands on. Unless `finished`, a
+    /// release is recorded on `set` as waiting and not written.
+    async fn apply_set_quarantine(
         &self,
         scanned_artifact_id: Uuid,
         scanned: Option<&str>,
-        findings_count: i32,
+        set: &mut ScanSetQuarantine,
+        finished: bool,
     ) -> Result<()> {
+        let findings_count = set.findings;
         let Some((artifact_id, bind)) = self.scan_hold_row(scanned_artifact_id, scanned).await?
         else {
             return Ok(());
@@ -12593,7 +12878,15 @@ impl ScannerService {
         if matches!(current_status.as_deref(), Some("quarantined"))
             && !has_timed_hold
             && policy_result.as_ref().is_some_and(|p| p.allowed)
-            && crate::services::quarantine_service::release_cleared_scan_policy_hold_bound(
+        {
+            if !finished {
+                // The policy passes on what has reported so far; a scanner
+                // still to report may change that. Nothing else is written
+                // over a permanent hold, so there is nothing to do until then.
+                set.release_deferred = true;
+                return Ok(());
+            }
+            if crate::services::quarantine_service::release_cleared_scan_policy_hold_bound(
                 &self.db,
                 artifact_id,
                 None,
@@ -12601,8 +12894,9 @@ impl ScannerService {
                 bind.as_deref(),
             )
             .await?
-        {
-            current_status = Some("released".to_string());
+            {
+                current_status = Some("released".to_string());
+            }
         }
 
         let decision = post_scan_status_decision(
@@ -12611,6 +12905,10 @@ impl ScannerService {
             policy_result.as_ref(),
             has_timed_hold,
         );
+        if release_waits_for_set(&decision, finished) {
+            set.release_deferred = true;
+            return Ok(());
+        }
 
         if let Some(reason) = decision.reason.as_deref() {
             tracing::info!(
@@ -12693,10 +12991,11 @@ impl ScannerService {
                 .map_err(|e| AppError::Database(e.to_string()))?
                 .is_some_and(|now| Some(now.to_ascii_lowercase()) != bind)
         {
-            return Box::pin(self.update_quarantine_status_of(
+            return Box::pin(self.apply_set_quarantine(
                 scanned_artifact_id,
                 scanned,
-                findings_count,
+                set,
+                finished,
             ))
             .await;
         }
@@ -12724,6 +13023,23 @@ pub(crate) struct PostScanDecision {
     /// true when the quarantine-period branch must clear quarantine_until
     pub clear_until: bool,
     pub reason: Option<String>,
+}
+
+/// What one scanner set has established about an artifact so far.
+#[derive(Debug, Default)]
+pub(crate) struct ScanSetQuarantine {
+    /// Findings of every scanner in the set that has reported.
+    pub findings: i32,
+    /// A scanner's report would have released a hold. The release is written
+    /// when the set finishes, if it still applies then.
+    pub release_deferred: bool,
+}
+
+/// Whether `decision` releases a timed hold and so has to wait until every
+/// scanner of the set has reported. Anything that holds, rejects or only
+/// labels the artifact is written as soon as it is known.
+pub(crate) fn release_waits_for_set(decision: &PostScanDecision, finished: bool) -> bool {
+    !finished && decision.clear_until && decision.status == "released"
 }
 
 pub(crate) fn post_scan_status_decision(
@@ -14809,7 +15125,12 @@ mod tests {
 
         let scanner = scanner_for_fixture(&fx);
         scanner
-            .update_quarantine_status_of(tag_row, Some(&d1), 1)
+            .update_quarantine_status_in_set(
+                tag_row,
+                Some(&d1),
+                1,
+                &mut ScanSetQuarantine::default(),
+            )
             .await
             .expect("verdict for D1");
         let hold = |path: String| {
@@ -14831,7 +15152,12 @@ mod tests {
         let d1_row = hold(format!("v2/app/manifests/sha256:{d1}")).await;
 
         scanner
-            .update_quarantine_status_of(tag_row, Some(&d2), 1)
+            .update_quarantine_status_in_set(
+                tag_row,
+                Some(&d2),
+                1,
+                &mut ScanSetQuarantine::default(),
+            )
             .await
             .expect("verdict for D2");
         let tag_after_d2 = hold("v2/app/manifests/1.0".into()).await;
@@ -14925,6 +15251,103 @@ mod tests {
             Some("flagged"),
             "control: a failed scan of D2 flags the tag row"
         );
+    }
+
+    /// GHSA-rj72-8v4h-v48g, through the real writes: two scanners of one set
+    /// report on an artifact under an upload hold. Whatever the order, findings
+    /// end in `rejected`; the hold is never lifted by a scanner's own report;
+    /// and a set that stops before it finishes leaves the hold in place.
+    #[tokio::test]
+    async fn scanner_set_releases_a_held_artifact_only_when_it_finishes() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let scanner = scanner_for_fixture(&fx);
+        let until = Some(Utc::now() + chrono::Duration::hours(1));
+        let mut outcomes = Vec::new();
+        for (label, findings, finish) in [
+            ("clean-then-findings", [0, 3], true),
+            ("findings-then-clean", [3, 0], true),
+            ("all-clean", [0, 0], true),
+            ("all-clean-unfinished", [0, 0], false),
+        ] {
+            let artifact_id = Uuid::new_v4();
+            insert_test_artifact(&fx, artifact_id, label, Some("quarantined"), until).await;
+            // The helper writes one fixed path; give each case its own.
+            sqlx::query("UPDATE artifacts SET path = $2 WHERE id = $1")
+                .bind(artifact_id)
+                .bind(format!("{label}.bin"))
+                .execute(&fx.pool)
+                .await
+                .expect("distinct path");
+            let mut set = ScanSetQuarantine::default();
+            let mut during = Vec::new();
+            for count in findings {
+                scanner
+                    .update_quarantine_status_in_set(artifact_id, None, count, &mut set)
+                    .await
+                    .expect("scanner report");
+                during.push(quarantine_row(&fx.pool, artifact_id).await.0);
+            }
+            if finish {
+                scanner
+                    .finish_set_quarantine(artifact_id, None, &mut set)
+                    .await
+                    .expect("finish set");
+            }
+            let (status, _, has_until) = quarantine_row(&fx.pool, artifact_id).await;
+            outcomes.push((label, during, status, has_until));
+        }
+        // An artifact under no hold: what the set found is carried forward, so
+        // a clean scanner reporting last does not relabel it `clean`.
+        let mut unheld = Vec::new();
+        for (label, findings) in [
+            ("unheld-findings-first", [3, 0]),
+            ("unheld-clean-first", [0, 3]),
+        ] {
+            let artifact_id = Uuid::new_v4();
+            insert_test_artifact(&fx, artifact_id, label, None, None).await;
+            sqlx::query("UPDATE artifacts SET path = $2 WHERE id = $1")
+                .bind(artifact_id)
+                .bind(format!("{label}.bin"))
+                .execute(&fx.pool)
+                .await
+                .expect("distinct path");
+            let mut set = ScanSetQuarantine::default();
+            for count in findings {
+                scanner
+                    .update_quarantine_status_in_set(artifact_id, None, count, &mut set)
+                    .await
+                    .expect("scanner report");
+            }
+            scanner
+                .finish_set_quarantine(artifact_id, None, &mut set)
+                .await
+                .expect("finish set");
+            unheld.push((label, quarantine_row(&fx.pool, artifact_id).await.0));
+        }
+        fx.teardown().await;
+
+        for (label, status) in unheld {
+            assert_eq!(status.as_deref(), Some("flagged"), "{label}");
+        }
+        for (label, during, status, has_until) in outcomes {
+            assert!(
+                during.iter().all(|s| s.as_deref() != Some("released")),
+                "{label}: released by a scanner's own report: {during:?}"
+            );
+            let expected = match label {
+                "clean-then-findings" | "findings-then-clean" => ("rejected", false),
+                "all-clean" => ("released", false),
+                _ => ("quarantined", true),
+            };
+            assert_eq!(
+                (status.as_deref(), has_until),
+                (Some(expected.0), expected.1),
+                "{label}"
+            );
+        }
     }
 
     /// The regression test for the headline bug (#2912): an enabled scan policy
@@ -17475,7 +17898,10 @@ mod tests {
             ("maven", "commons-collections-3.2.1.jar"),
             ("gradle", "commons-collections-3.2.1.jar"),
             ("debian", "openssl_3.0.2-0ubuntu1_amd64.deb"),
+            ("debian", "di-utils_1.0_amd64.udeb"),
+            ("debian", "openssl-dbgsym_3.0.2-0ubuntu1_amd64.ddeb"),
             ("rpm", "openssl-3.0.7-18.el9.x86_64.rpm"),
+            ("alpine", "curl-8.14.1-r4.apk"),
             // #4154 (grace A3): an archive in a GENERIC repository is extracted
             // and inventoried like any other, so it expects a catalog too.
             ("generic", "bundle.tar.gz"),
@@ -17501,6 +17927,7 @@ mod tests {
             ("docker", "manifest.json"),
             ("helm", "chart-1.0.0.tgz"),
             ("not-a-format", "x.tgz"),
+            ("alpine", "APKINDEX.tar.gz"),
         ] {
             assert!(
                 !format_expects_catalog(f, filename),
@@ -19239,6 +19666,123 @@ mod tests {
             .join(SCAN_ARCHIVE_SUBDIR)
             .join("openssl-libs-3.0.7-17.el9_2.x86_64.rpm")
             .exists());
+    }
+
+    /// The files a hosted repository grades only against a release, and nothing
+    /// else: a `.deb` in a generic repository makes no such claim.
+    #[test]
+    fn test_only_maintained_releases_are_open_to_a_repository_admin() {
+        let on = |date: &str| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+        let maintained = |id: &str, version: &str, date: &str| {
+            OsRelease::new(id, version)
+                .unwrap()
+                .is_maintained_on(on(date))
+        };
+        let today = "2026-11-04";
+        for (id, version) in [
+            ("debian", "12"),
+            ("debian", "13"),
+            ("ubuntu", "24.04"),
+            ("rhel", "9"),
+            ("fedora", "43"),
+            ("amzn", "2023"),
+            ("alpine", "3.22"),
+            ("alpine", "edge"),
+        ] {
+            assert!(maintained(id, version, today), "{id}:{version}");
+        }
+        for (id, version) in [
+            // Ended.
+            ("debian", "11"),
+            ("ubuntu", "20.04"),
+            ("ubuntu", "25.04"),
+            ("ubuntu", "25.10"),
+            ("fedora", "41"),
+            ("fedora", "42"),
+            ("amzn", "2"),
+            ("alpine", "3.19"),
+            ("alpine", "3.20"),
+            ("alpine", "3.21"),
+            ("debian", "7"),
+            ("rhel", "5"),
+            // Not released, though the feed has them.
+            ("debian", "14"),
+            ("fedora", "46"),
+        ] {
+            assert!(!maintained(id, version, today), "{id}:{version}");
+        }
+        // The last day counts, the next does not.
+        assert!(maintained("debian", "12", "2028-06-30"));
+        assert!(!maintained("debian", "12", "2028-07-01"));
+        assert!(maintained("alpine", "edge", "2099-01-01"));
+    }
+
+    /// A reminder for maintainers, not a clock in the build: a date that has passed
+    /// only warns, because at runtime it just needs an instance administrator, and
+    /// an old branch's CI must not go red on a calendar date. It fails only when a
+    /// whole family has run out, or an entry could never apply.
+    #[test]
+    fn test_maintained_os_releases_are_current() {
+        let today = chrono::Utc::now().date_naive();
+        for (id, version, end) in MAINTAINED_OS_RELEASES {
+            let release = OsRelease::new(id, version);
+            assert!(
+                release.is_some(),
+                "{id}:{version} is not in the bundled feed"
+            );
+            let end = chrono::NaiveDate::parse_from_str(end, "%Y-%m-%d").expect("a date");
+            if today > end {
+                eprintln!(
+                    "MAINTAINED_OS_RELEASES: {id}:{version} ended on {end}; update the table"
+                );
+            }
+        }
+        for family in OsRelease::KNOWN_IDS {
+            assert!(
+                MAINTAINED_OS_RELEASES
+                    .iter()
+                    .any(|(id, version, _)| id == family
+                        && OsRelease::new(id, version).is_some_and(|r| r.is_maintained_on(today))),
+                "no {family} release is listed as maintained: update MAINTAINED_OS_RELEASES"
+            );
+        }
+    }
+
+    #[test]
+    fn test_hosted_file_is_os_package() {
+        for format in ["generic", "github", "mise", "aqua"] {
+            assert!(
+                file_is_os_package_in_generic(format, "curl_1_amd64.deb"),
+                "{format}"
+            );
+            assert!(
+                !file_is_os_package_in_generic(format, "notes.txt"),
+                "{format}"
+            );
+        }
+        assert!(!file_is_os_package_in_generic("debian", "curl_1_amd64.deb"));
+        assert!(!file_is_os_package_in_generic("npm", "curl_1_amd64.deb"));
+        for (format, file) in [
+            ("debian", "curl_7.88.1-10+deb12u15_amd64.deb"),
+            ("debian", "CURL_1_AMD64.DEB"),
+            ("debian", "curl-udeb_1_amd64.udeb"),
+            ("rpm", "curl-7.76.1-14.el9.x86_64.rpm"),
+            ("alpine", "curl-8.14.1-r4.apk"),
+        ] {
+            assert!(hosted_file_is_os_package(format, file), "{format} {file}");
+        }
+        for (format, file) in [
+            ("debian", "Packages.gz"),
+            ("rpm", "repomd.xml"),
+            ("alpine", "APKINDEX.tar.gz"),
+            ("generic", "curl_1_amd64.deb"),
+            ("npm", "curl-1.tgz"),
+            ("pypi", "curl-1.rpm"),
+            ("maven", "curl-1.apk"),
+            ("not-a-format", "curl_1_amd64.deb"),
+        ] {
+            assert!(!hosted_file_is_os_package(format, file), "{format} {file}");
+        }
     }
 
     /// #4113: the engine does not catalog a bare `.apk`, so the pin is an
@@ -31878,7 +32422,7 @@ tonic-build = "0.12"
         let gate_during =
             crate::services::quarantine_service::enforce_download_gate(&fx.pool, artifact_id).await;
         scanner
-            .update_quarantine_status_of(artifact_id, None, 0)
+            .update_quarantine_status(artifact_id, 0)
             .await
             .expect("quarantine update during the retry");
         let hold_during = source(fx.pool.clone()).await;
@@ -32244,7 +32788,7 @@ tonic-build = "0.12"
         let gate_during =
             crate::services::quarantine_service::enforce_download_gate(&fx.pool, artifact_id).await;
         scanner
-            .update_quarantine_status_of(artifact_id, None, 0)
+            .update_quarantine_status(artifact_id, 0)
             .await
             .expect("quarantine update during the retry");
         let hold_during = hold(fx.pool.clone()).await;
@@ -35655,6 +36199,351 @@ tonic-build = "0.12"
             );
 
             finish(fx).await;
+        }
+
+        /// A hosted artifact at `path` holding `content`, recorded under
+        /// `checksum`, so two artifacts can share bytes for the reuse path.
+        async fn seed_os_artifact(
+            fx: &tdh::Fixture,
+            path: &str,
+            checksum: &str,
+            content: Bytes,
+        ) -> Uuid {
+            let artifact_id = Uuid::new_v4();
+            let storage_key = format!("os/{artifact_id}/blob");
+            fx.state
+                .storage
+                .put(&storage_key, content.clone())
+                .await
+                .expect("store artifact bytes");
+            sqlx::query(
+                r#"
+                INSERT INTO artifacts (
+                    id, repository_id, name, version, path, size_bytes, checksum_sha256,
+                    content_type, storage_key, is_deleted
+                )
+                VALUES ($1, $2, 'pkg', '1.0', $3, $4, $5,
+                        'application/octet-stream', $6, false)
+                "#,
+            )
+            .bind(artifact_id)
+            .bind(fx.repo_id)
+            .bind(path)
+            .bind(content.len() as i64)
+            .bind(checksum)
+            .bind(&storage_key)
+            .execute(&fx.pool)
+            .await
+            .expect("insert artifact");
+            artifact_id
+        }
+
+        /// A `.deb` whose control file carries `version`, from Debian itself.
+        fn deb_of_version(version: &str) -> Bytes {
+            use crate::api::handlers::proxy_scan_archive::test_support::deb_with_control;
+            Bytes::from(deb_with_control(&format!(
+                "Package: curl\nVersion: {version}\nArchitecture: amd64\n\
+                 Maintainer: m <m@debian.org>\n"
+            )))
+        }
+
+        /// A scanner that completes with an empty catalog and no findings: what
+        /// the engine reports for an operating-system package with no release.
+        fn empty_catalog_scanner(fx: &tdh::Fixture) -> ScannerService {
+            make_scanner_service_with(
+                fx,
+                vec![FakeScanner::completed_with_catalog(
+                    "grype",
+                    vec![],
+                    vec![],
+                    Some(vec![]),
+                )],
+                None,
+            )
+        }
+
+        /// (is_reused, completeness, reason) of an artifact's completed scans.
+        async fn completed_rows(
+            pool: &PgPool,
+            artifact_id: Uuid,
+        ) -> Vec<(bool, String, Option<String>)> {
+            sqlx::query_as(
+                "SELECT is_reused, scan_completeness, scan_completeness_reason \
+                 FROM scan_results WHERE artifact_id = $1 AND status = 'completed'",
+            )
+            .bind(artifact_id)
+            .fetch_all(pool)
+            .await
+            .expect("completed rows")
+        }
+
+        /// A hosted Debian package is graded on a release or not at all. With no
+        /// release it is `partial` with the reason `block_unscanned` refuses; one
+        /// nobody could read that cataloged nothing keeps `not_cataloged`. With
+        /// the repository's distribution set, the same package is graded. The
+        /// scan also refreshes the stored health score, which must stop counting
+        /// the repository's security score for an ungraded package.
+        #[tokio::test]
+        async fn test_a_hosted_os_package_with_no_release_is_recorded_ungraded() {
+            use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+            let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+                return;
+            };
+            let scanner = empty_catalog_scanner(&fx);
+            let readable = seed_os_artifact(
+                &fx,
+                "pool/main/c/curl/curl_1.0-1_amd64.deb",
+                &fresh_checksum(),
+                deb_of_version("1.0-1"),
+            )
+            .await;
+            let unreadable = seed_os_artifact(
+                &fx,
+                "pool/main/c/curl/broken_1.0-1_amd64.deb",
+                &fresh_checksum(),
+                Bytes::from_static(b"not a package"),
+            )
+            .await;
+            sqlx::query(
+                "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade, \
+                     security_score, calculated_at, last_checked_at) \
+                 VALUES ($1, 55, 'D', 55, NOW(), NOW())",
+            )
+            .bind(readable)
+            .execute(&fx.pool)
+            .await
+            .expect("health");
+            for artifact in [readable, unreadable] {
+                scanner
+                    .scan_artifact_with_options(artifact, true, true)
+                    .await
+                    .expect("scan");
+            }
+            let readable_row = latest_scan_row(&fx.pool, readable, "grype").await;
+            let unreadable_row = latest_scan_row(&fx.pool, unreadable, "grype").await;
+            let security: Option<i32> = sqlx::query_scalar(
+                "SELECT security_score FROM artifact_health_scores WHERE artifact_id = $1",
+            )
+            .bind(readable)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("health row");
+
+            // The same package once the repository states its distribution.
+            sqlx::query(
+                "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)",
+            )
+            .bind(fx.repo_id)
+            .bind(crate::services::scanner_service::OS_RELEASE_CONFIG_KEY)
+            .bind("debian:12")
+            .execute(&fx.pool)
+            .await
+            .expect("setting");
+            let graded = seed_os_artifact(
+                &fx,
+                "pool/main/c/curl/curl_1.0-2_amd64.deb",
+                &fresh_checksum(),
+                deb_of_version("1.0-2"),
+            )
+            .await;
+            scanner
+                .scan_artifact_with_options(graded, true, true)
+                .await
+                .expect("scan");
+            let graded_row = latest_scan_row(&fx.pool, graded, "grype").await;
+            finish(fx).await;
+
+            assert_eq!(readable_row.status, "completed");
+            assert_eq!(readable_row.scan_completeness, "partial");
+            assert_eq!(
+                readable_row.scan_completeness_reason.as_deref(),
+                Some(OS_RELEASE_UNKNOWN_REASON)
+            );
+            assert_eq!(unreadable_row.scan_completeness, "not_cataloged");
+            assert_eq!(
+                unreadable_row.scan_completeness_reason.as_deref(),
+                Some(OS_RELEASE_UNKNOWN_REASON)
+            );
+            assert_eq!(security, None, "the scan must refresh the health score");
+            assert_ne!(
+                graded_row.scan_completeness_reason.as_deref(),
+                Some(OS_RELEASE_UNKNOWN_REASON),
+                "a package with a release to grade on is graded"
+            );
+        }
+
+        /// A distribution setting that cannot be read leaves the package
+        /// ungraded, even one that names its own release: the setting might
+        /// disagree with it. The same package with no setting row is graded on
+        /// the release it names.
+        #[tokio::test]
+        async fn test_an_unreadable_distribution_setting_leaves_the_package_ungraded() {
+            use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+            let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+                return;
+            };
+            let scanner = empty_catalog_scanner(&fx);
+            let marked = "pool/main/c/curl/curl_1.0-1+deb12u1_amd64.deb";
+            let before = seed_os_artifact(
+                &fx,
+                marked,
+                &fresh_checksum(),
+                deb_of_version("1.0-1+deb12u1"),
+            )
+            .await;
+            scanner
+                .scan_artifact_with_options(before, true, true)
+                .await
+                .expect("scan");
+            let named = latest_scan_row(&fx.pool, before, "grype").await;
+
+            // A NULL value does not decode as a setting: the read fails.
+            sqlx::query(
+                "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, NULL)",
+            )
+            .bind(fx.repo_id)
+            .bind(crate::services::scanner_service::OS_RELEASE_CONFIG_KEY)
+            .execute(&fx.pool)
+            .await
+            .expect("an unreadable setting");
+            let after = seed_os_artifact(
+                &fx,
+                "pool/main/c/curl/curl_1.0-2+deb12u1_amd64.deb",
+                &fresh_checksum(),
+                deb_of_version("1.0-2+deb12u1"),
+            )
+            .await;
+            scanner
+                .scan_artifact_with_options(after, true, true)
+                .await
+                .expect("scan");
+            let unread = latest_scan_row(&fx.pool, after, "grype").await;
+            finish(fx).await;
+
+            assert_ne!(
+                named.scan_completeness_reason.as_deref(),
+                Some(OS_RELEASE_UNKNOWN_REASON),
+                "with no setting the package's own release grades it"
+            );
+            assert_eq!(
+                unread.scan_completeness_reason.as_deref(),
+                Some(OS_RELEASE_UNKNOWN_REASON)
+            );
+        }
+
+        /// An operating-system package that cannot be graded never takes over
+        /// another artifact's scan of the same bytes, which may be a clean one
+        /// recorded without a release. Both cases: no release in a Debian
+        /// repository, and a package named in a generic one. A plain file with
+        /// the same bytes is the control: it does reuse that scan.
+        #[tokio::test]
+        async fn test_an_ungraded_os_package_does_not_reuse_another_scan() {
+            use crate::services::scan_state::{
+                OS_PACKAGE_IN_GENERIC_REASON, OS_RELEASE_UNKNOWN_REASON,
+            };
+            let _serial = tdh::scan_dedup_serial_lock().await;
+            let cases = [
+                ("debian", OS_RELEASE_UNKNOWN_REASON),
+                ("generic", OS_PACKAGE_IN_GENERIC_REASON),
+            ];
+            for (format, reason) in cases {
+                let Some(fx) = tdh::Fixture::setup("local", format).await else {
+                    return;
+                };
+                let scanner = empty_catalog_scanner(&fx);
+                let checksum = fresh_checksum();
+                let content = deb_of_version("1.0-1");
+                let source =
+                    seed_os_artifact(&fx, "docs/source.txt", &checksum, content.clone()).await;
+                let deb_path = "files/curl_1.0-1_amd64.deb";
+                let package = seed_os_artifact(&fx, deb_path, &checksum, content.clone()).await;
+                let control = seed_os_artifact(&fx, "docs/control.txt", &checksum, content).await;
+                // The control first, so the only scan it can reuse is the source's.
+                for artifact in [source, control, package] {
+                    scanner
+                        .scan_artifact_with_options(artifact, true, false)
+                        .await
+                        .expect("scan");
+                }
+                let source_rows = completed_rows(&fx.pool, source).await;
+                let package_rows = completed_rows(&fx.pool, package).await;
+                let control_rows = completed_rows(&fx.pool, control).await;
+                finish(fx).await;
+
+                let complete = "complete".to_string();
+                assert_eq!(source_rows, [(false, complete.clone(), None)], "{format}");
+                assert_eq!(
+                    package_rows,
+                    [(false, "partial".to_string(), Some(reason.to_string()))],
+                    "{format}: the package was scanned itself and is ungraded"
+                );
+                assert_eq!(
+                    control_rows,
+                    [(true, complete, None)],
+                    "{format}: a plain file reuses the scan of the same bytes"
+                );
+            }
+        }
+
+        /// A real operating-system package in a hosted repository of another
+        /// format has no distribution to be graded on, as in a generic one: its
+        /// zero-finding scan is `partial` and says why, never a complete clean.
+        /// A file only named like one (an Android `.apk` is a zip) is scanned as
+        /// any other file of that repository.
+        #[tokio::test]
+        async fn test_an_os_package_in_another_format_is_not_recorded_clean() {
+            use crate::api::handlers::proxy_scan_archive::test_support::deb_with_control;
+            use crate::services::scan_state::OS_PACKAGE_IN_GENERIC_REASON;
+            let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+                return;
+            };
+            let deb = deb_with_control("Package: curl\nVersion: 1.0-1\nArchitecture: amd64\n");
+            let cases: [(&str, Bytes, &str, Option<&str>); 2] = [
+                (
+                    "com/example/curl/1.0/curl-1.0.deb",
+                    Bytes::from(deb),
+                    "partial",
+                    Some(OS_PACKAGE_IN_GENERIC_REASON),
+                ),
+                (
+                    "com/example/app/1.0/app-1.0.apk",
+                    Bytes::from_static(b"PK\x03\x04 an Android package"),
+                    "complete",
+                    None,
+                ),
+            ];
+            let mut seen = Vec::new();
+            for (path, content, _, _) in &cases {
+                let artifact_id =
+                    seed_versioned_scannable_artifact(&fx, "pkg", "1.0", path, content.clone())
+                        .await;
+                let scanner = make_scanner_service_with(
+                    &fx,
+                    vec![FakeScanner::completed_with_catalog(
+                        "grype",
+                        vec![],
+                        vec![],
+                        Some(vec![]),
+                    )],
+                    None,
+                );
+                scanner
+                    .scan_artifact_with_options(artifact_id, true, true)
+                    .await
+                    .expect("scan orchestration must return Ok");
+                let row = latest_scan_row(&fx.pool, artifact_id, "grype").await;
+                seen.push((
+                    row.status,
+                    row.scan_completeness,
+                    row.scan_completeness_reason,
+                ));
+            }
+            finish(fx).await;
+            for ((path, _, completeness, reason), (status, got, why)) in cases.iter().zip(seen) {
+                assert_eq!(status, "completed", "{path}");
+                assert_eq!(got, *completeness, "{path}");
+                assert_eq!(why.as_deref(), *reason, "{path}");
+            }
         }
 
         /// #1966: an ISO9660 image in a GENERIC repository whose rootfs could
@@ -39128,5 +40017,141 @@ Status:    valid\n";
             }
         }
         assert_eq!(NoDb.vuln_db().await, None);
+    }
+}
+
+#[cfg(ak_test_shard = "services-2")]
+#[cfg(test)]
+mod scan_set_order_tests {
+    use super::{post_scan_status_decision, release_waits_for_set, ScanSetQuarantine};
+    use proptest::prelude::*;
+
+    /// `(quarantine_status, has_timed_hold)` after one scanner of a set
+    /// reports (`finished = false`) or after the set finishes, applying the
+    /// same guards as the two UPDATEs in `apply_set_quarantine`. No scan
+    /// policy is configured.
+    fn step(
+        state: (Option<String>, bool),
+        set: &mut ScanSetQuarantine,
+        finished: bool,
+    ) -> (Option<String>, bool) {
+        let (status, hold) = state;
+        let d = post_scan_status_decision(status.as_deref(), set.findings, None, hold);
+        if release_waits_for_set(&d, finished) {
+            set.release_deferred = true;
+            return (status, hold);
+        }
+        if d.clear_until {
+            if status.as_deref() == Some("quarantined") && hold {
+                return (Some(d.status), false);
+            }
+            (status, hold)
+        } else if !matches!(status.as_deref(), Some("quarantined") | Some("rejected")) {
+            (Some(d.status), hold)
+        } else {
+            (status, hold)
+        }
+    }
+
+    /// The states the row passes through: one per scanner, then the finish.
+    fn trace(start: (Option<String>, bool), findings: &[i32]) -> Vec<(Option<String>, bool)> {
+        let mut set = ScanSetQuarantine::default();
+        let mut state = start;
+        let mut seen = Vec::new();
+        for &f in findings {
+            set.findings += f;
+            state = step(state, &mut set, false);
+            seen.push(state.clone());
+        }
+        if std::mem::take(&mut set.release_deferred) {
+            state = step(state, &mut set, true);
+        }
+        seen.push(state);
+        seen
+    }
+
+    fn run(start: (Option<String>, bool), findings: &[i32]) -> (Option<String>, bool) {
+        trace(start, findings)
+            .pop()
+            .expect("at least the final state")
+    }
+
+    fn start_states() -> impl Strategy<Value = (Option<String>, bool)> {
+        prop_oneof![
+            Just((Some("quarantined".to_string()), true)),
+            Just((Some("quarantined".to_string()), false)),
+            Just((Some("rejected".to_string()), false)),
+            Just((Some("released".to_string()), false)),
+            Just((None, false)),
+            Just((Some("unscanned".to_string()), false)),
+            Just((Some("clean".to_string()), false)),
+            Just((Some("flagged".to_string()), false)),
+        ]
+    }
+
+    #[test]
+    fn a_clean_scanner_first_does_not_release_an_artifact_with_findings() {
+        let held = (Some("quarantined".to_string()), true);
+        assert_eq!(run(held.clone(), &[0, 3]).0.as_deref(), Some("rejected"));
+        assert_eq!(run(held.clone(), &[3, 0]).0.as_deref(), Some("rejected"));
+        assert_eq!(run(held, &[0, 0]).0.as_deref(), Some("released"));
+    }
+
+    /// The hold is in place after every scanner but the last: nothing is
+    /// released while a scanner of the set is still to report.
+    #[test]
+    fn a_held_artifact_stays_held_until_the_set_finishes() {
+        let held = (Some("quarantined".to_string()), true);
+        let seen = trace(held.clone(), &[0, 0, 0]);
+        assert_eq!(seen.len(), 4);
+        for state in &seen[..3] {
+            assert_eq!(state, &held, "released before the set finished");
+        }
+        assert_eq!(seen[3].0.as_deref(), Some("released"));
+    }
+
+    #[test]
+    fn only_a_release_waits() {
+        let held = Some("quarantined");
+        let released = post_scan_status_decision(held, 0, None, true);
+        assert!(release_waits_for_set(&released, false));
+        assert!(!release_waits_for_set(&released, true));
+        let rejected = post_scan_status_decision(held, 2, None, true);
+        assert!(!release_waits_for_set(&rejected, false));
+        let clean = post_scan_status_decision(None, 0, None, false);
+        assert!(!release_waits_for_set(&clean, false));
+    }
+
+    proptest! {
+        /// The status a scanner set leaves behind depends on what the scanners
+        /// found, not on the order they reported in, and the artifact is never
+        /// released before the last scanner has reported.
+        #[test]
+        fn final_status_is_independent_of_scanner_order(
+            start in start_states(),
+            findings in proptest::collection::vec(0i32..3, 1..5),
+            seed in any::<u64>(),
+        ) {
+            let mut shuffled = findings.clone();
+            // Deterministic permutation from the seed.
+            let mut s = seed;
+            for i in (1..shuffled.len()).rev() {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                shuffled.swap(i, (s >> 33) as usize % (i + 1));
+            }
+            let a = run(start.clone(), &findings);
+            let b = run(start.clone(), &shuffled);
+            prop_assert_eq!(&a, &b);
+            // And it is what a single scanner reporting the total would leave.
+            let total: i32 = findings.iter().sum();
+            prop_assert_eq!(&a, &run(start.clone(), &[total]));
+            // A hold in place at the start is not lifted by any scanner's own report.
+            if start == (Some("quarantined".to_string()), true) {
+                let seen = trace(start, &findings);
+                for state in &seen[..seen.len() - 1] {
+                    prop_assert_ne!(state.0.as_deref(), Some("released"));
+                }
+            }
+        }
     }
 }
