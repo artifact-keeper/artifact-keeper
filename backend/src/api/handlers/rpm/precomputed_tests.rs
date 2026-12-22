@@ -475,10 +475,17 @@ async fn an_upload_between_on_request_repomd_and_its_documents_is_consistent_697
     assert_eq!(patch_mode(&f, "on_request").await.0, StatusCode::OK);
     upload(&f, "alpha").await;
     let (_, first) = repodata(&f, "repomd.xml").await;
-    upload(&f, "beta").await;
-    assert_consistent(&f, &first, "replaced render").await;
+    // An upload before every document request: the client's own requests must
+    // not push out the revision it is reading.
+    for (file, package) in listed(&first).iter().zip(["beta", "bravo", "bolt"]) {
+        upload(&f, package).await;
+        let (status, body) = repodata(&f, file).await;
+        assert_eq!(status, StatusCode::OK, "{file} after {package}");
+        assert!(file.starts_with(&sha256_hex(&body)), "{file}");
+    }
     let (_, second) = repodata(&f, "repomd.xml").await;
-    assert_ne!(first, second, "control: the upload changed the metadata");
+    assert_ne!(first, second, "control: the uploads changed the metadata");
+    assert_consistent(&f, &first, "replaced render").await;
     assert_consistent(&f, &second, "current render").await;
 
     upload(&f, "gamma").await;
@@ -487,4 +494,104 @@ async fn an_upload_between_on_request_repomd_and_its_documents_is_consistent_697
     assert_consistent(&f, &second, "replaced render").await;
     assert_gone(&f, &first).await;
     f.teardown().await;
+}
+
+/// A virtual repository serves its documents by checksum too, and only to a
+/// caller who may read every member they describe: a render held for a wider
+/// caller is a 404 for the others (#6975, #4346).
+#[tokio::test]
+async fn a_virtual_serves_checksum_names_only_for_the_callers_members_6975() {
+    let Some(f) = tdh::Fixture::setup("virtual", "rpm").await else {
+        return;
+    };
+    tdh::publish_repo(&f.pool, f.repo_id).await;
+    let mut members = Vec::new();
+    for (label, visibility) in [("pubpkg", "public"), ("privpkg", "private")] {
+        let (id, key, _dir) = tdh::create_repo(&f.pool, "local", "rpm").await;
+        sqlx::query("UPDATE repositories SET visibility = $2::repository_visibility WHERE id = $1")
+            .bind(id)
+            .bind(visibility)
+            .execute(&f.pool)
+            .await
+            .expect("set member visibility");
+        let info = tdh::make_repo_info(id, &key, &f.storage_dir, "local", None);
+        tdh::seed_artifact(
+            &f.state,
+            &f.pool,
+            &info,
+            &format!("rpm/{label}/{label}-1.0-1.x86_64.rpm"),
+            &format!("packages/{label}-1.0-1.x86_64.rpm"),
+            label,
+            "1.0-1",
+            "application/x-rpm",
+            Bytes::from(format!("{label}-bytes")),
+            f.user_id,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 0)",
+        )
+        .bind(f.repo_id)
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .expect("insert virtual member");
+        members.push(id);
+    }
+    tdh::grant_repo_access(&f.pool, members[1], f.user_id).await;
+
+    let get = |insider: bool, file: String| {
+        let router = if insider {
+            f.router_with_auth(super::router())
+        } else {
+            f.router_anon(super::router())
+        };
+        let uri = format!("/{}/repodata/{file}", f.repo_key);
+        async move { tdh::send_with_headers(router, tdh::get(uri)).await }
+    };
+    let repomd = "repomd.xml".to_string();
+    // The wider render first, so that it is held when the anonymous caller asks.
+    let (_, wide, _) = get(true, repomd.clone()).await;
+    let mut refused = Vec::new();
+    for file in listed(&wide) {
+        refused.push(get(false, file).await.0);
+    }
+    let mut served = Vec::new();
+    for file in listed(&wide) {
+        served.push((get(true, file.clone()).await, file));
+    }
+    let (_, narrow, _) = get(false, repomd).await;
+    for file in listed(&narrow) {
+        served.push((get(false, file.clone()).await, file));
+    }
+
+    // Clean up before asserting.
+    for id in &members {
+        for sql in [
+            "DELETE FROM virtual_repo_members WHERE member_repo_id = $1",
+            "DELETE FROM artifacts WHERE repository_id = $1",
+            "DELETE FROM repositories WHERE id = $1",
+        ] {
+            sqlx::query(sql).bind(id).execute(&f.pool).await.ok();
+        }
+    }
+    f.teardown().await;
+
+    assert!(
+        listed(&wide)
+            .iter()
+            .all(|file| !listed(&narrow).contains(file)),
+        "control: the two callers see different documents"
+    );
+    assert_eq!(refused, [StatusCode::NOT_FOUND; 3]);
+    for ((status, body, headers), file) in &served {
+        assert_eq!(*status, StatusCode::OK, "{file}");
+        assert!(file.starts_with(&sha256_hex(body)), "{file}");
+        let cache_control = headers
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(cache_control.contains("private"), "{file}: {cache_control}");
+    }
 }
