@@ -1395,6 +1395,7 @@ arm api/handlers/rpm.rs::root_repodata metadata-leading-to-bytes `match path.as_
 arm api/handlers/rpm.rs::root_repodata metadata-leading-to-bytes `match path.as_str() => "filelists.xml.gz"`
 arm api/handlers/rpm.rs::root_repodata metadata-leading-to-bytes `match path.as_str() => "other.xml.gz"`
 arm api/handlers/rpm.rs::root_repodata metadata-only `match path.as_str() => "repomd.xml.asc"`
+arm api/handlers/rpm.rs::root_repodata metadata-leading-to-bytes `match path.as_str() => file if repo.repo_type != RepositoryType::Remote && checksum_named(file).is_some()`
 arm api/handlers/rpm.rs::root_repodata guard `match path.as_str() => _`
 arm api/handlers/rpm.rs::root_repodata_static metadata-only `match path.as_str() => "updateinfo.xml.gz"`
 arm api/handlers/rpm.rs::root_repodata_static metadata-only `match path.as_str() => "repomd.xml.key"`

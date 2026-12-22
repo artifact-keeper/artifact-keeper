@@ -693,11 +693,7 @@ async fn production_router_loopback_http_contract_4216() {
         .await
         .unwrap();
     assert_eq!(metadata.status(), StatusCode::OK);
-    assert!(metadata
-        .text()
-        .await
-        .unwrap()
-        .contains("repodata/primary.xml.gz"));
+    assert!(metadata.text().await.unwrap().contains("-primary.xml.gz"));
     // The repository is private: without credentials neither the per-root
     // metadata nor the package is served, and nothing can be written.
     for url in [
@@ -1082,6 +1078,40 @@ async fn rotation_dual_signs_repomd_and_serves_both_keys_1329() {
                 .iter()
                 .any(|sig| sig.verify(&public, repomd.as_bytes()).is_ok()),
             "each key alone verifies the dual-signed repomd.xml"
+        );
+    }
+    f.teardown().await;
+}
+
+/// `repomd.xml` of a nested root lists documents that the root serves, and
+/// only that root: a checksum it does not list is a 404 (#6975).
+#[tokio::test]
+async fn roots_serve_the_checksum_names_their_repomd_lists_6975() {
+    let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
+        return;
+    };
+    depth(&f, 1, StatusCode::OK).await;
+    let base = format!("/rpm/{}", f.repo_key);
+    upload(&f, &format!("a/{RPM}"), "root-a").await;
+    upload(&f, &format!("b/{RPM}"), "root-b").await;
+    let (_, primary) = get(&f, &format!("{base}/a/repodata/primary.xml.gz")).await;
+    let checksum = sha256_hex(&primary);
+    let name = format!("{checksum}-primary.xml.gz");
+    let (_, repomd) = get(&f, &format!("{base}/a/repodata/repomd.xml")).await;
+    assert!(String::from_utf8_lossy(&repomd).contains(&format!("href=\"repodata/{name}\"")));
+    let (status, named) = get(&f, &format!("{base}/a/repodata/{name}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(named, primary);
+    for path in [
+        format!("b/repodata/{name}"),
+        format!("a/repodata/{checksum}-filelists.xml.gz"),
+        format!("a/repodata/{}-primary.xml.gz", "0".repeat(64)),
+        "a/repodata/abc-primary.xml.gz".to_string(),
+    ] {
+        assert_eq!(
+            get(&f, &format!("{base}/{path}")).await.0,
+            StatusCode::NOT_FOUND,
+            "{path}"
         );
     }
     f.teardown().await;

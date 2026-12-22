@@ -133,7 +133,7 @@ async fn depth_archive_roundtrip_preserves_content_and_refuses_conflicts_4216() 
         assert_eq!(bytes, expected);
         let (status, xml) = native(&f, "GET", &format!("{root}/repodata/repomd.xml"), "").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(String::from_utf8_lossy(&xml).contains("repodata/primary.xml.gz"));
+        assert!(String::from_utf8_lossy(&xml).contains("-primary.xml.gz"));
         let (status, primary) =
             native(&f, "GET", &format!("{root}/repodata/primary.xml.gz"), "").await;
         assert_eq!(status, StatusCode::OK);

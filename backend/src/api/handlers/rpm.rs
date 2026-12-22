@@ -7,6 +7,8 @@
 //!   GET  /rpm/{repo_key}/repodata/primary.xml.gz    - Primary package metadata
 //!   GET  /rpm/{repo_key}/repodata/filelists.xml.gz  - File lists (stub)
 //!   GET  /rpm/{repo_key}/repodata/other.xml.gz      - Other metadata (stub)
+//!   GET  /rpm/{repo_key}/repodata/{sha256}-{primary,filelists,other}.xml.gz
+//!                                                    - The same documents under the names repomd.xml lists
 //!   GET  /rpm/{repo_key}/repodata/updateinfo.xml.gz - Update advisories (stub)
 //!   GET  /rpm/{repo_key}/repodata/repomd.xml.asc    - Detached OpenPGP signature
 //!   GET  /rpm/{repo_key}/repodata/repomd.xml.key    - OpenPGP public key
@@ -109,6 +111,9 @@ async fn root_repodata(
         "filelists.xml.gz" => filelists_xml_gz(State(state), auth, Path(repo_key)).await,
         "other.xml.gz" => other_xml_gz(State(state), auth, Path(repo_key)).await,
         "repomd.xml.asc" => repomd_xml_asc(State(state), auth, Path(repo_key)).await,
+        file if repo.repo_type != RepositoryType::Remote && checksum_named(file).is_some() => {
+            root_checksum_named(&state, auth, &repo, file).await
+        }
         _ => return root_repodata_static(state, repo_key, path).await,
     };
     generated.map(|resp| {
@@ -165,15 +170,17 @@ async fn depth_response(
         if file == "repomd.xml.key" {
             return public_key(state, repo).await;
         }
-        if !matches!(
-            file,
-            "repomd.xml"
-                | "repomd.xml.asc"
-                | "primary.xml.gz"
-                | "filelists.xml.gz"
-                | "other.xml.gz"
-                | "updateinfo.xml.gz"
-        ) {
+        if checksum_named(file).is_none()
+            && !matches!(
+                file,
+                "repomd.xml"
+                    | "repomd.xml.asc"
+                    | "primary.xml.gz"
+                    | "filelists.xml.gz"
+                    | "other.xml.gz"
+                    | "updateinfo.xml.gz"
+            )
+        {
             return Err((StatusCode::NOT_FOUND, "Metadata not found").into_response());
         }
         if file == "updateinfo.xml.gz" {
@@ -1179,8 +1186,181 @@ async fn repodata_set_at(
         .map(RepodataSet::Rendered)
 }
 
+/// The document a `<sha256>-<document>` name asks for, or `None` when `file`
+/// is not such a name. `repomd.xml` lists the compressed indexes under these
+/// names, so a name always means the same bytes (#6975).
+fn checksum_named(file: &str) -> Option<&str> {
+    let (checksum, document) = file.split_once('-')?;
+    let is_sha256 = checksum.len() == 64
+        && checksum
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    (is_sha256
+        && matches!(
+            document,
+            "primary.xml.gz" | "filelists.xml.gz" | "other.xml.gz"
+        ))
+    .then_some(document)
+}
+
+/// Whether `repomd_xml` lists `file`, a [`checksum_named`] document.
+fn repomd_lists(repomd_xml: &[u8], file: &str) -> bool {
+    std::str::from_utf8(repomd_xml)
+        .is_ok_and(|xml| xml.contains(&format!("<location href=\"repodata/{file}\"/>")))
+}
+
+fn rendered_document(rendered: &RenderedRepodata, document: &str) -> Option<Bytes> {
+    match document {
+        "primary.xml.gz" => Some(rendered.primary_gz.clone()),
+        "filelists.xml.gz" => Some(rendered.filelists_gz.clone()),
+        "other.xml.gz" => Some(rendered.other_gz.clone()),
+        _ => None,
+    }
+}
+
+fn metadata_not_found() -> Response {
+    (StatusCode::NOT_FOUND, "Metadata not found").into_response()
+}
+
+/// A [`checksum_named`] document of a depth-zero repository. An active
+/// publication lists its documents under fixed names, so none of these names
+/// belongs to it, and the live documents stay hidden behind it.
+async fn root_checksum_named(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
+    repo: &RepoInfo,
+    file: &str,
+) -> Result<Response, Response> {
+    if fetch_active_publication_prefix(&state.db, repo.id)
+        .await?
+        .is_some()
+    {
+        return Err(metadata_not_found());
+    }
+    repodata_document(state, auth, repo, "", file).await
+}
+
+/// Serve `file`, a [`checksum_named`] `document`, from the revision whose
+/// `repomd.xml` lists it: the current one, or the one before it for a client
+/// that read `repomd.xml` just before a rebuild (#6975). Any other checksum
+/// is a 404, never another revision's bytes.
+async fn checksum_named_document(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
+    repo: &RepoInfo,
+    root: &str,
+    file: &str,
+    document: &str,
+) -> Result<Response, Response> {
+    match repodata_set_at(state, auth, repo, root).await? {
+        RepodataSet::Stored(stored) => {
+            let current = repomd_lists(&stored.repomd_xml, file);
+            let found = if current {
+                let size = stored.sizes.get(document).copied();
+                stream_stored_document(
+                    state,
+                    &stored.location,
+                    &stored.key(document),
+                    document,
+                    size,
+                )
+                .await?
+            } else {
+                previous_stored_document(state, repo, root, file, document).await?
+            };
+            if let Some(response) = found {
+                return Ok(response);
+            }
+            if current {
+                // The object is gone from storage. A render of the same
+                // packages has the same bytes; the check below makes sure.
+                warn!(
+                    repo_id = %repo.id,
+                    root,
+                    revision = stored.revision,
+                    file,
+                    "stored RPM repodata document missing; rebuilding"
+                );
+                let _ = rpm_repodata_builder::mark_dirty(&state.db, repo.id, root).await;
+                cached_repodata_at(state, auth, repo, root).await?;
+            }
+        }
+        RepodataSet::Rendered(rendered) => {
+            if repomd_lists(&rendered.repomd_xml, file) {
+                return rendered_document(&rendered, document)
+                    .map(|bytes| repodata_bytes_response(document, bytes))
+                    .ok_or_else(metadata_not_found);
+            }
+        }
+    }
+    // Renders this process still holds, keyed by the members the caller may
+    // read (#4346) as the ones above are.
+    let repo_ids = repodata_repo_ids(&state.db, auth, repo).await?;
+    let retained = state
+        .rpm_repodata_cache
+        .retained_scoped(repo.id, root, &repo_ids)
+        .await;
+    retained
+        .iter()
+        .find(|rendered| repomd_lists(&rendered.repomd_xml, file))
+        .and_then(|rendered| rendered_document(rendered, document))
+        .map(|bytes| repodata_bytes_response(document, bytes))
+        .ok_or_else(metadata_not_found)
+}
+
+/// `file` from the stored revision before the current one, when that
+/// revision's `repomd.xml` lists it.
+async fn previous_stored_document(
+    state: &SharedState,
+    repo: &RepoInfo,
+    root: &str,
+    file: &str,
+    document: &str,
+) -> Result<Option<Response>, Response> {
+    let Some((location, prefix)) =
+        rpm_repodata_builder::previous_revision(&state.db, repo.id, root)
+            .await
+            .map_err(IntoResponse::into_response)?
+    else {
+        return Ok(None);
+    };
+    let storage = state.storage_for_repo_or_500(&location)?;
+    match storage.get(&format!("{prefix}/repomd.xml")).await {
+        Ok(repomd_xml) if repomd_lists(&repomd_xml, file) => {}
+        Ok(_) | Err(crate::error::AppError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(crate::api::handlers::storage_err_plain(&e)),
+    }
+    let key = format!("{prefix}/{document}");
+    stream_stored_document(state, &location, &key, document, None).await
+}
+
+/// Stream the stored `document` at `key`; `None` when the object is absent.
+async fn stream_stored_document(
+    state: &SharedState,
+    location: &crate::storage::StorageLocation,
+    key: &str,
+    document: &str,
+    size: Option<u64>,
+) -> Result<Option<Response>, Response> {
+    let storage = state.storage_for_repo_or_500(location)?;
+    match storage.get_stream(key).await {
+        Ok(stream) => {
+            let mut response = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, publication_content_type(document));
+            if let Some(size) = size {
+                response = response.header(CONTENT_LENGTH, size);
+            }
+            Ok(Some(response.body(Body::from_stream(stream)).unwrap()))
+        }
+        Err(crate::error::AppError::NotFound(_)) => Ok(None),
+        Err(e) => Err(crate::api::handlers::storage_err_plain(&e)),
+    }
+}
+
 /// One generated `repodata/` document of `root`: `repomd.xml`, its detached
-/// signature, or one of the three compressed indexes.
+/// signature, or one of the three compressed indexes, by its fixed name
+/// (always the current revision) or the [`checksum_named`] one.
 async fn repodata_document(
     state: &SharedState,
     auth: Option<&AuthExtension>,
@@ -1188,6 +1368,9 @@ async fn repodata_document(
     root: &str,
     file: &str,
 ) -> Result<Response, Response> {
+    if let Some(document) = checksum_named(file) {
+        return checksum_named_document(state, auth, repo, root, file, document).await;
+    }
     let set = repodata_set_at(state, auth, repo, root).await?;
     let rendered = match (&set, file) {
         (_, "repomd.xml") => return Ok(repodata_bytes_response(file, set.repomd_xml())),
@@ -1199,13 +1382,9 @@ async fn repodata_document(
         }
         (RepodataSet::Rendered(rendered), _) => rendered,
     };
-    let bytes = match file {
-        "primary.xml.gz" => rendered.primary_gz.clone(),
-        "filelists.xml.gz" => rendered.filelists_gz.clone(),
-        "other.xml.gz" => rendered.other_gz.clone(),
-        _ => return Err((StatusCode::NOT_FOUND, "Metadata not found").into_response()),
-    };
-    Ok(repodata_bytes_response(file, bytes))
+    rendered_document(rendered, file)
+        .map(|bytes| repodata_bytes_response(file, bytes))
+        .ok_or_else(metadata_not_found)
 }
 
 fn repodata_bytes_response(file: &str, bytes: Bytes) -> Response {
@@ -1229,38 +1408,26 @@ async fn stored_repodata_response(
     file: &str,
 ) -> Result<Response, Response> {
     if !matches!(file, "primary.xml.gz" | "filelists.xml.gz" | "other.xml.gz") {
-        return Err((StatusCode::NOT_FOUND, "Metadata not found").into_response());
+        return Err(metadata_not_found());
     }
-    let storage = state.storage_for_repo_or_500(&stored.location)?;
-    match storage.get_stream(&stored.key(file)).await {
-        Ok(stream) => {
-            let mut response = Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, publication_content_type(file));
-            if let Some(size) = stored.sizes.get(file) {
-                response = response.header(CONTENT_LENGTH, *size);
-            }
-            Ok(response.body(Body::from_stream(stream)).unwrap())
-        }
-        Err(crate::error::AppError::NotFound(_)) => {
-            warn!(
-                repo_id = %repo.id,
-                root,
-                revision = stored.revision,
-                file,
-                "stored RPM repodata document missing; rendering on request and rebuilding"
-            );
-            let _ = rpm_repodata_builder::mark_dirty(&state.db, repo.id, root).await;
-            let rendered = cached_repodata_at(state, auth, repo, root).await?;
-            let bytes = match file {
-                "primary.xml.gz" => rendered.primary_gz.clone(),
-                "filelists.xml.gz" => rendered.filelists_gz.clone(),
-                _ => rendered.other_gz.clone(),
-            };
-            Ok(repodata_bytes_response(file, bytes))
-        }
-        Err(e) => Err(crate::api::handlers::storage_err_plain(&e)),
+    let size = stored.sizes.get(file).copied();
+    if let Some(response) =
+        stream_stored_document(state, &stored.location, &stored.key(file), file, size).await?
+    {
+        return Ok(response);
     }
+    warn!(
+        repo_id = %repo.id,
+        root,
+        revision = stored.revision,
+        file,
+        "stored RPM repodata document missing; rendering on request and rebuilding"
+    );
+    let _ = rpm_repodata_builder::mark_dirty(&state.db, repo.id, root).await;
+    let rendered = cached_repodata_at(state, auth, repo, root).await?;
+    rendered_document(&rendered, file)
+        .map(|bytes| repodata_bytes_response(file, bytes))
+        .ok_or_else(metadata_not_found)
 }
 
 /// Metadata JSON held in memory at once by a repodata render (#4544). Rows
@@ -2368,8 +2535,8 @@ impl<W: Write> RepodataWriter<W> {
 }
 
 /// `updateinfo.xml.gz` (an empty advisory list) and the values `repomd.xml`
-/// advertises for it. Constant, so it is rendered per request and never
-/// stored.
+/// advertises for it. Constant, so it is rendered per request, never stored,
+/// and listed under its fixed name.
 struct UpdateinfoDoc {
     gz: Vec<u8>,
     sha256: String,
@@ -2415,7 +2582,7 @@ fn repomd_document<W>(
 <repomd xmlns="http://linux.duke.edu/metadata/repo" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
   <revision>{timestamp}</revision>
   <data type="primary">
-    <location href="repodata/primary.xml.gz"/>
+    <location href="repodata/{primary_sha256}-primary.xml.gz"/>
     <checksum type="sha256">{primary_sha256}</checksum>
     <open-checksum type="sha256">{primary_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2423,7 +2590,7 @@ fn repomd_document<W>(
     <open-size>{primary_open_size}</open-size>
   </data>
   <data type="filelists">
-    <location href="repodata/filelists.xml.gz"/>
+    <location href="repodata/{filelists_sha256}-filelists.xml.gz"/>
     <checksum type="sha256">{filelists_sha256}</checksum>
     <open-checksum type="sha256">{filelists_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2431,7 +2598,7 @@ fn repomd_document<W>(
     <open-size>{filelists_open_size}</open-size>
   </data>
   <data type="other">
-    <location href="repodata/other.xml.gz"/>
+    <location href="repodata/{other_sha256}-other.xml.gz"/>
     <checksum type="sha256">{other_sha256}</checksum>
     <open-checksum type="sha256">{other_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2815,8 +2982,9 @@ async fn other_xml_gz(
 // repodata files. Upstream RPM repositories typically reference their
 // real metadata payloads via checksum-prefixed names listed inside
 // repomd.xml (e.g. `repodata/abc123...-primary.xml.gz`). When the
-// repository is Remote we proxy those paths verbatim; for Hosted
-// repos there is no such file so we 404.
+// repository is Remote we proxy those paths verbatim. The ones generated
+// repodata lists are served by `root_checksum_named` before this (#6975);
+// any other name is a 404 there.
 // ---------------------------------------------------------------------------
 
 async fn repodata_proxy(

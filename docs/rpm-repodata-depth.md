@@ -178,6 +178,14 @@ depth zero, where the repository has one root.
   storage, and `repomd.xml.asc` is signed per request over the stored
   `repomd.xml`, so a signing key rotation takes effect at once. The bytes are
   the ones the on-request render produces for the same packages.
+- `repomd.xml` lists the three documents under names that carry their
+  checksum (`repodata/<sha256>-primary.xml.gz`), so a client that read
+  `repomd.xml` before a rebuild never receives the next revision's documents
+  (#6975). A name is served while its revision is the current or the previous
+  one, and is a 404 after that; the client then reads `repomd.xml` again. The
+  fixed names (`primary.xml.gz` and so on) are still served and always return
+  the current revision. Metadata rendered on request works the same way, with
+  the previous render held in the memory of the replica that made it.
 - A root that has never been built (every root right after the upgrade to
   1.12.0, and a new root until its first build) renders on request, as
   before. An empty root is not stored: it renders an empty document.

@@ -369,3 +369,105 @@ async fn rebuild_requires_repository_write_permission_4544() {
     }
     f.teardown().await;
 }
+
+/// The compressed documents `repomd` lists, as a client reads them.
+fn listed(repomd: &[u8]) -> Vec<String> {
+    let files: Vec<String> = std::str::from_utf8(repomd)
+        .unwrap()
+        .split("<location href=\"repodata/")
+        .skip(1)
+        .map(|rest| rest.split('"').next().unwrap().to_string())
+        .filter(|file| file != "updateinfo.xml.gz")
+        .collect();
+    assert_eq!(files.len(), 3, "primary, filelists and other: {files:?}");
+    files
+}
+
+async fn repodata(f: &tdh::Fixture, file: &str) -> (StatusCode, Bytes) {
+    request(
+        f,
+        "GET",
+        &format!("/rpm/{}/repodata/{file}", f.repo_key),
+        Body::empty(),
+    )
+    .await
+}
+
+/// Every document `repomd` lists is served, with the bytes its name and its
+/// checksum promise.
+async fn assert_consistent(f: &tdh::Fixture, repomd: &[u8], when: &str) {
+    let xml = std::str::from_utf8(repomd).unwrap();
+    for file in listed(repomd) {
+        let (status, body) = repodata(f, &file).await;
+        assert_eq!(status, StatusCode::OK, "{when}: {file}");
+        let checksum = sha256_hex(&body);
+        assert!(
+            xml.contains(&format!("<checksum type=\"sha256\">{checksum}</checksum>")),
+            "{when}: {file} is not the document this repomd.xml describes"
+        );
+        assert!(file.starts_with(&checksum), "{when}: {file}");
+    }
+}
+
+async fn assert_gone(f: &tdh::Fixture, repomd: &[u8]) {
+    for file in listed(repomd) {
+        assert_eq!(repodata(f, &file).await.0, StatusCode::NOT_FOUND, "{file}");
+    }
+}
+
+/// A client that read `repomd.xml` just before a rebuild gets the documents
+/// that `repomd.xml` describes, not the next revision's. Once the revision
+/// is gone they are a 404, never other bytes (#6975).
+#[tokio::test]
+async fn a_rebuild_between_repomd_and_its_documents_is_consistent_6975() {
+    let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
+        return;
+    };
+    upload(&f, "alpha").await;
+    assert_eq!(rebuild(&f, "?wait=true").await.0, StatusCode::OK);
+    let (_, first) = repodata(&f, "repomd.xml").await;
+    assert_consistent(&f, &first, "current revision").await;
+
+    upload(&f, "beta").await;
+    assert_eq!(rebuild(&f, "?wait=true").await.0, StatusCode::OK);
+    let (_, second) = repodata(&f, "repomd.xml").await;
+    assert_ne!(first, second, "control: the rebuild changed the metadata");
+    assert_consistent(&f, &first, "previous revision").await;
+    assert_consistent(&f, &second, "current revision").await;
+
+    // The fixed names stay, and always mean the current revision.
+    let fixed = documents(&f).await;
+    for (file, fixed) in listed(&second).iter().zip(&fixed[1..]) {
+        assert_eq!(&repodata(&f, file).await.1, fixed, "{file}");
+    }
+
+    upload(&f, "gamma").await;
+    assert_eq!(rebuild(&f, "?wait=true").await.0, StatusCode::OK);
+    assert_gone(&f, &first).await;
+    assert_consistent(&f, &second, "previous revision").await;
+    f.teardown().await;
+}
+
+/// The same for metadata rendered on request, where an upload is visible on
+/// the next read (#6975).
+#[tokio::test]
+async fn an_upload_between_on_request_repomd_and_its_documents_is_consistent_6975() {
+    let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
+        return;
+    };
+    assert_eq!(patch_mode(&f, "on_request").await.0, StatusCode::OK);
+    upload(&f, "alpha").await;
+    let (_, first) = repodata(&f, "repomd.xml").await;
+    upload(&f, "beta").await;
+    assert_consistent(&f, &first, "replaced render").await;
+    let (_, second) = repodata(&f, "repomd.xml").await;
+    assert_ne!(first, second, "control: the upload changed the metadata");
+    assert_consistent(&f, &second, "current render").await;
+
+    upload(&f, "gamma").await;
+    let (_, third) = repodata(&f, "repomd.xml").await;
+    assert_consistent(&f, &third, "current render").await;
+    assert_consistent(&f, &second, "replaced render").await;
+    assert_gone(&f, &first).await;
+    f.teardown().await;
+}

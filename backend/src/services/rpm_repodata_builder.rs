@@ -1196,6 +1196,35 @@ pub async fn stored_revision(
     }))
 }
 
+/// Where the revision `root` served before the current one is stored: its
+/// location and key prefix. The builder keeps that revision's objects until
+/// the next build, so a client that read its `repomd.xml` just before the
+/// swap can still fetch the documents it names (#6975).
+pub async fn previous_revision(
+    db: &PgPool,
+    repo_id: Uuid,
+    root: &str,
+) -> Result<Option<(StorageLocation, String)>> {
+    let row: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT rv.revision, rv.storage_backend, rv.storage_path \
+           FROM rpm_repodata_roots rr \
+           JOIN rpm_repodata_revisions rv \
+             ON rv.repository_id = rr.repository_id AND rv.root = rr.root \
+            AND rv.revision = rr.previous_revision \
+          WHERE rr.repository_id = $1 AND rr.root = $2",
+    )
+    .bind(repo_id)
+    .bind(root)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.map(|(revision, backend, path)| {
+        (
+            StorageLocation { backend, path },
+            revision_prefix(repo_id, root, revision),
+        )
+    }))
+}
+
 /// Mark `root` dirty (a stored document was unreadable): the next tick
 /// rebuilds it.
 pub async fn mark_dirty(db: &PgPool, repo_id: Uuid, root: &str) -> Result<()> {

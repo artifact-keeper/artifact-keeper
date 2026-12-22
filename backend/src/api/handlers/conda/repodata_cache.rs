@@ -161,6 +161,7 @@ fn config(scope_kind: &'static str, max_entries: usize, max_bytes: usize) -> Rev
         max_partitions_per_scope: 1,
         lock_stripes: max_entries,
         incomplete_ttl: Duration::from_secs(60),
+        keep_previous: false,
     }
 }
 

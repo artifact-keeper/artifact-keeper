@@ -90,8 +90,9 @@ use super::repo_metadata_revision_cache::{
     CachedRender, Fingerprint, RepoMetadataRevisionCache, RevisionCacheConfig,
 };
 
-/// Soft cap on cached roots. Each repository/root holds exactly one entry
-/// (its current revision), so this bounds the number of distinct RPM roots
+/// Soft cap on cached roots. Each repository/root holds one entry per member
+/// set (its current render and, while the byte budget allows, the one that
+/// render replaced, #6975), so this bounds the number of distinct RPM roots
 /// kept warm per process.
 pub const RPM_REPODATA_CACHE_MAX_ENTRIES: usize = 32;
 
@@ -251,6 +252,7 @@ impl RpmRepodataCache {
             max_partitions_per_scope: RPM_REPODATA_CACHE_MAX_MEMBER_SETS,
             lock_stripes: RPM_REPODATA_CACHE_MAX_ENTRIES,
             incomplete_ttl: INCOMPLETE_RENDER_TTL,
+            keep_previous: true,
         })
     }
 
@@ -388,6 +390,40 @@ mod tests {
             other_gz: Bytes::copy_from_slice(format!("other-{tag}").as_bytes()),
             cacheable: true,
             valid_until: None,
+        }
+    }
+
+    /// The render a change replaced stays available beside the current one,
+    /// unless the byte budget needs the room (#6975).
+    #[tokio::test]
+    async fn the_replaced_render_is_retained_within_the_byte_budget_6975() {
+        let repo = Uuid::new_v4();
+        let weight = rendered("a").total_bytes();
+        for (max_bytes, expected) in [
+            (2 * weight, vec!["repomd-c", "repomd-b"]),
+            (2 * weight - 1, vec!["repomd-c"]),
+        ] {
+            let cache = RpmRepodataCache::with_limits(8, max_bytes);
+            for (count, tag) in [(1, "a"), (2, "b"), (3, "c")] {
+                cache
+                    .get_or_render(repo, fp(count, 1, vec![repo]), || async move {
+                        Ok::<_, ()>(rendered(tag))
+                    })
+                    .await
+                    .unwrap();
+            }
+            let held: Vec<Bytes> = cache
+                .retained_scoped(repo, "", &[repo])
+                .await
+                .iter()
+                .map(|r| r.repomd_xml.clone())
+                .collect();
+            assert_eq!(held, expected, "budget {max_bytes}");
+            // Another caller's member set never sees them (#4346).
+            assert!(cache
+                .retained_scoped(repo, "", &[Uuid::new_v4()])
+                .await
+                .is_empty());
         }
     }
 

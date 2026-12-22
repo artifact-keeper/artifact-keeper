@@ -111,6 +111,11 @@ pub struct RevisionCacheConfig {
     /// How long a non-cacheable render is shared before the next request
     /// renders again.
     pub incomplete_ttl: Duration,
+    /// Keep the render an entry replaced, for
+    /// [`RepoMetadataRevisionCache::retained_scoped`]. For formats whose
+    /// index names its documents by checksum: a client that read the index
+    /// just before a change still finds the documents it lists (#6975).
+    pub keep_previous: bool,
 }
 
 /// Cache key: repository id, scope, and the render's partition.
@@ -120,6 +125,8 @@ pub(crate) struct CacheEntry<F, V> {
     pub(crate) fingerprint: F,
     pub(crate) rendered: Arc<V>,
     pub(crate) rendered_at: Instant,
+    /// The render this one replaced ([`RevisionCacheConfig::keep_previous`]).
+    pub(crate) previous: Option<Arc<V>>,
 }
 
 /// Fingerprint-validated, single-flight cache of rendered metadata sets.
@@ -216,6 +223,27 @@ impl<F: Fingerprint, V: CachedRender> RepoMetadataRevisionCache<F, V> {
         }
     }
 
+    /// The renders held for `(repo_id, scope, partition)` whatever state they
+    /// describe, newest first. Only for a caller that checks the content it
+    /// takes: these may be out of date.
+    pub async fn retained_scoped(
+        &self,
+        repo_id: Uuid,
+        scope: &str,
+        partition: &[Uuid],
+    ) -> Vec<Arc<V>> {
+        let entries = self.entries.read().await;
+        entries
+            .get(&(repo_id, scope.to_owned(), partition.to_vec()))
+            .map(|entry| {
+                std::iter::once(&entry.rendered)
+                    .chain(entry.previous.as_ref())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Serve the set for `(repo_id, scope, fingerprint)`, rendering at most
     /// once per state change. A render failure is returned to the caller and
     /// caches nothing, so the next request retries.
@@ -303,14 +331,31 @@ impl<F: Fingerprint, V: CachedRender> RepoMetadataRevisionCache<F, V> {
             };
             entries.remove(&oldest);
         }
+        let previous = entries
+            .get(&key)
+            .filter(|_| self.config.keep_previous)
+            .map(|replaced| replaced.rendered.clone());
         entries.insert(
             key,
             CacheEntry {
                 fingerprint,
                 rendered,
                 rendered_at: Instant::now(),
+                previous,
             },
         );
+        // Replaced renders are the first to go: they never push a current
+        // render out of the byte budget.
+        let held: usize = entries
+            .values()
+            .flat_map(|e| std::iter::once(&e.rendered).chain(e.previous.as_ref()))
+            .map(|r| r.weight_bytes())
+            .sum();
+        if held > self.config.max_bytes {
+            for entry in entries.values_mut() {
+                entry.previous = None;
+            }
+        }
         // Enforce the entry cap and the byte budget, oldest render first. The
         // just-inserted entry is the newest, so it survives unless it is the
         // only one left: a single over-budget repository still gets cached.
@@ -363,6 +408,7 @@ mod tests {
             max_partitions_per_scope: 4,
             lock_stripes: 8,
             incomplete_ttl: Duration::from_secs(60),
+            keep_previous: false,
         })
     }
 
