@@ -31,7 +31,7 @@ use axum::Extension;
 use axum::Router;
 use base64::Engine;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
@@ -1058,7 +1058,7 @@ fn extract_files_from_bundle(data: &[u8]) -> Result<Vec<DownloadFile>, Response>
     // Wrap the gzip stream in the shared total-byte budget (#2556) so a crafted
     // bundle aborts mid-inflate, and enforce the entry-count + per-entry caps so
     // worst-case buffered memory is deterministic.
-    let gz_decoder = GzDecoder::new(data);
+    let gz_decoder = MultiGzDecoder::new(data);
     let mut archive = tar::Archive::new(budgeted(gz_decoder));
 
     let mut files = Vec::new();

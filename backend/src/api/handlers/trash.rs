@@ -259,7 +259,6 @@ async fn invalidate_restored_packument(state: &SharedState, restored: &TrashedAr
         crate::api::handlers::npm::invalidate_packument_caches(
             state,
             restored.repository_id,
-            &restored.repository_key,
             package,
         )
         .await;
