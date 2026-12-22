@@ -44,24 +44,34 @@ pub struct PendingProxyDecision {
     target: Target,
     caller: Caller,
     sha256: Option<String>,
+    fresh_fill: bool,
 }
 
 tokio::task_local! {
+    static DECISION_DEADLINE: Mutex<Option<tokio::time::Instant>>;
     static PROXY_DOWNLOADS: Mutex<Vec<PendingProxyDecision>>;
+}
+
+/// Share one lazily started decision budget across all gates in a request.
+pub(crate) async fn with_decision_budget<F: Future>(future: F) -> F::Output {
+    if DECISION_DEADLINE.try_with(|_| ()).is_ok() {
+        future.await
+    } else {
+        DECISION_DEADLINE.scope(Mutex::new(None), future).await
+    }
 }
 
 /// Scope the proxy candidates around a request, preserving scan refusal ordering.
 pub async fn with_proxy_scope<F: std::future::Future>(
     future: F,
 ) -> (F::Output, Vec<PendingProxyDecision>) {
-    PROXY_DOWNLOADS
-        .scope(Mutex::new(Vec::new()), async {
-            let output = future.await;
-            let pending = PROXY_DOWNLOADS
-                .with(|queue| std::mem::take(&mut *queue.lock().expect("proxy decisions lock")));
-            (output, pending)
-        })
-        .await
+    with_decision_budget(PROXY_DOWNLOADS.scope(Mutex::new(Vec::new()), async {
+        let output = future.await;
+        let pending = PROXY_DOWNLOADS
+            .with(|queue| std::mem::take(&mut *queue.lock().expect("proxy decisions lock")));
+        (output, pending)
+    }))
+    .await
 }
 
 /// Record a successful proxy read or redirect probe. No work when disabled.
@@ -82,6 +92,20 @@ pub(crate) fn note_proxy_download_with_checksum(
             path: super::proxy_service::normalize_cache_path(path).into(),
         },
         sha256,
+        false,
+    );
+}
+
+/// A new upstream response must never inherit the previous catalog checksum.
+pub(crate) fn note_proxy_fill(repository: &str, path: &str, pinned_sha256: Option<&str>) {
+    note_download(
+        repository,
+        || Target::Proxy {
+            repository: repository.into(),
+            path: super::proxy_service::normalize_cache_path(path).into(),
+        },
+        pinned_sha256,
+        true,
     );
 }
 
@@ -95,10 +119,16 @@ pub(crate) fn note_oci_blob_download(repository: &str, image: &str, digest: &str
             digest: digest.into(),
         },
         digest.strip_prefix("sha256:"),
+        false,
     );
 }
 
-fn note_download(repository: &str, target: impl FnOnce() -> Target, sha256: Option<&str>) {
+fn note_download(
+    repository: &str,
+    target: impl FnOnce() -> Target,
+    sha256: Option<&str>,
+    fresh_fill: bool,
+) {
     let Some(Some(service)) = SERVICE.get() else {
         return;
     };
@@ -110,7 +140,10 @@ fn note_download(repository: &str, target: impl FnOnce() -> Target, sha256: Opti
         let target = target();
         let sha256 = sha256.filter(|value| !value.is_empty());
         if let Some(pending) = queue.iter_mut().find(|pending| pending.target == target) {
-            if pending.sha256.is_none() {
+            if fresh_fill {
+                pending.fresh_fill = true;
+                pending.sha256 = sha256.map(str::to_owned);
+            } else if !pending.fresh_fill && pending.sha256.is_none() {
                 pending.sha256 = sha256.map(str::to_owned);
             }
         } else {
@@ -118,6 +151,7 @@ fn note_download(repository: &str, target: impl FnOnce() -> Target, sha256: Opti
                 target,
                 caller: Caller::current(),
                 sha256: sha256.map(str::to_owned),
+                fresh_fill,
             });
         }
     });
@@ -129,12 +163,21 @@ pub async fn enforce_pending_proxy(db: &PgPool, pending: Vec<PendingProxyDecisio
     let Some(Some(service)) = SERVICE.get() else {
         return Ok(());
     };
-    for pending in pending {
-        service
-            .enforce_as(db, pending.target, pending.caller, pending.sha256)
-            .await?;
-    }
-    Ok(())
+    with_decision_budget(async {
+        for pending in pending {
+            service
+                .enforce_content(
+                    db,
+                    pending.target,
+                    pending.caller,
+                    pending.sha256,
+                    pending.fresh_fill,
+                )
+                .await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 static SERVICE: OnceLock<Option<DownloadDecisionService>> = OnceLock::new();
@@ -154,7 +197,6 @@ pub fn initialize(config: &DownloadDecisionConfig) -> Result<()> {
         endpoint_scheme = config.url.as_ref().map(url::Url::scheme),
         endpoint_host = config.url.as_ref().and_then(|url| url.host_str()),
         endpoint_port = config.url.as_ref().and_then(url::Url::port_or_known_default),
-        endpoint_path = config.url.as_ref().map(url::Url::path),
         timeout_ms = config.timeout_ms,
         failure_mode = ?config.failure_mode,
         cache_ttl_seconds = config.cache_ttl_seconds,
@@ -191,6 +233,7 @@ struct DecisionKey {
     target: Target,
     user: Option<Uuid>,
     client_ip: Option<IpAddr>,
+    sha256: Option<String>,
 }
 
 #[derive(Clone)]
@@ -269,7 +312,6 @@ struct DownloadDecisionService {
     config: DownloadDecisionConfig,
     client: reqwest::Client,
     cache: Cache<DecisionKey, Answer>,
-    proxy_ids: Cache<Target, Uuid>,
 }
 
 impl DownloadDecisionService {
@@ -283,10 +325,6 @@ impl DownloadDecisionService {
         Ok(Self {
             config,
             client,
-            proxy_ids: Cache::builder()
-                .max_capacity(10_000)
-                .time_to_live(Duration::from_secs(MAX_TTL_SECONDS))
-                .build(),
             cache: Cache::builder()
                 .max_capacity(10_000)
                 .expire_after(AnswerExpiry)
@@ -385,66 +423,12 @@ impl DownloadDecisionService {
         })
     }
 
-    async fn load(
-        &self,
-        db: &PgPool,
-        key: &DecisionKey,
-        caller: Caller,
-        known_sha256: Option<&str>,
-    ) -> Result<Answer> {
-        let Some(mut artifact) = self.metadata(db, &key.target).await? else {
-            if !matches!(key.target, Target::Artifact(_)) {
-                return Err(AppError::Internal(
-                    "download repository metadata unavailable".into(),
-                ));
-            }
-            return Ok(Answer {
-                denial: None,
-                ttl: Duration::ZERO,
-            });
-        };
-        if !self.includes_repository(&artifact.repository) {
-            return Ok(Answer {
-                denial: None,
-                ttl: Duration::ZERO,
-            });
-        }
-        if let Some(sha256) = known_sha256 {
-            artifact.sha256 = Some(sha256.to_owned());
-        }
-        let request = DecisionRequest {
-            artifact,
-            user: caller.user,
-            client_ip: key.client_ip,
-            correlation_id: caller.correlation_id,
-        };
-        let catalog_id = match &key.target {
-            Target::Proxy { .. } | Target::OciBlob { .. } => request.artifact.artifact_id,
-            Target::Artifact(_) => None,
-        };
-        let answer = self
-            .call(&request)
-            .await
-            .map_err(|message| AppError::Internal(message.into()))?;
-        if self.config.cache_ttl_seconds != 0 {
-            if let Some(id) = catalog_id {
-                let mut canonical_key = key.clone();
-                canonical_key.target = Target::Artifact(id);
-                self.cache.insert(canonical_key, answer.clone()).await;
-                self.proxy_ids.insert(key.target.clone(), id).await;
-            } else if !matches!(key.target, Target::Artifact(_)) {
-                self.proxy_ids.invalidate(&key.target).await;
-            }
-        }
-        Ok(answer)
-    }
-
     async fn answer(
         &self,
         key: &DecisionKey,
         load: impl Future<Output = Result<Answer>>,
     ) -> Answer {
-        let result = if self.config.cache_ttl_seconds == 0 {
+        let result = if self.config.cache_ttl_seconds == 0 || key.sha256.is_none() {
             load.await
         } else if let Some(answer) = self.cache.get(key).await {
             metrics_service::record_download_decision("cache_hit");
@@ -457,26 +441,31 @@ impl DownloadDecisionService {
         };
         match result {
             Ok(answer) => answer,
-            Err(_) => {
-                let open = self.config.failure_mode == DownloadDecisionFailureMode::Open;
-                metrics_service::record_download_decision(if open {
-                    "error_open"
-                } else {
-                    "error_closed"
-                });
-                tracing::warn!(failure_mode = ?self.config.failure_mode, "external download decision endpoint unavailable");
-                if open {
-                    return Answer {
-                        denial: None,
-                        ttl: Duration::ZERO,
-                    };
-                }
-                Answer {
-                    denial: Some("decision service unavailable".into()),
-                    ttl: Duration::ZERO,
-                }
-            }
+            Err(_) => self.failure_answer(),
         }
+    }
+
+    fn failure_answer(&self) -> Answer {
+        let open = self.config.failure_mode == DownloadDecisionFailureMode::Open;
+        metrics_service::record_download_decision(if open { "error_open" } else { "error_closed" });
+        tracing::warn!(failure_mode = ?self.config.failure_mode, "external download decision endpoint unavailable");
+        Answer {
+            denial: (!open).then(|| "decision service unavailable".into()),
+            ttl: Duration::ZERO,
+        }
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        let new_deadline =
+            || tokio::time::Instant::now() + Duration::from_millis(self.config.timeout_ms);
+        DECISION_DEADLINE
+            .try_with(|deadline| {
+                *deadline
+                    .lock()
+                    .expect("decision deadline lock")
+                    .get_or_insert_with(new_deadline)
+            })
+            .unwrap_or_else(|_| new_deadline())
     }
 
     async fn enforce(&self, db: &PgPool, target: Target) -> Result<()> {
@@ -490,21 +479,67 @@ impl DownloadDecisionService {
         caller: Caller,
         sha256: Option<String>,
     ) -> Result<()> {
+        self.enforce_content(db, target, caller, sha256, false)
+            .await
+    }
+
+    async fn enforce_content(
+        &self,
+        db: &PgPool,
+        target: Target,
+        caller: Caller,
+        sha256: Option<String>,
+        fresh_fill: bool,
+    ) -> Result<()> {
         let user = caller.user.clone();
-        let key = DecisionKey {
+        let mut key = DecisionKey {
             target,
             user: user.as_ref().map(|u| u.id),
             client_ip: caller.client_ip,
+            sha256: None,
         };
-        let mut cache_key = key.clone();
-        if self.config.cache_ttl_seconds != 0 && !matches!(key.target, Target::Artifact(_)) {
-            if let Some(id) = self.proxy_ids.get(&key.target).await {
-                cache_key.target = Target::Artifact(id);
-            }
+        let deadline = self.deadline();
+        if tokio::time::Instant::now() >= deadline {
+            return self.finish(db, &key, user, self.failure_answer()).await;
         }
-        let answer = self
-            .answer(&cache_key, self.load(db, &key, caller, sha256.as_deref()))
-            .await;
+        let decision = async {
+            let mut artifact = match self.metadata(db, &key.target).await {
+                Ok(Some(artifact)) => artifact,
+                Ok(None) if matches!(key.target, Target::Artifact(_)) => {
+                    return Answer {
+                        denial: None,
+                        ttl: Duration::ZERO,
+                    }
+                }
+                _ => return self.failure_answer(),
+            };
+            if !self.includes_repository(&artifact.repository) {
+                return Answer {
+                    denial: None,
+                    ttl: Duration::ZERO,
+                };
+            }
+            if fresh_fill || sha256.is_some() {
+                artifact.sha256 = sha256;
+            }
+            artifact.sha256 = artifact.sha256.filter(|value| !value.is_empty());
+            key.sha256.clone_from(&artifact.sha256);
+            let request = DecisionRequest {
+                artifact,
+                user: caller.user,
+                client_ip: caller.client_ip,
+                correlation_id: caller.correlation_id,
+            };
+            self.answer(&key, async {
+                self.call(&request)
+                    .await
+                    .map_err(|message| AppError::Internal(message.into()))
+            })
+            .await
+        };
+        let answer = tokio::time::timeout_at(deadline, decision)
+            .await
+            .unwrap_or_else(|_| self.failure_answer());
         self.finish(db, &key, user, answer).await
     }
 
@@ -544,6 +579,74 @@ impl DownloadDecisionService {
     }
 }
 
+/// A proxy statistic held until the response's external decisions allow it.
+pub(crate) struct DeferredProxyRecord {
+    pub repository_id: Uuid,
+    pub path: String,
+    pub keys: Option<(String, String)>,
+    pub user_id: Option<Uuid>,
+    pub ip: Option<String>,
+    pub user_agent: Option<String>,
+}
+
+tokio::task_local! {
+    static PROXY_RECORDS: Mutex<Vec<DeferredProxyRecord>>;
+}
+
+pub(crate) async fn with_record_scope<F: Future>(
+    future: F,
+) -> (F::Output, Vec<DeferredProxyRecord>) {
+    PROXY_RECORDS
+        .scope(Mutex::new(Vec::new()), async {
+            let output = future.await;
+            let records = PROXY_RECORDS
+                .with(|records| std::mem::take(&mut *records.lock().expect("proxy records lock")));
+            (output, records)
+        })
+        .await
+}
+
+pub(crate) fn defer_proxy_record(record: DeferredProxyRecord) -> bool {
+    PROXY_RECORDS
+        .try_with(|records| records.lock().expect("proxy records lock").push(record))
+        .is_ok()
+}
+
+impl DeferredProxyRecord {
+    pub(crate) async fn record(self, db: &PgPool) {
+        let Some(_permit) = super::proxy_catalog::download_record_permit() else {
+            tracing::debug!(repository_id = %self.repository_id, path = %self.path, "skipping proxy download record: recorder at its concurrency cap");
+            return;
+        };
+        let result = if let Some((storage, metadata)) = self.keys {
+            super::proxy_catalog::record_proxy_download(
+                db,
+                self.repository_id,
+                &self.path,
+                &storage,
+                &metadata,
+                self.user_id,
+                self.ip.as_deref(),
+                self.user_agent.as_deref(),
+            )
+            .await
+        } else {
+            super::proxy_catalog::record_uncached_proxy_download(
+                db,
+                self.repository_id,
+                &self.path,
+                self.user_id,
+                self.ip.as_deref(),
+                self.user_agent.as_deref(),
+            )
+            .await
+        };
+        if let Err(error) = result {
+            tracing::debug!(%error, "best-effort proxy download record failed");
+        }
+    }
+}
+
 fn sanitize_reason(reason: &str) -> String {
     reason
         .chars()
@@ -558,25 +661,6 @@ pub async fn enforce(db: &PgPool, artifact_id: Uuid) -> Result<()> {
         return Ok(());
     };
     service.enforce(db, Target::Artifact(artifact_id)).await
-}
-
-/// Proxy caches have their own catalog and can predate its introduction.
-pub async fn enforce_proxy(db: &PgPool, repository: &str, path: &str) -> Result<()> {
-    let Some(Some(service)) = SERVICE.get() else {
-        return Ok(());
-    };
-    if !service.includes_repository(repository) {
-        return Ok(());
-    }
-    let target = Target::Proxy {
-        repository: repository.into(),
-        path: path.into(),
-    };
-    if PROXY_DOWNLOADS.try_with(|_| ()).is_ok() {
-        note_proxy_download(repository, path);
-        return Ok(());
-    }
-    service.enforce(db, target).await
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -642,6 +726,7 @@ mod tests {
             target: Target::Artifact(Uuid::from_u128(1)),
             user,
             client_ip: ip,
+            sha256: Some("abc123".into()),
         }
     }
 
@@ -747,7 +832,11 @@ mod tests {
             .unwrap();
         assert!(!enabled());
         enforce(&db, Uuid::new_v4()).await.unwrap();
-        enforce_proxy(&db, "npm-remote", "lodash").await.unwrap();
+        let (_, pending) = with_proxy_scope(async {
+            note_proxy_download("npm-remote", "lodash");
+        })
+        .await;
+        assert!(pending.is_empty());
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
@@ -810,11 +899,19 @@ mod tests {
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"decision": "allow", "ttl_seconds": -1})),
                 ResponseTemplate::new(200).set_body_string("x".repeat(MAX_RESPONSE_BYTES + 1)),
-                ResponseTemplate::new(302)
-                    .insert_header("Location", "https://policy.example.com/check"),
+                ResponseTemplate::new(307)
+                    .insert_header("Location", format!("{}/redirected", server.uri())),
             ] {
                 server.reset().await;
                 mount(&server, template).await;
+                Mock::given(path("/redirected"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!({"decision": "allow"})),
+                    )
+                    .expect(0)
+                    .mount(&server)
+                    .await;
                 let service = service(&server, mode, 60);
                 for _ in 0..2 {
                     let answer = ask(&service, &key(None, None)).await;
@@ -823,7 +920,12 @@ mod tests {
                         mode == DownloadDecisionFailureMode::Open
                     );
                 }
-                assert_eq!(server.received_requests().await.unwrap().len(), 2);
+                let received = server.received_requests().await.unwrap();
+                assert_eq!(received.len(), 2);
+                assert!(
+                    received.iter().all(|request| request.url.path() == "/"),
+                    "redirect targets must never be requested"
+                );
             }
         }
     }
@@ -959,27 +1061,58 @@ mod tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
-    #[test]
-    fn repository_filter_is_exact_and_optional() {
-        let settings = config(&[("AK_DOWNLOAD_DECISION_REPOSITORIES", "npm-remote")]).unwrap();
-        assert_eq!(settings.repositories, ["npm-remote"]);
-    }
-    #[tokio::test]
-    async fn repository_filter_skips_endpoint_and_proxy_lookup() {
+    async fn recorded_repositories(repositories: Vec<String>) -> Vec<PendingProxyDecision> {
         let server = MockServer::start().await;
-        let settings = DownloadDecisionConfig {
+        initialize(&DownloadDecisionConfig {
             url: Some(url::Url::parse(&server.uri()).unwrap()),
-            repositories: vec!["maven-remote".into()],
+            repositories,
             ..DownloadDecisionConfig::default()
-        };
-        initialize(&settings).unwrap();
-        let db = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgresql://127.0.0.1:1/unused")
-            .unwrap();
-        enforce_proxy(&db, "npm-remote", "lodash/-/lodash-4.17.21.tgz")
-            .await
-            .unwrap();
+        })
+        .unwrap();
+        let (_, pending) = with_proxy_scope(async {
+            for repo in ["npm-remote", "npm-remote-extra", "other"] {
+                note_proxy_download(repo, "package.tgz");
+            }
+        })
+        .await;
         assert!(server.received_requests().await.unwrap().is_empty());
+        pending
+    }
+
+    #[tokio::test]
+    async fn repository_filter_records_only_exact_keys() {
+        let pending = recorded_repositories(vec!["npm-remote".into()]).await;
+        assert_eq!(pending.len(), 1);
+        assert!(
+            matches!(&pending[0].target, Target::Proxy { repository, .. } if repository == "npm-remote")
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_repository_filter_records_every_key() {
+        assert_eq!(recorded_repositories(vec![]).await.len(), 3);
+    }
+
+    #[test]
+    fn blank_configuration_values_use_defaults() {
+        for blank in ["", "  "] {
+            for name in [
+                "URL",
+                "TIMEOUT_MS",
+                "CACHE_TTL_SECONDS",
+                "FAILURE_MODE",
+                "SECRET",
+                "REPOSITORIES",
+            ] {
+                let settings = config(&[(&format!("AK_DOWNLOAD_DECISION_{name}"), blank)]).unwrap();
+                assert!(settings.url.is_none());
+                assert_eq!(settings.timeout_ms, 2000);
+                assert_eq!(settings.cache_ttl_seconds, 60);
+                assert_eq!(settings.failure_mode, DownloadDecisionFailureMode::Closed);
+                assert!(settings.secret.is_none());
+                assert!(settings.repositories.is_empty());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1065,71 +1198,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_response_boundary_preserves_scan_refusal_and_decides_cached_downloads() {
-        use crate::api::handlers::test_db_helpers::Fixture;
-        let Some(fx) = Fixture::setup("remote", "npm").await else {
-            return;
-        };
-        let server = MockServer::start().await;
-        initialize(&DownloadDecisionConfig {
-            url: Some(url::Url::parse(&server.uri()).unwrap()),
-            ..DownloadDecisionConfig::default()
-        })
-        .unwrap();
-        let principal = RequestPrincipal {
-            id: fx.user_id,
-            username: "alice".into(),
-        };
-        let (_, pending) = with_proxy_scope(with_principal_scope(Some(principal), async {
-            note_proxy_download(&fx.repo_key, "lodash/-/lodash-4.17.21.tgz");
-            note_proxy_download(&fx.repo_key, "lodash/-/lodash-4.17.21.tgz");
-            StatusCode::FORBIDDEN
-        }))
-        .await;
-        assert_eq!(pending.len(), 1);
-        assert!(server.received_requests().await.unwrap().is_empty());
-        // A failed format response discards its pending decisions.
-        drop(pending);
-        mount(
-            &server,
-            ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({"decision": "deny", "reason": "consumption refused"}),
-            ),
-        )
-        .await;
-        for _ in 0..2 {
-            let (_, pending) = with_proxy_scope(with_principal_scope(
-                Some(RequestPrincipal {
-                    id: fx.user_id,
-                    username: "alice".into(),
-                }),
-                async {
-                    note_proxy_download(&fx.repo_key, "lodash/-/lodash-4.17.21.tgz");
-                    StatusCode::OK
-                },
-            ))
-            .await;
-            assert_eq!(
-                enforce_pending_proxy(&fx.pool, pending)
-                    .await
-                    .unwrap_err()
-                    .into_response()
-                    .status(),
-                StatusCode::FORBIDDEN
-            );
-        }
-        let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 1);
-        let payload: serde_json::Value = requests[0].body_json().unwrap();
-        assert!(payload["artifact_id"].is_null());
-        assert!(payload["package"].is_null());
-        assert!(payload["version"].is_null());
-        assert_eq!(payload["repository"], fx.repo_key);
-        assert_eq!(payload["user"]["username"], "alice");
-        fx.teardown().await;
-    }
-    #[tokio::test]
-    async fn proxy_catalog_identity_and_sidecar_checksum_are_preserved() {
+    async fn proxy_content_changes_and_fresh_fills_do_not_reuse_answers() {
         use crate::api::handlers::test_db_helpers::Fixture;
         let Some(fx) = Fixture::setup("remote", "npm").await else {
             return;
@@ -1170,11 +1239,11 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(service.proxy_ids.get(&target).await, Some(catalog_id));
         assert!(service
             .cache
             .get(&DecisionKey {
-                target: Target::Artifact(catalog_id),
+                target: target.clone(),
+                sha256: Some("a".repeat(64)),
                 user: None,
                 client_ip: None,
             })
@@ -1206,6 +1275,44 @@ mod tests {
         let payload: serde_json::Value = requests[1].body_json().unwrap();
         assert!(payload["artifact_id"].is_null());
         assert_eq!(payload["sha256"], "b".repeat(64));
+        server.reset().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"decision": "deny", "reason": "new content"})),
+        )
+        .await;
+        sqlx::query("UPDATE proxy_cache_artifacts SET checksum_sha256 = $2 WHERE id = $1")
+            .bind(catalog_id)
+            .bind("c".repeat(64))
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        assert!(service
+            .enforce_as(&fx.pool, target.clone(), Caller::current(), None)
+            .await
+            .is_err());
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].body_json::<serde_json::Value>().unwrap()["sha256"],
+            "c".repeat(64)
+        );
+        for _ in 0..2 {
+            assert!(service
+                .enforce_content(&fx.pool, target.clone(), Caller::current(), None, true)
+                .await
+                .is_err());
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "unknown fills must bypass the answer cache"
+        );
+        for received in &requests[1..] {
+            assert!(received.body_json::<serde_json::Value>().unwrap()["sha256"].is_null());
+        }
         sqlx::query("DELETE FROM proxy_cache_artifacts WHERE id = $1")
             .bind(catalog_id)
             .execute(&fx.pool)
@@ -1238,38 +1345,48 @@ mod tests {
         assert!(current_principal().is_none());
     }
     #[tokio::test]
-    async fn stored_oci_blob_uses_catalog_identity_and_digest() {
+    async fn shared_oci_blob_decisions_keep_each_image_path_in_both_orders() {
         use crate::api::handlers::test_db_helpers::Fixture;
         let Some(fx) = Fixture::setup("local", "docker").await else {
             return;
         };
         let server = MockServer::start().await;
-        mount(
-            &server,
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({"decision": "allow"})),
-        )
-        .await;
-        let service = service(&server, DownloadDecisionFailureMode::Closed, 60);
+        Mock::given(method("POST"))
+            .respond_with(|request: &wiremock::Request| {
+                let payload: serde_json::Value = request.body_json().unwrap();
+                let denied = payload["path"].as_str().unwrap().contains("/team/a/");
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "decision": if denied { "deny" } else { "allow" }, "reason": "image a refused"
+                }))
+            })
+            .mount(&server)
+            .await;
         let id = Uuid::new_v4();
         let sha256 = "a".repeat(64);
         let digest = format!("sha256:{sha256}");
         sqlx::query("INSERT INTO oci_blobs (id, repository_id, digest, size_bytes, storage_key) VALUES ($1, $2, $3, 7, $4)")
             .bind(id).bind(fx.repo_id).bind(&digest).bind(format!("oci/blobs/{digest}"))
             .execute(&fx.pool).await.unwrap();
-        let target = Target::OciBlob {
-            repository: fx.repo_key.clone(),
-            path: format!("v2/example/blobs/{digest}"),
-            digest,
-        };
-        for _ in 0..2 {
-            service
-                .enforce_as(&fx.pool, target.clone(), Caller::current(), None)
-                .await
-                .unwrap();
+        for order in [["team/a", "team/b"], ["team/b", "team/a"]] {
+            let service = service(&server, DownloadDecisionFailureMode::Closed, 60);
+            for image in order.into_iter().cycle().take(6) {
+                let result = service
+                    .enforce_as(
+                        &fx.pool,
+                        Target::OciBlob {
+                            repository: fx.repo_key.clone(),
+                            path: format!("v2/{image}/blobs/{digest}"),
+                            digest: digest.clone(),
+                        },
+                        Caller::current(),
+                        None,
+                    )
+                    .await;
+                assert_eq!(result.is_err(), image == "team/a", "{image}");
+            }
         }
-        assert_eq!(service.proxy_ids.get(&target).await, Some(id));
         let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 4);
         let payload: serde_json::Value = requests[0].body_json().unwrap();
         assert_eq!(payload["artifact_id"], id.to_string());
         assert_eq!(payload["sha256"], sha256);
@@ -1282,5 +1399,336 @@ mod tests {
             .await
             .unwrap();
         fx.teardown().await;
+    }
+    #[tokio::test]
+    async fn artifact_checksum_update_invalidates_the_cached_answer() {
+        use crate::api::handlers::test_db_helpers::{seed_artifact, Fixture};
+        let Some(fx) = Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let id = seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            "package.bin",
+            "package.bin",
+            "package",
+            "1",
+            "application/octet-stream",
+            bytes::Bytes::from_static(b"old"),
+            fx.user_id,
+        )
+        .await;
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"decision": "allow"})),
+        )
+        .await;
+        let service = service(&server, DownloadDecisionFailureMode::Closed, 60);
+        service
+            .enforce(&fx.pool, Target::Artifact(id))
+            .await
+            .unwrap();
+        server.reset().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"decision": "deny", "reason": "replacement refused"}),
+            ),
+        )
+        .await;
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
+            .bind(id)
+            .bind("b".repeat(64))
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            assert!(service
+                .enforce(&fx.pool, Target::Artifact(id))
+                .await
+                .is_err());
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].body_json::<serde_json::Value>().unwrap()["sha256"],
+            "b".repeat(64)
+        );
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn pending_decisions_share_one_budget_in_both_failure_modes() {
+        use crate::api::handlers::test_db_helpers::Fixture;
+        let Some(fx) = Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        for mode in [
+            DownloadDecisionFailureMode::Open,
+            DownloadDecisionFailureMode::Closed,
+        ] {
+            server.reset().await;
+            mount(
+                &server,
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(2))
+                    .set_body_json(serde_json::json!({"decision": "allow"})),
+            )
+            .await;
+            let service = service(&server, mode, 0);
+            with_decision_budget(async {
+                for path in ["a.bin", "b.bin", "c.bin"] {
+                    let result = service
+                        .enforce_as(
+                            &fx.pool,
+                            Target::Proxy {
+                                repository: fx.repo_key.clone(),
+                                path: path.into(),
+                            },
+                            Caller::current(),
+                            None,
+                        )
+                        .await;
+                    assert_eq!(result.is_ok(), mode == DownloadDecisionFailureMode::Open);
+                }
+            })
+            .await;
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                1,
+                "the deadline must prevent later calls"
+            );
+        }
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn row_gate_uses_one_budget_for_all_rows() {
+        use crate::api::handlers::test_db_helpers::{seed_artifact, Fixture};
+        use crate::services::quarantine_service::{enforce_download_gate_rows, GateRow};
+        let Some(fx) = Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        initialize(&DownloadDecisionConfig {
+            url: Some(url::Url::parse(&server.uri()).unwrap()),
+            timeout_ms: 500,
+            failure_mode: DownloadDecisionFailureMode::Open,
+            cache_ttl_seconds: 0,
+            ..DownloadDecisionConfig::default()
+        })
+        .unwrap();
+        mount(
+            &server,
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(2))
+                .set_body_json(serde_json::json!({"decision": "allow"})),
+        )
+        .await;
+        let mut ids = Vec::new();
+        for path in ["a.bin", "b.bin", "c.bin"] {
+            ids.push(
+                seed_artifact(
+                    &fx.state,
+                    &fx.pool,
+                    &fx.repo_info("local", None),
+                    path,
+                    path,
+                    "package",
+                    "1",
+                    "application/octet-stream",
+                    bytes::Bytes::from_static(b"package"),
+                    fx.user_id,
+                )
+                .await,
+            );
+        }
+        let rows: Vec<_> = ids
+            .into_iter()
+            .map(|artifact_id| GateRow {
+                artifact_id,
+                repository_id: fx.repo_id,
+                quarantine_status: None,
+                quarantine_until: None,
+            })
+            .collect();
+        enforce_download_gate_rows(&fx.pool, &rows).await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        fx.teardown().await;
+    }
+
+    async fn assert_upstream_fills_do_not_send_catalog_checksum(streaming: bool) {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use futures::TryStreamExt;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        drop(pool);
+        let endpoint = MockServer::start().await;
+        initialize(&DownloadDecisionConfig {
+            url: Some(url::Url::parse(&endpoint.uri()).unwrap()),
+            ..DownloadDecisionConfig::default()
+        })
+        .unwrap();
+        mount(
+            &endpoint,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"decision": "allow"})),
+        )
+        .await;
+        let (upstream, _guard) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&upstream);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"replacement bytes".to_vec()))
+            .mount(&upstream)
+            .await;
+        for stale in [false, true] {
+            let fx = tdh::Fixture::setup("remote", "generic").await.unwrap();
+            let (state, cache) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+            let repo = crate::services::repository_service::RepositoryService::new(fx.pool.clone())
+                .get_by_key(&fx.repo_key)
+                .await
+                .unwrap();
+            let path = "package.bin";
+            let prefix = format!("proxy-cache/{}/{path}", fx.repo_key);
+            let key = format!("{prefix}/__content__");
+            let meta_key = format!("{prefix}/__cache_meta__.json");
+            // An old catalog row may survive eviction as well as revalidation.
+            sqlx::query("INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key, size_bytes, checksum_sha256) VALUES ($1, $2, $3, $4, 3, $5)")
+                .bind(fx.repo_id).bind(path).bind(&key).bind(&meta_key).bind("a".repeat(64)).execute(&fx.pool).await.unwrap();
+            if stale {
+                let mut metadata: serde_json::Value =
+                    serde_json::from_slice(&tdh::fresh_cache_sidecar_bytes()).unwrap();
+                metadata["cached_at"] =
+                    serde_json::json!(chrono::Utc::now() - chrono::Duration::hours(2));
+                metadata["expires_at"] =
+                    serde_json::json!(chrono::Utc::now() - chrono::Duration::hours(1));
+                metadata["checksum_sha256"] = serde_json::json!("a".repeat(64));
+                metadata["size_bytes"] = serde_json::json!(3);
+                std::fs::create_dir_all(cache.path().join(&prefix)).unwrap();
+                std::fs::write(cache.path().join(&key), b"old").unwrap();
+                std::fs::write(
+                    cache.path().join(&meta_key),
+                    serde_json::to_vec(&metadata).unwrap(),
+                )
+                .unwrap();
+            }
+            let proxy = state.proxy_service.as_ref().unwrap();
+            if streaming {
+                let (result, pending) =
+                    with_proxy_scope(proxy.fetch_artifact_streaming(&repo, path)).await;
+                let result = result.unwrap();
+                enforce_pending_proxy(&fx.pool, pending).await.unwrap();
+                let chunks: Vec<bytes::Bytes> = result.body.try_collect().await.unwrap();
+                assert_eq!(chunks.concat(), b"replacement bytes");
+                tdh::wait_for_cache_commit(cache.path(), b"replacement bytes".len() as u64).await;
+            } else {
+                let (result, pending) = with_proxy_scope(proxy.fetch_artifact(&repo, path)).await;
+                assert_eq!(&result.unwrap().0[..], b"replacement bytes");
+                enforce_pending_proxy(&fx.pool, pending).await.unwrap();
+            }
+            fx.teardown().await;
+        }
+        let requests = endpoint.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert!(request.body_json::<serde_json::Value>().unwrap()["sha256"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_cold_and_revalidated_fills_never_send_previous_checksum() {
+        assert_upstream_fills_do_not_send_catalog_checksum(true).await;
+    }
+
+    #[tokio::test]
+    async fn buffered_cold_and_revalidated_fills_never_send_previous_checksum() {
+        assert_upstream_fills_do_not_send_catalog_checksum(false).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_fill_marker_keeps_pinned_digest_and_ignores_catalog_notes() {
+        let server = MockServer::start().await;
+        initialize(&DownloadDecisionConfig {
+            url: Some(url::Url::parse(&server.uri()).unwrap()),
+            ..DownloadDecisionConfig::default()
+        })
+        .unwrap();
+        for pinned in [None, Some("pinned")] {
+            let (_, pending) = with_proxy_scope(async {
+                note_proxy_download_with_checksum("remote", "path", Some("previous"));
+                note_proxy_fill("remote", "path", pinned);
+                note_proxy_download_with_checksum("remote", "path", Some("previous"));
+            })
+            .await;
+            assert_eq!(pending.len(), 1);
+            assert!(pending[0].fresh_fill);
+            assert_eq!(pending[0].sha256.as_deref(), pinned);
+        }
+    }
+    #[tokio::test]
+    async fn pending_proxy_queue_shares_one_timeout_budget() {
+        use crate::api::handlers::test_db_helpers::Fixture;
+        let Some(fx) = Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        initialize(&DownloadDecisionConfig {
+            url: Some(url::Url::parse(&server.uri()).unwrap()),
+            timeout_ms: 500,
+            failure_mode: DownloadDecisionFailureMode::Open,
+            ..DownloadDecisionConfig::default()
+        })
+        .unwrap();
+        mount(
+            &server,
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(2))
+                .set_body_json(serde_json::json!({"decision": "allow"})),
+        )
+        .await;
+        let (_, pending) = with_proxy_scope(async {
+            for path in ["a.bin", "b.bin", "c.bin"] {
+                note_proxy_download(&fx.repo_key, path);
+            }
+        })
+        .await;
+        assert_eq!(pending.len(), 3);
+        enforce_pending_proxy(&fx.pool, pending).await.unwrap();
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn unknown_checksum_bypasses_cache_reads_and_writes() {
+        let server = MockServer::start().await;
+        mount(
+            &server,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"decision": "allow"})),
+        )
+        .await;
+        let service = service(&server, DownloadDecisionFailureMode::Closed, 60);
+        let mut key = key(None, None);
+        key.sha256 = None;
+        service
+            .cache
+            .insert(
+                key.clone(),
+                Answer {
+                    denial: Some("old answer".into()),
+                    ttl: Duration::from_secs(60),
+                },
+            )
+            .await;
+        for _ in 0..2 {
+            assert!(ask(&service, &key).await.denial.is_none());
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(
+            service.cache.get(&key).await.unwrap().denial.as_deref(),
+            Some("old answer")
+        );
     }
 }

@@ -2843,6 +2843,21 @@ fn repo_key_from_cache_key<'k>(scope: &ProxyCacheScope, cache_key: &'k str) -> &
         .unwrap_or("unknown")
 }
 
+/// Preserve a caller-pinned SHA-256 when deciding a potential upstream fill.
+fn note_external_proxy_fill(
+    repo: &Repository,
+    path: &str,
+    expected: Option<&ExpectedCommitDigest>,
+) {
+    let pinned = match expected {
+        Some(ExpectedCommitDigest::Resolved(CacheCommitDigest::Sha256Hex(digest))) => {
+            Some(digest.as_str())
+        }
+        _ => None,
+    };
+    crate::services::download_decision_service::note_proxy_fill(&repo.key, path, pinned);
+}
+
 /// Record the logical object behind a physical cache key for the response gate.
 fn note_external_cache_download(scope: &ProxyCacheScope, cache_key: &str, sha256: &str) {
     if !crate::services::download_decision_service::enabled() {
@@ -8493,6 +8508,8 @@ impl ProxyService {
             CacheReadOutcome::Miss => { /* fall through to single-flight upstream fetch */ }
         }
 
+        crate::services::download_decision_service::note_proxy_fill(&repo.key, cache_path, None);
+
         // #840: a miss on a path the upstream filter refuses ends here, before
         // the single-flight lease, without contacting upstream.
         let full_url = self.gated_upstream_url(repo, fetch_path).await?;
@@ -9168,7 +9185,7 @@ impl ProxyService {
                 ));
             }
 
-            crate::services::download_decision_service::note_proxy_download(&repo.key, cache_path);
+            note_external_proxy_fill(repo, cache_path, expected_checksum.as_ref());
             Ok(head_only_result(headers))
         })
     }
@@ -9461,6 +9478,8 @@ impl ProxyService {
         {
             return Ok(Some(result));
         }
+
+        note_external_proxy_fill(repo, cache_path, expected_checksum.as_ref());
 
         // Cache miss: elect a single streaming leader. The leader opens
         // upstream once and tees to client + cache; followers subscribe to its
@@ -10578,6 +10597,8 @@ impl ProxyService {
         {
             return Ok(result);
         }
+
+        note_external_proxy_fill(repo, cache_path, expected_checksum.as_ref());
 
         let handle = self
             .open_streaming_leader(

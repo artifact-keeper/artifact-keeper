@@ -9633,13 +9633,7 @@ pub(crate) async fn record_proxy_download(
 /// count and keeps its bytes. That is the right way round, and it only happens
 /// once the pool is already the bottleneck.
 fn proxy_record_permit() -> Option<OwnedSemaphorePermit> {
-    static INLINE_RECORD_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    Arc::clone(
-        INLINE_RECORD_LIMITER
-            .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_DOWNLOAD_RECORDS))),
-    )
-    .try_acquire_owned()
-    .ok()
+    crate::services::proxy_catalog::download_record_permit()
 }
 
 /// Body of [`record_proxy_download`] against an explicit [`ProxyService`]
@@ -9664,6 +9658,21 @@ pub(crate) async fn record_proxy_download_via(
     let Some((storage_key, metadata_key)) = proxy_record_keys(proxy, repo_key, path) else {
         return;
     };
+    if crate::services::download_decision_service::enabled()
+        && crate::services::download_decision_service::defer_proxy_record(
+            crate::services::download_decision_service::DeferredProxyRecord {
+                repository_id: repo_id,
+                path: path.to_owned(),
+                keys: (!proxy.served_without_cache(repo_id, path))
+                    .then(|| (storage_key.clone(), metadata_key.clone())),
+                user_id: ctx.user_id,
+                ip: ctx.client_ip.map(|ip| ip.to_string()),
+                user_agent: ctx.user_agent.clone(),
+            },
+        )
+    {
+        return;
+    }
     // Bounded so a proxy storm cannot turn one statistic into unbounded pool
     // pressure; past the cap the count is dropped, never queued.
     let Some(_permit) = proxy_record_permit() else {
@@ -9717,7 +9726,8 @@ pub(crate) async fn record_proxy_download_via(
 /// `DATABASE_MAX_CONNECTIONS` (default 50) — the same slice-of-the-pool
 /// reasoning as `ProxyService::MAX_CONCURRENT_CATALOG_BACKFILLS` — so
 /// telemetry can never starve real request handlers.
-const MAX_CONCURRENT_PROXY_DOWNLOAD_RECORDS: usize = 8;
+const MAX_CONCURRENT_PROXY_DOWNLOAD_RECORDS: usize =
+    crate::services::proxy_catalog::MAX_CONCURRENT_PROXY_DOWNLOAD_RECORDS;
 
 static PROXY_DOWNLOAD_RECORD_LIMITER: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_DOWNLOAD_RECORDS)));
@@ -9757,6 +9767,11 @@ pub(crate) async fn record_proxy_download_via_deferred(
     path: &str,
     ctx: &crate::api::middleware::download_telemetry::DownloadContext,
 ) {
+    // Keep the record in the request scope until its external gate finishes.
+    if crate::services::download_decision_service::enabled() {
+        record_proxy_download_via(db, proxy, repo_id, repo_key, path, ctx).await;
+        return;
+    }
     if ctx.is_head {
         return;
     }

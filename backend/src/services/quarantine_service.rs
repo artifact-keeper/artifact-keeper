@@ -1870,12 +1870,15 @@ pub async fn enforce_download_gate_rows(
                 .map_err(|e| (row.artifact_id, e))?;
         }
     }
-    for row in rows {
-        crate::services::download_decision_service::enforce(db, row.artifact_id)
-            .await
-            .map_err(|e| (row.artifact_id, e))?;
-    }
-    Ok(())
+    crate::services::download_decision_service::with_decision_budget(async {
+        for row in rows {
+            crate::services::download_decision_service::enforce(db, row.artifact_id)
+                .await
+                .map_err(|e| (row.artifact_id, e))?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Whether any enabled scan policy (repository-specific or global) applies to
