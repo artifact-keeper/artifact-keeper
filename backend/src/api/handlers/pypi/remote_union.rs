@@ -23,11 +23,21 @@
 //! supplements another one (the PyTorch indexes) should be narrowed with its
 //! upstream filter.
 //!
+//! A version a higher-priority member's age gate or Package Age Policy
+//! withholds from its page is kept out of the lower members' contributions
+//! too: the download walk asks that member first and is refused there, so
+//! listing the version from another member would only lead to a `451` or a
+//! substitute whose bytes do not match the listed hash.
+//!
+//! The union takes one buffered-metadata reservation, the size of one member
+//! read, before it reads any member and holds it until the page is rendered.
+//! It never waits on the budget again while holding it (#4129): the members
+//! are read one at a time under that reservation, and what the page keeps
+//! of each is covered by non-blocking reservations only.
+//!
 //! Each member read is bounded by the member deadline
-//! ([`proxy_helpers::virtual_member_metadata_timeout`]) and reads one member
-//! at a time, so a request never holds one member's buffered-metadata
-//! reservation while it waits for another's. A member that cannot answer is
-//! left out and the page is marked partial (`X-AK-Partial-Members`,
+//! ([`proxy_helpers::virtual_member_metadata_timeout`]). A member that cannot
+//! answer is left out and the page is marked partial (`X-AK-Partial-Members`,
 //! `Cache-Control: no-store`, no `ETag`), or `503` when no member had
 //! anything to serve.
 
@@ -75,37 +85,6 @@ pub async fn enabled(db: &PgPool, virtual_id: Uuid) -> bool {
         None
     });
     opted_in(value.as_deref())
-}
-
-/// One Remote member's client-facing project index, as
-/// [`super::fetch_pypi_project_index`] reads it, with the upstream read bounded
-/// by the member deadline. The budget reservation is taken first and is not
-/// timed, so a saturated budget never reads as the member being down. `Err`
-/// carries the deadline the read missed.
-pub(super) async fn fetch_member_index(
-    proxy: &crate::services::proxy_service::ProxyService,
-    member_id: Uuid,
-    member_key: &str,
-    effective_upstream: &str,
-    upstream_path: &str,
-    wants_json: bool,
-) -> Result<Result<(Bytes, Option<String>, OwnedSemaphorePermit), Response>, std::time::Duration> {
-    let (cache_path, accept, format) = pypi_index_cache_entry(upstream_path, wants_json);
-    let max = proxy_helpers::LARGE_METADATA_MAX_BYTES;
-    let permit = proxy_helpers::proxy_metadata_budget().reserve(max).await;
-    let repo = proxy_helpers::build_remote_repo_with_format(
-        member_id,
-        member_key,
-        effective_upstream,
-        format,
-    );
-    let fetched = proxy_helpers::within_virtual_member_deadline(
-        proxy.fetch_parsed_document_capped(&repo, upstream_path, &cache_path, accept, max),
-    )
-    .await?;
-    Ok(fetched
-        .map(|body| (body.content, body.content_type, permit))
-        .map_err(|e| proxy_helpers::map_proxy_error(member_key, upstream_path, e)))
 }
 
 /// A file name taken from an upstream listing, percent-decoded, or `None`
@@ -178,7 +157,8 @@ fn preferred_hash(hashes: &serde_json::Map<String, serde_json::Value>) -> Option
 /// path (#6748): PEP 691 maps the fragment to `hashes`,
 /// `data-requires-python` to `requires-python`, `data-yanked` to `yanked`
 /// (`true`, or the reason) and `data-core-metadata` / `data-dist-info-metadata`
-/// to `core-metadata` / `dist-info-metadata`. `data-upload-time` becomes
+/// to `core-metadata` / `dist-info-metadata`, `data-gpg-sig` to `gpg-sig`
+/// and PEP 740 `data-provenance` to `provenance`. `data-upload-time` becomes
 /// PEP 700 `upload-time`, as this server writes it for hosted files.
 fn anchor_file_json(
     tag: &str,
@@ -212,6 +192,16 @@ fn anchor_file_json(
                 value.map(|v| ("requires-python", serde_json::Value::String(v)))
             }
             "data-upload-time" => value.map(|v| ("upload-time", serde_json::Value::String(v))),
+            "data-gpg-sig" => match value.as_deref().map(str::trim) {
+                Some(v) if v.eq_ignore_ascii_case("true") => {
+                    Some(("gpg-sig", serde_json::Value::Bool(true)))
+                }
+                Some(v) if v.eq_ignore_ascii_case("false") => {
+                    Some(("gpg-sig", serde_json::Value::Bool(false)))
+                }
+                _ => None,
+            },
+            "data-provenance" => value.map(|v| ("provenance", serde_json::Value::String(v))),
             "data-yanked" => Some((
                 "yanked",
                 match value {
@@ -276,11 +266,42 @@ fn json_file_anchor(
     if let Some(ut) = file.get("upload-time").and_then(|v| v.as_str()) {
         push("data-upload-time", ut);
     }
+    if let Some(sig) = file.get("gpg-sig").and_then(|v| v.as_bool()) {
+        push("data-gpg-sig", if sig { "true" } else { "false" });
+    }
+    if let Some(url) = file.get("provenance").and_then(|v| v.as_str()) {
+        push("data-provenance", url);
+    }
     let target = SimpleAnchorTarget {
         filename: filename.to_owned(),
         fragment,
     };
     emit_simple_anchor(virtual_key, normalized, &target, &attrs)
+}
+
+/// The decoded file names a PEP 503 or PEP 691 page lists.
+fn listed_filenames(body: &[u8]) -> HashSet<String> {
+    match sniff_simple_index(body) {
+        SniffedSimpleIndex::Json => serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|doc| {
+                doc.get("files").and_then(|f| f.as_array()).map(|files| {
+                    files
+                        .iter()
+                        .filter_map(|f| f.get("filename")?.as_str().and_then(union_filename))
+                        .collect()
+                })
+            })
+            .unwrap_or_default(),
+        SniffedSimpleIndex::Html => {
+            let html = String::from_utf8_lossy(body);
+            SIMPLE_ANCHOR_START_RE
+                .find_iter(&html)
+                .filter_map(|tag| union_filename(&simple_anchor_target(tag.as_str())?.filename))
+                .collect()
+        }
+        SniffedSimpleIndex::Binary => HashSet::new(),
+    }
 }
 
 /// The union being built: every file once, in member priority order, in
@@ -290,27 +311,102 @@ pub(super) struct RemoteUnion {
     normalized: String,
     wants_json: bool,
     seen: HashSet<String>,
+    /// Versions a higher-priority member's own filters withheld.
+    withheld: HashSet<String>,
     json_files: Vec<serde_json::Value>,
     html_anchors: String,
     contributed: bool,
-    /// Non-blocking reservations for what the union keeps after each
-    /// member's own reservation is released. A refused one is served
-    /// over-committed, like a metadata body that outgrew its reservation.
+    /// Every file kept so far has a `size` (PEP 700).
+    all_sized: bool,
+    budget: &'static proxy_helpers::ProxyMetadataBudget,
+    /// The one awaited reservation, taken before any member is read.
+    _reserved: OwnedSemaphorePermit,
+    /// Non-blocking reservations for what the union keeps of each member.
+    /// A refused one is served over-committed, like a metadata body that
+    /// outgrew its reservation.
     _held: Vec<OwnedSemaphorePermit>,
 }
 
 impl RemoteUnion {
-    pub(super) fn new(virtual_key: &str, normalized: &str, wants_json: bool) -> Self {
+    /// Reserve one member read's worth of `budget`, waiting for it while the
+    /// request holds no other reservation, and start an empty union.
+    pub(super) async fn new(
+        budget: &'static proxy_helpers::ProxyMetadataBudget,
+        virtual_key: &str,
+        normalized: &str,
+        wants_json: bool,
+    ) -> Self {
+        let reserved = budget
+            .reserve(proxy_helpers::LARGE_METADATA_MAX_BYTES)
+            .await;
         Self {
             virtual_key: virtual_key.to_owned(),
             normalized: normalized.to_owned(),
             wants_json,
             seen: HashSet::new(),
+            withheld: HashSet::new(),
             json_files: Vec::new(),
             html_anchors: String::new(),
             contributed: false,
+            all_sized: true,
+            budget,
+            _reserved: reserved,
             _held: Vec::new(),
         }
+    }
+
+    /// One Remote member's client-facing project index, as
+    /// [`super::fetch_pypi_project_index`] reads it, with the upstream read
+    /// bounded by the member deadline. It takes no reservation of its own:
+    /// the union's covers it. `Err` carries the deadline the read missed.
+    pub(super) async fn fetch_member(
+        &self,
+        proxy: &crate::services::proxy_service::ProxyService,
+        member_id: Uuid,
+        member_key: &str,
+        effective_upstream: &str,
+        upstream_path: &str,
+    ) -> Result<Result<(Bytes, Option<String>), Response>, std::time::Duration> {
+        let (cache_path, accept, format) = pypi_index_cache_entry(upstream_path, self.wants_json);
+        let repo = proxy_helpers::build_remote_repo_with_format(
+            member_id,
+            member_key,
+            effective_upstream,
+            format,
+        );
+        let fetched =
+            proxy_helpers::within_virtual_member_deadline(proxy.fetch_parsed_document_capped(
+                &repo,
+                upstream_path,
+                &cache_path,
+                accept,
+                proxy_helpers::LARGE_METADATA_MAX_BYTES,
+            ))
+            .await?;
+        Ok(fetched
+            .map(|body| (body.content, body.content_type))
+            .map_err(|e| proxy_helpers::map_proxy_error(member_key, upstream_path, e)))
+    }
+
+    /// Record the versions a member's age gate or Package Age Policy took
+    /// out of its page (`unfiltered` before, `filtered` after), so no lower
+    /// member lists them. Call after that member's own [`Self::add_member_body`].
+    pub(super) fn withhold(&mut self, unfiltered: &[u8], filtered: &[u8]) {
+        let kept = listed_filenames(filtered);
+        self.withheld.extend(
+            listed_filenames(unfiltered)
+                .into_iter()
+                .filter(|f| !kept.contains(f))
+                .filter_map(|f| version_from_pypi_filename(&f)),
+        );
+    }
+
+    /// Whether `filename` is a new entry: not listed by a higher member and
+    /// not of a version a higher member withheld.
+    fn admit(&mut self, filename: &str) -> bool {
+        let withheld =
+            version_from_pypi_filename(filename).is_some_and(|v| self.withheld.contains(&v));
+        !withheld && self.seen.insert(filename.to_owned())
     }
 
     /// Whether any member answered with a project page, even an empty one.
@@ -328,7 +424,7 @@ impl RemoteUnion {
             SniffedSimpleIndex::Binary => return Err(()),
         }
         self.contributed = true;
-        if let Some(permit) = proxy_helpers::proxy_metadata_budget().try_reserve(body.len()) {
+        if let Some(permit) = self.budget.try_reserve(body.len()) {
             self._held.push(permit);
         }
         Ok(())
@@ -348,9 +444,10 @@ impl RemoteUnion {
             else {
                 continue;
             };
-            if !self.seen.insert(filename.clone()) {
+            if !self.admit(&filename) {
                 continue;
             }
+            self.all_sized &= obj.get("size").is_some_and(|s| s.is_u64());
             if self.wants_json {
                 obj.insert("filename".to_owned(), filename.clone().into());
                 obj.insert(
@@ -383,9 +480,11 @@ impl RemoteUnion {
             let Some(filename) = union_filename(&target.filename) else {
                 continue;
             };
-            if !self.seen.insert(filename.clone()) {
+            if !self.admit(&filename) {
                 continue;
             }
+            // An HTML anchor carries no size.
+            self.all_sized = false;
             if self.wants_json {
                 self.json_files.push(anchor_file_json(
                     tag,
@@ -395,11 +494,16 @@ impl RemoteUnion {
                     &self.normalized,
                 ));
             } else {
-                self.html_anchors.push_str(&emit_simple_anchor(
-                    &self.virtual_key,
-                    &self.normalized,
-                    &target,
-                    &simple_anchor_data_attrs(tag),
+                // The decoded name as the text, which is what the local
+                // merge compares local filenames with.
+                self.html_anchors.push_str(&format!(
+                    "<a href=\"/pypi/{}/simple/{}/{}{}\"{}>{}</a><br/>\n",
+                    self.virtual_key,
+                    self.normalized,
+                    html_escape(&target.filename),
+                    html_escape(&target.fragment),
+                    simple_anchor_data_attrs(tag),
+                    html_escape(&filename),
                 ));
             }
         }
@@ -407,7 +511,9 @@ impl RemoteUnion {
 
     /// The merged page: PEP 691 JSON for a JSON client, PEP 503 HTML
     /// otherwise, every URL on the Virtual. `versions` is derived from the
-    /// files kept, so it never names a version no listed file backs.
+    /// files kept, so it never names a version no listed file backs. The
+    /// JSON page declares PEP 700's `1.1` only when every file has a `size`,
+    /// else `1.0`.
     pub(super) fn render(self) -> Bytes {
         if self.wants_json {
             let versions = sorted_pep440_versions(
@@ -417,7 +523,7 @@ impl RemoteUnion {
                     .filter_map(version_from_pypi_filename),
             );
             let doc = serde_json::json!({
-                "meta": { "api-version": "1.1" },
+                "meta": { "api-version": if self.all_sized { "1.1" } else { "1.0" } },
                 "name": self.normalized,
                 "versions": versions,
                 "files": self.json_files,
@@ -437,7 +543,12 @@ mod tests {
     use super::*;
 
     fn union(wants_json: bool) -> RemoteUnion {
-        RemoteUnion::new("pv", "torch", wants_json)
+        static BUDGET: std::sync::OnceLock<proxy_helpers::ProxyMetadataBudget> =
+            std::sync::OnceLock::new();
+        let budget = BUDGET.get_or_init(|| {
+            proxy_helpers::ProxyMetadataBudget::new(64 * proxy_helpers::LARGE_METADATA_MAX_BYTES)
+        });
+        futures::executor::block_on(RemoteUnion::new(budget, "pv", "torch", wants_json))
     }
 
     fn rendered(u: RemoteUnion) -> String {
@@ -582,6 +693,77 @@ mod tests {
         assert!(u.contributed());
     }
 
+    /// `gpg-sig` and PEP 740 `provenance` survive a change of form in both
+    /// directions, as they do on the same-form paths.
+    #[test]
+    fn gpg_sig_and_provenance_cross_forms() {
+        let mut u = union(true);
+        u.add_member_body(
+            br#"<a href="https://h/p-1.0.tar.gz#sha256=aa" data-gpg-sig="false" data-provenance="https://h/p-1.0.tar.gz.provenance">p</a>"#,
+        )
+        .unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&rendered(u)).unwrap();
+        assert_eq!(doc["files"][0]["gpg-sig"], false, "{doc}");
+        assert_eq!(
+            doc["files"][0]["provenance"],
+            "https://h/p-1.0.tar.gz.provenance"
+        );
+
+        let mut u = union(false);
+        u.add_member_body(
+            serde_json::json!({"meta": {}, "name": "p", "files": [{
+                "filename": "p-1.0.tar.gz", "url": "https://h/p-1.0.tar.gz",
+                "hashes": {}, "gpg-sig": true, "provenance": "https://h/prov",
+            }]})
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let html = rendered(u);
+        assert!(html.contains(" data-gpg-sig=\"true\""), "{html}");
+        assert!(
+            html.contains(" data-provenance=\"https://h/prov\""),
+            "{html}"
+        );
+    }
+
+    /// PEP 700 makes `size` mandatory from `1.1`: a page with a file
+    /// converted from HTML, which has none, declares `1.0`.
+    #[test]
+    fn api_version_is_1_1_only_when_every_file_has_a_size() {
+        let sized = br#"{"meta": {}, "name": "p", "files": [{"filename": "p-1.0.tar.gz", "url": "u", "hashes": {}, "size": 3}]}"#;
+        let mut u = union(true);
+        u.add_member_body(sized).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&rendered(u)).unwrap();
+        assert_eq!(doc["meta"]["api-version"], "1.1");
+
+        let mut u = union(true);
+        u.add_member_body(sized).unwrap();
+        u.add_member_body(br#"<a href="https://h/p-2.0.tar.gz">p</a>"#)
+            .unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&rendered(u)).unwrap();
+        assert_eq!(doc["meta"]["api-version"], "1.0", "{doc}");
+    }
+
+    /// A version a member's own filters took out of its page is left out of
+    /// every lower member's contribution, the member's other versions not.
+    #[test]
+    fn a_withheld_version_is_not_listed_from_a_lower_member() {
+        let mut u = union(false);
+        let unfiltered = br#"<a href="https://a/p-2.0-py3-none-any.whl">x</a><a href="https://a/p-1.0.tar.gz">y</a>"#;
+        let filtered = br#"<a href="https://a/p-1.0.tar.gz">y</a>"#;
+        u.add_member_body(filtered).unwrap();
+        u.withhold(unfiltered, filtered);
+        u.add_member_body(
+            br#"<a href="https://b/p-2.0.tar.gz">z</a><a href="https://b/p-1.0-py3-none-any.whl">w</a>"#,
+        )
+        .unwrap();
+        let html = rendered(u);
+        assert!(!html.contains("p-2.0"), "{html}");
+        assert!(html.contains(">p-1.0.tar.gz<"), "{html}");
+        assert!(html.contains(">p-1.0-py3-none-any.whl<"), "{html}");
+    }
+
     #[test]
     fn only_pypi_virtuals_and_true_opt_in() {
         assert!(applies_to("virtual", "pypi"));
@@ -604,6 +786,7 @@ mod router_tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use crate::api::handlers::proxy_helpers;
     use crate::api::handlers::test_db_helpers as tdh;
 
     const PEP691: &str = "application/vnd.pypi.simple.v1+json";
@@ -618,6 +801,15 @@ mod router_tests {
         /// A PyPI Virtual over one Remote member per upstream, in priority
         /// order, with the union on when `union` is set.
         async fn new(upstreams: &[&MockServer], union: bool) -> Option<Self> {
+            Self::with_age_gate(upstreams, union, false).await
+        }
+
+        /// [`Self::new`], with the download age gate service on the state.
+        async fn with_age_gate(
+            upstreams: &[&MockServer],
+            union: bool,
+            age_gate: bool,
+        ) -> Option<Self> {
             let fx = tdh::Fixture::setup("virtual", "pypi").await?;
             let mut members = Vec::new();
             for (i, upstream) in upstreams.iter().enumerate() {
@@ -637,7 +829,11 @@ mod router_tests {
             }
             let storage_path = fx.storage_dir.to_str().unwrap().to_string();
             let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage_path);
-            let state = tdh::build_state_with_proxy(fx.pool.clone(), &storage_path, proxy);
+            let state = if age_gate {
+                tdh::build_state_with_proxy_and_age_gate(fx.pool.clone(), &storage_path, proxy)
+            } else {
+                tdh::build_state_with_proxy(fx.pool.clone(), &storage_path, proxy)
+            };
             let auth = tdh::make_auth(fx.user_id, &fx.username);
             let app = tdh::router_with_auth(super::super::router(), state, auth);
             Some(Self { fx, app, members })
@@ -655,6 +851,13 @@ mod router_tests {
             }
             let (status, body, headers) = tdh::send_with_headers(self.app.clone(), req).await;
             (status, String::from_utf8_lossy(&body).into_owned(), headers)
+        }
+
+        /// GET a path under the Virtual: `(status, body)`.
+        async fn fetch(&self, rest: &str) -> (StatusCode, String) {
+            let req = tdh::get(format!("/{}{rest}", self.fx.repo_key));
+            let (status, body, _) = tdh::send_with_headers(self.app.clone(), req).await;
+            (status, String::from_utf8_lossy(&body).into_owned())
         }
 
         async fn teardown(self) {
@@ -779,7 +982,11 @@ mod router_tests {
             &anchors(&[(
                 cu124_href,
                 &sha('c'),
-                " data-requires-python=\"&gt;=3.9\" data-yanked=\"broken build\"",
+                &format!(
+                    " data-requires-python=\"&gt;=3.9\" data-yanked=\"broken build\" \
+                     data-core-metadata=\"sha256={}\"",
+                    sha('d')
+                ),
             )]),
             None,
         )
@@ -791,6 +998,25 @@ mod router_tests {
         let (html_status, html, _) = rig.get("torch", None).await;
         let (json_status, json, json_headers) = rig.get("torch", Some(PEP691)).await;
         rig.teardown().await;
+
+        // The download walk resolves the listed name in the member's own
+        // index: the wheel and its PEP 658 metadata by the `%2B` href.
+        let cu124_index = anchors(&[(
+            cu124_href,
+            &sha('c'),
+            &format!(" data-core-metadata=\"sha256={}\"", sha('d')),
+        )]);
+        let base = format!("{}/simple/torch/", cu124.uri());
+        for name in [CU124_WHEEL.to_owned(), format!("{CU124_WHEEL}.metadata")] {
+            let (url, _) =
+                super::super::locate_in_simple_index(cu124_index.as_bytes(), &name, Some(&base));
+            let suffix = name.strip_prefix(CU124_WHEEL).unwrap();
+            assert_eq!(
+                url,
+                Some(format!("{}{cu124_href}{suffix}", cu124.uri())),
+                "{name}"
+            );
+        }
 
         assert_eq!(html_status, StatusCode::OK, "{html}");
         let pypi_at = html
@@ -810,6 +1036,13 @@ mod router_tests {
         assert!(
             html.contains(&format!("data-core-metadata=\"sha256={}\"", sha('b'))),
             "{html}"
+        );
+        assert!(
+            html.contains(&format!(
+                "data-core-metadata=\"sha256={}\">{CU124_WHEEL}</a>",
+                sha('d')
+            )),
+            "the decoded name is the anchor text: {html}"
         );
         assert!(html.contains("data-requires-python=\"&gt;=3.9\""), "{html}");
         assert!(
@@ -1143,5 +1376,232 @@ mod router_tests {
         assert!(html.contains("solo-1.0.tar.gz"), "{html}");
         assert!(!html.contains("solo-2.0.tar.gz"), "{html}");
         assert!(headers.get(header::ETAG).is_some(), "{headers:?}");
+    }
+
+    /// A member page that is no simple index fails the union with `502`
+    /// naming the member, or, with `virtual_metadata_partial`, leaves the
+    /// member out of a partial page (#6748).
+    #[tokio::test]
+    async fn union_member_with_an_unreadable_page_502s_or_goes_partial_6748() {
+        let broken = MockServer::start().await;
+        let good = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/html")
+                    .set_body_bytes(&b"\x00\x01\x02 not an index"[..]),
+            )
+            .mount(&broken)
+            .await;
+        page(
+            &good,
+            "mixed",
+            &anchors(&[("https://g/mixed-1.0.tar.gz", &sha('g'), "")]),
+            None,
+        )
+        .await;
+        let Some(rig) = Rig::new(&[&broken, &good], true).await else {
+            return;
+        };
+        let (strict_status, strict_body, _) = rig.get("mixed", None).await;
+        set_config(
+            &rig.fx.pool,
+            rig.fx.repo_id,
+            proxy_helpers::VIRTUAL_METADATA_PARTIAL_CONFIG_KEY,
+            "true",
+        )
+        .await;
+        let (status, html, headers) = rig.get("mixed", None).await;
+        let broken_key = rig.members[0].1.clone();
+        rig.teardown().await;
+
+        assert_eq!(strict_status, StatusCode::BAD_GATEWAY, "{strict_body}");
+        assert!(strict_body.contains(&broken_key), "{strict_body}");
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains("mixed-1.0.tar.gz"), "{html}");
+        assert_eq!(
+            headers
+                .get(proxy_helpers::PARTIAL_MEMBERS_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some(broken_key.as_str()),
+            "{headers:?}"
+        );
+        assert!(headers.get(header::ETAG).is_none(), "{headers:?}");
+    }
+
+    /// A member under the hosted-ownership guard whose page is unreadable
+    /// fails the union too, instead of counting as an empty listing that
+    /// makes the page complete and cacheable (#6748).
+    #[tokio::test]
+    async fn unreadable_page_under_the_ownership_guard_is_a_failure_6748() {
+        let broken = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/html")
+                    .set_body_bytes(&b"\x00\x01\x02 not an index"[..]),
+            )
+            .mount(&broken)
+            .await;
+        let Some(rig) = Rig::new(&[&broken], true).await else {
+            return;
+        };
+        let local = tdh::create_repo(&rig.fx.pool, "local", "pypi").await;
+        tdh::link_virtual_member(&rig.fx.pool, rig.fx.repo_id, local.0, 1).await;
+        tdh::grant_repo_access(&rig.fx.pool, local.0, rig.fx.user_id).await;
+        let owned = "guarded-1.0-py3-none-any.whl";
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, uploaded_by) \
+             VALUES ($1, $2, 'guarded', '1.0', 1, $3, 'application/zip', $2, $4)",
+        )
+        .bind(local.0)
+        .bind(owned)
+        .bind(sha('l'))
+        .bind(rig.fx.user_id)
+        .execute(&rig.fx.pool)
+        .await
+        .expect("seed the local owner");
+        let (status, body, headers) = rig.get("guarded", None).await;
+        let broken_key = rig.members[0].1.clone();
+        tdh::cleanup_member_repo(&rig.fx.pool, local.0, &local.2).await;
+        rig.teardown().await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body} {headers:?}");
+        assert!(body.contains(&broken_key), "{body}");
+    }
+
+    /// The union waits on the buffered-metadata budget once, before it reads
+    /// any member, and never again while it holds that reservation (#4129).
+    /// A large reservation queued while the union is between members must
+    /// neither block the next member nor be blocked for good.
+    #[tokio::test]
+    async fn union_never_waits_on_the_budget_between_members_6748() {
+        let first = MockServer::start().await;
+        let second = MockServer::start().await;
+        for (server, file) in [(&first, "b-1.0.tar.gz"), (&second, "b-2.0.tar.gz")] {
+            page(
+                server,
+                "b",
+                &anchors(&[(&format!("https://u/{file}"), &sha('b'), "")]),
+                None,
+            )
+            .await;
+        }
+        let Some(rig) = Rig::new(&[&first, &second], true).await else {
+            return;
+        };
+        let max = proxy_helpers::LARGE_METADATA_MAX_BYTES;
+        let budget: &'static proxy_helpers::ProxyMetadataBudget =
+            Box::leak(Box::new(proxy_helpers::ProxyMetadataBudget::new(2 * max)));
+        let storage_path = rig.fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(rig.fx.pool.clone(), &storage_path);
+        let wait = std::time::Duration::from_secs(10);
+
+        let mut union = super::RemoteUnion::new(budget, &rig.fx.repo_key, "b", false).await;
+        let mut read = Vec::new();
+        for (i, (id, key, _)) in rig.members.iter().enumerate() {
+            if i == 1 {
+                // Between members: a reservation of the whole budget queues
+                // behind what the union holds.
+                let queued = tokio::spawn(async move { drop(budget.reserve(2 * max).await) });
+                tokio::task::yield_now().await;
+                read.push(Some(queued));
+            }
+            let upstream = if i == 0 { first.uri() } else { second.uri() };
+            let fetched = tokio::time::timeout(
+                wait,
+                union.fetch_member(&proxy, *id, key, &upstream, "simple/b/"),
+            )
+            .await
+            .expect("the next member is read without waiting on the budget")
+            .expect("within the member deadline")
+            .unwrap_or_else(|_| panic!("member {key} answers"));
+            union.add_member_body(&fetched.0).expect("a simple page");
+        }
+        let html = String::from_utf8(union.render().to_vec()).expect("utf-8");
+        let queued = read.pop().flatten().expect("queued reservation");
+        let released = tokio::time::timeout(wait, queued).await;
+        rig.teardown().await;
+
+        assert!(
+            html.contains("b-1.0.tar.gz") && html.contains("b-2.0.tar.gz"),
+            "{html}"
+        );
+        assert!(
+            matches!(released, Ok(Ok(()))),
+            "the queued reservation runs once the union is rendered"
+        );
+        assert_eq!(budget.available_bytes(), 2 * max, "all budget returned");
+    }
+
+    /// A version a higher-priority member's age gate withholds is not listed
+    /// from a lower member either: the download walk asks the gated member
+    /// first and answers 451 there. Each listed file must get past the gate.
+    /// The upstreams are loopback, so a file the walk reaches on the ungated
+    /// member stops at the SSRF check on its download URL, never at a 451.
+    #[tokio::test]
+    async fn union_lists_no_version_a_higher_members_gate_withholds_6748() {
+        let gated = MockServer::start().await;
+        let plain = MockServer::start().await;
+        let young = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let wheel = "agegated-1.0.0-py3-none-any.whl";
+        let older = "agegated-0.9.0-py3-none-any.whl";
+        page(
+            &gated,
+            "agegated",
+            &anchors(&[(
+                &format!("https://g.example/{wheel}"),
+                &sha('g'),
+                &format!(" data-upload-time=\"{young}\""),
+            )]),
+            None,
+        )
+        .await;
+        page(
+            &plain,
+            "agegated",
+            &anchors(&[
+                (&format!("https://p.example/{wheel}"), &sha('p'), ""),
+                (&format!("https://p.example/{older}"), &sha('p'), ""),
+            ]),
+            None,
+        )
+        .await;
+        let Some(rig) = Rig::with_age_gate(&[&gated, &plain], true, true).await else {
+            return;
+        };
+        sqlx::query(
+            "UPDATE repositories SET age_gate_enabled = true, age_gate_min_age_days = 7 \
+             WHERE id = $1",
+        )
+        .bind(rig.members[0].0)
+        .execute(&rig.fx.pool)
+        .await
+        .expect("gate the first member");
+        let (status, html, _) = rig.get("agegated", None).await;
+        let (json_status, json, _) = rig.get("agegated", Some(PEP691)).await;
+        let mut downloads = Vec::new();
+        for file in [wheel, older] {
+            if html.contains(file) || json.contains(file) {
+                downloads.push((file, rig.fetch(&format!("/simple/agegated/{file}")).await));
+            }
+        }
+        let direct = rig.fetch(&format!("/simple/agegated/{wheel}")).await;
+        rig.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert_eq!(json_status, StatusCode::OK, "{json}");
+        for page in [&html, &json] {
+            assert!(page.contains(older), "{page}");
+            assert!(
+                !page.contains(wheel),
+                "withheld by the gated member: {page}"
+            );
+        }
+        assert_eq!(direct.0.as_u16(), 451, "the walk refuses it: {}", direct.1);
+        for (file, (status, body)) in downloads {
+            assert_ne!(status.as_u16(), 451, "{file} is listed but gated: {body}");
+        }
     }
 }

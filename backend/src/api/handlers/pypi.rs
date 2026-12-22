@@ -1274,9 +1274,19 @@ async fn simple_project(
             let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
             // #6748: a Virtual opted into the union lists the files of every
             // Remote member, not only the first one's.
-            let mut union = remote_union::enabled(&state.db, repo.id).await.then(|| {
-                remote_union::RemoteUnion::new(&repo_key, normalized.as_str(), wants_json)
-            });
+            let mut union = if remote_union::enabled(&state.db, repo.id).await {
+                Some(
+                    remote_union::RemoteUnion::new(
+                        proxy_helpers::proxy_metadata_budget(),
+                        &repo_key,
+                        normalized.as_str(),
+                        wants_json,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
             let mut union_failures: Vec<proxy_helpers::VirtualMemberFailure> = Vec::new();
             for member in &members {
                 if member.repo_type != RepositoryType::Remote {
@@ -1329,18 +1339,20 @@ async fn simple_project(
                     &format!("{}/", normalized),
                     &member_index_path,
                 );
-                let result = if union.is_some() {
-                    match remote_union::fetch_member_index(
-                        proxy,
-                        member.id,
-                        &member.key,
-                        &effective_upstream,
-                        &upstream_path,
-                        wants_json,
-                    )
-                    .await
+                let result = if let Some(union) = union.as_ref() {
+                    match union
+                        .fetch_member(
+                            proxy,
+                            member.id,
+                            &member.key,
+                            &effective_upstream,
+                            &upstream_path,
+                        )
+                        .await
                     {
-                        Ok(result) => result,
+                        Ok(result) => {
+                            result.map(|(content, content_type)| (content, content_type, None))
+                        }
                         Err(deadline) => {
                             proxy_helpers::record_virtual_member_deadline_miss(
                                 &member.key,
@@ -1369,6 +1381,7 @@ async fn simple_project(
                         wants_json,
                     )
                     .await
+                    .map(|(content, content_type, permit)| (content, content_type, Some(permit)))
                 };
 
                 match result {
@@ -1386,13 +1399,27 @@ async fn simple_project(
                         // and whatever the client asked for, or it reaches the
                         // union unfiltered (#7177). The label only decides a body
                         // the sniff can't place.
-                        let (is_json, is_html) = match sniff_simple_index(&content) {
+                        let sniffed = sniff_simple_index(&content);
+                        // #6748: the union takes no page it cannot read, before
+                        // the ownership filter turns it into an empty listing.
+                        if union.is_some() && sniffed == SniffedSimpleIndex::Binary {
+                            union_failures.push(proxy_helpers::VirtualMemberFailure {
+                                member: member.key.clone(),
+                                kind: "parse",
+                                reason: format!(
+                                    "{upstream_path}: not a PEP 503 or PEP 691 project page"
+                                ),
+                            });
+                            continue;
+                        }
+                        let (is_json, is_html) = match sniffed {
                             SniffedSimpleIndex::Json => (true, false),
                             SniffedSimpleIndex::Html => (false, true),
                             SniffedSimpleIndex::Binary => {
                                 (ct.contains("json"), ct.contains("text/html"))
                             }
                         };
+                        let unfiltered = content.clone();
                         let content = if is_json {
                             let filtered = filter_pypi_simple_json_response(
                                 &state,
@@ -1421,6 +1448,7 @@ async fn simple_project(
                         // version the owning local already provides); Case-B
                         // entries (remote-only versions, same-platform rebuilds)
                         // are dropped here, mirroring the download gate below.
+                        let gated = content.clone();
                         let content = if case_a_only {
                             remote_case_a = true;
                             case_a_filter_remote_body(
@@ -1443,6 +1471,9 @@ async fn simple_project(
                                         ),
                                     });
                                 }
+                                // The download walk asks this member first for
+                                // what its gate withheld, and is refused there.
+                                union.withhold(&unfiltered, &gated);
                             }
                             None => remote_response = Some((content, content_type)),
                         }
