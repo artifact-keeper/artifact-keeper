@@ -662,7 +662,14 @@ fn denied_term(denied: &[String], term: &str) -> bool {
 }
 
 fn term_standing(term: &str, denied: &[String], allowed: &[String]) -> LicenseStanding {
-    if denied_term(denied, term) {
+    // A standalone DocumentRef is checked for its embedded LicenseRef by
+    // names_a_denied_license. Joining it to another operand must preserve
+    // that check as well as a deny on the fully qualified reference.
+    if denied_term(denied, term)
+        || (term.starts_with("DocumentRef-")
+            && term.contains(':')
+            && names_a_denied_license(term, denied))
+    {
         LicenseStanding::Denied
     } else if !allowed.is_empty() && !listed(allowed, term) {
         LicenseStanding::Unlisted

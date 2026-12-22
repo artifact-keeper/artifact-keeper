@@ -2822,6 +2822,29 @@ mod tests {
     }
 
     #[test]
+    fn cyclonedx_join_preserves_document_reference_denials() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use serde_json::json;
+
+        let reference = "DocumentRef-a:LicenseRef-X";
+        let component = json!({"licenses":[
+            {"license":{"name":reference}}, {"license":{"id":"MIT"}}
+        ]});
+        let joined = cyclonedx_license(&component).unwrap();
+        assert_eq!(joined, "DocumentRef-a:LicenseRef-X AND MIT");
+        for denied in [reference, "LicenseRef-X"] {
+            let rule = [denied.to_owned()];
+            for value in [reference, joined.as_str()] {
+                assert_eq!(license_standing(value, &rule, &[]), LicenseStanding::Denied);
+            }
+        }
+        assert_eq!(
+            license_standing(&joined, &["DocumentRef-b:LicenseRef-X".into()], &[]),
+            LicenseStanding::Accepted
+        );
+    }
+
+    #[test]
     fn cyclonedx_unsupported_entries_do_not_discard_known_terms_6458() {
         use crate::services::spdx_licenses::{license_standing, LicenseStanding};
         use serde_json::json;
