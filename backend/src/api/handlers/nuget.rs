@@ -4959,6 +4959,16 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// GET /nuget/{repo_key}/v2/*odata — OData query, `$metadata`, or download.
+/// Whether the path part of `odata` has a `.` or `..` segment, also spelled
+/// with `%2e`, which URL parsing resolves.
+fn has_dot_segment(odata: &str) -> bool {
+    let path = odata.split_once('?').map_or(odata, |(path, _)| path);
+    path.split('/').any(|segment| {
+        let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+        segment == "." || segment == ".."
+    })
+}
+
 async fn v2_odata(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
@@ -4970,6 +4980,11 @@ async fn v2_odata(
     let repo = resolve_nuget_repo(&state.db, &repo_key).await?;
     let ak_v2_base = format!("{}/nuget/{}/v2", base_url.as_str(), repo_key);
     let odata = odata.trim_end_matches('/').to_string();
+    // A dot segment would make the upstream resolve a different resource than
+    // the cache key names (`FindPackagesById()/../package/<id>/<ver>`).
+    if has_dot_segment(&odata) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid OData path").into_response());
+    }
 
     // OData $metadata document (static; sufficient for choco/nuget to bind).
     if odata.eq_ignore_ascii_case("$metadata") {
@@ -15147,5 +15162,300 @@ mod hosted_serve_verification_4989_tests {
         assert_eq!(head_0, StatusCode::OK, "a HEAD reads and verifies nothing");
         tdh::assert_integrity_refusal(get_1, &body_1, b"stored bytes 498X");
         assert_eq!(head_1, StatusCode::OK, "a HEAD reads and verifies nothing");
+    }
+}
+
+/// #7232: the Package Age Policy holds a Remote's package files, never the
+/// documents a client resolves versions from.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod age_policy_listing_7232_tests {
+    use axum::body::to_bytes;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    fn http_date(at: chrono::DateTime<chrono::Utc>) -> String {
+        at.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    }
+
+    async fn mount_json(upstream: &MockServer, at: &str, body: serde_json::Value, modified: &str) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(body.to_string())
+                    .insert_header("content-type", "application/json")
+                    .insert_header("last-modified", modified),
+            )
+            .mount(upstream)
+            .await;
+    }
+
+    async fn enable_age_policy(fx: &tdh::Fixture, upstream_url: &str) {
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream_url)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the remote at wiremock");
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', 'true'), \
+                    ($1, 'quarantine_duration_minutes', '43200')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable the Package Age Policy");
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+    }
+
+    async fn teardown(fx: tdh::Fixture) {
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        fx.teardown().await;
+    }
+
+    async fn status_and_body(resp: Result<Response, Response>) -> (StatusCode, String) {
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap_or_default();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn state_for(fx: &tdh::Fixture) -> crate::api::SharedState {
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        tdh::build_state_with_proxy(fx.pool.clone(), &storage, proxy)
+    }
+
+    /// nuget.org stamps the flat-container list and the registration with the
+    /// newest release, so `awssdk.core` (a release a day) was never listed.
+    #[tokio::test]
+    async fn v3_version_list_and_registration_are_served_the_young_nupkg_held_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let now = http_date(chrono::Utc::now());
+        let old = "Thu, 10 Sep 2020 02:30:11 GMT";
+        let index = serde_json::json!({"version": "3.0.0", "resources": [
+            {"@id": format!("{}/reg/", upstream.uri()), "@type": "RegistrationsBaseUrl"},
+            {"@id": format!("{}/flat/", upstream.uri()), "@type": "PackageBaseAddress/3.0.0"},
+        ]});
+        mount_json(&upstream, "/v3/index.json", index, old).await;
+        let versions = serde_json::json!({"versions": ["1.0.0", "2.0.0"]});
+        mount_json(&upstream, "/flat/agepkg/index.json", versions, &now).await;
+        let page = serde_json::json!({"count": 2, "items": []});
+        mount_json(&upstream, "/reg/agepkg/index.json", page.clone(), &now).await;
+        mount_json(&upstream, "/reg/agepkg/page/1.0.0/2.0.0.json", page, &now).await;
+        Mock::given(method("GET"))
+            .and(path("/flat/agepkg/2.0.0/agepkg.2.0.0.nupkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"PK\x03\x04-young".as_ref())
+                    .insert_header("content-type", "application/octet-stream")
+                    .insert_header("last-modified", now.as_str()),
+            )
+            .mount(&upstream)
+            .await;
+        enable_age_policy(&fx, &format!("{}/v3/index.json", upstream.uri())).await;
+        let state = state_for(&fx);
+        let base = || crate::api::extractors::RequestBaseUrl("https://ak.example".to_string());
+
+        let list = status_and_body(
+            super::flatcontainer_versions(
+                axum::extract::State(state.clone()),
+                axum::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), "agepkg".to_string())),
+            )
+            .await,
+        )
+        .await;
+        let registration = status_and_body(
+            super::registration_index(
+                axum::extract::State(state.clone()),
+                axum::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), "agepkg".to_string())),
+                base(),
+            )
+            .await,
+        )
+        .await;
+        let page = status_and_body(
+            super::registration_subresource(
+                axum::extract::State(state.clone()),
+                axum::Extension(None),
+                axum::extract::Path((
+                    fx.repo_key.clone(),
+                    "agepkg".to_string(),
+                    "page/1.0.0/2.0.0.json".to_string(),
+                )),
+                base(),
+            )
+            .await,
+        )
+        .await;
+        let nupkg = status_and_body(
+            super::flatcontainer_download(
+                axum::extract::State(state.clone()),
+                axum::Extension(tdh::admin_auth_ext()),
+                axum::extract::Path((
+                    fx.repo_key.clone(),
+                    "agepkg".to_string(),
+                    "2.0.0".to_string(),
+                    "agepkg.2.0.0.nupkg".to_string(),
+                )),
+                Default::default(),
+            )
+            .await,
+        )
+        .await;
+        teardown(fx).await;
+
+        assert_eq!(list.0, StatusCode::OK, "{}", list.1);
+        assert!(list.1.contains("1.0.0"), "{}", list.1);
+        assert_eq!(registration.0, StatusCode::OK, "{}", registration.1);
+        assert_eq!(page.0, StatusCode::OK, "{}", page.1);
+        assert_eq!(
+            nupkg.0,
+            StatusCode::CONFLICT,
+            "the young package stays held"
+        );
+    }
+
+    /// A service index the upstream redeployed inside the window held every
+    /// request the remote answers.
+    #[tokio::test]
+    async fn v3_service_index_is_not_held_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let now = http_date(chrono::Utc::now());
+        let index = serde_json::json!({"version": "3.0.0", "resources": [
+            {"@id": format!("{}/flat/", upstream.uri()), "@type": "PackageBaseAddress/3.0.0"},
+        ]});
+        mount_json(&upstream, "/v3/index.json", index, &now).await;
+        let versions = serde_json::json!({"versions": ["1.0.0"]});
+        let old = "Thu, 10 Sep 2020 02:30:11 GMT";
+        mount_json(&upstream, "/flat/agepkg/index.json", versions, old).await;
+        enable_age_policy(&fx, &format!("{}/v3/index.json", upstream.uri())).await;
+        let state = state_for(&fx);
+
+        let list = status_and_body(
+            super::flatcontainer_versions(
+                axum::extract::State(state),
+                axum::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), "agepkg".to_string())),
+            )
+            .await,
+        )
+        .await;
+        teardown(fx).await;
+
+        assert_eq!(list.0, StatusCode::OK, "{}", list.1);
+    }
+
+    /// Chocolatey and the PowerShell Gallery speak V2, where the version list
+    /// is a `FindPackagesById()` feed the upstream dates with its last publish.
+    #[tokio::test]
+    async fn v2_find_packages_by_id_is_not_held_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "chocolatey").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let now = http_date(chrono::Utc::now());
+        let feed = format!(
+            r#"<feed xml:base="{up}/"><entry><id>{up}/Packages(Id='agepkg',Version='1.0.0')</id><content type="application/zip" src="{up}/package/agepkg/1.0.0"/><m:properties xmlns:m="m" xmlns:d="d"><d:Id>agepkg</d:Id><d:Version>1.0.0</d:Version></m:properties></entry></feed>"#,
+            up = upstream.uri()
+        );
+        Mock::given(method("GET"))
+            .and(path("/FindPackagesById()"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(feed)
+                    .insert_header("content-type", "application/atom+xml")
+                    .insert_header("last-modified", now.as_str()),
+            )
+            .mount(&upstream)
+            .await;
+        enable_age_policy(&fx, &upstream.uri()).await;
+        let state = state_for(&fx);
+
+        let feed = status_and_body(
+            super::v2_odata(
+                axum::extract::State(state.clone()),
+                axum::extract::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), "FindPackagesById()".to_string())),
+                axum::extract::RawQuery(Some("id='agepkg'".to_string())),
+                crate::api::extractors::RequestBaseUrl("https://ak.example".to_string()),
+                Default::default(),
+            )
+            .await,
+        )
+        .await;
+        let list = status_and_body(
+            super::flatcontainer_versions(
+                axum::extract::State(state),
+                axum::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), "agepkg".to_string())),
+            )
+            .await,
+        )
+        .await;
+        teardown(fx).await;
+
+        assert_eq!(feed.0, StatusCode::OK, "{}", feed.1);
+        assert_eq!(list.0, StatusCode::OK, "{}", list.1);
+        assert!(list.1.contains("1.0.0"), "{}", list.1);
+    }
+
+    /// The V2 feed key is exempt, so a dot segment must not let the upstream
+    /// answer with a package under it.
+    #[tokio::test]
+    async fn v2_odata_refuses_dot_segments_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "chocolatey").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/package/agepkg/2.0.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK-young".as_ref()))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        enable_age_policy(&fx, &upstream.uri()).await;
+        let state = state_for(&fx);
+        let mut statuses = Vec::new();
+        for odata in [
+            "FindPackagesById()/../package/agepkg/2.0.0",
+            "FindPackagesById()/%2E%2E/package/agepkg/2.0.0",
+            "FindPackagesById()/./x",
+        ] {
+            let resp = super::v2_odata(
+                axum::extract::State(state.clone()),
+                axum::extract::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), odata.to_string())),
+                axum::extract::RawQuery(Some("id='agepkg'".to_string())),
+                crate::api::extractors::RequestBaseUrl("https://ak.example".to_string()),
+                Default::default(),
+            )
+            .await;
+            statuses.push(status_and_body(resp).await.0);
+        }
+        teardown(fx).await;
+
+        assert_eq!(statuses, vec![StatusCode::BAD_REQUEST; 3]);
     }
 }
