@@ -830,7 +830,9 @@ async fn complete_session_commit(
         return Err(rejection);
     }
     // #5872: the version policy can change while a session is open, so the
-    // commit holds it again. Terminal like the hosted-only gate above
+    // commit holds it again. A refusal is terminal like the hosted-only gate
+    // above, a failed policy lookup releases the lease so the client retries
+    // the completion with its chunks
     if let Err(e) = crate::services::maven_version_policy::check_write(
         &state.db,
         repo.id,
@@ -840,8 +842,14 @@ async fn complete_session_commit(
     )
     .await
     {
-        let reason = e.to_string();
-        UploadService::fail_committing(&state.db, &session, &reason).await;
+        match &e {
+            crate::error::AppError::CodedValidation { code, .. }
+                if *code == crate::services::maven_version_policy::REFUSED_CODE =>
+            {
+                UploadService::fail_committing(&state.db, &session, &e.to_string()).await;
+            }
+            _ => UploadService::release_commit_lease(&state.db, &session).await,
+        }
         return Err(e.into_response());
     }
     let storage = match state.storage_for_repo(&repo.storage_location()) {
@@ -4641,6 +4649,12 @@ mod tests {
         .fetch_one(&f.pool)
         .await
         .expect("count artifacts");
+        let session_status: String =
+            sqlx::query_scalar("SELECT status FROM upload_sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("session status");
         let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
             .bind(session_id)
             .execute(&f.pool)
@@ -4655,6 +4669,171 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("accepts release versions only"), "{body}");
         assert_eq!(rows, 0, "the refused commit writes no artifact row");
+        assert_eq!(session_status, "failed", "a refusal is terminal");
+    }
+
+    /// #5872: a policy lookup that fails at commit (pool timeout, lost
+    /// connection) is not a refusal. The session goes back to `in_progress`
+    /// with its chunks, and the retried completion commits
+    #[tokio::test]
+    async fn complete_keeps_the_session_when_the_policy_lookup_fails_5872() {
+        let Some(f) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let Some(url) = crate::testing::require_db_url() else {
+            f.teardown().await;
+            return;
+        };
+        let path = "com/acme/lib/1.0/lib-1.0.jar";
+        let payload: &[u8] = b"release-bytes-5872";
+        let checksum = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(payload))
+        };
+        let app = |state| upload_router_with_auth(state, tdh::make_auth(f.user_id, &f.username));
+        let (status, body) = tdh::send(
+            app(f.state.clone()),
+            create_session_req(&serde_json::json!({
+                "repository_key": f.repo_key,
+                "artifact_path": path,
+                "total_size": payload.len() as i64,
+                "checksum_sha256": checksum,
+                "chunk_size": 1024 * 1024_i64,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let session_id: Uuid = serde_json::from_value(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["session_id"].clone(),
+        )
+        .expect("session_id");
+        let chunk = axum::http::Request::builder()
+            .method("PATCH")
+            .uri(format!("/{session_id}"))
+            .header(
+                "content-range",
+                format!("bytes 0-{}/{}", payload.len() - 1, payload.len()),
+            )
+            .header("content-type", "application/octet-stream")
+            .body(axum::body::Body::from(payload.to_vec()))
+            .unwrap();
+        let (status, body) = tdh::send(app(f.state.clone()), chunk).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+
+        // A connection whose `repositories` is a view that errors on reading
+        // this repository's version_policy, and only that column, so the
+        // commit gets as far as the policy lookup and fails there
+        let schema = format!("fault_5872_{}", Uuid::new_v4().simple());
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name::text FROM information_schema.columns \
+             WHERE table_schema = current_schema() AND table_name = 'repositories' \
+             ORDER BY ordinal_position",
+        )
+        .fetch_all(&f.pool)
+        .await
+        .expect("repositories columns");
+        let select = columns
+            .iter()
+            .map(|c| {
+                if c == "version_policy" {
+                    format!(
+                        "CASE WHEN r.id = '{}' THEN (1 / (length(r.key) - length(r.key)))::text \
+                         ELSE r.version_policy END AS version_policy",
+                        f.repo_id
+                    )
+                } else {
+                    format!("r.\"{c}\"")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        sqlx::query(sqlx::AssertSqlSafe(&*format!("CREATE SCHEMA {schema}")))
+            .execute(&f.pool)
+            .await
+            .expect("fault schema");
+        sqlx::query(sqlx::AssertSqlSafe(&*format!(
+            "CREATE VIEW {schema}.repositories AS SELECT {select} FROM public.repositories r"
+        )))
+        .execute(&f.pool)
+        .await
+        .expect("fault view");
+        let search_path = format!("SET search_path = {schema}, public");
+        let faulty = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .after_connect(move |conn, _| {
+                let search_path = search_path.clone();
+                Box::pin(async move {
+                    sqlx::query(sqlx::AssertSqlSafe(&*search_path))
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await
+            .expect("faulty pool");
+        let faulty_state = tdh::build_state(faulty.clone(), f.storage_dir.to_str().unwrap());
+
+        let complete = || {
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/{session_id}/complete"))
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let (failed_status, failed_body) = tdh::send(app(faulty_state), complete()).await;
+        faulty.close().await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+            "DROP SCHEMA {schema} CASCADE"
+        )))
+        .execute(&f.pool)
+        .await;
+        let (session_status, error_message): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_message FROM upload_sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("session after the failed lookup");
+        let (retry_status, retry_body) = tdh::send(app(f.state.clone()), complete()).await;
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(f.repo_id)
+        .bind(path)
+        .fetch_one(&f.pool)
+        .await
+        .expect("count artifacts");
+        let _ = sqlx::query("DELETE FROM upload_chunks WHERE session_id = $1")
+            .bind(session_id)
+            .execute(&f.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM upload_sessions WHERE id = $1")
+            .bind(session_id)
+            .execute(&f.pool)
+            .await;
+        f.teardown().await;
+
+        assert!(
+            failed_status.is_server_error(),
+            "{failed_status} {}",
+            String::from_utf8_lossy(&failed_body)
+        );
+        assert_eq!(
+            session_status, "in_progress",
+            "the lookup error is retryable"
+        );
+        assert_eq!(error_message, None, "no database error text on the session");
+        assert!(
+            retry_status.is_success(),
+            "{retry_status} {}",
+            String::from_utf8_lossy(&retry_body)
+        );
+        assert_eq!(rows, 1, "the retried completion commits");
     }
 
     /// #2474: the session-create quota preflight also enforces the
