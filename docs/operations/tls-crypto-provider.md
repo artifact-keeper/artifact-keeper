@@ -11,8 +11,8 @@ combined with X25519) first. Two startup settings turn it down or off.
 
 Values are trimmed and case-insensitive. An unknown `AK_TLS_PROVIDER` logs an
 error naming it and uses `ring`. An unknown `AK_TLS_PQ` (a typo such as
-`require`) stops the process at startup with an error naming it, so a typo
-never lands on classical groups.
+`require`) stops the process at startup with an error naming it, whatever
+`AK_TLS_PROVIDER` is, so a typo never lands on classical groups.
 
 They are read once at startup, by every entry point:
 

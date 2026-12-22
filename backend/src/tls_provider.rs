@@ -51,6 +51,7 @@ pub const ENV_PROVIDER: &str = "AK_TLS_PROVIDER";
 /// Under `aws-lc-rs`: `on` (default) offers the X25519MLKEM768 hybrid first,
 /// `off` offers no ML-KEM group, `required` offers only the hybrid. Ignored
 /// under `ring`, with a warning, except `required`, which refuses to start.
+/// An unknown value refuses to start under every provider.
 pub const ENV_PQ: &str = "AK_TLS_PQ";
 
 /// The crypto backend of the installed provider.
@@ -256,28 +257,41 @@ fn ring_selected(notes: Vec<SelectionNote>) -> Selected {
 /// Values are trimmed and case-insensitive. Unset means aws-lc-rs with the
 /// hybrid on. An unknown provider falls back to ring, the conservative
 /// choice for a mistyped rollback, and is reported as a note. An unknown
-/// `AK_TLS_PQ` is reported as a note that [`install`] refuses.
+/// `AK_TLS_PQ` is reported as a note that [`install`] refuses, whatever the
+/// provider.
 pub fn select(provider: Option<&str>, pq: Option<&str>) -> Selected {
+    let provider = setting(provider);
+    let unknown_provider = provider
+        .as_deref()
+        .filter(|p| !matches!(*p, "ring" | "aws-lc-rs" | "aws_lc_rs"))
+        .map(|p| SelectionNote::UnknownProvider(p.to_string()));
     let pq_raw = setting(pq);
-    match setting(provider).as_deref() {
+    let pq = match pq_raw.as_deref() {
+        None => None,
+        Some(v) => match parse_pq(v) {
+            Some(mode) => Some(mode),
+            None => {
+                let notes = unknown_provider
+                    .into_iter()
+                    .chain([SelectionNote::UnknownPq(v.to_string())])
+                    .collect();
+                return ring_selected(notes);
+            }
+        },
+    };
+    match provider.as_deref() {
         Some("ring") => {
-            let notes = match pq_raw {
-                None => Vec::new(),
-                Some(v) if parse_pq(&v) == Some(PqMode::Required) => {
+            let notes = match (pq, pq_raw) {
+                (Some(PqMode::Required), _) => {
                     vec![SelectionNote::PqRequiredUnmet("ring".to_string())]
                 }
-                Some(v) => vec![SelectionNote::PqIgnoredUnderRing(v)],
+                (_, Some(v)) => vec![SelectionNote::PqIgnoredUnderRing(v)],
+                (_, None) => Vec::new(),
             };
             ring_selected(notes)
         }
         None | Some("aws-lc-rs" | "aws_lc_rs") => {
-            let pq = match pq_raw.as_deref() {
-                None => PqMode::On,
-                Some(v) => match parse_pq(v) {
-                    Some(mode) => mode,
-                    None => return ring_selected(vec![SelectionNote::UnknownPq(v.to_string())]),
-                },
-            };
+            let pq = pq.unwrap_or(PqMode::On);
             let mut provider = rustls::crypto::aws_lc_rs::default_provider();
             provider.kx_groups = aws_lc_rs_groups(pq);
             Selected {
@@ -291,8 +305,8 @@ pub fn select(provider: Option<&str>, pq: Option<&str>) -> Selected {
             }
         }
         Some(other) => {
-            let mut notes = vec![SelectionNote::UnknownProvider(other.to_string())];
-            if pq_raw.as_deref().and_then(parse_pq) == Some(PqMode::Required) {
+            let mut notes: Vec<SelectionNote> = unknown_provider.into_iter().collect();
+            if pq == Some(PqMode::Required) {
                 notes.push(SelectionNote::PqRequiredUnmet(other.to_string()));
             }
             ring_selected(notes)
@@ -314,8 +328,8 @@ fn backend_name(provider: &CryptoProvider) -> String {
 ///
 /// Refuses an unknown `AK_TLS_PQ` value and `AK_TLS_PQ=required` without
 /// aws-lc-rs before installing anything: either could leave the process on
-/// classical groups only, so it fails closed. Idempotent for the same selection. Fails when a provider with a
-/// different group list is already the process default (something else
+/// classical groups only, so it fails closed. Idempotent for the same
+/// selection. Fails when a provider with a different group list is already the process default (something else
 /// installed one first), because then the process would not run what the
 /// settings say. Every entry point treats the failure as fatal.
 pub fn install(selected: Selected) -> Result<&'static TlsSelection, String> {
@@ -371,23 +385,33 @@ pub fn installed() -> Option<&'static TlsSelection> {
 
 /// Context for a failed outbound handshake while `required` is in effect
 /// (#6806): the groups this process offered, so the log says why a peer
-/// without ML-KEM was refused. `None` otherwise.
+/// without ML-KEM may have been refused. `None` otherwise.
 pub fn required_handshake_hint(error: &str) -> Option<String> {
     installed().and_then(|s| handshake_hint(s, error))
 }
 
+/// How rustls 0.23 displays the failures a group or version mismatch
+/// produces: our own `PeerIncompatible` (`NoKxGroupsInCommon`,
+/// `ServerDoesNotSupportTls12Or13`) and the alerts a peer sends for it.
+const MISMATCH_ERRORS: [&str; 5] = [
+    "peer is incompatible",
+    "handshakefailure",
+    "protocolversion",
+    "insufficientsecurity",
+    "illegalparameter",
+];
+
 pub(crate) fn handshake_hint(selection: &TlsSelection, error: &str) -> Option<String> {
     let error = error.to_ascii_lowercase();
-    (selection.pq == PqMode::Required
-        && ["handshake", "peerincompatible", "alert"]
-            .iter()
-            .any(|w| error.contains(w)))
-    .then(|| {
-        format!(
-            "{ENV_PQ}=required offers only {}; a peer without it fails the handshake",
-            selection.kx_groups_label()
-        )
-    })
+    (selection.pq == PqMode::Required && MISMATCH_ERRORS.iter().any(|w| error.contains(w))).then(
+        || {
+            format!(
+                "possible cause: {ENV_PQ}=required offers only {}, and a peer \
+                 without it fails the handshake",
+                selection.kx_groups_label()
+            )
+        },
+    )
 }
 
 /// The log line for a note, and whether it is an error (else a warning).
@@ -687,22 +711,40 @@ mod tests {
         );
     }
 
-    /// Only a handshake failure under `required` gets the hint (#6806).
+    /// Only a group or version mismatch under `required` gets the hint
+    /// (#6806), in the forms rustls 0.23.46 displays them.
     #[test]
     fn handshake_hint_only_under_required_and_only_for_handshakes() {
         let required = select(None, Some("required")).selection;
         let on = select(None, None).selection;
-        let tls = "received fatal alert: HandshakeFailure";
-        let hint = handshake_hint(&required, tls).expect("hint");
-        assert!(
-            hint.contains("AK_TLS_PQ=required offers only X25519MLKEM768"),
-            "{hint}"
-        );
-        assert_eq!(handshake_hint(&on, tls), None);
-        assert_eq!(
-            handshake_hint(&required, "Connection refused (os error 61)"),
-            None
-        );
+        let mismatches = [
+            "received fatal alert: HandshakeFailure".to_string(),
+            "received fatal alert: ProtocolVersion".to_string(),
+            "received fatal alert: InsufficientSecurity".to_string(),
+            "received fatal alert: IllegalParameter".to_string(),
+            rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon)
+                .to_string(),
+            rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::ServerDoesNotSupportTls12Or13,
+            )
+            .to_string(),
+        ];
+        for tls in &mismatches {
+            let hint = handshake_hint(&required, tls).unwrap_or_else(|| panic!("hint for {tls}"));
+            assert!(
+                hint.contains("AK_TLS_PQ=required offers only X25519MLKEM768"),
+                "{hint}"
+            );
+            assert_eq!(handshake_hint(&on, tls), None);
+        }
+        for other in [
+            "Connection refused (os error 61)",
+            "received fatal alert: BadCertificate",
+            "received fatal alert: CertificateRequired",
+            "invalid peer certificate: UnknownIssuer",
+        ] {
+            assert_eq!(handshake_hint(&required, other), None, "{other}");
+        }
     }
 
     /// ring has no hybrid, so `required` cannot be met there, nor with a
@@ -743,16 +785,28 @@ mod tests {
     }
 
     /// A typo in `AK_TLS_PQ` (`require` for `required`) must not land on
-    /// classical groups: install refuses it (#6806).
+    /// classical groups whatever the provider: install refuses it (#6806).
     #[test]
     fn unknown_pq_value_refuses_to_install() {
         let before = installed().cloned();
         for v in ["maybe", "require"] {
-            let s = select(None, Some(v));
-            assert_eq!(s.selection.notes, [SelectionNote::UnknownPq(v.into())]);
-            let err = install(s).expect_err("an unknown AK_TLS_PQ must not install");
-            assert!(err.contains("not on, off or required"), "{err}");
-            assert!(err.contains("Refusing to start"), "{err}");
+            for (p, mut notes) in [
+                (None, vec![]),
+                (Some("aws-lc-rs"), vec![]),
+                (Some("ring"), vec![]),
+                (
+                    Some("openssl"),
+                    vec![SelectionNote::UnknownProvider("openssl".into())],
+                ),
+            ] {
+                notes.push(SelectionNote::UnknownPq(v.into()));
+                let s = select(p, Some(v));
+                assert_eq!(s.selection.notes, notes, "{p:?} {v}");
+                let err = install(s).expect_err("an unknown AK_TLS_PQ must not install");
+                assert!(err.contains(&format!("AK_TLS_PQ={v:?}")), "{err}");
+                assert!(err.contains("not on, off or required"), "{err}");
+                assert!(err.contains("Refusing to start"), "{err}");
+            }
         }
         assert_eq!(installed().cloned(), before, "nothing was installed");
     }
