@@ -20400,8 +20400,9 @@ mod tests {
         // helpers and wired them into the Maven download path, but the PyPI
         // handler was never updated, so the confused-deputy leak persisted for
         // PyPI. The fix routes serve_file's virtual branch through the SAME
-        // `authorize_virtual_members` filter Maven uses, dropping members the
-        // caller could not read directly BEFORE any of their bytes are fetched.
+        // per-member filter Maven uses (`try_authorize_virtual_members_or_challenge`),
+        // dropping members the caller could not read directly BEFORE any of
+        // their bytes are fetched.
         //
         // This guards the wiring structurally (DB-free, runs in the offline lib
         // suite): the virtual branch of serve_file MUST authorize the member
@@ -20421,10 +20422,12 @@ mod tests {
         let fetch_pos = body
             .find("fetch_virtual_members(")
             .expect("serve_file virtual branch must fetch members");
-        let authz_pos = body.find("authorize_virtual_members(").expect(
-            "serve_file MUST authorize virtual members per-caller before serving \
+        let authz_pos = body
+            .find("try_authorize_virtual_members_or_challenge(")
+            .expect(
+                "serve_file MUST authorize virtual members per-caller before serving \
              any member's bytes (#2073)",
-        );
+            );
         let loop_pos = body
             .find("for member in &members")
             .expect("serve_file must iterate virtual members");
