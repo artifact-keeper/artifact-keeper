@@ -12892,8 +12892,7 @@ mod tests {
             for (idx, jar) in [GATED_JAR, UNGATED_JAR].into_iter().enumerate() {
                 let count: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM proxy_download_statistics d \
-                     JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                     WHERE a.repository_id = $1 AND a.path = $2",
+                     WHERE d.repository_id = $1 AND d.path = $2",
                 )
                 .bind(remote_id)
                 .bind(jar)

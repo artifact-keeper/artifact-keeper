@@ -147,7 +147,6 @@ struct SweptRow {
 
 #[derive(Debug, sqlx::FromRow)]
 struct RepoRow {
-    key: String,
     format: String,
     storage_backend: String,
     storage_path: String,
@@ -369,7 +368,7 @@ async fn run_fanout(
         None
     } else {
         sqlx::query_as(
-            "SELECT key, format::text AS format, storage_backend, storage_path \
+            "SELECT format::text AS format, storage_backend, storage_path \
              FROM repositories WHERE id = $1",
         )
         .bind(repository_id)
@@ -675,7 +674,6 @@ async fn clear_package_caches(
                 db,
                 cache,
                 repository_id,
-                &repo.key,
                 &crates,
             )
             .await;
@@ -1111,7 +1109,7 @@ mod tests {
         let cache = fx.state.index_cache.clone();
         for name in ["democrate", "othercrate"] {
             cache.write().await.insert(
-                format!("{}:{}", fx.repo_key, name),
+                format!("{}:{}", fx.repo_id, name),
                 (bytes::Bytes::from_static(b"{}"), std::time::Instant::now()),
             );
         }
@@ -1128,11 +1126,11 @@ mod tests {
         let swept_cached = cache
             .read()
             .await
-            .contains_key(&format!("{}:democrate", fx.repo_key));
+            .contains_key(&format!("{}:democrate", fx.repo_id));
         let other_cached = cache
             .read()
             .await
-            .contains_key(&format!("{}:othercrate", fx.repo_key));
+            .contains_key(&format!("{}:othercrate", fx.repo_id));
         let requests = server.received_requests().await.unwrap_or_default();
 
         let _ = sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")

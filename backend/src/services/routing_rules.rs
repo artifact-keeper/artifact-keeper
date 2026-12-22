@@ -48,17 +48,54 @@ pub fn apply_routing_rules(path: &str, rules: &[RoutingRule]) -> Option<String> 
         };
 
         if let Some(caps) = re.captures(path) {
-            let mut result = rule.rewrite_to.clone();
-            // Replace $0 .. $N with capture group values
-            for i in (0..caps.len()).rev() {
-                let placeholder = format!("${}", i);
-                let value = caps.get(i).map(|m| m.as_str()).unwrap_or("");
-                result = result.replace(&placeholder, value);
-            }
-            return Some(result);
+            return Some(expand_template(&rule.rewrite_to, &caps));
         }
     }
     None
+}
+
+/// Expand `$0 .. $N` in `template` with the capture groups, in ONE pass over
+/// the template.
+///
+/// Captured text comes from the request path. It is copied into the result and
+/// never scanned again, so a path containing `$1` cannot pull another group's
+/// value into the upstream path.
+///
+/// A placeholder is `$` followed by the longest run of digits that names an
+/// existing group: with two groups, `$10` is group 1 followed by a literal
+/// `0`. A group number has no leading zero: `$01` is group 0 followed by a
+/// literal `1`. A `$` that names no group is kept as written.
+fn expand_template(template: &str, caps: &regex::Captures<'_>) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        // A group number is written without leading zeros, as the previous
+        // expansion read it: `$01` is group 0 followed by a literal `1`.
+        let longest = if after.starts_with('0') {
+            digits.min(1)
+        } else {
+            digits
+        };
+        let group = (1..=longest).rev().find_map(|len| {
+            let n = after[..len].parse::<usize>().ok()?;
+            (n < caps.len()).then_some((len, n))
+        });
+        match group {
+            Some((len, n)) => {
+                out.push_str(caps.get(n).map_or("", |m| m.as_str()));
+                rest = &after[len..];
+            }
+            None => {
+                out.push('$');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Validate that a routing rule's pattern compiles as a valid regex and that
@@ -351,6 +388,22 @@ mod tests {
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4000))]
 
+        /// A capture group is inserted into the rewrite verbatim: whatever the
+        /// client put in the path, the result is exactly the template with each
+        /// `$N` replaced by group N, never re-expanded.
+        #[test]
+        fn captured_text_is_inserted_verbatim(
+            first in "[a-c$0-2]{0,6}",
+            second in "[a-c$0-2]{0,6}",
+        ) {
+            let rules = [rule("([^/]*)/([^/]*)", "x/$2/y/$1")];
+            let path = format!("{first}/{second}");
+            proptest::prop_assert_eq!(
+                apply_routing_rules(&path, &rules),
+                Some(format!("x/{second}/y/{first}"))
+            );
+        }
+
         /// A rule that validates and has no `$` in its template rewrites every
         /// matching path to exactly that template.
         #[test]
@@ -361,5 +414,46 @@ mod tests {
             let rules = [rule("(.*)", &template)];
             proptest::prop_assert_eq!(apply_routing_rules(&path, &rules), Some(template));
         }
+    }
+
+    /// A `$N` inside captured text is data, not a placeholder.
+    #[test]
+    fn a_placeholder_in_the_request_path_is_not_expanded() {
+        let rules = [rule("([^/]*)/([^/]*)", "x/$2/y/$1")];
+        assert_eq!(
+            apply_routing_rules("secret/$1", &rules),
+            Some("x/$1/y/secret".to_string())
+        );
+        assert_eq!(
+            apply_routing_rules("/$0", &rules),
+            Some("x/$0/y/".to_string())
+        );
+    }
+
+    #[test]
+    fn a_placeholder_takes_the_longest_digit_run_that_names_a_group() {
+        // Two groups: `$10` is group 1 then a literal 0; `$7` names nothing.
+        let rules = [rule("(a)(b)", "$10-$2-$7-$")];
+        assert_eq!(
+            apply_routing_rules("ab", &rules),
+            Some("a0-b-$7-$".to_string())
+        );
+        // Eleven groups: `$10` is group 10.
+        let rules = [rule("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)", "$10$11$1")];
+        assert_eq!(
+            apply_routing_rules("abcdefghijk", &rules),
+            Some("jka".to_string())
+        );
+    }
+
+    /// A leading zero ends the group number, as it did before the single-pass
+    /// expansion: `$01` is group 0 then a literal `1`, never group 1.
+    #[test]
+    fn a_group_number_has_no_leading_zero() {
+        let rules = [rule("(a)(b)", "$01|$00|$02|$0")];
+        assert_eq!(
+            apply_routing_rules("ab", &rules),
+            Some("ab1|ab0|ab2|ab".to_string())
+        );
     }
 }
