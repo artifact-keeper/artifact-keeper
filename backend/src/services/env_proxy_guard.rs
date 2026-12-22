@@ -165,6 +165,24 @@ const PRIVATE_USE_SUFFIXES: &[&str] = &[
     "test",
 ];
 
+/// Whether the first set of `names` holds a proxy URL, as the matcher reads
+/// it: empty or blank counts as unset, and the matcher ignores every variable
+/// in a CGI process.
+fn env_proxy_var_set(names: [&str; 2]) -> bool {
+    std::env::var_os("REQUEST_METHOD").is_none() && !first_set_env(names).trim().is_empty()
+}
+
+/// Whether `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` holds a proxy URL.
+pub(crate) fn env_proxy_configured() -> bool {
+    [
+        ["HTTP_PROXY", "http_proxy"],
+        ["HTTPS_PROXY", "https_proxy"],
+        ["ALL_PROXY", "all_proxy"],
+    ]
+    .into_iter()
+    .any(env_proxy_var_set)
+}
+
 /// Whether a host name the local resolver could not answer may be left to
 /// the proxy. A single-label name is an internal host the proxy would find
 /// through its own search domains, so it stays refused, like a name under
@@ -250,16 +268,13 @@ impl EnvProxyGuard {
 
     /// [`Self::from_env`] with `lookup` in place of the system resolver.
     pub(crate) fn with_lookup(ctx: OutboundUrlContext, lookup: Lookup) -> Self {
-        // The matcher ignores every variable in a CGI process.
-        let cgi = std::env::var_os("REQUEST_METHOD").is_some();
-        let set = |names| !cgi && !first_set_env(names).trim().is_empty();
-        let all = set(["ALL_PROXY", "all_proxy"]);
-        let plain_http = all || set(["HTTP_PROXY", "http_proxy"]);
+        let plain_http = env_proxy_var_set(["ALL_PROXY", "all_proxy"])
+            || env_proxy_var_set(["HTTP_PROXY", "http_proxy"]);
         Self {
             matcher: Arc::new(Matcher::from_system()),
             ctx,
             lookup,
-            configured: plain_http || set(["HTTPS_PROXY", "https_proxy"]),
+            configured: plain_http || env_proxy_var_set(["HTTPS_PROXY", "https_proxy"]),
             plain_http,
             delegate_unresolved: env_proxy_resolves_destinations(),
         }
@@ -336,9 +351,12 @@ impl EnvProxyGuard {
         let BlockReason::Unresolved(host, Some(cause)) = reason else {
             return false;
         };
-        // A timeout is no answer at all, and a slow or saturated resolver
-        // must not turn a name that resolves here to a refused address into
-        // one the proxy carries.
+        // A lookup that runs past LOOKUP_TIMEOUT is no answer at all, so a
+        // slow or saturated resolver does not turn a name into one the proxy
+        // carries. A resolver that gives up sooner on its own (`options
+        // timeout:1` in resolv.conf) reports an error and the name is
+        // delegated, even one that normally resolves here to a refused
+        // address, so the proxy's policy must cover those names too.
         if !self.delegate_unresolved || *cause == UnresolvedCause::TimedOut || !delegable_name(host)
         {
             return false;
@@ -350,6 +368,7 @@ impl EnvProxyGuard {
             surface = self.ctx.ssrf_surface(),
             "{ENV_PROXY_RESOLVES_DESTINATIONS_VAR}: leaving a destination that does not resolve here to the environment proxy"
         );
+        crate::services::metrics_service::record_env_proxy_delegated(self.ctx.ssrf_surface());
         true
     }
 

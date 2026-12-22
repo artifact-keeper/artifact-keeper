@@ -53,7 +53,8 @@ fn log_proxy_env() {
         let no = std::env::var("NO_PROXY")
             .or_else(|_| std::env::var("no_proxy"))
             .ok();
-        if https.is_some() || http.is_some() || all.is_some() {
+        let resolves = crate::services::env_proxy_guard::env_proxy_resolves_destinations();
+        if crate::services::env_proxy_guard::env_proxy_configured() {
             // A proxy env value may embed `user:pass@` userinfo, which this
             // line previously printed verbatim at INFO. Redact it — the same
             // rule the per-repository egress proxy applies to its stored URL
@@ -73,17 +74,12 @@ fn log_proxy_env() {
             warn_on_env_proxy_posture(
                 crate::services::env_proxy_guard::upstream_env_proxy_mode(),
                 crate::api::validation::upstream_allow_private_ips_enabled(),
+                resolves,
             );
-            warn_on_delegated_resolution(
-                crate::services::env_proxy_guard::env_proxy_resolves_destinations(),
-                true,
-            );
+            warn_on_delegated_resolution(resolves, true);
         } else {
             tracing::debug!("No HTTP proxy environment variables set");
-            warn_on_delegated_resolution(
-                crate::services::env_proxy_guard::env_proxy_resolves_destinations(),
-                false,
-            );
+            warn_on_delegated_resolution(resolves, false);
         }
     });
 }
@@ -112,6 +108,7 @@ fn warn_on_delegated_resolution(enabled: bool, proxy_configured: bool) -> Option
 fn warn_on_env_proxy_posture(
     mode: crate::services::env_proxy_guard::UpstreamEnvProxyMode,
     upstream_allow_private_ips: bool,
+    resolves_destinations: bool,
 ) -> Option<&'static str> {
     use crate::services::env_proxy_guard::UpstreamEnvProxyMode;
     match mode {
@@ -121,6 +118,15 @@ fn warn_on_env_proxy_posture(
                  directly; webhook, SSO and internal-service requests still use the proxy"
             );
             None
+        }
+        UpstreamEnvProxyMode::Check if !upstream_allow_private_ips && resolves_destinations => {
+            const MSG: &str = "Outbound requests go through the environment proxy. Each \
+                 destination that resolves here is checked here first, but the proxy resolves \
+                 it again on its own: give the proxy a destination policy that refuses \
+                 loopback, link-local, metadata and internal ranges, or set \
+                 AK_UPSTREAM_ENV_PROXY=ignore to keep upstream fetches off the proxy";
+            tracing::warn!(target: "security", "{MSG}");
+            Some(MSG)
         }
         UpstreamEnvProxyMode::Check if !upstream_allow_private_ips => {
             const MSG: &str = "Outbound requests go through the environment proxy. Each \
@@ -1980,18 +1986,21 @@ mod tests {
     #[test]
     fn test_env_proxy_startup_warning_5459() {
         use crate::services::env_proxy_guard::UpstreamEnvProxyMode;
-        let msg =
-            super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Check, false).expect("warning");
+        let msg = super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Check, false, false)
+            .expect("warning");
         assert!(msg.contains("destination policy"), "{msg}");
         assert!(msg.contains("AK_UPSTREAM_ENV_PROXY=ignore"), "{msg}");
-        assert_eq!(
-            super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Check, true),
-            None
-        );
-        assert_eq!(
-            super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Ignore, false),
-            None
-        );
+        assert!(msg.contains("Each destination is resolved"), "{msg}");
+        for resolves in [false, true] {
+            assert_eq!(
+                super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Check, true, resolves),
+                None
+            );
+            assert_eq!(
+                super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Ignore, false, resolves),
+                None
+            );
+        }
     }
 
     /// A local stand-in for the operator's proxy. The URL is an IP literal,
@@ -2550,6 +2559,9 @@ mod tests {
             ("kubernetes.default.svc", Some("unresolved")),
             ("vault.service.consul", Some("unresolved")),
             ("git.corp", Some("unresolved")),
+            ("x.home", Some("unresolved")),
+            ("x.intranet", Some("unresolved")),
+            ("x.private", Some("unresolved")),
             ("nas.lan", Some("unresolved")),
             ("ci.test", Some("unresolved")),
             ("0x7f.1", Some("unresolved")),
@@ -2715,6 +2727,52 @@ mod tests {
         assert!(msg.contains("no effect"), "{msg}");
         assert_eq!(super::warn_on_delegated_resolution(false, true), None);
         assert_eq!(super::warn_on_delegated_resolution(false, false), None);
+    }
+
+    /// With delegation on, the posture warning no longer says every
+    /// destination is resolved here, only those that resolve
+    #[test]
+    fn test_env_proxy_posture_warning_with_delegation_7226() {
+        use crate::services::env_proxy_guard::UpstreamEnvProxyMode;
+        let msg = super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Check, false, true)
+            .expect("warning");
+        assert!(msg.contains("destination that resolves here"), "{msg}");
+        assert!(!msg.contains("Each destination is resolved"), "{msg}");
+        assert!(msg.contains("destination policy"), "{msg}");
+    }
+
+    /// Proxy variables set to the empty string, as docker-compose.yml sets
+    /// them by default, are no proxy, so the startup log takes the "no
+    /// effect" branch
+    #[test]
+    fn test_empty_proxy_vars_are_not_a_configured_proxy_7226() {
+        use crate::services::env_proxy_guard::env_proxy_configured;
+        let empty = [("HTTP_PROXY", ""), ("HTTPS_PROXY", " "), ("ALL_PROXY", "")];
+        assert!(!with_env_proxy_5459(&empty, env_proxy_configured));
+        assert!(!with_env_proxy_5459(&[], env_proxy_configured));
+        for var in ["HTTP_PROXY", "https_proxy", "ALL_PROXY"] {
+            assert!(
+                with_env_proxy_5459(&[(var, "http://proxy.example:3128")], env_proxy_configured),
+                "{var}"
+            );
+        }
+    }
+
+    /// A delegated destination is counted by surface, a refused one is not
+    #[test]
+    fn test_delegated_destinations_are_counted_7226() {
+        use crate::services::metrics_service::capture_counters_async;
+        let proxy = ("HTTP_PROXY", "http://proxy.example:3128");
+        let on = guard_5459(&[proxy, RESOLVES_7226], no_external_dns_7226());
+        let ((), counted) = capture_counters_async(|| async {
+            assert!(on.check("repo1.maven.org").await.is_ok());
+            assert!(on.check("nexus.internal").await.is_err());
+        });
+        assert_eq!(
+            counted.get("ak_env_proxy_delegated_total", &[("surface", "upstream")]),
+            1
+        );
+        assert_eq!(counted.get("ak_env_proxy_delegated_total", &[]), 1);
     }
 
     // -------------------------------------------------------------------
