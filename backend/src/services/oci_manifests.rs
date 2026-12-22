@@ -37,7 +37,7 @@
 
 use std::sync::Arc;
 
-use sqlx::{PgPool, Row};
+use sqlx::{Acquire, PgPool, Row};
 use uuid::Uuid;
 
 use crate::api::handlers::oci_digest::compute_sha256;
@@ -1298,6 +1298,12 @@ const RECONCILE_MIN_ROW_AGE_SECS: i64 = 600;
 /// keeps the startup pass).
 pub const RECONCILE_INTERVAL_SECS_DEFAULT: u64 = 6 * 60 * 60;
 
+/// Default statement timeout for one stale-row scan page, in seconds
+/// (`OCI_MANIFESTS_RECONCILE_STATEMENT_TIMEOUT_SECS`; `0` disables the
+/// bound). Bounds a pathological page so it cannot pin a connection, the
+/// advisory lock, or the liveness probes (#7355).
+pub const RECONCILE_STATEMENT_TIMEOUT_SECS_DEFAULT: u64 = 30;
+
 /// SQL boolean over an `oci_manifests` row aliased `om`: the row no longer
 /// records a manifest the registry can serve (#1683, #4449), because
 ///
@@ -1445,8 +1451,19 @@ fn stale_page_sql() -> String {
 /// serializes with a push re-tagging the digest (its `upsert_in_tx` takes the
 /// same row), and the re-check runs as a new statement after the lock is
 /// held, so it sees a reference that push committed. `Ok(true)` when removed.
-async fn remove_if_still_stale(db: &PgPool, repo_id: Uuid, digest: &str) -> sqlx::Result<bool> {
+async fn remove_if_still_stale(
+    db: &PgPool,
+    repo_id: Uuid,
+    digest: &str,
+    statement_timeout: Option<&str>,
+) -> sqlx::Result<bool> {
     let mut tx = db.begin().await?;
+    if let Some(timeout) = statement_timeout {
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(timeout)
+            .execute(&mut *tx)
+            .await?;
+    }
     let locked = sqlx::query(
         "SELECT 1 AS present FROM oci_manifests \
          WHERE repository_id = $1 AND digest = $2 FOR UPDATE",
@@ -1488,11 +1505,12 @@ async fn remove_stale_rows(
     db: &PgPool,
     repository_id: Option<Uuid>,
     page_size: i64,
+    statement_timeout: Option<&str>,
     stats: &mut ReconcileStats,
 ) {
     for _ in 0..RECONCILE_MAX_SWEEPS {
         let before = stats.rows_removed;
-        remove_stale_rows_once(db, repository_id, page_size, stats).await;
+        remove_stale_rows_once(db, repository_id, page_size, statement_timeout, stats).await;
         if stats.rows_removed == before {
             return;
         }
@@ -1508,9 +1526,23 @@ async fn remove_stale_rows(
 /// reclaimable. Errors are logged and the row is left for the reconcile.
 /// Returns the number of rows removed.
 pub(crate) async fn retire_rows_if_stale(db: &PgPool, candidates: &[(Uuid, String)]) -> usize {
+    let statement_timeout =
+        reconcile_statement_timeout_setting(parse_reconcile_statement_timeout_secs(
+            std::env::var("OCI_MANIFESTS_RECONCILE_STATEMENT_TIMEOUT_SECS")
+                .ok()
+                .as_deref(),
+        ));
+    retire_rows_if_stale_with_timeout(db, candidates, statement_timeout.as_deref()).await
+}
+
+async fn retire_rows_if_stale_with_timeout(
+    db: &PgPool,
+    candidates: &[(Uuid, String)],
+    statement_timeout: Option<&str>,
+) -> usize {
     let mut removed = 0;
     for (repo_id, digest) in candidates {
-        match remove_if_still_stale(db, *repo_id, digest).await {
+        match remove_if_still_stale(db, *repo_id, digest, statement_timeout).await {
             Ok(true) => removed += 1,
             Ok(false) => {}
             Err(e) => tracing::warn!(
@@ -1528,24 +1560,58 @@ pub(crate) async fn retire_rows_if_stale(db: &PgPool, candidates: &[(Uuid, Strin
     removed
 }
 
+async fn fetch_stale_page(
+    db: &PgPool,
+    sql: &str,
+    cursor: (Uuid, &str),
+    page_size: i64,
+    repository_id: Option<Uuid>,
+    statement_timeout: Option<&str>,
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    let mut conn = db.acquire().await?;
+    let mut tx = conn.begin().await?;
+    if let Some(timeout) = statement_timeout {
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(timeout)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let page = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(cursor.0)
+        .bind(cursor.1)
+        .bind(page_size)
+        .bind(RECONCILE_MIN_ROW_AGE_SECS)
+        .bind(repository_id)
+        .fetch_all(&mut *tx)
+        .await;
+    let _ = tx.rollback().await;
+    let rows = page?
+        .iter()
+        .filter_map(|r| Some((r.try_get("repository_id").ok()?, r.try_get("digest").ok()?)))
+        .collect();
+    Ok(rows)
+}
+
 /// One removal sweep over every stale row, page by page.
 async fn remove_stale_rows_once(
     db: &PgPool,
     repository_id: Option<Uuid>,
     page_size: i64,
+    statement_timeout: Option<&str>,
     stats: &mut ReconcileStats,
 ) {
     let sql = stale_page_sql();
     let mut cursor = (Uuid::nil(), String::new());
     loop {
-        let page = match sqlx::query(sqlx::AssertSqlSafe(&*sql))
-            .bind(cursor.0)
-            .bind(&cursor.1)
-            .bind(page_size)
-            .bind(RECONCILE_MIN_ROW_AGE_SECS)
-            .bind(repository_id)
-            .fetch_all(db)
-            .await
+        let rows = match fetch_stale_page(
+            db,
+            &sql,
+            (cursor.0, &cursor.1),
+            page_size,
+            repository_id,
+            statement_timeout,
+        )
+        .await
         {
             Ok(rows) => rows,
             Err(e) => {
@@ -1553,16 +1619,12 @@ async fn remove_stale_rows_once(
                 return;
             }
         };
-        let rows: Vec<(Uuid, String)> = page
-            .iter()
-            .filter_map(|r| Some((r.try_get("repository_id").ok()?, r.try_get("digest").ok()?)))
-            .collect();
         let Some(last) = rows.last().cloned() else {
             return;
         };
         stats.stale_found += rows.len();
         for (repo_id, digest) in &rows {
-            match remove_if_still_stale(db, *repo_id, digest).await {
+            match remove_if_still_stale(db, *repo_id, digest, statement_timeout).await {
                 Ok(true) => {
                     stats.rows_removed += 1;
                     tracing::debug!(
@@ -1598,12 +1660,13 @@ async fn reconcile_unlocked(
     registry: &StorageRegistry,
     repository_id: Option<Uuid>,
     page_size: i64,
+    statement_timeout: Option<&str>,
 ) -> ReconcileStats {
     let mut stats = ReconcileStats {
         added: run_backfill_scoped(db, registry, repository_id, page_size).await,
         ..ReconcileStats::default()
     };
-    remove_stale_rows(db, repository_id, page_size, &mut stats).await;
+    remove_stale_rows(db, repository_id, page_size, statement_timeout, &mut stats).await;
     // #5793: attribute manifests to the images that hold them once the
     // repository's rows are reconciled (a removed row takes its links with
     // it). Recurring, so a push a 1.11 replica served (which writes no link)
@@ -1648,6 +1711,22 @@ async fn run_reconcile_scoped(
     registry: &StorageRegistry,
     repository_id: Option<Uuid>,
 ) -> Option<ReconcileStats> {
+    let statement_timeout =
+        reconcile_statement_timeout_setting(parse_reconcile_statement_timeout_secs(
+            std::env::var("OCI_MANIFESTS_RECONCILE_STATEMENT_TIMEOUT_SECS")
+                .ok()
+                .as_deref(),
+        ));
+    run_reconcile_scoped_with_timeout(db, registry, repository_id, statement_timeout.as_deref())
+        .await
+}
+
+async fn run_reconcile_scoped_with_timeout(
+    db: &PgPool,
+    registry: &StorageRegistry,
+    repository_id: Option<Uuid>,
+    statement_timeout: Option<&str>,
+) -> Option<ReconcileStats> {
     let locks = PgAdvisoryLock::new(db.clone());
     let backfill_lease = match locks.try_acquire(BACKFILL_LOCK_CLASS, 0).await {
         Ok(Some(lease)) => lease,
@@ -1670,7 +1749,14 @@ async fn run_reconcile_scoped(
             return None;
         }
     };
-    let stats = reconcile_unlocked(db, registry, repository_id, BACKFILL_PAGE_SIZE).await;
+    let stats = reconcile_unlocked(
+        db,
+        registry,
+        repository_id,
+        BACKFILL_PAGE_SIZE,
+        statement_timeout,
+    )
+    .await;
     lease.release().await;
     backfill_lease.release().await;
     Some(stats)
@@ -1681,6 +1767,18 @@ async fn run_reconcile_scoped(
 pub(crate) fn parse_reconcile_interval(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(RECONCILE_INTERVAL_SECS_DEFAULT)
+}
+
+/// Parse `OCI_MANIFESTS_RECONCILE_STATEMENT_TIMEOUT_SECS`: per-page stale-row
+/// scan bound in seconds; unset or unparsable means the default, `0` disables
+/// the bound.
+pub(crate) fn parse_reconcile_statement_timeout_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(RECONCILE_STATEMENT_TIMEOUT_SECS_DEFAULT)
+}
+
+fn reconcile_statement_timeout_setting(timeout_secs: u64) -> Option<String> {
+    (timeout_secs > 0).then(|| format!("{}s", timeout_secs))
 }
 
 /// Startup and scheduled maintenance of `oci_manifests` (#1683): one
@@ -2538,7 +2636,7 @@ mod tests {
     }
 
     async fn reconcile(fx: &tdh::Fixture) -> ReconcileStats {
-        reconcile_unlocked(&fx.pool, &fs_registry(), Some(fx.repo_id), 2).await
+        reconcile_unlocked(&fx.pool, &fs_registry(), Some(fx.repo_id), 2, None).await
     }
 
     /// #1683: a tag removed outside the manifest-delete handler (the lifecycle
@@ -2976,7 +3074,7 @@ mod tests {
         drop(conn);
 
         let stats = reconcile(&fx).await;
-        let removed = remove_if_still_stale(&fx.pool, fx.repo_id, &digest)
+        let removed = remove_if_still_stale(&fx.pool, fx.repo_id, &digest, None)
             .await
             .unwrap();
         let row = manifest_row(&fx.pool, fx.repo_id, &digest).await;
@@ -3053,7 +3151,7 @@ mod tests {
             .unwrap();
         // The push lands between the scan and the removal.
         seed_tag(&fx.pool, fx.repo_id, "v2", &digest, IMAGE).await;
-        let removed = remove_if_still_stale(&fx.pool, fx.repo_id, &digest)
+        let removed = remove_if_still_stale(&fx.pool, fx.repo_id, &digest, None)
             .await
             .unwrap();
         let row = manifest_row(&fx.pool, fx.repo_id, &digest).await;
@@ -3090,6 +3188,60 @@ mod tests {
             parse_reconcile_interval(Some("soon")),
             RECONCILE_INTERVAL_SECS_DEFAULT
         );
+    }
+
+    #[test]
+    fn reconcile_statement_timeout_parses_7355() {
+        assert_eq!(
+            parse_reconcile_statement_timeout_secs(None),
+            RECONCILE_STATEMENT_TIMEOUT_SECS_DEFAULT
+        );
+        assert_eq!(parse_reconcile_statement_timeout_secs(Some("0")), 0);
+        assert_eq!(parse_reconcile_statement_timeout_secs(Some(" 45 ")), 45);
+        assert_eq!(
+            parse_reconcile_statement_timeout_secs(Some("nope")),
+            RECONCILE_STATEMENT_TIMEOUT_SECS_DEFAULT
+        );
+        assert_eq!(
+            reconcile_statement_timeout_setting(30).as_deref(),
+            Some("30s")
+        );
+        assert_eq!(reconcile_statement_timeout_setting(0), None);
+    }
+
+    /// #7355: a stale-row scan page is bounded by the configured statement
+    /// timeout and leaves the session usable for the next page.
+    #[tokio::test]
+    async fn stale_page_scan_respects_statement_timeout_7355() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let err = fetch_stale_page(
+            &pool,
+            "SELECT $1::uuid AS repository_id, $2::text AS digest \
+             FROM (SELECT pg_sleep(1)) AS d(s) \
+             WHERE $3::bigint = $3::bigint \
+               AND $4::bigint = $4::bigint AND ($5::uuid IS NULL OR $5::uuid = $1::uuid) \
+             LIMIT 1",
+            (Uuid::nil(), ""),
+            1,
+            None,
+            Some("1ms"),
+        )
+        .await
+        .expect_err("the bounded scan should time out");
+
+        let code = err
+            .as_database_error()
+            .and_then(|db| db.code())
+            .map(|c| c.to_string());
+        assert_eq!(code.as_deref(), Some("57014"));
+
+        let value: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&pool)
+            .await
+            .expect("connection remains usable after timeout");
+        assert_eq!(value, 1);
     }
 
     /// #1683: the locked entry point runs the pass when it gets both locks,
