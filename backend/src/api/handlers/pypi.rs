@@ -2115,9 +2115,13 @@ async fn serve_virtual_metadata(
         return Err(proxy_helpers::no_accessible_members_response());
     }
 
-    let members =
-        proxy_helpers::try_authorize_virtual_members(&state.db, auth, virtual_repo.id, members)
-            .await?;
+    let members = proxy_helpers::try_authorize_virtual_members_or_challenge(
+        &state.db,
+        auth,
+        virtual_repo.id,
+        members,
+    )
+    .await?;
     // #3452: a fully-filtered member set must answer the SAME body the
     // genuinely-empty set above answers, or the pair is an existence oracle
     // over the private members this virtual aggregates.
@@ -3912,9 +3916,10 @@ async fn serve_file(
                 // as if it did not contain the artifact (404) and its existence
                 // is never leaked. Routes through the SAME helper the Maven
                 // download path uses.
-                let members =
-                    proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo.id, members)
-                        .await?;
+                let members = proxy_helpers::try_authorize_virtual_members_or_challenge(
+                    &state.db, auth, repo.id, members,
+                )
+                .await?;
                 // #3452: a fully-filtered member set must answer the SAME body
                 // the genuinely-empty set above answers, or the pair is an
                 // existence oracle over the private members this virtual
@@ -22417,6 +22422,39 @@ mod tests {
         )
         .await;
 
+        // #6494: anonymous gets the challenge on both routes, as on the
+        // simple index, and a virtual with no members keeps the 404
+        let anon_file = describe(
+            super::serve_file(
+                &state,
+                &parent,
+                &parent_key,
+                &project,
+                sdist,
+                None,
+                &Default::default(),
+            )
+            .await,
+        )
+        .await;
+        let anon_meta = describe(
+            super::serve_virtual_metadata(&state, None, &parent, &project, None, sdist).await,
+        )
+        .await;
+        let anon_empty_file = describe(
+            super::serve_file(
+                &state,
+                &empty,
+                &empty_key,
+                &project,
+                sdist,
+                None,
+                &Default::default(),
+            )
+            .await,
+        )
+        .await;
+
         // POSITIVE CONTROL, before cleanup: a caller who MAY read the member
         // must get PAST the member gate on both routes, so an implementation
         // that refused everyone cannot satisfy the equalities below.
@@ -22489,6 +22527,9 @@ mod tests {
             "#3452: `serve_virtual_metadata` is the sibling hand-rolled walk; fixing one route \
              and not the other leaves the oracle open on `.metadata` URLs"
         );
+        assert_eq!(anon_file.0, StatusCode::UNAUTHORIZED, "#6494 download");
+        assert_eq!(anon_meta.0, StatusCode::UNAUTHORIZED, "#6494 metadata");
+        assert_eq!(anon_empty_file, expected, "#6494: no members keeps the 404");
         assert_ne!(
             walked_file.2, empty_file.2,
             "POSITIVE CONTROL (download): a caller who MAY read the member must get PAST the \

@@ -3446,7 +3446,8 @@ fn is_anonymous_readable_format_post(path: &str) -> bool {
 /// * any Fetch Metadata header (`Sec-Fetch-Mode` / `Sec-Fetch-Site`) — these
 ///   are forbidden request headers that every modern browser attaches to
 ///   every request (navigations *and* `fetch()`/XHR) in secure contexts, and
-///   that no package-manager client sends;
+///   that the common package-manager clients do not send (Node's built-in
+///   `fetch` does, so this is a heuristic);
 /// * an `Accept` header explicitly listing `text/html` — the classic HTML
 ///   navigation signal, covering older browsers and plain-HTTP deployments
 ///   where Fetch Metadata is not sent.
@@ -3462,8 +3463,10 @@ pub(crate) fn is_browser_request(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"))
 }
 
-/// A Fetch Metadata header (`Sec-Fetch-Mode` / `Sec-Fetch-Site`), which
-/// browsers send and no package client does
+/// A Fetch Metadata header (`Sec-Fetch-Mode` / `Sec-Fetch-Site`). A heuristic
+/// for a browser: browsers always send it and the common package clients do
+/// not, but Node's built-in `fetch` sets `Sec-Fetch-Mode` too, so a Node-based
+/// tool also gets the browser form
 fn has_fetch_metadata(headers: &HeaderMap) -> bool {
     headers.contains_key("sec-fetch-mode") || headers.contains_key("sec-fetch-site")
 }
@@ -4619,10 +4622,17 @@ pub async fn repo_visibility_middleware(
     )
     .await;
     // The virtual-members challenge (#6494) cannot see the request headers, so
-    // its browser form is chosen here. Fetch Metadata only: the JDK default
-    // Accept lists `text/html`, and Maven wagon, Ivy and sbt need the Basic
-    // challenge before they send credentials. Every other handler 401 passes
-    // through untouched
+    // its browser form is chosen here
+    negotiate_challenge(fetch_metadata, &mut response);
+    response
+}
+
+/// The browser form of a [`negotiable_unauthorized_response`]: Bearer only
+/// when the request carried Fetch Metadata, so a browser shows no native login
+/// dialog. Fetch Metadata only: the JDK default Accept lists `text/html`, and
+/// Maven wagon, Ivy and sbt need the Basic challenge before they send
+/// credentials. Every other 401 passes through untouched
+pub(crate) fn negotiate_challenge(fetch_metadata: bool, response: &mut Response) {
     if fetch_metadata
         && response.status() == StatusCode::UNAUTHORIZED
         && response.extensions().get::<NegotiableChallenge>().is_some()
@@ -4634,6 +4644,14 @@ pub async fn repo_visibility_middleware(
             axum::http::HeaderValue::from_static(BEARER_CHALLENGE),
         );
     }
+}
+
+/// [`negotiate_challenge`] for a handler outside `repo_visibility_middleware`
+pub(crate) fn negotiate_challenge_for(
+    request_headers: &HeaderMap,
+    mut response: Response,
+) -> Response {
+    negotiate_challenge(has_fetch_metadata(request_headers), &mut response);
     response
 }
 
