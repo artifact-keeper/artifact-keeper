@@ -615,6 +615,7 @@ pub const CONCURRENT_INDEX_MIGRATIONS: &[(i64, &str)] = &[
     (513, "idx_mbr_repo_blob_mf"),
     (514, "idx_mbr_repo_manifest"),
     (515, "idx_oci_tags_repo_manifest"),
+    (516, "idx_oci_manifest_refs_repo_child"),
 ];
 
 /// The index names from `table` whose migration version is not in
@@ -2033,6 +2034,11 @@ mod tests {
                 "idx_oci_tags_repo_manifest",
                 "oci_tags",
                 "repository_id,manifest_digest",
+            ),
+            (
+                "idx_oci_manifest_refs_repo_child",
+                "oci_manifest_refs",
+                "repository_id,child_digest",
             ),
         ] {
             let index: Option<(String, String, bool)> = sqlx::query_as(
