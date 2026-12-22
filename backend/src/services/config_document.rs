@@ -313,6 +313,10 @@ pub fn parse_document(value: serde_json::Value) -> Result<ConfigDocument> {
         .map_err(|e| AppError::Validation(format!("invalid config document: {e}")))?;
     for repo in &mut doc.repositories {
         sort_members(&mut repo.members);
+        // The export leaves `mixed` out, so an explicit one compares as absent
+        if repo.version_policy == Some(crate::models::repository::MavenVersionPolicy::Mixed) {
+            repo.version_policy = None;
+        }
     }
     Ok(doc)
 }
@@ -1133,6 +1137,25 @@ mod tests {
             .unwrap()
             .get("version_policy")
             .is_none());
+    }
+
+    /// #5872: an explicit `mixed` converges with the export, which omits it
+    #[test]
+    fn explicit_mixed_version_policy_plans_no_change_5872() {
+        let doc = parse_document(serde_json::json!({
+            "schema_version": 1,
+            "repositories": [{
+                "key": "libs", "name": "libs", "format": "maven",
+                "repo_type": "local", "visibility": "private",
+                "version_policy": "mixed",
+            }]
+        }))
+        .expect("document");
+        let desired = &doc.repositories[0];
+        assert_eq!(desired.version_policy, None);
+        let mut current = desired.clone();
+        current.version_policy = None;
+        assert!(changed_fields(desired, &current).is_empty());
     }
 
     #[test]
