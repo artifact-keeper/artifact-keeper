@@ -1980,39 +1980,25 @@ async fn download_provider(
                 if let (Some(ref upstream_url), Some(ref proxy)) =
                     (&repo.upstream_url, &state.proxy_service)
                 {
-                    let upstream_path = format!(
-                        "v1/providers/{}/{}/{}/download/{}/{}",
-                        namespace, type_name, version, os, arch
-                    );
-                    // #1608 Phase 4: stream the terraform provider archive
-                    // (.zip) to the client while teeing to the proxy cache,
-                    // instead of buffering the whole provider in memory.
-                    // Single-flight via the merged coordinator (#1609).
-                    let response = proxy_helpers::proxy_fetch_streaming(
+                    let remote = MirrorRemote {
+                        repo: repo.clone(),
+                        upstream_url: upstream_url.clone(),
                         proxy,
-                        repo.id,
-                        &repo_key,
-                        upstream_url,
-                        &upstream_path,
-                        "application/octet-stream",
-                        ctx.is_head,
-                    )
-                    .await?;
-                    // #3649: count the proxied serve. The streaming helper answers a warm
-                    // cache HIT from storage and a cold MISS from upstream through the same
-                    // call, so recording once it resolves counts both -- the cache hit #3649
-                    // reported as invisible included -- while a 404/502 still counts nothing.
-                    // Keyed on the proxy-cache path this fetch commits under, so the count
-                    // lines up with the catalog row the artifact listing renders.
-                    proxy_helpers::record_proxy_download(
+                    };
+                    return remote_provider_document(
                         &state,
-                        repo.id,
+                        auth.as_ref(),
+                        &remote,
                         &repo_key,
-                        &upstream_path,
-                        &ctx,
+                        &ProviderPackageRef {
+                            namespace: &namespace,
+                            type_name: &type_name,
+                            version: &version,
+                            os: &os,
+                            arch: &arch,
+                        },
                     )
                     .await;
-                    return Ok(response);
                 }
             }
             // Virtual repo: try each member in priority order
@@ -3232,6 +3218,69 @@ async fn fetch_upstream_json(
     })
 }
 
+/// A provider's per-platform download document for the network mirror, cached
+/// under its own `mirror/` key. registry.terraform.io dates it with the
+/// provider's newest release, so the mirror key is not held (#7232). The
+/// registry protocol route of a Remote reads the same document (#7236).
+async fn fetch_mirror_download_document(
+    remote: &MirrorRemote<'_>,
+    repo_key: &str,
+    path: &str,
+) -> Result<serde_json::Value, Response> {
+    let (content, _ct) = proxy_helpers::proxy_fetch_capped_with_cache_key(
+        remote.proxy,
+        remote.repo.id,
+        repo_key,
+        &remote.upstream_url,
+        path,
+        &format!("mirror/{path}"),
+        proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
+    )
+    .await?;
+    serde_json::from_slice(&content).map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Invalid upstream registry response: {}", e),
+        )
+            .into_response()
+    })
+}
+
+/// A Remote's provider package document for the registry protocol (#7236).
+/// `download_url` points at the mirror archive route instead of the upstream
+/// archive, so the archive goes through the proxy and carries its own hold, and
+/// the document is the one the mirror caches under `mirror/`, not held: the
+/// upstream dates it with the provider's newest release. `shasum`, `shasums_url`
+/// and `signing_keys` stay the upstream's, Terraform checks the archive
+/// against them.
+async fn remote_provider_document(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
+    remote: &MirrorRemote<'_>,
+    repo_key: &str,
+    pkg: &ProviderPackageRef<'_>,
+) -> Result<Response, Response> {
+    let dl_path =
+        build_registry_download_path(pkg.namespace, pkg.type_name, pkg.version, pkg.os, pkg.arch);
+    let mut doc = fetch_mirror_download_document(remote, repo_key, &dl_path).await?;
+    resolve_archive_url(&doc)?;
+    let hostname = reqwest::Url::parse(&remote.upstream_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "registry.terraform.io".to_string());
+    let archive_path = MirrorCoords {
+        repo_key,
+        hostname: &hostname,
+        namespace: pkg.namespace,
+        type_name: pkg.type_name,
+        version: pkg.version,
+    }
+    .download_request_path(pkg.os, pkg.arch);
+    let ticket = mint_path_ticket(state, auth, &archive_path, "terraform-mirror-archive").await;
+    doc["download_url"] = serde_json::Value::String(ticketed_path(ticket, archive_path));
+    Ok(json_ok_response(&doc))
+}
+
 /// Wrap a serialized JSON value in a 200 `application/json` response.
 fn json_ok_response(value: &serde_json::Value) -> Response {
     Response::builder()
@@ -3411,7 +3460,7 @@ async fn mirror_version(
             for (os, arch) in &platforms {
                 let dl_path =
                     build_registry_download_path(&namespace, &type_name, version, os, arch);
-                if let Some(hash) = fetch_upstream_json(&remote, &repo_key, &dl_path)
+                if let Some(hash) = fetch_mirror_download_document(&remote, &repo_key, &dl_path)
                     .await
                     .ok()
                     .as_ref()
@@ -3488,7 +3537,7 @@ async fn mirror_download(
     // Resolve the upstream registry download document to learn the real
     // archive URL, then stream that archive back through the proxy (cached).
     let dl_path = build_registry_download_path(&namespace, &type_name, &version, &os, &arch);
-    let download = fetch_upstream_json(&remote, &repo_key, &dl_path).await?;
+    let download = fetch_mirror_download_document(&remote, &repo_key, &dl_path).await?;
 
     let archive_url = resolve_archive_url(&download)?;
 
@@ -4115,8 +4164,11 @@ mod tests {
         assert_eq!(archive_status, axum::http::StatusCode::NOT_FOUND);
     }
 
+    /// #7236: a Remote's registry route answers the upstream package document
+    /// with `download_url` on the Remote's own archive route, the upstream
+    /// `shasum` and `shasums_url` kept
     #[tokio::test]
-    async fn test_remote_provider_download_streams_upstream_blob_1608() {
+    async fn test_remote_provider_document_points_at_the_remote_7236() {
         use crate::api::handlers::test_db_helpers as tdh;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -4125,15 +4177,19 @@ mod tests {
             return;
         };
         let server = MockServer::start().await;
-        // A small deterministic body stands in for a large artifact; the point
-        // is to exercise the streaming pull-through branch (proxy_fetch_streaming)
-        // added in #1608 Phase 4, not the body size.
-        let blob: &[u8] = b"\x00\x01\x02 #1608 phase4 streamed proxy blob \x03\x04\x05";
+        let doc = serde_json::json!({
+            "os": "linux",
+            "arch": "amd64",
+            "filename": "terraform-provider-aws_1.2.3_linux_amd64.zip",
+            "download_url": format!("{}/archives/aws_1.2.3_linux_amd64.zip", server.uri()),
+            "shasums_url": format!("{}/archives/SHA256SUMS", server.uri()),
+            "shasum": "b".repeat(64),
+        });
         Mock::given(method("GET"))
             .and(path(
                 "/v1/providers/hashicorp/aws/1.2.3/download/linux/amd64",
             ))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(blob))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&doc))
             .mount(&server)
             .await;
 
@@ -4147,14 +4203,17 @@ mod tests {
             )),
         )
         .await;
+        let key = fx.repo_key.clone();
+        fx.teardown().await;
 
-        let teardown = || async { fx.teardown().await };
-        if status != axum::http::StatusCode::OK {
-            teardown().await;
-            panic!("expected 200 from streamed remote download, got {status}");
-        }
-        assert_eq!(&body[..], blob, "streamed body must equal upstream bytes");
-        teardown().await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let got: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            got["download_url"],
+            format!("/terraform/{key}/127.0.0.1/hashicorp/aws/1.2.3/download/linux/amd64")
+        );
+        assert_eq!(got["shasum"], doc["shasum"]);
+        assert_eq!(got["shasums_url"], doc["shasums_url"]);
     }
     use super::*;
 
@@ -8461,5 +8520,224 @@ mod mirror_archive_redirect {
     #[tokio::test]
     async fn head_is_answered_from_the_cache_not_redirected() {
         assert_eq!(serve(true).await.status(), StatusCode::OK);
+    }
+}
+
+/// #7232: registry.terraform.io dates every document of a provider with its
+/// newest release, so the Package Age Policy held old versions with it.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod age_policy_listing_7232_tests {
+    use axum::body::to_bytes;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::api::middleware::download_telemetry::DownloadContext;
+
+    async fn mount(upstream: &MockServer, at: &str, body: Vec<u8>, ct: &str, modified: &str) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(body)
+                    .insert_header("content-type", ct)
+                    .insert_header("last-modified", modified),
+            )
+            .mount(upstream)
+            .await;
+    }
+
+    async fn status_and_body(resp: Result<Response, Response>) -> (StatusCode, String) {
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap_or_default();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// The download document is cached under `mirror/` for the mirror and is
+    /// not held there. The archive URL is loopback, so the SSRF check answers
+    /// 502 right after the document was read, where main answered 409. The
+    /// registry route serves the same document with a local `download_url`
+    /// (#7236), where main answered 409.
+    #[tokio::test]
+    async fn mirror_serves_the_documents_of_old_versions_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let up = upstream.uri();
+        let now = chrono::Utc::now()
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let json = "application/json";
+        let platforms = serde_json::json!([{"os": "linux", "arch": "amd64"}]);
+        let versions = serde_json::json!({"versions": [
+            {"version": "1.0.0", "protocols": ["5.0"], "platforms": platforms},
+            {"version": "2.0.0", "protocols": ["5.0"], "platforms": platforms},
+        ]});
+        let versions_path = "/v1/providers/hashicorp/agep/versions";
+        mount(
+            &upstream,
+            versions_path,
+            versions.to_string().into(),
+            json,
+            &now,
+        )
+        .await;
+        let download = serde_json::json!({
+            "download_url": format!("{up}/archives/agep_1.0.0_linux_amd64.zip"),
+            "shasum": "a".repeat(64),
+        });
+        let at = "/v1/providers/hashicorp/agep/1.0.0/download/linux/amd64";
+        mount(&upstream, at, download.to_string().into(), json, &now).await;
+        let modules = serde_json::json!({"modules": [{"versions": [{"version": "1.0.0"}]}]});
+        let modules_path = "/v1/modules/acme/agem/aws/versions";
+        mount(
+            &upstream,
+            modules_path,
+            modules.to_string().into(),
+            json,
+            &now,
+        )
+        .await;
+
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(&up)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the remote at wiremock");
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', 'true'), \
+                    ($1, 'quarantine_duration_minutes', '43200')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable the Package Age Policy");
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), &storage, proxy);
+        let key = fx.repo_key.clone();
+        let host = "registry.terraform.io".to_string();
+        let s = |v: &str| v.to_string();
+        let ctx = || DownloadContext {
+            client_ip: None,
+            user_id: None,
+            user_agent: None,
+            is_head: false,
+        };
+
+        let index = status_and_body(
+            super::mirror_index(
+                axum::extract::State(state.clone()),
+                axum::extract::Path((key.clone(), host.clone(), s("hashicorp"), s("agep"))),
+            )
+            .await,
+        )
+        .await;
+        let packages = status_and_body(
+            super::mirror_version(
+                axum::extract::State(state.clone()),
+                axum::Extension(None),
+                axum::extract::Path((
+                    key.clone(),
+                    host.clone(),
+                    s("hashicorp"),
+                    s("agep"),
+                    s("1.0.0.json"),
+                )),
+            )
+            .await,
+        )
+        .await;
+        let archive = status_and_body(
+            super::mirror_download(
+                axum::extract::State(state.clone()),
+                axum::extract::Path((
+                    key.clone(),
+                    host.clone(),
+                    s("hashicorp"),
+                    s("agep"),
+                    s("1.0.0"),
+                    s("linux"),
+                    s("amd64"),
+                )),
+                ctx(),
+            )
+            .await,
+        )
+        .await;
+        let registry_route = status_and_body(
+            super::download_provider(
+                axum::extract::State(state.clone()),
+                axum::Extension(None),
+                axum::extract::Path((
+                    key.clone(),
+                    s("hashicorp"),
+                    s("agep"),
+                    s("1.0.0"),
+                    s("linux"),
+                    s("amd64"),
+                )),
+                ctx(),
+            )
+            .await,
+        )
+        .await;
+        let module = status_and_body(
+            super::list_module_versions(
+                axum::extract::State(state.clone()),
+                axum::Extension(None),
+                axum::extract::Path((key.clone(), s("acme"), s("agem"), s("aws"))),
+            )
+            .await,
+        )
+        .await;
+
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        fx.teardown().await;
+
+        assert_eq!(index.0, StatusCode::OK, "{}", index.1);
+        assert!(index.1.contains("1.0.0"), "{}", index.1);
+        assert_eq!(packages.0, StatusCode::OK, "{}", packages.1);
+        assert!(
+            packages.1.contains(&format!("zh:{}", "a".repeat(64))),
+            "{}",
+            packages.1
+        );
+        assert_eq!(archive.0, StatusCode::BAD_GATEWAY, "{}", archive.1);
+        assert!(
+            archive.1.contains("disallowed download_url"),
+            "{}",
+            archive.1
+        );
+        assert_eq!(module.0, StatusCode::OK, "{}", module.1);
+        // #7236: the registry route serves the same document, not held, with
+        // `download_url` on the mirror archive route, which holds the archive
+        assert_eq!(registry_route.0, StatusCode::OK, "{}", registry_route.1);
+        let doc: serde_json::Value = serde_json::from_str(&registry_route.1).unwrap();
+        let host = reqwest::Url::parse(&up)
+            .unwrap()
+            .host_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            doc["download_url"],
+            format!("/terraform/{key}/{host}/hashicorp/agep/1.0.0/download/linux/amd64")
+        );
+        assert_eq!(doc["shasum"], "a".repeat(64));
     }
 }
