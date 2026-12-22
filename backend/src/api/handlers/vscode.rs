@@ -3923,7 +3923,10 @@ async fn query_extensions(
                 "extensionName": ext_name,
                 "versions": [{
                     "version": version,
-                    "assetUri": build_vscode_download_url(&repo_key, publisher, ext_name, &version),
+                    "assetUri": build_vscode_download_url(
+                        &repo_key, publisher, ext_name, &version,
+                        a.metadata.as_ref().filter(|_| repo.repo_type == RepositoryType::Local),
+                    ),
                 }],
             })
         })
@@ -4731,7 +4734,10 @@ async fn latest_version(
         "version": version,
         "sha256": artifact.checksum_sha256,
         "size": artifact.size_bytes,
-        "downloadUrl": build_vscode_download_url(&repo_key, &publisher, &name, &version),
+        "downloadUrl": build_vscode_download_url(
+            &repo_key, &publisher, &name, &version,
+            artifact.metadata.as_ref().filter(|_| repo.repo_type == RepositoryType::Local),
+        ),
     });
 
     Ok(Response::builder()
@@ -4785,12 +4791,23 @@ fn build_vscode_storage_key(
     )
 }
 
-/// Build the download URL for a VS Code extension.
-fn build_vscode_download_url(repo_key: &str, publisher: &str, name: &str, version: &str) -> String {
-    format!(
-        "/vscode/{}/extensions/{}/{}/{}/download",
-        repo_key, publisher, name, version
-    )
+/// Legacy endpoints select a single row. Link to that build even when
+/// several platforms share its version. Proxy rows have no hosted metadata.
+fn build_vscode_download_url(
+    repo_key: &str,
+    publisher: &str,
+    name: &str,
+    version: &str,
+    hosted_metadata: Option<&serde_json::Value>,
+) -> String {
+    let platform = normal_target_platform(
+        hosted_metadata
+            .and_then(|m| m.get("target_platform"))
+            .and_then(serde_json::Value::as_str),
+    );
+    let target = (platform != DEFAULT_TARGET_PLATFORM && is_known_target_platform(&platform))
+        .then_some(platform.as_ref());
+    hosted_vsix_path(repo_key, publisher, name, version, target)
 }
 
 /// Build the Content-Disposition filename for a VSIX download.
@@ -8950,20 +8967,37 @@ mod tests {
     #[test]
     fn test_build_vscode_download_url() {
         assert_eq!(
-            build_vscode_download_url("vscode-local", "ms-vscode", "cpptools", "1.18.0"),
+            build_vscode_download_url("vscode-local", "ms-vscode", "cpptools", "1.18.0", None),
             "/vscode/vscode-local/extensions/ms-vscode/cpptools/1.18.0/download"
         );
     }
 
     #[test]
+    fn legacy_download_url_preserves_known_hosted_targets() {
+        let path = "/vscode/repo/extensions/pub/ext/1/download";
+        for (stored, suffix) in [
+            (" Darwin-ARM64 ", "?targetPlatform=darwin-arm64"),
+            ("universal", ""),
+            (" ", ""),
+            ("linux-x64&other", ""),
+        ] {
+            let metadata = serde_json::json!({"target_platform": stored});
+            assert_eq!(
+                build_vscode_download_url("repo", "pub", "ext", "1", Some(&metadata)),
+                format!("{path}{suffix}")
+            );
+        }
+    }
+
+    #[test]
     fn test_build_vscode_download_url_starts_with_vscode() {
-        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0");
+        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0", None);
         assert!(url.starts_with("/vscode/"));
     }
 
     #[test]
     fn test_build_vscode_download_url_ends_with_download() {
-        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0");
+        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0", None);
         assert!(url.ends_with("/download"));
     }
 
@@ -10109,6 +10143,39 @@ mod hosted_gallery_db_tests {
         let (status, body) = download(fx, location).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.as_ref(), bytes);
+    }
+
+    #[tokio::test]
+    async fn legacy_links_select_a_build_when_no_universal_exists() {
+        let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        for platform in ["linux-x64", "darwin-arm64"] {
+            seed_build(&fx, "acme", "demo", "1", platform).await;
+        }
+        for (route, pointer) in [
+            (
+                "extensionquery",
+                "/results/0/extensions/0/versions/0/assetUri",
+            ),
+            ("extensions/acme/demo/latest", "/downloadUrl"),
+        ] {
+            let (status, body) = tdh::send(
+                fx.router_anon(super::router()),
+                tdh::get(format!("/{}/api/{route}", fx.repo_key)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let url = json.pointer(pointer).unwrap().as_str().unwrap();
+            let (_, target) = url.split_once("?targetPlatform=").unwrap();
+            assert!(matches!(target, "linux-x64" | "darwin-arm64"));
+            let (status, body) = download(&fx, url).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body.as_ref(), target.as_bytes());
+        }
+        fx.teardown().await;
     }
 
     #[tokio::test]
