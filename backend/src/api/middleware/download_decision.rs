@@ -348,4 +348,28 @@ mod router_tests {
             .contains("decision service unavailable"));
         fx.teardown().await;
     }
+
+    #[tokio::test]
+    async fn router_push_capable_blob_head_is_exempt_but_get_remains_denied() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let endpoint = endpoint().await;
+        answer(&endpoint, "deny").await;
+        let (digest, _) = seed_blob(&fx).await;
+        let token = bearer(&fx).await;
+        let app = create_router(fx.state.clone());
+        let uri = format!("/v2/{}/team/a/blobs/{digest}", fx.repo_key);
+        assert_eq!(
+            call(app.clone(), Method::HEAD, &uri, &token).await.0,
+            StatusCode::OK
+        );
+        assert!(endpoint.received_requests().await.unwrap().is_empty());
+        assert_eq!(
+            call(app, Method::GET, &uri, &token).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(endpoint.received_requests().await.unwrap().len(), 1);
+        fx.teardown().await;
+    }
 }

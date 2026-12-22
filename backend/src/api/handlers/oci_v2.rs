@@ -8061,11 +8061,13 @@ async fn handle_head_blob(
             };
             match storage.exists(&b.storage_key).await {
                 Ok(true) => {
-                    crate::services::download_decision_service::note_oci_blob_download(
-                        &repo.key,
-                        &repo.image,
-                        &lookup_digest,
-                    );
+                    if !caller_may_push(state, auth.as_ref(), &repo).await {
+                        crate::services::download_decision_service::note_oci_blob_download(
+                            &repo.key,
+                            &repo.image,
+                            &lookup_digest,
+                        );
+                    }
                     tracing::debug!(repo = %repo.key, digest = %digest, storage_key = %b.storage_key, "HEAD blob: serving from migrated oci_blobs (CAS hit)");
                     return Response::builder()
                         .status(StatusCode::OK)
