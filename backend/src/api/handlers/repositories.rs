@@ -97,7 +97,7 @@ fn require_public_visibility_allowed(requested: bool, guest_access_enabled: bool
 
 /// Check that the authenticated user can access a specific repository.
 /// If `allowed_repo_ids` is set on the token, the repo must be in that set.
-fn require_repo_access(auth: &AuthExtension, repo_id: Uuid) -> Result<()> {
+pub(crate) fn require_repo_access(auth: &AuthExtension, repo_id: Uuid) -> Result<()> {
     if auth.can_access_repo(repo_id) {
         Ok(())
     } else {
@@ -352,7 +352,9 @@ pub(crate) async fn require_repo_admin(
 /// own ACLs — must use [`member_read_visibility`] instead.
 ///
 /// * anonymous              -> public repositories only
-/// * repo-scoped API token  -> exactly the token's allowed set. This arm is
+/// * repo-scoped API token  -> exactly the token's allowed set, which
+///   `list_repositories` narrows to what the owner lists
+///   (GHSA-gj2p-hv3v-g2cr). This arm is
 ///   checked BEFORE the admin arm (#3901): token scope is confinement, not
 ///   a privilege boundary, so an admin holding a repository-scoped token is
 ///   narrowed to the token's set exactly as
@@ -4946,13 +4948,24 @@ pub async fn list_repositories(
     // The listing must reflect ONLY what this caller may see — including, for
     // a repo-scoped token, only the token's allowed repositories rather than
     // every repo the owning user can reach.
-    let visibility = visibility_for_auth(auth.as_ref());
-    // The LISTING is token scope alone (its documented contract); the
+    let service = RepositoryService::new(state.db.clone());
+    // GHSA-gj2p-hv3v-g2cr: a token's repository list is confinement, not a
+    // grant. A selector may name any repository when the token is minted, so
+    // a restricted token lists those of its repositories that its owner's own
+    // session would list (not private, or granted), never more.
+    let visibility = match (visibility_for_auth(auth.as_ref()), auth.as_ref()) {
+        (RepoVisibility::Ids(ids), Some(a)) => RepoVisibility::Ids(
+            service
+                .filter_visible_repo_ids(&ids, &RepoVisibility::User(a.user_id))
+                .await?,
+        ),
+        (visibility, _) => visibility,
+    };
+    // The LISTING is token scope within what the owner lists; the
     // per-virtual byte AGGREGATE is `require_visible` in full, because its
     // members are other repositories with their own ACLs. See
     // [`member_read_visibility`] for why they differ.
     let member_visibility = member_read_visibility(auth.as_ref());
-    let service = RepositoryService::new(state.db.clone());
     let (repos, total) = service
         .list(
             offset,
@@ -7256,9 +7269,12 @@ pub async fn update_repository(
         None => None,
         Some("") => Some(None),
         Some(release_key) => {
-            let release_repo = service.get_by_key(release_key).await.map_err(|_| {
-                AppError::Validation(format!("Release repository '{}' not found", release_key))
-            })?;
+            // The twin of `set_release_target` (GHSA-v5vh-rj82-h9p9): a key
+            // the caller cannot read or the token does not name answers like
+            // a missing one.
+            let release_repo =
+                super::promotion::resolve_linkable_release_repo(&service, &auth, release_key)
+                    .await?;
             super::promotion::validate_release_target_link(&existing, &release_repo)?;
             Some(Some(release_repo.id))
         }
@@ -11630,6 +11646,9 @@ async fn count_docker_tag_rows(
 /// pick up every (parent, child) edge in one round trip. Children
 /// without a matching artifact row contribute zero, which mirrors the
 /// `download_blob` fallback behavior for missing children.
+///
+/// Each child counts once per parent (#6845), however many image names or
+/// Virtual members hold a row with its checksum.
 async fn fetch_index_child_sizes(
     db: &sqlx::PgPool,
     repository_ids: &[Uuid],
@@ -11639,16 +11658,20 @@ async fn fetch_index_child_sizes(
 
     let rows = sqlx::query(
         r#"SELECT
-                r.parent_digest AS parent_digest,
-                COALESCE(SUM(a.size_bytes), 0)::BIGINT AS child_total
-            FROM oci_manifest_refs r
-            LEFT JOIN artifacts a
-              ON a.repository_id = r.repository_id
-             AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
-             AND a.is_deleted = false
-            WHERE r.repository_id = ANY($1)
-              AND r.parent_digest = ANY($2)
-            GROUP BY r.parent_digest"#,
+                c.parent_digest AS parent_digest,
+                COALESCE(SUM(c.size_bytes), 0)::BIGINT AS child_total
+            FROM (
+                SELECT r.parent_digest, MAX(a.size_bytes) AS size_bytes
+                FROM oci_manifest_refs r
+                LEFT JOIN artifacts a
+                  ON a.repository_id = r.repository_id
+                 AND a.checksum_sha256 = REPLACE(r.child_digest, 'sha256:', '')
+                 AND a.is_deleted = false
+                WHERE r.repository_id = ANY($1)
+                  AND r.parent_digest = ANY($2)
+                GROUP BY r.parent_digest, r.child_digest
+            ) c
+            GROUP BY c.parent_digest"#,
     )
     .bind(repository_ids)
     .bind(index_digests)
@@ -41163,6 +41186,12 @@ mod tests {
             ("DELETE", "/routing-rules", None, &publisher_auth),
             ("GET", "/email-subscriptions", None, &publisher_auth),
             ("PUT", "/security", Some("{}"), &publisher_auth),
+            (
+                "PUT",
+                "/security/os-release",
+                Some(r#"{"os_release": "debian:12"}"#),
+                &publisher_auth,
+            ),
             (
                 "POST",
                 "/security/proxy-scans/rescan",
