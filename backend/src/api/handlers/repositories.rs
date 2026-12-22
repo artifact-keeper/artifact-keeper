@@ -10760,7 +10760,9 @@ async fn remote_member_components_for_keys(
 /// components' `artifact_files` (#3270). A Maven GAV directory normally holds
 /// well under a dozen objects (jar, pom, sources, javadoc, and their checksum
 /// sidecars); 64 per component leaves generous headroom while keeping the
-/// query bounded no matter how large the proxy cache grows.
+/// query bounded no matter how large the proxy cache grows. The cap also
+/// bounds a component's size and download totals, a file past it is neither
+/// listed nor counted.
 const REMOTE_COMPONENT_FILES_PER_COMPONENT: i64 = 64;
 
 /// Fill in `artifact_files` for one page of remote (proxy) Maven components
@@ -10826,8 +10828,10 @@ fn maven_component_prefixes(components: &[MavenComponentResponse]) -> Vec<String
 /// lives directly under, as a sorted, de-duplicated filename list (#3270),
 /// and total the component's `size_bytes` and `download_count` from those
 /// files (artifact-keeper-web#1327). `files` pairs each path with its size,
-/// `downloads` maps a path to its recorded proxy downloads (absent = 0). A
-/// component with no attached file keeps the values it came in with.
+/// `downloads` maps a path to its recorded proxy downloads (absent = 0).
+/// Checksum sidecars and `maven-metadata.xml` stay listed but are left out of
+/// the totals, since hosted Maven stores them without an artifact row. A
+/// component with no counted file keeps the values it came in with.
 ///
 /// The prefix is re-checked here rather than trusted from SQL: the catalog
 /// query matches with `LIKE`, under which a `_` in a Maven artifactId is a
@@ -10841,9 +10845,10 @@ fn attach_cached_files_to_components(
     downloads: &std::collections::HashMap<String, i64>,
 ) {
     let prefixes = maven_component_prefixes_aligned(components);
-    // filename -> (size, downloads) per component; the map de-duplicates a
-    // repeated path so it is neither listed nor counted twice.
-    let mut attached: Vec<BTreeMap<String, (i64, i64)>> = vec![BTreeMap::new(); components.len()];
+    // filename -> (size, downloads, counted) per component, the map
+    // de-duplicates a repeated path so it is neither listed nor counted twice
+    let mut attached: Vec<BTreeMap<String, (i64, i64, bool)>> =
+        vec![BTreeMap::new(); components.len()];
 
     for (path, size_bytes) in files {
         let trimmed = path.trim_start_matches('/');
@@ -10854,18 +10859,19 @@ fn attach_cached_files_to_components(
             };
             if !filename.is_empty() && !filename.contains('/') {
                 let count = downloads.get(path).copied().unwrap_or(0);
-                attached[idx].insert(filename.to_string(), (*size_bytes, count));
+                let counted = !crate::api::handlers::maven::is_rowless_maven_path(filename);
+                attached[idx].insert(filename.to_string(), (*size_bytes, count, counted));
             }
             break;
         }
     }
 
     for (component, files) in components.iter_mut().zip(attached) {
-        if files.is_empty() {
-            continue;
+        if files.values().any(|(_, _, counted)| *counted) {
+            let counted = files.values().filter(|(_, _, counted)| *counted);
+            component.size_bytes = counted.clone().map(|(size, _, _)| size).sum();
+            component.download_count = counted.map(|(_, count, _)| count).sum();
         }
-        component.size_bytes = files.values().map(|(size, _)| size).sum();
-        component.download_count = files.values().map(|(_, count)| count).sum();
         component.artifact_files.extend(files.into_keys());
         component.artifact_files.sort();
         component.artifact_files.dedup();
@@ -18942,9 +18948,43 @@ mod tests {
         let files = vec![(jar.clone(), 60_725), (pom.clone(), 171), (sha1, 40)];
         let downloads = std::collections::HashMap::from([(jar, 2), (pom, 11)]);
         attach_cached_files_to_components(&mut components, &files, &downloads);
-        assert_eq!(components[0].size_bytes, 60_936);
+        assert_eq!(components[0].size_bytes, 60_896);
         assert_eq!(components[0].download_count, 13);
         assert_eq!(components[0].artifact_files.len(), 3);
+    }
+
+    #[test]
+    fn remote_component_totals_leave_out_checksum_sidecars() {
+        // Hosted Maven stores `.sha1`/`.md5` sidecars without an artifact
+        // row, so a Remote's totals leave them out too. They stay listed, and
+        // a component with only sidecars cached keeps its catalog values.
+        let mut components = vec![
+            maven_component("com.example", "mylib", "1.0.0"),
+            maven_component("com.example", "mylib", "2.0.0"),
+        ];
+        components[1].size_bytes = 99;
+        let jar = "com/example/mylib/1.0.0/mylib-1.0.0.jar".to_string();
+        let sha1 = "com/example/mylib/1.0.0/mylib-1.0.0.jar.sha1".to_string();
+        let md5 = "com/example/mylib/1.0.0/mylib-1.0.0.jar.md5".to_string();
+        let only = "com/example/mylib/2.0.0/mylib-2.0.0.pom.sha1".to_string();
+        let files = vec![
+            (jar.clone(), 100),
+            (sha1.clone(), 40),
+            (md5.clone(), 32),
+            (only.clone(), 40),
+        ];
+        let downloads = std::collections::HashMap::from([(jar, 5), (sha1, 5), (md5, 1), (only, 3)]);
+        attach_cached_files_to_components(&mut components, &files, &downloads);
+        assert_eq!(
+            (components[0].size_bytes, components[0].download_count),
+            (100, 5)
+        );
+        assert_eq!(components[0].artifact_files.len(), 3);
+        assert_eq!(
+            (components[1].size_bytes, components[1].download_count),
+            (99, 0)
+        );
+        assert_eq!(components[1].artifact_files, vec!["mylib-2.0.0.pom.sha1"]);
     }
 
     #[test]
@@ -45889,7 +45929,8 @@ mod maven_remote_component_totals_tests {
     }
 
     /// The issue's `avalon-framework-impl:4.2.0`: a `packages` row sized like
-    /// its `.pom`, three cached files and 13 recorded downloads, plus a second
+    /// its `.pom`, three cached files and 13 recorded downloads on the jar and
+    /// pom (the `.sha1` sidecar's are not counted), plus a second
     /// version with nothing cached.
     async fn seed_remote(pool: &sqlx::PgPool, repo_id: Uuid) {
         seed_version(
@@ -45903,7 +45944,7 @@ mod maven_remote_component_totals_tests {
         seed_version(pool, repo_id, "org.example:not-cached", "1.0.0", 50).await;
         seed_file(pool, repo_id, "avalon-framework-impl-4.2.0.jar", 60_725, 2).await;
         seed_file(pool, repo_id, "avalon-framework-impl-4.2.0.pom", 171, 11).await;
-        seed_file(pool, repo_id, "avalon-framework-impl-4.2.0.jar.sha1", 40, 0).await;
+        seed_file(pool, repo_id, "avalon-framework-impl-4.2.0.jar.sha1", 40, 2).await;
     }
 
     async fn clear_remote(pool: &sqlx::PgPool, repo_id: Uuid) {
@@ -45959,7 +46000,7 @@ mod maven_remote_component_totals_tests {
 
         assert_eq!(status, StatusCode::OK, "{json}");
         let avalon = component(&json, "avalon-framework-impl");
-        assert_eq!(avalon["size_bytes"], 60_936, "{json}");
+        assert_eq!(avalon["size_bytes"], 60_896, "{json}");
         assert_eq!(avalon["download_count"], 13, "{json}");
         assert_eq!(
             avalon["artifact_files"].as_array().map(Vec::len),
@@ -45992,7 +46033,7 @@ mod maven_remote_component_totals_tests {
             "{json}"
         );
         let avalon = component(&json, "avalon-framework-impl");
-        assert_eq!(avalon["size_bytes"], 60_936, "{json}");
+        assert_eq!(avalon["size_bytes"], 60_896, "{json}");
         assert_eq!(avalon["download_count"], 13, "{json}");
         assert_eq!(
             avalon["artifact_files"].as_array().map(Vec::len),
