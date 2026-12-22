@@ -55,7 +55,8 @@
 # WHAT "THE FOUR IMAGES" ARE
 # --------------------------
 # The four images docker-publish.yml attests: backend, openscap,
-# scanner-adapter and backend-alpine. The alpine variant's build and merge
+# scanner-adapter and backend-alpine, plus the backend's -scanner variant
+# (below). The alpine variant's build and merge
 # jobs are gated `if: false` (suspended; UBI is the default backend image), so
 # it publishes nothing today -- and its ghcr package may not exist at all,
 # which the digest probe reports as `indeterminate` rather than `absent`
@@ -86,6 +87,18 @@
 #   3. `git show v<arg>:docker/scanner-adapter/VERSION` -- the adapter version
 #      that release shipped, read from the tag being audited;
 #   4. failing that, the argument itself, with a printed note saying so.
+#
+# THE BACKEND -SCANNER VARIANT (#5971)
+# ------------------------------------
+# The backend with grype is the same repository under `<tag>-scanner`. A
+# release whose docker/Dockerfile.backend has no `scanner` stage published
+# none, so its tag is resolved like the adapter's:
+#
+#   1. AK_AUDIT_SCANNER_TAG when set (empty string = skip the variant);
+#   2. `<arg>-scanner` for a floating name (latest/dev/main/...);
+#   3. for a version, `<arg>-scanner` when `v<arg>:docker/Dockerfile.backend`
+#      has the `scanner` stage, a skip when it has none, and `<arg>-scanner`
+#      with a printed note when the tag is not in this checkout.
 #
 # EXIT CODES -- "COULD NOT ASK" IS NOT "IS MISSING"
 # -------------------------------------------------
@@ -124,6 +137,8 @@
 #                             `<key>=<registry>/<repository>[=suspended]`
 #   AK_AUDIT_ADAPTER_TAG      the scanner-adapter's own tag (see above);
 #                             set to the empty string to skip the adapter
+#   AK_AUDIT_SCANNER_TAG      the backend -scanner variant's tag (see
+#                             below); empty string skips the variant
 #   AK_AUDIT_DIGEST_CMD       tag->digest probe
 #                             (default .github/scripts/registry-tag-digest.sh)
 #   AK_AUDIT_SIG_CMD          signature gate
@@ -148,6 +163,7 @@ IMAGES="${AK_AUDIT_IMAGES:-\
 backend=ghcr.io/artifact-keeper/artifact-keeper-backend \
 openscap=ghcr.io/artifact-keeper/artifact-keeper-openscap \
 scanner-adapter=ghcr.io/artifact-keeper/artifact-keeper-scanner-adapter \
+backend-scanner=ghcr.io/artifact-keeper/artifact-keeper-backend \
 backend-alpine=ghcr.io/artifact-keeper/artifact-keeper-backend-alpine=suspended}"
 
 RED=$'\033[31m'; GRN=$'\033[32m'; YEL=$'\033[33m'; RST=$'\033[0m'
@@ -297,6 +313,27 @@ adapter_tag_for() {
   esac
 }
 
+# The backend -scanner variant's tag for a given tag, empty when that release
+# published none. See the header.
+scanner_tag_for() {
+  local tag="$1" dockerfile
+  if [[ -n "${AK_AUDIT_SCANNER_TAG+set}" ]]; then
+    printf '%s' "$AK_AUDIT_SCANNER_TAG"
+    return 0
+  fi
+  case "$tag" in
+    *[0-9].[0-9]*)
+      if dockerfile="$(git -C "$ROOT" show "v${tag#v}:docker/Dockerfile.backend" 2>/dev/null)"; then
+        grep -qiE '^FROM[[:space:]].*[[:space:]]AS[[:space:]]+scanner[[:space:]]*$' <<<"$dockerfile" && printf '%s-scanner' "$tag"
+      else
+        echo "    note: no v${tag#v}:docker/Dockerfile.backend in this checkout; asking for '${tag}-scanner'." >&2
+        printf '%s-scanner' "$tag"
+      fi
+      ;;
+    *) printf '%s-scanner' "$tag" ;;
+  esac
+}
+
 # ---------------------------------------------------------------------------
 # Does this digest carry a build-provenance predicate?
 # Echoes `yes`, `no` or `infra`; the explanation goes to stderr.
@@ -370,6 +407,15 @@ for tag in "$@"; do
       if [[ -z "$image_tag" ]]; then
         echo "  ${key}: skipped (AK_AUDIT_ADAPTER_TAG is empty -- the adapter publishes no tag for this release)"
         skipped+=("${ref} @ ${tag}")
+        continue
+      fi
+    fi
+
+    if [[ "$key" == "backend-scanner" ]]; then
+      image_tag="$(scanner_tag_for "$tag")"
+      if [[ -z "$image_tag" ]]; then
+        echo "  ${key}: skipped (this release publishes no -scanner variant)"
+        skipped+=("${ref} -scanner @ ${tag}")
         continue
       fi
     fi

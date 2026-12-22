@@ -3757,6 +3757,7 @@ jobs:
           AK_AUDIT_OWNER: ${{ github.repository_owner }}
           AK_AUDIT_IDENTITY_REGEXP: ^https://github\.com/artifact-keeper/artifact-keeper/\.github/workflows/docker-publish\.yml@refs/(heads|tags)/.+$
           AK_AUDIT_ADAPTER_TAG: ${{ steps.probe.outputs.adapter_tag }}
+          AK_AUDIT_SCANNER_TAG: ${{ steps.probe.outputs.version }}-scanner
           PUBLISHED_SIG_BASIC_AUTH: ${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}
           PUBLISHED_SIG_BASIC_AUTH_HOST: ghcr.io
           # Through the environment, never interpolated into the script body:
