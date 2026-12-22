@@ -6,8 +6,10 @@ proof assistant, AnTT. They back the fix for #7429.
 
 This is an experiment. Rattle is published as unmaintained and runs on x86-64
 Linux only, so nothing in the build or the release depends on it. If it stops
-being worth keeping, delete this directory and the `rattle` job in
-`.github/workflows/formal.yml`.
+being worth keeping, delete this directory, the `rattle` job in
+`.github/workflows/formal.yml`, and the test `matches_the_rattle_model` in
+`backend/src/formats/maven_version.rs`, which includes `Reference.antt` and does
+not compile without it.
 
 ## What is proved
 
