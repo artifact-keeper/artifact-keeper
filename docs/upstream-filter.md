@@ -45,7 +45,7 @@ string if there is one. That is often not the path the client asked for:
 | Format | What the subject looks like |
 |--------|-----------------------------|
 | Maven, Debian, RPM, Go and similar | The repository layout path: `com/acme/lib/1.0/lib-1.0.jar` |
-| OCI | `v2/<name>/manifests/<ref>`, `v2/<name>/blobs/<digest>` |
+| OCI | `v2/<name>/manifests/<ref>`, `v2/<name>/blobs/<digest>`, `v2/<name>/referrers/<digest>`. A pattern that refuses the referrers path makes the Remote answer the Referrers API with `404`, so clients read signatures from the referrers tags instead |
 | npm | Metadata is requested as `@scope%2Fname`, tarballs as `@scope/name/-/name-1.0.0.tgz`. Match both: `^@acme(/|%2F)` |
 | Hugging Face | Model info is `api/models/<org>/<name>...`, files are `<org>/<name>/resolve/...`. Match both: `^(api/models/)?acme/[^/]+(/|$)`. See [Hugging Face](huggingface.md#restricting-which-models-a-remote-can-fetch) |
 | PyPI files, cargo `dl` hosts, NuGet service URLs | The full absolute URL (`https://files.pythonhosted.org/...`), unless it lies under `upstream_url` |
