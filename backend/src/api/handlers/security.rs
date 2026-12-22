@@ -7549,6 +7549,8 @@ mod tests {
             scopes: None,
             allowed_repo_ids: scope,
             iat_ms: None,
+            replication_peer_id: None,
+            replication_marked: false,
         };
         let put = |scope: AccessScope, release: &'static str| {
             update_repo_os_release(
@@ -7636,6 +7638,8 @@ mod tests {
                 scopes: None,
                 allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
                 iat_ms: None,
+                replication_peer_id: None,
+                replication_marked: false,
             };
             let put = |os_release: Option<&str>| {
                 update_repo_os_release(
@@ -7704,6 +7708,8 @@ mod tests {
                 scopes: None,
                 allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
                 iat_ms: None,
+                replication_peer_id: None,
+                replication_marked: false,
             };
             let set = update_repo_os_release(
                 State(fx.state.clone()),

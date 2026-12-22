@@ -52,6 +52,7 @@ mod tests {
             family_id: None,
             is_service_account: false,
             scan_pull_repo: None,
+            replication_peer_id: None,
             scopes: scopes.map(|s| s.iter().map(|x| x.to_string()).collect()),
         })
     }
