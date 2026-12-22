@@ -16,14 +16,16 @@ require a restart.
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
 | `AK_DOWNLOAD_DECISION_URL` | unset | Endpoint; unset, empty, or whitespace disables the hook. HTTPS is required except for HTTP on a literal loopback address or `localhost`. Credentials and fragments are rejected. Redirects are never followed. |
-| `AK_DOWNLOAD_DECISION_TIMEOUT_MS` | `2000` | Total HTTP timeout including response body, integer `50..=30000`. |
+| `AK_DOWNLOAD_DECISION_TIMEOUT_MS` | `2000` | One decision budget per request, including metadata lookup and HTTP response bodies, integer `50..=30000`. |
 | `AK_DOWNLOAD_DECISION_FAILURE_MODE` | `closed` | `open` allows a download on failure; `closed` refuses it with 403. |
-| `AK_DOWNLOAD_DECISION_SECRET` | unset | Shared HMAC-SHA256 signing secret; never logged. |
+| `AK_DOWNLOAD_DECISION_SECRET` | unset | Shared HMAC-SHA256 signing secret; never logged. Supports `AK_DOWNLOAD_DECISION_SECRET_FILE`. Blank means unset. |
 | `AK_DOWNLOAD_DECISION_CACHE_TTL_SECONDS` | `60` | Default answer lifetime, integer `0..=86400`; `0` disables caching even if an answer requests a TTL. |
 | `AK_DOWNLOAD_DECISION_REPOSITORIES` | unset | Comma-separated repository keys, trimmed; no nonempty keys means all repositories. Matching uses the owning repository, including a virtual repository's members. |
 
-Invalid configuration fails startup. The effective configuration is logged once,
-without the secret or URL query. The client uses the shared outbound proxy and
+Blank values use the defaults, including when the hook is disabled. Invalid
+nonblank configuration fails startup. The effective configuration is logged
+once. Only the endpoint scheme, host and port are logged; its path, query and
+the signing secret are omitted. The client uses the shared outbound proxy and
 custom CA configuration. An explicitly configured loopback endpoint connects
 directly, with redirects disabled.
 
@@ -53,7 +55,11 @@ from the stored artifact row. Unknown package and version are JSON `null`;
 paths are never parsed to invent coordinates. Proxy-cache objects use their
 catalog UUID when present, otherwise `artifact_id` is `null`. Their package and
 version are `null` because that catalog does not store them; the checksum is
-supplied when known.
+supplied when known. New upstream fills, including refills after mutable-entry
+revalidation, send `sha256: null` rather than the previous catalog checksum.
+A caller-pinned SHA-256 digest (for example an OCI digest reference) may be
+supplied instead. This also applies to buffered fills even if the catalog has
+already been updated by the time the endpoint is called.
 
 `user` is `null` for anonymous access. Authenticated identity is captured from
 the request's authentication scope, including OCI authentication performed
@@ -83,6 +89,9 @@ to the downloader on a denial: `403`, prefixed with
 `Artifact download blocked by external decision:`. It is stripped of control
 characters and limited to 1024 Unicode characters. Do not put secrets or other
 sensitive information in reasons, since anonymous clients may see them.
+OCI `/v2` refusals use the distribution error envelope
+`{"errors":[{"code":"DENIED","message":"..."}]}`, including fail-closed
+refusals. Other downloads retain their REST error shape.
 
 `ttl_seconds` is an optional nonnegative integer, capped at 86400 seconds.
 Zero makes that answer immediately expire. If omitted, the configured default
@@ -93,6 +102,12 @@ bodies, invalid JSON, unknown decisions, and invalid field types use the
 configured failure mode. Failures are never cached. Fail-closed errors have a
 recognizable external-decision message and return 403. Fail-open bypasses only
 the external decision; existing quarantine and scan checks still apply.
+
+All external gates in one HTTP request share a single deadline, started at the
+first external gate and equal to `AK_DOWNLOAD_DECISION_TIMEOUT_MS`. Pending
+proxy decisions and multirow artifact decisions share this budget. Once it
+expires, remaining decisions use the failure mode without contacting the
+endpoint; a response with many sources cannot wait one full timeout per source.
 
 ## Signing
 
@@ -112,20 +127,24 @@ contents and the endpoint's answer.
 ## Caching and observability
 
 The bounded cache holds up to 10000 answers per replica and separates callers
-by authenticated user UUID (or anonymous) and client IP. Artifact UUIDs identify
-ordinary artifacts and cataloged proxy objects. A bounded in-memory alias map
-resolves proxy paths to those UUIDs without a database read on a cache hit.
-Proxy objects without a catalog UUID use their owning repository key and
-canonical cache path. Each answer
-expires at its own TTL, measured from insertion; reading does not extend it.
-Concurrent identical misses share one lookup and HTTP call. A policy change can
-take effect only after any cached answer expires; set the default TTL to zero
-when every download must call the endpoint.
+by authenticated user UUID (or anonymous) and client IP. Every key includes the
+content checksum. Ordinary artifacts retain their UUID; proxy objects retain
+their owning repository and canonical cache path. OCI blob keys retain the
+full image path and digest, so two images sharing a layer can get different
+answers. Catalog UUIDs in payloads are metadata and do not alias these keys.
+Metadata is read before looking up an answer, so an in-place content change
+cannot reuse the old answer. Unknown checksums bypass both cache reads and
+writes, including fresh fills without a pinned SHA-256.
+
+Each answer expires at its own TTL, measured from insertion; reading does not
+extend it. Concurrent identical misses with a known checksum share one HTTP
+call. A policy change can take effect only after any cached answer expires;
+set the default TTL to zero when every download must call the endpoint.
 
 Prometheus exposes `ak_download_decisions_total{outcome}` with outcomes `allow`,
 `deny`, `error_open`, `error_closed`, and `cache_hit`, and
 `ak_download_decision_duration_seconds` for endpoint latency. Denials log at
-`info`; endpoint failures log at `warn` without the secret or URL query.
+`info`; endpoint failures log at `warn` without endpoint URLs or secrets.
 Denials also emit the existing `PERMISSION_DENIED` audit action, with
 `details.source` equal to `external_download_decision` and the sanitized reason.
 
@@ -147,12 +166,23 @@ and presigned redirects through `fresh_cache_redirect`, `cache_scan_gate`,
 The raw committed-cache reader used for row repair, Debian distribution
 metadata cache reads, and stored OCI blob GET/HEAD responses and redirects
 (including local virtual members) are covered too. OCI blobs use their own
-catalog UUID and digest, with null package and version.
+catalog UUID and digest in the payload, with null package and version.
+Hosted blob HEAD skips the external check for callers who may push, preserving
+the blob-existence probes used by a push. GET and read-only HEAD remain gated.
+
+MCP version evaluation distinguishes external refusals from scan-policy holds
+and preserves the endpoint reason. Exact and latest version reads (including virtual repositories) and bundle downloads
+return 403 for an external denial, including a denial of the owning server
+version or one of its backing packages. Batched metadata listings retain their existing
+listing gates and do not call the hook.
 
 A response assembled from several remote reads conservatively requires every
 registered source to be allowed, including successful speculative virtual-member
 probes and metadata reads. A failed final response skips pending proxy decisions,
 so quarantine and scan refusals retain their status and take precedence.
+Proxy download statistics are held in the request scope and recorded only
+after its external decisions allow the successful response. Denied downloads
+and HEAD probes do not increment them.
 
 An issued presigned storage URL remains usable until its own expiry: the
 endpoint cannot revoke a URL already issued by the storage service. Generated
