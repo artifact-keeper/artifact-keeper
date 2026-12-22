@@ -39,16 +39,9 @@ use crate::services::proxy_service::ProxyService;
 use crate::services::scanner_service::ExpectedComponent;
 use crate::storage::StorageLocation;
 
-/// Entry-count ceiling for the identity readers below. A package archive is
-/// already buffered under the proxy scan byte cap, so this bounds only the
-/// central-directory / tar-header walk; it sits far above any real package so
-/// a large one is never refused as unreadable (which would withhold it under
-/// fail-closed).
-pub(crate) const ARCHIVE_IDENTITY_MAX_ENTRIES: u64 = 1_000_000;
-
-/// Read ceiling for the one metadata entry an identity reader opens
-/// (`go.mod`, `composer.json`, ...). Real ones are a few KiB.
-pub(crate) const ARCHIVE_IDENTITY_MAX_ENTRY_BYTES: u64 = 1024 * 1024;
+// The operating-system package readers live in the domain layer (#6740): the
+// scanner grades hosted uploads with them.
+pub(crate) use crate::services::os_package_metadata::*;
 
 /// What a proxied package archive says about itself, against the coordinate
 /// the request names.
@@ -567,560 +560,6 @@ pub(crate) fn read_tar_gz_entry(
         ARCHIVE_IDENTITY_MAX_ENTRY_BYTES,
     )
     .map_err(|e| e.to_string())
-}
-
-// ---------------------------------------------------------------------------
-// Operating-system packages (#4111, #4112, #4113)
-// ---------------------------------------------------------------------------
-//
-// A Debian, RPM or Alpine package is graded through a synthetic installed
-// system (`scanner_service::ComponentEcosystem::Debian` and its siblings), so
-// what the scanner grades is what these readers read. Each reader therefore
-// refuses a package whose metadata it could read in more than one way: a
-// duplicated archive member or entry, a duplicated identity field. A package
-// that a reader and another tool would read differently is not graded as
-// anything (input validation, applied before the gate).
-
-/// Decoded-byte budget for an OS package's metadata stream (a `.deb`'s
-/// `control.tar`, an `.apk`'s control segment and the tar walk behind it).
-const OS_METADATA_MAX_DECODED: u64 =
-    crate::services::scanner_service::PROXY_SCAN_MAX_BYTES as u64 * 8;
-
-/// Most `ar` members a `.deb` may carry: `debian-binary`, `control.tar*`,
-/// `data.tar*`, plus signature members (`_gpgorigin`, `_gpgbuilder`, ...).
-const DEB_MAX_AR_MEMBERS: usize = 16;
-
-/// The `control` fields of a Debian binary package that its pin carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DebControlFields {
-    pub package: String,
-    pub version: String,
-    pub architecture: String,
-    /// `Source`, as the control file has it (`openssl` or `openssl (3.0.11-1)`).
-    pub source: Option<String>,
-}
-
-/// Read a `.deb`'s own `control` file (#4111).
-///
-/// Refused (`Err`) unless the bytes are an `ar` archive whose first member is
-/// `debian-binary`, with exactly one `control.tar*` and one `data.tar*`
-/// member and no member name twice; the control tarball holds exactly one
-/// `control` entry (`./control` and `control` are the same entry); and the
-/// control file is one paragraph naming `Package`, `Version`, `Architecture`
-/// and `Source` at most once each.
-pub(crate) fn read_deb_control(bytes: &[u8]) -> Result<DebControlFields, String> {
-    const AR_MAGIC: &[u8] = b"!<arch>\n";
-    if !bytes.starts_with(AR_MAGIC) {
-        return Err("not an ar archive".to_string());
-    }
-    let mut members: Vec<(String, &[u8])> = Vec::new();
-    let mut offset = AR_MAGIC.len();
-    while offset < bytes.len() {
-        if bytes.len() - offset < 60 {
-            return Err("truncated ar member header".to_string());
-        }
-        let header = &bytes[offset..offset + 60];
-        if &header[58..60] != b"`\n" {
-            return Err("malformed ar member header".to_string());
-        }
-        let name = std::str::from_utf8(&header[..16])
-            .map_err(|_| "ar member name is not text".to_string())?
-            .trim_end()
-            .trim_end_matches('/')
-            .to_string();
-        let size: usize = std::str::from_utf8(&header[48..58])
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .ok_or_else(|| "malformed ar member size".to_string())?;
-        offset += 60;
-        let end = offset
-            .checked_add(size)
-            .filter(|end| *end <= bytes.len())
-            .ok_or_else(|| "truncated ar member".to_string())?;
-        if members.iter().any(|(n, _)| *n == name) {
-            return Err(format!("ar member {name:?} appears twice"));
-        }
-        if members.len() == DEB_MAX_AR_MEMBERS {
-            return Err("too many ar members".to_string());
-        }
-        members.push((name, &bytes[offset..end]));
-        offset = end + (size % 2);
-    }
-    if members.first().map(|(n, _)| n.as_str()) != Some("debian-binary") {
-        return Err("the first ar member is not debian-binary".to_string());
-    }
-    let count = |prefix: &str| {
-        members
-            .iter()
-            .filter(|(n, _)| n.starts_with(prefix))
-            .count()
-    };
-    if count("control.tar") != 1 || count("data.tar") != 1 {
-        return Err("a .deb has exactly one control.tar and one data.tar member".to_string());
-    }
-    let (control_name, control_tar) = members
-        .iter()
-        .find(|(n, _)| n.starts_with("control.tar"))
-        .map(|(n, d)| (n.as_str(), *d))
-        .expect("counted above");
-    let decoded: Box<dyn std::io::Read + '_> = match control_name {
-        "control.tar" => Box::new(control_tar),
-        "control.tar.gz" => Box::new(flate2::read::GzDecoder::new(control_tar)),
-        "control.tar.xz" => Box::new(xz2::read::XzDecoder::new(control_tar)),
-        "control.tar.zst" => Box::new(
-            zstd::stream::read::Decoder::new(control_tar)
-                .map_err(|e| format!("control.tar.zst: {e}"))?,
-        ),
-        other => return Err(format!("unsupported control member {other:?}")),
-    };
-    let entries = read_tar_entries_named(decoded, |path| path == "control")?;
-    let control = match entries.as_slice() {
-        [(_, body)] => body,
-        [] => return Err("control.tar holds no control file".to_string()),
-        _ => return Err("control.tar holds more than one control file".to_string()),
-    };
-    let text = std::str::from_utf8(control).map_err(|_| "control is not UTF-8".to_string())?;
-    check_single_paragraph_fields(text, &["package", "version", "architecture", "source"])?;
-    let parsed =
-        crate::formats::debian::DebianHandler::parse_control(text).map_err(|e| e.to_string())?;
-    Ok(DebControlFields {
-        package: parsed.package,
-        version: parsed.version,
-        architecture: parsed.architecture,
-        source: parsed.source,
-    })
-}
-
-/// Every entry of a tar stream whose normalized path (`./` prefixes removed)
-/// satisfies `wanted`, read in full, after walking the WHOLE stream under the
-/// identity caps. Returning all of them is the point: a caller that wants one
-/// entry can tell one from two, which a first-match reader cannot.
-fn read_tar_entries_named<R: std::io::Read>(
-    decoded: R,
-    wanted: impl Fn(&str) -> bool,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
-    read_tar_entries(decoded, OS_METADATA_MAX_DECODED, false, wanted)
-}
-
-/// [`read_tar_entries_named`] under an explicit decoded-byte budget, optionally
-/// stopping at the first match instead of walking the whole stream.
-fn read_tar_entries<R: std::io::Read>(
-    decoded: R,
-    budget: u64,
-    stop_at_first: bool,
-    wanted: impl Fn(&str) -> bool,
-) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let budgeted = crate::util::bounded_archive::budgeted_to(decoded, budget);
-    let mut archive = tar::Archive::new(budgeted);
-    // An `.apk` is several gzip members, each a tar segment; zero blocks
-    // between segments do not end the walk.
-    archive.set_ignore_zeros(true);
-    let mut found = Vec::new();
-    let mut seen: u64 = 0;
-    for entry in archive.entries().map_err(|e| e.to_string())? {
-        let mut entry = entry.map_err(|e| e.to_string())?;
-        seen += 1;
-        if seen > ARCHIVE_IDENTITY_MAX_ENTRIES {
-            return Err("too many archive entries".to_string());
-        }
-        let raw = entry
-            .path()
-            .map_err(|e| e.to_string())?
-            .to_string_lossy()
-            .into_owned();
-        let mut path = raw.as_str();
-        while let Some(rest) = path.strip_prefix("./") {
-            path = rest;
-        }
-        if wanted(path) {
-            let body = crate::util::bounded_archive::read_capped(
-                &mut entry,
-                ARCHIVE_IDENTITY_MAX_ENTRY_BYTES,
-                "package metadata entry",
-            )
-            .map_err(|e| e.to_string())?;
-            found.push((path.to_string(), body));
-            if stop_at_first {
-                break;
-            }
-        }
-    }
-    Ok(found)
-}
-
-/// Refuse a deb822 control file that is more than one paragraph, or names
-/// one of `keys` (lowercase) more than once: a reader that keeps the first
-/// and one that keeps the last would see two different packages.
-fn check_single_paragraph_fields(text: &str, keys: &[&str]) -> Result<(), String> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut ended = false;
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            ended = true;
-            continue;
-        }
-        if ended {
-            return Err("the control file has more than one paragraph".to_string());
-        }
-        if line.starts_with([' ', '\t']) {
-            continue;
-        }
-        if let Some((key, _)) = line.split_once(':') {
-            let key = key.trim().to_ascii_lowercase();
-            if keys.contains(&key.as_str()) {
-                if seen.contains(&key) {
-                    return Err(format!("the control file names {key} twice"));
-                }
-                seen.push(key);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The source package NAME of a control `Source` field (`openssl` from
-/// `openssl (3.0.11-1)`).
-pub(crate) fn deb_source_name(source: &str) -> Option<String> {
-    let name = source.split(['(', ' ', '\t']).next()?.trim();
-    (!name.is_empty()).then(|| name.to_string())
-}
-
-/// A Debian version without its epoch (`1:2.3-4` -> `2.3-4`): the form a pool
-/// file name carries.
-pub(crate) fn strip_version_epoch(version: &str) -> &str {
-    match version.split_once(':') {
-        Some((epoch, rest)) if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) => {
-            rest
-        }
-        _ => version,
-    }
-}
-
-/// The release an APT `Release` / `InRelease` document describes (#4111), for
-/// the Debian and Ubuntu archives the bundled engine has feeds for: `Origin`
-/// names the family, `Version` (major for Debian) or else the `Codename`
-/// (a `-security` / `-updates` / `-backports` suite suffix dropped) names the
-/// release. `None` for any other origin, for `sid`/`unstable`, or for a
-/// document that names no release: a package of a release the engine has no
-/// feed for is not graded as one that it has.
-pub(crate) fn os_release_from_apt_release(
-    text: &str,
-) -> Option<crate::services::scanner_service::OsRelease> {
-    use crate::services::scanner_service::OsRelease;
-    let field = |name: &str| {
-        text.lines().find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            (key.trim().eq_ignore_ascii_case(name)).then(|| value.trim().to_string())
-        })
-    };
-    let origin = field("Origin")?.to_ascii_lowercase();
-    let family = if origin.starts_with("debian") {
-        "debian"
-    } else if origin == "ubuntu" {
-        "ubuntu"
-    } else {
-        return None;
-    };
-    if let Some(version) = field("Version").filter(|v| !v.is_empty()) {
-        let version = if family == "debian" {
-            // `12.7` on a release, `12` on its security suite, `12-updates` on
-            // its updates suite.
-            version.split(['.', '-']).next().unwrap_or("").to_string()
-        } else {
-            version
-        };
-        return OsRelease::new(family, &version);
-    }
-    let codename = field("Codename").or_else(|| field("Suite"))?;
-    let codename = codename
-        .split('-')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let version = match (family, codename.as_str()) {
-        ("debian", "buster") => "10",
-        ("debian", "bullseye") => "11",
-        ("debian", "bookworm") => "12",
-        ("debian", "trixie") => "13",
-        ("debian", "forky") => "14",
-        ("ubuntu", "bionic") => "18.04",
-        ("ubuntu", "focal") => "20.04",
-        ("ubuntu", "jammy") => "22.04",
-        ("ubuntu", "noble") => "24.04",
-        ("ubuntu", "oracular") => "24.10",
-        ("ubuntu", "plucky") => "25.04",
-        ("ubuntu", "questing") => "25.10",
-        _ => return None,
-    };
-    OsRelease::new(family, version)
-}
-
-/// The Debian major a version's release marker names (#4111, #5170): `+deb12u1`,
-/// `~deb12u1` and `~bpo12+1` name 12.
-///
-/// A version can carry several and the rightmost is the build's target:
-/// `+deb13u1~bpo12+1` is Debian 13's stable update backported to Debian 12.
-/// Only the Debian revision is read, since `+deb10` in `0.960+bzr41+deb10-4` is
-/// part of the upstream version. `~bpo24.04.1` is an Ubuntu backport, and
-/// `~bpo70+1` the old numbering of Debian 7.
-fn debian_version_marker(version: &str) -> Option<u32> {
-    let version = strip_version_epoch(version);
-    let revision = version.rsplit('-').next().unwrap_or(version);
-    ["+deb", "~deb", "~bpo"]
-        .iter()
-        .flat_map(|marker| revision.match_indices(marker))
-        .filter_map(|(at, marker)| {
-            let rest = &revision[at + marker.len()..];
-            let end = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .unwrap_or(rest.len());
-            let (digits, after) = rest.split_at(end);
-            if digits.is_empty() || digits.len() > 2 || after.starts_with('.') {
-                return None;
-            }
-            let major: u32 = digits.parse().ok()?;
-            let major = match (marker, major) {
-                ("~bpo", 40 | 50 | 60 | 70) => major / 10,
-                _ => major,
-            };
-            Some((at, major))
-        })
-        .max_by_key(|(at, _)| *at)
-        .map(|(_, major)| major)
-}
-
-/// The Debian release a stable-update or backport version names, for when
-/// no `Release` document covers the package (#4111). `None` for a version with
-/// no marker, or one naming a release the engine has no feed for.
-pub(crate) fn debian_release_from_version(
-    version: &str,
-) -> Option<crate::services::scanner_service::OsRelease> {
-    let major = debian_version_marker(version)?;
-    crate::services::scanner_service::OsRelease::new("debian", &major.to_string())
-}
-
-/// The Debian major `version`'s marker names when it is not the Debian release
-/// its suite's `Release` names (#5170): `+deb11u1` in a Debian 12 suite. Grading
-/// that package as either release would be a guess. A marker on any other
-/// family says nothing about it: Ubuntu carries `+deb12u1` versions it synced
-/// from Debian, and they are Ubuntu's packages.
-pub(crate) fn debian_marker_contradicting(
-    version: &str,
-    named: &crate::services::scanner_service::OsRelease,
-) -> Option<u32> {
-    if named.id() != "debian" {
-        return None;
-    }
-    debian_version_marker(version).filter(|major| major.to_string() != named.version_id())
-}
-
-/// The identity fields of an RPM package header (#4112).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RpmHeaderFields {
-    pub name: String,
-    pub epoch: Option<u64>,
-    pub version: String,
-    pub release: String,
-    pub arch: String,
-}
-
-impl RpmHeaderFields {
-    /// `[epoch:]version-release`, the version the engine reports.
-    pub(crate) fn evr(&self) -> String {
-        match self.epoch {
-            Some(epoch) => format!("{epoch}:{}-{}", self.version, self.release),
-            None => format!("{}-{}", self.version, self.release),
-        }
-    }
-}
-
-/// The RPM header tags the identity is read from: NAME, VERSION, RELEASE,
-/// EPOCH, ARCH, SOURCERPM.
-const RPM_IDENTITY_TAGS: [u32; 6] = [1000, 1001, 1002, 1003, 1022, 1044];
-
-/// Read an `.rpm`'s own header identity (#4112), with the format's own
-/// bounded header parser. Refused (`Err`) when the bytes are not an RPM with
-/// a readable main header carrying name, version, release and arch, or when
-/// the main header lists one of the identity tags more than once.
-pub(crate) fn read_rpm_identity(bytes: &[u8]) -> Result<RpmHeaderFields, String> {
-    use crate::formats::rpm::RpmHandler;
-    let main = rpm_main_header_offset(bytes).ok_or_else(|| "not an RPM package".to_string())?;
-    rpm_reject_duplicate_identity_tags(&bytes[main..])?;
-    let header = RpmHandler::parse_rpm_header(bytes).map_err(|e| e.to_string())?;
-    let info = RpmHandler::parse_rpm_repodata_info(bytes).map_err(|e| e.to_string())?;
-    if [&header.name, &header.version, &header.release, &header.arch]
-        .iter()
-        .any(|f| f.is_empty())
-    {
-        return Err("the RPM header does not name the package".to_string());
-    }
-    Ok(RpmHeaderFields {
-        name: header.name,
-        epoch: info.epoch,
-        version: header.version,
-        release: header.release,
-        arch: header.arch,
-    })
-}
-
-/// Offset of the main header structure: past the 96-byte lead and the
-/// signature header, whose store is padded to 8 bytes. `None` unless both
-/// the lead and the signature header carry their magic and the main header
-/// magic is where they say.
-fn rpm_main_header_offset(bytes: &[u8]) -> Option<usize> {
-    const LEAD: usize = 96;
-    if bytes.len() < LEAD + 16 || bytes[..4] != [0xed, 0xab, 0xee, 0xdb] {
-        return None;
-    }
-    let sig = &bytes[LEAD..];
-    if sig[..3] != [0x8e, 0xad, 0xe8] {
-        return None;
-    }
-    let be = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
-    let end = LEAD
-        .checked_add(16)?
-        .checked_add(be(&sig[8..]).checked_mul(16)?)?
-        .checked_add(be(&sig[12..]))?;
-    let main = end.checked_add(7)? & !7;
-    (bytes.len() >= main.checked_add(16)? && bytes[main..main + 3] == [0x8e, 0xad, 0xe8])
-        .then_some(main)
-}
-
-fn rpm_reject_duplicate_identity_tags(header: &[u8]) -> Result<(), String> {
-    let be = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
-    let nindex = be(&header[8..]) as usize;
-    let index_end = nindex
-        .checked_mul(16)
-        .and_then(|n| n.checked_add(16))
-        .filter(|end| *end <= header.len())
-        .ok_or_else(|| "RPM header truncated".to_string())?;
-    let mut counts = [0usize; RPM_IDENTITY_TAGS.len()];
-    for entry in header[16..index_end].as_chunks::<16>().0 {
-        if let Some(i) = RPM_IDENTITY_TAGS.iter().position(|t| *t == be(entry)) {
-            counts[i] += 1;
-            if counts[i] > 1 {
-                return Err(format!(
-                    "the RPM header lists tag {} twice",
-                    RPM_IDENTITY_TAGS[i]
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The release an RPM's dist tag names (#4112): `el9` / `el9_2` (and a
-/// module build's `+el8.9.0+...`) is RHEL 9, `fc40` Fedora 40, `amzn2023` /
-/// `amzn2` Amazon Linux. RHEL rebuilds (Rocky, AlmaLinux, Oracle) carry the
-/// same `el` tag and are graded against the RHEL feed, as the engine itself
-/// grades them. `None` for a release with no dist tag the engine has a feed
-/// for (a third-party package built without one).
-pub(crate) fn rpm_release_from_dist_tag(
-    release: &str,
-) -> Option<crate::services::scanner_service::OsRelease> {
-    use crate::services::scanner_service::OsRelease;
-    release.split(['.', '+']).find_map(|token| {
-        let token = token.split('_').next().unwrap_or(token);
-        [("el", "rhel"), ("fc", "fedora"), ("amzn", "amzn")]
-            .iter()
-            .find_map(|(tag, id)| {
-                let n = token.strip_prefix(tag)?;
-                (!n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
-                    .then(|| OsRelease::new(id, n))
-                    .flatten()
-            })
-    })
-}
-
-/// The `.PKGINFO` fields of an Alpine package that its pin carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ApkPkgInfoFields {
-    pub pkgname: String,
-    pub pkgver: String,
-    pub arch: String,
-    pub origin: Option<String>,
-}
-
-/// The `.PKGINFO` text of an `.apk`, the one way an `.apk` is opened for it
-/// (#4113, #5170). An `.apk` is a concatenation of gzip members (signature,
-/// control, data), each a tar segment, so the whole gzip stream is decoded: a
-/// signed package's first member holds only its signature.
-fn read_apk_pkginfo_text(bytes: &[u8], budget: u64, stop_at_first: bool) -> Result<String, String> {
-    let decoded = flate2::read::MultiGzDecoder::new(bytes);
-    let entries = read_tar_entries(decoded, budget, stop_at_first, |path| path == ".PKGINFO")?;
-    let body = match entries.as_slice() {
-        [(_, body)] => body,
-        [] => return Err("no .PKGINFO".to_string()),
-        _ => return Err("more than one .PKGINFO".to_string()),
-    };
-    std::str::from_utf8(body)
-        .map(str::to_string)
-        .map_err(|_| ".PKGINFO is not UTF-8".to_string())
-}
-
-/// The `.PKGINFO` text a package's stored metadata is parsed from (#5170). It
-/// stops at the first `.PKGINFO`, in the control segment, so the size of the
-/// data segment costs nothing, and stays under the ingest budget (#3672). This
-/// describes a package and decides nothing; the gate's
-/// [`read_apk_pkginfo`] is the reader that refuses a second `.PKGINFO`.
-pub(crate) fn read_apk_pkginfo_for_metadata(bytes: &[u8]) -> Result<String, String> {
-    read_apk_pkginfo_text(
-        bytes,
-        crate::util::bounded_archive::max_ingest_decompressed_bytes(),
-        true,
-    )
-}
-
-/// Read an `.apk`'s own `.PKGINFO` for the gate (#4113): the whole stream is
-/// walked. Refused (`Err`) unless it holds exactly one `.PKGINFO`, naming
-/// `pkgname`, `pkgver` and `arch` once each and `origin` at most once.
-pub(crate) fn read_apk_pkginfo(bytes: &[u8]) -> Result<ApkPkgInfoFields, String> {
-    let text = read_apk_pkginfo_text(bytes, OS_METADATA_MAX_DECODED, false)?;
-    let mut fields: [(&str, Option<String>); 4] = [
-        ("pkgname", None),
-        ("pkgver", None),
-        ("arch", None),
-        ("origin", None),
-    ];
-    for line in text.lines() {
-        let Some((key, value)) = line.split_once(" = ") else {
-            continue;
-        };
-        if let Some((name, slot)) = fields.iter_mut().find(|(k, _)| *k == key.trim()) {
-            if slot.is_some() {
-                return Err(format!(".PKGINFO names {name} twice"));
-            }
-            *slot = Some(value.trim().to_string());
-        }
-    }
-    let [(_, pkgname), (_, pkgver), (_, arch), (_, origin)] = fields;
-    match (pkgname, pkgver, arch) {
-        (Some(pkgname), Some(pkgver), Some(arch))
-            if !pkgname.is_empty() && !pkgver.is_empty() && !arch.is_empty() =>
-        {
-            Ok(ApkPkgInfoFields {
-                pkgname,
-                pkgver,
-                arch,
-                origin: origin.filter(|o| !o.is_empty()),
-            })
-        }
-        _ => Err(".PKGINFO does not name the package".to_string()),
-    }
-}
-
-/// The Alpine release a repository branch names (#4113): `v3.19` is Alpine
-/// 3.19, `edge` is edge. `None` for any other branch (`latest-stable` names
-/// no fixed release).
-pub(crate) fn alpine_release_from_branch(
-    branch: &str,
-) -> Option<crate::services::scanner_service::OsRelease> {
-    let version = if branch == "edge" {
-        "edge"
-    } else {
-        branch.strip_prefix('v')?
-    };
-    crate::services::scanner_service::OsRelease::new("alpine", version)
 }
 
 /// An OS package's identity against its request (#4111, #4112, #4113):
@@ -2159,6 +1598,463 @@ mod tests {
         for release in ["1", "1.mga9", "1.elvish", "3.x86_64", ""] {
             assert_eq!(label(release), None, "{release:?}");
         }
+    }
+
+    fn deb_control(version: &str, extra: &str) -> Vec<u8> {
+        super::test_support::deb_with_control(&format!(
+            "Package: curl\nVersion: {version}\nArchitecture: amd64\n\
+             Maintainer: Debian Curl Maintainers <team+curl@tracker.debian.org>\n{extra}\
+             Description: x\n"
+        ))
+    }
+
+    fn hosted_os_package_pin(format: &str, path: &str, bytes: &[u8]) -> Option<ExpectedComponent> {
+        match hosted_os_package_identity(format, path, bytes, None) {
+            HostedOsIdentity::Pinned { pin, .. } => Some(*pin),
+            _ => None,
+        }
+    }
+
+    fn hosted_label(format: &str, path: &str, bytes: &[u8]) -> Option<String> {
+        hosted_os_package_pin(format, path, bytes)
+            .map(|pin| pin.os.expect("an OS pin").release.label())
+    }
+
+    /// `(release, source)`, `"unknown"` or `"disagrees"`.
+    fn with_setting(format: &str, path: &str, bytes: &[u8], setting: (&str, &str)) -> String {
+        let setting =
+            crate::services::scanner_service::OsRelease::new(setting.0, setting.1).unwrap();
+        match hosted_os_package_identity(format, path, bytes, Some(&setting)) {
+            HostedOsIdentity::Pinned { pin, source } => {
+                format!("{} from {source}", pin.os.expect("OS pin").release.label())
+            }
+            HostedOsIdentity::Unknown => "unknown".to_string(),
+            HostedOsIdentity::Unreadable => "unreadable".to_string(),
+            HostedOsIdentity::Disagrees => "disagrees".to_string(),
+        }
+    }
+
+    /// The repository's distribution covers a package naming none. A package
+    /// naming the same one keeps its own source; one naming another is not
+    /// graded as either.
+    #[test]
+    fn the_repository_setting_covers_what_a_package_does_not_name() {
+        const SETTING: &str = "the repository's distribution setting";
+        let d = |v: &str, extra: &str| deb_control(v, extra);
+        let deb12 = ("debian", "12");
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("2.10-3", ""), deb12),
+            format!("debian:12 from {SETTING}")
+        );
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("1.0-1+deb12u1", ""), deb12),
+            "debian:12 from the package's version marker"
+        );
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("1.0-1+deb11u1", ""), deb12),
+            "disagrees"
+        );
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("1.0-1~bpo11+1", ""), deb12),
+            "disagrees"
+        );
+        // A derivative's package is not adopted as Debian's.
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("1.0-1ubuntu1", ""), deb12),
+            "disagrees"
+        );
+        assert_eq!(
+            with_setting("debian", "p.deb", &d("1.0-1", "Origin: Ubuntu\n"), deb12),
+            "disagrees"
+        );
+        // Ubuntu carries versions it synced from Debian.
+        let noble = ("ubuntu", "24.04");
+        for version in ["1.0-1ubuntu1", "1.0-1", "1.0-1+deb12u1"] {
+            assert_eq!(
+                with_setting("debian", "p.deb", &d(version, ""), noble),
+                format!("ubuntu:24.04 from {SETTING}"),
+                "{version}"
+            );
+        }
+
+        let rpm = |release: &str| {
+            super::test_support::minimal_rpm("curl", None, "7.76.1", release, "x86_64", &[])
+        };
+        let el9 = ("rhel", "9");
+        assert_eq!(
+            with_setting("rpm", "p.rpm", &rpm("1.el9"), el9),
+            "rhel:9 from the package's dist tag"
+        );
+        assert_eq!(
+            with_setting("rpm", "p.rpm", &rpm("1.el8"), el9),
+            "disagrees"
+        );
+        assert_eq!(
+            with_setting("rpm", "p.rpm", &rpm("1"), el9),
+            format!("rhel:9 from {SETTING}")
+        );
+
+        let apk = super::test_support::apk_with_pkginfos(&[
+            "pkgname = curl\npkgver = 8.14.1-r4\narch = x86_64\n",
+        ]);
+        let a322 = ("alpine", "3.22");
+        assert_eq!(
+            with_setting("alpine", "v3.22/main/x86_64/c.apk", &apk, a322),
+            "alpine:3.22 from the upload's branch"
+        );
+        assert_eq!(
+            with_setting("alpine", "v3.21/main/x86_64/c.apk", &apk, a322),
+            "disagrees"
+        );
+        // `edge` is where an upload naming no branch lands, so the setting covers
+        // it, and a repository that really holds edge says so.
+        assert_eq!(
+            with_setting("alpine", "edge/main/x86_64/c.apk", &apk, a322),
+            format!("alpine:3.22 from {SETTING}")
+        );
+        assert_eq!(
+            with_setting("alpine", "edge/main/x86_64/c.apk", &apk, ("alpine", "edge")),
+            format!("alpine:edge from {SETTING}")
+        );
+
+        // A setting does not make unreadable bytes gradeable.
+        assert_eq!(
+            with_setting("debian", "p.deb", b"not a package", deb12),
+            "unreadable"
+        );
+
+        // A version naming another Ubuntu release disagrees; one naming none, or
+        // the same one, does not. A Debian marker on Ubuntu is a synced package.
+        for (version, expected) in [
+            ("1.0-1ubuntu0.22.04.1", "disagrees".to_string()),
+            ("1.0-1~22.04.1", "disagrees".to_string()),
+            (
+                "1.0-1ubuntu0.24.04.1",
+                format!("ubuntu:24.04 from {SETTING}"),
+            ),
+            ("8.5.0-2ubuntu10.16", format!("ubuntu:24.04 from {SETTING}")),
+            ("7.88.1-10+deb12u15", format!("ubuntu:24.04 from {SETTING}")),
+        ] {
+            assert_eq!(
+                with_setting("debian", "p.deb", &d(version, ""), noble),
+                expected,
+                "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_setting_fits_only_its_format() {
+        use crate::services::scanner_service::OsRelease;
+        let fits = |h: &str, id: &str, v: &str| {
+            os_release_fits_handler(h, &OsRelease::new(id, v).unwrap())
+        };
+        assert!(fits("debian", "debian", "12"));
+        assert!(fits("debian", "ubuntu", "24.04"));
+        assert!(fits("rpm", "rhel", "9"));
+        assert!(fits("rpm", "fedora", "39"));
+        assert!(fits("rpm", "amzn", "2023"));
+        assert!(fits("alpine", "alpine", "edge"));
+        assert!(!fits("debian", "rhel", "9"));
+        assert!(!fits("rpm", "debian", "12"));
+        assert!(!fits("alpine", "debian", "12"));
+        assert!(!fits("generic", "debian", "12"));
+    }
+
+    /// AlmaLinux writes the tag after `module_`; Rocky after `module+`.
+    #[test]
+    fn a_modular_dist_tag_names_its_release() {
+        for (release, label) in [
+            ("3.module_el8.10.0+3858+6ad51f9f", "rhel:8"),
+            ("3.module+el8.4.0+10000+abcdef", "rhel:8"),
+            ("14.el9_0.5", "rhel:9"),
+            ("1.fc39", "fedora:39"),
+        ] {
+            assert_eq!(
+                rpm_release_from_dist_tag(release)
+                    .map(|r| r.label())
+                    .as_deref(),
+                Some(label),
+                "{release}"
+            );
+        }
+        for release in ["1", "1.module_foo", "1.foo_bar"] {
+            assert_eq!(rpm_release_from_dist_tag(release), None, "{release}");
+        }
+    }
+
+    /// The word alone is not Ubuntu: a Debian team's name or a maintainer's
+    /// address still grades on the marker. Ubuntu's own teams do not.
+    #[test]
+    fn only_ubuntus_own_maintainers_name_a_derivative() {
+        let with_maintainer = |m: &str| {
+            super::test_support::deb_with_control(&format!(
+                "Package: a\nVersion: 1.0-1+deb12u1\nArchitecture: amd64\nMaintainer: {m}\n"
+            ))
+        };
+        for m in [
+            "Debian+Ubuntu MATE Packaging Team <debian-mate@lists.debian.org>",
+            "Some Developer <dev@ubuntu.com>",
+            "Ubuntu Developers <ubuntu-packaging-guide@packages.debian.org>",
+        ] {
+            assert_eq!(
+                hosted_label("debian", "p.deb", &with_maintainer(m)).as_deref(),
+                Some("debian:12"),
+                "{m}"
+            );
+        }
+        for m in [
+            "Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
+            "Ubuntu Core Developers <ubuntu-devel-discuss@lists.ubuntu.com>",
+            "Kubuntu Developers <kubuntu-devel@lists.ubuntu.com>",
+        ] {
+            assert_eq!(
+                hosted_label("debian", "p.deb", &with_maintainer(m)),
+                None,
+                "{m}"
+            );
+        }
+    }
+
+    /// A hosted `.deb` is pinned only on a release marker at the very end of
+    /// its revision. Anything a derivative could have left is unknown, never
+    /// graded as Debian.
+    #[test]
+    fn a_hosted_deb_grades_only_on_an_unambiguous_debian_marker() {
+        for (version, label) in [
+            ("7.88.1-10+deb12u15", "debian:12"),
+            ("3.0.11-1~deb12u2", "debian:12"),
+            ("1:2.0-1+deb11u1", "debian:11"),
+            ("1.0-1+deb13", "debian:13"),
+            ("1.0-1+deb12u1+b2", "debian:12"),
+            ("1.0-1~bpo12+1", "debian:12"),
+            ("2.0-1+deb13u1~bpo12+1", "debian:12"),
+        ] {
+            assert_eq!(
+                hosted_label("debian", "pool/x.deb", &deb_control(version, "")).as_deref(),
+                Some(label),
+                "{version}"
+            );
+        }
+        for version in [
+            "7.88.1-10",
+            "1.0",
+            "1.0-1ubuntu1",
+            "8.5.0-2ubuntu10.6",
+            "1.0-1+deb12u1ubuntu1",
+            "1.0-1+deb12u1build1",
+            "1.0-1+deb12u1+rpi1",
+            "1.0-1+deb12u1+rpt1",
+            "1.0-1+deb12u1kali1",
+            "1.0-1+kali1+deb12u1",
+            "1.0-1~bpo24.04.1",
+            "0.960+bzr41+deb10-4",
+            "1.0-1+deb99u1",
+        ] {
+            assert_eq!(
+                hosted_label("debian", "pool/x.deb", &deb_control(version, "")),
+                None,
+                "{version}"
+            );
+        }
+    }
+
+    /// A Debian-looking version in a package whose control file names another
+    /// distribution is unknown too.
+    #[test]
+    fn a_hosted_deb_naming_a_derivative_is_unknown() {
+        for extra in [
+            "Original-Maintainer: Debian Curl Maintainers <team+curl@tracker.debian.org>\n",
+            "Origin: Ubuntu\n",
+            "Origin: Kali\n",
+            "Bugs: https://bugs.launchpad.net/ubuntu/+filebug\n",
+        ] {
+            assert_eq!(
+                hosted_label("debian", "pool/x.deb", &deb_control("1.0-1+deb12u1", extra)),
+                None,
+                "{extra}"
+            );
+        }
+        let ubuntu_maintainer = super::test_support::deb_with_control(
+            "Package: curl\nVersion: 1.0-1+deb12u1\nArchitecture: amd64\n\
+             Maintainer: Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>\n",
+        );
+        assert_eq!(
+            hosted_label("debian", "pool/x.deb", &ubuntu_maintainer),
+            None
+        );
+        assert_eq!(
+            hosted_label(
+                "debian",
+                "pool/x.deb",
+                &deb_control("1.0-1+deb12u1", "Origin: Debian\n")
+            )
+            .as_deref(),
+            Some("debian:12")
+        );
+    }
+
+    /// The pin carries what the proxy path's pin carries, so both grade alike.
+    #[test]
+    fn a_hosted_deb_pin_matches_the_proxied_pin() {
+        let bytes = super::test_support::deb_with_control(
+            "Package: libssl3\nSource: openssl (3.0.11-1)\nVersion: 3.0.11-1~deb12u2\n\
+             Architecture: amd64\nMaintainer: Debian OpenSSL Team <x@lists.debian.org>\n",
+        );
+        let pin = hosted_os_package_pin("debian", "pool/x.deb", &bytes).expect("pinned");
+        assert_eq!(
+            pin.pin_identity(),
+            "debian|libssl3|3.0.11-1~deb12u2|debian:12"
+        );
+        assert_eq!(pin.os.as_ref().unwrap().source.as_deref(), Some("openssl"));
+    }
+
+    #[test]
+    fn a_hosted_rpm_grades_on_its_dist_tag() {
+        let rpm = |release: &str| {
+            super::test_support::minimal_rpm("curl", None, "7.76.1", release, "x86_64", &[])
+        };
+        for (release, label) in [
+            ("14.el9_0.5", "rhel:9"),
+            ("1.el8", "rhel:8"),
+            ("3.fc39", "fedora:39"),
+            ("1.amzn2023", "amzn:2023"),
+        ] {
+            assert_eq!(
+                hosted_label("rpm", "packages/x.rpm", &rpm(release)).as_deref(),
+                Some(label),
+                "{release}"
+            );
+        }
+        for release in ["1", "1.suse", "1.el99"] {
+            assert_eq!(
+                hosted_label("rpm", "packages/x.rpm", &rpm(release)),
+                None,
+                "{release}"
+            );
+        }
+        let with_epoch =
+            super::test_support::minimal_rpm("curl", Some(1), "7.76.1", "14.el9", "x86_64", &[]);
+        assert_eq!(
+            hosted_os_package_pin("rpm", "packages/x.rpm", &with_epoch)
+                .expect("pinned")
+                .pin_identity(),
+            "rpm|curl|1:7.76.1-14.el9|rhel:9"
+        );
+    }
+
+    /// Only a branch naming a release counts: `edge` is the default an upload
+    /// that names no branch lands on, and is not a statement about the package.
+    #[test]
+    fn a_hosted_apk_grades_on_a_named_branch_only() {
+        let apk = super::test_support::apk_with_pkginfos(&[
+            "pkgname = libcurl\npkgver = 8.14.1-r4\narch = x86_64\norigin = curl\n",
+        ]);
+        assert_eq!(
+            hosted_label("alpine", "v3.22/main/x86_64/libcurl-8.14.1-r4.apk", &apk).as_deref(),
+            Some("alpine:3.22")
+        );
+        for path in [
+            "edge/main/x86_64/libcurl-8.14.1-r4.apk",
+            "latest-stable/main/x86_64/libcurl-8.14.1-r4.apk",
+            "v9.99/main/x86_64/libcurl-8.14.1-r4.apk",
+            "libcurl-8.14.1-r4.apk",
+        ] {
+            assert_eq!(hosted_label("alpine", path, &apk), None, "{path}");
+        }
+    }
+
+    /// Bytes that are not a readable package of the format, and any other
+    /// format, establish nothing.
+    #[test]
+    fn hosted_os_pin_needs_a_readable_package_of_the_format() {
+        for (format, path) in [
+            ("debian", "pool/x.deb"),
+            ("rpm", "packages/x.rpm"),
+            ("alpine", "v3.22/main/x86_64/x.apk"),
+        ] {
+            assert!(hosted_os_package_pin(format, path, b"not a package").is_none());
+        }
+        let deb = deb_control("1.0-1+deb12u1", "");
+        for format in ["npm", "generic", "pypi", "rpm", "alpine", "not-a-format"] {
+            assert!(
+                hosted_os_package_pin(format, "v3.22/x.deb", &deb).is_none(),
+                "{format}"
+            );
+        }
+    }
+
+    /// A rescan grades on the release its stored verdict was graded on, which
+    /// is the only source for a Debian package whose suite named it; with none
+    /// stored, on what a hosted upload would use, plus a proxied `edge`.
+    #[test]
+    fn a_rescan_grades_on_the_stored_release_then_the_package() {
+        let label = |handler: &str, path: &str, bytes: &[u8], stored: Option<&str>| {
+            rescan_os_package_pin(handler, path, bytes, stored)
+                .map(|pin| pin.os.expect("an OS pin").release.label())
+        };
+        let no_marker = deb_control("7.88.1-10", "");
+        let marked = deb_control("7.88.1-10+deb12u15", "");
+        let stored = Some("debian|curl|7.88.1-10|debian:12");
+        assert_eq!(
+            label("debian", "p.deb", &no_marker, stored).as_deref(),
+            Some("debian:12")
+        );
+        assert_eq!(label("debian", "p.deb", &no_marker, None), None);
+        assert_eq!(
+            label("debian", "p.deb", &marked, None).as_deref(),
+            Some("debian:12")
+        );
+        // Ubuntu's suite named its release, so a marker is not read over it.
+        assert_eq!(
+            label(
+                "debian",
+                "p.deb",
+                &marked,
+                Some("debian|curl|x|ubuntu:22.04")
+            )
+            .as_deref(),
+            Some("ubuntu:22.04")
+        );
+        // Another ecosystem's pin, or one naming no release, says nothing.
+        assert_eq!(
+            label("debian", "p.deb", &no_marker, Some("npm|curl|1")),
+            None
+        );
+        assert_eq!(
+            label(
+                "debian",
+                "p.deb",
+                &no_marker,
+                Some("debian|curl|x|debian:99")
+            ),
+            None
+        );
+
+        let apk = super::test_support::apk_with_pkginfos(&[
+            "pkgname = curl\npkgver = 8.14.1-r4\narch = x86_64\n",
+        ]);
+        assert_eq!(
+            label("alpine", "v3.22/main/x86_64/c.apk", &apk, None).as_deref(),
+            Some("alpine:3.22")
+        );
+        assert_eq!(
+            label("alpine", "edge/main/x86_64/c.apk", &apk, None).as_deref(),
+            Some("alpine:edge")
+        );
+        assert_eq!(
+            label("alpine", "latest-stable/main/x86_64/c.apk", &apk, None),
+            None
+        );
+
+        let rpm = super::test_support::minimal_rpm("curl", None, "7.76.1", "14.el9", "x86_64", &[]);
+        assert_eq!(
+            label("rpm", "P/c.rpm", &rpm, None).as_deref(),
+            Some("rhel:9")
+        );
+        // A file of another handler, or bytes that are no package, are not pinned.
+        assert_eq!(label("generic", "c.rpm", &rpm, stored), None);
+        assert_eq!(label("debian", "p.deb", b"not a package", stored), None);
     }
 
     #[test]

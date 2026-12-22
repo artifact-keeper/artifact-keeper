@@ -354,6 +354,7 @@ fn carry_plan(graded: &[(GradedScan, bool)]) -> std::result::Result<Vec<&GradedS
         let state = ScanStateRow {
             status: scan.status.clone(),
             error_message: scan.error_message.clone(),
+            scan_completeness_reason: None,
         };
         if state.is_not_applicable() {
             continue;
@@ -1220,19 +1221,49 @@ impl FindingAcknowledgementService {
             source.version.as_deref(),
         )
         .map(|pin| pin.pin_identity());
+        // An operating-system package's coordinate comes from its own metadata and
+        // the repository's distribution, not the registry row, so its verdict is
+        // judged on the coordinate it was graded as. One with none graded nothing.
+        let os_package =
+            crate::services::scanner_service::hosted_file_is_os_package(&target.format, filename);
+        // A verdict on another release than the target's distribution setting says
+        // nothing about the package as the target holds it. A setting that cannot
+        // be read cannot be checked, so nothing carries.
+        let target_setting = if os_package {
+            crate::services::scanner_service::load_os_release_setting(
+                &self.db,
+                target.repository_id,
+            )
+            .await
+            .map(|setting| setting.map(|release| release.label()))
+        } else {
+            Ok(None)
+        };
         let mut judged = Vec::with_capacity(graded.len());
         for scan in graded {
+            let on_target_release = match (&target_setting, scan.pin_identity.as_deref()) {
+                (Err(_), _) => false,
+                (Ok(Some(setting)), Some(pin)) => pin.rsplit('|').next() == Some(setting),
+                _ => true,
+            };
+            let scan_pin = if os_package {
+                scan.pin_identity.as_deref()
+            } else {
+                pin.as_deref()
+            };
             let reusable: bool = sqlx::query_scalar(FIND_CARRYABLE_SCAN_SQL)
                 .bind(&source.checksum_sha256)
                 .bind(&scan.scan_type)
                 .bind(DEDUP_TTL_DAYS.to_string())
                 .bind(ZERO_FINDINGS_DEDUP_TTL_DAYS.to_string())
-                .bind(pin.as_deref())
+                .bind(scan_pin)
                 .bind(source_artifact_id)
                 .bind(scan.id)
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
+            let reusable =
+                reusable && (!os_package || scan.pin_identity.is_some()) && on_target_release;
             judged.push((scan, reusable));
         }
         let mut verdict_not_carried_reason = None;
