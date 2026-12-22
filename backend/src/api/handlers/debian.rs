@@ -12411,4 +12411,69 @@ mod age_policy_index_7237_tests {
         .await;
     }
 
+    /// #7252: a Virtual walks on past a member that holds a `dists/` file. It
+    /// answers 409 when no member serves the file (502 on main) and 200 when
+    /// a later member does
+    #[tokio::test]
+    async fn virtual_dists_hold_answers_409_unless_a_later_member_serves_it_7252() {
+        use wiremock::matchers::{method, path};
+        const MANIFEST: &str = "dists/stable/main/installer-amd64/current/images/MANIFEST";
+        let Some(fx) = tdh::Fixture::setup("virtual", "debian").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let upstream = wiremock::MockServer::start().await;
+        let now = chrono::Utc::now()
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/{MANIFEST}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("last-modified", now.as_str())
+                    .set_body_bytes(b"netboot/mini.iso".to_vec()),
+            )
+            .mount(&upstream)
+            .await;
+        let (holding, _, holding_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "debian", &upstream.uri(), 1).await;
+        tdh::enable_proxy_quarantine(&fx.pool, holding, 1440).await;
+        let cache = tempfile::tempdir().expect("tempdir");
+        let cache_path = cache.path().to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), cache_path);
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), cache_path, proxy);
+        let request = format!("/{}/{MANIFEST}", fx.repo_key);
+
+        let app = tdh::router_anon(super::router(), state.clone());
+        let (only_holding, _) = tdh::send(app, tdh::get(request.clone())).await;
+
+        let (serving, _, serving_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "debian", &upstream.uri(), 2).await;
+        let app = tdh::router_anon(super::router(), state);
+        let (later_serves, body) = tdh::send(app, tdh::get(request)).await;
+
+        for member in [holding, serving] {
+            for sql in [
+                "DELETE FROM repository_config WHERE repository_id = $1",
+                "DELETE FROM virtual_repo_members WHERE member_repo_id = $1",
+                "DELETE FROM repositories WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(member)
+                    .execute(&fx.pool)
+                    .await;
+            }
+            crate::services::quarantine_service::invalidate_config_cache(member);
+        }
+        let _ = std::fs::remove_dir_all(&holding_dir);
+        let _ = std::fs::remove_dir_all(&serving_dir);
+        fx.teardown().await;
+
+        assert_eq!(only_holding, HELD, "only member holds the file");
+        assert_eq!(
+            (later_serves, &body[..]),
+            (OK, &b"netboot/mini.iso"[..]),
+            "a later member serves the file"
+        );
+    }
 }
