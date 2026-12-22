@@ -5451,3 +5451,45 @@ mod rubygems_metadata_budget_tests {
         assert_eq!(budget.family.saturation(), 0.0);
     }
 }
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream re-dates the compact index on every release, so on
+    /// main one young gem held it. The young gem stays held
+    #[tokio::test]
+    async fn age_policy_serves_rubygems_listings_and_holds_the_young_gem_7237() {
+        tdh::assert_age_policy_statuses(
+            "rubygems",
+            super::router,
+            vec![
+                file(
+                    "versions",
+                    b"created_at: 2026-12-17T00:00:00Z\n---\nrails 7.1.0 0123\n",
+                    true,
+                ),
+                file("names", b"---\nrails\n", true),
+                file("info/rails", b"---\n7.1.0 |checksum:0123\n", true),
+                file("gems/rails-7.1.0.gem", b"young gem", true),
+            ],
+            &[
+                ("versions", StatusCode::OK),
+                ("names", StatusCode::OK),
+                ("info/rails", StatusCode::OK),
+                ("gems/rails-7.1.0.gem", StatusCode::CONFLICT),
+            ],
+        )
+        .await;
+    }
+}

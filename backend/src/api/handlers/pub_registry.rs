@@ -2905,3 +2905,37 @@ mod duplicate_entry_tests {
         assert!(matches!(check(&single).1, ProxyScanIdentity::NotApplicable));
     }
 }
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates `api/packages/<name>` at the last release, so on
+    /// main one young version held it. The young archive stays held
+    #[tokio::test]
+    async fn age_policy_serves_the_pub_listing_and_holds_the_young_archive_7237() {
+        tdh::assert_age_policy_statuses(
+            "pub",
+            super::router,
+            vec![
+                file("api/packages/http", br#"{"name":"http","latest":{"version":"1.2.0","archive_url":"https://pub.dev/packages/http/versions/1.2.0.tar.gz","pubspec":{"name":"http","version":"1.2.0"}},"versions":[{"version":"1.2.0","archive_url":"https://pub.dev/packages/http/versions/1.2.0.tar.gz","pubspec":{"name":"http","version":"1.2.0"}}]}"#, true),
+                file("packages/http/versions/1.2.0.tar.gz", b"young archive", true),
+            ],
+            &[
+                ("api/packages/http", StatusCode::OK),
+                ("packages/http/versions/1.2.0.tar.gz", StatusCode::CONFLICT),
+            ],
+        )
+        .await;
+    }
+}
