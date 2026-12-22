@@ -11589,8 +11589,10 @@ mod not_found_3887 {
             .execute(&pool)
             .await;
         let mut reader_absent = Vec::new();
+        let mut anon_absent = Vec::new();
         for uri in &uris {
             reader_absent.push(call(uri.clone(), reader_cred.clone()).await);
+            anon_absent.push(call(uri.clone(), None).await);
         }
 
         tdh::cleanup_member_repo(&pool, member_id, &member_dir).await;
@@ -11609,11 +11611,24 @@ mod not_found_3887 {
             assert_eq!(hidden.0, reader_absent[i].0, "outsider status for {uri}");
             assert_eq!(hidden.1, reader_absent[i].1, "outsider headers for {uri}");
             assert_eq!(hidden.2, reader_absent[i].2, "outsider body for {uri}");
-            // #6494: anonymous is challenged, so a client sends credentials
+            // #6494: anonymous is challenged, so a client sends credentials,
+            // and the challenge does not depend on whether the revision exists
             assert_eq!(
                 anon_hidden[i].0,
                 StatusCode::UNAUTHORIZED,
                 "anonymous status for {uri}"
+            );
+            assert_eq!(
+                anon_absent[i].0, anon_hidden[i].0,
+                "anonymous status for {uri}"
+            );
+            assert_eq!(
+                anon_absent[i].1, anon_hidden[i].1,
+                "anonymous headers for {uri}"
+            );
+            assert_eq!(
+                anon_absent[i].2, anon_hidden[i].2,
+                "anonymous body for {uri}"
             );
         }
     }
