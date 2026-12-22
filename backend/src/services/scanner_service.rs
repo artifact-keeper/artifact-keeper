@@ -2094,6 +2094,14 @@ impl ScanWorkspace {
     /// subdirectory at the workspace ROOT, because a tarball may ship both a
     /// root and a `package/` shrinkwrap and they can legitimately differ.
     ///
+    /// Looks at the archive root and in EVERY top-level directory (#7416).
+    /// `npm pack` writes everything under `package/`, but npm drops the first
+    /// path component on install whatever it is called, and DefinitelyTyped
+    /// packages, for example, use the package's own name. Taking all of them
+    /// needs no guess about which one is the package root; a tarball normally
+    /// has exactly one. The copies together are never larger than what the
+    /// extraction ceiling ([`max_scan_extracted_bytes`]) let through.
+    ///
     /// FAIL-CLOSED (#3004 follow-up 3): a staging failure is a HARD error. It
     /// used to warn-and-continue on the reasoning that a failed copy leaves
     /// "less signal, never wrong signal" — that reasoning is false. The signal
@@ -2106,16 +2114,41 @@ impl ScanWorkspace {
         // Generous vs any real lockfile; bounded so a hostile archive cannot
         // make us duplicate an enormous file into the workspace.
         const SHRINKWRAP_COPY_CAP: u64 = 64 * 1024 * 1024;
-        // The conventional locations: the archive root and the `package/`
-        // directory every npm tarball unpacks into.
-        const SOURCES: [(&str, &str); 2] = [("root", ""), ("package", "package")];
 
-        for (label, dir) in SOURCES {
-            let src = if dir.is_empty() {
-                extract_root.join(NPM_SHRINKWRAP_NAME)
+        let unreadable = |e: std::io::Error| {
+            AppError::Internal(format!(
+                "Failed to look for {} in {}: {}",
+                NPM_SHRINKWRAP_NAME,
+                extract_root.display(),
+                e
+            ))
+        };
+        let mut top_level_dirs = Vec::new();
+        let mut entries = tokio::fs::read_dir(extract_root)
+            .await
+            .map_err(unreadable)?;
+        while let Some(entry) = entries.next_entry().await.map_err(unreadable)? {
+            if entry.file_type().await.map_err(unreadable)?.is_dir() {
+                top_level_dirs.push(entry.path());
+            }
+        }
+        top_level_dirs.sort();
+
+        // The label names the staging subdirectory. Only `package` keeps its
+        // own name: the archive chooses the others, and one called `root`
+        // would overwrite the archive root's copy.
+        let mut sources = vec![("root".to_string(), extract_root.to_path_buf())];
+        for (n, dir) in top_level_dirs.into_iter().enumerate() {
+            let label = if dir.ends_with("package") {
+                "package".to_string()
             } else {
-                extract_root.join(dir).join(NPM_SHRINKWRAP_NAME)
+                format!("dir-{n}")
             };
+            sources.push((label, dir));
+        }
+
+        for (label, dir) in sources {
+            let src = dir.join(NPM_SHRINKWRAP_NAME);
             match tokio::fs::metadata(&src).await {
                 Ok(meta) if meta.is_file() && meta.len() <= SHRINKWRAP_COPY_CAP => {}
                 // Nothing shipped here (or something that is not a readable
@@ -2883,7 +2916,8 @@ pub(crate) const NPM_SHRINKWRAP_NAME: &str = "npm-shrinkwrap.json";
 
 /// Where shipped shrinkwraps are copied (verbatim) so they get graded. At the
 /// workspace ROOT, outside [`SCAN_ARCHIVE_SUBDIR`]. One subdirectory per source
-/// location, since a root and a `package/` shrinkwrap can legitimately differ.
+/// location (the archive root and each top-level directory, #7416), since a
+/// root and a `package/` shrinkwrap can legitimately differ.
 pub(crate) const NPM_SHRINKWRAP_SUBDIR: &str = ".ak-scan-shrinkwrap";
 
 /// The Go module file the CVE engine catalogs `require` lines from (#4952).
@@ -18532,6 +18566,110 @@ mod tests {
 
         assert!(!workspace.join(NPM_SHRINKWRAP_SUBDIR).exists());
         assert!(workspace_pins_component(&workspace, "left-pad", "1.3.0").await);
+    }
+
+    /// Prepare a pinned npm workspace for a tarball holding exactly `entries`
+    /// and return every lockfile staged from a shrinkwrap, sorted by content.
+    async fn staged_shrinkwraps_7416(entries: &[(&str, &[u8])]) -> Vec<String> {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(gz);
+        for (entry_path, body) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_path(entry_path).unwrap();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, *body).unwrap();
+        }
+        let content = Bytes::from(builder.into_inner().unwrap().finish().unwrap());
+
+        let artifact = test_helpers::make_test_artifact(
+            "widget-1.0.0.tgz",
+            "application/gzip",
+            "widget-1.0.0.tgz",
+        );
+        let pin = ExpectedComponent::new(ComponentEcosystem::Npm, "widget", "1.0.0");
+        let base = tmp.path().join("ws-base");
+        let workspace = ScanWorkspace::prepare_pinned(
+            base.to_str().unwrap(),
+            None,
+            &artifact,
+            &content,
+            Some(&pin),
+        )
+        .await
+        .expect("prepare_pinned");
+        assert!(workspace_pins_component(&workspace, "widget", "1.0.0").await);
+        for (entry_path, body) in entries {
+            assert_eq!(
+                std::fs::read(workspace.join(SCAN_ARCHIVE_SUBDIR).join(entry_path)).unwrap(),
+                *body,
+                "{entry_path}: the shipped file is untouched"
+            );
+        }
+
+        let staging = workspace.join(NPM_SHRINKWRAP_SUBDIR);
+        if !staging.exists() {
+            return Vec::new();
+        }
+        let mut staged: Vec<String> = std::fs::read_dir(&staging)
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path().join(NPM_LOCKFILE_NAME)).unwrap())
+            .collect();
+        staged.sort();
+        staged
+    }
+
+    /// #7416: npm installs from a tarball whatever its top-level directory is
+    /// called, so a shrinkwrap in one not named `package/` is staged too.
+    #[tokio::test]
+    async fn test_prepare_pinned_stages_a_shrinkwrap_outside_package_7416() {
+        let manifest = br#"{"name":"widget","version":"1.0.0"}"#;
+        let sw =
+            r#"{"lockfileVersion":3,"packages":{"node_modules/lodash":{"version":"4.17.11"}}}"#;
+        for dir in ["foo", "package"] {
+            let manifest_path = format!("{dir}/package.json");
+            let sw_path = format!("{dir}/npm-shrinkwrap.json");
+            let staged = staged_shrinkwraps_7416(&[
+                (manifest_path.as_str(), manifest.as_ref()),
+                (sw_path.as_str(), sw.as_bytes()),
+            ])
+            .await;
+            assert_eq!(staged, [sw], "{dir}/: staged verbatim, once");
+        }
+    }
+
+    /// #7416: every location is staged under its own name, so none overwrites
+    /// another, including a directory called `root`.
+    #[tokio::test]
+    async fn test_prepare_pinned_stages_each_top_level_shrinkwrap_separately_7416() {
+        let staged = staged_shrinkwraps_7416(&[
+            ("npm-shrinkwrap.json", br#"{"a":1}"#.as_ref()),
+            ("foo/npm-shrinkwrap.json", br#"{"b":1}"#.as_ref()),
+            ("package/npm-shrinkwrap.json", br#"{"c":1}"#.as_ref()),
+            ("root/npm-shrinkwrap.json", br#"{"d":1}"#.as_ref()),
+        ])
+        .await;
+        assert_eq!(
+            staged,
+            [r#"{"a":1}"#, r#"{"b":1}"#, r#"{"c":1}"#, r#"{"d":1}"#]
+        );
+    }
+
+    /// Control for #7416: only the package's own shrinkwrap counts. One deeper
+    /// in the tree (an example, a fixture) is still not staged.
+    #[tokio::test]
+    async fn test_prepare_pinned_does_not_stage_a_nested_shrinkwrap_7416() {
+        let staged = staged_shrinkwraps_7416(&[
+            (
+                "foo/package.json",
+                br#"{"name":"widget","version":"1.0.0"}"#.as_ref(),
+            ),
+            ("foo/examples/npm-shrinkwrap.json", b"{}".as_ref()),
+        ])
+        .await;
+        assert!(staged.is_empty(), "{staged:?}");
     }
 
     /// #3003: the pin is written for an npm tarball so the CVE engine has a
