@@ -8,7 +8,7 @@
 //!   GET  /rpm/{repo_key}/repodata/filelists.xml.gz  - File lists (stub)
 //!   GET  /rpm/{repo_key}/repodata/other.xml.gz      - Other metadata (stub)
 //!   GET  /rpm/{repo_key}/repodata/{sha256}-{primary,filelists,other}.xml.gz
-//!                                                    - The same documents under the names repomd.xml lists
+//!                                                    - The same documents, bound to one revision
 //!   GET  /rpm/{repo_key}/repodata/updateinfo.xml.gz - Update advisories (stub)
 //!   GET  /rpm/{repo_key}/repodata/repomd.xml.asc    - Detached OpenPGP signature
 //!   GET  /rpm/{repo_key}/repodata/repomd.xml.key    - OpenPGP public key
@@ -1187,8 +1187,13 @@ async fn repodata_set_at(
 }
 
 /// The document a `<sha256>-<document>` name asks for, or `None` when `file`
-/// is not such a name. `repomd.xml` lists the compressed indexes under these
-/// names, so a name always means the same bytes (#6975).
+/// is not such a name. Such a name always means the same bytes, where a fixed
+/// name means whatever the current revision holds (#6975).
+///
+/// `repomd.xml` still lists the fixed names: a replica of the previous
+/// release answers 404 for these, which would fail `dnf` during a rolling
+/// upgrade. [`repomd_document`] can list them once every release that an
+/// upgrade may start from serves them.
 fn checksum_named(file: &str) -> Option<&str> {
     let (checksum, document) = file.split_once('-')?;
     let is_sha256 = checksum.len() == 64
@@ -1203,10 +1208,20 @@ fn checksum_named(file: &str) -> Option<&str> {
     .then_some(document)
 }
 
-/// Whether `repomd_xml` lists `file`, a [`checksum_named`] document.
-fn repomd_lists(repomd_xml: &[u8], file: &str) -> bool {
+/// Whether `repomd_xml` describes `file`, a [`checksum_named`] document:
+/// its entry of that type has that checksum, under whichever name it lists.
+fn repomd_describes(repomd_xml: &[u8], file: &str) -> bool {
+    let Some((checksum, document)) = file.split_once('-') else {
+        return false;
+    };
+    let kind = document.trim_end_matches(".xml.gz");
     std::str::from_utf8(repomd_xml)
-        .is_ok_and(|xml| xml.contains(&format!("<location href=\"repodata/{file}\"/>")))
+        .ok()
+        .and_then(|xml| xml.split_once(&format!("<data type=\"{kind}\">")))
+        .and_then(|(_, rest)| rest.split_once("</data>"))
+        .is_some_and(|(entry, _)| {
+            entry.contains(&format!("<checksum type=\"sha256\">{checksum}</checksum>"))
+        })
 }
 
 fn rendered_document(rendered: &RenderedRepodata, document: &str) -> Option<Bytes> {
@@ -1241,7 +1256,7 @@ async fn root_checksum_named(
 }
 
 /// Serve `file`, a [`checksum_named`] `document`, from the revision whose
-/// `repomd.xml` lists it: the current one, or the one before it for a client
+/// `repomd.xml` describes it: the current one, or the one before for a client
 /// that read `repomd.xml` just before a rebuild (#6975). Any other checksum
 /// is a 404, never another revision's bytes.
 async fn checksum_named_document(
@@ -1254,7 +1269,7 @@ async fn checksum_named_document(
 ) -> Result<Response, Response> {
     match repodata_set_at(state, auth, repo, root).await? {
         RepodataSet::Stored(stored) => {
-            let current = repomd_lists(&stored.repomd_xml, file);
+            let current = repomd_describes(&stored.repomd_xml, file);
             let found = if current {
                 let size = stored.sizes.get(document).copied();
                 stream_stored_document(
@@ -1286,7 +1301,7 @@ async fn checksum_named_document(
             }
         }
         RepodataSet::Rendered(rendered) => {
-            if repomd_lists(&rendered.repomd_xml, file) {
+            if repomd_describes(&rendered.repomd_xml, file) {
                 return rendered_document(&rendered, document)
                     .map(|bytes| repodata_bytes_response(document, bytes))
                     .ok_or_else(metadata_not_found);
@@ -1302,14 +1317,14 @@ async fn checksum_named_document(
         .await;
     retained
         .iter()
-        .find(|rendered| repomd_lists(&rendered.repomd_xml, file))
+        .find(|rendered| repomd_describes(&rendered.repomd_xml, file))
         .and_then(|rendered| rendered_document(rendered, document))
         .map(|bytes| repodata_bytes_response(document, bytes))
         .ok_or_else(metadata_not_found)
 }
 
 /// `file` from the stored revision before the current one, when that
-/// revision's `repomd.xml` lists it.
+/// revision's `repomd.xml` describes it.
 async fn previous_stored_document(
     state: &SharedState,
     repo: &RepoInfo,
@@ -1326,7 +1341,7 @@ async fn previous_stored_document(
     };
     let storage = state.storage_for_repo_or_500(&location)?;
     match storage.get(&format!("{prefix}/repomd.xml")).await {
-        Ok(repomd_xml) if repomd_lists(&repomd_xml, file) => {}
+        Ok(repomd_xml) if repomd_describes(&repomd_xml, file) => {}
         Ok(_) | Err(crate::error::AppError::NotFound(_)) => return Ok(None),
         Err(e) => return Err(crate::api::handlers::storage_err_plain(&e)),
     }
@@ -2582,7 +2597,7 @@ fn repomd_document<W>(
 <repomd xmlns="http://linux.duke.edu/metadata/repo" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
   <revision>{timestamp}</revision>
   <data type="primary">
-    <location href="repodata/{primary_sha256}-primary.xml.gz"/>
+    <location href="repodata/primary.xml.gz"/>
     <checksum type="sha256">{primary_sha256}</checksum>
     <open-checksum type="sha256">{primary_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2590,7 +2605,7 @@ fn repomd_document<W>(
     <open-size>{primary_open_size}</open-size>
   </data>
   <data type="filelists">
-    <location href="repodata/{filelists_sha256}-filelists.xml.gz"/>
+    <location href="repodata/filelists.xml.gz"/>
     <checksum type="sha256">{filelists_sha256}</checksum>
     <open-checksum type="sha256">{filelists_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2598,7 +2613,7 @@ fn repomd_document<W>(
     <open-size>{filelists_open_size}</open-size>
   </data>
   <data type="other">
-    <location href="repodata/{other_sha256}-other.xml.gz"/>
+    <location href="repodata/other.xml.gz"/>
     <checksum type="sha256">{other_sha256}</checksum>
     <open-checksum type="sha256">{other_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2982,8 +2997,8 @@ async fn other_xml_gz(
 // repodata files. Upstream RPM repositories typically reference their
 // real metadata payloads via checksum-prefixed names listed inside
 // repomd.xml (e.g. `repodata/abc123...-primary.xml.gz`). When the
-// repository is Remote we proxy those paths verbatim. The ones generated
-// repodata lists are served by `root_checksum_named` before this (#6975);
+// repository is Remote we proxy those paths verbatim. The ones of generated
+// repodata are served by `root_checksum_named` before this (#6975);
 // any other name is a 404 there.
 // ---------------------------------------------------------------------------
 

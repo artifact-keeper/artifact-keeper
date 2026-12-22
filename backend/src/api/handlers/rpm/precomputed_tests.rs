@@ -370,17 +370,34 @@ async fn rebuild_requires_repository_write_permission_4544() {
     f.teardown().await;
 }
 
-/// The compressed documents `repomd` lists, as a client reads them.
+/// The checksum names of the documents `repomd` describes. It must list them
+/// under their fixed names, the only ones the previous release serves.
 fn listed(repomd: &[u8]) -> Vec<String> {
-    let files: Vec<String> = std::str::from_utf8(repomd)
-        .unwrap()
-        .split("<location href=\"repodata/")
-        .skip(1)
-        .map(|rest| rest.split('"').next().unwrap().to_string())
-        .filter(|file| file != "updateinfo.xml.gz")
-        .collect();
-    assert_eq!(files.len(), 3, "primary, filelists and other: {files:?}");
-    files
+    let xml = std::str::from_utf8(repomd).unwrap();
+    ["primary", "filelists", "other"]
+        .into_iter()
+        .map(|kind| {
+            let entry = xml
+                .split(&format!("<data type=\"{kind}\">"))
+                .nth(1)
+                .unwrap()
+                .split("</data>")
+                .next()
+                .unwrap();
+            assert!(
+                entry.contains(&format!("<location href=\"repodata/{kind}.xml.gz\"/>")),
+                "{entry}"
+            );
+            let checksum = entry
+                .split("<checksum type=\"sha256\">")
+                .nth(1)
+                .unwrap()
+                .split('<')
+                .next()
+                .unwrap();
+            format!("{checksum}-{kind}.xml.gz")
+        })
+        .collect()
 }
 
 async fn repodata(f: &tdh::Fixture, file: &str) -> (StatusCode, Bytes) {
@@ -393,7 +410,7 @@ async fn repodata(f: &tdh::Fixture, file: &str) -> (StatusCode, Bytes) {
     .await
 }
 
-/// Every document `repomd` lists is served, with the bytes its name and its
+/// Every document `repomd` describes is served by checksum, with the bytes its name and its
 /// checksum promise.
 async fn assert_consistent(f: &tdh::Fixture, repomd: &[u8], when: &str) {
     let xml = std::str::from_utf8(repomd).unwrap();
@@ -415,8 +432,8 @@ async fn assert_gone(f: &tdh::Fixture, repomd: &[u8]) {
     }
 }
 
-/// A client that read `repomd.xml` just before a rebuild gets the documents
-/// that `repomd.xml` describes, not the next revision's. Once the revision
+/// A client that read `repomd.xml` just before a rebuild and asks by checksum
+/// gets the documents it describes, not the next revision's. Once the revision
 /// is gone they are a 404, never other bytes (#6975).
 #[tokio::test]
 async fn a_rebuild_between_repomd_and_its_documents_is_consistent_6975() {

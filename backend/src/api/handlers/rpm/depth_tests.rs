@@ -693,7 +693,11 @@ async fn production_router_loopback_http_contract_4216() {
         .await
         .unwrap();
     assert_eq!(metadata.status(), StatusCode::OK);
-    assert!(metadata.text().await.unwrap().contains("-primary.xml.gz"));
+    assert!(metadata
+        .text()
+        .await
+        .unwrap()
+        .contains("repodata/primary.xml.gz"));
     // The repository is private: without credentials neither the per-root
     // metadata nor the package is served, and nothing can be written.
     for url in [
@@ -1083,10 +1087,10 @@ async fn rotation_dual_signs_repomd_and_serves_both_keys_1329() {
     f.teardown().await;
 }
 
-/// `repomd.xml` of a nested root lists documents that the root serves, and
-/// only that root: a checksum it does not list is a 404 (#6975).
+/// A nested root serves the documents its `repomd.xml` describes by checksum;
+/// any other checksum is a 404 (#6975).
 #[tokio::test]
-async fn roots_serve_the_checksum_names_their_repomd_lists_6975() {
+async fn roots_serve_the_documents_their_repomd_describes_by_checksum_6975() {
     let Some(f) = tdh::Fixture::setup("local", "rpm").await else {
         return;
     };
@@ -1098,7 +1102,7 @@ async fn roots_serve_the_checksum_names_their_repomd_lists_6975() {
     let checksum = sha256_hex(&primary);
     let name = format!("{checksum}-primary.xml.gz");
     let (_, repomd) = get(&f, &format!("{base}/a/repodata/repomd.xml")).await;
-    assert!(String::from_utf8_lossy(&repomd).contains(&format!("href=\"repodata/{name}\"")));
+    assert!(String::from_utf8_lossy(&repomd).contains(&checksum));
     let (status, named) = get(&f, &format!("{base}/a/repodata/{name}")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(named, primary);
