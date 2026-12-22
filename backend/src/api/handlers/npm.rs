@@ -6721,13 +6721,8 @@ fn extract_version_tarball(
 ) -> Result<NpmVersionToPublish, Response> {
     let tarball_filename = build_npm_tarball_filename(package_name, version);
 
-    let attachment_data = find_tarball_attachment(
-        package_name,
-        version,
-        sole_version,
-        attachments_obj,
-    )
-    .ok_or_else(|| {
+    let found = find_tarball_attachment(package_name, version, sole_version, attachments_obj);
+    let attachment_data = found.ok_or_else(|| {
         AppError::Validation(format!(
             "No tarball attachment found for version {}: expected '{}-{}.tgz' in '_attachments'",
             version, package_name, version
