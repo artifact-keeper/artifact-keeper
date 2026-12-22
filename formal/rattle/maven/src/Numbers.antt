@@ -1,0 +1,52 @@
+-- On dotted numbers, such as 1.2.3, Maven 3.9's order is transitive.
+
+from Prim.Native.Nat use ℕ
+from maven.Laws use both, ncmp-swap, reversed-andthen
+from maven.Order use Equal, Items, Less, Ordering, andthen, cmp, end, ncmp, null, num
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub nums : List ℕ → Items
+nums [] = end
+nums (n ∷ rest) = num n (nums rest)
+
+-- What `cmp x z` has to be, given `cmp x y` and `cmp y z`
+pub record Follows (p q r : Ordering) : Type 0 where
+  pub less-less : p ≡ Less → q ≡ Less → r ≡ Less
+  pub less-equal : p ≡ Less → q ≡ Equal → r ≡ Less
+  pub equal-less : p ≡ Equal → q ≡ Less → r ≡ Less
+  pub equal-equal : p ≡ Equal → q ≡ Equal → r ≡ Equal
+
+pub step : (x y z : ℕ) (p q r : Ordering)
+    → Follows p q r
+    → Follows (andthen (ncmp x y) p) (andthen (ncmp y z) q) (andthen (ncmp x z) r)
+step x y z p q r f = record {
+  less-less = grind (f.less-less, f.less-equal, f.equal-less);
+  less-equal = grind (f.less-equal, f.equal-equal);
+  equal-less = grind (f.equal-less, f.equal-equal);
+  equal-equal = grind (f.equal-equal);
+}
+
+cmp-end : (a : List ℕ) → cmp (nums a) end ≡ null (nums a)
+cmp-end [] = refl
+cmp-end (_ ∷ _) = refl
+
+-- A missing number counts as 0.
+right : (a : ℕ) (r : List ℕ) → cmp (nums (a ∷ r)) end ≡ andthen (ncmp a 0) (cmp (nums r) end)
+right a r = both refl (sym (cmp-end r))
+
+left : (b : ℕ) (s : List ℕ) → cmp end (nums (b ∷ s)) ≡ andthen (ncmp 0 b) (cmp end (nums s))
+left b s = reversed-andthen (ncmp b 0) (null (nums s)) ∙ both (sym (ncmp-swap 0 b)) refl
+
+pub cmp-follows : (a b c : List ℕ)
+    → Follows (cmp (nums a) (nums b)) (cmp (nums b) (nums c)) (cmp (nums a) (nums c))
+cmp-follows [] [] [] = record {
+  less-less = λ p _. p; less-equal = λ p _. p; equal-less = λ _ q. q; equal-equal = λ _ q. q;
+}
+cmp-follows [] [] (z ∷ c) = rw (left z c) (step 0 0 z _ _ _ (cmp-follows [] [] c))
+cmp-follows [] (y ∷ b) [] = rw (left y b, right y b) (step 0 y 0 _ _ _ (cmp-follows [] b []))
+cmp-follows [] (y ∷ b) (z ∷ c) = rw (left y b, left z c) (step 0 y z _ _ _ (cmp-follows [] b c))
+cmp-follows (x ∷ a) [] [] = rw (right x a) (step x 0 0 _ _ _ (cmp-follows a [] []))
+cmp-follows (x ∷ a) [] (z ∷ c) = rw (right x a, left z c) (step x 0 z _ _ _ (cmp-follows a [] c))
+cmp-follows (x ∷ a) (y ∷ b) [] = rw (right x a, right y b) (step x y 0 _ _ _ (cmp-follows a b []))
+cmp-follows (x ∷ a) (y ∷ b) (z ∷ c) = step x y z _ _ _ (cmp-follows a b c)
