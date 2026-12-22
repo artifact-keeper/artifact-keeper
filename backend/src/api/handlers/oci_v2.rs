@@ -8061,7 +8061,9 @@ async fn handle_head_blob(
             };
             match storage.exists(&b.storage_key).await {
                 Ok(true) => {
-                    if !caller_may_push(state, auth.as_ref(), &repo).await {
+                    if crate::services::download_decision_service::enabled()
+                        && !caller_may_push(state, auth.as_ref(), &repo).await
+                    {
                         crate::services::download_decision_service::note_oci_blob_download(
                             &repo.key,
                             &repo.image,
