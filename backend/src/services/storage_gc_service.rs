@@ -14305,8 +14305,12 @@ mod tests {
         };
         let keys = rig.seed_orphans(2).await;
 
+        // The probe observes every connection in this GC pool. Serialize
+        // deletes so the other key's reference check cannot be mistaken
+        // for a transaction held across this key's storage call.
         let result = rig
             .service()
+            .with_delete_concurrency(1)
             .run_gc_for_repository(rig.fx.repo_id, false)
             .await
             .expect("gc");
