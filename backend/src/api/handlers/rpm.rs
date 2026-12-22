@@ -3643,6 +3643,12 @@ async fn store_rpm(
             base_key
         };
         let location = repo.storage_location();
+        // #5188: a replacement is held in its publish transaction, never after.
+        let overwrite_hold_until = if replacing {
+            crate::services::quarantine_service::upload_hold_until(&state.db, repo.id).await
+        } else {
+            None
+        };
         proxy_helpers::put_artifact_bytes(state, repo, &storage_key, content.clone()).await?;
         let mut tx = proxy_helpers::begin_guarded_publish(
             state,
@@ -3652,7 +3658,7 @@ async fn store_rpm(
             &content,
         )
         .await?;
-        let retired = if replacing {
+        let mut retired = if replacing {
             crate::services::artifact_service::retire_overwritten_artifact(
                 &mut tx,
                 repo.id,
@@ -3688,12 +3694,20 @@ async fn store_rpm(
         write_rpm_metadata_in_tx(&mut tx, id, &rpm_metadata)
             .await
             .map_err(|e| proxy_helpers::internal_error("Database", e))?;
+        crate::services::artifact_service::settle_overwrite(
+            &mut tx,
+            retired.as_mut_slice(),
+            id,
+            overwrite_hold_until,
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
         tx.commit()
             .await
             .map_err(|e| proxy_helpers::internal_error("Database", e))?;
         crate::services::artifact_service::forget_retired_artifact(
             state.search_service.as_ref(),
-            retired.as_ref(),
+            retired.as_slice(),
         );
         // As `proxy_helpers::insert_artifact` does once its row commits.
         crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, id).await;

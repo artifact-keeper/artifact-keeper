@@ -41016,6 +41016,101 @@ mod tests {
         assert_eq!(second, StatusCode::CONFLICT);
     }
 
+    /// #5188, fail closed: on a mutable Generic repository with the upload
+    /// quarantine on, a download straight after an overwrite answers 409. The
+    /// replacement's hold is written in its publish transaction, so it is in
+    /// place the moment the new row commits; the old release does not carry
+    /// over, and the overwrite's audit event names the new artifact id.
+    #[tokio::test]
+    async fn generic_overwrite_on_quarantined_repo_is_held_at_once_5188() {
+        use crate::models::security::QuarantineStatus;
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        sqlx::query("UPDATE repositories SET immutability = 'mutable' WHERE id = $1")
+            .bind(f.repo_id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        tdh::enable_proxy_quarantine(&f.pool, f.repo_id, 60).await;
+        let app = f.router_with_auth(super::router().merge(super::download_router()));
+        let path = "builds/tool-1.0.bin";
+        let put = |body: &'static [u8]| {
+            tdh::send(
+                app.clone(),
+                tdh::put(
+                    format!("/{}/artifacts/{path}", f.repo_key),
+                    Bytes::from_static(body),
+                ),
+            )
+        };
+        let get = || {
+            tdh::send(
+                app.clone(),
+                tdh::get(format!("/{}/download/{path}", f.repo_key)),
+            )
+        };
+        let live = || async {
+            sqlx::query_as::<_, (Uuid, Option<String>)>(
+                "SELECT id, quarantine_status FROM artifacts \
+                 WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
+            )
+            .bind(f.repo_id)
+            .bind(path)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap()
+        };
+
+        let (created, b1) = put(b"build-1").await;
+        let (first_id, _) = live().await;
+        crate::services::quarantine_service::transition(
+            &f.pool,
+            first_id,
+            QuarantineStatus::Released,
+            None,
+        )
+        .await
+        .unwrap();
+        let (released, released_body) = get().await;
+        let (replaced, b2) = put(b"build-2").await;
+        let (held, _) = get().await;
+        let (second_id, second_status) = live().await;
+        let new_id: Option<String> = sqlx::query_scalar(
+            "SELECT details->>'artifact_id' FROM audit_log \
+             WHERE action = 'ARTIFACT_OVERWRITTEN' AND resource_id = $1",
+        )
+        .bind(first_id)
+        .fetch_optional(&f.pool)
+        .await
+        .unwrap();
+        crate::services::quarantine_service::invalidate_config_cache(f.repo_id);
+        f.teardown().await;
+
+        assert_eq!(
+            created,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&b1)
+        );
+        assert_eq!(released, StatusCode::OK);
+        assert_eq!(&released_body[..], b"build-1");
+        assert_eq!(
+            replaced,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&b2)
+        );
+        assert_eq!(
+            held,
+            StatusCode::CONFLICT,
+            "the replacement must not be served before its scan"
+        );
+        assert_ne!(second_id, first_id);
+        assert_eq!(second_status.as_deref(), Some("quarantined"));
+        assert_eq!(new_id, Some(second_id.to_string()));
+    }
+
     /// #5458: a generic upload (`PUT /{key}/artifacts/{path}`) by an owner
     /// of ANOTHER repository answers an existing private key exactly
     /// (status, headers, body) as it answers an unknown key, and stores

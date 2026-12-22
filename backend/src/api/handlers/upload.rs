@@ -1294,6 +1294,15 @@ async fn complete_session_commit(
     } else {
         None
     };
+    // #5188: a replacement on a mutable repository is held in the row's own
+    // transaction (`settle_overwrite` below), never after the commit.
+    let overwrite_hold_until =
+        if crate::services::artifact_service::overwrite_applies(&repo, &session.artifact_path) {
+            crate::services::quarantine_service::upload_hold_until(&state.db, session.repository_id)
+                .await
+        } else {
+            None
+        };
     // #4980: the transaction opens behind the storage GC commit guard, so the
     // object written or deduplicated above cannot be collected before this
     // row commits. Both refusals are retryable and release the lease: while a
@@ -1391,7 +1400,7 @@ async fn complete_session_commit(
     );
     let overwrite_active =
         crate::services::artifact_service::overwrite_applies(&repo, &session.artifact_path);
-    let mut retired = None;
+    let mut retired = Vec::new();
     let mut attempt = 0;
     let (inserted_artifact_id, replaced) = loop {
         attempt += 1;
@@ -1431,7 +1440,7 @@ async fn complete_session_commit(
         if overwrite_active {
             match retire_for_overwrite(&mut tx, &repo, &session, &storage_key).await {
                 Ok((r, identical_live)) => {
-                    retired = r.or(retired);
+                    retired.extend(r);
                     gate.replaces_current = identical_live;
                     gate.expect_absent = !identical_live;
                     gate.replaced_key = None;
@@ -1531,6 +1540,19 @@ async fn complete_session_commit(
             drop(tx);
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
+    }
+    // #5188: the overwrite's audit event and the replacement's upload hold,
+    // in the row's own transaction.
+    if let Err(e) = crate::services::artifact_service::settle_overwrite(
+        &mut tx,
+        &mut retired,
+        artifact_id,
+        overwrite_hold_until,
+    )
+    .await
+    {
+        drop(tx);
+        return Err(release_after_precommit_failure(&state.db, &session, e).await);
     }
     // #6525: a hosted conda package's hold and indexing time, decided with
     // the row, as on the conda upload route.
@@ -1701,7 +1723,7 @@ async fn complete_session_commit(
     }
     crate::services::artifact_service::forget_retired_artifact(
         state.search_service.as_ref(),
-        retired.as_ref(),
+        &retired,
     );
 
     // The upload-time quarantine hold every native upload route applies

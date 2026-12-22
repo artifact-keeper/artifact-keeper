@@ -719,7 +719,9 @@ impl From<StreamHandle> for StreamingFetchResult {
             content_encoding: handle.headers.content_encoding,
             commit_sha: handle.headers.commit_sha,
             stale_since: handle.headers.stale_since,
-            revalidate: false,
+            // #5188: an entry that revalidates on every read tells the
+            // client to do the same.
+            revalidate: handle.headers.revalidate,
         }
     }
 }
@@ -9925,7 +9927,10 @@ impl ProxyService {
                 commit_sha: metadata.upstream_commit_sha.clone(),
                 // Fresh by default; the stale-if-error caller sets this (#4581).
                 stale_since: None,
-                revalidate: false,
+                // #5188: the upstream asked for revalidation (a mutable
+                // repository's files), so a cache in front of this Remote
+                // must keep revalidating too.
+                revalidate: metadata.revalidate,
             })),
             Err(AppError::NotFound(_)) => {
                 tracing::debug!(
@@ -10120,6 +10125,8 @@ impl ProxyService {
             commit_sha: upstream.commit_sha.clone(),
             // A fresh upstream open is never a stale serve (#4581).
             stale_since: None,
+            // #5188: as recorded on the sidecar this fill writes.
+            revalidate: upstream.revalidate && honours_upstream_revalidation(&repo.format),
         };
 
         // #2928: the streaming write path had no byte bound of any kind — the
@@ -10486,6 +10493,7 @@ impl ProxyService {
                 // #4581: mark the stale serve so the response carries
                 // `Warning: 110` + `X-AK-Stale-Since`.
                 stale_since: Some(metadata.expires_at),
+                revalidate: metadata.revalidate,
             };
             return Ok(StreamHandle {
                 body,
@@ -10538,6 +10546,7 @@ impl ProxyService {
                     commit_sha: result.commit_sha,
                     // #4640: a kept copy carries no #4581 stale marker.
                     stale_since: None,
+                    revalidate: result.revalidate,
                 },
                 cache_published: None,
             })),
@@ -30735,6 +30744,86 @@ mod tests {
                 "{format:?} streaming={streaming} etag={with_etag}: no-cache with an ETag \
                  revalidates a PyPI file; without one, or on Maven, the entry stays cached"
             );
+        }
+    }
+
+    /// #5188: a Remote whose upstream asks for revalidation passes that on to
+    /// its own clients, on the fill and on every cache hit after it, so a
+    /// cache (another Remote, a CDN) in front of this one keeps revalidating
+    /// a mutable repository's files too. A Maven Remote does not honour the
+    /// directive, so it does not pass it on either.
+    #[tokio::test]
+    async fn test_revalidating_entry_keeps_no_cache_on_a_cache_hit_5188() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{any, header_exists};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        for (format, path) in [
+            (
+                RepositoryFormat::Pypi,
+                "packages/ab/demo-1.0.0-py3-none-any.whl",
+            ),
+            (
+                RepositoryFormat::Maven,
+                "com/example/app/1.0.0/app-1.0.0.jar",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            // The upstream's file is unchanged: a conditional read gets 304.
+            Mock::given(header_exists("if-none-match"))
+                .respond_with(
+                    ResponseTemplate::new(304)
+                        .insert_header("cache-control", "no-cache")
+                        .insert_header("etag", "\"v1\""),
+                )
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(any())
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("cache-control", "no-cache")
+                        .insert_header("etag", "\"v1\"")
+                        .set_body_bytes(&b"build-1"[..]),
+                )
+                .mount(&server)
+                .await;
+
+            let key = format!("hit5188-{format:?}").to_lowercase();
+            let tmp = std::env::temp_dir().join(format!("{key}-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).expect("tmp");
+            let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+            let repo = wiremock_remote_repo_fmt(
+                &key,
+                &server.uri(),
+                tmp.to_str().unwrap(),
+                format.clone(),
+            );
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let result = proxy
+                    .fetch_artifact_streaming(&repo, path)
+                    .await
+                    .expect("fetch");
+                let revalidate = result.revalidate;
+                let body = drain_stream(result.body).await;
+                // Let the tee commit the sidecar before the next read.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                seen.push((revalidate, body));
+            }
+            let _ = std::fs::remove_dir_all(&tmp);
+            let honoured = format == RepositoryFormat::Pypi;
+            for (i, (revalidate, body)) in seen.iter().enumerate() {
+                assert_eq!(body, b"build-1", "{format:?} read {i}");
+                assert_eq!(
+                    *revalidate, honoured,
+                    "{format:?} read {i} (0: the fill, 1: a cache hit): no-cache is passed on \
+                     exactly when the entry revalidates"
+                );
+            }
         }
     }
 

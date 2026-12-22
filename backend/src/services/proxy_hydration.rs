@@ -678,6 +678,11 @@ pub struct StreamHeaders {
     /// on a fresh upstream open. Carried to every follower so all clients see
     /// the same stale markers; see [`StreamingFetchResult::stale_since`].
     pub stale_since: Option<DateTime<Utc>>,
+    /// The entry must be revalidated on every read (#5188, the cache
+    /// sidecar's `revalidate`): every client gets `Cache-Control: no-cache`,
+    /// so a cache in front of this one revalidates too. See
+    /// [`StreamingFetchResult::revalidate`].
+    pub revalidate: bool,
 }
 
 /// One item on a per-key streaming broadcast channel.
@@ -1967,6 +1972,7 @@ mod tests {
             etag: None,
             last_modified: None,
             stale_since: None,
+            revalidate: false,
         }
     }
 
@@ -2293,6 +2299,7 @@ mod tests {
                     etag: None,
                     last_modified: None,
                     stale_since: None,
+                    revalidate: false,
                 },
                 cache_published: None,
             })

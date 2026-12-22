@@ -2158,6 +2158,12 @@ async fn store_apk(
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
 
     let size_bytes = content.len() as i64;
+    // #5188: a replacement is held in its publish transaction, never after.
+    let overwrite_hold_until = if replacing {
+        crate::services::quarantine_service::upload_hold_until(&state.db, repo.id).await
+    } else {
+        None
+    };
 
     // Insert artifact record
     let mut tx = super::proxy_helpers::begin_guarded_publish(
@@ -2168,7 +2174,7 @@ async fn store_apk(
         &content,
     )
     .await?;
-    let retired = if replacing {
+    let mut retired = if replacing {
         crate::services::artifact_service::retire_overwritten_artifact(
             &mut tx,
             repo.id,
@@ -2208,10 +2214,18 @@ async fn store_apk(
     .fetch_one(&mut *tx)
     .await
     .map_err(crate::api::handlers::db_err)?;
+    crate::services::artifact_service::settle_overwrite(
+        &mut tx,
+        retired.as_mut_slice(),
+        artifact_id,
+        overwrite_hold_until,
+    )
+    .await
+    .map_err(|e| e.into_response())?;
     tx.commit().await.map_err(crate::api::handlers::db_err)?;
     crate::services::artifact_service::forget_retired_artifact(
         state.search_service.as_ref(),
-        retired.as_ref(),
+        retired.as_slice(),
     );
 
     crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)

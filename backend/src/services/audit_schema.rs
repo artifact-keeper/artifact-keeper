@@ -460,10 +460,22 @@ mod tests {
             &serde_json::to_value(details::ArtifactOverwriteDetails {
                 repository_id: Uuid::new_v4(),
                 path: "pool/main/a/a_1.0_amd64.deb".into(),
+                artifact_id: Uuid::new_v4(),
                 retired_artifact_id: Uuid::new_v4(),
                 previous_digest: "sha256:aa".into(),
                 digest: "sha256:bb".into(),
                 previous_scan_verdict: Some("clean".into()),
+                previous_scan_results: vec![details::OverwrittenScanResult {
+                    scan_type: "dependency".into(),
+                    status: "completed".into(),
+                    findings_count: 3,
+                    critical_count: 0,
+                    high_count: 1,
+                    medium_count: 2,
+                    low_count: 0,
+                    info_count: 0,
+                    completed_at: Some(chrono::Utc::now()),
+                }],
             })
             .unwrap(),
         );

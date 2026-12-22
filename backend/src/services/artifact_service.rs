@@ -429,10 +429,24 @@ pub(crate) struct OverwriteReplacement<'a> {
 pub struct RetiredArtifact {
     pub id: Uuid,
     pub storage_key: String,
-    /// The `ARTIFACT_OVERWRITTEN` export record, streamed by
-    /// [`forget_retired_artifact`] once the publish has committed. `None`
-    /// when the retired row was not a live file being replaced.
+    /// The `ARTIFACT_OVERWRITTEN` event still to be written by
+    /// [`settle_overwrite`], once the replacement's artifact id is known.
+    /// `None` when the retired row was not a live file being replaced, or
+    /// once it has been written.
+    pending_audit: Option<PendingOverwriteAudit>,
+    /// The `ARTIFACT_OVERWRITTEN` export record written by
+    /// [`settle_overwrite`], streamed by [`forget_retired_artifact`] once the
+    /// publish has committed.
     pub audit: Option<crate::services::audit_export::AuditEventRecord>,
+}
+
+/// What [`retire_overwritten_artifact`] read off the retired row for its
+/// `ARTIFACT_OVERWRITTEN` event, before the row (and its scan results) went.
+#[derive(Debug, Clone)]
+struct PendingOverwriteAudit {
+    path: String,
+    uploaded_by: Option<Uuid>,
+    details: crate::services::audit_export::details::ArtifactOverwriteDetails,
 }
 
 /// Lock the row at `path` and report whether it is live with `checksum_sha256`
@@ -483,9 +497,11 @@ pub(crate) async fn live_row_has_checksum(
 /// that object is journalled for storage GC in the same transaction; the
 /// candidate sweep deletes it only if nothing references the key by then.
 ///
-/// Every retire records `ARTIFACT_OVERWRITTEN` in `tx` too, so the audit row
-/// commits or rolls back with the overwrite, and an audit write that fails
-/// fails the publish rather than leaving an unaudited replacement.
+/// The caller must call [`settle_overwrite`] in `tx` once the replacement row
+/// is written: it records `ARTIFACT_OVERWRITTEN` (with the replacement's new
+/// id) and applies the upload hold, so both commit or roll back with the
+/// overwrite, and an audit write that fails fails the publish rather than
+/// leaving an unaudited replacement.
 pub(crate) async fn retire_overwritten_artifact(
     tx: &mut sqlx::PgConnection,
     repository_id: Uuid,
@@ -521,6 +537,19 @@ pub(crate) async fn retire_overwritten_artifact(
         &[doomed_id],
     )
     .await?;
+    // The retired row's scan results cascade away with it: keep the latest of
+    // each scan type for the audit event.
+    let previous_scan_results =
+        sqlx::query_as::<_, crate::services::audit_export::details::OverwrittenScanResult>(
+            "SELECT DISTINCT ON (scan_type) scan_type, status, findings_count, critical_count, \
+                    high_count, medium_count, low_count, info_count, completed_at \
+               FROM scan_results WHERE artifact_id = $1 \
+              ORDER BY scan_type, created_at DESC, id",
+        )
+        .bind(doomed_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
     let retired = sqlx::query_as::<_, (Uuid, String, String, Option<String>, bool)>(
         "DELETE FROM artifacts WHERE id = $1 \
          RETURNING id, storage_key, checksum_sha256, quarantine_status, is_deleted",
@@ -536,20 +565,18 @@ pub(crate) async fn retire_overwritten_artifact(
     // A soft-deleted row is a tombstone, not a file being replaced: the
     // re-publish is not an overwrite, so it is not audited as one.
     let previous_sha256 = previous_sha256.trim().to_ascii_lowercase();
-    let audit =
+    let pending_audit =
         if was_deleted || previous_sha256 == replacement.checksum_sha256.to_ascii_lowercase() {
             None
         } else {
-            let mut entry = crate::services::audit_service::AuditEntry::new(
-                crate::services::audit_service::AuditAction::ArtifactOverwritten,
-                crate::services::audit_service::ResourceType::Artifact,
-            )
-            .resource(id)
-            .resource_name(path)
-            .details_typed(
-                crate::services::audit_export::details::ArtifactOverwriteDetails {
+            Some(PendingOverwriteAudit {
+                path: path.to_string(),
+                uploaded_by: replacement.uploaded_by,
+                details: crate::services::audit_export::details::ArtifactOverwriteDetails {
                     repository_id,
                     path: path.to_string(),
+                    // Set by `settle_overwrite` once the replacement row exists.
+                    artifact_id: Uuid::nil(),
                     retired_artifact_id: id,
                     previous_digest: format!("sha256:{previous_sha256}"),
                     digest: format!(
@@ -557,17 +584,9 @@ pub(crate) async fn retire_overwritten_artifact(
                         replacement.checksum_sha256.to_ascii_lowercase()
                     ),
                     previous_scan_verdict,
+                    previous_scan_results,
                 },
-            );
-            if let Some(actor) = replacement.uploaded_by {
-                entry = entry.user(actor);
-            }
-            crate::services::audit_service::insert_audit_row(&mut *tx, &entry)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-            Some(crate::services::audit_export::AuditEventRecord::from_entry(
-                &entry,
-            ))
+            })
         };
     if storage_key != new_storage_key {
         let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(location);
@@ -589,8 +608,56 @@ pub(crate) async fn retire_overwritten_artifact(
     Ok(Some(RetiredArtifact {
         id,
         storage_key,
-        audit,
+        pending_audit,
+        audit: None,
     }))
+}
+
+/// Finish a mutable-repository overwrite (#5188) in its publishing
+/// transaction `tx`, once the replacement row `artifact_id` is written: record
+/// `ARTIFACT_OVERWRITTEN` for every row [`retire_overwritten_artifact`]
+/// retired, with the replacement's id, and put the replacement under the
+/// upload hold `hold_until` (from `quarantine_service::upload_hold_until`,
+/// read before `tx` opened). Both commit with the overwrite: the new bytes are
+/// never committed downloadable on a repository that holds uploads, and a
+/// failed audit or hold write fails the publish. A no-op when nothing was
+/// retired.
+pub(crate) async fn settle_overwrite(
+    tx: &mut sqlx::PgConnection,
+    retired: &mut [RetiredArtifact],
+    artifact_id: Uuid,
+    hold_until: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<()> {
+    if retired.is_empty() {
+        return Ok(());
+    }
+    for r in retired.iter_mut() {
+        let Some(mut pending) = r.pending_audit.take() else {
+            continue;
+        };
+        pending.details.artifact_id = artifact_id;
+        let mut entry = crate::services::audit_service::AuditEntry::new(
+            crate::services::audit_service::AuditAction::ArtifactOverwritten,
+            crate::services::audit_service::ResourceType::Artifact,
+        )
+        .resource(r.id)
+        .resource_name(&pending.path)
+        .details_typed(pending.details);
+        if let Some(actor) = pending.uploaded_by {
+            entry = entry.user(actor);
+        }
+        crate::services::audit_service::insert_audit_row(&mut *tx, &entry)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        r.audit = Some(crate::services::audit_export::AuditEventRecord::from_entry(
+            &entry,
+        ));
+    }
+    if let Some(until) = hold_until {
+        crate::services::quarantine_service::apply_upload_hold_in_tx(tx, artifact_id, until)
+            .await?;
+    }
+    Ok(())
 }
 
 /// After a mutable-repository overwrite (#5188) commits: stream its
@@ -600,21 +667,27 @@ pub(crate) async fn retire_overwritten_artifact(
 /// is indexed under its own new id. Fire-and-forget; call only post-commit.
 pub(crate) fn forget_retired_artifact(
     search: Option<&Arc<OpenSearchService>>,
-    retired: Option<&RetiredArtifact>,
+    retired: &[RetiredArtifact],
 ) {
-    if let Some(record) = retired.and_then(|r| r.audit.as_ref()) {
-        crate::services::audit_export::emit_audit_event(record);
-    }
-    let (Some(search), Some(retired)) = (search, retired) else {
-        return;
-    };
-    let search = search.clone();
-    let id = retired.id.to_string();
-    tokio::spawn(async move {
-        if let Err(e) = search.remove_artifact(&id).await {
-            tracing::warn!(artifact_id = %id, error = %e, "Failed to remove overwritten artifact from search index");
+    for r in retired {
+        debug_assert!(
+            r.pending_audit.is_none(),
+            "an overwrite committed without settle_overwrite"
+        );
+        if let Some(record) = r.audit.as_ref() {
+            crate::services::audit_export::emit_audit_event(record);
         }
-    });
+        let Some(search) = search else {
+            continue;
+        };
+        let search = search.clone();
+        let id = r.id.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = search.remove_artifact(&id).await {
+                tracing::warn!(artifact_id = %id, error = %e, "Failed to remove overwritten artifact from search index");
+            }
+        });
+    }
 }
 
 /// The storage key a path-addressed format (Alpine, Pacman, flat RPM) writes a
@@ -2126,6 +2199,15 @@ impl ArtifactService {
             None
         };
 
+        // #5188: a replacement on a mutable repository is held in its own
+        // publish transaction (`settle_overwrite`), never after the commit,
+        // so its bytes are not downloadable before the upload hold lands.
+        let overwrite_hold_until = if overwrite_active {
+            crate::services::quarantine_service::upload_hold_until(&self.db, repository_id).await
+        } else {
+            None
+        };
+
         // Atomic quota admission (#2523). The authoritative quota check runs
         // here, in the same transaction as the artifact INSERT, holding a
         // transaction advisory lock keyed by repository id. This closes the
@@ -2169,7 +2251,7 @@ impl ArtifactService {
         // now exists and is locked by the refused upsert) and evaluates the
         // precondition against it.
         let mut attempt = 0;
-        let mut retired: Option<RetiredArtifact> = None;
+        let mut retired: Vec<RetiredArtifact> = Vec::new();
         let artifact = loop {
             attempt += 1;
             let mut expect_absent = false;
@@ -2216,7 +2298,7 @@ impl ArtifactService {
                 )
                 .await?
                 {
-                    retired = Some(r);
+                    retired.push(r);
                 }
                 let identical_live =
                     live_row_has_checksum(&mut tx, repository_id, path, checksum_sha256).await?;
@@ -2330,6 +2412,10 @@ impl ArtifactService {
             }
         };
 
+        // #5188: the overwrite's audit event and the replacement's upload
+        // hold, in the row's own transaction.
+        settle_overwrite(&mut tx, &mut retired, artifact.id, overwrite_hold_until).await?;
+
         // #6525: a hosted conda package's hold and indexing time, decided
         // with the row (the same bytes revived keep their indexing time).
         if let Some(hold_until) = conda_hold_until {
@@ -2390,7 +2476,7 @@ impl ArtifactService {
         tx.commit()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-        forget_retired_artifact(self.search_service.as_ref(), retired.as_ref());
+        forget_retired_artifact(self.search_service.as_ref(), &retired);
 
         // Apply quarantine hold if enabled for this repository. This is the
         // shared upload path (pypi/debian/incus/generic), which only ever
@@ -7823,6 +7909,134 @@ mod tests {
         assert_eq!(target.as_deref(), Some(path));
     }
 
+    /// #5188, fail closed: `settle_overwrite` puts the replacement under the
+    /// upload hold in the publish transaction, so the row is held the moment
+    /// it commits, with no post-commit step in between, and the overwrite's
+    /// audit event names the replacement's new id and the retired row's scan
+    /// results.
+    #[tokio::test]
+    async fn settle_overwrite_commits_the_replacement_held_5188() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _repo_key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (user_id, _username) = tdh::create_user(&pool).await;
+        let path = "builds/tool.bin";
+        let insert = |checksum: &'static str, key: &'static str| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, Uuid>(
+                    "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                                            checksum_sha256, content_type, storage_key, \
+                                            quarantine_status) \
+                     VALUES ($1, $2, 'tool', 1, $3, 'application/octet-stream', $4, 'released') \
+                     RETURNING id",
+                )
+                .bind(repo_id)
+                .bind(path)
+                .bind(checksum)
+                .bind(key)
+                .fetch_one(&pool)
+                .await
+                .expect("insert")
+            }
+        };
+        let old_id = insert("aa", "old-key").await;
+        sqlx::query(
+            "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                       findings_count, high_count, completed_at) \
+             VALUES ($1, $2, 'dependency', 'completed', 2, 2, NOW())",
+        )
+        .bind(old_id)
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("seed scan");
+
+        let until = chrono::Utc::now() + chrono::Duration::hours(1);
+        let mut tx = pool.begin().await.expect("begin");
+        let mut retired = retire_overwritten_artifact(
+            &mut tx,
+            repo_id,
+            &crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: dir.to_string_lossy().into_owned(),
+            },
+            path,
+            Some("bb"),
+            OverwriteReplacement {
+                storage_key: "new-key",
+                checksum_sha256: "bb",
+                uploaded_by: Some(user_id),
+            },
+        )
+        .await
+        .expect("retire");
+        let new_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                                    content_type, storage_key) \
+             VALUES ($1, $2, 'tool', 1, 'bb', 'application/octet-stream', 'new-key') \
+             RETURNING id",
+        )
+        .bind(repo_id)
+        .bind(path)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("insert replacement");
+        settle_overwrite(&mut tx, retired.as_mut_slice(), new_id, Some(until))
+            .await
+            .expect("settle");
+        tx.commit().await.expect("commit");
+
+        // Straight after the commit: the download gate refuses the new bytes.
+        let (status, held_until): (Option<String>, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as(
+                "SELECT quarantine_status, quarantine_until FROM artifacts WHERE id = $1",
+            )
+            .bind(new_id)
+            .fetch_one(&pool)
+            .await
+            .expect("replacement row");
+        let gate = crate::services::quarantine_service::check_download_allowed(
+            status.as_deref(),
+            held_until,
+            chrono::Utc::now(),
+        );
+        let details: serde_json::Value = sqlx::query_scalar(
+            "SELECT details FROM audit_log \
+             WHERE action = 'ARTIFACT_OVERWRITTEN' AND resource_id = $1",
+        )
+        .bind(old_id)
+        .fetch_one(&pool)
+        .await
+        .expect("one ARTIFACT_OVERWRITTEN row");
+
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(
+            matches!(gate, Err(AppError::Conflict(_))),
+            "the replacement must be held at commit: {gate:?}"
+        );
+        let retired = retired.expect("the old row was retired");
+        assert_eq!(retired.id, old_id);
+        assert!(
+            retired.audit.is_some(),
+            "the export record is ready to emit"
+        );
+        assert_eq!(details["artifact_id"], new_id.to_string());
+        assert_eq!(details["retired_artifact_id"], old_id.to_string());
+        assert_eq!(details["previous_scan_verdict"], "released");
+        let scans = details["previous_scan_results"]
+            .as_array()
+            .expect("scan results");
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0]["scan_type"], "dependency");
+        assert_eq!(scans[0]["status"], "completed");
+        assert_eq!(scans[0]["findings_count"], 2);
+        assert_eq!(scans[0]["high_count"], 2);
+    }
+
     /// #5188: the probe after the retire treats a live row with other bytes
     /// as a concurrent writer's (expect the path absent, retire it on the
     /// second pass), never as these bytes to refresh in place.
@@ -7985,6 +8199,16 @@ mod tests {
             format!("sha256:{}", second.checksum_sha256)
         );
         assert_eq!(details["previous_scan_verdict"], "clean");
+        assert_eq!(
+            details["artifact_id"],
+            second.id.to_string(),
+            "the event names the replacement's new id"
+        );
+        assert_eq!(
+            details["previous_scan_results"][0]["scan_type"], "dependency",
+            "the event keeps the retired row's scan result"
+        );
+        assert_eq!(details["previous_scan_results"][0]["status"], "completed");
         assert_eq!(
             second.checksum_sha256,
             ArtifactService::calculate_sha256(b"build-2")

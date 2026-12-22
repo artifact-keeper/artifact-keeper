@@ -670,15 +670,20 @@ fn check_upload_filename(filename: &str, info: &PkgInfo) -> Result<(), Response>
 /// invisible to pacman yet block re-upload with a 409).
 ///
 /// `replace` (#5188): the repository's storage location when this publish
-/// replaces a live row on a mutable repository. That row is retired in the
-/// same transaction, so a failed publish leaves it in place.
+/// replaces a live row on a mutable repository, with the upload hold the
+/// replacement is put under. That row is retired, and the hold applied, in
+/// the same transaction, so a failed publish leaves the old row in place and
+/// the new bytes are never committed unheld.
 async fn insert_package_rows(
     db: &PgPool,
     mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
     artifact: proxy_helpers::NewArtifact<'_>,
     metadata: &PacmanMetadata,
     files: Option<&[String]>,
-    replace: Option<&crate::storage::StorageLocation>,
+    replace: Option<(
+        &crate::storage::StorageLocation,
+        Option<chrono::DateTime<chrono::Utc>>,
+    )>,
 ) -> Result<
     (
         uuid::Uuid,
@@ -693,8 +698,8 @@ async fn insert_package_rows(
             super::internal_err_message("Failed to encode package metadata", &e),
         )
     })?;
-    let retired = match replace {
-        Some(location) => crate::services::artifact_service::retire_overwritten_artifact(
+    let mut retired = match replace {
+        Some((location, _)) => crate::services::artifact_service::retire_overwritten_artifact(
             &mut tx,
             repository_id,
             location,
@@ -727,6 +732,14 @@ async fn insert_package_rows(
             .await
             .map_err(super::db_err)?;
     }
+    crate::services::artifact_service::settle_overwrite(
+        &mut tx,
+        retired.as_mut_slice(),
+        artifact_id,
+        replace.and_then(|(_, hold_until)| hold_until),
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
     tx.commit().await.map_err(super::db_err)?;
 
     let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
@@ -791,6 +804,12 @@ async fn store_package(
         key => key,
     };
     let location = repo.storage_location();
+    // #5188: a replacement is held in its publish transaction, never after.
+    let overwrite_hold_until = if replacing {
+        crate::services::quarantine_service::upload_hold_until(&state.db, repo.id).await
+    } else {
+        None
+    };
     proxy_helpers::put_artifact_bytes(state, repo, &key, body.clone()).await?;
     let tx = proxy_helpers::begin_guarded_publish(state, repo, &artifact_path, &key, &body).await?;
 
@@ -817,12 +836,12 @@ async fn store_package(
         },
         &metadata,
         contents.files.as_deref(),
-        replacing.then_some(&location),
+        replacing.then_some((&location, overwrite_hold_until)),
     )
     .await?;
     crate::services::artifact_service::forget_retired_artifact(
         state.search_service.as_ref(),
-        retired.as_ref(),
+        retired.as_slice(),
     );
     crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
         .await;
