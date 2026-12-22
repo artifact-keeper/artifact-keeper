@@ -612,6 +612,9 @@ pub const CONCURRENT_INDEX_MIGRATIONS: &[(i64, &str)] = &[
     (478, "idx_proxy_cache_placeholders"),
     (484, "idx_scan_results_source_scan_id"),
     (485, "idx_cve_history_scan_result_id"),
+    (513, "idx_mbr_repo_blob_mf"),
+    (514, "idx_mbr_repo_manifest"),
+    (515, "idx_oci_tags_repo_manifest"),
 ];
 
 /// The index names from `table` whose migration version is not in
@@ -2006,6 +2009,49 @@ mod tests {
             .fetch_optional(pool)
             .await
             .expect("pg_index")
+    }
+
+    /// #7346: the repository-scoped OCI lookups have an index that leads with
+    /// `repository_id`, on the key columns those queries filter and sort by.
+    #[tokio::test]
+    async fn oci_edge_tables_have_repository_leading_indexes_7346() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        for (name, table, columns) in [
+            (
+                "idx_mbr_repo_blob_mf",
+                "manifest_blob_refs",
+                "repository_id,blob_digest,manifest_digest",
+            ),
+            (
+                "idx_mbr_repo_manifest",
+                "manifest_blob_refs",
+                "repository_id,manifest_digest",
+            ),
+            (
+                "idx_oci_tags_repo_manifest",
+                "oci_tags",
+                "repository_id,manifest_digest",
+            ),
+        ] {
+            let index: Option<(String, String, bool)> = sqlx::query_as(
+                "SELECT i.indrelid::regclass::text, \
+                        (SELECT string_agg(a.attname::text, ',' ORDER BY a.attnum) \
+                         FROM pg_attribute a WHERE a.attrelid = i.indexrelid), \
+                        i.indisvalid \
+                 FROM pg_index i WHERE i.indexrelid = to_regclass($1)",
+            )
+            .bind(name)
+            .fetch_optional(&pool)
+            .await
+            .expect("index lookup");
+            assert_eq!(
+                index,
+                Some((table.to_string(), columns.to_string(), true)),
+                "{name}"
+            );
+        }
     }
 
     async fn mark_index_invalid(pool: &PgPool, name: &str) {
