@@ -47160,6 +47160,96 @@ mod proxy_scan_block_tests {
         );
     }
 
+    /// #7246: one image pulled through a Remote under two names counts each
+    /// name's own pulls. A serve records the digest, so a digest match alone
+    /// gave each name the pulls of both.
+    #[tokio::test]
+    async fn remote_image_under_two_names_counts_its_own_pulls_7246() {
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let config = unique_fixture_bytes("cfg-7246");
+        let layer = unique_fixture_bytes("layer-7246");
+        let (manifest, _, _) = image_manifest(&config, &layer);
+
+        let upstream = wiremock::MockServer::start().await;
+        for image in ["dl-7246/a", "dl-7246/b"] {
+            mount_upstream_manifest(&upstream, image, "1", &manifest, IMAGE_MANIFEST_MT, None)
+                .await;
+        }
+        wire_public_remote(&fx, &upstream).await;
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+
+        let mut statuses = Vec::new();
+        for image in ["dl-7246/a", "dl-7246/a", "dl-7246/a", "dl-7246/b"] {
+            let req = Request::builder()
+                .uri(format!("/{}/{image}/manifests/1", fx.repo_key))
+                .header(AUTHORIZATION, format!("Bearer {ANONYMOUS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = tdh::router_anon(router(None), state.clone())
+                .oneshot(req)
+                .await
+                .expect("oneshot");
+            statuses.push(resp.status());
+        }
+        let mut recorded = 0i64;
+        for _ in 0..100 {
+            recorded = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM proxy_download_statistics WHERE repository_id = $1",
+            )
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("count proxy downloads");
+            if recorded >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let app = tdh::router_with_auth(
+            crate::api::handlers::packages::router(),
+            state.clone(),
+            tdh::admin_auth(fx.user_id, "admin-7246"),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!("/?repository_key={}&search=dl-7246", fx.repo_key)),
+        )
+        .await;
+        fx.teardown().await;
+
+        assert!(
+            statuses.iter().all(|s| *s == StatusCode::OK),
+            "{statuses:?}"
+        );
+        assert_eq!(recorded, 4, "four pulls recorded");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("packages json");
+        let listed: std::collections::BTreeMap<String, Option<i64>> = json["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|p| {
+                (
+                    p["name"].as_str().unwrap().to_string(),
+                    p["download_count"].as_i64(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("dl-7246/a".to_string(), Some(3)),
+                ("dl-7246/b".to_string(), Some(1))
+            ]
+            .into(),
+            "each name counts its own pulls only"
+        );
+    }
+
     /// #3441, the noise control: a multi-manifest format must not turn one
     /// `docker pull` into a pile of catalog rows. `docker pull image:tag`
     /// fetches the index by TAG and then each architecture's child manifest BY
