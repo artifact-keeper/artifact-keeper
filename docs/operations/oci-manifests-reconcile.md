@@ -72,12 +72,14 @@ Each pass, under a cluster-wide advisory lock (one replica at a time):
 1. **Adds** a row for every manifest that is tagged, is a locally stored child
    of an index, or is proven by its own edge rows (an image manifest's
    `manifest_blob_refs` or an index's `oci_manifest_refs` parent rows, written
-   at push time and kept across a tag overwrite), and has no row. Not for a
-   manifest with no live manifest-shaped `artifacts` row: either every row is
-   in the trash, or the edge rows outlived the artifact row (a purge left
-   them behind and the body is gone from storage). The body is read from
-   storage and its digest verified first, exactly as the startup backfill
-   does.
+   at push time and kept across a tag overwrite), and has no row. For a
+   sha256 digest, the edge-only arm also requires a live `artifacts` row in
+   the same repository with the matching checksum, regardless of its path.
+   This check excludes stale edges with no matching live row, including
+   edges left by a purge whose body is gone from storage. It applies both
+   when selecting candidates and when re-checking before insertion. The body
+   is read from storage and its digest verified first, exactly as the startup
+   backfill does.
 2. **Removes** a row when the manifest is no longer addressable:
    - no tag points at it;
    - no index edge names it as a child while that index is tagged, has a live
@@ -100,6 +102,13 @@ Removing a row deletes no storage object itself: storage GC reclaims the bytes
 on its next run once nothing records the manifest.
 
 ## Rolling upgrade from 1.11
+
+**Upgrade note:** Migration 268 (`oci_manifests`) shipped in 1.11.0. If a
+tag was overwritten before migration 268, its old digest may still have edge
+rows and a stored manifest body but no live artifact row with that checksum.
+Such an edge-only digest is no longer a backfill candidate. Direct upgrades
+from 1.10 or earlier to this release are not supported; upgrade through 1.12
+first so that its backfill can record those manifests.
 
 A 1.11 replica still derives existence from tags: it serves a digest that a
 tag of the image points at, or that the repository's edge rows prove it

@@ -843,15 +843,16 @@ const REPOSITORIES_SQL: &str = r#"
 /// 3. manifests this repository recorded edges FOR: an image manifest's
 ///    `manifest_blob_refs` rows or an index's `oci_manifest_refs` parent rows,
 ///    written per repository at push time and kept across a tag overwrite.
-///    They are the proof the #1681 content-addressable fallback accepts, so
-///    a manifest whose tag moved before migration 268 is still pullable by
-///    digest on a 1.11 replica and needs its row before the readers move to
-///    this table. Not when the digest has no live `artifacts` row: every
-///    manifest-shaped row is in the trash (a delete or a lifecycle expiry;
-///    the readers treat that as deleted, #4525), or the edges outlived the
-///    artifact row (a purge left stale `manifest_blob_refs` rows behind with
-///    no body in storage). Without the second case those rows stay
-///    candidates forever and every pass re-reads a missing body. This is
+///    They are the proof the #1681 content-addressable fallback accepts.
+///    For a sha256 digest, this arm also requires a live `artifacts` row
+///    with the matching checksum in the same repository (any path). This
+///    excludes edges left behind by a delete, lifecycle expiry or purge
+///    when no such row remains. Otherwise stale edges can stay candidates
+///    forever and every pass re-reads a missing body. A tag overwritten
+///    before migration 268 can also leave only edges, even if its old body
+///    still exists; that digest is no longer a candidate through this arm.
+///    Migration 268 shipped in 1.11.0; upgrades from 1.10 or earlier must
+///    go through 1.12 before upgrading to this release. This is
 ///    stricter than arm 4 of [`ROW_IS_STALE_SQL`], which keeps a row while
 ///    its edge rows exist; the remove half is unchanged.
 ///
@@ -938,9 +939,10 @@ const STILL_LOCAL_CHILD_SQL: &str = r#"
 /// Insert-time re-check of arm 3: the repository still holds its proof of the
 /// push. `FOR KEY SHARE` conflicts with the delete unwind's `DELETE` of the
 /// edge rows, so a delete either commits first or waits for the insert and
-/// then removes the row itself. The no-live-artifact exception is re-checked
-/// without a lock: a lifecycle expiry racing the insert leaves a row the
-/// reconcile removes on its next pass.
+/// then removes the row itself. For a sha256 digest, the requirement for a
+/// live artifact row with the matching checksum in the same repository is
+/// re-checked without a lock: a lifecycle expiry racing the insert leaves
+/// a row the reconcile removes on its next pass.
 const STILL_EVIDENCED_SQL: &str = r#"
     SELECT 1 AS present
     FROM (
