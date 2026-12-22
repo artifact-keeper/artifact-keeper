@@ -108,6 +108,7 @@ pub mod oidc_service;
 pub mod open_findings;
 pub mod openscap_scanner;
 pub mod opensearch_service;
+pub mod os_package_metadata;
 pub mod package_analysis_service;
 pub mod package_service;
 pub mod password_expiry_service;
