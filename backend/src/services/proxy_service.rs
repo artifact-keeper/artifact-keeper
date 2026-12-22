@@ -1926,6 +1926,9 @@ pub(crate) enum SampledSecurityWarn {
     /// The Remote's credentials were withheld from a URL on another origin
     /// than its configured upstream (GHSA-24rf-2gv2-j47c).
     OffOriginCredentialsWithheld,
+    /// A streamed fill did not match its digest and was not cached (#7320).
+    /// It is fetched again on every request, so it would repeat per pull.
+    ChecksumMismatch,
 }
 
 type SecurityWarnState = HashMap<(SampledSecurityWarn, Uuid), (Instant, u64)>;
@@ -4648,21 +4651,29 @@ impl CachePersister {
                                          not caching it"
                                     );
                                 } else {
-                                    tracing::warn!(
-                                        target: "security",
-                                        repository = %template.repo_key,
-                                        cache_key = %cache_key_for_writer,
-                                        path = %template.path,
-                                        expected = %expected.as_hex(),
-                                        observed = %observed_hex.unwrap_or_default(),
-                                        "streamed body checksum does not match the requested digest; \
-                                         not caching (no metadata sidecar) so the cache entry cannot \
-                                         be poisoned"
-                                    );
                                     // #7320: the mismatch an operator can alert on.
                                     crate::services::metrics_service::record_proxy_cache_checksum_mismatch(
                                         &template.repo_key,
                                     );
+                                    // Fetched again on every request, so the
+                                    // log line is sampled per Remote.
+                                    if let Some(suppressed) = security_warn_admitted(
+                                        SampledSecurityWarn::ChecksumMismatch,
+                                        Some(template.repository_id),
+                                    ) {
+                                        tracing::warn!(
+                                            target: "security",
+                                            repository = %template.repo_key,
+                                            cache_key = %cache_key_for_writer,
+                                            path = %template.path,
+                                            expected = %expected.as_hex(),
+                                            observed = %observed_hex.unwrap_or_default(),
+                                            suppressed,
+                                            "streamed body checksum does not match the requested digest; \
+                                             not caching (no metadata sidecar) so the cache entry cannot \
+                                             be poisoned"
+                                        );
+                                    }
                                 }
                                 discard_staging(&storage_clone, &staging_key).await;
                                 return;
@@ -20429,9 +20440,19 @@ mod tests {
     /// Drain one tee of `body` gated on `expected`, and say whether it
     /// published onto the live key.
     async fn tee_commits(expected: ExpectedCommitDigest, body: &'static [u8]) -> bool {
+        tee_commits_for(Uuid::nil(), expected, body).await
+    }
+
+    /// [`tee_commits`] for the Remote `repository_id`.
+    async fn tee_commits_for(
+        repository_id: Uuid,
+        expected: ExpectedCommitDigest,
+        body: &'static [u8],
+    ) -> bool {
         let backend = TeeRecordingBackend::ok();
         let storage = Arc::new(RealStorageService::new(backend.clone()));
         let mut gated = template();
+        gated.repository_id = repository_id;
         gated.expected_checksum = Some(expected);
         let mut client = CachePersister::new(test_catalog_pool(), storage).tee_stream(
             upstream_chunks(vec![body]),
@@ -20533,6 +20554,46 @@ mod tests {
             })
             .collect();
         assert_eq!(counted, vec![("test-repo".to_string(), 1)]);
+    }
+
+    /// #7320: a mismatching member is fetched again on every request, so its
+    /// `security` WARN is sampled per Remote while every mismatch is counted.
+    #[tokio::test]
+    async fn test_tee_digest_mismatch_warn_is_sampled_per_remote_7320() {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let logs = crate::api::handlers::test_db_helpers::LogCapture::default();
+        let _logs = logs.install(tracing::Level::WARN);
+
+        let wrong = || {
+            ExpectedCommitDigest::Resolved(CacheCommitDigest::Sha1Hex(hex::encode(
+                sha1::Sha1::digest(b"other"),
+            )))
+        };
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        for repo in [first, first, first, second] {
+            assert!(!tee_commits_for(repo, wrong(), b"body").await);
+        }
+
+        let warned = logs
+            .text()
+            .matches("streamed body checksum does not match")
+            .count();
+        assert_eq!(warned, 2, "one WARN per Remote, got:\n{}", logs.text());
+        let counted: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "ak_proxy_cache_checksum_mismatch_total")
+            .map(|(.., value)| match value {
+                DebugValue::Counter(n) => n,
+                other => panic!("expected a counter, got {other:?}"),
+            })
+            .sum();
+        assert_eq!(counted, 4, "every mismatch is counted");
     }
 
     /// GHSA-qxv7-p3mq-88fv: a body whose tee-computed SHA-512 MATCHES the
