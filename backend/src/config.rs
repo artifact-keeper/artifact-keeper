@@ -1036,9 +1036,22 @@ impl Default for DownloadDecisionConfig {
 }
 
 impl DownloadDecisionConfig {
+    fn from_env() -> Result<Self> {
+        let secret = secret_or_env("AK_DOWNLOAD_DECISION_SECRET").map_err(AppError::Config)?;
+        Self::from_values(|key| {
+            if key == "AK_DOWNLOAD_DECISION_SECRET" {
+                secret.clone()
+            } else {
+                env::var(key).ok()
+            }
+        })
+    }
+
     /// Parse through a supplied environment reader so validation is testable
     /// without changing the process environment.
     pub fn from_values(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let read = get;
+        let get = |key: &str| read(key).filter(|value| !value.trim().is_empty());
         let url = get("AK_DOWNLOAD_DECISION_URL")
             .filter(|v| !v.trim().is_empty())
             .map(|v| {
@@ -2702,7 +2715,7 @@ impl Config {
                 .as_deref(),
         );
         let config = Self {
-            download_decision: DownloadDecisionConfig::from_values(|key| env::var(key).ok())?,
+            download_decision: DownloadDecisionConfig::from_env()?,
             database_url: secret_or_env("DATABASE_URL")
                 .map_err(AppError::Config)?
                 .ok_or_else(|| AppError::Config("DATABASE_URL not set".into()))?,
@@ -4376,6 +4389,46 @@ mod tests {
         std::io::Write::write_all(&mut file.as_file(), contents.as_bytes())
             .expect("write secret file");
         f(file.path().to_str().expect("utf-8 temp path"));
+    }
+
+    #[test]
+    fn download_decision_secret_file_and_blank_environment() {
+        for name in [
+            "URL",
+            "TIMEOUT_MS",
+            "CACHE_TTL_SECONDS",
+            "FAILURE_MODE",
+            "SECRET",
+            "REPOSITORIES",
+        ] {
+            env::set_var(format!("AK_DOWNLOAD_DECISION_{name}"), "  ");
+        }
+        env::remove_var("AK_DOWNLOAD_DECISION_SECRET_FILE");
+        let settings = DownloadDecisionConfig::from_env().unwrap();
+        assert!(settings.url.is_none());
+        assert!(settings.secret.is_none());
+        assert_eq!(settings.timeout_ms, 2000);
+        assert_eq!(settings.cache_ttl_seconds, 60);
+        assert_eq!(settings.failure_mode, DownloadDecisionFailureMode::Closed);
+        assert!(settings.repositories.is_empty());
+        with_secret_file("from-file\n", |path| {
+            env::set_var("AK_DOWNLOAD_DECISION_SECRET_FILE", path);
+            assert_eq!(
+                DownloadDecisionConfig::from_env()
+                    .unwrap()
+                    .secret
+                    .as_deref(),
+                Some("from-file")
+            );
+            env::set_var("AK_DOWNLOAD_DECISION_SECRET", "from-env");
+            assert_eq!(
+                DownloadDecisionConfig::from_env()
+                    .unwrap()
+                    .secret
+                    .as_deref(),
+                Some("from-env")
+            );
+        });
     }
 
     #[test]
