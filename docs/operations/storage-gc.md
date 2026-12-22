@@ -162,12 +162,34 @@ transaction and keep their own cap of 1,000 rows each per pass.
 | `ak_storage_gc_budget_stops_total` | counter | `budget` | Passes that stopped on a budget (`keys`, `bytes`, `time`). |
 | `ak_storage_gc_journal_rows` | gauge | | `oci_gc_candidates` rows waiting for a sweep, including failed deletes waiting to be retried. |
 | `ak_storage_gc_journal_oldest_age_seconds` | gauge | | Age of the oldest of those rows. |
+| `ak_storage_gc_upload_cleanup_rows` | gauge | | Eligible rows in `oci_upload_cleanup_keys`, including temporarily claimed rows and work beyond the 1,000-row limit per sweep. |
+| `ak_storage_gc_upload_cleanup_oldest_age_seconds` | gauge | | Seconds since the oldest eligible row was created, including the waiting period. |
 
-`sweep` is one of `orphan_keys`, `blobs`, `oci_candidates`, `maven_flat`,
-`abandoned_uploads`. A journal backlog that keeps growing while
-`ak_storage_gc_delete_failures_total` rises points at the storage backend; one
-that grows while failures stay flat means a budget is too small for the
-deletion rate.
+The journal gauges refresh at the end of each scheduled (`GC_SCHEDULE`) or
+manual storage GC pass, including dry runs and repository-scoped passes.
+They cover the whole database. Scraping `/metrics` reads the last sample.
+Use the replica that most recently refreshed the gauges. Summing them across
+replicas counts the same work multiple times. A failed upload cleanup query
+logs a warning and leaves both previous values in place, so they can be stale.
+
+A completed write becomes eligible 24 hours after completion. An incomplete
+write becomes eligible 24 hours after row creation, provided its upload
+session no longer exists. In both cases a session using the temporary key,
+an upload part or a committed blob still using the key protects it.
+Both upload gauges read zero when nothing is due. A row created 48 hours ago
+and completed 25 hours ago contributes an age of 48 hours, even though it has
+only been eligible for one hour.
+
+The `sweep` values include `orphan_keys`, `blobs`, `oci_candidates`, `maven_flat`,
+`abandoned_uploads` and `trash_purge`. The failure counter also uses
+`sweep="upload_cleanup_keys"` for each failed storage delete in either upload
+sweep. A failed blob delete first increments `blobs`. Each failed retry from
+the upload journal increments `upload_cleanup_keys`. Missing objects count as
+success. You can sum failure rates across replicas.
+
+If the backlog and failure rate rise together, check storage permissions and
+availability. If the backlog grows without failures, compare incoming work
+with the sweep limits and GC frequency.
 
 ## Rolling upgrades
 
