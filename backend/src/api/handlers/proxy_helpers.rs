@@ -4904,9 +4904,11 @@ where
     let members =
         try_authorize_virtual_members_or_challenge(db, auth, virtual_repo_id, members).await?;
     if had_members && members.is_empty() {
-        // Do NOT fall through to a DIFFERENT message: that would distinguish
-        // "this virtual is empty" from "this virtual has members you may not
-        // see", an existence oracle over private repositories. Both arms now
+        // Reached only by a signed-in caller, anonymous got the challenge
+        // above (#6494). Do NOT fall through to a DIFFERENT message: that
+        // would distinguish "this virtual is empty" from "this virtual has
+        // members you may not see", an existence oracle over private
+        // repositories. Both arms now
         // answer `no_accessible_members_response`, which is what makes that
         // property hold — this arm used to say "Artifact not found in any
         // member repository" while the empty arm below said "Virtual repository
@@ -7558,10 +7560,11 @@ pub async fn try_authorize_virtual_members(
 /// Record, in the SERVER LOG only, that caller authorization removed members
 /// from a virtual walk — the operator-facing half of #3452.
 ///
-/// Every caller collapses a fully-filtered member set into the same not-found
-/// the genuinely-empty set produces, deliberately, so the response is not an
-/// existence oracle over private repositories (see
-/// [`NO_ACCESSIBLE_MEMBERS_MSG`]). The cost of that collapse was that an
+/// For a signed-in caller every walk collapses a fully-filtered member set into
+/// the same not-found the genuinely-empty set produces, deliberately, so the
+/// response is not an existence oracle over private repositories (see
+/// [`NO_ACCESSIBLE_MEMBERS_MSG`]). An anonymous caller gets the 401 of
+/// [`try_authorize_virtual_members_or_challenge`] instead (#6494). The cost of that collapse was that an
 /// operator had no way to tell the two apart EITHER: one reporter re-checked
 /// the members through the admin API, found them configured exactly as
 /// expected, and filed a member-resolution bug against a working resolver.
@@ -7669,12 +7672,18 @@ pub async fn try_authorize_virtual_members_or_challenge(
 /// The ONE 404 body every virtual-repository member walk answers with when it
 /// resolves to zero usable members (#3452).
 ///
-/// Two conditions reach this, and they MUST stay indistinguishable on the wire:
+/// Two conditions reach this, and for a signed-in caller they MUST stay
+/// indistinguishable on the wire:
 ///
 /// 1. the virtual genuinely has no `virtual_repo_members` rows; and
 /// 2. it has members, but [`try_authorize_virtual_members`] dropped every one
 ///    of them — the caller holds no read grant on any member, or a
 ///    repository-scoped token's ceiling does not carry them.
+///
+/// An anonymous caller on a path that uses
+/// [`try_authorize_virtual_members_or_challenge`] gets the 401 challenge for
+/// (2) instead (#6494), so for anonymous the pair is distinguishable there by
+/// design.
 ///
 /// Emitting different bodies for (1) and (2) is an existence oracle over
 /// private repositories: it tells an unprivileged caller "this virtual
