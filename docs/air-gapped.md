@@ -154,7 +154,7 @@ registry you already have inside the enclave.
 
 | Service | Image in `docker-compose.yml` |
 | --- | --- |
-| `backend` | `ghcr.io/artifact-keeper/artifact-keeper-backend` |
+| `backend` | `ghcr.io/artifact-keeper/artifact-keeper-backend`, the `<version>-scanner` tag from 1.14.0 |
 | `web` | `ghcr.io/artifact-keeper/artifact-keeper-web` |
 | `openscap` | `ghcr.io/artifact-keeper/artifact-keeper-openscap` |
 | `trivy` | `ghcr.io/aquasecurity/trivy:0.76.0` |
@@ -168,6 +168,10 @@ registry you already have inside the enclave.
 The Artifact Keeper images are also published on Docker Hub as
 `docker.io/artifactkeeper/{backend,web,openscap}`.
 
+From 1.14.0 the plain backend tag has no grype, the `<version>-scanner` tag
+carries grype and its database. A backend that scans in process, like the
+single compose backend, needs the `-scanner` tag, so mirror and pin that one.
+
 **Through another registry.** An OCI Remote repository of `https://ghcr.io`
 and one of `https://registry-1.docker.io`, on a connected Artifact Keeper or
 any other registry, can serve these images to the disconnected host. Rewrite
@@ -179,6 +183,7 @@ enclave runs exactly what you tested and a re-pull cannot change it:
 
 ```yaml
 backend:
+  # the digest of <version>-scanner, the variant with grype
   image: registry.example.com/ghcr-remote/artifact-keeper/artifact-keeper-backend@sha256:<digest>
 ```
 
@@ -385,9 +390,10 @@ Each scanner matches against a vulnerability database. Offline, nothing
 updates it, so plan how each one gets a fresh copy and accept that findings
 are only as current as the last refresh.
 
-### grype (in the backend image)
+### grype (in the backend `-scanner` image)
 
-The backend image ships grype with its database baked in at build time. The
+The backend `-scanner` image (from 1.14.0, the plain backend image before)
+ships grype with its database baked in at build time. The
 image sets `GRYPE_DB_AUTO_UPDATE=false`, `GRYPE_DB_VALIDATE_AGE=false` and
 `GRYPE_CHECK_FOR_APP_UPDATE=false`, and the backend forces the same three
 values on every grype run, so grype never tries to download a database and
@@ -395,7 +401,7 @@ never refuses an old one.
 
 To refresh it:
 
-- **Pull a newer backend image.** Each image build seeds a current database.
+- **Pull a newer `-scanner` image.** Each image build seeds a current database.
   This is the supported path.
 - **Mount your own database.** Set `GRYPE_DB_CACHE_DIR` to a mounted
   directory. An explicit value wins over the baked one. Fill that directory on

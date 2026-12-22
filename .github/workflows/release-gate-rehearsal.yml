@@ -274,7 +274,7 @@ jobs:
             exit 1
           fi
           if [ -z "${SCANNER}" ]; then
-            echo "::warning title=No -scanner image::ghcr.io/${NAME}:${BACKEND_TAG}-scanner does not exist. The gate's scan tiers run on ${BACKEND_TAG}, which has grype only before 1.13.0."
+            echo "::warning title=No -scanner image::ghcr.io/${NAME}:${BACKEND_TAG}-scanner does not exist. The gate's scan tiers run on ${BACKEND_TAG}, which has grype only before 1.14.0."
           else
             echo "backend_scanner_digest=${SCANNER}" >> "$GITHUB_OUTPUT"
             echo "Rehearsal scanner image: ${NAME}:${BACKEND_TAG}-scanner@${SCANNER}"
