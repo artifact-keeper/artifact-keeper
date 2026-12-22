@@ -370,8 +370,8 @@ async fn rebuild_requires_repository_write_permission_4544() {
     f.teardown().await;
 }
 
-/// The checksum names of the documents `repomd` describes. It must list them
-/// under their fixed names, the only ones the previous release serves.
+/// The documents `repomd` lists, as a client reads them. Each must be listed
+/// under the checksum its entry gives.
 fn listed(repomd: &[u8]) -> Vec<String> {
     let xml = std::str::from_utf8(repomd).unwrap();
     ["primary", "filelists", "other"]
@@ -384,10 +384,6 @@ fn listed(repomd: &[u8]) -> Vec<String> {
                 .split("</data>")
                 .next()
                 .unwrap();
-            assert!(
-                entry.contains(&format!("<location href=\"repodata/{kind}.xml.gz\"/>")),
-                "{entry}"
-            );
             let checksum = entry
                 .split("<checksum type=\"sha256\">")
                 .nth(1)
@@ -395,7 +391,12 @@ fn listed(repomd: &[u8]) -> Vec<String> {
                 .split('<')
                 .next()
                 .unwrap();
-            format!("{checksum}-{kind}.xml.gz")
+            let file = format!("{checksum}-{kind}.xml.gz");
+            assert!(
+                entry.contains(&format!("<location href=\"repodata/{file}\"/>")),
+                "{entry}"
+            );
+            file
         })
         .collect()
 }
@@ -432,8 +433,8 @@ async fn assert_gone(f: &tdh::Fixture, repomd: &[u8]) {
     }
 }
 
-/// A client that read `repomd.xml` just before a rebuild and asks by checksum
-/// gets the documents it describes, not the next revision's. Once the revision
+/// A client that read `repomd.xml` just before a rebuild gets the
+/// documents it lists, not the next revision's. Once the revision
 /// is gone they are a 404, never other bytes (#6975).
 #[tokio::test]
 async fn a_rebuild_between_repomd_and_its_documents_is_consistent_6975() {

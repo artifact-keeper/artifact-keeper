@@ -1190,10 +1190,8 @@ async fn repodata_set_at(
 /// is not such a name. Such a name always means the same bytes, where a fixed
 /// name means whatever the current revision holds (#6975).
 ///
-/// `repomd.xml` still lists the fixed names: a replica of the previous
-/// release answers 404 for these, which would fail `dnf` during a rolling
-/// upgrade. [`repomd_document`] can list them once every release that an
-/// upgrade may start from serves them.
+/// `repomd.xml` lists these names. The fixed ones stay for clients and caches
+/// that hold an older `repomd.xml`.
 fn checksum_named(file: &str) -> Option<&str> {
     let (checksum, document) = file.split_once('-')?;
     let is_sha256 = checksum.len() == 64
@@ -2597,7 +2595,7 @@ fn repomd_document<W>(
 <repomd xmlns="http://linux.duke.edu/metadata/repo" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
   <revision>{timestamp}</revision>
   <data type="primary">
-    <location href="repodata/primary.xml.gz"/>
+    <location href="repodata/{primary_sha256}-primary.xml.gz"/>
     <checksum type="sha256">{primary_sha256}</checksum>
     <open-checksum type="sha256">{primary_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2605,7 +2603,7 @@ fn repomd_document<W>(
     <open-size>{primary_open_size}</open-size>
   </data>
   <data type="filelists">
-    <location href="repodata/filelists.xml.gz"/>
+    <location href="repodata/{filelists_sha256}-filelists.xml.gz"/>
     <checksum type="sha256">{filelists_sha256}</checksum>
     <open-checksum type="sha256">{filelists_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2613,7 +2611,7 @@ fn repomd_document<W>(
     <open-size>{filelists_open_size}</open-size>
   </data>
   <data type="other">
-    <location href="repodata/other.xml.gz"/>
+    <location href="repodata/{other_sha256}-other.xml.gz"/>
     <checksum type="sha256">{other_sha256}</checksum>
     <open-checksum type="sha256">{other_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
