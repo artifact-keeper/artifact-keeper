@@ -6674,6 +6674,24 @@ fn json_contains_nul(value: &serde_json::Value) -> bool {
     }
 }
 
+/// The `_attachments` entry holding the tarball of `package_name@version`.
+///
+/// npm keys an attachment by the full package name, scope included
+/// (`@scope/pkg-1.0.0.tgz`); the short form (`pkg-1.0.0.tgz`) is accepted too.
+/// For an unscoped package the two are the same key. An attachment under any
+/// other name is never taken for the tarball: a publish may carry more than
+/// one, and `npm publish --provenance` sends a `.sigstore` bundle beside the
+/// `.tgz` (#7389).
+fn find_tarball_attachment<'a>(
+    package_name: &str,
+    version: &str,
+    attachments: &'a serde_json::Map<String, serde_json::Value>,
+) -> Option<&'a serde_json::Value> {
+    attachments
+        .get(&format!("{}-{}.tgz", package_name, version))
+        .or_else(|| attachments.get(&build_npm_tarball_filename(package_name, version)))
+}
+
 /// Extract and decode the tarball for a single version from the attachments map.
 #[allow(clippy::result_large_err)]
 fn extract_version_tarball(
@@ -6682,19 +6700,15 @@ fn extract_version_tarball(
     version_data: serde_json::Value,
     attachments_obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<NpmVersionToPublish, Response> {
-    let tarball_filename = if package_name.starts_with('@') {
-        let short_name = package_name.rsplit('/').next().unwrap_or(package_name);
-        format!("{}-{}.tgz", short_name, version)
-    } else {
-        format!("{}-{}.tgz", package_name, version)
-    };
+    let tarball_filename = build_npm_tarball_filename(package_name, version);
 
-    let attachment_data = attachments_obj
-        .get(&tarball_filename)
-        .or_else(|| attachments_obj.values().next())
+    let attachment_data = find_tarball_attachment(package_name, version, attachments_obj)
         .ok_or_else(|| {
-            AppError::Validation(format!("No attachment found for version {}", version))
-                .into_response()
+            AppError::Validation(format!(
+                "No tarball attachment found for version {}: expected '{}-{}.tgz' in '_attachments'",
+                version, package_name, version
+            ))
+            .into_response()
         })?;
 
     let base64_data = attachment_data
@@ -12367,20 +12381,85 @@ mod tests {
 
     #[test]
     fn test_extract_version_tarball_scoped() {
-        let attachments = make_attachments("core-7.0.0.tgz", b"scoped data");
+        // npm sends the full scoped key; the short key stays accepted.
+        for key in ["@babel/core-7.0.0.tgz", "core-7.0.0.tgz"] {
+            let attachments = make_attachments(key, b"scoped data");
 
-        let ver =
-            extract_version_tarball("@babel/core", "7.0.0", serde_json::json!({}), &attachments)
-                .unwrap();
-        assert_eq!(ver.tarball_filename, "core-7.0.0.tgz");
+            let ver = extract_version_tarball(
+                "@babel/core",
+                "7.0.0",
+                serde_json::json!({}),
+                &attachments,
+            )
+            .unwrap();
+            assert_eq!(ver.tarball_filename, "core-7.0.0.tgz", "key {key}");
+            assert_eq!(ver.tarball_bytes, b"scoped data", "key {key}");
+        }
     }
 
+    /// #7389: the tarball is found by name, whatever else the publish carries
+    /// and however the other keys sort around it. `npm publish --provenance`
+    /// sends the bundle as raw JSON, so it must not be decoded either.
     #[test]
-    fn test_extract_version_tarball_falls_back_to_first_attachment() {
-        let attachments = make_attachments("different-name.tgz", b"fallback data");
-        assert!(
-            extract_version_tarball("mylib", "1.0.0", serde_json::json!({}), &attachments).is_ok()
-        );
+    fn test_extract_version_tarball_ignores_other_attachments_7389() {
+        let b64 = |data: &[u8]| base64::engine::general_purpose::STANDARD.encode(data);
+        let bundle = r#"{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}"#;
+
+        for (package, extra_key, extra_data) in [
+            (
+                "@scope/prov",
+                "@scope/prov-1.0.0.sigstore",
+                b64(bundle.as_bytes()),
+            ),
+            (
+                "@scope/prov",
+                "@scope/prov-1.0.0.sigstore",
+                bundle.to_string(),
+            ),
+            ("@scope/prov", "@scope/prov-1.0.0.aaa", b64(b"extra")),
+            ("@scope/prov", "@scope/prov-1.0.0.zzz", b64(b"extra")),
+            ("prov", "prov-1.0.0.sigstore", bundle.to_string()),
+        ] {
+            let mut attachments =
+                make_attachments(&format!("{package}-1.0.0.tgz"), b"the real tarball");
+            attachments.insert(
+                extra_key.to_string(),
+                serde_json::json!({ "data": extra_data }),
+            );
+
+            let ver =
+                extract_version_tarball(package, "1.0.0", serde_json::json!({}), &attachments);
+            let ver = ver.unwrap_or_else(|r| {
+                panic!("{package} with {extra_key} was refused: {}", r.status())
+            });
+            assert_eq!(
+                ver.tarball_bytes, b"the real tarball",
+                "{package} with {extra_key}"
+            );
+            assert_eq!(ver.tarball_filename, "prov-1.0.0.tgz");
+        }
+    }
+
+    /// #7389: a publish whose attachments do not include the version's tarball
+    /// is refused, not stored with whichever attachment sorts first.
+    #[test]
+    fn test_extract_version_tarball_requires_a_named_tarball_7389() {
+        for (package, key) in [
+            ("mylib", "different-name.tgz"),
+            ("mylib", "mylib-2.0.0.tgz"),
+            ("mylib", "mylib-1.0.0.sigstore"),
+            ("@scope/mylib", "@other/mylib-1.0.0.tgz"),
+            ("@scope/mylib", "@scope/mylib-1.0.0.sigstore"),
+        ] {
+            let attachments = make_attachments(key, b"some bytes");
+            let refused =
+                extract_version_tarball(package, "1.0.0", serde_json::json!({}), &attachments);
+            assert_eq!(
+                refused.err().map(|r| r.status()),
+                Some(StatusCode::BAD_REQUEST),
+                "{package} with only {key}"
+            );
+        }
     }
 
     #[test]
