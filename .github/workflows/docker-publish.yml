@@ -1665,6 +1665,9 @@ jobs:
       # The exact chart-pinned identity version published by this job, or empty
       # for a branch/pr/manual build that publishes no such tag.
       version: ${{ steps.plan.outputs.exact }}
+      # The #6080 branch floating-tag decision, so merge-backend-scanner moves
+      # its -scanner branch tags only when the plain ones moved
+      floating_move: ${{ steps.floating.outputs.move }}
     permissions:
       contents: read
       packages: write
@@ -2154,12 +2157,12 @@ jobs:
           flavor: |
             suffix=-scanner
           tags: |
-            type=ref,event=branch
+            type=ref,event=branch,enable=${{ needs.merge-backend.outputs.floating_move != 'false' }}
             type=ref,event=pr
             type=semver,pattern={{version}}
             type=sha
-            type=raw,value=dev,enable=${{ github.ref == format('refs/heads/{0}', 'main') }}
-            type=raw,value=${{ needs.publish-preflight.outputs.series_dev_tag }},enable=${{ needs.publish-preflight.outputs.series_dev_tag != '' }}
+            type=raw,value=dev,enable=${{ github.ref == format('refs/heads/{0}', 'main') && needs.merge-backend.outputs.floating_move != 'false' }}
+            type=raw,value=${{ needs.publish-preflight.outputs.series_dev_tag }},enable=${{ needs.publish-preflight.outputs.series_dev_tag != '' && needs.merge-backend.outputs.floating_move != 'false' }}
             type=raw,value=${{ needs.publish-preflight.outputs.dispatch_tag }},enable=${{ github.event_name == 'workflow_dispatch' && needs.publish-preflight.outputs.dispatch_tag != '' }}
 
       - name: Extract metadata (Docker Hub)
@@ -2171,12 +2174,12 @@ jobs:
           flavor: |
             suffix=-scanner
           tags: |
-            type=ref,event=branch
+            type=ref,event=branch,enable=${{ needs.merge-backend.outputs.floating_move != 'false' }}
             type=ref,event=pr
             type=semver,pattern={{version}}
             type=sha
-            type=raw,value=dev,enable=${{ github.ref == format('refs/heads/{0}', 'main') }}
-            type=raw,value=${{ needs.publish-preflight.outputs.series_dev_tag }},enable=${{ needs.publish-preflight.outputs.series_dev_tag != '' }}
+            type=raw,value=dev,enable=${{ github.ref == format('refs/heads/{0}', 'main') && needs.merge-backend.outputs.floating_move != 'false' }}
+            type=raw,value=${{ needs.publish-preflight.outputs.series_dev_tag }},enable=${{ needs.publish-preflight.outputs.series_dev_tag != '' && needs.merge-backend.outputs.floating_move != 'false' }}
             type=raw,value=${{ needs.publish-preflight.outputs.dispatch_tag }},enable=${{ github.event_name == 'workflow_dispatch' && needs.publish-preflight.outputs.dispatch_tag != '' }}
 
       - name: Resolve publish plan
