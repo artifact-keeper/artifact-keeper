@@ -602,7 +602,13 @@ fn registration_package_content_url(
     };
     let id = normalize_registration_package_id(field("id")?).ok()?;
     let version = flatcontainer_version(field("version")?);
-    if version.is_empty() || version.contains(['/', '?', '#']) {
+    if version.is_empty()
+        || version == "."
+        || version == ".."
+        || !version.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
+        })
+    {
         return None;
     }
     Some(format!(
@@ -880,6 +886,8 @@ fn registration_fetch_url(
 fn normalize_registration_package_id(package_id: &str) -> Result<String, Response> {
     let package_id = package_id.to_ascii_lowercase();
     if package_id.is_empty()
+        || package_id == "."
+        || package_id == ".."
         || !package_id.chars().all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
         })
@@ -15885,7 +15893,6 @@ mod age_policy_listing_7232_tests {
     }
 }
 
-
 /// #6645: an upstream whose service index names registrations but no
 /// `PackageBaseAddress` (GitLab's group-level NuGet endpoint) is served through
 /// the flat container from its registrations.
@@ -15990,6 +15997,15 @@ mod registration_only_upstream_6645_tests {
         assert!(
             registration_package_content_url(bad_version.as_object().unwrap(), ak_flat).is_none(),
             "a version with path characters must not be rewritten"
+        );
+
+        let dot_version = serde_json::json!({
+            "packageContent": "https://up.example/download/pkg/./pkg...nupkg",
+            "catalogEntry": {"id": "Demo.Pkg", "version": ".."}
+        });
+        assert!(
+            registration_package_content_url(dot_version.as_object().unwrap(), ak_flat).is_none(),
+            "dot-segment versions must not be rewritten"
         );
     }
 
@@ -16292,4 +16308,3 @@ mod registration_only_upstream_6645_tests {
         assert_eq!(unknown, StatusCode::NOT_FOUND);
     }
 }
-
