@@ -3406,8 +3406,14 @@ mod replication_peer_identity_gate_5455 {
     const EXEMPTION_SITES: &[(&str, &str)] = &[
         ("api/handlers/upload.rs", "create_session"),
         ("api/handlers/upload.rs", "complete_session_commit"),
-        ("api/handlers/repositories.rs", "tenant_write_gate"),
-        ("api/handlers/repositories.rs", "require_repo_action"),
+        (
+            "api/handlers/repositories.rs",
+            "tenant_write_gate_with_replication",
+        ),
+        (
+            "api/handlers/repositories.rs",
+            "require_repo_action_with_replication",
+        ),
         (
             "api/handlers/repositories.rs",
             "persist_generic_staged_upload",
@@ -3418,7 +3424,6 @@ mod replication_peer_identity_gate_5455 {
         ),
         ("api/handlers/repositories.rs", "delete_artifact"),
         ("api/handlers/oci_v2.rs", "authorize_oci_replication_write"),
-        ("api/middleware/auth.rs", "repo_visibility_middleware"),
     ];
 
     fn relative(path: &std::path::Path) -> String {
@@ -3515,6 +3520,22 @@ mod replication_peer_identity_gate_5455 {
         };
         assert!(!super::trusted_peer_replication_marked(&writer, true));
         assert!(!super::trusted_peer_replication_marked(&writer, true));
+    }
+
+    /// #5516: the format-route middleware grants no replication exemption;
+    /// a marked peer credential there needs a repository role like anyone
+    /// else. Only the pinned receive paths listed in EXEMPTION_SITES exempt it.
+    #[test]
+    fn visibility_middleware_grants_no_replication_exemption_5516() {
+        let src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/middleware/auth.rs"),
+        )
+        .expect("auth.rs");
+        let body = fn_body(&src, "repo_visibility_middleware").expect("the middleware");
+        assert!(
+            !body.contains("trusted_peer_replication"),
+            "#5516: repo_visibility_middleware must not exempt a peer credential"
+        );
     }
 
     #[test]
