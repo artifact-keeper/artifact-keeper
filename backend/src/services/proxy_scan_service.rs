@@ -1851,7 +1851,17 @@ impl ProxyScanService {
             findings.iter().map(|f| f.package_version.clone()).collect();
         let fixed: Vec<Option<String>> = findings.iter().map(|f| f.fixed_version.clone()).collect();
         let titles: Vec<Option<String>> = findings.iter().map(|f| f.title.clone()).collect();
-        let match_bases: Vec<String> = findings.iter().map(|f| f.match_basis.clone()).collect();
+        // #5179: the column has no CHECK constraint (adding one would be a
+        // contract migration), so the value set is enforced here: anything
+        // that is not a known `MatchBasis` token is stored as `unknown`.
+        let match_bases: Vec<&str> = findings
+            .iter()
+            .map(|f| {
+                crate::models::security::MatchBasis::parse(&f.match_basis)
+                    .unwrap_or(crate::models::security::MatchBasis::Unknown)
+                    .as_str()
+            })
+            .collect();
 
         sqlx::query(
             r#"
@@ -3687,6 +3697,69 @@ mod tests {
         assert_eq!(bar().await, ("vulnerable".to_string(), Some(50)));
 
         svc.delete_verdicts_for_digest(&digest)
+            .await
+            .expect("cleanup");
+    }
+
+    /// #5179: `proxy_scan_findings.match_basis` has no CHECK constraint (that
+    /// would be a contract migration under #5920), so `record_findings` is the
+    /// guard. A known token is stored as-is; an unrecognised or empty one
+    /// (e.g. a `ProxyFinding` deserialised without the field) becomes
+    /// `unknown` instead of reaching the database.
+    #[tokio::test]
+    async fn record_findings_stores_only_known_match_basis_tokens() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::security::ProxyFinding;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let svc = ProxyScanService::new(pool.clone());
+        let digest = format!("{:0>64}", uuid::Uuid::new_v4().simple());
+
+        let mk = |cve: &str, basis: &str| ProxyFinding {
+            cve_id: cve.to_string(),
+            severity: "high".to_string(),
+            package_name: Some("werkzeug".to_string()),
+            package_version: Some("0.15.0".to_string()),
+            fixed_version: None,
+            title: None,
+            match_basis: basis.to_string(),
+        };
+
+        svc.record_findings(
+            &digest,
+            "grype",
+            &[
+                mk("CVE-2021-1", "version_evaluated"),
+                mk("CVE-2021-2", "bogus"),
+                mk("CVE-2021-3", ""),
+            ],
+        )
+        .await
+        .expect("record findings");
+
+        let mut rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT cve_id, match_basis FROM proxy_scan_findings \
+             WHERE checksum_sha256 = $1 AND scan_type = $2",
+        )
+        .bind(&digest)
+        .bind("grype")
+        .fetch_all(&pool)
+        .await
+        .expect("read back");
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("CVE-2021-1".to_string(), "version_evaluated".to_string()),
+                ("CVE-2021-2".to_string(), "unknown".to_string()),
+                ("CVE-2021-3".to_string(), "unknown".to_string()),
+            ]
+        );
+
+        sqlx::query("DELETE FROM proxy_scan_findings WHERE checksum_sha256 = $1")
+            .bind(&digest)
+            .execute(&pool)
             .await
             .expect("cleanup");
     }

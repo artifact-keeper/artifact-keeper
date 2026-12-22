@@ -14,33 +14,18 @@
 --   engine_reported    engine reported the match but gave no detail here
 --
 -- Cost: ADD COLUMN ... NOT NULL DEFAULT <constant> is catalogue-only on
--- PostgreSQL 11+. The CHECK is NOT VALID so adding it does not scan existing
--- rows; new rows are validated from now on.
+-- PostgreSQL 11+.
+--
+-- No CHECK constraint: adding one is a contract under the rolling-deploy rule
+-- (#5920, docs/operations/online-migrations.md). The value set is enforced in
+-- Rust instead: scan_findings rows are written from the `MatchBasis` enum, and
+-- `ProxyScanService::record_findings` maps any unrecognised token to
+-- `unknown` before writing proxy_scan_findings.
 ALTER TABLE scan_findings
     ADD COLUMN IF NOT EXISTS match_basis TEXT NOT NULL DEFAULT 'unknown';
 
-ALTER TABLE scan_findings
-    ADD CONSTRAINT scan_findings_match_basis_check
-    CHECK (match_basis IN (
-        'unknown',
-        'version_evaluated',
-        'no_version_bounds',
-        'ambiguous_identity',
-        'engine_reported'
-    )) NOT VALID;
-
 ALTER TABLE proxy_scan_findings
     ADD COLUMN IF NOT EXISTS match_basis TEXT NOT NULL DEFAULT 'unknown';
-
-ALTER TABLE proxy_scan_findings
-    ADD CONSTRAINT proxy_scan_findings_match_basis_check
-    CHECK (match_basis IN (
-        'unknown',
-        'version_evaluated',
-        'no_version_bounds',
-        'ambiguous_identity',
-        'engine_reported'
-    )) NOT VALID;
 
 -- Recreate the read view so it exposes match_basis. The column is appended at
 -- the end to keep the existing column order stable for readers that select by
