@@ -44908,12 +44908,35 @@ mod proxy_scan_block_tests {
 
         let first = stage_proxy_image_blobs(&state, &ctx, &digest, &manifest).await;
         let second = stage_proxy_image_blobs(&state, &ctx, &digest, &manifest).await;
+        // Unstage the image, so the next scan reads both blobs again: from
+        // the proxy cache the repaired fill committed, not the upstream.
+        sqlx::query("DELETE FROM oci_blobs WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("unstage the blobs");
+        let third = stage_proxy_image_blobs(&state, &ctx, &digest, &manifest).await;
+        let requests = upstream.received_requests().await.unwrap_or_default();
+        let fetched = |digest: &str| {
+            let path = format!("/v2/app/blobs/{digest}");
+            requests.iter().filter(|r| r.url.path() == path).count()
+        };
+        let (config_fetches, layer_fetches) = (fetched(&config_digest), fetched(&layer_digest));
         fx.teardown().await;
 
         assert!(first.is_err(), "the corrupt answer fails the scan");
         assert!(
             second.is_ok(),
             "the repaired upstream stages the image, got {second:?}"
+        );
+        assert!(
+            third.is_ok(),
+            "the cached blobs stage the image, got {third:?}"
+        );
+        assert_eq!(
+            (config_fetches, layer_fetches),
+            (2, 1),
+            "the corrupt answer and the repaired one, then cache hits"
         );
     }
 
