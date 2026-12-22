@@ -215,11 +215,11 @@ bytes = "1.5"
 clap = { version = "4.5", features = ["derive", "env"] }
 
 # WASM runtime
-wasmtime = { version = "48.0.11", features = ["component-model", "async"] }
-wasmtime-wasi = "48.0.11"
+wasmtime = { version = "48.0.12", features = ["component-model", "async"] }
+wasmtime-wasi = "48.0.12"
 
 # Git operations
-git2 = "0.21"
+git2 = "0.22"
 
 # OpenSSL (vendored feature for cross-compilation in release builds)
 openssl = { version = "0.10" }
