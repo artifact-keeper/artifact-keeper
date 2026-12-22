@@ -9688,7 +9688,9 @@ mod age_gate_tests {
     /// the proxy cache. Main answered 502. The response holds a reservation
     /// for the file until its body is read, and the file stays out of the
     /// in-process index cache.
+    // streaming-invariant: test exempt, the body is read only after checking the reservation it holds (#6621)
     #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
     async fn test_remote_index_over_the_default_metadata_cap_is_served_6621() {
         use tower::ServiceExt;
         let name = "long-history-crate";
@@ -10058,7 +10060,9 @@ mod age_gate_tests {
     /// #6621: a gated index stored gzip-coded under the default cap that
     /// decodes past it holds a reservation for the decoded document, not only
     /// for the coded bytes the read buffered.
+    // streaming-invariant: test exempt, the body is read only after checking the reservation it holds (#6621)
     #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
     async fn test_gated_remote_index_reserves_for_the_decoded_document_6621() {
         use tower::ServiceExt;
         let name = "long-history-coded";
