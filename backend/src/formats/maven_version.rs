@@ -281,16 +281,46 @@ impl std::fmt::Display for ListItem {
 /// (`1-999999999 <= 1.0.cr.10 <= 1.RELEASE`, yet `1-999999999 > 1.RELEASE`,
 /// in `ComparableVersion` itself), and the standard sort may panic on such a
 /// comparator. This is a binary insertion sort: it never panics, and on the
-/// conventional versions where the ordering is total it gives the same stable
-/// result as `sort_by`.
+/// conventional versions where the ordering is total it gives the same result
+/// as `sort_by`.
+///
+/// Versions Maven 3.9 compares as equal (`1.0` and `1.0.0`) come out in text
+/// order, whatever order the database returned them in (#7429).
 pub fn sort_maven_versions(versions: &[String]) -> Vec<String> {
-    let mut sorted: Vec<(MavenVersion, &String)> = Vec::with_capacity(versions.len());
-    for version in versions {
-        let parsed = MavenVersion::parse(version);
-        let at = sorted.partition_point(|(placed, _)| placed.cmp(&parsed) != Ordering::Greater);
-        sorted.insert(at, (parsed, version));
+    sort_from_text_order(
+        versions.to_vec(),
+        |version| MavenVersion::parse(version),
+        MavenVersion::cmp,
+    )
+}
+
+/// Sort by text, then by `cmp`. Starting from text order makes the result
+/// depend on the items only, not on the order they came in, even when `cmp`
+/// has ties or cycles. `formal/kani/maven-order` proves that for four items
+/// and any `cmp`.
+pub(crate) fn sort_from_text_order<T: Ord, K>(
+    mut items: Vec<T>,
+    key: impl Fn(&T) -> K,
+    cmp: impl Fn(&K, &K) -> Ordering,
+) -> Vec<T> {
+    items.sort();
+    insertion_sort_by(items, key, cmp)
+}
+
+/// Stable binary insertion sort. Unlike `sort_by`, it never panics when `cmp`
+/// is not a total order.
+pub(crate) fn insertion_sort_by<T, K>(
+    items: Vec<T>,
+    key: impl Fn(&T) -> K,
+    cmp: impl Fn(&K, &K) -> Ordering,
+) -> Vec<T> {
+    let mut sorted: Vec<(K, T)> = Vec::with_capacity(items.len());
+    for item in items {
+        let key = key(&item);
+        let at = sorted.partition_point(|(placed, _)| cmp(placed, &key) != Ordering::Greater);
+        sorted.insert(at, (key, item));
     }
-    sorted.into_iter().map(|(_, v)| v.clone()).collect()
+    sorted.into_iter().map(|(_, item)| item).collect()
 }
 
 pub fn latest_version(versions: &[String]) -> Option<&String> {
@@ -657,7 +687,97 @@ mod tests {
         }
     }
 
+    // -- agreement with the Rattle model -------------------------------------------
+
+    /// The model's copy of `REFERENCE_VERSIONS`, parsed, and of the answer for
+    /// every pair. The proofs in `formal/rattle/maven` are about these tables.
+    const RATTLE_REFERENCE: &str = include_str!("../../../formal/rattle/maven/src/Reference.antt");
+
+    /// The model's proof that the order has a cycle, over three parsed versions.
+    const RATTLE_CYCLE: &str = include_str!("../../../formal/rattle/maven/src/Cycle.antt");
+
+    /// The rows of `name = [ ... ]` in `RATTLE_REFERENCE`, one per version.
+    fn rattle_table(name: &str) -> Vec<&'static str> {
+        let (_, table) = RATTLE_REFERENCE
+            .split_once(&format!("\n{name} = [\n"))
+            .unwrap_or_else(|| panic!("no table {name:?} in Reference.antt"));
+        let (rows, _) = table.split_once("\n  ]").expect("the table is closed");
+        rows.lines()
+            .map(|row| row.trim().trim_end_matches(','))
+            .collect()
+    }
+
+    /// A parsed version as the model writes it: `1.0-rc` is
+    /// `num 1 (sub (qual [ 51 ] end) end)`, where 51 is the byte `3`, the rank
+    /// of `rc`.
+    fn rattle_items(items: &[Item]) -> String {
+        let nested = |items: &[Item]| match items {
+            [] => "end".to_string(),
+            _ => format!("({})", rattle_items(items)),
+        };
+        let Some((first, rest)) = items.split_first() else {
+            return "end".to_string();
+        };
+        let rest = nested(rest);
+        match first {
+            Item::Int(digits) => format!("num {digits} {rest}"),
+            Item::String(qualifier) => {
+                let bytes: Vec<String> = comparable_qualifier(qualifier)
+                    .bytes()
+                    .map(|byte| byte.to_string())
+                    .collect();
+                format!("qual [ {} ] {rest}", bytes.join(", "))
+            }
+            Item::List(list) => format!("sub {} {rest}", nested(&list.0)),
+        }
+    }
+
+    /// The model in `formal/rattle/maven` is written by hand, so its proofs say
+    /// something about this file only while the two agree. This checks that on the
+    /// reference versions and on the versions of the cycle. If it fails, the
+    /// parser or the comparison changed: update the model and its tables too.
+    #[test]
+    fn matches_the_rattle_model() {
+        let parsed = REFERENCE_VERSIONS.map(MavenVersion::parse);
+        let model_versions = rattle_table("versions");
+        let model_answers = rattle_table("expected");
+        assert_eq!(model_versions.len(), parsed.len());
+        assert_eq!(model_answers.len(), parsed.len());
+
+        for (i, version) in parsed.iter().enumerate() {
+            let name = REFERENCE_VERSIONS[i];
+            assert_eq!(
+                rattle_items(&version.items.0),
+                model_versions[i],
+                "parse of {name:?}"
+            );
+            let answers: Vec<String> = parsed
+                .iter()
+                .map(|other| format!("{:?}", version.cmp(other)))
+                .collect();
+            assert_eq!(
+                format!("[ {} ]", answers.join(", ")),
+                model_answers[i],
+                "{name:?} compared with every version"
+            );
+        }
+
+        let cycle = [("v1", "1"), ("v1_0_sp", "1.0.sp"), ("v1-0_rc", "1-0.rc")]
+            .map(|(term, version)| (term, version, MavenVersion::parse(version)));
+        for (i, (term, name, version)) in cycle.iter().enumerate() {
+            let definition = format!("\n{term} = {}\n", rattle_items(&version.items.0));
+            assert!(
+                RATTLE_CYCLE.contains(&definition),
+                "Cycle.antt does not define {name:?} as {definition:?}"
+            );
+            let (_, next_name, next) = &cycle[(i + 1) % cycle.len()];
+            assert_eq!(version.cmp(next), Ordering::Less, "{name} < {next_name}");
+        }
+    }
+
     // -- the ordering is total on conventional versions ----------------------------
+
+    use proptest::prelude::{Just, Strategy};
 
     /// `N(.N){0,3}` with an optional `-qualifier`, `-qualifierN` or
     /// `-qualifier-N` tail: the shape Maven releases actually use.
@@ -723,6 +843,54 @@ mod tests {
             let mut got = sorted;
             got.sort();
             proptest::prop_assert_eq!(got, expected);
+        }
+
+        /// The result depends on the set of versions only, never on the order
+        /// they arrive in (#7429).
+        #[test]
+        fn sorting_ignores_the_input_order(
+            (versions, shuffled) in proptest::collection::vec(
+                proptest::prop_oneof![
+                    conventional_version(),
+                    crate::testing::props::version_like(),
+                ],
+                0..12,
+            )
+            .prop_flat_map(|v| (Just(v.clone()), Just(v).prop_shuffle())),
+        ) {
+            proptest::prop_assert_eq!(
+                sort_maven_versions(&versions),
+                sort_maven_versions(&shuffled)
+            );
+        }
+    }
+
+    /// Versions Maven 3.9 compares as equal, and versions whose order is a cycle,
+    /// both used to come out in whatever order they went in (#7429).
+    #[test]
+    fn latest_and_release_ignore_the_input_order() {
+        for (versions, newest) in [
+            (["1.0.0", "2.0", "2.0.0"], "2.0.0"),
+            (["5.0.0", "5.0.0.Final", "4.9"], "5.0.0.Final"),
+            (["1", "1.0.sp", "1-0.rc"], "1.0.sp"),
+        ] {
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let input = order.map(|i| versions[i].to_string());
+                let sorted = sort_maven_versions(&input);
+                assert_eq!(sorted.last().unwrap(), newest, "latest of {input:?}");
+                assert_eq!(
+                    latest_release(&sorted).unwrap(),
+                    newest,
+                    "release of {input:?}"
+                );
+            }
         }
     }
 
