@@ -3657,6 +3657,7 @@ const DIST_VERIFY_RESERVE_STEP: usize = 1024 * 1024;
 /// upstream's SHA-1, or the SHA-256 of the entry the proxy cache held when the
 /// request began (#6767).
 struct DistDigests {
+    repo_id: Uuid,
     sha1: sha1::Sha1,
     sha256: Option<sha2::Sha256>,
     expected_sha1: String,
@@ -3664,9 +3665,10 @@ struct DistDigests {
 }
 
 impl DistDigests {
-    fn new(expected_sha1: &str, cached_sha256: Option<&str>) -> Self {
+    fn new(repo_id: Uuid, expected_sha1: &str, cached_sha256: Option<&str>) -> Self {
         use sha2::Digest as _;
         Self {
+            repo_id,
             sha1: sha1::Digest::new(),
             sha256: cached_sha256.map(|_| sha2::Sha256::new()),
             expected_sha1: expected_sha1.to_string(),
@@ -3695,14 +3697,22 @@ impl DistDigests {
         }
     }
 
-    fn refuse(expected: &str, actual: &str, label: &str) -> AppError {
-        tracing::warn!(
-            target: "security",
-            object = %label,
-            expected_sha1 = %expected,
-            actual_sha1 = %actual,
-            "upstream body does not match its published sha1; refusing it, nothing cached"
-        );
+    /// The `security` WARN is sampled per Remote: a refused body is never
+    /// cached, so every pull of it fetches and refuses it again.
+    fn refuse(repo_id: Uuid, expected: &str, actual: &str, label: &str) -> AppError {
+        use crate::services::proxy_service::{security_warn_admitted, SampledSecurityWarn};
+        if let Some(suppressed) =
+            security_warn_admitted(SampledSecurityWarn::DistChecksumMismatch, Some(repo_id))
+        {
+            tracing::warn!(
+                target: "security",
+                object = %label,
+                expected_sha1 = %expected,
+                actual_sha1 = %actual,
+                suppressed,
+                "upstream body does not match its published sha1; refusing it, nothing cached"
+            );
+        }
         AppError::BadGateway(format!(
             "upstream {label} does not match its published checksum"
         ))
@@ -3730,6 +3740,7 @@ impl DistDigests {
 /// even when the upstream has since published another SHA-1.
 pub(crate) async fn verify_sha1_before_serve(
     result: StreamingFetchResult,
+    repo_id: Uuid,
     expected_sha1: &str,
     cached_sha256: Option<&str>,
     label: &str,
@@ -3737,6 +3748,7 @@ pub(crate) async fn verify_sha1_before_serve(
 ) -> Result<StreamingFetchResult, AppError> {
     verify_sha1_before_serve_in(
         result,
+        repo_id,
         expected_sha1,
         cached_sha256,
         label,
@@ -3749,6 +3761,7 @@ pub(crate) async fn verify_sha1_before_serve(
 /// [`verify_sha1_before_serve`] against `budget`.
 pub(crate) async fn verify_sha1_before_serve_in(
     mut result: StreamingFetchResult,
+    repo_id: Uuid,
     expected_sha1: &str,
     cached_sha256: Option<&str>,
     label: &str,
@@ -3770,7 +3783,7 @@ pub(crate) async fn verify_sha1_before_serve_in(
         },
         None => limit > 0,
     };
-    let mut digests = DistDigests::new(expected_sha1, cached_sha256);
+    let mut digests = DistDigests::new(repo_id, expected_sha1, cached_sha256);
     let mut held: Vec<Bytes> = Vec::new();
     let mut held_len = 0usize;
     while let Some(chunk) = result.body.next().await {
@@ -3810,7 +3823,7 @@ pub(crate) async fn verify_sha1_before_serve_in(
         }
     }
     if let Err(actual) = digests.check() {
-        return Err(DistDigests::refuse(expected_sha1, &actual, label));
+        return Err(DistDigests::refuse(repo_id, expected_sha1, &actual, label));
     }
     result.body = Box::pin(futures::stream::iter(held.into_iter().map(move |chunk| {
         let _budget = &permits;
@@ -3848,13 +3861,13 @@ fn sha1_verified_tail(
                         Some(Err(e)) => return Some((Err(e), (inner, None, None))),
                         None => {
                             let done = digests.take()?;
-                            let expected = done.expected_sha1.clone();
+                            let (repo_id, expected) = (done.repo_id, done.expected_sha1.clone());
                             return match done.check() {
                                 Ok(()) => {
                                     pending.take().map(|last| (Ok(last), (inner, None, None)))
                                 }
                                 Err(actual) => Some((
-                                    Err(DistDigests::refuse(&expected, &actual, &label)),
+                                    Err(DistDigests::refuse(repo_id, &expected, &actual, &label)),
                                     (inner, None, None),
                                 )),
                             };
@@ -3919,6 +3932,7 @@ pub(crate) async fn proxy_fetch_streaming_with_cache_key_sha1(
     };
     verify_sha1_before_serve(
         fetched,
+        repo_id,
         expected_sha1,
         cached_sha256,
         cache_path,
@@ -5749,7 +5763,7 @@ where
                             // above saw the upstream answer, not the check.
                             let fetch = match (fetch, sha1) {
                                 (Ok(fetched), Some(sha1)) => {
-                                    verify_sha1_before_serve(fetched, sha1, None, path, 0).await
+                                    verify_sha1_before_serve(fetched, member.id, sha1, None, path, 0).await
                                 }
                                 (fetch, _) => fetch,
                             };
@@ -35826,6 +35840,8 @@ mod virtual_limit_refusal_walk_tests_6589 {
 mod verify_sha1_before_serve_6767 {
     use super::*;
 
+    const REPO: Uuid = Uuid::nil();
+
     fn fetched(chunks: &[&'static [u8]]) -> StreamingFetchResult {
         StreamingFetchResult {
             body: Box::pin(futures::stream::iter(
@@ -35865,26 +35881,28 @@ mod verify_sha1_before_serve_6767 {
     #[tokio::test]
     async fn a_small_body_is_served_whole_or_refused() {
         let sha = sha1_of(b"abcdef");
-        let ok = verify_sha1_before_serve(fetched(&[b"abc", b"def"]), &sha, None, "x", 1024)
+        let ok = verify_sha1_before_serve(fetched(&[b"abc", b"def"]), REPO, &sha, None, "x", 1024)
             .await
             .expect("matching body");
         assert_eq!(ok.content_length, Some(6));
         assert_eq!(drain(ok).await, (b"abcdef".to_vec(), false));
         let refused =
-            verify_sha1_before_serve(fetched(&[b"abc", b"xyz"]), &sha, None, "x", 1024).await;
+            verify_sha1_before_serve(fetched(&[b"abc", b"xyz"]), REPO, &sha, None, "x", 1024).await;
         assert!(matches!(refused, Err(AppError::BadGateway(_))));
     }
 
     #[tokio::test]
     async fn a_large_body_streams_and_withholds_its_last_chunk_on_mismatch() {
         let sha = sha1_of(b"abcdefghi");
-        let ok = verify_sha1_before_serve(fetched(&[b"abc", b"def", b"ghi"]), &sha, None, "x", 2)
-            .await
-            .expect("streamed");
+        let ok =
+            verify_sha1_before_serve(fetched(&[b"abc", b"def", b"ghi"]), REPO, &sha, None, "x", 2)
+                .await
+                .expect("streamed");
         assert_eq!(drain(ok).await, (b"abcdefghi".to_vec(), false));
-        let bad = verify_sha1_before_serve(fetched(&[b"abc", b"def", b"xyz"]), &sha, None, "x", 2)
-            .await
-            .expect("streamed");
+        let bad =
+            verify_sha1_before_serve(fetched(&[b"abc", b"def", b"xyz"]), REPO, &sha, None, "x", 2)
+                .await
+                .expect("streamed");
         let (served, failed) = drain(bad).await;
         assert!(failed, "a mismatch ends the stream in an error");
         assert_eq!(
@@ -35892,6 +35910,34 @@ mod verify_sha1_before_serve_6767 {
             b"abcdef".to_vec(),
             "the last chunk is never released"
         );
+    }
+
+    /// A refused dist is fetched again on every pull, so its `security` WARN
+    /// is sampled per Remote while every pull is still refused.
+    #[tokio::test]
+    async fn the_mismatch_warning_is_sampled_per_remote() {
+        let logs = crate::api::handlers::test_db_helpers::LogCapture::default();
+        let _logs = logs.install(tracing::Level::WARN);
+        let sha = sha1_of(b"abcdef");
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+
+        for repo in [first, first, first, second, second] {
+            let refused =
+                verify_sha1_before_serve(fetched(&[b"abc", b"xyz"]), repo, &sha, None, "x", 1024)
+                    .await;
+            assert!(matches!(refused, Err(AppError::BadGateway(_))));
+        }
+        let streamed =
+            verify_sha1_before_serve(fetched(&[b"abc", b"xyz"]), first, &sha, None, "x", 0)
+                .await
+                .expect("streamed");
+        assert!(drain(streamed).await.1, "a streamed mismatch is cut short");
+
+        let warned = logs
+            .text()
+            .matches("does not match its published sha1")
+            .count();
+        assert_eq!(warned, 2, "one WARN per Remote, got:\n{}", logs.text());
     }
 
     /// The held bytes are reserved from the budget until they are served, and
@@ -35905,7 +35951,7 @@ mod verify_sha1_before_serve_6767 {
         let mut sized = fetched(&[&CHUNK]);
         sized.content_length = Some(4096);
         let held =
-            verify_sha1_before_serve_in(sized, &sha1_of(&CHUNK), None, "x", 1 << 20, &budget)
+            verify_sha1_before_serve_in(sized, REPO, &sha1_of(&CHUNK), None, "x", 1 << 20, &budget)
                 .await
                 .expect("matching body");
         assert!(
@@ -35919,6 +35965,7 @@ mod verify_sha1_before_serve_6767 {
         let body: Vec<u8> = CHUNK.iter().chain(&CHUNK).chain(&CHUNK).copied().collect();
         let streamed = verify_sha1_before_serve_in(
             fetched(&[&CHUNK, &CHUNK, &CHUNK]),
+            REPO,
             &sha1_of(&body),
             None,
             "x",
@@ -35942,6 +35989,7 @@ mod verify_sha1_before_serve_6767 {
         let other_sha1 = sha1_of(b"rebuilt");
         let hit = verify_sha1_before_serve(
             fetched(&[b"pin", b"ned"]),
+            REPO,
             &other_sha1,
             Some(&cached),
             "x",
@@ -35952,6 +36000,7 @@ mod verify_sha1_before_serve_6767 {
         assert_eq!(drain(hit).await, (b"pinned".to_vec(), false));
         let refill = verify_sha1_before_serve(
             fetched(&[b"some", b"thing"]),
+            REPO,
             &other_sha1,
             Some(&cached),
             "x",
