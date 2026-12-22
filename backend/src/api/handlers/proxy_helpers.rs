@@ -5860,7 +5860,10 @@ where
                             // above saw the upstream answer, not the check.
                             let fetch = match (fetch, sha1) {
                                 (Ok(fetched), Some(sha1)) => {
-                                    verify_sha1_before_serve(fetched, member.id, sha1, None, path, 0).await
+                                    verify_sha1_before_serve(
+                                        fetched, member.id, sha1, None, path, 0,
+                                    )
+                                    .await
                                 }
                                 (fetch, _) => fetch,
                             };
