@@ -26134,6 +26134,42 @@ mod tests {
             )
             .to_string(),
         );
+        // The multipart routes are covered only by the shared check in
+        // `persist_generic_staged_upload`
+        let snapshot_dir = "com/acme/lib/1.0-SNAPSHOT";
+        let mut multipart = Vec::new();
+        for (uri, path_field) in [
+            (
+                format!("/{key}/artifacts"),
+                format!("{snapshot_dir}/lib-1.0-20260101.120000-3.jar"),
+            ),
+            (
+                format!("/{key}/artifacts/{snapshot_dir}/lib-1.0-20260101.120000-4.jar"),
+                "ignored".to_string(),
+            ),
+        ] {
+            let form = Bytes::from(format!(
+                "--XB\r\n\
+                 Content-Disposition: form-data; name=\"file\"; filename=\"lib.jar\"\r\n\
+                 Content-Type: application/octet-stream\r\n\r\n\
+                 BYTES\r\n\
+                 --XB\r\n\
+                 Content-Disposition: form-data; name=\"path\"\r\n\r\n\
+                 {path_field}\r\n\
+                 --XB--\r\n"
+            ));
+            let router = tdh::router_with_auth(
+                super::router(),
+                state.clone(),
+                tdh::admin_auth(user_id, &username),
+            );
+            let (status, body) = tdh::send(
+                router,
+                tdh::post(uri.clone(), "multipart/form-data; boundary=XB", form),
+            )
+            .await;
+            multipart.push((uri, status, String::from_utf8_lossy(&body).to_string()));
+        }
         let release = put("com/acme/lib/1.0/lib-1.0.jar").await;
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
@@ -26145,6 +26181,13 @@ mod tests {
         tdh::cleanup_user(&pool, user_id).await;
 
         assert_eq!(snapshot, Err(StatusCode::BAD_REQUEST));
+        for (uri, status, body) in &multipart {
+            assert_eq!(*status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert!(
+                body.contains("accepts release versions only"),
+                "{uri}: {body}"
+            );
+        }
         assert_eq!(unread.0, StatusCode::BAD_REQUEST, "{}", unread.1);
         assert!(
             unread.1.contains("accepts release versions only"),
