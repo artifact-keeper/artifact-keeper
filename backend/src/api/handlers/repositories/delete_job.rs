@@ -675,11 +675,78 @@ async fn delete_rows(
         }
     }
     check(lost)?;
-    match state.create_repository_service().delete(repo_id).await {
-        Ok(()) | Err(AppError::NotFound(_)) => {}
-        Err(e) => return Err(Stop::Failed(e)),
+    let late = crate::db::retry_on_deadlock("repository delete", || {
+        delete_repository_row(&state.db, job, &scope)
+    })
+    .await?;
+    if let Some((rows, bytes)) = late {
+        if rows > 0 {
+            add_counts(&state.db, job, rows, bytes, 0, 0).await?;
+        }
+        state
+            .create_repository_service()
+            .remove_from_search_index(repo_id);
     }
     Ok(())
+}
+
+/// Delete the repository row, after journaling every row that still names
+/// one of its objects (#6968 RD4).
+///
+/// The row is locked first. An upload that already inserted a row into the
+/// repository holds a key-share lock on it through the foreign key, so the
+/// lock waits for that upload to commit, and an upload that inserts later
+/// waits for this transaction and then fails its foreign key. Every row the
+/// repository has at this point is therefore journaled here, with the OCI
+/// keys, before the delete cascades it away. Without the lock, an upload
+/// that committed after the last batch (a replica with a stale repository
+/// cache keeps accepting uploads under the old key for up to a minute) was
+/// cascaded with no journal row, and its bytes leaked.
+///
+/// `None` when the repository row is already gone (a resumed job).
+async fn delete_repository_row(
+    db: &PgPool,
+    job: &ClaimedJob,
+    scope: &StorageLocation,
+) -> Result<Option<(i64, i64)>> {
+    let repo_id = job.row.repository_id;
+    let mut tx = db.begin().await.map_err(db_err)?;
+    let locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM repositories WHERE id = $1 FOR UPDATE")
+            .bind(repo_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    if locked.is_none() {
+        return Ok(None);
+    }
+    crate::services::storage_gc_service::record_oci_gc_candidates(
+        &mut *tx,
+        repo_id,
+        &job.row.location(),
+    )
+    .await?;
+    let (mut rows, mut bytes) = (0, 0);
+    for table in ["artifacts", "artifact_versions"] {
+        loop {
+            let (deleted, size) =
+                delete_batch_in(&mut tx, table, repo_id, &job.row.repository_key, scope).await?;
+            if table == "artifacts" {
+                rows += deleted;
+                bytes += size;
+            }
+            if deleted == 0 {
+                break;
+            }
+        }
+    }
+    sqlx::query("DELETE FROM repositories WHERE id = $1")
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(Some((rows, bytes)))
 }
 
 /// One batch: journal the keys of up to [`DELETE_BATCH`] rows of `table` and
@@ -697,6 +764,19 @@ async fn delete_batch(
     scope: &StorageLocation,
 ) -> Result<(i64, i64)> {
     let mut tx = db.begin().await.map_err(db_err)?;
+    let deleted = delete_batch_in(&mut tx, table, repo_id, repository_key, scope).await?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(deleted)
+}
+
+/// [`delete_batch`] in the caller's transaction.
+async fn delete_batch_in(
+    tx: &mut sqlx::PgConnection,
+    table: &'static str,
+    repo_id: Uuid,
+    repository_key: &str,
+    scope: &StorageLocation,
+) -> Result<(i64, i64)> {
     let ids: Option<Vec<Uuid>> = if table == "artifacts" {
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM artifacts WHERE repository_id = $1 ORDER BY id LIMIT $2 FOR UPDATE",
@@ -707,7 +787,7 @@ async fn delete_batch(
         .await
         .map_err(db_err)?;
         crate::services::peer_instance_service::PeerInstanceService::queue_deletes_before_removal(
-            &mut tx,
+            &mut *tx,
             repo_id,
             repository_key,
             &ids,
@@ -742,7 +822,6 @@ async fn delete_batch(
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
     Ok((rows, bytes))
 }
 
@@ -891,6 +970,15 @@ pub(crate) enum PurgeOutcome {
 ///
 /// A failed delete clears the lease so uploads are not held for its 15
 /// minutes, and leaves the row for the candidate sweep.
+///
+/// Every write to the slot after the transaction is guarded by the lease it
+/// stamped (#6968 RD1): a worker whose job claim lapsed while it stalled must
+/// not drop or clear the lease of the worker that resumed the job, or of a GC
+/// pass that took the slot over. The delete itself runs only within that
+/// lease ([`delete_within_lease`], RD3, RD5), so a worker that stalled past
+/// it leaves the key to the worker or the sweep that holds the slot now.
+///
+/// [`delete_within_lease`]: crate::services::storage_gc_service::delete_within_lease
 pub(crate) async fn purge_key_unless_referenced(
     db: &PgPool,
     storage: &dyn StorageBackend,
@@ -901,13 +989,13 @@ pub(crate) async fn purge_key_unless_referenced(
     let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(location);
     let leased = async {
         let mut tx = db.begin().await.map_err(db_err)?;
-        let id: i64 = sqlx::query_scalar(
+        let (id, lease): (i64, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
             "INSERT INTO oci_gc_candidates \
                  (storage_key, storage_backend, storage_path, source_repository_id, leased_at) \
              VALUES ($1, $2, $3, $4, NOW()) \
              ON CONFLICT (storage_backend, storage_path, storage_key) \
                  DO UPDATE SET recorded_at = NOW() \
-             RETURNING id",
+             RETURNING id, leased_at",
         )
         .bind(key)
         .bind(&scope.backend)
@@ -929,17 +1017,18 @@ pub(crate) async fn purge_key_unless_referenced(
             .await
             .map_err(db_err)?;
         if referenced {
-            sqlx::query("UPDATE oci_gc_candidates SET leased_at = NULL WHERE id = $1")
+            sqlx::query(RELEASE_LEASE_SQL)
                 .bind(id)
+                .bind(lease)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
         }
         tx.commit().await.map_err(db_err)?;
-        Result::Ok((id, referenced))
+        Result::Ok((id, lease, referenced))
     }
     .await;
-    let (id, referenced) = match leased {
+    let (id, lease, referenced) = match leased {
         Ok(leased) => leased,
         Err(e) => {
             tracing::warn!(storage_key = %key, error = %e, "Could not lease an object for repository-delete purge; leaving it to storage GC");
@@ -949,20 +1038,63 @@ pub(crate) async fn purge_key_unless_referenced(
     if referenced {
         return PurgeOutcome::Kept;
     }
-    match storage.delete(key).await {
-        Ok(()) | Err(AppError::NotFound(_)) => {
-            let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE id = $1")
+    finish_purge(db, storage, key, id, lease).await
+}
+
+/// Clear a purge's lease on its slot, only if it is still the purge's own.
+const RELEASE_LEASE_SQL: &str =
+    "UPDATE oci_gc_candidates SET leased_at = NULL WHERE id = $1 AND leased_at = $2";
+
+/// The delete half of [`purge_key_unless_referenced`], after its lease and
+/// reference check committed: delete the object within the lease `lease`
+/// stamped on slot `id`, then drop the slot, or release the lease on failure.
+/// Every step is guarded by that lease (#6968 RD1, RD3).
+pub(crate) async fn finish_purge(
+    db: &PgPool,
+    storage: &dyn StorageBackend,
+    key: &str,
+    id: i64,
+    lease: Option<chrono::DateTime<chrono::Utc>>,
+) -> PurgeOutcome {
+    use crate::services::storage_gc_service::{
+        candidate_lease_time_left, delete_within_lease, LeasedDelete,
+    };
+    let time_left = match candidate_lease_time_left(db, id, lease).await {
+        Ok(left) => left,
+        Err(e) => {
+            tracing::warn!(storage_key = %key, error = %e, "Could not read the repository-delete purge's lease; leaving the object to storage GC");
+            return PurgeOutcome::Failed;
+        }
+    };
+    let release = || async {
+        let _ = sqlx::query(RELEASE_LEASE_SQL)
+            .bind(id)
+            .bind(lease)
+            .execute(db)
+            .await;
+    };
+    match delete_within_lease(storage, key, time_left).await {
+        LeasedDelete::Deleted => {
+            let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE id = $1 AND leased_at = $2")
                 .bind(id)
+                .bind(lease)
                 .execute(db)
                 .await;
             PurgeOutcome::Deleted
         }
-        Err(e) => {
+        LeasedDelete::LeaseLost => {
+            tracing::warn!(storage_key = %key, "Repository-delete purge lost its lease before the delete; leaving the object to whoever holds the slot");
+            release().await;
+            PurgeOutcome::Failed
+        }
+        LeasedDelete::Failed(e) => {
             tracing::warn!(storage_key = %key, error = %e, "Failed to purge artifact object for repository delete");
-            let _ = sqlx::query("UPDATE oci_gc_candidates SET leased_at = NULL WHERE id = $1")
-                .bind(id)
-                .execute(db)
-                .await;
+            release().await;
+            PurgeOutcome::Failed
+        }
+        // The request may still land: the lease stays until it lapses.
+        LeasedDelete::TimedOut(e) => {
+            tracing::warn!(storage_key = %key, error = %e, "Repository-delete purge abandoned a slow delete");
             PurgeOutcome::Failed
         }
     }
@@ -1394,6 +1526,113 @@ mod tests {
         fx.teardown().await;
     }
 
+    /// #6968 RD1, RD3: after its lease and reference check, a purge deletes
+    /// only while that lease is still its own and fresh. A worker whose job
+    /// claim lapsed while it stalled finds the slot re-leased by the worker
+    /// that resumed the job (or by GC), or its own lease lapsed: it deletes
+    /// nothing and leaves the newer lease alone. Its unguarded delete and
+    /// slot drop let an upload commit a row for bytes about to be removed.
+    ///
+    /// FAILS WITHOUT THE FIX: the stale purges delete the object and drop
+    /// the newer lease.
+    #[tokio::test]
+    async fn a_purge_deletes_only_within_its_own_lease_6968() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (state, mem) = tdh::build_state_with_cloud(pool.clone(), "s3");
+        let location = StorageLocation {
+            backend: "s3".to_string(),
+            path: String::new(),
+        };
+        let storage = state.storage_for_repo(&location).unwrap();
+        let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(&location);
+        type Lease = Option<chrono::DateTime<chrono::Utc>>;
+        let mut slots: Vec<(String, i64, Lease)> = Vec::new();
+        for _ in 0..3 {
+            let key = format!("rd1/{}", Uuid::new_v4().simple());
+            storage
+                .put(&key, bytes::Bytes::from_static(b"x"))
+                .await
+                .unwrap();
+            let (id, lease): (i64, Lease) = sqlx::query_as(
+                "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path) \
+                 VALUES ($1, $2, $3) RETURNING id, leased_at",
+            )
+            .bind(&key)
+            .bind(&scope.backend)
+            .bind(&scope.path)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(lease.is_some(), "the slot is leased");
+            slots.push((key, id, lease));
+        }
+        // 0: the resumed worker re-leased the slot (the trigger moves the
+        // lease with `recorded_at`).
+        let newer: Lease = sqlx::query_scalar(
+            "UPDATE oci_gc_candidates SET recorded_at = NOW() + INTERVAL '1 second' \
+             WHERE id = $1 RETURNING leased_at",
+        )
+        .bind(slots[0].1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // 1: this worker stalled past its own 15-minute lease.
+        slots[1].2 = sqlx::query_scalar(
+            "UPDATE oci_gc_candidates SET leased_at = leased_at - INTERVAL '16 minutes' \
+             WHERE id = $1 RETURNING leased_at",
+        )
+        .bind(slots[1].1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // 2: a fresh lease of its own.
+
+        let mut outcomes = Vec::new();
+        for (key, id, lease) in &slots {
+            outcomes.push(finish_purge(&pool, storage.as_ref(), key, *id, *lease).await);
+        }
+        let held: Vec<bool> = {
+            let objects = mem.objects.lock().unwrap();
+            slots
+                .iter()
+                .map(|(k, _, _)| objects.contains_key(k))
+                .collect()
+        };
+        let mut leases_after = Vec::new();
+        for (_, id, _) in &slots {
+            let lease: Option<Lease> =
+                sqlx::query_scalar("SELECT leased_at FROM oci_gc_candidates WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap();
+            leases_after.push(lease);
+        }
+        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE id = ANY($1)")
+            .bind(slots.iter().map(|s| s.1).collect::<Vec<_>>())
+            .execute(&pool)
+            .await;
+
+        assert_eq!(
+            outcomes,
+            vec![
+                PurgeOutcome::Failed,
+                PurgeOutcome::Failed,
+                PurgeOutcome::Deleted
+            ]
+        );
+        assert_eq!(held, vec![true, true, false]);
+        assert_eq!(
+            leases_after[0],
+            Some(newer),
+            "the resumed worker's lease must survive"
+        );
+        assert_eq!(leases_after[1], Some(None), "a lapsed lease is released");
+        assert_eq!(leases_after[2], None, "a finished purge drops its slot");
+    }
+
     /// #4311: the job's own purge (not only the per-key helper) keeps an
     /// object that an identical upload into another repository on the same
     /// storage deduplicated against after the job deleted the rows and
@@ -1504,6 +1743,96 @@ mod tests {
             "B's artifact must download: {downloaded:?}"
         );
         assert!(!own_left, "an object only A held is purged");
+    }
+
+    /// #6968 RD4: a row an upload commits after the job's last delete batch
+    /// is journaled before the repository row goes, so its object is purged
+    /// instead of leaking. The upload holds its uncommitted row (and with it
+    /// a key-share lock on the repository row) until the job waits on the
+    /// repository row, then commits.
+    ///
+    /// FAILS WITHOUT THE FIX: the repository delete cascaded the late row
+    /// with no journal row, and its object stayed forever.
+    #[tokio::test]
+    async fn a_row_committed_after_the_last_batch_is_journaled_6968() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let repo = fx
+            .state
+            .create_repository_service()
+            .get_by_id(fx.repo_id)
+            .await
+            .unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let claimed = claim(&fx.pool, Some(job.id))
+            .await
+            .unwrap()
+            .expect("claimed");
+        let lost = CancellationToken::new();
+        assert!(collect(&fx.state, &claimed).await.is_ok());
+
+        let late_key = format!("bulk/late-{}", Uuid::new_v4().simple());
+        let mut upload = fx.pool.begin().await.expect("begin upload");
+        sqlx::query(
+            "INSERT INTO artifacts \
+                 (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
+             VALUES ($1, 'late.bin', 'late.bin', 3, md5($2), 'application/octet-stream', $2)",
+        )
+        .bind(fx.repo_id)
+        .bind(&late_key)
+        .execute(&mut *upload)
+        .await
+        .expect("late upload row");
+        let pool = fx.pool.clone();
+        let (deleted, waited) = tokio::join!(delete_rows(&fx.state, &claimed, &lost), async {
+            let mut waited = false;
+            for _ in 0..500 {
+                waited = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' \
+                       AND query LIKE '%FROM repositories WHERE id = $1%')",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("poll job");
+                if waited {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            upload.commit().await.expect("commit late upload");
+            waited
+        });
+        let journaled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oci_gc_candidates \
+             WHERE storage_key = $1 AND source_repository_id = $2)",
+        )
+        .bind(&late_key)
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        let repo_left: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = $1)")
+                .bind(fx.repo_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+            .bind(&late_key)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+            .bind(job.id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert!(deleted.is_ok());
+        assert!(waited, "the job waited for the upload's row");
+        assert!(!repo_left, "the repository row is gone");
+        assert!(journaled, "the late row's key is journaled for the purge");
     }
 
     /// #4311: a job one replica holds the claim on is not claimed by another
