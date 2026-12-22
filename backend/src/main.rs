@@ -268,19 +268,13 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // Run migrations (skip with SKIP_MIGRATIONS=true when they run out of
     // band, e.g. `artifact-keeper db-migrate` in a pre-upgrade Job). The
-    // ledger repairs run either way (#2686).
+    // ledger repairs run either way (#2686), and a skipped start still
+    // refuses a database behind this binary (#6591).
     let skip_migrations = std::env::var("SKIP_MIGRATIONS")
         .unwrap_or_default()
         .eq_ignore_ascii_case("true");
 
-    if skip_migrations {
-        artifact_keeper_backend::migration_repair::repair_migration_ledger(&db_pool).await?;
-        tracing::info!("SKIP_MIGRATIONS=true, skipping automatic database migrations");
-    } else {
-        tracing::info!("Running database migrations...");
-        artifact_keeper_backend::migration_repair::apply_schema_migrations(&db_pool).await?;
-        tracing::info!("Database migrations complete");
-    }
+    artifact_keeper_backend::migration_repair::prepare_schema(&db_pool, skip_migrations).await?;
 
     // Provision admin user on first boot; returns true when setup lock is needed
     let setup_required = provision_admin_user(
@@ -679,11 +673,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         let storage_registry = storage_registry.clone();
         tokio::spawn(async move {
             let blob_refs_backfill_stats =
-                artifact_keeper_backend::services::manifest_blob_refs_backfill::run_backfill(
+                artifact_keeper_backend::services::manifest_blob_refs_backfill::run_backfill_exclusive(
                     &db_pool,
                     storage_registry,
                 )
-                .await;
+                .await
+                .unwrap_or_default();
             // A failed candidate (body missing from storage, over-cap, DB write
             // error) leaves that manifest ref-less, which keeps the blob-GC
             // readiness gate closed — the feature stays OFF. This log is the
@@ -694,8 +689,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                     edges_inserted = blob_refs_backfill_stats.edges_inserted,
                     candidates_failed = blob_refs_backfill_stats.candidates_failed,
                     "manifest_blob_refs backfill left {} live manifest(s) un-backfilled; \
-                     blob GC will stay gated off until they are resolved (re-pushed, or \
-                     the offending tag deleted)",
+                     blob GC stays gated off until they are resolved (the blob-GC tick \
+                     retries the backfill, or re-push them, or delete the offending tag)",
                     blob_refs_backfill_stats.candidates_failed
                 );
             } else {
@@ -4721,6 +4716,34 @@ mod tests {
         };
         let err = boot.startup_error().await;
         assert!(err.contains("Listener configuration"), "{err}");
+    }
+
+    /// #6591: with SKIP_MIGRATIONS=true a binary that embeds a migration the
+    /// database has not applied refuses to start instead of serving on the
+    /// older schema.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_server_with_skip_migrations_refuses_a_database_behind_it_6591() {
+        let Some(boot) = Boot::prepare(&[
+            ("SKIP_MIGRATIONS", "true".into()),
+            ("PLUGINS_ENABLED", "false".into()),
+        ])
+        .await
+        else {
+            return;
+        };
+        let latest = artifact_keeper_backend::MIGRATOR
+            .iter()
+            .map(|m| m.version)
+            .max()
+            .expect("migrations");
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
+            .bind(latest)
+            .execute(&boot.iso.pool)
+            .await
+            .expect("unrecord the latest migration");
+        let err = boot.startup_error().await;
+        assert!(err.contains("SKIP_MIGRATIONS=true"), "{err}");
+        assert!(err.contains(&format!("[{latest}]")), "{err}");
     }
 
     /// A default backend without a proxy-cache arm whose filesystem facade
