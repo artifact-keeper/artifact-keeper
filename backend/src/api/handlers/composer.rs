@@ -839,7 +839,8 @@ fn is_valid_dist_reference(reference: &str) -> bool {
 struct ComposerRemoteDistTarget {
     /// `scheme://authority` of the REAL upstream dist URL.
     fetch_base: String,
-    /// Path (+query) of the REAL upstream dist URL, relative to `fetch_base`.
+    /// The REAL upstream dist URL, absolute, so its query reaches the
+    /// upstream as published, `/` included, as on the Virtual walk.
     fetch_path: String,
     /// Stable proxy-cache key (independent of the volatile URL).
     cache_path: String,
@@ -883,13 +884,14 @@ fn build_remote_dist_target(
             .into_response()
     })?;
 
-    let (fetch_base, fetch_path) = split_url_base_and_path(&entry.url).ok_or_else(|| {
+    let (fetch_base, relative_path) = split_url_base_and_path(&entry.url).ok_or_else(|| {
         (
             StatusCode::BAD_GATEWAY,
             "Upstream dist URL is not a valid http(s) URL",
         )
             .into_response()
     })?;
+    let fetch_path = format!("{fetch_base}/{relative_path}");
 
     // Pinned only when checked AND fixed by a git reference: an archive named
     // only by its version can be rebuilt, so it revalidates (#6767).
@@ -2056,10 +2058,7 @@ async fn composer_virtual_member_dist_urls(
         for (member_id, target) in futures::future::join_all(lookups).await {
             match target {
                 Ok(target) => {
-                    targets.urls.insert(
-                        member_id,
-                        format!("{}/{}", target.fetch_base, target.fetch_path),
-                    );
+                    targets.urls.insert(member_id, target.fetch_path);
                     if let Some(sha1) = target.expected_sha1 {
                         targets.sha1.insert(member_id, sha1);
                     }
@@ -6157,7 +6156,10 @@ mod metadata_db_tests {
         let target = build_remote_dist_target(&doc, "monolog/monolog", "2.0.0", "aaa111")
             .expect("public github dist URL must resolve");
         assert_eq!(target.fetch_base, "https://api.github.com");
-        assert_eq!(target.fetch_path, "repos/Seldaek/monolog/zipball/aaa111");
+        assert_eq!(
+            target.fetch_path,
+            "https://api.github.com/repos/Seldaek/monolog/zipball/aaa111"
+        );
         // #6767: pinned by reference, the upstream sha1 kept for the fill.
         assert_eq!(
             target.cache_path,
@@ -6595,6 +6597,43 @@ mod remote_dist_6767 {
             &archive[..],
             "the dist URL's query must reach the upstream"
         );
+    }
+
+    /// A signed or gateway dist URL can carry an unencoded `/` in its query.
+    /// A Remote fetches it absolute, as the Virtual walk does, so the relative
+    /// path check that refuses a `/` after `?` never sees it.
+    #[tokio::test]
+    async fn remote_dist_query_with_a_slash_is_fetched_6767() {
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let archive = b"PK\x03\x04 the archive the gateway names".to_vec();
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(doc(
+                &format!("{}/dl?file=builds/widget.zip&sig=abc", server.uri()),
+                &sha1_hex(&archive),
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl"))
+            .and(query_param("file", "builds/widget.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
+            .mount(&server)
+            .await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+
+        let (status, body) = get(
+            tdh::router_anon(super::router(), state),
+            dist_uri(&fx.repo_key),
+        )
+        .await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(&body[..], &archive[..]);
     }
 
     /// The upstream publishes a new archive (new URL, new `shasum`) with every
