@@ -94,8 +94,8 @@ to (see the upgrade note below).
 
 ### Quality gates and promotion rules
 
-A promotion evaluates the quality gate of the source repository: its own gate,
-else the global one. A gate with `enforce_on_promotion: false` is skipped, and a
+A direct or bulk promotion evaluates the quality gate of the source repository:
+its own gate, else the global one. A gate with `enforce_on_promotion: false` is skipped, and a
 repository's own gate with that setting is not replaced by the global gate.
 Quality gates are not evaluated on download: `enforce_on_download: true` is
 refused, and a stored `true` has no effect. Use a scan policy to refuse

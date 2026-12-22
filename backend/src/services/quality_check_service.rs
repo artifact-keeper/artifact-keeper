@@ -713,7 +713,8 @@ impl QualityCheckService {
 
     /// The enabled quality gate that applies to a repository: its own, else
     /// the global one. Among several gates of the same scope one enforced on
-    /// promotion comes first, then the oldest, so the choice is stable.
+    /// promotion comes first, then one that blocks, then the oldest, so the
+    /// choice is stable and a warning never hides a block.
     async fn applicable_gate(&self, repository_id: Uuid) -> Result<Option<QualityGate>> {
         sqlx::query_as(
             r#"
@@ -724,7 +725,8 @@ impl QualityCheckService {
                    action, is_enabled, accepted_grade_status, created_at, updated_at
             FROM quality_gates
             WHERE is_enabled = true AND (repository_id = $1 OR repository_id IS NULL)
-            ORDER BY repository_id NULLS LAST, enforce_on_promotion DESC, created_at, id
+            ORDER BY repository_id NULLS LAST, enforce_on_promotion DESC,
+                     (action = 'block') DESC, created_at, id
             LIMIT 1
             "#,
         )
@@ -1359,7 +1361,21 @@ impl QualityCheckService {
         .ok_or_else(|| AppError::NotFound("Quality check issue not found".to_string()))?;
 
         info!(issue_id = %issue_id, user_id = %user_id, "Quality issue suppressed");
-        self.refresh_existing_health(artifact_id).await
+        self.refresh_health_after_suppression(artifact_id).await;
+        Ok(())
+    }
+
+    /// Bring the health row in line with a suppression that is already stored.
+    /// Best-effort: a gate reads the live counts, and the next check or
+    /// suppression refreshes the row again.
+    async fn refresh_health_after_suppression(&self, artifact_id: Uuid) {
+        if let Err(e) = self.refresh_existing_health(artifact_id).await {
+            warn!(
+                artifact_id = %artifact_id,
+                error = %e,
+                "Health totals not refreshed after a quality issue suppression change"
+            );
+        }
     }
 
     /// Unsuppress a quality issue.
@@ -1379,7 +1395,8 @@ impl QualityCheckService {
         .ok_or_else(|| AppError::NotFound("Quality check issue not found".to_string()))?;
 
         info!(issue_id = %issue_id, "Quality issue unsuppressed");
-        self.refresh_existing_health(artifact_id).await
+        self.refresh_health_after_suppression(artifact_id).await;
+        Ok(())
     }
 
     /// List quality gates, optionally filtered by repository.
@@ -1768,6 +1785,42 @@ mod tests {
             .iter()
             .map(|v| (v.rule.as_str(), v.actual.as_str()))
             .collect()
+    }
+
+    /// #7411: with several gates of one scope, one that blocks a promotion is
+    /// chosen over an older one that warns, and one enforced on promotion over
+    /// one that is not.
+    #[tokio::test]
+    async fn a_blocking_gate_wins_over_an_older_warning_7411() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let svc = QualityCheckService::new(fx.pool.clone());
+        let mut expected = None;
+        for (name, enforced, action, age) in [
+            ("not-enforced", false, "block", 3),
+            ("warns", true, "warn", 2),
+            ("blocks", true, "block", 1),
+        ] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO quality_gates (repository_id, name, enforce_on_promotion, action, \
+                     is_enabled, created_at) \
+                 VALUES ($1, $2, $3, $4, true, NOW() - make_interval(hours => $5)) RETURNING id",
+            )
+            .bind(fx.repo_id)
+            .bind(name)
+            .bind(enforced)
+            .bind(action)
+            .bind(age)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("gate");
+            expected = Some(id);
+        }
+        let chosen = svc.applicable_gate(fx.repo_id).await.expect("lookup");
+        fx.teardown().await;
+        assert_eq!(chosen.map(|gate| gate.id), expected);
     }
 
     /// #7411: each `max_*_issues` limit counts its own severity, and a

@@ -7404,8 +7404,7 @@ mod tests {
         }
 
         /// #7411: a gate with `enforce_on_promotion = false` does not refuse a
-        /// promotion, and the global gate does not take its place. The control
-        /// is the same gate with the flag on.
+        /// promotion. The control is the same gate with the flag on.
         #[tokio::test]
         async fn test_gate_not_enforced_on_promotion_is_ignored_7411() {
             let Some(pool) = tdh::try_pool().await else {
