@@ -12,7 +12,11 @@ use uuid::Uuid;
 
 use crate::api::handlers::artifacts::check_artifact_visibility;
 use crate::api::handlers::repositories::require_repo_action;
-use crate::api::middleware::auth::AuthExtension;
+use crate::api::handlers::repositories::{
+    member_config_grant_visibility, member_grant_visibility, reads_repository_config,
+    require_repo_id_config_visible,
+};
+use crate::api::middleware::auth::{AuthExtension, WRITE_ARTIFACTS_SCOPE};
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
@@ -23,7 +27,26 @@ use crate::models::sbom::{
 use crate::services::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
 use crate::services::environment_lock::{self, LockedEnvironment};
 use crate::services::environment_sbom;
+use crate::services::repository_service::RepoVisibility;
 use crate::services::sbom_service::{DependencyInfo, LicenseCheckResult, SbomService};
+
+/// The scope a token needs to delete an SBOM, as for deleting an artifact.
+const DELETE_ARTIFACTS_SCOPE: &str = "delete:artifacts";
+
+/// One answer for a license policy that does not exist and for one the caller
+/// may not read (GHSA-gj2p-hv3v-g2cr).
+const LICENSE_POLICY_NOT_FOUND_MSG: &str = "License policy not found";
+
+/// The answer when no license policy applies, and when the repository named
+/// is out of the caller's reach.
+const NO_LICENSE_POLICY_MSG: &str = "No license policy configured";
+
+/// The 403 for a repository-restricted token whose compliance check would use
+/// the global license policy: with no `repository_id`, or for a repository
+/// that has no policy of its own.
+const GLOBAL_POLICY_RESTRICTED_MSG: &str =
+    "A repository-restricted token cannot check against the global license policy; \
+     give the repository a license policy of its own or use an unrestricted token";
 
 /// Not-found messages for artifact-scoped endpoints. Proxy-cached (Remote)
 /// objects are listed with a synthetic, SHA-256-derived id and have no row in
@@ -365,19 +388,25 @@ async fn generate_environment_sbom(
     body: Bytes,
 ) -> Result<EnvironmentSbomBody> {
     let format = parse_proxy_sbom_format(query.format.as_deref())?;
-    let env = environment_lock::parse_named_lockfile(&query.filename, body.as_ref())?;
-    let selection = ScopeSelection {
-        environment: query.environment.as_deref(),
-        platform: query.platform.as_deref(),
-    };
-    render_environment_sbom(
-        &query.filename,
-        &env,
-        format,
-        &selection,
-        MAX_ENVIRONMENT_SBOM_RESPONSE_BYTES,
-    )
-    .map(EnvironmentSbomBody)
+    // The parse and the render are one job: both are CPU-bound on a body the
+    // caller controls, and the render walks the whole graph the parse built,
+    // so it holds the same slot until it is done.
+    environment_lock::run_lockfile_job(move || {
+        let env = environment_lock::parse_named_lockfile(&query.filename, body.as_ref())?;
+        let selection = ScopeSelection {
+            environment: query.environment.as_deref(),
+            platform: query.platform.as_deref(),
+        };
+        render_environment_sbom(
+            &query.filename,
+            &env,
+            format,
+            &selection,
+            MAX_ENVIRONMENT_SBOM_RESPONSE_BYTES,
+        )
+        .map(EnvironmentSbomBody)
+    })
+    .await
 }
 
 /// Which graphs of an environment to render: `None` on an axis selects all.
@@ -482,8 +511,10 @@ pub(crate) fn render_environment_sbom(
     out.write_all(&head[..head.len() - 1])
         .and_then(|()| out.write_all(b",\"graphs\":["))
         .map_err(|_| too_large())?;
+    // Sorted out by graph once, not filtered again for every graph.
+    let index = environment_sbom::ScopeIndex::new(env);
     for (i, scope) in scopes.iter().enumerate() {
-        let document = environment_sbom::generate_scope_document(env, name, format, scope);
+        let document = index.document(name, format, scope);
         let graph = serde_json::json!({
             "environment": scope.environment,
             "platform": scope.platform,
@@ -780,6 +811,10 @@ async fn generate_sbom(
     Extension(auth): Extension<AuthExtension>,
     Json(body): Json<GenerateSbomRequest>,
 ) -> Result<Json<SbomResponse>> {
+    // GHSA-gj2p-hv3v-g2cr: a token's action scopes are its ceiling. The
+    // repository `write` action below is the OWNER's grant; without this a
+    // `read:artifacts` token of a user who may write regenerated the SBOM.
+    auth.require_scope(WRITE_ARTIFACTS_SCOPE)?;
     // Cross-repo authorization (#2439): generating/regenerating an SBOM is a
     // write against a specific artifact, so gate FIRST on the canonical
     // artifact-visibility check (token scope + admin bypass + private-repo
@@ -1067,6 +1102,8 @@ async fn delete_sbom(
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>> {
+    // GHSA-gj2p-hv3v-g2cr: the token's own scope, ahead of its owner's grant.
+    auth.require_scope(DELETE_ARTIFACTS_SCOPE)?;
     // GHSA-ww52-pmcg-f53c: hard-deleting an SBOM is a repository `delete`,
     // not a read — visibility alone must not authorize it.
     ensure_sbom_repo_action(&state, &auth, id, "delete").await?;
@@ -1133,12 +1170,16 @@ async fn get_sbom_components(
     ),
     security(("bearer_auth" = []))
 )]
-async fn convert_sbom(
+pub(crate) async fn convert_sbom(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
     Json(body): Json<ConvertSbomRequest>,
 ) -> Result<Json<SbomContentResponse>> {
+    // GHSA-gj2p-hv3v-g2cr: converting persists a document, so the token needs
+    // the publish scope (which includes reading what it returns,
+    // GHSA-cq62-w9h8-9q63), ahead of its owner's grant.
+    auth.require_scope(WRITE_ARTIFACTS_SCOPE)?;
     // Cross-repo authorization (#2439): converting reads the SBOM's full
     // component inventory and persists convert rows, so resolve the SBOM's
     // owning repository and apply the same membership gate as the other
@@ -1344,7 +1385,7 @@ pub(crate) fn invalid_cve_history_path_message(id: &str) -> String {
     ),
     security(("bearer_auth" = []))
 )]
-async fn get_cve_history(
+pub(crate) async fn get_cve_history(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<String>,
@@ -1428,7 +1469,7 @@ pub(crate) fn invalid_cve_id_route_message(cve_id: &str) -> String {
     ),
     security(("bearer_auth" = []))
 )]
-async fn get_cve_history_by_cve(
+pub(crate) async fn get_cve_history_by_cve(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(cve_id): Path<String>,
@@ -1456,7 +1497,7 @@ async fn get_cve_history_by_cve(
     ),
     security(("bearer_auth" = []))
 )]
-async fn update_cve_status(
+pub(crate) async fn update_cve_status(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
@@ -1627,25 +1668,39 @@ async fn get_cve_trends(
 
 // === License Policies ===
 
-/// List all license policies
+/// List the license policies the caller may read: those of the repositories
+/// it reads, and the global ones for a credential not restricted to
+/// repositories
 #[utoipa::path(
     get,
     path = "/license-policies",
     context_path = "/api/v1/sbom",
     tag = "sbom",
     responses(
-        (status = 200, description = "List of license policies", body = Vec<LicensePolicyResponse>),
+        (status = 200, description = "The license policies the caller may read", body = Vec<LicensePolicyResponse>),
     ),
     security(("bearer_auth" = []))
 )]
-async fn list_license_policies(
+pub(crate) async fn list_license_policies(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<Vec<LicensePolicyResponse>>> {
-    let policies: Vec<LicensePolicy> =
-        sqlx::query_as("SELECT * FROM license_policies ORDER BY name")
-            .fetch_all(&state.db)
-            .await?;
+    // GHSA-gj2p-hv3v-g2cr: this used to return every repository's policy to
+    // any signed-in caller. A repository's policy is part of its
+    // configuration, so it is listed to those who can read that; a global
+    // policy to an instance-wide credential (see `reads_global_policy`).
+    let readable = config_readable_repo_scope(&state.db, &auth).await?;
+    let policies: Vec<LicensePolicy> = sqlx::query_as(
+        "SELECT * FROM license_policies \
+         WHERE (repository_id IS NULL AND $2) \
+            OR (repository_id IS NOT NULL \
+                AND ($1::uuid[] IS NULL OR repository_id = ANY($1))) \
+         ORDER BY name",
+    )
+    .bind(readable.as_allowed_repo_ids().map(<[Uuid]>::to_vec))
+    .bind(reads_global_policy(&auth))
+    .fetch_all(&state.db)
+    .await?;
 
     let responses: Vec<LicensePolicyResponse> = policies
         .into_iter()
@@ -1671,14 +1726,26 @@ async fn list_license_policies(
 )]
 async fn get_license_policy(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<LicensePolicyResponse>> {
     let policy: LicensePolicy = sqlx::query_as("SELECT * FROM license_policies WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await?
-        .ok_or_else(|| AppError::NotFound("License policy not found".into()))?;
+        .ok_or_else(|| AppError::NotFound(LICENSE_POLICY_NOT_FOUND_MSG.into()))?;
+    // GHSA-gj2p-hv3v-g2cr: as the listing decides, with one answer for a
+    // policy that does not exist and one out of the caller's reach.
+    match policy.repository_id {
+        Some(repo_id) => {
+            require_repo_id_config_visible(&state.db, &auth, repo_id, LICENSE_POLICY_NOT_FOUND_MSG)
+                .await?
+        }
+        None if !reads_global_policy(&auth) => {
+            return Err(AppError::NotFound(LICENSE_POLICY_NOT_FOUND_MSG.into()));
+        }
+        None => {}
+    }
 
     Ok(Json(LicensePolicyResponse::from(policy)))
 }
@@ -1777,22 +1844,37 @@ async fn delete_license_policy(
     request_body = CheckLicenseComplianceRequest,
     responses(
         (status = 200, description = "License compliance result", body = LicenseCheckResult),
-        (status = 404, description = "No license policy configured", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "The token has no scope that reads a policy, or is restricted to repositories and the check would use the global policy", body = crate::api::openapi::ErrorResponse),
+        (status = 404, description = "No license policy configured, or the repository is not visible to the caller", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
-async fn check_license_compliance(
+pub(crate) async fn check_license_compliance(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Json(body): Json<CheckLicenseComplianceRequest>,
 ) -> Result<Json<LicenseCheckResult>> {
+    // GHSA-gj2p-hv3v-g2cr: the answer describes a stored policy, so the token
+    // needs a scope that reads one, and a repository-restricted credential
+    // checks against its own repositories' policies only, never the global
+    // one.
+    if !reads_repository_config(&auth) {
+        return Err(AppError::Authorization(
+            "Token does not have required scope: read:repositories".to_string(),
+        ));
+    }
+    let restricted = matches!(auth.allowed_repo_ids, AccessScope::Restricted(_));
+    if restricted && body.repository_id.is_none() {
+        return Err(AppError::Authorization(GLOBAL_POLICY_RESTRICTED_MSG.into()));
+    }
     // Cross-repo authorization (#2443): a repo-scoped license-policy check reads
     // the targeted private repo's configured policy. Resolve the repo and apply
     // the same membership gate as the other repo-scoped SBOM routes
     // (existence-hiding 404) BEFORE reading. Missing repo, not-visible repo, and
     // no-policy all collapse to the same 404 so the id is not an existence
     // oracle. The global (no-repository) policy is org-wide and carries no
-    // per-repo data, so it stays open to any authenticated user.
+    // per-repo data, so it stays open to any signed-in user and to a token
+    // that is not restricted to some repositories.
     if let Some(repo_id) = body.repository_id {
         let repo: Option<(Uuid, RepositoryVisibility)> =
             sqlx::query_as("SELECT id, visibility FROM repositories WHERE id = $1")
@@ -1800,14 +1882,22 @@ async fn check_license_compliance(
                 .fetch_optional(&state.db)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
-        require_repo_visibility(&state.db, &auth, repo, "No license policy configured").await?;
+        require_repo_visibility(&state.db, &auth, repo, NO_LICENSE_POLICY_MSG).await?;
     }
 
     let service = SbomService::new(state.db.clone());
     let policy = service
         .get_license_policy(body.repository_id)
         .await?
-        .ok_or_else(|| AppError::NotFound("No license policy configured".into()))?;
+        .ok_or_else(|| AppError::NotFound(NO_LICENSE_POLICY_MSG.into()))?;
+    // A repository with no policy of its own falls back to the global one,
+    // which a repository-restricted credential does not read. Said plainly,
+    // as a 403: the caller has already been shown to read this repository,
+    // and a 404 worded like "no policy configured" would let a CI job that
+    // takes 404 as "nothing to check" stop checking licenses without notice.
+    if restricted && policy.repository_id.is_none() {
+        return Err(AppError::Authorization(GLOBAL_POLICY_RESTRICTED_MSG.into()));
+    }
 
     let result = service.check_license_compliance(&policy, &body.licenses);
     Ok(Json(result))
@@ -2281,10 +2371,42 @@ async fn ensure_repo_visibility(
 /// (`private_repo_ids_user_can_access`), as [`require_repo_visibility`]
 /// does for one repository. [`AuthExtension::access_scope`] alone is the token half
 /// only, which is `Admin` (everything) for any unscoped caller, admin or not.
-async fn readable_repo_scope(db: &sqlx::PgPool, auth: &AuthExtension) -> Result<AccessScope> {
-    use crate::api::handlers::repositories::member_grant_visibility;
-    use crate::services::repository_service::RepoVisibility;
-    let visibility = member_grant_visibility(Some(auth));
+pub(crate) async fn readable_repo_scope(
+    db: &sqlx::PgPool,
+    auth: &AuthExtension,
+) -> Result<AccessScope> {
+    readable_scope_for(db, auth, member_grant_visibility(Some(auth))).await
+}
+
+/// [`readable_repo_scope`] for repository CONFIGURATION rather than contents
+/// (GHSA-gj2p-hv3v-g2cr): the license policy and the scan policy and config a
+/// repository carries. The set form of
+/// [`require_repo_id_config_visible`], so a repositories scope reaches it as
+/// well as `read:artifacts`.
+pub(crate) async fn config_readable_repo_scope(
+    db: &sqlx::PgPool,
+    auth: &AuthExtension,
+) -> Result<AccessScope> {
+    readable_scope_for(db, auth, member_config_grant_visibility(Some(auth))).await
+}
+
+/// Whether this credential reads a GLOBAL (no repository) license or scan
+/// policy (GHSA-gj2p-hv3v-g2cr). A global policy belongs to the instance, so
+/// a credential restricted to some repositories does not read it, and a token
+/// needs a scope that reads repository configuration, as for a repository's
+/// own policy. Sessions and unrestricted tokens with such a scope do.
+pub(crate) fn reads_global_policy(auth: &AuthExtension) -> bool {
+    matches!(auth.allowed_repo_ids, AccessScope::Admin) && reads_repository_config(auth)
+}
+
+/// The scope behind [`readable_repo_scope`] and
+/// [`config_readable_repo_scope`], for the grant half `visibility` the
+/// credential's scopes decided.
+async fn readable_scope_for(
+    db: &sqlx::PgPool,
+    auth: &AuthExtension,
+    visibility: RepoVisibility,
+) -> Result<AccessScope> {
     if matches!(visibility, RepoVisibility::All) {
         // An admin passes the visibility half everywhere; only the token
         // scope narrows it.
@@ -6106,6 +6228,129 @@ package:
         assert!(
             !narrowed.expect("scope").grants(fx.repo_id),
             "a token scoped elsewhere does not read the granted repository"
+        );
+    }
+}
+
+/// GHSA-gj2p-hv3v-g2cr: every handler in this file decides on its caller.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod caller_gate_tests {
+    /// This reads the source: it proves each gate's NAME appears in the
+    /// handler's text, not that the gate runs, runs first, or decides the
+    /// answer. The behaviour is tested through the router in
+    /// `credential_scope_router_tests`.
+    ///
+    /// Each handler and the checks its body must name: the token's own action
+    /// scope where the route writes, and the gate that decides what this
+    /// caller may reach. A handler added to the file fails here until it is
+    /// listed with its gate, and none may ignore its caller.
+    const GATES: &[(&str, &[&str])] = &[
+        ("get_proxy_sbom", &["require_visible("]),
+        (
+            "generate_sbom",
+            &[
+                "require_scope(WRITE_ARTIFACTS_SCOPE)",
+                "require_repo_action(",
+            ],
+        ),
+        ("list_sboms", &["readable_repo_scope("]),
+        ("get_sbom", &["ensure_sbom_repo_access("]),
+        ("get_sbom_by_artifact", &["ensure_artifact_served("]),
+        (
+            "delete_sbom",
+            &[
+                "require_scope(DELETE_ARTIFACTS_SCOPE)",
+                "ensure_sbom_repo_action(",
+            ],
+        ),
+        ("get_sbom_components", &["ensure_sbom_repo_access("]),
+        (
+            "convert_sbom",
+            &[
+                "require_scope(WRITE_ARTIFACTS_SCOPE)",
+                "ensure_sbom_repo_action(",
+            ],
+        ),
+        (
+            "get_cve_history",
+            &["ensure_artifact_served(", "readable_cve_history("],
+        ),
+        ("get_cve_history_by_artifact", &["ensure_artifact_served("]),
+        ("get_cve_history_by_cve", &["readable_cve_history("]),
+        ("update_cve_status", &["enforce_admin_audited("]),
+        (
+            "update_cve_status_by_artifact_cve",
+            &["enforce_admin_audited("],
+        ),
+        (
+            "get_cve_trends",
+            &["ensure_repo_visibility(", "readable_repo_scope("],
+        ),
+        (
+            "list_license_policies",
+            &["config_readable_repo_scope(", "reads_global_policy("],
+        ),
+        (
+            "get_license_policy",
+            &["require_repo_id_config_visible(", "reads_global_policy("],
+        ),
+        ("upsert_license_policy", &["require_admin()"]),
+        ("delete_license_policy", &["require_admin()"]),
+        (
+            "check_license_compliance",
+            &["reads_repository_config(", "require_repo_visibility("],
+        ),
+    ];
+    /// Renders an uploaded lockfile: no stored data and nothing written.
+    const EXEMPT: &[&str] = &["generate_environment_sbom"];
+
+    #[test]
+    fn every_sbom_handler_gates_its_caller() {
+        let src = include_str!("sbom.rs");
+        let production = &src[..src.find("\nmod tests {").expect("the test module")];
+        // A handler is an `async fn` at any visibility that takes an
+        // `AuthExtension` extractor.
+        let starts: Vec<usize> = production
+            .match_indices("async fn ")
+            .map(|(i, _)| i)
+            .filter(|&i| {
+                let line = production[..i].rfind('\n').map_or(0, |p| p + 1);
+                matches!(&production[line..i], "" | "pub " | "pub(crate) ")
+            })
+            .collect();
+        let mut seen = 0;
+        for (idx, &start) in starts.iter().enumerate() {
+            let end = starts.get(idx + 1).copied().unwrap_or(production.len());
+            let body = &production[start..end];
+            let name: String = body["async fn ".len()..]
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            let signature = &body[..body.find("-> ").unwrap_or(body.len())];
+            if !signature.contains("AuthExtension>") {
+                continue;
+            }
+            seen += 1;
+            if EXEMPT.contains(&name.as_str()) {
+                continue;
+            }
+            let (_, gates) = GATES
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("`{name}` is a handler with no entry in GATES"));
+            for gate in *gates {
+                assert!(body.contains(gate), "`{name}` must call `{gate}`");
+            }
+            assert!(
+                !signature.contains("Extension(_auth)"),
+                "`{name}` ignores its caller"
+            );
+        }
+        assert_eq!(
+            seen,
+            GATES.len() + EXEMPT.len(),
+            "the scan or the list is stale"
         );
     }
 }

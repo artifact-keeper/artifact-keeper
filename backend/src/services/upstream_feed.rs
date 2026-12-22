@@ -538,8 +538,8 @@ impl FeedAction for PackumentInvalidationAction {
     async fn apply(&self, events: &[FeedEvent]) -> bool {
         // Resolve the covered repositories (and their virtuals) once per
         // batch; the per-event work is then pure cache invalidation.
-        let repos: Vec<(uuid::Uuid, String, Option<String>)> = match sqlx::query_as(
-            "SELECT id, key, upstream_url FROM repositories \
+        let repos: Vec<(uuid::Uuid, Option<String>)> = match sqlx::query_as(
+            "SELECT id, upstream_url FROM repositories \
              WHERE format = 'npm'::repository_format \
              AND repo_type = 'remote'::repository_type",
         )
@@ -552,21 +552,19 @@ impl FeedAction for PackumentInvalidationAction {
                 return false;
             }
         };
-        for (repo_id, repo_key, upstream_url) in repos {
+        for (repo_id, upstream_url) in repos {
             if !upstream_url
                 .as_deref()
                 .is_some_and(upstream_covered_by_npm_feed)
             {
                 continue;
             }
-            let virtual_keys = npm_packument_cache::virtual_repo_keys(&self.db, repo_id).await;
+            let virtual_ids = npm_packument_cache::virtual_repo_ids(&self.db, repo_id).await;
             for event in events {
-                self.cache
-                    .invalidate_package(&repo_key, &event.package)
-                    .await;
-                for virtual_key in &virtual_keys {
+                self.cache.invalidate_package(repo_id, &event.package).await;
+                for virtual_id in &virtual_ids {
                     self.cache
-                        .invalidate_package(virtual_key, &event.package)
+                        .invalidate_package(*virtual_id, &event.package)
                         .await;
                 }
             }
@@ -3036,14 +3034,14 @@ mod tests {
             etag: "\"test-etag\"".to_string(),
         };
         let base = "https://ak.example.test";
-        let changed = |repo: &str| {
+        let changed = |repo: uuid::Uuid| {
             crate::services::npm_packument_cache::cache_key(repo, "left-pad", false, false, base)
         };
-        for repo in [&covered_key, &other_key, &virtual_key] {
+        for repo in [covered_id, other_id, virtual_id] {
             cache.store(&changed(repo), entry.clone()).await;
         }
         let unrelated_key = crate::services::npm_packument_cache::cache_key(
-            &covered_key,
+            covered_id,
             "unrelated-pkg",
             false,
             false,
@@ -3059,15 +3057,15 @@ mod tests {
             .await;
 
         assert!(
-            cache.lookup(&changed(&covered_key)).await.is_none(),
+            cache.lookup(&changed(covered_id)).await.is_none(),
             "the covered remote repo must be invalidated"
         );
         assert!(
-            cache.lookup(&changed(&virtual_key)).await.is_none(),
+            cache.lookup(&changed(virtual_id)).await.is_none(),
             "virtual repos containing the covered remote must be invalidated"
         );
         assert!(
-            cache.lookup(&changed(&other_key)).await.is_some(),
+            cache.lookup(&changed(other_id)).await.is_some(),
             "repos proxying other upstreams are outside the feed's scope"
         );
         assert!(

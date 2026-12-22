@@ -455,7 +455,89 @@ enum DeleteOutcome {
     },
     /// The idempotent re-check found a new reference; the object was kept.
     StillReferenced,
+    /// The claim's lease lapsed, or another writer took the slot over, before
+    /// the delete could run within it (#6968 G3). The object was kept.
+    LeaseLost(String),
     Failed(String),
+}
+
+/// How much of a delete lease must be left when a delete starts (#6968 G3).
+/// The delete request is cut off this long before the lease ends, so it has
+/// finished, or been abandoned, before an upload or a scrub repair can see the
+/// lease as lapsed and trust the object again.
+pub(crate) const DELETE_LEASE_MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What [`delete_within_lease`] did.
+#[derive(Debug)]
+pub(crate) enum LeasedDelete {
+    /// The object is gone (or was already).
+    Deleted,
+    /// The lease was no longer the caller's, or too little of it was left;
+    /// nothing was deleted.
+    LeaseLost,
+    /// The delete failed; it did not land.
+    Failed(String),
+    /// The delete did not finish before the margin. It was abandoned, but the
+    /// request may still land, so the caller must leave its lease to lapse
+    /// instead of releasing it.
+    TimedOut(String),
+}
+
+/// Delete `key` within the time left on the caller's delete lease (#6968 G3,
+/// RD1, RD3, RD5).
+///
+/// The upload commit guard and the scrub repair trust an object again once
+/// the lease on its slot is older than 15 minutes. A delete that started
+/// after that, or ran past it, could remove bytes a row committed meanwhile
+/// (a slow store, a stalled process, a repository-delete worker that lost its
+/// claim). `time_left` is the lease's remaining time as the database clock
+/// sees it, read right before this call and `None` when the lease is no
+/// longer the caller's. The delete starts only with more than
+/// [`DELETE_LEASE_MARGIN`] left and is cut off at the margin.
+pub(crate) async fn delete_within_lease(
+    storage: &dyn StorageBackend,
+    key: &str,
+    time_left: Option<std::time::Duration>,
+) -> LeasedDelete {
+    let Some(budget) = time_left
+        .and_then(|left| left.checked_sub(DELETE_LEASE_MARGIN))
+        .filter(|budget| !budget.is_zero())
+    else {
+        return LeasedDelete::LeaseLost;
+    };
+    match tokio::time::timeout(budget, storage.delete(key)).await {
+        Ok(Ok(())) | Ok(Err(AppError::NotFound(_))) => LeasedDelete::Deleted,
+        Ok(Err(e)) => LeasedDelete::Failed(e.to_string()),
+        Err(_) => LeasedDelete::TimedOut(format!(
+            "the delete did not finish within the {}s left on its lease",
+            budget.as_secs()
+        )),
+    }
+}
+
+/// Time left on the delete lease `leased_at` that a writer stamped on the
+/// `oci_gc_candidates` row `id`, or `None` when the row no longer carries it
+/// (another writer took the slot over, the lease was released, or the row
+/// is gone). Read with `clock_timestamp()`, the same clock the upload commit
+/// guard compares the lease with.
+pub(crate) async fn candidate_lease_time_left(
+    db: &PgPool,
+    id: i64,
+    leased_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> sqlx::Result<Option<std::time::Duration>> {
+    let Some(leased_at) = leased_at else {
+        return Ok(None);
+    };
+    let left: Option<f64> = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM (leased_at + make_interval(secs => $3) - clock_timestamp()))::float8 \
+         FROM oci_gc_candidates WHERE id = $1 AND leased_at = $2",
+    )
+    .bind(id)
+    .bind(leased_at)
+    .bind(crate::services::artifact_service::GC_DELETE_LEASE_SECS)
+    .fetch_optional(db)
+    .await?;
+    Ok(left.map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0))))
 }
 
 /// Ceiling for `GC_TRASH_RETENTION_DAYS` (#2072): ten years. Anything larger is
@@ -1229,6 +1311,12 @@ impl CleanupSweepKind {
 }
 
 impl StorageGcService {
+    /// The registry the service reads and deletes through, for the blob-GC
+    /// tick's refs backfill retry (#6970).
+    pub(crate) fn storage_registry(&self) -> Arc<StorageRegistry> {
+        self.storage_registry.clone()
+    }
+
     pub fn new(db: PgPool, storage_registry: Arc<StorageRegistry>) -> Self {
         Self {
             db,
@@ -1706,7 +1794,7 @@ impl StorageGcService {
         // `oci_manifest_refs` parent re-tag, or a new live artifact
         // sharing the key), this returns `false` and the GC pass
         // skips the key to revisit on the next run.
-        match is_still_orphan(
+        let locked_ids = match is_still_orphan(
             &mut tx,
             &storage_key,
             &storage_backend,
@@ -1715,8 +1803,8 @@ impl StorageGcService {
         )
         .await
         {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(ids)) => ids,
+            Ok(None) => {
                 let _ = tx.rollback().await;
                 tracing::debug!(
                     storage_key = storage_key.as_str(),
@@ -1731,7 +1819,7 @@ impl StorageGcService {
                 result.errors.push(msg);
                 return None;
             }
-        }
+        };
 
         // Proxy-cache content is NOT this sweep's to reclaim (#3368). A
         // soft-deleted `artifacts` row can carry a `proxy-cache/` key: legacy
@@ -1763,12 +1851,14 @@ impl StorageGcService {
                 WHERE a.storage_key = $1 AND a.is_deleted = true
                   AND r.storage_backend = $2
                   AND (r.storage_backend <> 'filesystem' OR r.storage_path = $3)
+                  AND a.id = ANY($4)
             )
             "#,
         )
         .bind(&storage_key)
         .bind(&storage_backend)
         .bind(&storage_path)
+        .bind(&locked_ids)
         .execute(&mut *tx)
         .await
         {
@@ -1791,17 +1881,21 @@ impl StorageGcService {
         // that was never locked or re-checked here: a trashed row still
         // inside its retention window, or one whose own object lives under a
         // different filesystem root. Deleting it would empty that scope's
-        // trash entry and strand its object with no row (#2072).
+        // trash entry and strand its object with no row (#2072). Only the rows
+        // `is_still_orphan` locked and checked go (#6968 G4): one committed
+        // and trashed since is still inside its retention window.
         let purged: Vec<(uuid::Uuid, String)> = match sqlx::query_as(
             "DELETE FROM artifacts a USING repositories r \
              WHERE r.id = a.repository_id AND a.storage_key = $1 AND a.is_deleted = true \
                AND r.storage_backend = $2 \
                AND (r.storage_backend <> 'filesystem' OR r.storage_path = $3) \
+               AND a.id = ANY($4) \
              RETURNING a.repository_id, a.checksum_sha256",
         )
         .bind(&storage_key)
         .bind(&storage_backend)
         .bind(&storage_path)
+        .bind(&locked_ids)
         .fetch_all(&mut *tx)
         .await
         {
@@ -1931,6 +2025,12 @@ impl StorageGcService {
                         "Storage GC: key gained a reference after its claim; object kept"
                     );
                 }
+                DeleteOutcome::LeaseLost(msg) => {
+                    metrics::counter!("ak_storage_gc_deletes_skipped_lease_total", "sweep" => sweep)
+                        .increment(1);
+                    tracing::warn!("{}", msg);
+                    result.errors.push(msg);
+                }
                 DeleteOutcome::Failed(msg) => {
                     metrics::counter!("ak_storage_gc_delete_failures_total", "sweep" => sweep)
                         .increment(1);
@@ -1956,7 +2056,9 @@ impl StorageGcService {
                     }
                 }
                 DeleteOutcome::StillReferenced => {}
-                DeleteOutcome::Failed(msg) => tracing::warn!("Trash purge: {}", msg),
+                DeleteOutcome::LeaseLost(msg) | DeleteOutcome::Failed(msg) => {
+                    tracing::warn!("Trash purge: {}", msg)
+                }
             }
         }
         base_deleted
@@ -2003,12 +2105,49 @@ impl StorageGcService {
         // An already-absent object is success (#1660): a retry after a crash
         // between the delete and the journal cleanup must finish, not fail
         // forever. The cloud backends already map NotFound to Ok.
-        match c.storage.delete(&c.storage_key).await {
-            Ok(()) | Err(AppError::NotFound(_)) => {}
-            Err(e) => {
-                let msg = format_gc_error("delete storage key", &c.storage_key, &e.to_string());
+        //
+        // The delete runs only within this claim's lease (#6968 G3): once the
+        // lease lapses, an upload of the same bytes commits again and the
+        // re-check above no longer covers it.
+        let outcome = match c.journal {
+            DeleteJournal::External => match c.storage.delete(&c.storage_key).await {
+                Ok(()) | Err(AppError::NotFound(_)) => LeasedDelete::Deleted,
+                Err(e) => LeasedDelete::Failed(e.to_string()),
+            },
+            _ => match self.delete_lease_time_left(c).await {
+                Ok(left) => delete_within_lease(c.storage.as_ref(), &c.storage_key, left).await,
+                Err(e) => {
+                    let msg = format_gc_error("read delete lease", &c.storage_key, &e.to_string());
+                    self.release_journal(c, &msg).await;
+                    return DeleteOutcome::Failed(msg);
+                }
+            },
+        };
+        match outcome {
+            LeasedDelete::Deleted => {}
+            LeasedDelete::LeaseLost => {
+                let msg = format_gc_error(
+                    "delete storage key",
+                    &c.storage_key,
+                    "its delete lease lapsed or was taken over before the delete; object kept",
+                );
+                // Clears the lease only if it is still this claim's (a lapsed
+                // one holds nothing up any more).
+                self.release_journal(c, &msg).await;
+                return DeleteOutcome::LeaseLost(msg);
+            }
+            LeasedDelete::Failed(e) => {
+                let msg = format_gc_error("delete storage key", &c.storage_key, &e);
                 self.release_journal(c, &msg).await;
                 return DeleteOutcome::Failed(msg);
+            }
+            // The request may still land: keep the lease until it lapses.
+            LeasedDelete::TimedOut(e) => {
+                return DeleteOutcome::Failed(format_gc_error(
+                    "delete storage key",
+                    &c.storage_key,
+                    &e,
+                ));
             }
         }
 
@@ -2020,6 +2159,33 @@ impl StorageGcService {
             )
         });
         DeleteOutcome::Deleted { journal_error }
+    }
+
+    /// Time left on the lease a claimed delete holds (#6968 G3): its
+    /// `oci_gc_candidates` lease, or its cleanup-key claim, which the OCI push
+    /// path honours the same way. `None` when the claim no longer holds it.
+    async fn delete_lease_time_left(
+        &self,
+        c: &ClaimedDelete,
+    ) -> sqlx::Result<Option<std::time::Duration>> {
+        match c.journal {
+            DeleteJournal::Candidate { id, leased_at, .. } => {
+                candidate_lease_time_left(&self.db, id, leased_at).await
+            }
+            DeleteJournal::CleanupKey { id, token } => {
+                let left: Option<f64> = sqlx::query_scalar(
+                    "SELECT EXTRACT(EPOCH FROM (claim_expires_at - clock_timestamp()))::float8 \
+                     FROM oci_upload_cleanup_keys \
+                     WHERE id = $1 AND claim_token = $2 AND claim_expires_at IS NOT NULL",
+                )
+                .bind(id)
+                .bind(token)
+                .fetch_optional(&self.db)
+                .await?;
+                Ok(left.map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0))))
+            }
+            DeleteJournal::External => Ok(None),
+        }
     }
 
     /// Remove a claimed delete's journal row once it is settled (object gone,
@@ -4882,7 +5048,7 @@ pub(crate) async fn journal_repository_delete_keys(
 /// delete neither duplicates work nor restarts the sweep's grace window.
 /// Returns the number of candidate rows newly recorded.
 pub(crate) async fn record_oci_gc_candidates(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     repo_id: Uuid,
     location: &StorageLocation,
 ) -> Result<u64> {
@@ -5066,9 +5232,11 @@ async fn is_still_orphan(
     storage_backend: &str,
     storage_path: &str,
     trash_retention_days: u32,
-) -> sqlx::Result<bool> {
-    // Step 1: acquire row locks. We do not care about the returned
-    // rows; we just need them locked for the rest of the transaction.
+) -> sqlx::Result<Option<Vec<Uuid>>> {
+    // Step 1: acquire row locks, and keep the ids: the caller deletes only
+    // these rows (#6968 G4). A row committed after this lock was never
+    // checked against the retention window, and if it is trashed before the
+    // caller's delete it must stay in the trash.
     // `FOR UPDATE OF a` restricts the lock to the artifacts table so
     // we do not inadvertently lock the joined repositories row.
     //
@@ -5076,7 +5244,7 @@ async fn is_still_orphan(
     // filesystem root); cloud backends span every repo on the same
     // backend type because they all share one bucket and the same
     // storage_key resolves to the same object.
-    sqlx::query(
+    let locked: Vec<Uuid> = sqlx::query_scalar(
         r#"
         SELECT a.id
         FROM artifacts a
@@ -5120,7 +5288,10 @@ async fn is_still_orphan(
         .fetch_one(&mut **tx)
         .await?;
 
-    Ok(row.try_get::<bool, _>("still_orphan").unwrap_or(false))
+    Ok(row
+        .try_get::<bool, _>("still_orphan")
+        .unwrap_or(false)
+        .then_some(locked))
 }
 
 /// Re-verify the blob-orphan predicate for a single (repo, digest) inside
@@ -14304,11 +14475,150 @@ mod tests {
         rig.teardown().await;
 
         assert_ne!(first_lease, second_lease, "the slot changed hands");
-        assert!(result
-            .errors
-            .iter()
-            .any(|e| e.contains("injected delete failure")));
+        // #6968 RD1: the first claim no longer holds the slot, so it does not
+        // even try the delete; the claim that holds it now deletes.
+        assert!(
+            result.errors.iter().any(|e| e.contains("taken over")),
+            "{:?}",
+            result.errors
+        );
         assert_eq!(lease_after, second_lease, "the newer lease must survive");
+    }
+
+    /// Move the lease of `claimed` (and of its journal row) `secs` into the
+    /// past, as if the claim had been taken that long ago. `recorded_at` is
+    /// left alone, so the trigger of migration 302 keeps the moved lease.
+    async fn age_claim_lease(rig: &ProbeRig, claimed: &mut [ClaimedDelete], secs: i64) {
+        for c in claimed.iter_mut() {
+            if let DeleteJournal::Candidate { id, leased_at, .. } = &mut c.journal {
+                let aged: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+                    "UPDATE oci_gc_candidates \
+                     SET leased_at = leased_at - make_interval(secs => $2) \
+                     WHERE id = $1 RETURNING leased_at",
+                )
+                .bind(*id)
+                .bind(secs as f64)
+                .fetch_one(&rig.fx.pool)
+                .await
+                .expect("age lease");
+                *leased_at = aged;
+            }
+        }
+    }
+
+    /// #6968 G3: a claimed delete that reaches the store after its 15-minute
+    /// lease lapsed is not run. The upload commit guard trusts the object
+    /// again once the lease lapsed, so a delete landing now could remove the
+    /// bytes of a row committed meanwhile. The object stays, the lapsed lease
+    /// is released and the row is left for the candidate sweep.
+    ///
+    /// FAILS WITHOUT THE FIX: the delete ran and the object was gone.
+    #[tokio::test]
+    async fn claimed_delete_after_its_lease_lapsed_keeps_the_object_6968() {
+        let _gc_guard = storage_gc_test_guard().await;
+        let _blob_gc_guard = crate::api::handlers::test_db_helpers::blob_gc_serial_lock().await;
+        let Some(rig) = ProbeRig::setup("generic").await else {
+            return;
+        };
+        let keys = rig.seed_orphans(1).await;
+        let gc = rig.service();
+        let mut claimed = claim_seeded_orphan(&rig, &gc, &keys[0]).await;
+        // The pass stalled 16 minutes between its claim and the delete.
+        age_claim_lease(&rig, &mut claimed, 16 * 60).await;
+
+        let mut result = empty_gc_result(false);
+        gc.finish_claimed_deletes(claimed, &mut result).await;
+        let held = rig.storage.holds(&keys[0]);
+        let (_, lease_after) = journal_lease(&rig, &keys[0]).await;
+        let journal = rig.journal_rows(&keys).await;
+        rig.teardown().await;
+
+        assert!(held, "a delete past its lease must not run");
+        assert_eq!(result.storage_keys_deleted, 0);
+        assert!(
+            result.errors.iter().any(|e| e.contains("lapsed")),
+            "{:?}",
+            result.errors
+        );
+        assert_eq!(lease_after, None, "the lapsed lease is released");
+        assert_eq!(journal, 1, "the candidate sweep retries the key");
+    }
+
+    /// #6968 G3: a lease with less than [`DELETE_LEASE_MARGIN`] left is as
+    /// good as lapsed: the delete could still be in flight when it ends. One
+    /// with time to spare deletes as before.
+    #[tokio::test]
+    async fn claimed_delete_needs_the_margin_left_on_its_lease_6968() {
+        let _gc_guard = storage_gc_test_guard().await;
+        let _blob_gc_guard = crate::api::handlers::test_db_helpers::blob_gc_serial_lock().await;
+        let Some(rig) = ProbeRig::setup("generic").await else {
+            return;
+        };
+        let keys = rig.seed_orphans(2).await;
+        let gc = rig.service();
+        let mut late = claim_seeded_orphan(&rig, &gc, &keys[0]).await;
+        age_claim_lease(&rig, &mut late, 15 * 60 - 30).await;
+        let mut in_time = claim_seeded_orphan(&rig, &gc, &keys[1]).await;
+        age_claim_lease(&rig, &mut in_time, 10 * 60).await;
+
+        let mut result = empty_gc_result(false);
+        gc.finish_claimed_deletes(late, &mut result).await;
+        gc.finish_claimed_deletes(in_time, &mut result).await;
+        let late_held = rig.storage.holds(&keys[0]);
+        let in_time_held = rig.storage.holds(&keys[1]);
+        rig.teardown().await;
+
+        assert!(late_held, "30 s left is inside the margin");
+        assert!(!in_time_held, "5 minutes left is enough");
+        assert_eq!(result.storage_keys_deleted, 1);
+    }
+
+    /// A store that never answers a delete.
+    struct HangingStorage;
+
+    #[async_trait]
+    impl crate::storage::StorageBackend for HangingStorage {
+        async fn put(&self, _key: &str, _content: Bytes) -> crate::error::Result<()> {
+            Ok(())
+        }
+        async fn get(&self, key: &str) -> crate::error::Result<Bytes> {
+            Err(AppError::NotFound(key.to_string()))
+        }
+        async fn exists(&self, _key: &str) -> crate::error::Result<bool> {
+            Ok(true)
+        }
+        async fn delete(&self, _key: &str) -> crate::error::Result<()> {
+            futures::future::pending().await
+        }
+        async fn put_stream(
+            &self,
+            key: &str,
+            stream: futures::stream::BoxStream<'static, crate::error::Result<bytes::Bytes>>,
+        ) -> crate::error::Result<crate::storage::PutStreamResult> {
+            crate::storage::buffered_put_stream_fallback(self, key, stream).await
+        }
+    }
+
+    /// #6968 G3: the delete starts only with more than the margin left, and is
+    /// cut off at the margin so it cannot outlive the lease.
+    #[tokio::test]
+    async fn delete_within_lease_is_bounded_by_the_lease_6968() {
+        let secs = std::time::Duration::from_secs_f64;
+        let none = delete_within_lease(&MockStorage, "k", None).await;
+        let inside_margin = delete_within_lease(&MockStorage, "k", Some(secs(59.0))).await;
+        let ok = delete_within_lease(&MockStorage, "k", Some(secs(600.0))).await;
+        let started = std::time::Instant::now();
+        let hung = delete_within_lease(&HangingStorage, "k", Some(secs(60.3))).await;
+        let waited = started.elapsed();
+
+        assert!(matches!(none, LeasedDelete::LeaseLost), "{none:?}");
+        assert!(
+            matches!(inside_margin, LeasedDelete::LeaseLost),
+            "{inside_margin:?}"
+        );
+        assert!(matches!(ok, LeasedDelete::Deleted), "{ok:?}");
+        assert!(matches!(hung, LeasedDelete::TimedOut(_)), "{hung:?}");
+        assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
     }
 
     /// #2524: the storage phase re-checks a claimed key just before deleting
@@ -14347,6 +14657,101 @@ mod tests {
         assert!(held, "the object a new live row serves must survive");
         assert_eq!(result.storage_keys_deleted, 0);
         assert_eq!(journal, 0, "the live key's journal row is dropped");
+    }
+
+    /// #6968 G4: the orphan-key claim hard-deletes only the trashed rows it
+    /// locked and checked against the trash retention window. A row of the
+    /// same key committed after that check and trashed before the delete is
+    /// still inside its retention window and must stay restorable. The claim
+    /// is held between its check and its delete by a lock on
+    /// `promotion_approvals`, the statement in between.
+    ///
+    /// FAILS WITHOUT THE FIX: the delete picked trashed rows by `is_deleted`
+    /// alone and took the new row too.
+    #[tokio::test]
+    async fn claim_keeps_a_row_trashed_after_its_retention_check_6968() {
+        let _gc_guard = storage_gc_test_guard().await;
+        let _blob_gc_guard = crate::api::handlers::test_db_helpers::blob_gc_serial_lock().await;
+        let Some(rig) = ProbeRig::setup("generic").await else {
+            return;
+        };
+        let keys = rig.seed_orphans(1).await;
+        let gc = rig.service().with_trash_retention_days(1);
+        let page = gc
+            .select_orphans_page(Some(rig.fx.repo_id), &OrphanKeyCursor::default())
+            .await
+            .unwrap();
+        let row = page
+            .iter()
+            .find(|r| r.try_get::<String, _>("storage_key").ok().as_deref() == Some(&keys[0]))
+            .expect("the expired trashed row makes the key a candidate");
+
+        let mut gate = rig.fx.pool.begin().await.expect("begin gate");
+        sqlx::query("LOCK TABLE promotion_approvals IN EXCLUSIVE MODE")
+            .execute(&mut *gate)
+            .await
+            .expect("lock promotion_approvals");
+        let mut result = empty_gc_result(false);
+        let pool = rig.fx.pool.clone();
+        let repo_id = rig.fx.repo_id;
+        let key = keys[0].clone();
+        let (claimed, (held, fresh)) = tokio::join!(gc.claim_orphan_key(row, &mut result), async {
+            let mut held = false;
+            for _ in 0..500 {
+                held = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' \
+                       AND query LIKE '%DELETE FROM promotion_approvals%')",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("poll claim");
+                if held {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            // The same bytes are uploaded at another path and trashed now.
+            let fresh: Uuid = sqlx::query_scalar(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                     checksum_sha256, content_type, storage_key, is_deleted, deleted_at) \
+                 VALUES ($1, $2, 'payload.bin', 7, $3, 'application/octet-stream', $4, \
+                         true, NOW()) RETURNING id",
+            )
+            .bind(repo_id)
+            .bind(format!("dir/{}/payload.bin", Uuid::new_v4().simple()))
+            .bind("0".repeat(64))
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .expect("fresh trashed row");
+            gate.rollback().await.expect("release gate");
+            (held, fresh)
+        });
+        let fresh_left: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM artifacts WHERE id = $1)")
+                .bind(fresh)
+                .fetch_one(&rig.fx.pool)
+                .await
+                .unwrap();
+        // Let the re-check run: the fresh trashed row keeps the object.
+        if let Some(claimed) = claimed {
+            gc.finish_claimed_deletes(claimed, &mut result).await;
+        }
+        let object_held = rig.storage.holds(&keys[0]);
+        let _ = sqlx::query("DELETE FROM artifacts WHERE id = $1")
+            .bind(fresh)
+            .execute(&rig.fx.pool)
+            .await;
+        rig.teardown().await;
+
+        assert!(held, "the claim reached the gate");
+        assert!(
+            fresh_left,
+            "a row inside its retention window stays in the trash"
+        );
+        assert!(object_held, "and keeps its bytes");
+        assert_eq!(result.artifacts_removed, 1, "the expired row is reclaimed");
     }
 
     #[test]

@@ -1048,6 +1048,7 @@ macro_rules! reusable_scan_filters {
          AND scan_type = $2 \
          AND status = 'completed' \
          AND scan_completeness <> 'not_cataloged' \
+         AND COALESCE(scan_completeness_reason, '') NOT LIKE 'the distribution release of this%' \
          AND origin = 'local_scan' \
          AND pin_identity IS NOT DISTINCT FROM $5 \
          AND completed_at > NOW() - (CASE WHEN findings_count = 0 THEN $4 ELSE $3 END || ' days')::interval"
@@ -1791,6 +1792,10 @@ impl ScanResultService {
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         // 1. Reusable completed scan for these exact bytes (the #1373 path).
+        //    Not a scan that left an operating-system package ungraded: the
+        //    scanner never reuses one, so it would run again on this very row,
+        //    and a failure would then overwrite the row that says the package
+        //    is ungraded. Such a rescan gets a row of its own.
         let completed: Option<(Uuid,)> = sqlx::query_as(
             r#"
             SELECT id
@@ -1800,6 +1805,7 @@ impl ScanResultService {
               AND scan_type = $3
               AND status = 'completed'
               AND origin = 'local_scan'
+              AND COALESCE(scan_completeness_reason, '') <> ALL($6)
               AND completed_at > NOW() - (
                   CASE WHEN findings_count = 0 THEN $5 ELSE $4 END || ' days'
               )::interval
@@ -1812,6 +1818,11 @@ impl ScanResultService {
         .bind(scan_type)
         .bind(ttl_days.to_string())
         .bind(zero_findings_ttl_days.to_string())
+        .bind(vec![
+            crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON,
+            crate::services::scan_state::OS_RELEASE_DISAGREES_REASON,
+            crate::services::scan_state::OS_PACKAGE_IN_GENERIC_REASON,
+        ])
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -2040,8 +2051,45 @@ impl ScanResultService {
         .execute(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::copy_packages_in_tx(tx, new_scan.id, artifact_id, source_scan_id).await?;
 
         Ok(new_scan)
+    }
+
+    /// Copy the source scan's package inventory (`scan_packages`) onto a
+    /// reused scan row, in the caller's transaction (#6792).
+    ///
+    /// A reused row copies the source's findings and claims its
+    /// `inventory_status`, and the SBOM and Dependency-Track readers take
+    /// packages from an artifact's latest scans, which for a reused artifact
+    /// are the reused rows. Without the inventory those readers fell back to
+    /// the findings: only the vulnerable components, with purls synthesized
+    /// from the repository format (`pkg:docker/...` for every package of an
+    /// image pushed under a second tag), and the SBOM marked partial.
+    async fn copy_packages_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        target_scan_id: Uuid,
+        artifact_id: Uuid,
+        source_scan_id: Uuid,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO scan_packages (
+                scan_result_id, artifact_id, name, version, purl, license, source_target
+            )
+            SELECT $1, $2, name, version, purl, license, source_target
+            FROM scan_packages
+            WHERE scan_result_id = $3
+            ON CONFLICT (scan_result_id, name, COALESCE(version, '')) DO NOTHING
+            "#,
+        )
+        .bind(target_scan_id)
+        .bind(artifact_id)
+        .bind(source_scan_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
     }
 
     /// The reused rows pointing at `scan_id`, for a caller who can see a copy of
@@ -2239,6 +2287,7 @@ impl ScanResultService {
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::copy_packages_in_tx(&mut tx, target_scan_id, artifact_id, source_scan_id).await?;
 
         tx.commit()
             .await
@@ -2734,7 +2783,7 @@ impl ScanResultService {
                     created_at, is_reused, source_scan_id, scan_completeness, \
                     scan_completeness_reason, vuln_db_version, vuln_db_published_at \
              FROM scan_results WHERE {FILTER} \
-             ORDER BY created_at DESC LIMIT $7 OFFSET $8"
+             ORDER BY created_at DESC, id DESC LIMIT $7 OFFSET $8"
         );
         let results = sqlx::query_as::<_, ScanResult>(sqlx::AssertSqlSafe(page_sql))
             .bind(repository_id)
@@ -3081,7 +3130,8 @@ impl ScanResultService {
                     WHEN 'low' THEN 3
                     WHEN 'info' THEN 4
                 END,
-                created_at DESC
+                created_at DESC,
+                id
             LIMIT $5 OFFSET $6
             "#
         );
@@ -6087,6 +6137,115 @@ mod tests {
             cleanup_repo(&pool, repo_id).await;
         }
 
+        /// The package inventory an artifact's latest scans hold, as the SBOM
+        /// and Dependency-Track readers select it: `(name, purl)`, sorted.
+        async fn latest_inventory(pool: &PgPool, artifact_id: Uuid) -> Vec<(String, String)> {
+            let sql = format!(
+                "{}
+                SELECT DISTINCT sp.name, sp.purl
+                FROM scan_packages sp
+                WHERE sp.scan_result_id IN (SELECT id FROM latest_scans)
+                ORDER BY sp.name",
+                crate::services::scanner_service::LATEST_SCANS_FOR_ARTIFACT_CTE,
+            );
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(&*sql))
+                .bind(artifact_id)
+                .fetch_all(pool)
+                .await
+                .expect("read latest inventory");
+            rows.into_iter()
+                .map(|(n, p)| (n, p.unwrap_or_default()))
+                .collect()
+        }
+
+        /// #6792: an image pushed under a second tag has the same bytes, so
+        /// its scan reuses the first tag's. Both reuse paths must carry the
+        /// package inventory, not just the findings: without it the SBOM and
+        /// Dependency-Track readers fell back to the findings, with
+        /// `pkg:<repo format>` purls and a partial completeness mark.
+        #[tokio::test]
+        async fn reused_scans_carry_the_package_inventory_6792() {
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+
+            let repo_id = insert_test_repo(&pool).await;
+            let (src_aid, _) = insert_test_artifact(&pool, repo_id, "src").await;
+            let (copy_aid, copy_checksum) = insert_test_artifact(&pool, repo_id, "copy").await;
+            let (conv_aid, _) = insert_test_artifact(&pool, repo_id, "conv").await;
+
+            let src_scan_id = seed_completed_source_scan(&svc, src_aid, repo_id).await;
+            let packages = [
+                (
+                    "libssl1.1",
+                    "1.1.1d-0+deb10u3",
+                    "pkg:deb/debian/libssl1.1@1.1.1d-0%2Bdeb10u3?arch=amd64&distro=debian-10.4",
+                ),
+                (
+                    "libtest",
+                    "1.0.0",
+                    "pkg:deb/debian/libtest@1.0.0?arch=amd64&distro=debian-10.4",
+                ),
+                (
+                    "zlib1g",
+                    "1:1.2.11.dfsg-1",
+                    "pkg:deb/debian/zlib1g@1%3A1.2.11.dfsg-1?arch=amd64&distro=debian-10.4",
+                ),
+            ];
+            let raw: Vec<RawPackage> = packages
+                .iter()
+                .map(|(name, version, purl)| RawPackage {
+                    name: name.to_string(),
+                    version: Some(version.to_string()),
+                    purl: Some(purl.to_string()),
+                    license: None,
+                    source_target: Some("debian 10.4".to_string()),
+                })
+                .collect();
+            svc.create_packages(src_scan_id, src_aid, &raw)
+                .await
+                .expect("seed source inventory");
+            let expected: Vec<(String, String)> = packages
+                .iter()
+                .map(|(name, _, purl)| (name.to_string(), purl.to_string()))
+                .collect();
+            assert_eq!(latest_inventory(&pool, src_aid).await, expected);
+
+            // Auto-scan on upload: a new reused row.
+            svc.copy_scan_results(
+                src_scan_id,
+                copy_aid,
+                repo_id,
+                "dependency",
+                &copy_checksum,
+                None,
+            )
+            .await
+            .expect("copy_scan_results");
+            assert_eq!(
+                latest_inventory(&pool, copy_aid).await,
+                expected,
+                "copy_scan_results dropped the package inventory"
+            );
+
+            // Triggered scan: the pre-allocated row converted in place.
+            let target = svc
+                .create_scan_result(conv_aid, repo_id, "dependency")
+                .await
+                .expect("create target running scan");
+            svc.convert_to_reused(target.id, src_scan_id, conv_aid, None)
+                .await
+                .expect("convert_to_reused");
+            assert_eq!(
+                latest_inventory(&pool, conv_aid).await,
+                expected,
+                "convert_to_reused dropped the package inventory"
+            );
+
+            cleanup_repo(&pool, repo_id).await;
+        }
+
         fn raw_finding(cve: &str, class: crate::models::security::FindingClass) -> RawFinding {
             RawFinding {
                 severity: Severity::Medium,
@@ -6404,6 +6563,127 @@ mod tests {
             assert!(bogus.is_err(), "origin is constrained to known values");
 
             cleanup_repo(&pool, repo_id).await;
+        }
+
+        /// A rescan of a package whose completed scan could not grade it gets
+        /// a row of its own, so a failure cannot overwrite the row that says so:
+        /// the completed row stays completed and keeps its reason. A completed
+        /// scan with any other reason is still handed back.
+        #[tokio::test]
+        async fn a_rescan_of_an_ungraded_os_package_does_not_run_on_its_completed_row() {
+            use crate::services::scan_state::{
+                OS_PACKAGE_IN_GENERIC_REASON, OS_RELEASE_DISAGREES_REASON,
+                OS_RELEASE_UNKNOWN_REASON,
+            };
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            let reasons = [
+                (Some(OS_RELEASE_UNKNOWN_REASON), false),
+                (Some(OS_RELEASE_DISAGREES_REASON), false),
+                (Some(OS_PACKAGE_IN_GENERIC_REASON), false),
+                (Some("partial rootfs extraction"), true),
+                (None, true),
+            ];
+            let mut seen = Vec::new();
+            for (i, (reason, handed_back)) in reasons.iter().enumerate() {
+                let (aid, ck) = insert_test_artifact(&pool, repo_id, &format!("os-{i}")).await;
+                let scan_id = seed_completed_scan_with_pin(&svc, aid, repo_id, &ck, None).await;
+                sqlx::query("UPDATE scan_results SET scan_completeness_reason = $2 WHERE id = $1")
+                    .bind(scan_id)
+                    .bind(*reason)
+                    .execute(&pool)
+                    .await
+                    .expect("reason");
+                let (prepared, inserted) = svc
+                    .prepare_scan_placeholder(aid, repo_id, &ck, "grype", 3650, 3650)
+                    .await
+                    .expect("prepare");
+                // The rescan fails on whatever row it was given.
+                svc.fail_scan(prepared, "scanner crashed", None, chrono::Utc::now())
+                    .await
+                    .expect("fail");
+                let status: String =
+                    sqlx::query_scalar("SELECT status FROM scan_results WHERE id = $1")
+                        .bind(scan_id)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("status");
+                seen.push((*handed_back, prepared == scan_id, inserted, status));
+            }
+            cleanup_repo(&pool, repo_id).await;
+            for (handed_back, same_row, inserted, status) in seen {
+                assert_eq!(same_row, handed_back);
+                assert_eq!(inserted, !handed_back);
+                let expected = if handed_back { "failed" } else { "completed" };
+                assert_eq!(status, expected);
+            }
+        }
+
+        /// A scan that could not establish an operating-system package's
+        /// release is a verdict for nothing: a byte-identical upload does not
+        /// reuse it, the artifact's own rescan does not, and a promotion does
+        /// not carry it. The same row without the reason is all three.
+        #[tokio::test]
+        async fn a_scan_with_no_distribution_release_is_neither_reused_nor_carried() {
+            use crate::services::scan_state::{
+                OS_RELEASE_DISAGREES_REASON, OS_RELEASE_UNKNOWN_REASON,
+            };
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            let reasons = [
+                (Some(OS_RELEASE_UNKNOWN_REASON), false),
+                (Some(OS_RELEASE_DISAGREES_REASON), false),
+                (None, true),
+            ];
+            let mut seen = Vec::new();
+            for (i, (reason, usable)) in reasons.iter().enumerate() {
+                let (aid, ck) = insert_test_artifact(&pool, repo_id, &format!("rel-{i}")).await;
+                let scan_id = seed_completed_scan_with_pin(&svc, aid, repo_id, &ck, None).await;
+                sqlx::query("UPDATE scan_results SET scan_completeness_reason = $2 WHERE id = $1")
+                    .bind(scan_id)
+                    .bind(*reason)
+                    .execute(&pool)
+                    .await
+                    .expect("reason");
+                let reused = svc
+                    .find_reusable_scan(&ck, "grype", 3650, 3650, None)
+                    .await
+                    .expect("reusable")
+                    .map(|scan| scan.id);
+                let own = svc
+                    .find_own_reusable_scan(aid, &ck, "grype", 3650, 3650, None)
+                    .await
+                    .expect("own")
+                    .map(|scan| scan.id);
+                let carried: bool = sqlx::query_scalar(FIND_CARRYABLE_SCAN_SQL)
+                    .bind(&ck)
+                    .bind("grype")
+                    .bind("3650")
+                    .bind("3650")
+                    .bind(None::<&str>)
+                    .bind(aid)
+                    .bind(scan_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("carryable");
+                let row = (
+                    *usable,
+                    reused == Some(scan_id),
+                    own == Some(scan_id),
+                    carried,
+                );
+                seen.push(row);
+            }
+            cleanup_repo(&pool, repo_id).await;
+            for (usable, reused, own, carried) in seen {
+                assert_eq!((reused, own, carried), (usable, usable, usable));
+            }
         }
 
         /// #4425: a reused row (`source_scan_id` set) is never a dedup

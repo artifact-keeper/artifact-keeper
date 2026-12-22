@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Read;
@@ -193,7 +193,7 @@ impl HelmHandler {
     fn find_capped_chart_entry<R: Read>(reader: R, filename: &str) -> Result<Option<String>> {
         use crate::util::bounded_archive::{budgeted, max_ingest_archive_entries};
 
-        let gz = GzDecoder::new(reader);
+        let gz = MultiGzDecoder::new(reader);
         let mut archive = Archive::new(budgeted(gz));
 
         let max_entries = max_ingest_archive_entries();

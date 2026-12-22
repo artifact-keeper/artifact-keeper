@@ -6755,8 +6755,8 @@ pub(crate) async fn effective_virtual_scan_policy(
     virtual_id: Uuid,
     member_id: Uuid,
 ) -> Result<Option<MemberScanPolicy>, Response> {
-    let rows = read_scan_config_rows(db, virtual_id, &[virtual_id, member_id]).await?;
-    Ok(combined_member_policy(&rows, virtual_id, member_id))
+    let rows = read_chain_scan_configs(db, virtual_id, &[member_id]).await?;
+    Ok(chain_policy(rows.iter().map(|row| row.2.as_ref())))
 }
 
 /// The scan-on-proxy policy a DIRECT Remote pull is served under, or `None`
@@ -13031,31 +13031,38 @@ fn queued_scan_wait(state: &crate::api::SharedState) -> std::time::Duration {
 
 /// [`proxy_scan_and_record`] for the on-demand rescan of cached bytes (#3396).
 ///
-/// A rescan has no request coordinate, so it never pins. It records its
-/// verdict exactly as an inline scan would, except where it would overrule a
-/// stored blocking verdict it graded less of (see [`rescan_replacement`]):
+/// A rescan has no request coordinate, so it pins only an operating-system
+/// package, on the release `expected` carries (the one its stored verdict was
+/// graded on, else the one its own metadata names; see
+/// [`rescan_os_package_pin`](crate::api::handlers::proxy_scan_archive::rescan_os_package_pin)).
+/// It records its verdict exactly as an inline scan would, except where it
+/// would overrule a stored blocking verdict it graded less of (see
+/// [`rescan_replacement`]):
 ///
 /// * one graded as a request-pinned coordinate (a `.deb`, `.rpm` or `.apk`
 ///   of a release, a Go, Composer or Conan coordinate, #5628) is replaced
-///   only by a blocking result at least as severe, under the stored pin;
-///   otherwise the rescan is [`ProxyScanInconclusive::RequestPinned`];
+///   by a rescan that graded that same coordinate, and otherwise only by a
+///   blocking result at least as severe, under the stored pin; anything else
+///   is [`ProxyScanInconclusive::RequestPinned`];
 /// * any other one is not replaced by a `clean` result that cataloged fewer
 ///   components ([`ProxyScanInconclusive::ScanFailed`]).
 ///
 /// An inconclusive rescan leaves the stored verdict, inventory and findings
 /// as they are.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn proxy_rescan_and_record(
     state: &crate::api::SharedState,
     repo_id: Uuid,
     digest: &str,
     synthetic: &crate::models::artifact::Artifact,
     bytes: &Bytes,
+    expected: Option<&crate::services::scanner_service::ExpectedComponent>,
     mode: &ProxyScanMode,
     budget: std::time::Duration,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     scan_and_record(
-        state, repo_id, digest, synthetic, bytes, None, mode, budget, true,
+        state, repo_id, digest, synthetic, bytes, expected, mode, budget, true,
     )
     .await
 }
@@ -13072,7 +13079,8 @@ pub(crate) struct StoredRescanRow<'a> {
 /// What a rescan may do with the stored verdict for the same digest.
 #[derive(Debug, Clone)]
 pub(crate) enum RescanReplacement {
-    /// Record the rescan's verdict as an unpinned one.
+    /// Record the rescan's verdict under the pin the rescan graded as, which
+    /// is none unless it pinned an operating-system package on its release.
     Replace,
     /// Record the rescan's verdict under the stored pin (#5628): the stored
     /// verdict was graded as a request-pinned coordinate and the rescan finds
@@ -13090,25 +13098,35 @@ pub(crate) enum RescanReplacement {
 ///   ([`ExpectedComponent::pin_identity_is_request_pinned`](crate::services::scanner_service::ExpectedComponent::pin_identity_is_request_pinned),
 ///   #5628). An OS package is graded against the release its request names
 ///   (`rpm|openssl-libs|…|rhel:9`), and a Go, Composer or Conan archive as
-///   the coordinate its request names. The rescan has no request, so it
-///   grades the bytes as no release and no coordinate: a `.rpm` still
-///   catalogs its own header and finds nothing without a release feed. Such
-///   a rescan replaces the verdict only when it is blocking too and at least
-///   as severe, and the stored pin is kept. Anything less (a `clean`, or a
-///   lower severity that an opted-in severity threshold would serve) is
+///   the coordinate its request names. A rescan that graded that same
+///   coordinate (`rescan_pin`: an OS package pinned on its stored release)
+///   graded the same thing, so its verdict replaces the stored one in either
+///   direction. Any other rescan has no request, so it grades the bytes as
+///   no release and no coordinate: a `.rpm` still catalogs its own header
+///   and finds nothing without a release feed. Such a rescan replaces the
+///   verdict only when it is blocking too and at least as severe, and the
+///   stored pin is kept. Anything less (a `clean`, or a lower severity that
+///   an opted-in severity threshold would serve) is
 ///   [`ProxyScanInconclusive::RequestPinned`].
 /// * **Any other blocking verdict** is replaced by a `clean` one only when
-///   the rescan cataloged at least as many components as the stored verdict
-///   was graded on; otherwise [`ProxyScanInconclusive::ScanFailed`]. A rescan
+///   the rescan cataloged at least as many components as the largest catalog
+///   any recorded scan of the digest has reported
+///   ([`ProxyScanService::lookup_verdict_catalog`](crate::services::proxy_scan_service::ProxyScanService::lookup_verdict_catalog));
+///   otherwise [`ProxyScanInconclusive::ScanFailed`]. A rescan
 ///   that reported no catalog counts as having cataloged nothing.
 /// * Every other replacement (no stored row, a stored `clean`, a rescan that
 ///   finds vulnerabilities) is allowed, as before.
+///
+/// The bar is the high-water mark, not the count the CURRENT verdict was
+/// graded on: a partial rescan that still reports a finding replaces the row
+/// and would otherwise lower the bar for the next one (GHSA-59r3-w7wc-7j42).
 ///
 /// Severities rank as the download gate ranks them: a blocking verdict with
 /// no recorded severity counts as the most severe.
 pub(crate) fn rescan_replacement(
     stored: Option<StoredRescanRow<'_>>,
     new: &crate::services::scanner_service::ProxyScanVerdict,
+    rescan_pin: Option<&str>,
 ) -> RescanReplacement {
     use crate::services::proxy_scan_service::verdict_blocks;
     use crate::services::scanner_service::ExpectedComponent;
@@ -13120,6 +13138,11 @@ pub(crate) fn rescan_replacement(
         .pin_identity
         .filter(|p| ExpectedComponent::pin_identity_is_request_pinned(p))
     {
+        // Graded as the coordinate the stored verdict was graded as: the
+        // caller records it under that same pin.
+        if rescan_pin == Some(pin) {
+            return RescanReplacement::Replace;
+        }
         // `Severity` orders Critical first; `None` ranks above all of it.
         let rank = |s: Option<crate::models::security::Severity>| s.map_or(-1, |s| s as i32);
         let stored_severity = stored
@@ -13161,6 +13184,8 @@ async fn scan_and_record(
 
     let pss = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone());
     let mut pin = expected.map(crate::services::scanner_service::ExpectedComponent::pin_identity);
+    // A rescan writes only over the row its replacement rule compared with.
+    let mut observed = None;
     if rescan {
         // #3396, #5628: see `rescan_replacement`. An unreadable stored row
         // cannot be compared, so it is inconclusive too.
@@ -13174,13 +13199,15 @@ async fn scan_and_record(
                 return Err(ProxyScanInconclusive::ScanFailed);
             }
         };
-        let stored_row = stored.as_ref().map(|(v, c, p, sev)| StoredRescanRow {
+        observed = Some(stored.as_ref().and_then(|row| row.4));
+        let stored_row = stored.as_ref().map(|(v, c, p, sev, _)| StoredRescanRow {
             verdict: v,
             components_cataloged: *c,
             pin_identity: p.as_deref(),
             max_severity: sev.as_deref(),
         });
-        match rescan_replacement(stored_row, &verdict) {
+        match rescan_replacement(stored_row, &verdict, pin.as_deref()) {
+            // Under the rescan's own pin, if it had one.
             RescanReplacement::Replace => {}
             RescanReplacement::ReplaceKeepingPin(stored_pin) => pin = Some(stored_pin),
             RescanReplacement::Refuse(reason) => {
@@ -13201,16 +13228,27 @@ async fn scan_and_record(
             }
         }
     }
-    record_verdict_row(
+    let written = record_verdict_row(
         &pss,
         repo_id,
         digest,
         &filename,
         &verdict,
         pin.as_deref(),
-        None,
+        observed,
     )
     .await;
+    if !written {
+        // Only a rescan passes `observed`: another scan recorded a verdict for
+        // this digest between the read above and this write. The comparison
+        // was with a row that is gone, so nothing is overwritten.
+        tracing::warn!(
+            repo_id = %repo_id, file = %filename, digest = %digest,
+            "proxy rescan: the stored verdict changed while the rescan ran; inconclusive, \
+             stored verdict unchanged"
+        );
+        return Err(ProxyScanInconclusive::ScanFailed);
+    }
     record_verdict_detail(&pss, repo_id, digest, &filename, &verdict).await;
     Ok(verdict)
 }
@@ -15088,19 +15126,147 @@ pub(crate) async fn virtual_member_scan_policies(
     if !members.iter().any(scannable) {
         return Ok(vec![None; members.len()]);
     }
-    let mut ids: Vec<Uuid> = members
+    let ids: Vec<Uuid> = members
         .iter()
         .filter(|m| scannable(m))
         .map(|m| m.id)
         .collect();
-    ids.push(virtual_id);
-    let rows = read_scan_config_rows(db, virtual_id, &ids).await?;
+    let rows = read_chain_scan_configs(db, virtual_id, &ids).await?;
     Ok(members
         .iter()
         .map(|member| {
             scannable(member)
-                .then(|| combined_member_policy(&rows, virtual_id, member.id))
+                .then(|| {
+                    chain_policy(
+                        rows.iter()
+                            .filter(|row| row.0 == member.id)
+                            .map(|row| row.2.as_ref()),
+                    )
+                })
                 .flatten()
+        })
+        .collect())
+}
+
+/// The virtuals on the way from the requested virtual `$1` down to each of the
+/// members `$2`, as two recursive CTEs: `down(id)` is `$1` and every virtual
+/// nested under it; `up(member_id, repo_id)` is, for each member, every
+/// virtual that contains it directly or through nesting AND lies under `$1`.
+/// The walk up never leaves `down`: every repository on a path from `$1` to a
+/// member is one of `$1`'s descendants, so a member shared with unrelated
+/// virtuals costs nothing for them. Both use `UNION`, so a membership cycle
+/// ends the walk.
+macro_rules! virtual_chain_cte_sql {
+    () => {
+        r#"
+        WITH RECURSIVE down(id) AS (
+            SELECT $1::uuid
+            UNION
+            SELECT vrm.member_repo_id
+              FROM down
+              JOIN virtual_repo_members vrm ON vrm.virtual_repo_id = down.id
+              JOIN repositories r
+                ON r.id = vrm.member_repo_id AND r.repo_type = 'virtual'
+        ),
+        up(member_id, repo_id) AS (
+            SELECT m.id, vrm.virtual_repo_id
+              FROM unnest($2::uuid[]) AS m(id)
+              JOIN virtual_repo_members vrm ON vrm.member_repo_id = m.id
+             WHERE vrm.virtual_repo_id IN (SELECT id FROM down)
+            UNION
+            SELECT up.member_id, vrm.virtual_repo_id
+              FROM up
+              JOIN virtual_repo_members vrm ON vrm.member_repo_id = up.repo_id
+             WHERE vrm.virtual_repo_id IN (SELECT id FROM down)
+        )"#
+    };
+}
+
+/// `(member, nested virtual)` for every virtual strictly between `virtual_id`
+/// and each of `member_ids`: the requested virtual and the member themselves
+/// are left out. For a gate that reads each owner's policy itself (the OCI
+/// blob re-block) and has to count a nested virtual as an owner too.
+pub(crate) async fn nested_virtuals_between(
+    db: &PgPool,
+    virtual_id: Uuid,
+    member_ids: &[Uuid],
+) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as(concat!(
+        virtual_chain_cte_sql!(),
+        " SELECT member_id, repo_id FROM up WHERE repo_id <> $1 AND repo_id <> member_id"
+    ))
+    .bind(virtual_id)
+    .bind(member_ids)
+    .fetch_all(db)
+    .await
+}
+
+/// One side of a member's chain: `(member, repository on its chain, that
+/// repository's `scan_configs` row if it has one)`.
+type ChainScanConfig = (Uuid, Uuid, Option<ScanConfigRow>);
+
+/// The `scan_configs` of every repository on the way from `virtual_id` to
+/// each of `member_ids`, in ONE read: the requested virtual, the member, and
+/// every nested virtual between them. A nested virtual is a pane an operator
+/// can point clients at and configure like any other, so its policy must hold
+/// when the same member is reached through a virtual that contains it;
+/// reading only the two ends dropped it.
+///
+/// A member reachable along several paths gets the virtuals of all of them,
+/// which errs toward the stricter policy. A repository without a row comes
+/// back with `None` and reads as the column defaults, exactly as the two ends
+/// always have. An unreadable config is the retryable 503 of
+/// [`scan_config_unreadable`].
+async fn read_chain_scan_configs(
+    db: &PgPool,
+    virtual_id: Uuid,
+    member_ids: &[Uuid],
+) -> Result<Vec<ChainScanConfig>, Response> {
+    type Row = (
+        Uuid,
+        Uuid,
+        Option<bool>,
+        Option<String>,
+        Option<bool>,
+        Option<String>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(concat!(
+        virtual_chain_cte_sql!(),
+        r#",
+        chain(member_id, repo_id) AS (
+            SELECT member_id, repo_id FROM up
+            UNION
+            SELECT m.id, m.id FROM unnest($2::uuid[]) AS m(id)
+            UNION
+            SELECT m.id, $1::uuid FROM unnest($2::uuid[]) AS m(id)
+        )
+        SELECT chain.member_id, chain.repo_id, sc.scan_on_proxy, sc.proxy_scan_action,
+               sc.block_on_policy_violation, sc.severity_threshold
+          FROM chain
+          LEFT JOIN scan_configs sc ON sc.repository_id = chain.repo_id
+        "#
+    ))
+    .bind(virtual_id)
+    .bind(member_ids)
+    .fetch_all(db)
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            repo_id = %virtual_id, error = %e,
+            "could not read the scan-on-proxy config; failing the pull closed (#4365)"
+        );
+        scan_config_unreadable()
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|(member, repo, enabled, action, block, threshold)| {
+            let config = match (enabled, action, block, threshold) {
+                (Some(enabled), Some(action), Some(block), Some(threshold)) => {
+                    Some((enabled, action, block, threshold))
+                }
+                _ => None,
+            };
+            (member, repo, config)
         })
         .collect())
 }
@@ -15137,30 +15303,29 @@ async fn read_scan_config_rows(
         .collect())
 }
 
-/// The stricter-of-two policy for `member_id` behind `virtual_id`, from rows
-/// already read by [`read_scan_config_rows`]: [`stricter_scan_policy`] plus
-/// [`combined_severity_gate`] (so record-only, #3645, resolves the same way
-/// everywhere). `None` when neither side scans.
-fn combined_member_policy(
-    rows: &[(Uuid, ScanConfigRow)],
-    virtual_id: Uuid,
-    member_id: Uuid,
+/// The policy a member is served under, from the `scan_configs` of every
+/// side of its chain (`None` for a side without a row): the requested
+/// virtual, any nested virtual on the way, and the member itself. Folds
+/// [`stricter_scan_policy`] and the stricter severity gate over all of them,
+/// then applies [`combined_severity_gate`] (so record-only, #3645, resolves
+/// the same way everywhere). For two sides this is exactly the stricter-of-two
+/// of #3023. `None` when no side scans.
+fn chain_policy<'a>(
+    sides: impl Iterator<Item = Option<&'a ScanConfigRow>>,
 ) -> Option<MemberScanPolicy> {
-    let config = |id: Uuid| scan_policy_from_row(rows.iter().find(|r| r.0 == id).map(|r| &r.1));
-    let (virtual_enabled, virtual_action, virtual_gate) = config(virtual_id);
-    let (member_enabled, member_action, member_gate) = config(member_id);
-    let (enabled, action) = stricter_scan_policy(
-        virtual_enabled,
-        virtual_action,
-        member_enabled,
-        member_action,
-    );
-    enabled.then(|| {
-        (
-            action,
-            combined_severity_gate(action, virtual_gate, member_gate),
-        )
-    })
+    use crate::services::proxy_scan_service::ProxySeverityGate;
+    let (enabled, action, gate) = sides.map(scan_policy_from_row).reduce(
+        |(enabled, action, gate), (side_enabled, side_action, side_gate)| {
+            let (enabled, action) =
+                stricter_scan_policy(enabled, action, side_enabled, side_action);
+            (
+                enabled,
+                action,
+                ProxySeverityGate::stricter(gate, side_gate),
+            )
+        },
+    )?;
+    enabled.then(|| (action, combined_severity_gate(action, gate, gate)))
 }
 
 /// A Virtual download walk with scan-on-proxy (#4100), over an
@@ -17061,7 +17226,93 @@ mod tests {
         stored: Option<StoredRescanRow<'_>>,
         new: &crate::services::scanner_service::ProxyScanVerdict,
     ) -> String {
-        format!("{:?}", rescan_replacement(stored, new))
+        format!("{:?}", rescan_replacement(stored, new, None))
+    }
+
+    /// [`decide`] for a rescan that graded the bytes as `rescan_pin`.
+    fn decide_pinned(
+        stored: Option<StoredRescanRow<'_>>,
+        new: &crate::services::scanner_service::ProxyScanVerdict,
+        rescan_pin: &str,
+    ) -> String {
+        format!("{:?}", rescan_replacement(stored, new, Some(rescan_pin)))
+    }
+
+    /// GHSA-59r3-w7wc-7j42, the property the Lean model proves
+    /// (`cleared_only_by_a_rescan_as_thorough_as_any_before`): over any
+    /// sequence of rescans, a blocking verdict stops blocking only on a rescan
+    /// that cataloged at least as many components as every scan before it.
+    ///
+    /// The stored row is modelled as the upsert leaves it: the verdict is
+    /// replaced, the bar is the running maximum.
+    mod rescan_sequence_props {
+        use super::super::{rescan_replacement, RescanReplacement, StoredRescanRow};
+        use crate::services::scanner_service::{aggregate_proxy_verdict, ProxyScanVerdict};
+        use proptest::prelude::*;
+
+        fn rescan(vulnerable: bool, cataloged: Option<i32>) -> ProxyScanVerdict {
+            let findings = if vulnerable {
+                vec![crate::models::security::RawFinding {
+                    severity: crate::models::security::Severity::High,
+                    title: "CVE test".to_string(),
+                    description: None,
+                    cve_id: Some("CVE-2026-0001".to_string()),
+                    affected_component: Some("x".to_string()),
+                    affected_version: Some("1.0".to_string()),
+                    fixed_version: None,
+                    source: Some("grype".to_string()),
+                    source_url: None,
+                    finding_class: crate::models::security::FindingClass::Vulnerability,
+                }]
+            } else {
+                Vec::new()
+            };
+            let mut v = aggregate_proxy_verdict(&findings, Some("grype-test".to_string()));
+            v.components_cataloged = cataloged;
+            v
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4000))]
+
+            #[test]
+            fn a_blocking_verdict_is_cleared_only_by_a_rescan_as_thorough_as_any_before(
+                first in 0i32..40,
+                rescans in proptest::collection::vec(
+                    (any::<bool>(), proptest::option::of(0i32..40)),
+                    0..8,
+                ),
+            ) {
+                let mut verdict = "vulnerable";
+                let mut bar: Option<i32> = Some(first);
+                let mut most_seen = first;
+                for (vulnerable, cataloged) in rescans {
+                    let new = rescan(vulnerable, cataloged);
+                    let stored = StoredRescanRow {
+                        verdict,
+                        components_cataloged: bar,
+                        pin_identity: None,
+                        max_severity: Some("high"),
+                    };
+                    if matches!(
+                        rescan_replacement(Some(stored), &new, None),
+                        RescanReplacement::Refuse(_)
+                    ) {
+                        continue; // inconclusive: the stored row is untouched
+                    }
+                    let seen = cataloged.unwrap_or(0);
+                    if verdict == "vulnerable" && !vulnerable {
+                        prop_assert!(
+                            seen >= most_seen,
+                            "cleared by a rescan that cataloged {seen}, after one that cataloged {most_seen}"
+                        );
+                    }
+                    verdict = new.verdict_token();
+                    bar = Some(bar.unwrap_or(0).max(seen));
+                    most_seen = most_seen.max(seen);
+                }
+            }
+        }
     }
 
     /// A rescan replaces a stored `vulnerable` verdict with `clean` only when
@@ -17229,6 +17480,71 @@ mod tests {
         );
         assert_eq!(
             decide(npm_row(), &rescan_verdict(Some(Severity::Low), Some(1))),
+            "Replace"
+        );
+    }
+
+    /// GHSA-x3mh-8r9w-7f29: a rescan that pinned an operating-system package
+    /// on the release its stored verdict was graded on graded the same
+    /// coordinate, so it replaces that verdict in either direction. A rescan
+    /// pinned as anything else is held to the #5628 rule, like an unpinned one.
+    #[test]
+    fn rescan_pinned_as_the_stored_coordinate_replaces_its_verdict() {
+        use crate::models::security::Severity;
+        let deb12 = "debian|openssl|3.0.11-1~deb12u2|debian:12";
+        let deb11 = "debian|openssl|3.0.11-1~deb12u2|debian:11";
+        let sev = Some("critical");
+        let critical = |pin| Some(stored_row("vulnerable", Some(1), Some(pin), sev));
+        for new in [
+            rescan_verdict(None, Some(1)),
+            rescan_verdict(None, None),
+            rescan_verdict(Some(Severity::Low), Some(1)),
+            rescan_verdict(Some(Severity::Critical), Some(1)),
+        ] {
+            assert_eq!(decide_pinned(critical(deb12), &new, deb12), "Replace");
+        }
+        // Graded on another release: not the stored coordinate.
+        assert_eq!(
+            decide_pinned(critical(deb12), &rescan_verdict(None, Some(1)), deb11),
+            "Refuse(RequestPinned)"
+        );
+        assert_eq!(
+            decide_pinned(
+                critical(deb12),
+                &rescan_verdict(Some(Severity::Low), Some(1)),
+                deb11
+            ),
+            "Refuse(RequestPinned)"
+        );
+        assert_eq!(
+            decide_pinned(
+                critical(deb12),
+                &rescan_verdict(Some(Severity::Critical), Some(1)),
+                deb11
+            ),
+            format!("ReplaceKeepingPin({deb12:?})")
+        );
+        // A stored blocking verdict with no pin keeps the catalog-size rule.
+        let unpinned = |cataloged| Some(stored_row("vulnerable", cataloged, None, Some("high")));
+        assert_eq!(
+            decide_pinned(unpinned(Some(1)), &rescan_verdict(None, Some(1)), deb12),
+            "Replace"
+        );
+        assert_eq!(
+            decide_pinned(unpinned(Some(3)), &rescan_verdict(None, Some(1)), deb12),
+            "Refuse(ScanFailed)"
+        );
+        // Nothing stored, or a stored clean: recorded.
+        assert_eq!(
+            decide_pinned(None, &rescan_verdict(None, Some(1)), deb12),
+            "Replace"
+        );
+        assert_eq!(
+            decide_pinned(
+                Some(stored_row("clean", Some(1), Some(deb11), None)),
+                &rescan_verdict(None, Some(1)),
+                deb12
+            ),
             "Replace"
         );
     }
@@ -21816,8 +22132,7 @@ mod tests {
         );
         let stats: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM proxy_download_statistics d \
-             JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-             WHERE a.repository_id = $1 AND a.path = $2",
+             WHERE d.repository_id = $1 AND d.path = $2",
         )
         .bind(repo_id)
         .bind(path)
@@ -29815,6 +30130,75 @@ mod tests {
         );
     }
 
+    /// A nested virtual's scan-on-proxy policy holds when its Remote member
+    /// is reached through the virtual that contains it, on the batched and
+    /// the per-member read alike; a virtual elsewhere in the graph does not
+    /// leak its policy in.
+    #[tokio::test]
+    async fn nested_virtual_scan_policy_applies_through_the_root() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::proxy_scan_service::ProxyScanAction;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let user_id = db_helpers::create_user(&pool).await;
+        let (root_id, _rk, rd) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        let (mid_id, _mk, md) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        let (unrelated_id, _uk, ud) = db_helpers::create_repo(&pool, "virtual", "maven").await;
+        db_helpers::link_member(&pool, root_id, mid_id, 1).await;
+        let up = "http://upstream.example.test";
+        let (nested_leaf, _, ld) = tdh::attach_remote_member(&pool, mid_id, "maven", up, 1).await;
+        let (direct_leaf, _, dd) = tdh::attach_remote_member(&pool, root_id, "maven", up, 2).await;
+        // The unrelated virtual also contains the direct leaf and is
+        // fail-closed, but it is not on any path from the root.
+        db_helpers::link_member(&pool, unrelated_id, direct_leaf, 1).await;
+        tdh::enable_proxy_scan(&pool, unrelated_id, "fail_closed").await;
+
+        let members = fetch_virtual_members(&pool, root_id).await.expect("root");
+        let read = |label: &'static str| {
+            let (pool, members) = (pool.clone(), members.clone());
+            async move {
+                let batched = virtual_member_scan_policies(&pool, root_id, &members)
+                    .await
+                    .unwrap_or_else(|_| panic!("{label}: batched"));
+                let mut out = Vec::new();
+                for (member, got) in members.iter().zip(batched) {
+                    let single = effective_virtual_scan_policy(&pool, root_id, member.id)
+                        .await
+                        .unwrap_or_else(|_| panic!("{label}: single"));
+                    assert_eq!(got, single, "{label}: batched and per-member agree");
+                    out.push((member.id, got.map(|p| p.0)));
+                }
+                out
+            }
+        };
+        let before = read("no policy").await;
+        tdh::enable_proxy_scan(&pool, mid_id, "fail_closed").await;
+        let after = read("nested fail-closed").await;
+
+        cleanup_member_graph(
+            &pool,
+            &[root_id, mid_id, unrelated_id, nested_leaf, direct_leaf],
+            user_id,
+            &[rd, md, ud, ld, dd],
+        )
+        .await;
+
+        assert_eq!(
+            before,
+            vec![(nested_leaf, None), (direct_leaf, None)],
+            "nothing on either member's chain scans"
+        );
+        assert_eq!(
+            after,
+            vec![
+                (nested_leaf, Some(ProxyScanAction::FailClosed)),
+                (direct_leaf, None)
+            ],
+            "the nested virtual's policy reaches its own member only"
+        );
+    }
+
     /// Priority flattening rule (#3840): depth-first pre-order. A nested
     /// virtual's leaves are inlined at the slot the nested virtual occupies
     /// in its parent's priority order, and within the nested virtual by its
@@ -31428,6 +31812,57 @@ mod tests {
         assert!(allowed.is_ok(), "non-matching package must pass through");
 
         curation_cleanup(&pool, repo_id, user_id).await;
+    }
+
+    /// GHSA-mgvw-7cm5-2jcr: through the seam every format handler calls, a
+    /// version-bounded rule on an npm repository is decided by SemVer
+    /// precedence, both for a caller that carries the repository row and for
+    /// the by-id lookup (Cargo, OCI) that does not know the format.
+    #[tokio::test]
+    async fn test_enforce_curation_orders_npm_versions_by_semver() {
+        let Some(pool) = db_helpers::try_pool().await else {
+            return;
+        };
+        let (user_id, repo_id, key) = seed_curated_repo(&pool, "remote", true, None).await;
+        sqlx::query(
+            "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
+             architecture, action, priority, reason, created_by) \
+             VALUES ($1, 'bounded-pkg', '< 2.0.0', '*', 'block', 100, 'version bound', $2)",
+        )
+        .bind(repo_id)
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("insert version-bounded block rule");
+        let repo = repo_info_for(repo_id, &key, "remote", true);
+
+        let mut wrong = Vec::new();
+        for (version, blocked) in [
+            ("2.0.0-rc.1", true),
+            ("1.9.9", true),
+            ("2.0.0", false),
+            ("2.0.0+build.1", false),
+        ] {
+            let via_repo = enforce_curation(&pool, &repo, "bounded-pkg", Some(version)).await;
+            let via_lookup = enforce_curation_lookup(
+                &pool,
+                repo_id,
+                &key,
+                "remote",
+                "bounded-pkg",
+                Some(version),
+            )
+            .await;
+            if via_repo.is_err() != blocked || via_lookup.is_err() != blocked {
+                wrong.push(format!(
+                    "{version}: repo blocked={}, lookup blocked={}, want {blocked}",
+                    via_repo.is_err(),
+                    via_lookup.is_err()
+                ));
+            }
+        }
+        curation_cleanup(&pool, repo_id, user_id).await;
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[tokio::test]
@@ -34243,25 +34678,72 @@ mod scan_policy_read_tests {
     }
 
     #[test]
-    fn combined_member_policy_is_the_stricter_of_two() {
-        let (virt, member, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let rows = vec![
-            (virt, row(false, "fail_closed")),
-            (member, row(true, "fail_open")),
-        ];
-        // The virtual's fail-closed action wins even though only the member scans.
+    fn chain_policy_is_the_strictest_side() {
+        let off = row(false, "fail_closed");
+        let open = row(true, "fail_open");
+        let closed = row(true, "fail_closed");
+        let record = row(true, "record_only");
+        let policy = |sides: &[Option<&ScanConfigRow>]| chain_policy(sides.iter().copied());
+        // Two sides, as before: a fail-closed action wins even from a side
+        // that does not itself scan.
         assert_eq!(
-            combined_member_policy(&rows, virt, member).map(|p| p.0),
+            policy(&[Some(&off), Some(&open)]).map(|p| p.0),
             Some(ProxyScanAction::FailClosed)
         );
-        // Neither side scans: no policy.
-        assert_eq!(combined_member_policy(&rows, virt, other), None);
+        // No side scans: no policy.
+        assert_eq!(policy(&[None, None]), None);
+        assert_eq!(policy(&[]), None);
         // Record-only on every enabled side stays record-only.
-        let rec = vec![(member, row(true, "record_only"))];
         assert_eq!(
-            combined_member_policy(&rec, virt, member),
+            policy(&[None, Some(&record)]),
             Some((ProxyScanAction::RecordOnly, ProxySeverityGate::RecordOnly))
         );
+        // A nested virtual in the middle counts like either end.
+        assert_eq!(
+            policy(&[None, Some(&closed), None]).map(|p| p.0),
+            Some(ProxyScanAction::FailClosed)
+        );
+        assert_eq!(
+            policy(&[Some(&record), Some(&open), Some(&record)]).map(|p| p.0),
+            Some(ProxyScanAction::FailOpen)
+        );
+    }
+
+    proptest::proptest! {
+        /// The policy does not depend on the order the sides are read in,
+        /// and adding a side never weakens it: a fail-closed side anywhere
+        /// gives fail-closed, and a scanning side anywhere gives a policy.
+        #[test]
+        fn chain_policy_is_order_independent_and_never_weakened(
+            sides in proptest::collection::vec(
+                proptest::option::of((
+                    proptest::bool::ANY,
+                    proptest::sample::select(vec!["fail_open", "fail_closed", "record_only"]),
+                )),
+                0..6,
+            ),
+            rotate in 0usize..6,
+        ) {
+            let rows: Vec<Option<ScanConfigRow>> = sides
+                .iter()
+                .map(|s| s.map(|(enabled, action)| row(enabled, action)))
+                .collect();
+            let forward = chain_policy(rows.iter().map(|r| r.as_ref()));
+            let mut rotated = rows.clone();
+            if !rotated.is_empty() {
+                let by = rotate % rotated.len();
+                rotated.rotate_left(by);
+            }
+            rotated.reverse();
+            proptest::prop_assert_eq!(forward, chain_policy(rotated.iter().map(|r| r.as_ref())));
+
+            let any_enabled = sides.iter().flatten().any(|(enabled, _)| *enabled);
+            let any_closed = sides.iter().flatten().any(|(_, action)| *action == "fail_closed");
+            proptest::prop_assert_eq!(forward.is_some(), any_enabled);
+            if any_enabled && any_closed {
+                proptest::prop_assert_eq!(forward.map(|p| p.0), Some(ProxyScanAction::FailClosed));
+            }
+        }
     }
 }
 
@@ -34389,8 +34871,7 @@ mod virtual_winner_recording_tests_3844 {
         async fn recorded_at(&self, index: usize, path: &str) -> i64 {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
-                 JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                 WHERE a.repository_id = $1 AND a.path = $2",
+                 WHERE d.repository_id = $1 AND d.path = $2",
             )
             .bind(self.members[index].0)
             .bind(path)
@@ -34404,8 +34885,7 @@ mod virtual_winner_recording_tests_3844 {
         async fn recorded_any(&self, index: usize) -> i64 {
             sqlx::query_scalar(
                 "SELECT COUNT(*) FROM proxy_download_statistics d \
-                 JOIN proxy_cache_artifacts a ON a.id = d.proxy_cache_id \
-                 WHERE a.repository_id = $1",
+                 WHERE d.repository_id = $1",
             )
             .bind(self.members[index].0)
             .fetch_one(&self.pool)
