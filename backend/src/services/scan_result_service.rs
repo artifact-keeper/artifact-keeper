@@ -376,6 +376,7 @@ pub(crate) fn count_blocked_proxy_digests(rows: &[ProxyBlockCandidate]) -> i64 {
 /// The one predicate the dashboard count and the blocked listings share
 /// (#4380, #4510, #4777), so they cannot disagree with each other or with the
 /// gate.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn proxy_gate_refuses(
     format: &str,
     block_on_policy_violation: bool,
