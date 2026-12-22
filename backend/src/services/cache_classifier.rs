@@ -1109,8 +1109,10 @@ fn hf_revision_verdict(rev: &str) -> HfPath {
 
 /// Whether `path` is a package's version listing: an npm packument, a PyPI
 /// simple page, a `maven-metadata.xml` (or one of its checksums) or a Cargo
-/// sparse index file (#5933). Upstream rewrites these on every publish, so the
-/// Package Age Policy holds the files they point at, never the listing.
+/// sparse index file (#5933), a NuGet version list, registration index or
+/// page, or a Terraform registry `versions` or mirror download document
+/// (#7232). Upstream rewrites these on every publish, so the Package Age
+/// Policy holds the files they point at, never the listing.
 /// Narrower than "not immutable": a mutable payload (a SNAPSHOT jar, a Cargo
 /// `download` redirect) is still held.
 pub fn is_version_listing(format: &RepositoryFormat, path: &str) -> bool {
@@ -1131,6 +1133,10 @@ pub fn is_version_listing(format: &RepositoryFormat, path: &str) -> bool {
         RepositoryFormat::Cargo => {
             is_cargo_sparse_index_path(lower.strip_prefix("index/").unwrap_or(&lower))
         }
+        RepositoryFormat::Nuget | RepositoryFormat::Chocolatey | RepositoryFormat::Powershell => {
+            is_nuget_listing_path(&lower)
+        }
+        RepositoryFormat::Terraform => is_terraform_listing_path(&lower),
         RepositoryFormat::Go
         | RepositoryFormat::Composer
         | RepositoryFormat::Rubygems
@@ -1260,6 +1266,63 @@ fn is_cargo_sparse_index_path(lower: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The NuGet proxy-cache keys of the service index, a flat-container version
+/// list, a registration index or page, a V2 `FindPackagesById` feed and a V2
+/// continuation page. Positive on purpose: a `.nupkg`, a registration leaf and
+/// any other shape stay under the hold.
+fn is_nuget_listing_path(lower: &str) -> bool {
+    let id = |id: &str| !id.is_empty();
+    match lower.split('/').collect::<Vec<_>>().as_slice() {
+        ["v3", "index.json"] => true,
+        ["v3", "flatcontainer", i, "index.json"] | ["v3", "registration", i, "index.json"] => id(i),
+        ["v3", "registration", i, "page", lo, hi] => {
+            id(i) && !lo.is_empty() && hi.len() > ".json".len() && hi.ends_with(".json")
+        }
+        ["v2", feed] => feed
+            .strip_prefix("findpackagesbyid")
+            .is_some_and(|rest| rest.starts_with('_')),
+        ["v2", "continuation", hash] => {
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        _ => false,
+    }
+}
+
+/// A Terraform registry `versions` document (provider or module), or a
+/// provider download document the network mirror caches under `mirror/`, the
+/// shapes [`TerraformHandler::parse_path`](crate::formats::terraform::TerraformHandler::parse_path)
+/// reads. registry.terraform.io dates every document of a provider with its
+/// newest release. The mirror and a Remote's registry route (#7236) hold the
+/// archive itself. `v1/providers/.../download/...` stays held: a Virtual member
+/// walk still fetches it and hands Terraform the upstream archive URL.
+fn is_terraform_listing_path(lower: &str) -> bool {
+    use crate::formats::terraform::{TerraformArtifactKind, TerraformHandler};
+    if lower.split('/').any(str::is_empty) {
+        return false;
+    }
+    let provider = |rest: &str, download: bool| {
+        TerraformHandler::parse_path(rest).is_ok_and(|info| {
+            matches!(info.kind, TerraformArtifactKind::Provider)
+                && if download {
+                    info.os.is_some()
+                } else {
+                    info.is_version_listing
+                }
+        })
+    };
+    if let Some(rest) = lower.strip_prefix("mirror/v1/providers/") {
+        return provider(rest, true);
+    }
+    if let Some(rest) = lower.strip_prefix("v1/providers/") {
+        return provider(rest, false);
+    }
+    lower.strip_prefix("v1/modules/").is_some_and(|rest| {
+        TerraformHandler::parse_path(rest).is_ok_and(|info| {
+            matches!(info.kind, TerraformArtifactKind::Module) && info.is_version_listing
+        })
+    })
 }
 
 /// The final path segment (after the last `/`), or the whole string.
@@ -1566,6 +1629,47 @@ mod tests {
             (RepositoryFormat::Cargo, "3/s/syn"),
             (RepositoryFormat::Cargo, "se/rd/serde"),
             (RepositoryFormat::Cargo, "index/to/ki/tokio"),
+            (RepositoryFormat::Nuget, "v3/index.json"),
+            (
+                RepositoryFormat::Nuget,
+                "v3/flatcontainer/awssdk.core/index.json",
+            ),
+            (
+                RepositoryFormat::Nuget,
+                "v3/registration/serilog/index.json",
+            ),
+            (
+                RepositoryFormat::Nuget,
+                "v3/registration/serilog/page/1.0.0/2.10.0.json",
+            ),
+            (
+                RepositoryFormat::Chocolatey,
+                "v2/FindPackagesById___id__git__semVerLevel_2.0.0",
+            ),
+            (
+                RepositoryFormat::Chocolatey,
+                "v2/FindPackagesById___id__git_",
+            ),
+            (
+                RepositoryFormat::Powershell,
+                "v2/continuation/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            (
+                RepositoryFormat::Terraform,
+                "v1/providers/hashicorp/azurerm/versions",
+            ),
+            (
+                RepositoryFormat::Terraform,
+                "mirror/v1/providers/hashicorp/azurerm/5.16.0/download/linux/amd64",
+            ),
+            (
+                RepositoryFormat::Terraform,
+                "v1/modules/terraform-aws-modules/vpc/aws/versions",
+            ),
+            (
+                RepositoryFormat::Chocolatey,
+                "v2/FindPackagesById_id__git___skiptoken__git___1.0_",
+            ),
             (RepositoryFormat::Go, "github.com/!azure/go-sdk/@v/list"),
             (RepositoryFormat::Go, "golang.org/x/text/@latest"),
             (RepositoryFormat::Go, "/example.com/m/@v/list"),
@@ -1704,6 +1808,62 @@ mod tests {
             (RepositoryFormat::Cargo, "crates/serde/serde-1.0.0.crate"),
             (RepositoryFormat::Cargo, "se/rd/tokio"),
             (RepositoryFormat::Cargo, "3/t/syn"),
+            (
+                RepositoryFormat::Nuget,
+                "v3/flatcontainer/serilog/2.10.0/serilog.2.10.0.nupkg",
+            ),
+            (
+                RepositoryFormat::Nuget,
+                "v3/flatcontainer/serilog/2.10.0/serilog.nuspec",
+            ),
+            (RepositoryFormat::Nuget, "v3/flatcontainer//index.json"),
+            (RepositoryFormat::Nuget, "v3/registration/serilog/2.10.0.json"),
+            (RepositoryFormat::Nuget, "v3/registration/serilog/page/1.0.0/.json"),
+            (RepositoryFormat::Nuget, "v3/search/0123abcd"),
+            (
+                RepositoryFormat::Chocolatey,
+                "v2/package/chocolatey/2.2.2/package.nupkg",
+            ),
+            (RepositoryFormat::Chocolatey, "v2/Packages__Id__git__"),
+            (RepositoryFormat::Powershell, "v2/continuation/abc"),
+            (RepositoryFormat::Npm, "v3/index.json"),
+            (
+                RepositoryFormat::Terraform,
+                "hashicorp/azurerm/5.16.0/linux/amd64/terraform-provider-azurerm_5.16.0_linux_amd64.zip",
+            ),
+            (
+                RepositoryFormat::Terraform,
+                "v1/modules/acme/demo/aws/1.0.0/archive",
+            ),
+            (
+                RepositoryFormat::Terraform,
+                "v1/modules/acme/demo/aws/1.0.0/download",
+            ),
+            (RepositoryFormat::Terraform, "v1/providers/acme/demo/aws/versions"),
+            (RepositoryFormat::Terraform, "v1/modules/acme/demo/versions"),
+            (RepositoryFormat::Terraform, "v1/providers/acme//versions"),
+            (RepositoryFormat::Terraform, "v1/providers/acme/demo-1.0.0.zip"),
+            (RepositoryFormat::Terraform, "hashicorp/azurerm/versions"),
+            (RepositoryFormat::Opentofu, "v1/providers/hashicorp/azurerm/versions"),
+            (
+                RepositoryFormat::Terraform,
+                "v1/providers/hashicorp/azurerm/5.16.0/download/linux/amd64",
+            ),
+            (
+                RepositoryFormat::Terraform,
+                "mirror/v1/providers/hashicorp/azurerm/versions",
+            ),
+            (
+                RepositoryFormat::Terraform,
+                "mirror/v1/providers/a/b/1.0/download/linux/amd64/x",
+            ),
+            (RepositoryFormat::Terraform, "v1/modules/a/b/c/versions/x"),
+            (RepositoryFormat::Nuget, "v2/Search___searchTerm__git_"),
+            (RepositoryFormat::Nuget, "v2/Packages____filter_IsLatestVersion"),
+            (RepositoryFormat::Nuget, "v2/FindPackagesByIdx"),
+            (RepositoryFormat::Nuget, "v3/autocomplete/0123abcd"),
+            (RepositoryFormat::Nuget, "v3/flatcontainer/x/y/index.json"),
+            (RepositoryFormat::Nuget, "v3/registration/x/page/a/b/c.json"),
             (RepositoryFormat::Bower, "jquery"),
             (RepositoryFormat::Generic, "pkg/listing"),
             (
