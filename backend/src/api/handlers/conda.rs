@@ -7599,7 +7599,6 @@ pub(crate) async fn warm_remote_package(
         return (StatusCode::NOT_FOUND, None);
     };
     if !is_conda_package(filename)
-        || reject_segment_separators(&[subdir, filename]).is_err()
         || proxy_helpers::reject_ambiguous_client_segments(true, &[subdir, filename]).is_err()
     {
         return (StatusCode::BAD_REQUEST, None);
