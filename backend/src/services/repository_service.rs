@@ -10498,6 +10498,57 @@ mod tests {
             cleanup_project_with_repos(&pool, project, &repos).await;
         }
 
+        /// #7140: seeding an unseeded sibling during a project-quota admission
+        /// must not take the sibling's ledger row `FOR UPDATE` lock, or a raw
+        /// writer to that sibling cannot commit its deferred ledger flush while
+        /// the admission transaction is still open (#6745).
+        #[tokio::test]
+        async fn test_project_quota_unseeded_sibling_does_not_block_raw_writer_7140() {
+            let _serial = tdh::usage_ledger_serial_lock().await;
+            let Some(pool) = crate::testing::try_pool_with(4).await else {
+                return;
+            };
+            let service = RepositoryService::new(pool.clone());
+            let (project, repos) = project_with_repos(&pool, &service, Some(10_000), 2).await;
+            let (target, sibling) = (repos[0], repos[1]);
+
+            insert_artifact(&pool, sibling, "seed/a", "keys/seed/a", 100).await;
+            sqlx::query("DELETE FROM repository_usage_ledger WHERE repository_id = $1")
+                .bind(sibling)
+                .execute(&pool)
+                .await
+                .expect("delete sibling ledger row");
+
+            // Hold the project-quota admission open: it takes the sibling's
+            // advisory lock and queues a 100-byte pending base without locking
+            // the sibling's ledger row.
+            let mut admission_tx = pool.begin().await.expect("begin admission");
+            let adm = service
+                .check_quota_locked(&mut admission_tx, target, "adm/x", 200)
+                .await
+                .expect("admission");
+            assert!(adm.allowed);
+
+            let mut raw_tx = pool.begin().await.expect("begin raw");
+            insert_artifact_in_tx(&mut raw_tx, sibling, "raw/y", 500)
+                .await
+                .expect("raw insert");
+            tokio::time::timeout(std::time::Duration::from_secs(5), raw_tx.commit())
+                .await
+                .expect("raw writer to unseeded sibling must not block on admission's ledger lock")
+                .expect("raw commit");
+            assert_eq!(ledger_hosted(&pool, sibling).await, Some(500));
+
+            admission_tx.commit().await.expect("admission commit");
+            assert_eq!(
+                ledger_hosted(&pool, sibling).await,
+                Some(600),
+                "commit flush must apply the seeded base on top of the raw writer's bytes"
+            );
+
+            cleanup_project_with_repos(&pool, project, &repos).await;
+        }
+
         /// Unlimited projects (NULL or the `0` sentinel) are not enforced and
         /// take no lock: the admission short-circuits exactly as for an
         /// unassigned repository.
