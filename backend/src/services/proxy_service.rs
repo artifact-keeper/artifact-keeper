@@ -646,6 +646,85 @@ struct UpstreamStream {
     /// Policy window is measured from on the streaming path, and the value the
     /// cache sidecar records for later conditional revalidation (#1611).
     last_modified: Option<String>,
+    /// How upstream answered a `Range` (#6870), [`UpstreamRangeAnswer::Whole`]
+    /// for a request without one.
+    range: UpstreamRangeAnswer,
+}
+
+/// How upstream answered a GET that carried a `Range` (#6870).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamRangeAnswer {
+    /// `200`: the whole object
+    Whole,
+    /// `206` with `Content-Range: bytes start-end/total`
+    Partial { start: u64, end: u64, total: u64 },
+    /// `416`, or a `206` whose `Content-Range` is not one known-length window
+    Unusable,
+}
+
+/// `bytes start-end/total` of a `206`, or `None` for anything else.
+fn parse_upstream_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (window, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = window.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    let total: u64 = total.parse().ok()?;
+    (start <= end && end < total).then_some((start, end, total))
+}
+
+/// What [`ProxyService::fetch_artifact_range_streaming_with_cache_path`]
+/// answers a ranged GET with (#6870).
+pub(crate) enum RangedFetch {
+    /// The whole object (a cache hit, an upstream that ignored the range, a
+    /// stale serve), for the caller to slice
+    Whole(StreamingFetchResult),
+    /// Upstream's own `206`, never cached
+    Partial(PartialFetchResult),
+}
+
+/// An upstream `206` whose window is the one asked for (#6870). `body`
+/// carries bytes `start..=end` of a `total`-byte object.
+pub(crate) struct PartialFetchResult {
+    pub body: BoxStream<'static, Result<Bytes>>,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub start: u64,
+    pub end: u64,
+    pub total: u64,
+}
+
+/// `kind` label of `ak_proxy_detached_fills_total` for the whole-object fill
+/// a ranged miss starts (#6870).
+const DETACHED_KIND_RANGE_FILL: &str = "range_fill";
+
+/// The streaming lease keys this process runs a ranged-miss fill for, so a
+/// burst of ranges on one cold object starts one fill (#6870).
+fn ranged_fills() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static FILLS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    FILLS.get_or_init(Default::default)
+}
+
+/// A key held in [`ranged_fills`], released on drop.
+struct RangedFillClaim(String);
+
+impl RangedFillClaim {
+    fn claim(key: &str) -> Option<Self> {
+        ranged_fills()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.to_string())
+            .then(|| Self(key.to_string()))
+    }
+}
+
+impl Drop for RangedFillClaim {
+    fn drop(&mut self) {
+        ranged_fills()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.0);
+    }
 }
 
 /// Output of [`ProxyService::fetch_artifact_streaming`]. Carries the
@@ -6060,6 +6139,17 @@ impl UpstreamClient {
     /// buffered variant; only the body extraction differs — and, critically,
     /// the streaming path sets NO `Accept` header anywhere (see below).
     async fn fetch_stream(&self, url: &str, repo_id: Uuid) -> Result<UpstreamStream> {
+        self.fetch_stream_with_range(url, repo_id, None).await
+    }
+
+    /// [`Self::fetch_stream`] sending `range` as the `Range` header, on the
+    /// first request and on the bearer retry (#6870).
+    async fn fetch_stream_with_range(
+        &self,
+        url: &str,
+        repo_id: Uuid,
+        range: Option<&str>,
+    ) -> Result<UpstreamStream> {
         let diagnostic_url = redact_url_for_diagnostics(url);
         tracing::info!(
             "Fetching artifact from upstream (streaming): {}",
@@ -6082,6 +6172,9 @@ impl UpstreamClient {
             request = crate::services::upstream_auth::apply_upstream_auth(request, auth);
         }
         request = apply_custom_ua(request, custom_ua.as_deref());
+        if let Some(range) = range {
+            request = request.header(reqwest::header::RANGE, range);
+        }
         // NOTE: the streaming path intentionally sets NO `Accept` header on the
         // initial request, in contrast to the buffered path which sets it on
         // both the initial request and the retry. This asymmetry is deliberate
@@ -6122,11 +6215,20 @@ impl UpstreamClient {
             // buffered path (#1618 S8).
             if let Some(retry_response) = self
                 .exchange_bearer_then(response, url, repo_id, &upstream_auth, &client, |req| {
-                    apply_custom_ua(req, custom_ua.as_deref())
+                    let req = apply_custom_ua(req, custom_ua.as_deref());
+                    match range {
+                        Some(range) => req.header(reqwest::header::RANGE, range),
+                        None => req,
+                    }
                 })
                 .await?
             {
-                return Self::read_upstream_response_streaming(retry_response, url, meter);
+                return Self::read_upstream_response_streaming(
+                    retry_response,
+                    url,
+                    meter,
+                    range.is_some(),
+                );
             }
 
             return Err(AppError::Storage(upstream_status_message(
@@ -6136,7 +6238,7 @@ impl UpstreamClient {
             )));
         }
 
-        Self::read_upstream_response_streaming(response, url, meter)
+        Self::read_upstream_response_streaming(response, url, meter, range.is_some())
     }
 
     /// Shared OCI 401 Bearer-challenge state machine, extracted ONCE from the
@@ -6293,13 +6395,33 @@ impl UpstreamClient {
         response: reqwest::Response,
         url: &str,
         meter: crate::services::upstream_limits::UpstreamMeter,
+        ranged: bool,
     ) -> Result<UpstreamStream> {
-        validate_upstream_response_status(response.status(), response.headers(), url)?;
+        let status = response.status();
+        let range = match status {
+            _ if !ranged => UpstreamRangeAnswer::Whole,
+            StatusCode::PARTIAL_CONTENT => response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_upstream_content_range)
+                .map_or(UpstreamRangeAnswer::Unusable, |(start, end, total)| {
+                    UpstreamRangeAnswer::Partial { start, end, total }
+                }),
+            StatusCode::RANGE_NOT_SATISFIABLE => UpstreamRangeAnswer::Unusable,
+            _ => UpstreamRangeAnswer::Whole,
+        };
+        if range != UpstreamRangeAnswer::Unusable {
+            validate_upstream_response_status(status, response.headers(), url)?;
+        }
         let headers = extract_streaming_headers(response.headers());
         // #6400: an object over the Remote's upstream_max_object_bytes is
         // refused before its body is read; one without a length is cut off
-        // by the meter at the limit.
+        // by the meter at the limit. A window is judged by its object's size.
         meter.check_length(headers.content_length)?;
+        if let UpstreamRangeAnswer::Partial { total, .. } = range {
+            meter.check_length(Some(total))?;
+        }
 
         let warm_meter = UpstreamByteMeter::current();
         let body = response.bytes_stream().map(move |r| {
@@ -6325,6 +6447,7 @@ impl UpstreamClient {
             commit_sha: headers.commit_sha,
             content_length: headers.content_length,
             last_modified: headers.last_modified,
+            range,
         })
     }
 
@@ -9297,6 +9420,305 @@ impl ProxyService {
         .await
     }
 
+    /// A single-range GET of `cache_path` (#6870). A cache hit, or an upstream
+    /// that ignores the range, is answered with the whole object
+    /// ([`RangedFetch::Whole`]) for the caller to slice, as
+    /// [`Self::fetch_artifact_streaming_with_cache_path`] would. On a miss the
+    /// `Range` goes upstream, and a `206` naming exactly the window `range`
+    /// asks for is answered as is ([`RangedFetch::Partial`]): those bytes are
+    /// never written to the cache, which a detached fill of the whole object
+    /// warms (see [`Self::spawn_fill_after_ranged_miss`]).
+    ///
+    /// `window_for(total)` is the window `range` asks of a `total`-byte
+    /// object, `None` when it asks none.
+    ///
+    /// `Ok(None)` asks the caller for the unranged fetch: upstream answered
+    /// `416` or a window other than the one asked for, or the object is
+    /// inside a Package Age Policy hold, which that fetch caches and refuses.
+    ///
+    /// `expected_sha256` gates the commit of a `200` answered to the ranged
+    /// GET, so an upstream that sends only the window under a `200` cannot
+    /// cache it as the object. Without one such a `200` is dropped for the
+    /// unranged fetch.
+    pub(crate) async fn fetch_artifact_range_streaming_with_cache_path(
+        &self,
+        repo: &Repository,
+        fetch_path: &str,
+        cache_path: &str,
+        range: &str,
+        window_for: &(dyn Fn(u64) -> Option<(u64, u64)> + Sync),
+        expected_sha256: Option<String>,
+    ) -> Result<Option<RangedFetch>> {
+        // #4506: the Remote's origin policy, before any cache read or upstream contact.
+        self.ensure_origin_policy_allows(repo).await?;
+        let cache_key = Self::cache_storage_key(&self.cache_scope, &repo.key, cache_path)?;
+        let metadata_key = Self::cache_metadata_key(&self.cache_scope, &repo.key, cache_path)?;
+        if let Some(hit) = self
+            .try_streaming_cache_hit(
+                repo,
+                fetch_path,
+                cache_path,
+                &cache_key,
+                &metadata_key,
+                false,
+            )
+            .await?
+        {
+            return Ok(Some(RangedFetch::Whole(hit)));
+        }
+
+        let full_url = self.gated_upstream_url(repo, fetch_path).await?;
+        crate::util::request_context::note_write();
+        let upstream = match self
+            .upstream_client
+            .fetch_stream_with_range(&full_url, repo.id, Some(range))
+            .await
+        {
+            Ok(upstream) => upstream,
+            Err(err) => {
+                record_proxy_cache_lookup(&repo.key, "miss");
+                return self
+                    .handle_streaming_leader_upstream_error(
+                        repo,
+                        cache_path,
+                        &cache_key,
+                        &metadata_key,
+                        err,
+                    )
+                    .await
+                    .map(|handle| Some(RangedFetch::Whole(handle.into())));
+            }
+        };
+
+        let (start, end, total) = match upstream.range {
+            UpstreamRangeAnswer::Partial { start, end, total } => (start, end, total),
+            UpstreamRangeAnswer::Unusable => return Ok(None),
+            // The `200` leads the cache fill, as the unranged fetch would.
+            // Without a digest to gate the commit on, the `200` could be only
+            // the window, so the unranged fetch serves it.
+            UpstreamRangeAnswer::Whole if expected_sha256.is_none() => return Ok(None),
+            UpstreamRangeAnswer::Whole => {
+                record_proxy_cache_lookup(&repo.key, "miss");
+                let lease_key = stream_lease_key(repo.id, &cache_key);
+                let handle = self
+                    .coordinator
+                    .coordinate_stream(&lease_key, || {
+                        self.lead_with_upstream(
+                            repo,
+                            cache_path,
+                            cache_key.clone(),
+                            metadata_key.clone(),
+                            expected_sha256.map(|hex| {
+                                ExpectedCommitDigest::Resolved(CacheCommitDigest::Sha256Hex(hex))
+                            }),
+                            full_url,
+                            upstream,
+                        )
+                    })
+                    .await?;
+                if handle.is_none() {
+                    forget_cached_sidecar_miss(&metadata_key).await;
+                }
+                return Ok(handle.map(|handle| {
+                    RangedFetch::Whole(StreamingFetchResult::from(
+                        FinishFillOnDrop::wrap_with_mode(
+                            handle,
+                            FinishFillLimits {
+                                lease_key: Some(lease_key),
+                                ..self.finish_fill_limits()
+                            },
+                            StreamingFillMode::DetachOnDrop,
+                        ),
+                    ))
+                }));
+            }
+        };
+        let window_len = end - start + 1;
+        if window_for(total) != Some((start, end))
+            || upstream.content_length.is_some_and(|len| len != window_len)
+        {
+            tracing::warn!(
+                repository = %repo.key,
+                path = %cache_path,
+                range,
+                upstream_window = %format!("{start}-{end}/{total}"),
+                "upstream answered a range with another window; fetching the whole object"
+            );
+            return Ok(None);
+        }
+        // Package Age Policy (#3912): judged on the same `Last-Modified` the
+        // unranged fetch would read, and left to it when a hold applies.
+        let quarantine_until = self
+            .quarantine_until_for_new_entry(repo, cache_path, upstream.last_modified.as_deref())
+            .await;
+        if quarantine_until.is_some_and(|until| until > Utc::now()) {
+            return Ok(None);
+        }
+        // #4759: a window whose body never comes is an upstream error.
+        let body = match await_first_upstream_bytes(
+            upstream.body,
+            Some(window_len),
+            &repo.key,
+            &cache_key,
+        )
+        .await
+        {
+            Ok(body) => body,
+            Err(err) => {
+                record_proxy_cache_lookup(&repo.key, "miss");
+                return self
+                    .handle_streaming_leader_upstream_error(
+                        repo,
+                        cache_path,
+                        &cache_key,
+                        &metadata_key,
+                        err,
+                    )
+                    .await
+                    .map(|handle| Some(RangedFetch::Whole(handle.into())));
+            }
+        };
+        record_proxy_cache_lookup(&repo.key, "miss");
+        self.spawn_fill_after_ranged_miss(
+            repo,
+            fetch_path,
+            cache_path,
+            cache_key,
+            metadata_key,
+            total,
+        );
+        Ok(Some(RangedFetch::Partial(PartialFetchResult {
+            body,
+            content_type: upstream.content_type,
+            content_encoding: upstream.content_encoding,
+            start,
+            end,
+            total,
+        })))
+    }
+
+    /// Fill the cache with the whole object after a ranged miss was answered
+    /// from upstream (#6870), on a task of its own: the streaming leader a
+    /// plain GET would run, drained until the cache commits. Lazy-pulling
+    /// clients only ever read ranges, so without it their objects would never
+    /// be cached.
+    ///
+    /// One fill per object: none while this process already runs one for the
+    /// key (a ranged fill, or any streaming leader), and a cross-replica
+    /// leader is waited on by the coordinator, not repeated. Skipped where
+    /// the unranged GET would not cache either (an object already cached,
+    /// the cache fill refused, an object over the cache ceiling) and with
+    /// `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT=false`, under which a client
+    /// leaving early never finished a fill. Bounded like every detached fill:
+    /// a `PROXY_UPSTREAM_MAX_DETACHED_FILLS` permit (none free, no fill) and
+    /// the fetch deadline plus the commit allowance.
+    fn spawn_fill_after_ranged_miss(
+        &self,
+        repo: &Repository,
+        fetch_path: &str,
+        cache_path: &str,
+        cache_key: String,
+        metadata_key: String,
+        total: u64,
+    ) {
+        if !self.upstream_timeouts.finish_fill_on_disconnect {
+            return;
+        }
+        let lease_key = stream_lease_key(repo.id, &cache_key);
+        if crate::services::proxy_hydration::stream_leader_in_flight(&lease_key) {
+            return;
+        }
+        let Some(claim) = RangedFillClaim::claim(&lease_key) else {
+            return;
+        };
+        let Ok(permit) = Arc::clone(&self.detached_fill_permits).try_acquire_owned() else {
+            crate::services::metrics_service::record_proxy_detached_fill(
+                DETACHED_KIND_RANGE_FILL,
+                "refused",
+            );
+            static REFUSED_LOG: LogEvery = LogEvery::new(DETACHED_FILL_LOG_INTERVAL);
+            if let Some(held_back) = REFUSED_LOG.check() {
+                tracing::warn!(
+                    held_back,
+                    "no detached-fill permit free (PROXY_UPSTREAM_MAX_DETACHED_FILLS); an object \
+                     read by range is left uncached until a later read fills it (#6870). \
+                     `held_back` more since the last such line; see \
+                     ak_proxy_detached_fills_total{{kind=\"range_fill\",outcome=\"refused\"}}"
+                );
+            }
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let service = self.clone();
+        let repo = repo.clone();
+        let fetch_path = fetch_path.to_string();
+        let cache_path = cache_path.to_string();
+        let deadline = self.upstream_timeouts.fetch_deadline() + DETACHED_FILL_COMMIT_ALLOWANCE;
+        let fill = async move {
+            let fill = async {
+                // A fresh copy another fill committed meanwhile ends it. An
+                // evicted body under a surviving sidecar is a miss here.
+                let probe = service
+                    .try_streaming_cache_hit(
+                        &repo,
+                        &fetch_path,
+                        &cache_path,
+                        &cache_key,
+                        &metadata_key,
+                        false,
+                    )
+                    .await;
+                if !matches!(probe, Ok(None))
+                    || !service.cache_fill_admitted(&repo).await
+                    || Self::quota_to_cache_ceiling(
+                        service.resolve_cache_ceiling_bytes(&repo).await,
+                    )
+                    .is_some_and(|limit| total > limit)
+                {
+                    return;
+                }
+                let in_flight = DetachedFillInFlight::start(DETACHED_KIND_RANGE_FILL);
+                let lease_key = stream_lease_key(repo.id, &cache_key);
+                let handle = service
+                    .coordinator
+                    .coordinate_stream(&lease_key, || {
+                        service.open_streaming_leader(
+                            &repo,
+                            &fetch_path,
+                            &cache_path,
+                            cache_key.clone(),
+                            metadata_key.clone(),
+                            None,
+                        )
+                    })
+                    .await;
+                // A follower's replay or an uncached serve has nothing to commit.
+                if let Ok(Some(StreamHandle {
+                    body,
+                    cache_published: Some(published),
+                    ..
+                })) = handle
+                {
+                    FinishFillOnDrop::drain(body, published).await;
+                }
+                in_flight.end(false);
+            };
+            // At the deadline the fill is dropped, which counts it abandoned.
+            let _ = tokio::time::timeout(deadline, fill).await;
+            drop(claim);
+        };
+        let correlation = crate::util::request_context::current_correlation_id();
+        runtime.spawn(async move {
+            let _permit = permit;
+            match correlation {
+                Some(id) => crate::util::request_context::with_correlation_scope(id, fill).await,
+                None => fill.await,
+            }
+        });
+    }
+
     /// Streaming cache probe: serve `cache_path` straight from the proxy
     /// cache as a stream, without contacting upstream on a miss.
     ///
@@ -9933,7 +10355,7 @@ impl ProxyService {
         // window was never honoured on the streaming path.)
 
         let full_url = self.gated_upstream_url(repo, fetch_path).await?;
-        let mut upstream = match self.fetch_from_upstream_streaming(&full_url, repo.id).await {
+        let upstream = match self.fetch_from_upstream_streaming(&full_url, repo.id).await {
             Ok(upstream) => upstream,
             Err(err) => {
                 return self
@@ -9947,6 +10369,33 @@ impl ProxyService {
                     .await;
             }
         };
+        self.lead_with_upstream(
+            repo,
+            cache_path,
+            cache_key,
+            metadata_key,
+            expected_checksum,
+            full_url,
+            upstream,
+        )
+        .await
+    }
+
+    /// The streaming leader once its upstream GET is open: the tee into the
+    /// cache and every gate on it. Split from [`Self::open_streaming_leader`]
+    /// so a ranged miss whose upstream ignored the `Range` leads with the
+    /// `200` it already has (#6870).
+    #[allow(clippy::too_many_arguments)]
+    async fn lead_with_upstream(
+        &self,
+        repo: &Repository,
+        cache_path: &str,
+        cache_key: String,
+        metadata_key: String,
+        expected_checksum: Option<ExpectedCommitDigest>,
+        full_url: String,
+        mut upstream: UpstreamStream,
+    ) -> Result<StreamHandle> {
         // #4759: hold the response until the first body byte, so a body that
         // never comes is an upstream error answered with a status (or served
         // stale) instead of a dropped connection after a committed `200`.

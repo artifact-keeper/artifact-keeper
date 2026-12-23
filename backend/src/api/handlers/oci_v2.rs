@@ -4580,6 +4580,9 @@ pub enum VirtualBlobResolution {
     /// #7234: a Remote member's fresh proxy-cache copy, answered with the
     /// presigned `307` a direct pull of the member gets. Never built for HEAD
     Redirect(Response),
+    /// #7241: a cold Remote member's own `206` for the window asked, as a
+    /// direct pull of the member answers it. Never cached, never built for HEAD
+    Window(Response),
 }
 
 /// Pure constructor for the `Local` arm of [`VirtualBlobResolution`].
@@ -4870,7 +4873,7 @@ pub async fn resolve_virtual_blob(
     digest: &str,
     is_head: bool,
 ) -> Option<VirtualBlobResolution> {
-    try_resolve_virtual_blob(state, auth, repo_id, image_name, digest, is_head)
+    try_resolve_virtual_blob(state, auth, repo_id, image_name, digest, None, is_head)
         .await
         .ok()
         .flatten()
@@ -4882,14 +4885,20 @@ pub async fn resolve_virtual_blob(
 /// serves the blob wins; only when none does is a failed member lookup
 /// answered (`Err`: the `/v2` 503, or a 500) rather than `Ok(None)`, and
 /// such a walk is never negative-cached.
+///
+/// `range` (#7241): the client's `Range`. A cold Remote member is asked for
+/// that window only, as a direct pull of the member asks it (#6870).
 async fn try_resolve_virtual_blob(
     state: &SharedState,
     auth: Option<&crate::api::middleware::auth::AuthExtension>,
     repo_id: Uuid,
     image_name: &str,
     digest: &str,
+    range: Option<&str>,
     is_head: bool,
 ) -> Result<Option<(VirtualBlobResolution, Option<Uuid>)>, Response> {
+    use crate::services::proxy_service::RangedFetch;
+    let window = range.filter(|_| !is_head).and_then(upstream_blob_range);
     let cache_key = VirtualResolveKey::new(repo_id, VirtualResolveKind::Blob, image_name, digest);
 
     let Some((members, cacheable)) =
@@ -5038,17 +5047,41 @@ async fn try_resolve_virtual_blob(
                     // #2260 rule the direct-Remote blob path documents. A
                     // Docker pull through a virtual parent is counted once at
                     // the manifest, never per layer.
-                    let fetch = proxy_helpers::proxy_fetch_streaming_with_cache_key_verified(
-                        proxy,
-                        member.id,
-                        &member.key,
-                        upstream_url,
-                        &upstream_path,
-                        &upstream_path,
-                        expected_checksum.clone(),
-                        member.format.clone(),
-                        is_head,
-                    );
+                    let fetch = async {
+                        // #7241: a window goes upstream as the window. A `416`
+                        // or another window falls back to the whole object.
+                        if let Some(window) = window.as_deref() {
+                            if let Some(ranged) =
+                                proxy_helpers::proxy_fetch_range_streaming_with_cache_key(
+                                    proxy,
+                                    member.id,
+                                    &member.key,
+                                    upstream_url,
+                                    &upstream_path,
+                                    &upstream_path,
+                                    window,
+                                    expected_checksum.clone(),
+                                    member.format.clone(),
+                                )
+                                .await?
+                            {
+                                return Ok(ranged);
+                            }
+                        }
+                        proxy_helpers::proxy_fetch_streaming_with_cache_key_verified(
+                            proxy,
+                            member.id,
+                            &member.key,
+                            upstream_url,
+                            &upstream_path,
+                            &upstream_path,
+                            expected_checksum.clone(),
+                            member.format.clone(),
+                            is_head,
+                        )
+                        .await
+                        .map(RangedFetch::Whole)
+                    };
                     // #5810: a member that has not started answering within
                     // the download deadline is passed over for this request,
                     // like the two-phase download walk. Any member's bytes
@@ -5095,8 +5128,16 @@ async fn try_resolve_virtual_blob(
                         breaker.record(member.id, &member.key, false);
                     }
                     match fetched {
-                        Ok(result) => {
+                        Ok(RangedFetch::Whole(result)) => {
                             return Ok(Some((VirtualBlobResolution::RemoteStream { result }, None)))
+                        }
+                        Ok(RangedFetch::Partial(partial)) => {
+                            return Ok(Some((
+                                VirtualBlobResolution::Window(upstream_window_response(
+                                    partial, digest,
+                                )),
+                                None,
+                            )))
                         }
                         // The member holds the blob: terminal, as a held
                         // cache entry is in the two-phase walk.
@@ -6497,6 +6538,40 @@ async fn try_upstream_fetch_streaming_blob_with_range(
     // shared between images and skipped entirely when the client already has
     // them, so counting blob GETs would both over-report a cold pull and
     // under-report a warm one. Recording here would double-count every pull.
+    // #6870: a cold read of a window asks upstream for that window only.
+    use crate::services::proxy_service::RangedFetch;
+    if let Some(range) = range_header
+        .filter(|_| !is_head)
+        .and_then(upstream_blob_range)
+    {
+        let ranged = proxy_helpers::proxy_fetch_range_streaming_with_cache_key(
+            proxy,
+            repo.id,
+            &repo.key,
+            upstream_url,
+            &upstream_path,
+            &upstream_path,
+            &range,
+            digest.strip_prefix("sha256:").map(str::to_ascii_lowercase),
+            RepositoryFormat::Docker,
+        )
+        .await;
+        match ranged {
+            Ok(Some(RangedFetch::Partial(partial))) => {
+                return Some(upstream_window_response(partial, digest));
+            }
+            Ok(Some(RangedFetch::Whole(result))) => {
+                return Some(build_oci_streaming_proxy_response_with_range(
+                    result,
+                    digest,
+                    "application/octet-stream",
+                    range_header,
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => return remote_blob_fetch_error(error),
+        }
+    }
     let result = proxy_helpers::proxy_fetch_streaming_with_cache_key(
         proxy,
         repo.id,
@@ -6508,17 +6583,9 @@ async fn try_upstream_fetch_streaming_blob_with_range(
         is_head,
     )
     .await;
-    // #6417: an upstream that could not answer is the retryable 503, not the
-    // caller's `404 BLOB_UNKNOWN`; any other failure stays a miss.
-    // #6589: a refusal by the Remote's own limits is answered as itself.
     let result = match result {
         Ok(result) => result,
-        Err(error) if upstream_error_is_unavailable(&error) => {
-            return Some(oci_unavailable_answer(
-                proxy_helpers::UpstreamLimitRefusal::of_response(&error),
-            ));
-        }
-        Err(_) => return None,
+        Err(error) => return remote_blob_fetch_error(error),
     };
     Some(build_oci_streaming_proxy_response_with_range(
         result,
@@ -6526,6 +6593,68 @@ async fn try_upstream_fetch_streaming_blob_with_range(
         "application/octet-stream",
         range_header,
     ))
+}
+
+/// The answer to a Remote blob fetch that failed: `None` (the caller's
+/// `404 BLOB_UNKNOWN`) for a miss. #6417: an upstream that could not answer is
+/// the retryable 503. #6589: a refusal by the Remote's own limits is answered
+/// as itself.
+fn remote_blob_fetch_error(error: Response) -> Option<Response> {
+    upstream_error_is_unavailable(&error)
+        .then(|| oci_unavailable_answer(proxy_helpers::UpstreamLimitRefusal::of_response(&error)))
+}
+
+/// The `Range` to send upstream for a cold blob read (#6870): a single window
+/// other than the whole object, rebuilt from its parsed numbers. `None` sends
+/// the unranged GET, which serves every other request as before.
+fn upstream_blob_range(header: &str) -> Option<String> {
+    use crate::api::handlers::repositories::{parse_byte_range, RangeOutcome};
+    let RangeOutcome::Satisfiable { start, end } = parse_byte_range(Some(header), u64::MAX) else {
+        return None;
+    };
+    if start == 0 && end == u64::MAX - 1 {
+        return None;
+    }
+    let (from, to) = header.trim().strip_prefix("bytes=")?.split_once('-')?;
+    Some(match (from.trim().is_empty(), to.trim().is_empty()) {
+        (true, _) => format!("bytes=-{}", u64::MAX - start),
+        (false, true) => format!("bytes={start}-"),
+        (false, false) => format!("bytes={start}-{end}"),
+    })
+}
+
+/// The `206` for a window upstream answered itself (#6870), with the headers
+/// a sliced cold stream carries. The body is cut at the window's length.
+fn upstream_window_response(
+    partial: crate::services::proxy_service::PartialFetchResult,
+    digest: &str,
+) -> Response {
+    let len = partial.end - partial.start + 1;
+    let mut builder = Response::builder()
+        .status(StatusCode::PARTIAL_CONTENT)
+        .header(axum::http::header::ACCEPT_RANGES, "bytes")
+        .header("Docker-Content-Digest", digest)
+        .header(
+            CONTENT_TYPE,
+            partial
+                .content_type
+                .unwrap_or_else(|| "application/octet-stream".to_string()),
+        )
+        .header(CONTENT_LENGTH, len.to_string())
+        .header(
+            axum::http::header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", partial.start, partial.end, partial.total),
+        );
+    // #3149: the window is of the coded bytes, declared as such.
+    if let Some(encoding) = partial.content_encoding {
+        builder = builder.header(CONTENT_ENCODING, encoding);
+    }
+    let body = crate::api::handlers::repositories::slice_byte_stream(partial.body, 0, len - 1);
+    builder
+        .body(Body::from_stream(body.map(|chunk| {
+            chunk.map_err(|e| std::io::Error::other(e.to_string()))
+        })))
+        .unwrap()
 }
 
 /// Streaming sibling of [`build_oci_proxy_response`] for blob GETs (#2192 /
@@ -8096,9 +8225,16 @@ async fn handle_head_blob(
         // excluded from the walk, so a public virtual cannot launder a private
         // member's bytes.
         let auth = virtual_caller_auth(claims.as_ref());
-        let resolved =
-            try_resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest, true)
-                .await;
+        let resolved = try_resolve_virtual_blob(
+            state,
+            auth.as_ref(),
+            repo.id,
+            &repo.image,
+            digest,
+            None,
+            true,
+        )
+        .await;
         if let Some((resolution, _local_blob_id)) = match resolved {
             Ok(resolution) => resolution,
             Err(resp) => return resp,
@@ -8148,7 +8284,9 @@ async fn handle_head_blob(
                     false,
                 ),
                 // The walk never redirects a HEAD (`is_head`)
-                VirtualBlobResolution::Redirect(redirect) => redirect,
+                VirtualBlobResolution::Redirect(answer) | VirtualBlobResolution::Window(answer) => {
+                    answer
+                }
                 VirtualBlobResolution::RemoteStream { result } => {
                     // HEAD: headers only. #3149 — build the EXACT response the
                     // matching GET would return and then drop the body, rather
@@ -8808,9 +8946,9 @@ async fn handle_get_blob(
     let lookup_digest = canonical_blob_lookup_digest(digest);
 
     // #3586: honour a single `bytes=` Range request across local and proxy
-    // streams. Remote pulls always tee the complete object into the cache;
-    // only the client-facing stream is sliced, so a partial request cannot
-    // poison the cache with a partial object.
+    // streams. Only complete objects are ever cached: a cold Remote window
+    // comes from upstream's own `206` and a detached whole-object fill warms
+    // the cache (#6870), any other stream is sliced here.
     let range_header = headers.get(RANGE).and_then(|v| v.to_str().ok());
 
     // #5793: a hosted repository serves the blob only under an image that
@@ -8930,9 +9068,16 @@ async fn handle_get_blob(
         // excluded from the walk, so a public virtual cannot launder a private
         // member's bytes.
         let auth = virtual_caller_auth(claims.as_ref());
-        let resolved =
-            try_resolve_virtual_blob(state, auth.as_ref(), repo.id, &repo.image, digest, false)
-                .await;
+        let resolved = try_resolve_virtual_blob(
+            state,
+            auth.as_ref(),
+            repo.id,
+            &repo.image,
+            digest,
+            range_header,
+            false,
+        )
+        .await;
         if let Some((resolution, local_blob_id)) = match resolved {
             Ok(resolution) => resolution,
             Err(resp) => return resp,
@@ -9015,7 +9160,9 @@ async fn handle_get_blob(
                     "application/octet-stream",
                     true,
                 ),
-                VirtualBlobResolution::Redirect(redirect) => redirect,
+                VirtualBlobResolution::Redirect(answer) | VirtualBlobResolution::Window(answer) => {
+                    answer
+                }
                 VirtualBlobResolution::RemoteStream { result } => {
                     // #2274: stream the resolved member layer straight to the
                     // client (teed into the proxy cache) with the mandatory
@@ -22545,7 +22692,8 @@ mod tests {
             }
             VirtualBlobResolution::Local { .. }
             | VirtualBlobResolution::RemoteStream { .. }
-            | VirtualBlobResolution::Redirect(_) => {
+            | VirtualBlobResolution::Redirect(_)
+            | VirtualBlobResolution::Window(_) => {
                 panic!("Remote variant constructed but a different variant matched");
             }
         }
@@ -22744,7 +22892,8 @@ mod tests {
             }
             VirtualBlobResolution::Remote { .. }
             | VirtualBlobResolution::RemoteStream { .. }
-            | VirtualBlobResolution::Redirect(_) => {
+            | VirtualBlobResolution::Redirect(_)
+            | VirtualBlobResolution::Window(_) => {
                 panic!("expected Local variant from local_blob_resolution");
             }
         }
@@ -24581,6 +24730,460 @@ mod remote_blob_streaming_fallback_tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// An upstream that answers a `Range` with its own `206`, or with
+    /// `unranged` when it ignores ranges or for a GET without one (#6870).
+    struct RangeUpstream {
+        layer: Vec<u8>,
+        honours_range: bool,
+        unranged: u16,
+        /// Answers the window under a `200`, as a broken upstream might
+        window_as_200: bool,
+    }
+
+    impl wiremock::Respond for RangeUpstream {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let range = req
+                .headers
+                .get(axum::http::header::RANGE)
+                .and_then(|v| v.to_str().ok());
+            let total = self.layer.len() as u64;
+            if let (true, Some(range)) = (self.honours_range, range) {
+                use crate::api::handlers::repositories::{parse_byte_range, RangeOutcome};
+                if let RangeOutcome::Satisfiable { start, end } =
+                    parse_byte_range(Some(range), total)
+                {
+                    if self.window_as_200 {
+                        return wiremock::ResponseTemplate::new(200)
+                            .set_body_bytes(self.layer[start as usize..=end as usize].to_vec());
+                    }
+                    return wiremock::ResponseTemplate::new(206)
+                        .insert_header("content-type", "application/octet-stream")
+                        .insert_header("content-range", format!("bytes {start}-{end}/{total}"))
+                        .set_body_bytes(self.layer[start as usize..=end as usize].to_vec());
+                }
+            }
+            if self.unranged != 200 {
+                return wiremock::ResponseTemplate::new(self.unranged);
+            }
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("content-type", "application/octet-stream")
+                .set_body_bytes(self.layer.clone())
+        }
+    }
+
+    /// A public Remote proxying `upstream`, its state on a fresh storage
+    /// directory, and the GET of `digest` with `range` through the handler.
+    struct ColdRemote {
+        pool: sqlx::PgPool,
+        state: SharedState,
+        tmp: std::path::PathBuf,
+        repo_id: Uuid,
+        image: String,
+    }
+
+    impl ColdRemote {
+        async fn new(upstream: &str) -> Option<Self> {
+            let pool = tdh::try_pool().await?;
+            let tmp = std::env::temp_dir().join(format!("oci-cold-range-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).expect("tmp");
+            let proxy = tdh::build_proxy_service_with_fs(pool.clone(), tmp.to_str().unwrap());
+            let state = tdh::build_state_with_proxy(pool.clone(), tmp.to_str().unwrap(), proxy);
+            let (repo_id, key, _) = tdh::create_repo(&pool, "remote", "docker").await;
+            sqlx::query(
+                "UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2",
+            )
+            .bind(upstream)
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("configure remote");
+            Some(Self {
+                pool,
+                state,
+                tmp,
+                repo_id,
+                image: format!("{key}/myimage"),
+            })
+        }
+
+        async fn get(&self, digest: &str, range: &str) -> (StatusCode, Bytes, HeaderMap) {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                AUTHORIZATION,
+                format!("Bearer {ANONYMOUS_TOKEN}").parse().unwrap(),
+            );
+            headers.insert(RANGE, range.parse().unwrap());
+            let resp = super::handle_get_blob(
+                &self.state,
+                &headers,
+                "http://localhost",
+                &self.image,
+                digest,
+            )
+            .await;
+            tdh::collect_response(resp).await
+        }
+
+        async fn teardown(self) {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(self.repo_id)
+                .execute(&self.pool)
+                .await;
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    fn layer_and_digest() -> (Vec<u8>, String) {
+        let layer: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let digest = format!(
+            "sha256:{}",
+            crate::api::handlers::proxy_helpers::sha256_hex(&Bytes::from(layer.clone()))
+        );
+        (layer, digest)
+    }
+
+    fn upstream_ranges(requests: &[wiremock::Request]) -> Vec<Option<String>> {
+        requests
+            .iter()
+            .map(|r| {
+                r.headers
+                    .get(axum::http::header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    /// #6870: a cold window is asked of upstream, answered from its `206`
+    /// without the bytes before the offset, and the cache still gets the
+    /// whole layer from one fill, which serves the next window.
+    #[tokio::test]
+    async fn cold_remote_range_is_asked_upstream_6870() {
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        let (layer, digest) = layer_and_digest();
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/v2/myimage/blobs/{digest}")))
+            .respond_with(RangeUpstream {
+                layer: layer.clone(),
+                honours_range: true,
+                unranged: 200,
+                window_as_200: false,
+            })
+            .mount(&server)
+            .await;
+        let Some(t) = ColdRemote::new(&server.uri()).await else {
+            return;
+        };
+
+        let (status, body, headers) = t.get(&digest, "bytes=6000-6099").await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body[..], &layer[6000..6100]);
+        assert_eq!(
+            tdh::header_str(&headers, axum::http::header::CONTENT_RANGE).as_deref(),
+            Some("bytes 6000-6099/8192")
+        );
+        assert_eq!(
+            tdh::header_str(
+                &headers,
+                axum::http::header::HeaderName::from_static("docker-content-digest")
+            )
+            .as_deref(),
+            Some(digest.as_str())
+        );
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert!(
+            upstream_ranges(&requests).contains(&Some("bytes=6000-6099".to_string())),
+            "the window must be asked of upstream, got {:?}",
+            upstream_ranges(&requests)
+        );
+
+        tdh::wait_for_cache_commit(&t.tmp, layer.len() as u64).await;
+        let (status, body, _) = t.get(&digest, "bytes=-16").await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body[..], &layer[layer.len() - 16..]);
+        let ranges = upstream_ranges(&server.received_requests().await.unwrap_or_default());
+        assert_eq!(
+            ranges,
+            vec![Some("bytes=6000-6099".to_string()), None],
+            "one ranged read, one whole-layer fill, the second window from the cache"
+        );
+
+        tdh::drop_mock_server(server).await;
+        t.teardown().await;
+    }
+
+    /// #7241: through a Virtual, a cold Remote member is asked for the window
+    /// too, and answers it with its own `206`.
+    #[tokio::test]
+    async fn cold_remote_range_through_virtual_is_asked_upstream_7241() {
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        let (layer, digest) = layer_and_digest();
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/v2/myimage/blobs/{digest}")))
+            .respond_with(RangeUpstream {
+                layer: layer.clone(),
+                honours_range: true,
+                unranged: 200,
+                window_as_200: false,
+            })
+            .mount(&server)
+            .await;
+        let Some(t) = ColdRemote::new(&server.uri()).await else {
+            return;
+        };
+        let virt_id = Uuid::new_v4();
+        let virt_key = format!("oci-range-virt-{}", &virt_id.to_string()[..8]);
+        sqlx::query(
+            "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
+             VALUES ($1, $2, $2, $3, 'virtual', 'docker'::repository_format, true)",
+        )
+        .bind(virt_id)
+        .bind(&virt_key)
+        .bind(format!("/tmp/{virt_key}"))
+        .execute(&t.pool)
+        .await
+        .expect("insert virtual");
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(virt_id)
+        .bind(t.repo_id)
+        .execute(&t.pool)
+        .await
+        .expect("link member");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            format!("Bearer {ANONYMOUS_TOKEN}").parse().unwrap(),
+        );
+        headers.insert(RANGE, "bytes=0-99".parse().unwrap());
+        let resp = super::handle_get_blob(
+            &t.state,
+            &headers,
+            "http://localhost",
+            &format!("{virt_key}/myimage"),
+            &digest,
+        )
+        .await;
+        let (status, body, resp_headers) = tdh::collect_response(resp).await;
+        let ranges = upstream_ranges(&server.received_requests().await.unwrap_or_default());
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(virt_id)
+            .execute(&t.pool)
+            .await;
+        tdh::drop_mock_server(server).await;
+        t.teardown().await;
+
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body.len(), 100);
+        assert_eq!(&body[..], &layer[..100]);
+        assert_eq!(
+            tdh::header_str(&resp_headers, axum::http::header::CONTENT_RANGE).as_deref(),
+            Some("bytes 0-99/8192")
+        );
+        assert_eq!(
+            ranges.first(),
+            Some(&Some("bytes=0-99".to_string())),
+            "the window must be asked of the member's upstream, got {ranges:?}"
+        );
+    }
+
+    /// #6870: the window's bytes are never cached as the blob. With the
+    /// whole-layer fill failing upstream, nothing is committed.
+    #[tokio::test]
+    async fn cold_remote_window_is_never_cached_6870() {
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        let (layer, digest) = layer_and_digest();
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/v2/myimage/blobs/{digest}")))
+            .respond_with(RangeUpstream {
+                layer: layer.clone(),
+                honours_range: true,
+                unranged: 500,
+                window_as_200: false,
+            })
+            .mount(&server)
+            .await;
+        let Some(t) = ColdRemote::new(&server.uri()).await else {
+            return;
+        };
+
+        let (status, body, _) = t.get(&digest, "bytes=100-199").await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body[..], &layer[100..200]);
+
+        // The fill's unranged GET is answered 500, let it settle.
+        for _ in 0..200 {
+            let ranges = upstream_ranges(&server.received_requests().await.unwrap_or_default());
+            if ranges.contains(&None) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !tdh::committed_cache_entry_exists(&t.tmp, 1),
+            "nothing may be cached from a window"
+        );
+
+        tdh::drop_mock_server(server).await;
+        t.teardown().await;
+    }
+
+    /// #6870: an upstream that ignores `Range` answers `200`. That one GET
+    /// serves the window and fills the cache, as before.
+    #[tokio::test]
+    async fn cold_remote_range_from_an_upstream_ignoring_ranges_6870() {
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        let (layer, digest) = layer_and_digest();
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/v2/myimage/blobs/{digest}")))
+            .respond_with(RangeUpstream {
+                layer: layer.clone(),
+                honours_range: false,
+                unranged: 200,
+                window_as_200: false,
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        let Some(t) = ColdRemote::new(&server.uri()).await else {
+            return;
+        };
+
+        let (status, body, headers) = t.get(&digest, "bytes=4000-4031").await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body[..], &layer[4000..4032]);
+        assert_eq!(
+            tdh::header_str(&headers, axum::http::header::CONTENT_RANGE).as_deref(),
+            Some("bytes 4000-4031/8192")
+        );
+        tdh::wait_for_cache_commit(&t.tmp, layer.len() as u64).await;
+
+        tdh::drop_mock_server(server).await;
+        t.teardown().await;
+    }
+
+    /// #6870: an upstream that answers the window under a `200` cannot get it
+    /// cached as the layer, the commit is gated on the digest.
+    #[tokio::test]
+    async fn cold_remote_window_sent_as_200_is_not_cached_6870() {
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        let (layer, digest) = layer_and_digest();
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/v2/myimage/blobs/{digest}")))
+            .respond_with(RangeUpstream {
+                layer: layer.clone(),
+                honours_range: true,
+                unranged: 200,
+                window_as_200: true,
+            })
+            .mount(&server)
+            .await;
+        let Some(t) = ColdRemote::new(&server.uri()).await else {
+            return;
+        };
+
+        let (status, body, _) = t.get(&digest, "bytes=0-99").await;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body[..], &layer[..100]);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !tdh::committed_cache_entry_exists(&t.tmp, 1)
+                || tdh::committed_cache_entry_exists(&t.tmp, layer.len() as u64),
+            "a window must never be committed as the layer"
+        );
+
+        tdh::drop_mock_server(server).await;
+        t.teardown().await;
+    }
+
+    /// #6870: under a Package Age Policy hold a cold window serves no byte.
+    #[tokio::test]
+    async fn cold_remote_range_under_an_age_hold_serves_nothing_6870() {
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        let (layer, digest) = layer_and_digest();
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/v2/myimage/blobs/{digest}")))
+            .respond_with(RangeUpstream {
+                layer: layer.clone(),
+                honours_range: true,
+                unranged: 200,
+                window_as_200: false,
+            })
+            .mount(&server)
+            .await;
+        let Some(t) = ColdRemote::new(&server.uri()).await else {
+            return;
+        };
+        tdh::enable_proxy_quarantine(&t.pool, t.repo_id, 60).await;
+
+        let (status, body, _) = t.get(&digest, "bytes=6000-6099").await;
+        assert!(
+            !status.is_success(),
+            "a held layer must not be served, got {status}"
+        );
+        assert!(
+            !body.windows(16).any(|w| w == &layer[6000..6016]),
+            "no byte of the window may go out"
+        );
+
+        tdh::drop_mock_server(server).await;
+        t.teardown().await;
+    }
+
+    #[test]
+    fn upstream_blob_range_forwards_one_proper_window_6870() {
+        assert_eq!(
+            upstream_blob_range("bytes=5-10").as_deref(),
+            Some("bytes=5-10")
+        );
+        assert_eq!(
+            upstream_blob_range(" bytes= 5 - 10 ").as_deref(),
+            Some("bytes=5-10")
+        );
+        assert_eq!(upstream_blob_range("bytes=5-").as_deref(), Some("bytes=5-"));
+        assert_eq!(
+            upstream_blob_range("bytes=-16").as_deref(),
+            Some("bytes=-16")
+        );
+        assert_eq!(
+            upstream_blob_range("bytes=0-99").as_deref(),
+            Some("bytes=0-99")
+        );
+        for whole_or_bad in [
+            "bytes=0-",
+            "bytes=-0",
+            "bytes=0-1,4-5",
+            "bytes=9-3",
+            "items=1-2",
+            "bytes=x-",
+        ] {
+            assert_eq!(upstream_blob_range(whole_or_bad), None, "{whole_or_bad}");
+        }
+    }
+
     /// The manifest fallback stays BUFFERED and capped by design: a manifest
     /// larger than DEFAULT_METADATA_MAX_BYTES must NOT be served (the capped
     /// buffered fetch fails, yielding `None`), proving it is not routed through
@@ -24915,7 +25518,8 @@ mod virtual_blob_streaming_fallback_tests {
         };
 
         let first =
-            super::try_resolve_virtual_blob(&state, None, virt_id, "myimage", &digest, false).await;
+            super::try_resolve_virtual_blob(&state, None, virt_id, "myimage", &digest, None, false)
+                .await;
         expect_409("blob", blob(first));
         for (case, reference) in [
             ("manifest by tag", "1.0"),
@@ -24958,7 +25562,8 @@ mod virtual_blob_streaming_fallback_tests {
         }
         let open = breaker.admit(hi_id).is_none();
         let behind_open =
-            super::try_resolve_virtual_blob(&state, None, virt_id, "myimage", &digest, false).await;
+            super::try_resolve_virtual_blob(&state, None, virt_id, "myimage", &digest, None, false)
+                .await;
         expect_409("blob behind an open breaker", blob(behind_open));
 
         let low_asked = low.received_requests().await.map_or(0, |r| r.len());
@@ -32273,7 +32878,7 @@ mod oci_blob_upload_streaming_tests {
             // virtual repository's own lookup in front of it.
             virtual_negative_cache_clear();
             let walk = if tables[0] == "oci_blobs" {
-                try_resolve_virtual_blob(&state, None, virt_id, "image", &blob_digest, false)
+                try_resolve_virtual_blob(&state, None, virt_id, "image", &blob_digest, None, false)
                     .await
                     .map(|r| r.is_some())
             } else {
@@ -59283,8 +59888,16 @@ mod virtual_limit_refusal_6589 {
 
         async fn blob(&self) -> Response {
             virtual_negative_cache_clear();
-            match try_resolve_virtual_blob(&self.state, None, self.virt, "myimage", BLOB, false)
-                .await
+            match try_resolve_virtual_blob(
+                &self.state,
+                None,
+                self.virt,
+                "myimage",
+                BLOB,
+                None,
+                false,
+            )
+            .await
             {
                 Err(resp) => resp,
                 Ok(Some(_)) => panic!("a member served the blob"),

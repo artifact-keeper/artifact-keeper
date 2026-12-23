@@ -3625,6 +3625,40 @@ pub async fn proxy_fetch_streaming_with_cache_key_verified(
     fetched.map_err(|e| map_proxy_error(repo_key, fetch_path, e))
 }
 
+/// Single-range sibling of [`proxy_fetch_streaming_with_cache_key`] (#6870):
+/// see [`ProxyService::fetch_artifact_range_streaming_with_cache_path`].
+/// `Ok(None)` asks the caller for the unranged fetch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn proxy_fetch_range_streaming_with_cache_key(
+    proxy_service: &ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    fetch_path: &str,
+    cache_path: &str,
+    range: &str,
+    expected_sha256: Option<String>,
+    format: RepositoryFormat,
+) -> Result<Option<crate::services::proxy_service::RangedFetch>, Response> {
+    use crate::api::handlers::repositories::{parse_byte_range, RangeOutcome};
+    let repo = build_remote_repo_with_format(repo_id, repo_key, upstream_url, format);
+    let window_for = |total| match parse_byte_range(Some(range), total) {
+        RangeOutcome::Satisfiable { start, end } => Some((start, end)),
+        _ => None,
+    };
+    proxy_service
+        .fetch_artifact_range_streaming_with_cache_path(
+            &repo,
+            fetch_path,
+            cache_path,
+            range,
+            &window_for,
+            expected_sha256,
+        )
+        .await
+        .map_err(|e| map_proxy_error(repo_key, fetch_path, e))
+}
+
 /// Response-producing sibling of [`proxy_fetch_streaming_with_cache_key`]:
 /// fetches with split fetch/cache paths and builds the outbound streaming
 /// [`Response`] via [`stream_fetch_result`], the same way [`proxy_fetch_streaming`]

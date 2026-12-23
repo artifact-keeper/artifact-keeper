@@ -731,6 +731,14 @@ pub fn stream_follower_count(key: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Whether a streaming leader in this process holds `key` (#6870).
+pub fn stream_leader_in_flight(key: &str) -> bool {
+    stream_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(key)
+}
+
 /// Test-only: register a streaming slot for `key` with one subscriber and
 /// return the receiver that holds it, standing in for a follower.
 #[cfg(test)]
