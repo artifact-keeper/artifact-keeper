@@ -2854,6 +2854,12 @@ jobs:
       - name: Check the toolchain-pin gate catches what it must
         run: bash scripts/ci/test-check-toolchain-pin.sh
 
+      # toolchain-autobump.yml rewrites the pins the two gates above guard;
+      # this runs its script offline against a copy of the real pin files and
+      # requires both gates to pass on the result. No network, ~1s.
+      - name: Check the toolchain auto-bump keeps the pins consistent
+        run: bash scripts/ci/test-toolchain-autobump.sh
+
       # Every `uses:` is a full commit sha and every install-action tool has
       # an exact version (#6178), so no action or tool can change under this
       # repo without a commit. Pure file inspection, no network, ~1s.
