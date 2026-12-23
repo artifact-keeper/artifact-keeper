@@ -2562,11 +2562,15 @@ mod tests {
         }
     }
 
-    fn fs_tar() -> Vec<u8> {
+    fn fs_tar() -> tempfile::NamedTempFile {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("composer.lock"), b"{}").unwrap();
-        crate::services::scanner_adapter_client::tar_workspace_capped(dir.path(), 1024 * 1024)
-            .unwrap()
+        crate::services::scanner_adapter_client::tar_workspace_capped(
+            dir.path(),
+            &std::env::temp_dir(),
+            1024 * 1024,
+        )
+        .unwrap()
     }
 
     /// Same-netns control: with nothing configured and a LOOPBACK adapter

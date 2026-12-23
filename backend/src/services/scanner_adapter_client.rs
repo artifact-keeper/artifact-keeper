@@ -36,6 +36,9 @@
 //! scans have no grype `dir:`-mode fallback covering the same surface.
 
 use std::path::Path;
+use std::sync::Arc;
+
+use tempfile::NamedTempFile;
 
 use crate::error::{AppError, Result};
 use crate::services::image_scanner::TrivyReport;
@@ -815,9 +818,10 @@ impl TrivyEngine {
         &self,
         client: &ScannerAdapterFsClient,
         dir: &Path,
+        spool_dir: &Path,
         cap_bytes: u64,
     ) -> Result<AdapterFsScan> {
-        let tar = tar_workspace_capped_async(dir, cap_bytes).await?;
+        let tar = tar_workspace_capped_async(dir, spool_dir, cap_bytes).await?;
         let body = client.scan_workspace_tar(tar).await?;
         if let Some(ver) = body.scanner_version.filter(|v| !v.is_empty()) {
             let normalized = if ver.starts_with("trivy-") {
@@ -961,12 +965,12 @@ impl ScannerAdapterFsClient {
     /// The single public entry point: readiness gate, submit, poll -- again,
     /// with the same tar, when the adapter lost the job or trivy's cache
     /// lock failed it (#5657).
-    pub async fn scan_workspace_tar(&self, tar: Vec<u8>) -> Result<FsScanReportBody> {
-        let tar = bytes::Bytes::from(tar);
+    pub async fn scan_workspace_tar(&self, tar: NamedTempFile) -> Result<FsScanReportBody> {
+        let tar = Arc::new(tar);
         let (this, tar) = (self, &tar);
         with_adapter_resubmits("Scanner-adapter filesystem scan", move || async move {
             this.ensure_ready().await?;
-            let scan_id = this.submit(tar.clone()).await?;
+            let scan_id = this.submit(Arc::clone(tar)).await?;
             this.poll_report(&scan_id).await
         })
         .await
@@ -1053,7 +1057,20 @@ impl ScannerAdapterFsClient {
     /// POST the tar body; returns the adapter-assigned job id. Transport
     /// errors and 503s are availability; any other adapter response that is
     /// not a valid accepted job is fail-closed `Internal`.
-    async fn submit(&self, tar: bytes::Bytes) -> Result<String> {
+    async fn submit(&self, tar: Arc<NamedTempFile>) -> Result<String> {
+        // Reopen the same file with an independent offset for each resubmission.
+        // A cloned file descriptor would share the previous upload's cursor.
+        let file = tokio::task::spawn_blocking(move || tar.reopen())
+            .await
+            .map_err(|e| AppError::Internal(format!("Workspace tar reopen task failed: {e}")))?
+            .map_err(|e| AppError::Internal(format!("Failed to reopen workspace tar: {e}")))?;
+        let file = tokio::fs::File::from_std(file);
+        let len = file
+            .metadata()
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed to stat workspace tar: {e}")))?
+            .len();
+        let stream = tokio_util::io::ReaderStream::with_capacity(file, 64 * 1024);
         let url = format!("{}/api/v1/filesystem/scan", self.adapter_url);
         let mut req = self
             .http
@@ -1068,7 +1085,8 @@ impl ScannerAdapterFsClient {
             req = req.header(SCAN_CLIENT_HEADER, client.clone());
         }
         let resp = req
-            .body(tar)
+            .header(reqwest::header::CONTENT_LENGTH, len)
+            .body(reqwest::Body::wrap_stream(stream))
             .send()
             .await
             .map_err(|e| self.unreachable(format!("workspace upload failed: {}", e)))?;
@@ -1175,17 +1193,19 @@ impl ScannerAdapterFsClient {
     }
 }
 
-/// Tar a prepared scan workspace into memory, enforcing `cap_bytes` over the
-/// cumulative regular-file size. Symlinks are archived as links (never
-/// followed), so an in-rootfs `var/run -> /run` cannot pull host content into
-/// the upload.
-///
-/// Over-cap is an availability decision, not a scan failure: the artifact is
-/// too large to ship to the sidecar, so the scan degrades to `not_applicable`
-/// via [`AppError::ScannerEngineUnavailable`] rather than buffering an
-/// unbounded tree in memory (availability/OOM guard).
-pub(crate) fn tar_workspace_capped(dir: &Path, cap_bytes: u64) -> Result<Vec<u8>> {
-    let mut builder = tar::Builder::new(Vec::new());
+/// Spool beside the scan jobs under SCAN_WORKSPACE_PATH. The spool must stay
+/// outside the walked tree. The caller retains the file through polling and
+/// retries, and dropping it removes the archive even on errors or cancellation.
+/// The cap still counts regular file bytes, excluding tar headers and padding.
+pub(crate) fn tar_workspace_capped(
+    dir: &Path,
+    spool_dir: &Path,
+    cap_bytes: u64,
+) -> Result<NamedTempFile> {
+    let spool = NamedTempFile::new_in(spool_dir).map_err(|e| {
+        AppError::Internal(format!("Failed to create workspace tar in SCAN_WORKSPACE_PATH: {e}"))
+    })?;
+    let mut builder = tar::Builder::new(spool);
     builder.follow_symlinks(false);
     let mut total_bytes: u64 = 0;
 
@@ -1202,8 +1222,10 @@ pub(crate) fn tar_workspace_capped(dir: &Path, cap_bytes: u64) -> Result<Vec<u8>
             .map_err(|e| AppError::Internal(format!("Workspace entry escaped its root: {}", e)))?;
 
         if entry.file_type().is_file() {
-            total_bytes =
-                total_bytes.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            let metadata = entry.metadata().map_err(|e| {
+                AppError::Internal(format!("Failed to stat scan workspace entry: {e}"))
+            })?;
+            total_bytes = total_bytes.saturating_add(metadata.len());
             if total_bytes > cap_bytes {
                 return Err(AppError::ScannerEngineUnavailable(format!(
                     "Scan workspace exceeds the {} byte adapter upload budget; \
@@ -1230,9 +1252,14 @@ pub(crate) fn tar_workspace_capped(dir: &Path, cap_bytes: u64) -> Result<Vec<u8>
 
 /// Async wrapper for [`tar_workspace_capped`]: the walk + tar build is
 /// blocking I/O, so it runs on the blocking pool.
-pub(crate) async fn tar_workspace_capped_async(dir: &Path, cap_bytes: u64) -> Result<Vec<u8>> {
+async fn tar_workspace_capped_async(
+    dir: &Path,
+    spool_dir: &Path,
+    cap_bytes: u64,
+) -> Result<NamedTempFile> {
     let dir = dir.to_path_buf();
-    tokio::task::spawn_blocking(move || tar_workspace_capped(&dir, cap_bytes))
+    let spool_dir = spool_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || tar_workspace_capped(&dir, &spool_dir, cap_bytes))
         .await
         .map_err(|e| AppError::Internal(format!("Workspace tar task failed: {}", e)))?
 }
@@ -1730,10 +1757,10 @@ mod tests {
         );
     }
 
-    fn tiny_tar() -> Vec<u8> {
+    fn tiny_tar() -> NamedTempFile {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("composer.lock"), b"{}").unwrap();
-        tar_workspace_capped(dir.path(), 1024 * 1024).unwrap()
+        tar_workspace_capped(dir.path(), &std::env::temp_dir(), 1024 * 1024).unwrap()
     }
 
     /// A ready adapter + successful job round-trips trivy's NATIVE report:
@@ -2069,10 +2096,14 @@ mod tests {
         mount_fs_report(&server, "fs-new", ok_fs_report()).await;
 
         let client = ScannerAdapterFsClient::new(server.uri());
+        let spool = tiny_tar();
+        let path = spool.path().to_owned();
+        let expected = std::fs::read(&path).unwrap();
         client
-            .scan_workspace_tar(tiny_tar())
+            .scan_workspace_tar(spool)
             .await
             .expect("a lost scan id must be resubmitted");
+        assert!(!path.exists());
         assert_eq!(fs_posts(&server).await, 2);
         // The same workspace both times.
         let bodies: Vec<Vec<u8>> = server
@@ -2081,8 +2112,12 @@ mod tests {
             .unwrap()
             .into_iter()
             .filter(|r| r.method == wiremock::http::Method::POST)
-            .map(|r| r.body)
+            .map(|r| {
+                assert_eq!(r.headers["content-length"], expected.len().to_string());
+                r.body
+            })
             .collect();
+        assert_eq!(bodies[0], expected);
         assert_eq!(bodies[0], bodies[1]);
     }
 
@@ -2323,6 +2358,35 @@ mod tests {
     // tar_workspace_capped
     // -------------------------------------------------------------------
 
+    #[tokio::test]
+    async fn dropping_scan_removes_workspace_tar() {
+        let server = MockServer::start().await;
+        mount_fs_ready_and_submit(&server, "pending").await;
+        mount_fs_report(
+            &server,
+            "pending",
+            ResponseTemplate::new(200).set_delay(std::time::Duration::from_secs(60)),
+        )
+        .await;
+        let client = ScannerAdapterFsClient::new(server.uri());
+        let spool = tiny_tar();
+        let path = spool.path().to_owned();
+        {
+            let scan = client.scan_workspace_tar(spool);
+            tokio::pin!(scan);
+            tokio::select! {
+                result = &mut scan => panic!("scan ended before cancellation: {result:?}"),
+                _ = async {
+                    while fs_posts(&server).await == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } => assert!(path.exists()),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no upload"),
+            }
+        }
+        assert!(!path.exists());
+    }
+
     /// The tar round-trips regular files under nested directories.
     #[test]
     fn test_tar_workspace_contains_files() {
@@ -2331,9 +2395,9 @@ mod tests {
         std::fs::write(dir.path().join("nested/go.sum"), b"example v1\n").unwrap();
         std::fs::write(dir.path().join("Cargo.lock"), b"[[package]]\n").unwrap();
 
-        let tar_bytes = tar_workspace_capped(dir.path(), 1024 * 1024).unwrap();
+        let spool = tar_workspace_capped(dir.path(), &std::env::temp_dir(), 1024 * 1024).unwrap();
 
-        let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
+        let mut archive = tar::Archive::new(spool.reopen().unwrap());
         let names: Vec<String> = archive
             .entries()
             .unwrap()
@@ -2344,14 +2408,16 @@ mod tests {
     }
 
     /// Over-cap workspaces degrade to `not_applicable` (availability guard):
-    /// the tar is refused BEFORE buffering the tree, and the error variant is
+    /// the partial spool is removed and the error variant is
     /// ScannerEngineUnavailable, never a hard failure.
     #[test]
     fn test_tar_workspace_over_cap_is_engine_unavailable() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("big.bin"), vec![0u8; 4096]).unwrap();
 
-        let err = tar_workspace_capped(dir.path(), 1024).unwrap_err();
+        let spools = tempfile::tempdir().unwrap();
+        let err = tar_workspace_capped(dir.path(), spools.path(), 1024).unwrap_err();
+        assert_eq!(spools.path().read_dir().unwrap().count(), 0);
         assert!(
             matches!(err, AppError::ScannerEngineUnavailable(_)),
             "over-cap must map to ScannerEngineUnavailable, got {err:?}"
@@ -2367,9 +2433,9 @@ mod tests {
         std::fs::write(dir.path().join("ok.txt"), b"fine").unwrap();
         std::os::unix::fs::symlink("/etc/hostname", dir.path().join("escape")).unwrap();
 
-        let tar_bytes = tar_workspace_capped(dir.path(), 1024 * 1024).unwrap();
+        let spool = tar_workspace_capped(dir.path(), &std::env::temp_dir(), 1024 * 1024).unwrap();
 
-        let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
+        let mut archive = tar::Archive::new(spool.reopen().unwrap());
         for entry in archive.entries().unwrap() {
             let entry = entry.unwrap();
             if entry.path().unwrap().to_string_lossy() == "escape" {
