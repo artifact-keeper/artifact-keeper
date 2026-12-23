@@ -2530,8 +2530,8 @@ fn registration_page_cache_path(reg_base: &str, package_id_lower: &str, page_url
     )
 }
 
-/// Every version a package has in an upstream's registrations, linked pages
-/// included. The registration index is cached under the key the registration
+/// The leaves of a package in an upstream's registrations: the inline ones,
+/// then linked page by linked page until `has_enough`. The registration index is cached under the key the registration
 /// route uses, so a client's registration request and this read share it.
 async fn registration_leaves(
     proxy: &crate::services::proxy_service::ProxyService,
@@ -2540,6 +2540,7 @@ async fn registration_leaves(
     upstream_url: &str,
     resources: &NugetUpstreamResources,
     package_id_lower: &str,
+    has_enough: impl Fn(&[RegistrationLeaf]) -> bool,
 ) -> Result<Vec<RegistrationLeaf>, Response> {
     let reg_base = guard_upstream_base(
         resources.registration_base.as_ref(),
@@ -2585,6 +2586,9 @@ async fn registration_leaves(
         linked_pages,
     } = parse_registration_index(&document);
     for page_url in linked_pages.iter().take(MAX_REGISTRATION_PAGES) {
+        if has_enough(&leaves) {
+            break;
+        }
         // A page URL names the host the request goes to, so it is held to the
         // configured upstream's origin like every other discovered base.
         guard_upstream_base(Some(page_url), upstream_url, "registration page").inspect_err(
@@ -2609,6 +2613,15 @@ async fn registration_leaves(
         let page: serde_json::Value = serde_json::from_slice(&page)
             .map_err(|_| invalid_json("registration_page_decode", page_url))?;
         leaves.extend(parse_registration_page(&page));
+    }
+    if linked_pages.len() > MAX_REGISTRATION_PAGES && !has_enough(&leaves) {
+        warn!(
+            repo_key = %repo_key,
+            package = %package_id_lower,
+            pages = linked_pages.len(),
+            "NuGet registration has more than {MAX_REGISTRATION_PAGES} pages; \
+             versions on the remaining ones are not served"
+        );
     }
     Ok(leaves)
 }
@@ -2639,6 +2652,7 @@ async fn registration_only_versions(
         upstream_url,
         &resources,
         package_id_lower,
+        |_| false,
     )
     .await?;
     let mut versions: Vec<String> = leaves.into_iter().map(|leaf| leaf.version).collect();
@@ -2669,10 +2683,20 @@ async fn registration_flatcontainer_target(
         return Err(not_found());
     }
     let wanted = flatcontainer_version(version);
-    let leaves = registration_leaves(proxy, repo_id, repo_key, upstream_url, resources, id).await?;
+    let is_wanted = |leaf: &RegistrationLeaf| leaf.version == wanted;
+    let leaves = registration_leaves(
+        proxy,
+        repo_id,
+        repo_key,
+        upstream_url,
+        resources,
+        id,
+        |leaves| leaves.iter().any(is_wanted),
+    )
+    .await?;
     let content = leaves
         .into_iter()
-        .find(|leaf| leaf.version == wanted)
+        .find(is_wanted)
         .and_then(|leaf| leaf.package_content)
         .ok_or_else(|| (StatusCode::NOT_FOUND, "Package version not found").into_response())?;
     let fetch_url = guard_upstream_base(Some(&content), upstream_url, "packageContent")
@@ -16282,6 +16306,48 @@ mod registration_only_upstream_6645_tests {
         // An unreachable host answers 502 too, so only the message proves the
         // page was refused rather than requested.
         assert!(body.contains("off the configured upstream host"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_download_reads_no_linked_page_beyond_the_one_with_the_version() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let registration = serde_json::json!({"items": [
+            {"@id": format!("{base}/metadata/demo.pkg/page/1.json")},
+            {"@id": format!("{base}/metadata/demo.pkg/page/2.json")},
+        ]});
+        mount_feed(&upstream, registration, b"nupkg").await;
+        Mock::given(method("GET"))
+            .and(path("/metadata/demo.pkg/page/1.json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(
+                        serde_json::json!({"items": [leaf(&base, "1.0.0")]}).to_string(),
+                    ),
+            )
+            .mount(&upstream)
+            .await;
+        let state = remote_state(&fx, &upstream).await;
+
+        let (status, _) = download_of(&fx, &state, "1.0.0").await;
+        let requested: Vec<String> = upstream
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !requested.iter().any(|p| p.ends_with("/page/2.json")),
+            "upstream saw {requested:?}"
+        );
     }
 
     #[tokio::test]
