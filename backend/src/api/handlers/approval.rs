@@ -3764,6 +3764,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: None,
                     skip_policy_check: true,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
