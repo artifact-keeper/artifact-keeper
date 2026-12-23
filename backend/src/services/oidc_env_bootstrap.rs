@@ -72,19 +72,19 @@ pub fn build_oidc_request_from_values(env: OidcEnvVars) -> Option<CreateOidcConf
     }
 
     // #6810: comma or space separated, validated by the create/update path,
-    // so a bad value stops the boot instead of dropping the restriction.
-    if let Some(algs) = env.allowed_signing_algs {
+    // so a bad value stops the boot instead of dropping the restriction. Only
+    // an empty or blank value is unset, one made of separators (`,`) gives an
+    // empty list that the validation refuses.
+    if let Some(algs) = env.allowed_signing_algs.filter(|v| !v.trim().is_empty()) {
         let algs: Vec<serde_json::Value> = algs
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter(|a| !a.is_empty())
             .map(|a| serde_json::Value::String(a.to_string()))
             .collect();
-        if !algs.is_empty() {
-            attr_map.insert(
-                "allowed_signing_algs".into(),
-                serde_json::Value::Array(algs),
-            );
-        }
+        attr_map.insert(
+            "allowed_signing_algs".into(),
+            serde_json::Value::Array(algs),
+        );
     }
 
     // Provider toggles configurable via env for GitOps/disconnected deploys
@@ -986,7 +986,10 @@ mod tests {
         // Passed through as written: the create/update path rejects it.
         assert_eq!(algs("rs256"), Some(serde_json::json!(["rs256"])));
         assert_eq!(algs(""), None);
-        assert_eq!(algs(" , "), None);
+        assert_eq!(algs("  "), None);
+        // Separators only: an empty list, which the validation refuses.
+        assert_eq!(algs(" , "), Some(serde_json::json!([])));
+        assert_eq!(algs(","), Some(serde_json::json!([])));
     }
 
     /// Unsetting OIDC_ALLOWED_SIGNING_ALGS removes the restriction it set,
