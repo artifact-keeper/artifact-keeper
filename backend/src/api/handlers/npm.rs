@@ -3275,8 +3275,21 @@ async fn get_version_metadata(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((repo_key, package, version)): Path<(String, String, String)>,
     base_url: RequestBaseUrl,
+    headers: HeaderMap,
 ) -> Result<Response, Response> {
     let package = normalize_package_name(&package);
+    if let Some(full_name) = encoded_at_scoped_package_name(&package, &version) {
+        validate_package_name(&full_name)?;
+        return get_package_metadata_cached(
+            &state,
+            auth.as_ref(),
+            &repo_key,
+            &full_name,
+            base_url.as_str(),
+            &headers,
+        )
+        .await;
+    }
     validate_package_name(&package)?;
     get_package_version_metadata(
         &state,
@@ -8070,6 +8083,22 @@ fn encoded_scoped_version_parts(decoded_scope: &str) -> Option<(&str, &str)> {
     decoded_scope.split_once('/')
 }
 
+/// Rebuild a scoped package name for `GET /{repo}/%40scope/pkg` (#7342).
+///
+/// Axum matches the literal `@` in `/:repo_key/@:scope/:package` before
+/// percent-decoding, so a `%40scope` segment falls through to
+/// `/:repo_key/:package/:version` with decoded `package == "@scope"` and
+/// `version == "pkg"`. Returns `Some("@scope/pkg")` for that shape and `None`
+/// for unscoped packages, empty scopes, or already-split `@scope%2fpkg/{version}`.
+fn encoded_at_scoped_package_name(decoded_package: &str, decoded_version: &str) -> Option<String> {
+    let scope = decoded_package.strip_prefix('@')?;
+    if scope.is_empty() || scope.contains('/') {
+        return None;
+    }
+    let decoded_version = normalize_package_name(decoded_version);
+    Some(build_scoped_package_name(scope, &decoded_version))
+}
+
 /// Build a scoped package name from scope and package.
 fn build_scoped_package_name(scope: &str, package: &str) -> String {
     format!("@{}/{}", scope, package)
@@ -11888,6 +11917,21 @@ mod tests {
         assert!(validate_package_name(&build_scoped_package_name(scope, name)).is_err());
         let (scope, name) = encoded_scoped_version_parts("../lib").unwrap();
         assert!(validate_package_name(&build_scoped_package_name(scope, name)).is_err());
+    }
+
+    #[test]
+    fn test_encoded_at_scoped_package_name_7342() {
+        assert_eq!(
+            encoded_at_scoped_package_name("@acme", "lib"),
+            Some("@acme/lib".to_string())
+        );
+        assert_eq!(encoded_at_scoped_package_name("lodash", "1.0.0"), None);
+        assert_eq!(encoded_at_scoped_package_name("@", "lib"), None);
+        assert_eq!(encoded_at_scoped_package_name("@acme/lib", "1.0.0"), None);
+        let extra = encoded_at_scoped_package_name("@acme", "lib/x").unwrap();
+        assert!(validate_package_name(&extra).is_err());
+        let dot = encoded_at_scoped_package_name("@acme", "..").unwrap();
+        assert!(validate_package_name(&dot).is_err());
     }
 
     // -----------------------------------------------------------------------
@@ -19425,6 +19469,56 @@ mod db_cov_tests {
         let app = fx.router_with_auth(super::router());
         let (status, _) = tdh::send(app, tdh::get(format!("/{k}/@acme%2flib%2fx/1.0.0"))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        fx.teardown().await;
+    }
+
+    /// #7342: `/%40scope/pkg` (percent-encoded `@`, unencoded `/`) serves the packument, not 400
+    #[tokio::test]
+    async fn test_encoded_at_scoped_metadata_7342() {
+        use axum::http::{HeaderMap, StatusCode};
+
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        let published = super::publish_package(
+            &fx.state,
+            Some(tdh::make_auth(fx.user_id, &fx.username)),
+            &fx.repo_key,
+            "@acme/lib",
+            &HeaderMap::new(),
+            publish_body("@acme/lib", "1.0.0"),
+        )
+        .await;
+        assert!(published.is_ok(), "publish must succeed");
+
+        let k = fx.repo_key.clone();
+        for uri in [
+            format!("/{k}/%40acme/lib"),
+            format!("/{k}/%40acme%2Flib"),
+            format!("/{k}/@acme/lib"),
+        ] {
+            let app = fx.router_with_auth(super::router());
+            let (status, body) = tdh::send(app, tdh::get(uri.clone())).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{uri}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            let doc: serde_json::Value = serde_json::from_slice(&body).expect("packument json");
+            assert_eq!(doc["name"], "@acme/lib", "{uri}");
+            assert_eq!(doc["dist-tags"]["latest"], "1.0.0", "{uri}");
+        }
+
+        for bad_uri in [
+            format!("/{k}/%40acme/lib%2fx"),
+            format!("/{k}/%40acme/.."),
+            format!("/{k}/%40/lib"),
+        ] {
+            let app = fx.router_with_auth(super::router());
+            let (status, _) = tdh::send(app, tdh::get(bad_uri)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
         fx.teardown().await;
     }
 
