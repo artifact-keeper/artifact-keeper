@@ -764,8 +764,10 @@ async fn try_proxy_go_metadata(
 ///
 /// A Package Age hold is the exception among 4xx: it is a 409 from this
 /// server, not an upstream miss. Folding it into the route's 404 makes `go`
-/// treat a held module as one this proxy does not have, so the 409 is
-/// returned as-is. Other surfaced statuses are 5xx:
+/// treat a held module as one this proxy does not have, so a Remote returns
+/// the 409 as-is. A Virtual metadata walk still treats that held member as
+/// unavailable and answers 503 when no other member serves. Other surfaced
+/// statuses are 5xx:
 /// `proxy_helpers::map_proxy_error` renders an unavailable failure as 502 or
 /// 503, and anything else marked unavailable is answered with
 /// [`proxy_helpers::member_unavailable_response`].
@@ -3009,6 +3011,165 @@ mod tests {
             .into_response();
         let surfaced = upstream_failure(resp).expect("a hold must stay a hold");
         assert_eq!(surfaced.status(), StatusCode::CONFLICT);
+    }
+
+    /// A Go Remote under the Package Age Policy (#7052): newly fetched
+    /// `.info`, `@v/list` and `@latest` are cached with no hold, the `.mod`
+    /// and `.zip` of a young version answer 409, and the same version is
+    /// served once those holds are released.
+    #[allow(clippy::disallowed_methods)]
+    // streaming-invariant: buffering response bodies in test assertions is not an artifact path (#1608)
+    #[tokio::test]
+    async fn go_remote_quarantine_serves_metadata_and_holds_young_mod_and_zip_db() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "go").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+
+        let module = "example.com/held";
+        let version = "v1.2.3";
+        let zip_body = b"PK\x03\x04 young module zip".to_vec();
+        let young = chrono::Utc::now()
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let info_json = serde_json::json!({
+            "Version": version,
+            "Time": chrono::Utc::now().to_rfc3339(),
+        });
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{module}/@v/list")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!("{version}\n")))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{module}/@latest")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(info_json.clone()))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{module}/@v/{version}.info")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(info_json))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{module}/@v/{version}.mod")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", young.as_str())
+                    .set_body_string("module example.com/held\n"),
+            )
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{module}/@v/{version}.zip")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", young.as_str())
+                    .set_body_bytes(zip_body.clone()),
+            )
+            .mount(&upstream)
+            .await;
+
+        let (state, cache_dir) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 60).await;
+
+        let get = |suffix: String| {
+            let state = state.clone();
+            let repo_key = fx.repo_key.clone();
+            async move {
+                tdh::send(
+                    tdh::router_anon(super::router(), state),
+                    tdh::get(format!("/{repo_key}/{suffix}")),
+                )
+                .await
+            }
+        };
+
+        let metadata = [
+            format!("{module}/@v/list"),
+            format!("{module}/@latest"),
+            format!("{module}/@v/{version}.info"),
+        ];
+        for cache_path in &metadata {
+            let (status, body) = get(cache_path.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{cache_path} must be served under the Package Age Policy"
+            );
+            if cache_path.ends_with("/@latest") {
+                let latest = String::from_utf8_lossy(&body);
+                assert!(
+                    latest.contains(version),
+                    "@latest must still name the young version, got {latest}"
+                );
+            }
+            let hold: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+                "SELECT quarantine_until FROM proxy_cache_artifacts \
+                 WHERE repository_id = $1 AND path = $2",
+            )
+            .bind(fx.repo_id)
+            .bind(cache_path)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap_or_else(|e| panic!("{cache_path} must be cached: {e}"));
+            assert!(
+                hold.is_none(),
+                "{cache_path} is a Go protocol listing and must be cached with no hold, got {hold:?}"
+            );
+        }
+
+        let held = [
+            format!("{module}/@v/{version}.mod"),
+            format!("{module}/@v/{version}.zip"),
+        ];
+        for cache_path in &held {
+            let (status, _) = get(cache_path.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "{cache_path} of a young version must stay under the hold"
+            );
+        }
+
+        let proxy = state
+            .proxy_service
+            .as_ref()
+            .expect("rewire_remote_proxy installs a proxy service");
+        for cache_path in &held {
+            let sidecar = tdh::proxy_sidecar_path(cache_dir.path(), &fx.repo_key, cache_path);
+            tdh::await_proxy_sidecar(&sidecar).await;
+            proxy
+                .release_quarantined_cache_entry(fx.repo_id, cache_path)
+                .await
+                .unwrap_or_else(|e| panic!("release {cache_path}: {e}"));
+        }
+
+        let (status, served_mod) = get(format!("{module}/@v/{version}.mod")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "released .mod of the young version must serve"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&served_mod),
+            "module example.com/held\n"
+        );
+        let (status, served_zip) = get(format!("{module}/@v/{version}.zip")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "released .zip of the young version must serve"
+        );
+        assert_eq!(&served_zip[..], &zip_body[..]);
+
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        fx.teardown().await;
     }
 
     #[test]
