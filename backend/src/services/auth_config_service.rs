@@ -2425,6 +2425,40 @@ impl AuthConfigService {
         })
     }
 
+    /// Validate a download ticket WITHOUT consuming it.
+    ///
+    /// For `HEAD` only (see `try_resolve_ticket_auth`): an HTTP client may
+    /// probe a URL with `HEAD` before it fetches it with `GET`. go-getter,
+    /// which Terraform and OpenTofu use for module archives, always does
+    /// (#7339). A `HEAD` that consumed the ticket would leave the `GET` that
+    /// follows with a `401`. A `HEAD` returns no body, so the `GET` stays the
+    /// single use that delivers content.
+    pub async fn peek_download_ticket(pool: &PgPool, ticket: &str) -> Result<DownloadTicket> {
+        let (user_id, purpose, resource_path, scope_recorded, allowed_repo_ids): (
+            Uuid,
+            String,
+            Option<String>,
+            bool,
+            Option<Vec<Uuid>>,
+        ) = sqlx::query_as(
+            r#"SELECT user_id, purpose, resource_path, scope_recorded, allowed_repo_ids
+               FROM download_tickets
+               WHERE ticket = $1 AND expires_at > NOW()"#,
+        )
+        .bind(ticket)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .ok_or_else(|| AppError::Authentication("Invalid or expired download ticket".into()))?;
+
+        Ok(DownloadTicket {
+            user_id,
+            purpose,
+            resource_path,
+            repo_scope: scope_recorded.then(|| AccessScope::from(allowed_repo_ids)),
+        })
+    }
+
     /// Clean up expired download tickets. Intended to be called periodically.
     pub async fn cleanup_expired_download_tickets(pool: &PgPool) -> Result<u64> {
         let result = sqlx::query("DELETE FROM download_tickets WHERE expires_at < NOW()")
