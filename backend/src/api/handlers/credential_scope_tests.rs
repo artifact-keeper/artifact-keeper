@@ -750,6 +750,7 @@ mod tests {
             max_severity: "high".to_string(),
             block_unscanned: false,
             block_uncataloged: false,
+            block_on_severity: true,
             block_on_fail: false,
             min_staging_hours: None,
             max_artifact_age_days: None,

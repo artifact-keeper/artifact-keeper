@@ -29,6 +29,18 @@ rescan that clears the findings, an acknowledgement (see
 policy or finding. A Maven checksum (`.sha1`, `.md5`, `.sha256`, `.sha512`)
 of a refused artifact answers `404`.
 
+### Reporting findings without blocking
+
+A scan policy with `block_on_severity: false` still grades findings against
+its `max_severity`, but does not refuse the artifact for them: downloads are
+served, and a promotion goes through with the findings in
+`policy_violations`, the `promotion_history` record and the
+`ARTIFACT_PROMOTED` audit event. Use it to switch scanning on for existing
+artifacts while the findings are being assessed, and set it back to `true`
+(the default) to enforce. The policy's other checks (`block_unscanned`,
+`block_on_fail`, `block_uncataloged`, the age gates, `require_signature`,
+predicates) refuse either way.
+
 ## Turning on the upload-time quarantine period
 
 A repository's quarantine period is set with `quarantine_enabled` and
