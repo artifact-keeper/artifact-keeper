@@ -348,3 +348,74 @@ async fn test_get_cve_history_returns_scan_derived_entry() {
 
     cleanup(&pool, repo_id).await;
 }
+
+/// #7472: a policy with `block_on_severity` off still grades the open CVE,
+/// but only as a warning. The promotion gate reports the violation with
+/// `PolicyAction::Warn` (the promote handlers only refuse on `Block`), and the
+/// download gate serves the artifact. The control policy (the default, `true`)
+/// refuses the same artifact at both gates.
+#[tokio::test]
+#[ignore]
+async fn test_block_on_severity_off_reports_cve_as_warning() {
+    use artifact_keeper_backend::services::policy_service::PolicyService;
+
+    let pool = connect().await;
+    let repo_id = create_repo(&pool, "warn").await;
+    let artifact_id = create_artifact(&pool, repo_id, "warn-image").await;
+    insert_scan_with_cve(&pool, artifact_id, repo_id, "CVE-2021-44228", false).await;
+    insert_blocking_policy(&pool, repo_id).await;
+
+    let promotion = PromotionPolicyService::new(pool.clone());
+    let download = PolicyService::new(pool.clone());
+
+    let blocked = promotion
+        .evaluate_artifact(artifact_id, repo_id)
+        .await
+        .expect("evaluate promotion");
+    assert_eq!(
+        blocked.action,
+        PolicyAction::Block,
+        "control: default blocks"
+    );
+    let refused = download
+        .evaluate_artifact(artifact_id, repo_id)
+        .await
+        .expect("evaluate download");
+    assert!(!refused.allowed, "control: default refuses the download");
+
+    sqlx::query("UPDATE scan_policies SET block_on_severity = false WHERE repository_id = $1")
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("turn block_on_severity off");
+
+    let warned = promotion
+        .evaluate_artifact(artifact_id, repo_id)
+        .await
+        .expect("evaluate promotion");
+    assert_eq!(
+        warned.action,
+        PolicyAction::Warn,
+        "block_on_severity off must not block the promotion: {:?}",
+        warned.violations
+    );
+    assert!(
+        warned
+            .violations
+            .iter()
+            .any(|v| v.rule == "cve-severity-threshold"),
+        "the finding must still be reported: {:?}",
+        warned.violations
+    );
+    let served = download
+        .evaluate_artifact(artifact_id, repo_id)
+        .await
+        .expect("evaluate download");
+    assert!(
+        served.allowed,
+        "block_on_severity off must not refuse the download: {:?}",
+        served.violations
+    );
+
+    cleanup(&pool, repo_id).await;
+}

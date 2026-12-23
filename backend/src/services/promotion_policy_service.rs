@@ -558,6 +558,10 @@ fn collect_with_severity_escalation(
 
 /// Evaluate CVEs against a scan policy, or apply the default critical-CVE policy
 /// when no scan policy is configured.
+///
+/// A scan policy with `block_on_severity` off (#7472) records its threshold
+/// violations as a warning: they stay in the result, the response and the
+/// promotion history, but they do not block the promotion.
 fn evaluate_cves_against_policy(
     summary: &CveSummary,
     scan_policy: Option<&ScanPolicyConfig>,
@@ -567,7 +571,14 @@ fn evaluate_cves_against_policy(
     if let Some(policy) = scan_policy {
         let cve_violations =
             evaluate_cve_thresholds(summary, &policy.max_severity, policy.block_on_fail);
-        collect_with_severity_escalation(violations, action, cve_violations);
+        if policy.block_on_severity {
+            collect_with_severity_escalation(violations, action, cve_violations);
+        } else {
+            for v in cve_violations {
+                *action = escalate_action_by_policy(*action, &PolicyAction::Warn);
+                violations.push(v);
+            }
+        }
         return;
     }
 
@@ -1035,7 +1046,7 @@ impl PromotionPolicyService {
         let policy: Option<ScanPolicyConfig> = sqlx::query_as(
             r#"
             SELECT max_severity, block_unscanned, block_on_fail, block_uncataloged,
-                   min_staging_hours, max_artifact_age_days, require_signature
+                   block_on_severity, min_staging_hours, max_artifact_age_days, require_signature
             FROM scan_policies
             WHERE (repository_id = $1 OR repository_id IS NULL) AND is_enabled = true
             ORDER BY repository_id DESC NULLS LAST
@@ -1088,6 +1099,7 @@ struct ScanPolicyConfig {
     block_unscanned: bool,
     block_on_fail: bool,
     block_uncataloged: bool,
+    block_on_severity: bool,
     min_staging_hours: Option<i32>,
     max_artifact_age_days: Option<i32>,
     require_signature: bool,
@@ -2216,6 +2228,7 @@ mod tests {
             block_unscanned: false,
             block_on_fail: true,
             block_uncataloged: false,
+            block_on_severity: true,
             min_staging_hours: None,
             max_artifact_age_days: None,
             require_signature: false,
@@ -2247,6 +2260,7 @@ mod tests {
             block_unscanned: false,
             block_on_fail: false,
             block_uncataloged: false,
+            block_on_severity: true,
             min_staging_hours: None,
             max_artifact_age_days: None,
             require_signature: false,
@@ -2258,6 +2272,70 @@ mod tests {
 
         assert!(violations.is_empty());
         assert_eq!(action, PolicyAction::Allow);
+    }
+
+    /// #7472: with `block_on_severity` off, the same findings that block in
+    /// `test_evaluate_cves_with_scan_policy` are reported as a warning.
+    #[test]
+    fn test_evaluate_cves_with_scan_policy_not_blocking_on_severity_warns() {
+        let summary = CveSummary {
+            critical_count: 2,
+            high_count: 3,
+            medium_count: 0,
+            low_count: 0,
+            total_count: 5,
+            open_cves: vec!["CVE-2025-001".to_string()],
+        };
+        let scan_policy = ScanPolicyConfig {
+            max_severity: "high".to_string(),
+            block_unscanned: false,
+            block_on_fail: false,
+            block_uncataloged: false,
+            block_on_severity: false,
+            min_staging_hours: None,
+            max_artifact_age_days: None,
+            require_signature: false,
+        };
+        let mut violations = Vec::new();
+        let mut action = PolicyAction::Allow;
+
+        evaluate_cves_against_policy(&summary, Some(&scan_policy), &mut violations, &mut action);
+
+        assert_eq!(violations.len(), 2, "the findings are still reported");
+        assert!(violations
+            .iter()
+            .all(|v| v.rule == "cve-severity-threshold"));
+        assert_eq!(action, PolicyAction::Warn);
+    }
+
+    /// #7472: a warning does not lower a block another check already set.
+    #[test]
+    fn test_evaluate_cves_not_blocking_on_severity_keeps_an_earlier_block() {
+        let summary = CveSummary {
+            critical_count: 1,
+            high_count: 0,
+            medium_count: 0,
+            low_count: 0,
+            total_count: 1,
+            open_cves: vec![],
+        };
+        let scan_policy = ScanPolicyConfig {
+            max_severity: "critical".to_string(),
+            block_unscanned: false,
+            block_on_fail: false,
+            block_uncataloged: false,
+            block_on_severity: false,
+            min_staging_hours: None,
+            max_artifact_age_days: None,
+            require_signature: false,
+        };
+        let mut violations = Vec::new();
+        let mut action = PolicyAction::Block;
+
+        evaluate_cves_against_policy(&summary, Some(&scan_policy), &mut violations, &mut action);
+
+        assert_eq!(violations.len(), 1);
+        assert_eq!(action, PolicyAction::Block);
     }
 
     #[test]
@@ -2349,6 +2427,7 @@ mod tests {
             block_unscanned: false,
             block_on_fail: true,
             block_uncataloged: false,
+            block_on_severity: true,
             min_staging_hours: None,
             max_artifact_age_days: None,
             require_signature: false,
@@ -2560,6 +2639,7 @@ mod tests {
             block_unscanned: true,
             block_on_fail: false,
             block_uncataloged: false,
+            block_on_severity: true,
             min_staging_hours: None,
             max_artifact_age_days: None,
             require_signature: false,

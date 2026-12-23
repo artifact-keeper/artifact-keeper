@@ -858,6 +858,10 @@ pub struct ScanPolicy {
     /// cataloged nothing (`scan_completeness = 'not_cataloged'`, #4036): its
     /// zero findings mean nothing was assessed (#4994, migration 361).
     pub block_uncataloged: bool,
+    /// Whether findings above `max_severity` refuse the artifact (`true`, the
+    /// default) or are only reported as a warning (`false`, #7472, migration
+    /// 494). The policy's other checks block either way.
+    pub block_on_severity: bool,
     pub is_enabled: bool,
     pub min_staging_hours: Option<i32>,
     pub max_artifact_age_days: Option<i32>,

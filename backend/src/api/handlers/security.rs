@@ -679,6 +679,7 @@ impl From<crate::models::security::ScanPolicy> for PolicyResponse {
             block_unscanned: p.block_unscanned,
             block_on_fail: p.block_on_fail,
             block_uncataloged: p.block_uncataloged,
+            block_on_severity: p.block_on_severity,
             is_enabled: p.is_enabled,
             min_staging_hours: p.min_staging_hours,
             max_artifact_age_days: p.max_artifact_age_days,
@@ -1048,6 +1049,12 @@ fn default_block_unscanned() -> bool {
     true
 }
 
+/// `block_on_severity` omitted on creation keeps the blocking behaviour every
+/// policy had before the field existed (#7472).
+fn default_block_on_severity() -> bool {
+    true
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreatePolicyRequest {
     pub name: String,
@@ -1062,6 +1069,14 @@ pub struct CreatePolicyRequest {
     #[serde(default)]
     #[schema(default = false)]
     pub block_uncataloged: bool,
+    /// Whether findings above `max_severity` refuse the artifact. `false`
+    /// reports them as a warning only: downloads are served and promotions go
+    /// through with the findings in `policy_violations` and the promotion
+    /// history (#7472). The policy's other checks block either way. Default
+    /// `true`.
+    #[serde(default = "default_block_on_severity")]
+    #[schema(default = true)]
+    pub block_on_severity: bool,
     pub min_staging_hours: Option<i32>,
     pub max_artifact_age_days: Option<i32>,
     #[serde(default)]
@@ -1100,6 +1115,9 @@ pub struct UpdatePolicyRequest {
     /// See [`CreatePolicyRequest::block_uncataloged`]; omitted leaves it as is.
     #[serde(default)]
     pub block_uncataloged: Option<bool>,
+    /// See [`CreatePolicyRequest::block_on_severity`]; omitted leaves it as is.
+    #[serde(default)]
+    pub block_on_severity: Option<bool>,
     #[serde(default)]
     pub is_enabled: Option<bool>,
     #[serde(default)]
@@ -1125,6 +1143,8 @@ pub struct PolicyResponse {
     pub block_on_fail: bool,
     /// Whether the policy refuses an artifact no scanner could catalog (#4994).
     pub block_uncataloged: bool,
+    /// Whether findings above `max_severity` refuse the artifact (#7472).
+    pub block_on_severity: bool,
     pub is_enabled: bool,
     pub min_staging_hours: Option<i32>,
     pub max_artifact_age_days: Option<i32>,
@@ -2672,6 +2692,7 @@ pub(crate) async fn create_policy(
             body.block_unscanned,
             body.block_on_fail,
             body.block_uncataloged,
+            body.block_on_severity,
             body.min_staging_hours,
             body.max_artifact_age_days,
             body.require_signature,
@@ -2759,6 +2780,7 @@ pub(crate) async fn update_policy(
             body.block_unscanned,
             body.block_on_fail,
             body.block_uncataloged,
+            body.block_on_severity,
             body.is_enabled,
             body.min_staging_hours,
             body.max_artifact_age_days,
@@ -12087,6 +12109,7 @@ mod tests {
             block_unscanned: true,
             block_on_fail: true,
             block_uncataloged: false,
+            block_on_severity: true,
             is_enabled: false,
             min_staging_hours: None,
             max_artifact_age_days: None,
@@ -13031,6 +13054,7 @@ mod tests {
             block_unscanned: true,
             block_on_fail: false,
             block_uncataloged: false,
+            block_on_severity: true,
             is_enabled: true,
             min_staging_hours: Some(12),
             max_artifact_age_days: None,
