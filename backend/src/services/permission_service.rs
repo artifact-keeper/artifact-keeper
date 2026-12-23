@@ -403,6 +403,43 @@ fn principal_existence_query(principal_type: &str) -> Option<&'static str> {
     }
 }
 
+/// A rule [`delete_rules_on_missing_targets`] removed, for the sweep's log.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RemovedRule {
+    pub id: Uuid,
+    pub target_type: String,
+    pub target_id: Uuid,
+}
+
+/// Delete the rules whose target row is gone (#7228).
+///
+/// The 481 triggers and `delete_project` remove a repository, group or
+/// project rule with its target. An artifact rule has no trigger (it would
+/// cost every artifact delete), so it stays after the repository delete job,
+/// the trash purge or a lifecycle policy hard-deletes its artifact. A backup
+/// restored with old rules brings back rules of any kind. This sweep covers
+/// both. A soft-deleted artifact keeps its rules: it can still come back from
+/// the trash. `ak_permissions_changed_notify` (142) flushes every replica's
+/// permission cache. `permissions` holds admin-written rules and each
+/// anti-join probes a primary key.
+pub async fn delete_rules_on_missing_targets(db: &PgPool) -> Result<Vec<RemovedRule>> {
+    sqlx::query_as(
+        "DELETE FROM permissions p
+         WHERE (p.target_type = 'artifact'
+                AND NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.id = p.target_id))
+            OR (p.target_type = 'repository'
+                AND NOT EXISTS (SELECT 1 FROM repositories r WHERE r.id = p.target_id))
+            OR (p.target_type = 'group'
+                AND NOT EXISTS (SELECT 1 FROM groups g WHERE g.id = p.target_id))
+            OR (p.target_type = 'project'
+                AND NOT EXISTS (SELECT 1 FROM projects pr WHERE pr.id = p.target_id))
+         RETURNING p.id, p.target_type, p.target_id",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
 /// Service that evaluates permission rules stored in the `permissions` table.
 ///
 /// The service resolves both direct user grants and group-based grants in a
@@ -3342,5 +3379,101 @@ mod tests {
             matches!(err, AppError::Validation(ref m) if m.contains("nil principal_id")),
             "a non-nil anonymous principal id must be rejected, got {err:?}"
         );
+    }
+
+    /// #7228: an artifact rule outlives its artifact's hard delete (no
+    /// trigger on `artifacts`), and a restored backup can bring back a rule
+    /// on any missing target. The sweep removes both, and keeps a rule on a
+    /// soft-deleted artifact, which the trash can still restore.
+    #[tokio::test]
+    async fn sweep_removes_rules_whose_target_is_gone_7228() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _, _dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let tag = Uuid::new_v4().simple().to_string();
+        let artifact = |name: &'static str, deleted: bool| {
+            let pool = pool.clone();
+            let path = format!("t7228/{tag}/{name}");
+            async move {
+                sqlx::query_scalar::<_, Uuid>(
+                    "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                     checksum_sha256, content_type, storage_key, is_deleted) \
+                     VALUES ($1, $2, $3, 1, $4, 'application/octet-stream', $2, $5) \
+                     RETURNING id",
+                )
+                .bind(repo_id)
+                .bind(path)
+                .bind(name)
+                .bind("0".repeat(64))
+                .bind(deleted)
+                .fetch_one(&pool)
+                .await
+                .expect("seed artifact")
+            }
+        };
+        let purged = artifact("purged", false).await;
+        let trashed = artifact("trashed", true).await;
+        let live = artifact("live", false).await;
+        let restored_project = Uuid::new_v4();
+        for (target_type, target_id) in [
+            ("artifact", purged),
+            ("artifact", trashed),
+            ("artifact", live),
+            ("project", restored_project),
+            ("repository", repo_id),
+        ] {
+            tdh::grant_permission(&pool, "user", user_id, target_type, target_id, &["read"]).await;
+        }
+        sqlx::query("DELETE FROM artifacts WHERE id = $1")
+            .bind(purged)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let removed: Vec<(String, Uuid)> = delete_rules_on_missing_targets(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.target_type, r.target_id))
+            .collect();
+        for target in [
+            ("artifact".to_string(), purged),
+            ("project".to_string(), restored_project),
+        ] {
+            assert!(
+                removed.contains(&target),
+                "the sweep reports the removed rule on {target:?}: {removed:?}"
+            );
+        }
+        let mut left: Vec<(String, Uuid)> = sqlx::query_as(
+            "SELECT target_type, target_id FROM permissions WHERE principal_id = $1 \
+             ORDER BY target_type, target_id",
+        )
+        .bind(user_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        left.sort();
+        let mut expected = vec![
+            ("artifact".to_string(), trashed),
+            ("artifact".to_string(), live),
+            ("repository".to_string(), repo_id),
+        ];
+        expected.sort();
+        assert_eq!(left, expected);
+
+        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM artifacts WHERE id = ANY($1)")
+            .bind(vec![trashed, live])
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
     }
 }

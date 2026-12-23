@@ -582,6 +582,34 @@ impl ScheduledJob for McpIntrospectionJob {
     }
 }
 
+/// Rules whose target row is gone (#7228): artifact rules after a hard
+/// delete, any rule restored from an older backup. DB-only and idempotent
+/// (`IdempotentDbOnly`).
+struct PermissionTargetSweepJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for PermissionTargetSweepJob {
+    async fn tick(&mut self) {
+        match crate::services::permission_service::delete_rules_on_missing_targets(&self.db).await {
+            Ok(removed) => {
+                for rule in &removed {
+                    tracing::info!(
+                        rule_id = %rule.id,
+                        target_type = %rule.target_type,
+                        target_id = %rule.target_id,
+                        "Removed permission rule {} on {} {}: its target is gone",
+                        rule.id,
+                        rule.target_type,
+                        rule.target_id
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("Permission rule target sweep failed: {}", e),
+        }
+    }
+}
+
 /// API-token cache invalidation map prune.
 ///
 /// The invalidation map records when each user's API-token cache entries
@@ -1849,6 +1877,12 @@ pub fn spawn_all(
         secs(3600),
         Burst,
         TokenInvalidationPruneJob,
+    ));
+    tokio::spawn(run_on_interval(
+        secs(150),
+        secs(3600),
+        Skip,
+        PermissionTargetSweepJob { db: db.clone() },
     ));
     tokio::spawn(run_on_interval(
         secs(90),
