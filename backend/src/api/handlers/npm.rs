@@ -6723,8 +6723,9 @@ fn extract_version_tarball(
     })
 }
 
-/// Lock-name namespace of the hosted npm publish lock (#5399).
-const NPM_PUBLISH_LOCK_NAMESPACE: &str = "npm-publish";
+// Lock-name namespace of the hosted npm publish lock (#5399), shared with
+// promotion.
+use super::publish_lock::NPM_PUBLISH_LOCK_NAMESPACE;
 
 /// The 409 a publish of an already-published `name@version` answers.
 fn npm_version_exists(package_name: &str, version: &str) -> Response {
@@ -6912,6 +6913,14 @@ async fn store_npm_version(
         .execute(&mut *tx)
         .await
         .map_err(map_db_err)?;
+        // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
+        crate::services::quarantine_service::apply_upload_hold_hosted(
+            &mut tx,
+            repo_id,
+            artifact_id,
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
         tx.commit().await.map_err(map_db_err)?;
         Ok(artifact_id)
     }
@@ -6932,8 +6941,6 @@ async fn store_npm_version(
         }
     };
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo_id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -7573,6 +7580,34 @@ async fn unpublish_npm_rows(
     Ok(())
 }
 
+/// Refuse an unpublish that would remove a released version, as the REST
+/// artifact delete does (#5780, GHSA-cqqm-742r-xx65): 409 for a non-admin when
+/// any of `rows` is a release, with the REST answer. Administrators keep the
+/// escape hatch. Checked over every selected row before any is removed, so a
+/// refused unpublish removes nothing.
+#[allow(clippy::result_large_err)]
+fn refuse_unpublish_of_releases(
+    auth: Option<&AuthExtension>,
+    rows: &[&NpmPackageRow],
+) -> Result<(), Response> {
+    let is_admin = auth.is_some_and(|a| a.is_admin);
+    if rows.iter().any(|row| {
+        // Npm: the stored-path classification of the npm-family formats this
+        // handler serves (Yarn, pnpm, Bower) is the npm one.
+        crate::api::handlers::repositories::delete_blocked_by_immutability(
+            &RepositoryFormat::Npm,
+            &row.path,
+            is_admin,
+        )
+    }) {
+        return Err(
+            AppError::Conflict("Cannot delete an immutable/released artifact".to_string())
+                .into_response(),
+        );
+    }
+    Ok(())
+}
+
 fn npm_ok_response() -> Response {
     build_json_metadata_response(serde_json::json!({"ok": true}).to_string())
 }
@@ -7615,6 +7650,7 @@ async fn unpublish_versions_for(
         .filter_map(|r| r.version.as_deref())
         .collect();
     check_npm_unpublish_rev(&rows, rev, Some(removed_versions.len()))?;
+    refuse_unpublish_of_releases(auth, &removed)?;
     unpublish_npm_rows(state, auth, &repo, package, &removed).await?;
     Ok(npm_ok_response())
 }
@@ -7634,6 +7670,7 @@ async fn unpublish_package_for(
     }
     check_npm_unpublish_rev(&rows, rev, None)?;
     let all: Vec<&NpmPackageRow> = rows.iter().collect();
+    refuse_unpublish_of_releases(auth, &all)?;
     unpublish_npm_rows(state, auth, &repo, package, &all).await?;
     let _ = sqlx::query("DELETE FROM npm_dist_tags WHERE repository_id = $1 AND name = $2")
         .bind(repo.id)
@@ -7665,6 +7702,7 @@ async fn unpublish_tarball_for(
                 .into_response(),
         );
     }
+    refuse_unpublish_of_releases(auth, &matching)?;
     unpublish_npm_rows(state, auth, &repo, package, &matching).await?;
     Ok(npm_ok_response())
 }
@@ -23602,6 +23640,16 @@ mod unpublish_4025_tests {
         fx.router_with_auth(super::router())
     }
 
+    /// The same user as an administrator: unpublishing a released version
+    /// needs one (GHSA-cqqm-742r-xx65), as the REST delete does (#5780).
+    fn unpublisher_router(fx: &tdh::Fixture) -> axum::Router {
+        tdh::router_with_auth(
+            super::router(),
+            fx.state.clone(),
+            tdh::admin_auth(fx.user_id, &fx.username),
+        )
+    }
+
     async fn make_owner(fx: &tdh::Fixture) {
         tdh::grant_repo_role(&fx.pool, fx.repo_id, fx.user_id, "repository-owner").await;
     }
@@ -23812,7 +23860,7 @@ mod unpublish_4025_tests {
         publish(&fx, pkg, pkg, "2.0.0").await;
 
         let (stale_delete, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/{pkg}/-rev/{rev_a}", fx.repo_key),
@@ -23820,13 +23868,26 @@ mod unpublish_4025_tests {
             ),
         )
         .await;
-        let (stale_put, stale_body) =
-            put_packument_without(owner_router(&fx), &fx, pkg, read_b.clone(), "1.0.0", &rev_b)
-                .await;
-        let (legacy_put, _) =
-            put_packument_without(owner_router(&fx), &fx, pkg, read_b, "1.0.0", "undefined").await;
+        let (stale_put, stale_body) = put_packument_without(
+            unpublisher_router(&fx),
+            &fx,
+            pkg,
+            read_b.clone(),
+            "1.0.0",
+            &rev_b,
+        )
+        .await;
+        let (legacy_put, _) = put_packument_without(
+            unpublisher_router(&fx),
+            &fx,
+            pkg,
+            read_b,
+            "1.0.0",
+            "undefined",
+        )
+        .await;
         let (_, after_stale) = packument(&fx, pkg).await;
-        let (fresh, _) = npm_unpublish_version(&fx, owner_router(&fx), pkg, "1.0.0").await;
+        let (fresh, _) = npm_unpublish_version(&fx, unpublisher_router(&fx), pkg, "1.0.0").await;
         let (_, after_fresh) = packument(&fx, pkg).await;
         fx.teardown().await;
 
@@ -23893,12 +23954,13 @@ mod unpublish_4025_tests {
         )
         .await;
 
-        let (status, body) = npm_unpublish_version(&fx, owner_router(&fx), pkg, "2.0.0").await;
+        let (status, body) =
+            npm_unpublish_version(&fx, unpublisher_router(&fx), pkg, "2.0.0").await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
         // The client's follow-up tarball DELETE: the version is already gone.
         let (status, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/{pkg}/-/{pkg}-2.0.0.tgz/-rev/undefined", fx.repo_key),
@@ -23944,7 +24006,7 @@ mod unpublish_4025_tests {
         publish(&fx, pkg, pkg, "1.0.0").await;
         publish(&fx, pkg, pkg, "2.0.0").await;
         let (status, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/{pkg}/-/{pkg}-1.0.0.tgz/-rev/3-deadbeef", fx.repo_key),
@@ -23970,7 +24032,7 @@ mod unpublish_4025_tests {
         publish(&fx, pkg, pkg, "1.0.0").await;
         publish(&fx, pkg, pkg, "2.0.0").await;
         let (status, body) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/{pkg}/-rev/undefined", fx.repo_key),
@@ -23982,7 +24044,7 @@ mod unpublish_4025_tests {
         let tar = tarball_status(&fx, &format!("{pkg}/-/{pkg}-1.0.0.tgz")).await;
         // A second whole-package unpublish has nothing left to remove.
         let (again, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/{pkg}/-rev/undefined", fx.repo_key),
@@ -24012,18 +24074,18 @@ mod unpublish_4025_tests {
 
         // Version unpublish through the encoded single segment.
         let (status, body) =
-            npm_unpublish_version(&fx, owner_router(&fx), "@unpub%2fscoped", "3.0.0").await;
+            npm_unpublish_version(&fx, unpublisher_router(&fx), "@unpub%2fscoped", "3.0.0").await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         // Version unpublish through the two-segment form.
         let (status, body) =
-            npm_unpublish_version(&fx, owner_router(&fx), "@unpub/scoped", "2.0.0").await;
+            npm_unpublish_version(&fx, unpublisher_router(&fx), "@unpub/scoped", "2.0.0").await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let (_, mid) = packument(&fx, "@unpub/scoped").await;
         let gone = tarball_status(&fx, "@unpub/scoped/-/scoped-3.0.0.tgz").await;
 
         // Scoped tarball DELETE of what is left, then the whole package.
         let (tar_del, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!(
@@ -24036,7 +24098,7 @@ mod unpublish_4025_tests {
         .await;
         publish(&fx, "@unpub/scoped", name, "4.0.0").await;
         let (pkg_del, _) = tdh::send(
-            owner_router(&fx),
+            unpublisher_router(&fx),
             request(
                 "DELETE",
                 format!("/{}/@unpub%2fscoped/-rev/undefined", fx.repo_key),
@@ -25723,5 +25785,199 @@ mod hosted_serve_verification_4989_tests {
         fx.teardown().await;
         tdh::assert_integrity_refusal(get_0, &body_0, b"stored bytes 498X");
         assert_eq!(head_0, StatusCode::OK, "a HEAD reads and verifies nothing");
+    }
+}
+
+/// GHSA-cqqm-742r-xx65: `npm unpublish` removes a released version through
+/// the `-rev` routes, so they apply the release-immutability guard the REST
+/// artifact delete applies (#5780): a non-admin's unpublish of a released
+/// version is refused with 409, and an administrator keeps the escape hatch.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod unpublish_release_guard_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+
+    const PKG: &str = "unpub-released";
+
+    fn publish_body(version: &str) -> bytes::Bytes {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(format!("tgz-{version}"));
+        bytes::Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "name": PKG,
+                "dist-tags": { "latest": version },
+                "versions": { version: { "name": PKG, "version": version } },
+                "_attachments": { format!("{PKG}-{version}.tgz"): { "data": data } }
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn request(
+        method: &str,
+        uri: String,
+        body: bytes::Bytes,
+    ) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Route {
+        /// `PUT /{pkg}/-rev/{rev}` with a packument that drops 1.0.0.
+        VersionRewrite,
+        /// `DELETE /{pkg}/-/{file}/-rev/{rev}`.
+        Tarball,
+        /// `DELETE /{pkg}/-rev/{rev}`.
+        Package,
+    }
+
+    impl Route {
+        fn request(self, key: &str) -> axum::http::Request<axum::body::Body> {
+            match self {
+                Route::VersionRewrite => request(
+                    "PUT",
+                    format!("/{key}/{PKG}/-rev/undefined"),
+                    bytes::Bytes::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "name": PKG,
+                            "versions": { "2.0.0": { "name": PKG, "version": "2.0.0" } }
+                        }))
+                        .unwrap(),
+                    ),
+                ),
+                Route::Tarball => request(
+                    "DELETE",
+                    format!("/{key}/{PKG}/-/{PKG}-1.0.0.tgz/-rev/undefined"),
+                    bytes::Bytes::new(),
+                ),
+                Route::Package => request(
+                    "DELETE",
+                    format!("/{key}/{PKG}/-rev/undefined"),
+                    bytes::Bytes::new(),
+                ),
+            }
+        }
+    }
+
+    /// A hosted npm repository whose fixture user owns it (read, write and
+    /// delete) without being an administrator, holding 1.0.0 and 2.0.0.
+    async fn released_package() -> Option<tdh::Fixture> {
+        let fx = tdh::Fixture::setup("local", "npm").await?;
+        tdh::grant_repo_role(&fx.pool, fx.repo_id, fx.user_id, "repository-owner").await;
+        for version in ["1.0.0", "2.0.0"] {
+            let (status, body) = tdh::send(
+                fx.router_with_auth(super::router()),
+                tdh::put_json(format!("/{}/{PKG}", fx.repo_key), publish_body(version)),
+            )
+            .await;
+            assert!(
+                status.is_success(),
+                "publish {version}: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        Some(fx)
+    }
+
+    async fn live_versions(fx: &tdh::Fixture) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT version FROM artifacts WHERE repository_id = $1 AND name = $2 \
+             AND is_deleted = false ORDER BY version",
+        )
+        .bind(fx.repo_id)
+        .bind(PKG)
+        .fetch_all(&fx.pool)
+        .await
+        .expect("live versions")
+    }
+
+    async fn unpublish(route: Route, admin: bool) -> (StatusCode, String, Vec<String>) {
+        let fx = released_package().await.expect("database required");
+        let auth = if admin {
+            tdh::admin_auth(fx.user_id, &fx.username)
+        } else {
+            tdh::make_auth(fx.user_id, &fx.username)
+        };
+        let (status, body) = tdh::send(
+            tdh::router_with_auth(super::router(), fx.state.clone(), auth),
+            route.request(&fx.repo_key),
+        )
+        .await;
+        let live = live_versions(&fx).await;
+        fx.teardown().await;
+        let body = String::from_utf8_lossy(&body).into_owned();
+        println!("unpublish {route:?} admin={admin}: {status} {body:?} live={live:?}");
+        (status, body, live)
+    }
+
+    async fn assert_refused_to_a_non_admin(route: Route) {
+        let (status, body, live) = unpublish(route, false).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "a non-admin's unpublish of a released version is refused as the REST delete is: {body}"
+        );
+        assert!(body.contains("immutable"), "{body}");
+        assert_eq!(live, ["1.0.0", "2.0.0"], "nothing is removed");
+    }
+
+    #[tokio::test]
+    async fn non_admin_version_unpublish_of_a_release_is_refused() {
+        assert_refused_to_a_non_admin(Route::VersionRewrite).await;
+    }
+
+    #[tokio::test]
+    async fn non_admin_tarball_unpublish_of_a_release_is_refused() {
+        assert_refused_to_a_non_admin(Route::Tarball).await;
+    }
+
+    #[tokio::test]
+    async fn non_admin_package_unpublish_of_a_release_is_refused() {
+        assert_refused_to_a_non_admin(Route::Package).await;
+    }
+
+    /// Control: an administrator still unpublishes through every route.
+    #[tokio::test]
+    async fn admin_unpublishes_a_release_through_every_route() {
+        for (route, left) in [
+            (Route::VersionRewrite, vec!["2.0.0"]),
+            (Route::Tarball, vec!["2.0.0"]),
+            (Route::Package, vec![]),
+        ] {
+            let (status, body, live) = unpublish(route, true).await;
+            assert_eq!(status, StatusCode::OK, "{route:?}: {body}");
+            assert_eq!(live, left, "{route:?}");
+        }
+    }
+
+    /// Control: the REST artifact delete of the same release, by the same
+    /// non-admin, is refused with 409 (#5780).
+    #[tokio::test]
+    async fn non_admin_rest_delete_of_a_release_is_refused() {
+        use axum::extract::{Path, Query, State};
+        let fx = released_package().await.expect("database required");
+        let result = crate::api::handlers::repositories::delete_artifact(
+            State(fx.state.clone()),
+            axum::Extension(Some(tdh::make_auth(fx.user_id, &fx.username))),
+            Path((fx.repo_key.clone(), format!("{PKG}/1.0.0/{PKG}-1.0.0.tgz"))),
+            Query(crate::api::handlers::repositories::DeleteArtifactQuery::default()),
+            axum::http::HeaderMap::new(),
+        )
+        .await;
+        let live = live_versions(&fx).await;
+        fx.teardown().await;
+        let status = match result {
+            Ok(()) => StatusCode::OK,
+            Err(e) => axum::response::IntoResponse::into_response(e).status(),
+        };
+        println!("REST delete as non-admin: {status} live={live:?}");
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(live, ["1.0.0", "2.0.0"]);
     }
 }

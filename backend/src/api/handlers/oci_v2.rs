@@ -507,13 +507,20 @@ async fn validate_token(
     db: &PgPool,
     config: &crate::config::Config,
     headers: &HeaderMap,
-) -> Result<crate::services::auth_service::Claims, OciAuthError> {
+) -> Result<
+    (
+        crate::services::auth_service::Claims,
+        crate::services::auth_service::LiveUserAuthz,
+    ),
+    OciAuthError,
+> {
     let token = extract_bearer_token(headers).ok_or(OciAuthError::Invalid)?;
     let auth_service = AuthService::new(db.clone(), Arc::new(config.clone()));
     // Replica-safe variant (#1173): consults the DB credential-change watermark
-    // so a credential change on replica A is honoured on replica B.
+    // so a credential change on replica A is honoured on replica B. Also
+    // returns the live user row it read (`must_change_password`).
     auth_service
-        .validate_access_token_async(&token)
+        .validate_access_token_live(&token)
         .await
         .map_err(|e| OciAuthError::classify(&e))
 }
@@ -584,17 +591,54 @@ fn oci_auth_failure(error: OciAuthError, base_url: &str, scope: Option<&str>) ->
     }
 }
 
+/// GHSA-fgc8-hm6g-q68p: a session JWT (`scopes: None`, so not exchanged from
+/// an API token, #2430) whose account must change its password does not
+/// authenticate on the registry, exactly as on the other format routes
+/// (`refuse_session_that_must_change` in the auth middleware). `true`
+/// refuses. The flag comes from the user row the JWT validation already read
+/// (`validate_access_token_live`), so it is live and costs no second read.
+fn oci_session_must_change(
+    claims: &crate::services::auth_service::Claims,
+    live: &crate::services::auth_service::LiveUserAuthz,
+) -> bool {
+    claims.scopes.is_none() && live.must_change_password
+}
+
 /// The local-password arm of an OCI Basic credential (#5485, #5683): the
 /// middleware's [`verify_basic_password`], so a `/v2` Basic password costs
 /// one bcrypt under the same login budget as every other Basic surface. OCI
 /// runs no LDAP passthrough after it.
+///
+/// A verified password is then held to the format-route password-only
+/// policy (#5484, [`format_route_password_refusal`]): `/v2/token` refuses
+/// such a password, so the direct Basic credential on the registry routes
+/// and the `docker login` probe must too, or a password alone pushes and
+/// pulls. Such an account uses an API token as the password.
+///
+/// [`format_route_password_refusal`]: crate::api::middleware::auth::format_route_password_refusal
 async fn oci_basic_password(
     auth_service: &AuthService,
     username: &str,
     password: &str,
 ) -> Result<User, OciAuthError> {
     match verify_basic_password(auth_service, username, password, false).await {
-        BasicPasswordOutcome::Verified(user) => Ok(*user),
+        BasicPasswordOutcome::Verified(user) => {
+            match crate::api::middleware::auth::format_route_password_refusal(auth_service, &user)
+                .await
+            {
+                Ok(None) => Ok(*user),
+                Ok(Some(refusal)) => {
+                    tracing::info!(
+                        target: "security",
+                        username = %user.username,
+                        reason = refusal.as_str(),
+                        "OCI password authentication refused; the account needs an API token"
+                    );
+                    Err(OciAuthError::Invalid)
+                }
+                Err(_) => Err(OciAuthError::Unavailable),
+            }
+        }
         BasicPasswordOutcome::RateLimited(retry_after) => {
             Err(OciAuthError::RateLimited(retry_after))
         }
@@ -908,8 +952,11 @@ async fn verify_oci_credential(
             // `scopes: None` (unrestricted); a JWT exchanged from a scoped API
             // token carries `Some(ceiling)` (#2430). Surface whatever the JWT
             // carries so a laundered exchange JWT keeps its ceiling here.
-            match auth_service.validate_access_token_async(&token).await {
-                Ok(claims) => {
+            match auth_service.validate_access_token_live(&token).await {
+                Ok((claims, live)) => {
+                    if oci_session_must_change(&claims, &live) {
+                        return Err(OciAuthError::Invalid);
+                    }
                     let scopes = claims.scopes.clone();
                     let is_service_account = claims.is_service_account;
                     return Ok((claims, scopes, is_service_account));
@@ -1029,18 +1076,6 @@ async fn verify_oci_credential(
                 Some(oci_basic_password(&auth_service, &username, &password).await?)
             };
             if let Some(user) = authenticated {
-                // #5484: `/v2/token` refuses a TOTP-enrolled account's
-                // password; the direct Basic credential on the registry
-                // routes must too, or a stolen password alone pushes and
-                // pulls. Such an account uses an API token as the password.
-                if crate::api::middleware::auth::format_route_password_refusal(&user).is_some() {
-                    tracing::info!(
-                        target: "security",
-                        username = %user.username,
-                        "OCI password authentication refused; TOTP is enabled, the account needs an API token"
-                    );
-                    return Err(OciAuthError::Invalid);
-                }
                 let claims = auth_service
                     .generate_tokens(&user)
                     .map_err(|_| OciAuthError::Invalid)
@@ -1099,6 +1134,11 @@ async fn verify_oci_credential(
                     Err(_) => None,
                 };
                 if let Some(user) = user {
+                    // GHSA-fgc8-hm6g-q68p: see `oci_session_must_change`; the
+                    // row is already loaded.
+                    if scopes.is_none() && user.must_change_password {
+                        return Err(OciAuthError::Invalid);
+                    }
                     return auth_service
                         .generate_tokens_with_repo_scope(&user, allowed_repo_ids)
                         .map_err(|_| OciAuthError::Invalid)
@@ -5691,10 +5731,19 @@ async fn cache_manifest_reference_locally(
         // NO-SCAN-ON-UPLOAD: a pull-side listing row for a proxied manifest,
         // not an upload; proxied content is gated by the digest-keyed proxy scan.
         // NO-QUOTA-ADMISSION: a proxy-cache fill, not a publish (#4422).
+        // NO-UPLOAD-HOLD: a remote repository's listing row; the upload hold
+        // applies to hosted repositories only, and proxied content is gated
+        // by the proxy scan. For other bytes the reset clears a release or a
+        // timed hold that had run out, and lapses a running timed hold in
+        // place; nothing is applied after it, as for a first write of this
+        // row (GHSA-7jgx-44vm-93pr).
         if let Err(e) = sqlx::query(
-            r#"INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, content_type, storage_key)
+            concat!(
+r#"INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, content_type, storage_key)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-               ON CONFLICT (repository_id, path) DO UPDATE SET
+               ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+crate::services::quarantine_service::upsert_hold_reset_sql!(),
+r#"
                  version = EXCLUDED.version,
                  size_bytes = EXCLUDED.size_bytes,
                  checksum_sha256 = EXCLUDED.checksum_sha256,
@@ -5702,6 +5751,7 @@ async fn cache_manifest_reference_locally(
                  storage_key = EXCLUDED.storage_key,
                  is_deleted = false,
                  updated_at = NOW()"#,
+),
         )
         .bind(repo.id)
         .bind(artifact_path)
@@ -6695,13 +6745,17 @@ fn api_token_exchange_response(
         scopes,
         allowed_repo_ids,
         expires_at,
+        token_id,
     } = validation;
     let allowed_repo_ids: Option<Vec<Uuid>> = allowed_repo_ids.into();
-    let tokens = match auth_service.generate_tokens_with_scope_capped(
+    // Rooted at the API token, so revoking the token ends the bearer too
+    // (GHSA-r977-7gg9-r3gc).
+    let tokens = match auth_service.generate_exchange_tokens(
         &user,
         Some(scopes),
         allowed_repo_ids,
         expires_at,
+        Some(token_id),
     ) {
         Ok(t) => t,
         Err(_) => {
@@ -6921,7 +6975,7 @@ async fn token(
             let bearer = extract_bearer_token(&headers);
             let had_bearer_header = bearer.is_some();
             let bearer_claims = match validate_token(&state.db, &state.config, &headers).await {
-                Ok(claims) => Some(claims),
+                Ok((claims, _)) => Some(claims),
                 // #4750: an outage while checking a presented JWT is a
                 // retryable 503, not "invalid credentials".
                 Err(OciAuthError::Unavailable) => return oci_auth_unavailable(),
@@ -6962,6 +7016,16 @@ async fn token(
                         )
                     }
                 };
+                // GHSA-fgc8-hm6g-q68p: a session JWT of an account that must
+                // change its password is not swapped for a registry token.
+                if claims.scopes.is_none() && user.must_change_password {
+                    record_token_auth_failure(AuthFailureReason::Scope);
+                    return oci_error(
+                        StatusCode::UNAUTHORIZED,
+                        "UNAUTHORIZED",
+                        "invalid credentials",
+                    );
+                }
 
                 // Preserve a scanner-scoped pull claim across the exchange
                 // (#2093). grype presents its scoped JWT here to obtain a
@@ -6994,11 +7058,15 @@ async fn token(
                         // must never EXTEND lifetime, or chaining swaps would
                         // renew access forever without re-presenting a real
                         // credential.
-                        match auth_service.generate_tokens_with_scope_capped(
+                        // Chain to the presented JWT's root, so the swap ends with
+                        // the session or API token at the root of the chain
+                        // (GHSA-r977-7gg9-r3gc).
+                        match auth_service.generate_exchange_tokens(
                             &user,
                             claims.scopes.clone(),
                             claims.allowed_repo_ids.clone(),
                             chrono::DateTime::<chrono::Utc>::from_timestamp(claims.exp, 0),
+                            claims.exchange_root(),
                         ) {
                             Ok(t) => (t.access_token, t.expires_in),
                             Err(_) => {
@@ -7191,11 +7259,13 @@ async fn token(
                 // cannot re-widen a restricted token (#2430/#2290). Cap at the
                 // presented token's `exp` (#3460): the re-mint must not extend
                 // lifetime.
-                let tokens = match auth_service.generate_tokens_with_scope_capped(
+                // Chain to the presented JWT's root (GHSA-r977-7gg9-r3gc).
+                let tokens = match auth_service.generate_exchange_tokens(
                     &user,
                     claims.scopes.clone(),
                     claims.allowed_repo_ids.clone(),
                     chrono::DateTime::<chrono::Utc>::from_timestamp(claims.exp, 0),
+                    claims.exchange_root(),
                 ) {
                     Ok(t) => t,
                     Err(_) => {
@@ -7206,6 +7276,14 @@ async fn token(
                         )
                     }
                 };
+                // GHSA-fgc8-hm6g-q68p: a session JWT of an account that
+                // must change its password gets no registry token, like the
+                // password itself (below). A JWT exchanged from an API token
+                // (`scopes: Some`) stays the way in.
+                if claims.scopes.is_none() && user.must_change_password {
+                    record_token_auth_failure(AuthFailureReason::Scope);
+                    return invalid();
+                }
                 // Treat like an API token: bypass the TOTP guard below.
                 (user, tokens, true)
             }
@@ -7251,18 +7329,34 @@ async fn token(
         }
     };
 
-    // Block password-based OCI token requests when the user has TOTP 2FA
-    // enabled. Docker CLI cannot perform a TOTP challenge, so the user
-    // must create an API token (which bypasses TOTP) instead. API tokens
-    // are the intended bypass mechanism for non-interactive flows, so skip
-    // the TOTP guard when the user authenticated via one.
-    if user.totp_enabled && !authenticated_via_api_token {
-        return oci_error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-            "TOTP 2FA is enabled on this account. \
-             Create a personal access token and use it as your Docker password instead.",
-        );
+    // Block password-based OCI token requests the password-only policy
+    // refuses (#5484): TOTP enrolled or required by policy, local login
+    // disabled under SSO, or a password that must be changed first. Docker
+    // CLI can do none of those steps, so the user must create an API token
+    // instead. API tokens are the intended way in for non-interactive flows,
+    // so skip the guard when the user authenticated via one.
+    if !authenticated_via_api_token {
+        match crate::api::middleware::auth::format_route_password_refusal(&auth_service, &user)
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(refusal)) => {
+                tracing::info!(
+                    target: "security",
+                    username = %user.username,
+                    reason = refusal.as_str(),
+                    "/v2/token password grant refused; the account needs an API token"
+                );
+                record_token_auth_failure(AuthFailureReason::Scope);
+                return oci_error(
+                    StatusCode::UNAUTHORIZED,
+                    "UNAUTHORIZED",
+                    "Password sign-in is not available for this account here. \
+                     Create a personal access token and use it as your Docker password instead.",
+                );
+            }
+            Err(_) => return oci_auth_unavailable(),
+        }
     }
 
     // Emit a REUSABLE, registry-marked offline refresh token (#2477/#2487)
@@ -7333,7 +7427,12 @@ async fn version_check(
 ) -> Response {
     // Accept Bearer token (standard Docker client flow)
     match validate_token(&state.db, &state.config, &headers).await {
-        Ok(_) => return version_check_ok(),
+        // GHSA-fgc8-hm6g-q68p: not a session the registry would refuse.
+        Ok((claims, live)) => {
+            if !oci_session_must_change(&claims, &live) {
+                return version_check_ok();
+            }
+        }
         // #4750: a presented credential that could not be checked is a
         // retryable 503, not a 401 that makes `docker login` give up.
         Err(OciAuthError::Unavailable) => return oci_auth_unavailable(),
@@ -7363,12 +7462,13 @@ async fn version_check(
         let checked = if is_api_token_shape(&password) {
             outcome(auth_service.validate_api_token(&password).await.map(|_| ()))
         } else if is_jwt_shape(&password) {
-            outcome(
-                auth_service
-                    .validate_access_token_async(&password)
-                    .await
-                    .map(|_| ()),
-            )
+            match auth_service.validate_access_token_live(&password).await {
+                // GHSA-fgc8-hm6g-q68p: as for the Bearer slot above.
+                Ok((claims, live)) => {
+                    (!oci_session_must_change(&claims, &live)).then(version_check_ok)
+                }
+                Err(error) => outcome(Err(error)),
+            }
         } else {
             match oci_basic_password(&auth_service, &username, &password).await {
                 Ok(_) => Some(version_check_ok()),
@@ -14689,6 +14789,10 @@ async fn commit_pushed_manifest(
     )
     .await
     .map_err(|e| internal(&e))?;
+    // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, m.repo_id, artifact_id)
+        .await
+        .map_err(|e| internal(&e))?;
     tx.commit().await.map_err(|e| internal(&e))?;
 
     // #5253: a tag an MCP server version pinned moved; the version keeps its
@@ -14705,13 +14809,7 @@ async fn commit_pushed_manifest(
         .await;
     }
 
-    // Post-commit: the hold and the scan read the committed row.
-    crate::services::quarantine_service::apply_upload_hold_hosted(
-        &state.db,
-        m.repo_id,
-        artifact_id,
-    )
-    .await;
+    // Post-commit: the scan reads the committed row.
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -18253,8 +18351,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: scope.map(|s| s.to_string()),
             scopes: None,
+            session: false,
         }
     }
 
@@ -18302,8 +18402,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         }
     }
 
@@ -20467,8 +20569,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(
             &Header::default(),
@@ -44689,8 +44793,10 @@ mod proxy_scan_block_tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: Some(repo_key.to_string()),
             scopes: None,
+            session: false,
         }
     }
 

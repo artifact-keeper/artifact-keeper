@@ -740,6 +740,14 @@ async fn insert_package_rows(
     )
     .await
     .map_err(IntoResponse::into_response)?;
+    // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
+    crate::services::quarantine_service::apply_upload_hold_hosted(
+        &mut tx,
+        repository_id,
+        artifact_id,
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
     tx.commit().await.map_err(super::db_err)?;
 
     let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
@@ -843,8 +851,6 @@ async fn store_package(
         state.search_service.as_ref(),
         retired.as_slice(),
     );
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),

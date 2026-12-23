@@ -2222,14 +2222,15 @@ async fn store_apk(
     )
     .await
     .map_err(|e| e.into_response())?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(axum::response::IntoResponse::into_response)?;
     tx.commit().await.map_err(crate::api::handlers::db_err)?;
     crate::services::artifact_service::forget_retired_artifact(
         state.search_service.as_ref(),
         retired.as_slice(),
     );
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),

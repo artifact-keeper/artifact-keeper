@@ -70,6 +70,22 @@ pub struct QuarantineStatusResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quarantine_reason: Option<String>,
     pub is_blocked: bool,
+    /// The digest (`sha256:<hex>`) of the content the artifact holds now.
+    pub digest: String,
+    /// The digest (`sha256:<hex>`) of the content the artifact held when it
+    /// last entered quarantine. A hold renewed over new content without
+    /// leaving quarantine (an overwrite while the upload hold was running)
+    /// keeps it, so it can differ from `digest` while the artifact is held.
+    /// `None` when the artifact is not held, or the hold was placed before it
+    /// was recorded. A release with no `expected_digest` frees the artifact
+    /// only while `digest` still equals it. A client that shows the held
+    /// content for review captures the digest of what it showed at that time
+    /// and sends that as the release's `expected_digest`; it never re-reads
+    /// this endpoint at release time and sends the answer, which would bind the
+    /// release to whatever the artifact holds by then (GHSA-qj5p-g25j-f7cx).
+    /// Not the same as `QuarantineActionResponse::held_digest`, the OCI
+    /// manifest a hold landed on after its tag moved.
+    pub quarantined_digest: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -98,11 +114,15 @@ pub struct RejectRequest {
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
 pub struct ReleaseRequest {
-    /// OCI images (#5766): the manifest digest (`sha256:<hex>`) the release
-    /// was decided for. When the tag row now names another image, that
+    /// The digest (`sha256:<hex>`) of the content the release was decided
+    /// for, as `GET /api/v1/quarantine/{id}` reports it. The release lands
+    /// only while the artifact holds that content (GHSA-qj5p-g25j-f7cx).
+    /// OCI images (#5766): when the tag row now names another image, that
     /// digest's held row is released instead and the response names both;
-    /// the new image's hold is left in place. Defaults to the digest the row
-    /// names when the request is handled.
+    /// the new image's hold is left in place. Defaults to the digest an OCI
+    /// manifest row names when the request is handled, and for any other
+    /// artifact to the content the hold was placed on, so a release without
+    /// a digest is refused once other content was written under the artifact.
     #[serde(default)]
     pub expected_digest: Option<String>,
 }
@@ -132,6 +152,7 @@ pub struct QuarantineActionResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_artifact_id: Option<Uuid>,
     /// The digest the hold was applied to (the one the tag named when read).
+    /// Not the same as `QuarantineStatusResponse::quarantined_digest`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_digest: Option<String>,
     /// The digest the tag names now. It is not held by this action.
@@ -262,6 +283,10 @@ pub async fn get_quarantine_status(
         quarantine_until: row.quarantine_until,
         quarantine_reason,
         is_blocked,
+        digest: format!("sha256:{}", row.checksum_sha256),
+        quarantined_digest: row
+            .quarantined_checksum_sha256
+            .map(|h| format!("sha256:{h}")),
     }))
 }
 
@@ -420,6 +445,8 @@ pub async fn release_artifact(
         .details(serde_json::json!({
             "artifact_id": artifact_id,
             "previous_status": previous_status,
+            // GHSA-qj5p-g25j-f7cx: the content the release freed.
+            "released_digest": outcome.released_digest.as_ref().map(|h| format!("sha256:{h}")),
             // #5766: the tag moved before the release landed; the old
             // image's row was released instead.
             "held_artifact_id": outcome.moved.as_ref().map(|m| m.artifact_id),
@@ -1520,5 +1547,585 @@ mod scoped_admin_gate_tests {
         .map(|_| ());
         assert!(forbidden(&q), "quarantine: {q:?}");
         assert!(forbidden(&r), "release: {r:?}");
+    }
+}
+
+/// GHSA-qj5p-g25j-f7cx: an admin quarantine release of a non-OCI artifact is
+/// bound to the bytes the admin reviewed. Router-level: the upload, the overwrite,
+/// the release and the download all go through `create_router`, so the
+/// generic upload upsert, the upload hold (`apply_upload_hold`), the release
+/// handler (`release_artifact` -> `release_bound` -> `hold_binding`) and the
+/// download gate are the production ones.
+///
+/// An administrator who reviewed B1 and then releases the row the way the web
+/// UI does for every non-OCI artifact (no body, the UI sends
+/// `expected_digest` only for OCI manifests) must not release B2, bytes that
+/// replaced B1 under the same row after review. Controls: a release naming
+/// B1's digest is refused; a release naming B2's digest, as reported by the
+/// status endpoint, releases B2; a release without a body still releases
+/// bytes that did not change.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod release_binding_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use bytes::Bytes;
+    use sha2::{Digest, Sha256};
+    use uuid::Uuid;
+
+    const B1: &[u8] = b"release-binding B1: the bytes the admin reviewed";
+    const B2: &[u8] = b"release-binding B2: bytes swapped in after review";
+    const PATH: &str = "bound/held.bin";
+
+    fn sha(b: &[u8]) -> String {
+        hex::encode(Sha256::digest(b))
+    }
+
+    async fn bearer(fx: &tdh::Fixture, user_id: Uuid) -> String {
+        let user =
+            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        crate::services::auth_service::AuthService::new(
+            fx.pool.clone(),
+            std::sync::Arc::new(fx.state.config.clone()),
+        )
+        .generate_tokens(&user)
+        .unwrap()
+        .access_token
+    }
+
+    async fn send(
+        fx: &tdh::Fixture,
+        bearer: &str,
+        method: &str,
+        uri: String,
+        body: Option<Vec<u8>>,
+        headers: &[(&str, String)],
+    ) -> (StatusCode, Bytes) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"));
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        let body = match body {
+            Some(b) => Body::from(b),
+            None => Body::empty(),
+        };
+        tdh::send(
+            crate::api::routes::create_router(fx.state.clone()),
+            req.body(body).unwrap(),
+        )
+        .await
+    }
+
+    async fn row(fx: &tdh::Fixture) -> (Uuid, String, Option<String>) {
+        sqlx::query_as(
+            "SELECT id, checksum_sha256::text, quarantine_status FROM artifacts \
+             WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(PATH)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("artifact row")
+    }
+
+    fn text(b: &Bytes) -> String {
+        String::from_utf8_lossy(b).chars().take(240).collect()
+    }
+
+    #[tokio::test]
+    async fn release_without_digest_does_not_release_bytes_swapped_after_review() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        // The publisher is the fixture user: an ordinary `developer` of the
+        // repository, not an admin.
+        let publisher = bearer(&fx, fx.user_id).await;
+        // The reviewing administrator: a separate instance admin.
+        let (admin_id, _) = tdh::create_user(&fx.pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let admin = bearer(&fx, admin_id).await;
+        // Upload quarantine on, 60 minutes, as the repository setting stores it.
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', 'true'), ($1, 'quarantine_duration_minutes', '60')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable quarantine");
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+
+        let put_uri = format!("/api/v1/repositories/{}/artifacts/{PATH}", fx.repo_key);
+        let dl_uri = format!("/api/v1/repositories/{}/download/{PATH}", fx.repo_key);
+        let octet = ("content-type", "application/octet-stream".to_string());
+
+        // 1. Publisher uploads B1; it is held.
+        let (s, b) = send(
+            &fx,
+            &publisher,
+            "PUT",
+            put_uri.clone(),
+            Some(B1.to_vec()),
+            std::slice::from_ref(&octet),
+        )
+        .await;
+        eprintln!("[publisher] PUT B1 -> {s} {}", text(&b));
+        assert!(s.is_success(), "upload B1: {s}");
+        let (id1, sum1, q1) = row(&fx).await;
+        eprintln!(
+            "after B1: id={id1} checksum={} quarantine_status={q1:?}",
+            sum1.trim()
+        );
+        assert_eq!(sum1.trim(), sha(B1));
+        assert_eq!(
+            q1.as_deref(),
+            Some("quarantined"),
+            "B1 must be held on upload"
+        );
+        // CONTROL: the hold is live for this row.
+        let (s, _) = send(&fx, &publisher, "GET", dl_uri.clone(), None, &[]).await;
+        eprintln!("control: download of held B1 -> {s}");
+        assert!(
+            !s.is_success(),
+            "control: held B1 must not be served, got {s}"
+        );
+
+        // 2. The administrator reviews the held artifact: reads its status
+        // and the checksum of the bytes under review.
+        let (s, b) = send(
+            &fx,
+            &admin,
+            "GET",
+            format!("/api/v1/quarantine/{id1}"),
+            None,
+            &[],
+        )
+        .await;
+        eprintln!("[admin] GET /api/v1/quarantine/{id1} -> {s} {}", text(&b));
+        let reviewed = sum1.trim().to_string();
+        let status_body: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+        eprintln!("[admin] reviewed checksum: {reviewed} (sha256(B1))");
+
+        // 3. Before the release lands, the publisher replaces B1 with B2 under
+        // the same row (`If-Match` compare-and-swap, #4186).
+        let (s, b) = send(
+            &fx,
+            &publisher,
+            "PUT",
+            put_uri.clone(),
+            Some(B2.to_vec()),
+            &[octet.clone(), ("if-match", format!("\"{}\"", sha(B1)))],
+        )
+        .await;
+        eprintln!(
+            "[publisher] PUT B2 with If-Match sha256(B1) -> {s} {}",
+            text(&b)
+        );
+        assert!(s.is_success(), "overwrite with B2: {s}");
+        let (id2, sum2, q2) = row(&fx).await;
+        eprintln!(
+            "after B2: same row id = {}, checksum = sha256(B2): {}, quarantine_status={q2:?}",
+            id1 == id2,
+            sum2.trim() == sha(B2)
+        );
+        assert_eq!(id1, id2, "the overwrite keeps the row id");
+        assert_eq!(sum2.trim(), sha(B2), "the row now holds B2");
+        assert_eq!(q2.as_deref(), Some("quarantined"), "B2 is still held");
+        let (_, b) = send(
+            &fx,
+            &admin,
+            "GET",
+            format!("/api/v1/quarantine/{id1}"),
+            None,
+            &[],
+        )
+        .await;
+        let after_swap: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+
+        // CONTROL: a release that names the reviewed digest is refused.
+        let release_uri = format!("/api/v1/quarantine/{id1}/release");
+        let (s_bound, b) = send(
+            &fx,
+            &admin,
+            "POST",
+            release_uri.clone(),
+            Some(
+                serde_json::to_vec(
+                    &serde_json::json!({"expected_digest": format!("sha256:{reviewed}")}),
+                )
+                .unwrap(),
+            ),
+            &[("content-type", "application/json".to_string())],
+        )
+        .await;
+        let (_, _, q_after_bound) = row(&fx).await;
+        eprintln!(
+            "control: [admin] POST release with expected_digest=sha256(B1) -> {s_bound} {} ; status now {q_after_bound:?}",
+            text(&b)
+        );
+        assert_eq!(
+            s_bound,
+            StatusCode::CONFLICT,
+            "control: the bound release must be refused"
+        );
+        assert_eq!(q_after_bound.as_deref(), Some("quarantined"));
+
+        // 4. The finding: the administrator releases as the web UI does for a
+        // non-OCI artifact, with no body.
+        let (s_rel, b_rel) = send(&fx, &admin, "POST", release_uri.clone(), None, &[]).await;
+        let (_, sum_after, q_after) = row(&fx).await;
+        eprintln!(
+            "[admin] POST release, no body (the UI path for non-OCI) -> {s_rel} {} ; \
+             row status now {q_after:?}, row checksum = sha256(B2): {}",
+            text(&b_rel),
+            sum_after.trim() == sha(B2)
+        );
+        let (s_dl, body) = send(&fx, &publisher, "GET", dl_uri.clone(), None, &[]).await;
+        let served_b2 = body.as_ref() == B2;
+        eprintln!(
+            "[anyone with read] download after release -> {s_dl}, served B2 bytes: {served_b2}"
+        );
+
+        // CONTROL: the administrator reviews B2 and releases it by its digest.
+        let (_, b) = send(
+            &fx,
+            &admin,
+            "GET",
+            format!("/api/v1/quarantine/{id1}"),
+            None,
+            &[],
+        )
+        .await;
+        let digest_now =
+            serde_json::from_slice::<serde_json::Value>(&b).unwrap_or_default()["digest"].clone();
+        let (s_b2, b) = send(
+            &fx,
+            &admin,
+            "POST",
+            release_uri.clone(),
+            Some(
+                serde_json::to_vec(&serde_json::json!({ "expected_digest": digest_now })).unwrap(),
+            ),
+            &[("content-type", "application/json".to_string())],
+        )
+        .await;
+        eprintln!(
+            "control: [admin] release B2 by its digest -> {s_b2} {}",
+            text(&b)
+        );
+        let (s_dl_b2, body_b2) = send(&fx, &publisher, "GET", dl_uri.clone(), None, &[]).await;
+
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        tdh::cleanup_user(&fx.pool, admin_id).await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        let mut failures = Vec::new();
+        if s_rel != StatusCode::CONFLICT {
+            failures.push(format!(
+                "release without expected_digest answered {s_rel} for bytes changed since review, \
+                 expected 409"
+            ));
+        }
+        let refusal = String::from_utf8_lossy(&b_rel).to_string();
+        if s_rel == StatusCode::CONFLICT && !refusal.contains(&format!("sha256:{}", sha(B2))) {
+            failures.push(format!(
+                "the refusal names the current digest sha256:{}: {refusal}",
+                sha(B2)
+            ));
+        }
+        if q_after.as_deref() != Some("quarantined") {
+            failures.push(format!(
+                "unreviewed B2 left quarantine: status {q_after:?} (reviewed sha256(B1) {reviewed}, row holds sha256(B2) {})",
+                sha(B2)
+            ));
+        }
+        if s_dl.is_success() || served_b2 {
+            failures.push(format!(
+                "unreviewed B2 served with {s_dl} (B2 bytes: {served_b2})"
+            ));
+        }
+        assert!(
+            failures.is_empty(),
+            "quarantine release not bound to the reviewed bytes:\n{}",
+            failures.join("\n")
+        );
+        assert_eq!(
+            status_body["digest"],
+            serde_json::json!(format!("sha256:{reviewed}")),
+            "the status endpoint reports the digest under review"
+        );
+        assert_eq!(
+            status_body["quarantined_digest"],
+            serde_json::json!(format!("sha256:{reviewed}")),
+            "the status endpoint reports the quarantined digest"
+        );
+        assert_eq!(
+            (&after_swap["digest"], &after_swap["quarantined_digest"]),
+            (
+                &serde_json::json!(format!("sha256:{}", sha(B2))),
+                &serde_json::json!(format!("sha256:{reviewed}"))
+            ),
+            "after the overwrite the status endpoint shows the content changed under the hold"
+        );
+        assert_eq!(
+            digest_now,
+            serde_json::json!(format!("sha256:{}", sha(B2))),
+            "control: the status endpoint reports B2's digest"
+        );
+        assert!(
+            s_b2.is_success() && s_dl_b2.is_success() && body_b2.as_ref() == B2,
+            "control: B2 released by its digest is served ({s_b2}, {s_dl_b2})"
+        );
+    }
+
+    /// Control for the binding: the web UI's release (no body) of bytes that
+    /// did not change since they were held releases them.
+    #[tokio::test]
+    async fn release_without_digest_releases_the_held_bytes() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let publisher = bearer(&fx, fx.user_id).await;
+        let (admin_id, _) = tdh::create_user(&fx.pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let admin = bearer(&fx, admin_id).await;
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', 'true'), ($1, 'quarantine_duration_minutes', '60')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable quarantine");
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        let put_uri = format!("/api/v1/repositories/{}/artifacts/{PATH}", fx.repo_key);
+        let (s, _) = send(
+            &fx,
+            &publisher,
+            "PUT",
+            put_uri,
+            Some(B1.to_vec()),
+            &[("content-type", "application/octet-stream".to_string())],
+        )
+        .await;
+        assert!(s.is_success(), "upload B1: {s}");
+        let (id, _, held) = row(&fx).await;
+        let (s_rel, b) = send(
+            &fx,
+            &admin,
+            "POST",
+            format!("/api/v1/quarantine/{id}/release"),
+            None,
+            &[],
+        )
+        .await;
+        let (_, _, after) = row(&fx).await;
+        let (s_dl, served) = send(
+            &fx,
+            &publisher,
+            "GET",
+            format!("/api/v1/repositories/{}/download/{PATH}", fx.repo_key),
+            None,
+            &[],
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        tdh::cleanup_user(&fx.pool, admin_id).await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(held.as_deref(), Some("quarantined"), "B1 held on upload");
+        assert!(
+            s_rel.is_success(),
+            "release of unchanged held bytes: {s_rel} {}",
+            text(&b)
+        );
+        assert_eq!(after.as_deref(), Some("released"));
+        assert!(
+            s_dl.is_success() && served.as_ref() == B1,
+            "the released B1 is served: {s_dl}"
+        );
+    }
+
+    /// Insert a row of the fixture's repository at `path` holding `bytes`,
+    /// with the given status; returns its id.
+    async fn insert_row(fx: &tdh::Fixture, path: &str, bytes: &[u8], status: Option<&str>) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key, quarantine_status, quarantine_until) \
+             VALUES ($1, $2, $2, $3, $4, 'application/octet-stream', $2, $5, \
+                     CASE WHEN $5 = 'quarantined' THEN NOW() + INTERVAL '1 hour' END) \
+             RETURNING id",
+        )
+        .bind(fx.repo_id)
+        .bind(path)
+        .bind(bytes.len() as i64)
+        .bind(sha(bytes))
+        .bind(status)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("insert row")
+    }
+
+    async fn stamp(fx: &tdh::Fixture, id: Uuid) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT LOWER(TRIM(quarantine_checksum_sha256)) FROM artifacts WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("stamp")
+    }
+
+    /// The stamp trigger's contract, which the release binding rests on:
+    /// a row inserted held is stamped; a release clears the stamp; a hold
+    /// renewed over new bytes without leaving `quarantined` (as the upload
+    /// hold reset does) keeps the stamp on the first bytes, so a release with
+    /// no digest is refused; a row that leaves `quarantined` and is held again
+    /// is stamped with the bytes it holds then; and a hold with no stamp (placed
+    /// before the column existed) refuses a release without a digest but
+    /// releases with the reviewed one.
+    #[tokio::test]
+    async fn the_hold_stamp_follows_status_changes_not_byte_changes() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        use crate::services::quarantine_service::release_bound;
+        let mut failures = Vec::new();
+
+        // Inserted held: stamped.
+        let id = insert_row(&fx, "stamp/a.bin", B1, Some("quarantined")).await;
+        if stamp(&fx, id).await != Some(sha(B1)) {
+            failures.push("a row inserted held is stamped with its bytes".to_string());
+        }
+
+        // Renewed over new bytes without leaving `quarantined`: the stamp stays.
+        sqlx::query(
+            "UPDATE artifacts SET checksum_sha256 = $2, quarantine_until = NOW() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(sha(B2))
+        .execute(&fx.pool)
+        .await
+        .expect("lapse in place over B2");
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_status = 'quarantined', \
+             quarantine_until = NOW() + INTERVAL '1 hour', quarantine_source = 'upload' \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .expect("fresh hold");
+        if stamp(&fx, id).await != Some(sha(B1)) {
+            failures.push("a hold renewed in place keeps the stamp on B1".to_string());
+        }
+        match release_bound(&fx.pool, id, None).await {
+            Err(crate::error::AppError::Conflict(msg)) if msg.contains(&sha(B2)) => {}
+            other => failures.push(format!(
+                "a release with no digest of a renewed hold is a 409 naming B2, got {other:?}"
+            )),
+        }
+
+        // Released: the stamp clears. Held again over B2: stamped B2, and a
+        // release with no digest frees B2 (a new hold, for a new review).
+        let released = release_bound(&fx.pool, id, Some(&format!("sha256:{}", sha(B2)))).await;
+        if released.as_ref().map(|o| o.released_digest.clone()).ok() != Some(Some(sha(B2))) {
+            failures.push(format!(
+                "a release by digest frees B2 and reports it: {released:?}"
+            ));
+        }
+        if stamp(&fx, id).await.is_some() {
+            failures.push("a release clears the stamp".to_string());
+        }
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_status = 'quarantined', \
+             quarantine_until = NOW() + INTERVAL '1 hour' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .expect("hold again");
+        if stamp(&fx, id).await != Some(sha(B2)) {
+            failures.push("a row held again is stamped with its bytes then".to_string());
+        }
+        if release_bound(&fx.pool, id, None).await.is_err() {
+            failures.push("a release with no digest of unchanged held bytes lands".to_string());
+        }
+
+        // A hold with no stamp (from before the column) fails closed.
+        let old = insert_row(&fx, "stamp/b.bin", B1, Some("quarantined")).await;
+        sqlx::query("UPDATE artifacts SET quarantine_checksum_sha256 = NULL WHERE id = $1")
+            .bind(old)
+            .execute(&fx.pool)
+            .await
+            .expect("an unstamped hold");
+        if !matches!(
+            release_bound(&fx.pool, old, None).await,
+            Err(crate::error::AppError::Conflict(_))
+        ) {
+            failures.push("an unstamped hold refuses a release with no digest".to_string());
+        }
+        if release_bound(&fx.pool, old, Some(&format!("sha256:{}", sha(B1))))
+            .await
+            .is_err()
+        {
+            failures.push("an unstamped hold releases with the reviewed digest".to_string());
+        }
+
+        // The compare ignores case (rv2-hold-b): the same bytes stored with
+        // other hex casing than the stamp release with no digest, and with a
+        // lowercase digest, and are reported lowercase.
+        for (n, digest) in [(0, None), (1, Some(format!("sha256:{}", sha(B1))))] {
+            let path = format!("stamp/case-{n}.bin");
+            let id = insert_row(&fx, &path, B1, Some("quarantined")).await;
+            sqlx::query(
+                "UPDATE artifacts SET checksum_sha256 = UPPER(checksum_sha256) WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .expect("store the checksum uppercase");
+            let released = release_bound(&fx.pool, id, digest.as_deref()).await;
+            if released.as_ref().map(|o| o.released_digest.clone()).ok() != Some(Some(sha(B1))) {
+                failures.push(format!(
+                    "an uppercase-stored checksum releases ({digest:?}): {released:?}"
+                ));
+            }
+        }
+
+        fx.teardown().await;
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

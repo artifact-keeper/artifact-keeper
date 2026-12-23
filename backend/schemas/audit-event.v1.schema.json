@@ -291,6 +291,11 @@
         "policy_applied": {
           "type": "boolean",
           "description": "True when the instance API token expiration policy shaped the mint (applied a default or enforced the permitted range) (#3460)."
+        },
+        "owner_id": {
+          "type": "string",
+          "format": "uuid",
+          "description": "The token's owner, on a revocation that cascaded from the token's parent; the event's actor is whoever revoked the parent."
         }
       }
     },

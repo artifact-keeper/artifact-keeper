@@ -50,9 +50,11 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             is_service_account: false,
             scan_pull_repo: None,
             scopes: scopes.map(|s| s.iter().map(|x| x.to_string()).collect()),
+            session: false,
         })
     }
 
@@ -562,6 +564,7 @@ mod tests {
             Json(approval::ReviewRequest {
                 notes: None,
                 skip_policy_check: false,
+                expected_checksum_sha256: None,
             }),
         )
         .await;

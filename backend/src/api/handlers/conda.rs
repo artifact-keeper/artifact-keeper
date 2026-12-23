@@ -1105,8 +1105,16 @@ async fn authenticate_with_token(
                 .unwrap()
         })?;
     // #5484: this is a password check for the user named "token"; an account
-    // with TOTP enrolled must present an API token instead.
-    if crate::api::middleware::auth::format_route_password_refusal(&user).is_some() {
+    // the password-only policy refuses must present an API token instead.
+    // A failed policy lookup is a retryable 503, as on every other format
+    // route, never a 500 the client does not retry.
+    let refusal = crate::api::middleware::auth::format_route_password_refusal(&auth_service, &user)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "password-only policy lookup failed; refusing");
+            crate::api::middleware::auth::service_unavailable_response()
+        })?;
+    if refusal.is_some() {
         return Err(Response::builder()
             .status(StatusCode::UNAUTHORIZED)
             .header("WWW-Authenticate", "Basic realm=\"conda\"")
@@ -28896,6 +28904,74 @@ mod path_token_totp_5484 {
             Some(axum::http::StatusCode::UNAUTHORIZED)
         );
         assert_eq!(allowed.ok(), Some(id));
+    }
+
+    /// GHSA-jfxh-j4rh-4crg, GHSA-fgc8-hm6g-q68p: the path token, checked as
+    /// a password, is held to the whole password-only policy: a TOTP policy
+    /// that requires enrolment, local login disabled under SSO, and a
+    /// password that must be changed. Each case runs on a database of its
+    /// own, which also lets it own the fixed `token` username.
+    #[tokio::test]
+    async fn path_token_password_honours_the_password_only_policy() {
+        let mut admitted = Vec::new();
+        let mut control = None;
+        for case in [
+            "no_policy",
+            "enrolment_required",
+            "sso_only",
+            "must_change_password",
+        ] {
+            let Some(db) = crate::testing::try_isolated_pool().await else {
+                return;
+            };
+            let pool = db.pool.clone();
+            let id = Uuid::new_v4();
+            let hash = bcrypt::hash("conda-path-secret-5484", 4).expect("hash");
+            sqlx::query(
+                "INSERT INTO users (id, username, email, password_hash, auth_provider, is_active, \
+                 is_admin, must_change_password) \
+                 VALUES ($1, 'token', 'token@test.local', $2, 'local', true, $3, $4)",
+            )
+            .bind(id)
+            .bind(&hash)
+            .bind(case == "enrolment_required")
+            .bind(case == "must_change_password")
+            .execute(&pool)
+            .await
+            .expect("seed user");
+            if case == "sso_only" {
+                sqlx::query(
+                    "INSERT INTO ldap_configs (name, server_url, user_base_dn, is_enabled) \
+                     VALUES ('conda-policy-ldap', 'ldap://test.invalid', 'dc=test', true)",
+                )
+                .execute(&pool)
+                .await
+                .expect("seed enabled LDAP provider");
+            }
+            let dir = std::env::temp_dir().join(format!("conda-policy-{id}"));
+            let state = tdh::build_state_with(pool.clone(), dir.to_string_lossy().as_ref(), |c| {
+                if case == "enrolment_required" {
+                    c.totp_policy =
+                        Some(crate::services::totp_policy::TotpPolicy::RequiredForAdmins);
+                }
+            });
+            let outcome =
+                authenticate_with_token(&state.db, &state.config, "conda-path-secret-5484").await;
+            let status = outcome.as_ref().err().map(|r| r.status());
+            eprintln!("[{case}] conda path token (password) -> {status:?}");
+            if case == "no_policy" {
+                // The positive control: the same password with no policy.
+                control = Some(outcome.ok() == Some(id));
+            } else if status != Some(axum::http::StatusCode::UNAUTHORIZED) {
+                admitted.push(case);
+            }
+        }
+        assert_eq!(
+            control,
+            Some(true),
+            "control: no policy admits the password"
+        );
+        assert!(admitted.is_empty(), "path token admitted for {admitted:?}");
     }
 }
 
