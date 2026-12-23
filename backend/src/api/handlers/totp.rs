@@ -16,28 +16,63 @@ use utoipa::{OpenApi, ToSchema};
 
 use crate::api::extractors::request_scheme_is_https;
 use crate::api::handlers::auth::set_signed_in_cookies;
-use crate::api::middleware::auth::AuthExtension;
+use crate::api::middleware::auth::{AuthExtension, InteractiveSession};
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::services::audit_service::{
     audit_fire_and_forget, sessions_invalidated_audit_entry, totp_audit_entry, AuditAction,
     AuditEntry, ResourceType,
 };
-use crate::services::auth_service::{invalidate_other_sessions, AuthService};
+use crate::services::auth_service::{invalidate_other_sessions, AuthService, TotpAttempt};
 use crate::services::totp_policy;
+
+/// Seconds per TOTP time step.
+const TOTP_STEP_SECS: u64 = 30;
+/// Steps either side of the current one that a code may come from.
+const TOTP_SKEW: u8 = 1;
 
 /// Build a TOTP instance from raw secret bytes and a username label.
 fn build_totp(secret_bytes: Vec<u8>, username: String) -> Result<TOTP> {
     TOTP::new(
         Algorithm::SHA1,
         6,
-        1,
-        30,
+        TOTP_SKEW,
+        TOTP_STEP_SECS,
         secret_bytes,
         Some("ArtifactKeeper".to_string()),
         username,
     )
     .map_err(|e| AppError::Internal(format!("TOTP error: {}", e)))
+}
+
+/// The time step (unix seconds / [`TOTP_STEP_SECS`]) at which `code` is
+/// valid, within the same window `check_current` accepts, or `None`.
+///
+/// `check_current` says only whether a code is valid; knowing its step lets
+/// the account accept each code once ([`AuthService::claim_totp_step`],
+/// GHSA-xr4h-42j7-f7g9 review T-151). The comparison does not stop at the
+/// first differing byte.
+fn matching_step(totp: &TOTP, code: &str) -> Result<Option<i64>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| AppError::Internal(format!("clock error: {e}")))?
+        .as_secs();
+    let current = now / TOTP_STEP_SECS;
+    let skew = u64::from(TOTP_SKEW);
+    let mut matched = None;
+    for step in current.saturating_sub(skew)..=current + skew {
+        let expected = totp.generate(step * TOTP_STEP_SECS);
+        let same = expected.len() == code.len()
+            && expected
+                .bytes()
+                .zip(code.bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0;
+        if same && matched.is_none() {
+            matched = Some(step);
+        }
+    }
+    Ok(matched.map(|step| i64::try_from(step).unwrap_or(i64::MAX)))
 }
 
 /// Normalize a user-supplied backup code into the canonical form that is
@@ -90,6 +125,11 @@ fn decode_secret(encoded: &str) -> Result<Vec<u8>> {
 /// Generate a fresh TOTP secret for `user_id`, store it unverified, and return
 /// the enrollment material.
 ///
+/// Never replaces the secret of an account that has TOTP enabled: the UPDATE
+/// is guarded on `totp_enabled = false`, so a concurrent enable cannot be
+/// overwritten either. Re-enrolment goes through `/disable` first, which
+/// requires the password and a current code.
+///
 /// Shared by the authenticated `/setup` route and the policy-driven
 /// `/enroll/setup` route (#2805) so both provision an identical secret with an
 /// identical `otpauth://` label — a second implementation would be a place for
@@ -115,14 +155,17 @@ async fn provision_totp_secret(
     let qr_code_url = totp.get_url();
 
     // Store the secret (not yet enabled)
-    sqlx::query!(
-        "UPDATE users SET totp_secret = $2 WHERE id = $1",
+    let stored = sqlx::query!(
+        "UPDATE users SET totp_secret = $2 WHERE id = $1 AND totp_enabled = false",
         user_id,
         secret_base32
     )
     .execute(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+    if stored.rows_affected() == 0 {
+        return Err(totp_already_enabled());
+    }
 
     Ok(TotpSetupResponse {
         secret: secret_base32,
@@ -130,20 +173,83 @@ async fn provision_totp_secret(
     })
 }
 
+/// The refusal for setup or enable on an account whose TOTP is already on.
+fn totp_already_enabled() -> AppError {
+    AppError::Conflict(
+        "TOTP is already enabled for this account. Disable it first (password and \
+         current code) to enrol a new authenticator."
+            .to_string(),
+    )
+}
+
+/// What a caller sees once an account has used up its second-factor
+/// attempts (GHSA-xr4h-42j7-f7g9).
+pub(crate) const TOTP_LOCKED_MESSAGE: &str =
+    "Too many invalid two-factor codes for this account. Try again later.";
+
+/// Spend one second-factor attempt for `user_id` before its code is checked,
+/// or refuse when the account has none left (GHSA-xr4h-42j7-f7g9).
+///
+/// A correct password login hands out a fresh pending token each time, and
+/// that is limited only per (username, client IP), so without this an
+/// attacker holding the password could guess codes from many addresses. The
+/// budget is spent only by someone who already has the password (and, on
+/// `/disable`, also a session), so it cannot be used to lock out a stranger's
+/// account. The refusal is audited as a failed login.
+async fn reserve_totp_attempt_or_refuse(
+    state: &SharedState,
+    auth_service: &AuthService,
+    user_id: uuid::Uuid,
+    method: &str,
+) -> Result<()> {
+    if auth_service.reserve_totp_attempt(user_id).await? == TotpAttempt::Reserved {
+        return Ok(());
+    }
+    tracing::warn!(
+        target: "security",
+        user_id = %user_id,
+        method,
+        "refused a second-factor code: the account's attempts are used up"
+    );
+    audit_fire_and_forget(
+        state.db.clone(),
+        AuditEntry::new(AuditAction::LoginFailed, ResourceType::User)
+            .with_request_client_ip()
+            .user(user_id)
+            .resource(user_id)
+            .details_typed(crate::services::audit_export::details::AuthDetails {
+                username: None,
+                path: None,
+                method: Some(method.to_owned()),
+                reason: Some("totp_locked".to_owned()),
+                provider: None,
+                auth_method: None,
+            }),
+    )
+    .await;
+    Err(AppError::Authentication(TOTP_LOCKED_MESSAGE.to_string()))
+}
+
 /// Check `code` against the secret stored for `user_id` by
 /// [`provision_totp_secret`]. Shared by `/enable` and `/enroll/complete`.
+/// Refuses an account that already has TOTP enabled: a provisioned secret is
+/// only ever pending on an account without it.
 async fn check_provisioned_totp_code(
     db: &sqlx::PgPool,
     user_id: uuid::Uuid,
     code: &str,
 ) -> Result<()> {
     let user = sqlx::query!(
-        "SELECT totp_secret, username FROM users WHERE id = $1",
+        "SELECT totp_secret, totp_enabled, username FROM users WHERE id = $1",
         user_id
     )
     .fetch_one(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+
+    if user.totp_enabled {
+        return Err(totp_already_enabled());
+    }
 
     let secret_str = user.totp_secret.ok_or_else(|| {
         AppError::Validation("TOTP not set up. Call /auth/totp/setup first.".to_string())
@@ -196,15 +302,17 @@ async fn mint_backup_codes() -> Result<(Vec<String>, String)> {
 }
 
 /// Flip `users` into the TOTP-enabled state with the given backup codes and
-/// credential-change watermark.
+/// credential-change watermark. Guarded on `totp_enabled = false` so two
+/// racing enables cannot both mint backup codes.
 async fn mark_totp_enabled(
     db: &sqlx::PgPool,
     user_id: uuid::Uuid,
     hashed_json: &str,
     verified_ts: DateTime<Utc>,
 ) -> Result<()> {
-    sqlx::query!(
-        "UPDATE users SET totp_enabled = true, totp_backup_codes = $2, totp_verified_at = $3 WHERE id = $1",
+    let updated = sqlx::query!(
+        "UPDATE users SET totp_enabled = true, totp_backup_codes = $2, totp_verified_at = $3 \
+         WHERE id = $1 AND totp_enabled = false",
         user_id,
         hashed_json,
         verified_ts
@@ -212,6 +320,9 @@ async fn mark_totp_enabled(
     .execute(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+    if updated.rows_affected() == 0 {
+        return Err(totp_already_enabled());
+    }
     Ok(())
 }
 
@@ -233,7 +344,14 @@ pub fn protected_router() -> Router<SharedState> {
     Router::new()
         .route("/setup", post(setup_totp))
         .route("/enable", post(enable_totp))
-        .route("/disable", post(disable_totp))
+}
+
+/// `POST /disable` (requires auth). Separate so it can carry the per-user
+/// password-change limiter: it checks the account password, so a stolen
+/// session could otherwise guess it at the API rate (GHSA-xr4h-42j7-f7g9
+/// review, T-152).
+pub fn disable_router() -> Router<SharedState> {
+    Router::new().route("/disable", post(disable_totp))
 }
 
 // --- Setup ---
@@ -244,7 +362,10 @@ pub struct TotpSetupResponse {
     pub qr_code_url: String,
 }
 
-/// Generate a new TOTP secret and QR code URL for the authenticated user
+/// Generate a new TOTP secret and QR code URL for the authenticated user.
+///
+/// Accepts only an interactive sign-in session, and only while TOTP is not
+/// enabled on the account.
 #[utoipa::path(
     post,
     path = "/setup",
@@ -253,13 +374,17 @@ pub struct TotpSetupResponse {
     responses(
         (status = 200, description = "TOTP setup details with secret and QR code URL", body = TotpSetupResponse),
         (status = 401, description = "Unauthorized", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Not an interactive sign-in session (API token or other credential)", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "TOTP is already enabled for this account", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn setup_totp(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
+    session: Option<Extension<InteractiveSession>>,
 ) -> Result<Json<TotpSetupResponse>> {
+    auth.require_interactive_session(session.is_some(), "TOTP setup")?;
     Ok(Json(provision_totp_secret(&state.db, auth.user_id).await?))
 }
 
@@ -275,7 +400,10 @@ pub struct TotpEnableResponse {
     pub backup_codes: Vec<String>,
 }
 
-/// Enable TOTP by verifying the initial code and generating backup codes
+/// Enable TOTP by verifying the initial code and generating backup codes.
+///
+/// Accepts only an interactive sign-in session, and only while TOTP is not
+/// enabled on the account.
 #[utoipa::path(
     post,
     path = "/enable",
@@ -285,14 +413,18 @@ pub struct TotpEnableResponse {
     responses(
         (status = 200, description = "TOTP enabled with backup codes", body = TotpEnableResponse),
         (status = 401, description = "Unauthorized or invalid TOTP code", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Not an interactive sign-in session (API token or other credential)", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "TOTP is already enabled for this account", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn enable_totp(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
+    session: Option<Extension<InteractiveSession>>,
     Json(payload): Json<TotpCodeRequest>,
 ) -> Result<Json<TotpEnableResponse>> {
+    auth.require_interactive_session(session.is_some(), "Enabling TOTP")?;
     check_provisioned_totp_code(&state.db, auth.user_id, &payload.code).await?;
     let (backup_codes, hashed_json) = mint_backup_codes().await?;
 
@@ -439,15 +571,47 @@ pub async fn verify_totp(
 
     let totp = build_totp(decode_secret(&secret_str)?, user_row.username.clone())?;
 
-    let code_valid = totp
-        .check_current(&payload.code)
-        .map_err(|e| AppError::Internal(format!("TOTP check error: {}", e)))?;
+    // Counted before the code is checked, so parallel verifies cannot exceed
+    // the account's budget, and a locked account checks nothing: neither the
+    // TOTP code nor a backup code (GHSA-xr4h-42j7-f7g9).
+    reserve_totp_attempt_or_refuse(&state, &auth_service, claims.sub, "totp").await?;
+
+    // A valid code is accepted once: claiming its time step also gives the
+    // account its attempts back. A code whose step the account has already
+    // used is refused as a wrong code, without trying it as a backup code.
+    let code_step = matching_step(&totp, &payload.code)?;
+    if let Some(step) = code_step {
+        if !auth_service.claim_totp_step(claims.sub, step).await? {
+            tracing::warn!(
+                target: "security",
+                user_id = %claims.sub,
+                "refused a TOTP code already accepted for this account"
+            );
+            audit_fire_and_forget(
+                state.db.clone(),
+                AuditEntry::new(AuditAction::LoginFailed, ResourceType::User)
+                    .with_request_client_ip()
+                    .user(claims.sub)
+                    .resource(claims.sub)
+                    .details_typed(crate::services::audit_export::details::AuthDetails {
+                        username: None,
+                        path: None,
+                        method: Some("totp".to_owned()),
+                        reason: Some("totp_code_reused".to_owned()),
+                        provider: None,
+                        auth_method: None,
+                    }),
+            )
+            .await;
+            return Err(AppError::Authentication("Invalid TOTP code".to_string()));
+        }
+    }
 
     // Track which factor authenticated so the success audit event can label
     // the login method (#386): a primary TOTP code vs a one-time backup code.
     let mut used_backup_code = false;
 
-    if !code_valid {
+    if code_step.is_none() {
         // Try backup codes. Consumption must be atomic: a previous read of
         // `user_row.totp_backup_codes` is a stale snapshot, and concurrent
         // verifiers sharing it would each pass bcrypt and clobber each other's
@@ -486,6 +650,13 @@ pub async fn verify_totp(
                         .execute(&mut *tx)
                         .await
                         .map_err(|e| AppError::Database(e.to_string()))?;
+                    // The success gives the account its attempts back, in the
+                    // same transaction as the spent code.
+                    sqlx::query(crate::services::auth_service::CLEAR_TOTP_FAILURES_SQL)
+                        .bind(claims.sub)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| AppError::Database(e.to_string()))?;
                     true
                 }
                 None => false,
@@ -521,6 +692,9 @@ pub async fn verify_totp(
         }
         used_backup_code = true;
     }
+
+    // The attempts are already back: `claim_totp_step` reset them with the
+    // TOTP code, and the backup-code transaction with the backup code.
 
     // TOTP verified -- now fetch full user and generate real tokens
     let method_label = if used_backup_code {
@@ -603,7 +777,7 @@ async fn issue_session_after_totp(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    let tokens = auth_service.generate_tokens(&user)?;
+    let tokens = auth_service.generate_session_tokens(&user)?;
     // Persist the refresh `jti` exactly like the password login path
     // (authenticate -> persist_refresh_jti_from_pair). Without this the
     // RFC 6819 reuse/replay check has no backing row for 2FA sessions, so
@@ -711,6 +885,7 @@ pub struct TotpEnrollCompleteResponse {
         (status = 200, description = "TOTP secret and QR code URL for enrollment", body = TotpSetupResponse),
         (status = 400, description = "TOTP is already enabled for this account", body = crate::api::openapi::ErrorResponse),
         (status = 401, description = "Invalid or expired enrollment ticket", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "TOTP was enabled for this account while the request ran", body = crate::api::openapi::ErrorResponse),
     )
 )]
 pub async fn enroll_setup(
@@ -828,7 +1003,8 @@ pub struct TotpDisableRequest {
     pub code: String,
 }
 
-/// Disable TOTP for the authenticated user (requires password and current TOTP code)
+/// Disable TOTP for the authenticated user (requires an interactive sign-in
+/// session, the password and a current TOTP code)
 #[utoipa::path(
     post,
     path = "/disable",
@@ -838,6 +1014,7 @@ pub struct TotpDisableRequest {
     responses(
         (status = 200, description = "TOTP disabled successfully"),
         (status = 401, description = "Invalid password or TOTP code", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Not an interactive sign-in session (API token or other credential)", body = crate::api::openapi::ErrorResponse),
         (status = 409, description = "The 2FA enforcement policy requires TOTP for this account", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -845,8 +1022,10 @@ pub struct TotpDisableRequest {
 pub async fn disable_totp(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
+    session: Option<Extension<InteractiveSession>>,
     Json(payload): Json<TotpDisableRequest>,
 ) -> Result<()> {
+    auth.require_interactive_session(session.is_some(), "Disabling TOTP")?;
     // Verify password
     let user = sqlx::query!(
         r#"SELECT password_hash, totp_secret, totp_enabled, username, is_admin, is_service_account,
@@ -885,10 +1064,20 @@ pub async fn disable_totp(
         .password_hash
         .ok_or_else(|| AppError::Authentication("No password set".to_string()))?;
 
+    // GHSA-m2w5-qfxc-483x: a session holder must not get unlimited password
+    // guesses here. The route sits behind the per-user password-change
+    // limiter, and a wrong password counts toward the account lockout. A
+    // password lockout does not refuse the route: like `/auth/login`, which
+    // lets the correct password through a lock so a stranger's wrong
+    // passwords cannot keep the owner out, the owner's correct password still
+    // works here; the limiter and the count bound the guesses.
+    let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+
     // Verify through the capped + spawn_blocking auth path so this bcrypt
     // verify is offloaded and load-shed-bounded exactly like password login,
     // rather than blocking a tokio worker inline.
     if !AuthService::verify_password(&payload.password, &password_hash).await? {
+        auth_service.record_failed_password(auth.user_id).await?;
         return Err(AppError::Authentication("Invalid password".to_string()));
     }
 
@@ -903,10 +1092,17 @@ pub async fn disable_totp(
 
     let totp = build_totp(decode_secret(&secret_str)?, user.username)?;
 
-    if !totp
-        .check_current(&payload.code)
-        .map_err(|e| AppError::Internal(format!("TOTP check error: {}", e)))?
-    {
+    // The same per-account budget as `/verify` (GHSA-xr4h-42j7-f7g9): a
+    // session holder must not get unlimited guesses at the code that turns
+    // 2FA off.
+    reserve_totp_attempt_or_refuse(&state, &auth_service, auth.user_id, "totp_disable").await?;
+
+    // Accepted once, as at `/verify`; the claim also resets the attempts.
+    let accepted = match matching_step(&totp, &payload.code)? {
+        Some(step) => auth_service.claim_totp_step(auth.user_id, step).await?,
+        None => false,
+    };
+    if !accepted {
         return Err(AppError::Authentication("Invalid TOTP code".to_string()));
     }
 
@@ -915,13 +1111,34 @@ pub async fn disable_totp(
     // doesn't change here. To still invalidate other JWT sessions that were
     // issued under the TOTP-required policy, we set the in-memory watermark
     // explicitly via `invalidate_user_tokens_except_caller` below (#1370).
+    //
+    // In the same transaction: forget the last accepted step, so a code of
+    // a secret enrolled later in the same 30 seconds is not refused as a
+    // replay, and reset the password lockout counters, as a successful login
+    // does (the password and the code were both just verified).
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
     sqlx::query!(
         "UPDATE users SET totp_secret = NULL, totp_enabled = false, totp_backup_codes = NULL, totp_verified_at = NULL WHERE id = $1",
         auth.user_id
     )
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query(
+        "UPDATE users SET totp_last_step = NULL, failed_login_attempts = 0, \
+         locked_until = NULL, last_failed_login_at = NULL WHERE id = $1",
+    )
+    .bind(auth.user_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     // Symmetric with `enable_totp`: removing 2FA is a credential change too.
     // Invalidate prior tokens issued under the stricter (TOTP-required)
@@ -1435,8 +1652,9 @@ mod totp_token_invalidation_regression_tests {
             is_service_account: false,
             scopes: None,
             allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
-            // Non-JWT caller (API-token / basic-auth): no `iat` to exempt.
-            iat_ms: None,
+            // Session JWT caller issued now: only tokens older than it are
+            // invalidated. Non-JWT callers are refused by the session gate.
+            iat_ms: Some(Utc::now().timestamp_millis()),
         };
 
         // Token issued one minute before the change (millisecond issued-at,
@@ -1448,12 +1666,10 @@ mod totp_token_invalidation_regression_tests {
             "fresh user must not be pre-invalidated"
         );
 
-        // Simulate a non-JWT auth path (no TokenIat extension) so the handler
-        // falls back to the "invalidate everything" semantic. This pins the
-        // legacy #1146 behaviour for API-token / basic-auth callers.
         let result = enable_totp(
             State(state),
             Extension(auth),
+            Some(Extension(InteractiveSession)),
             Json(TotpCodeRequest { code }),
         )
         .await;
@@ -1534,6 +1750,7 @@ mod totp_token_invalidation_regression_tests {
         let result = enable_totp(
             State(state),
             Extension(auth),
+            Some(Extension(InteractiveSession)),
             Json(TotpCodeRequest { code }),
         )
         .await;
@@ -1607,7 +1824,7 @@ mod totp_token_invalidation_regression_tests {
             is_service_account: false,
             scopes: None,
             allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
-            iat_ms: None,
+            iat_ms: Some(Utc::now().timestamp_millis()),
         };
 
         let pre_change_iat = Utc::now().timestamp_millis() - 60_000;
@@ -1616,11 +1833,11 @@ mod totp_token_invalidation_regression_tests {
         // user_id has never been invalidated before.
         assert!(!is_token_invalidated(user_id, pre_change_iat));
 
-        // Legacy non-JWT path (no TokenIat) — must still invalidate all
-        // sessions for this user, as in #1146.
+        // Sessions issued before the change must be invalidated, as in #1146.
         let result = disable_totp(
             State(state),
             Extension(auth),
+            Some(Extension(InteractiveSession)),
             Json(TotpDisableRequest {
                 password: "real-test-password".to_string(),
                 code,
@@ -1703,6 +1920,7 @@ mod totp_token_invalidation_regression_tests {
         let result = disable_totp(
             State(state),
             Extension(auth),
+            Some(Extension(InteractiveSession)),
             Json(TotpDisableRequest {
                 password: "real-test-password".to_string(),
                 code,
@@ -2030,6 +2248,15 @@ mod totp_audit_tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
 
+    /// An interactive session principal: the TOTP management routes refuse
+    /// anything else.
+    fn session_auth(user_id: uuid::Uuid, username: &str) -> AuthExtension {
+        AuthExtension {
+            iat_ms: Some(Utc::now().timestamp_millis()),
+            ..tdh::make_auth(user_id, username)
+        }
+    }
+
     /// Pick a 6-digit code guaranteed to differ from the live TOTP code so the
     /// verify path takes the failure branch deterministically.
     fn wrong_code(current: &str) -> String {
@@ -2047,13 +2274,21 @@ mod totp_audit_tests {
         };
         let fx = tdh::create_totp_user(&pool, &[]).await;
         let user_id = fx.user.id;
-        let auth = tdh::make_auth(user_id, &fx.user.username);
+        // The fixture enrols the user; enable only runs on a provisioned,
+        // not yet enabled secret.
+        sqlx::query("UPDATE users SET totp_enabled = false WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("provisioned, not enabled");
+        let auth = session_auth(user_id, &fx.user.username);
         let totp = build_totp(fx.secret_bytes.clone(), fx.user.username.clone()).expect("totp");
         let code = totp.generate_current().expect("code");
 
         let res = enable_totp(
             State(fx.state.clone()),
             Extension(auth),
+            Some(Extension(InteractiveSession)),
             Json(TotpCodeRequest { code }),
         )
         .await;
@@ -2088,13 +2323,14 @@ mod totp_audit_tests {
             .execute(&pool)
             .await
             .expect("seed password hash");
-        let auth = tdh::make_auth(user_id, &fx.user.username);
+        let auth = session_auth(user_id, &fx.user.username);
         let totp = build_totp(fx.secret_bytes.clone(), fx.user.username.clone()).expect("totp");
         let code = totp.generate_current().expect("code");
 
         let res = disable_totp(
             State(fx.state.clone()),
             Extension(auth),
+            Some(Extension(InteractiveSession)),
             Json(TotpDisableRequest {
                 password: password.to_string(),
                 code,
@@ -2466,11 +2702,12 @@ mod totp_audit_tests {
             is_service_account: false,
             scopes: None,
             allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
-            iat_ms: None,
+            iat_ms: Some(chrono::Utc::now().timestamp_millis()),
         };
         let res = disable_totp(
             State(state),
             Extension(auth),
+            Some(Extension(InteractiveSession)),
             Json(TotpDisableRequest {
                 password: "real-test-password".to_string(),
                 code,
@@ -2494,5 +2731,1887 @@ mod totp_audit_tests {
             "expected a 409 Conflict, got {err:?}"
         );
         assert_eq!(still_enabled, Some(true), "TOTP must remain enabled");
+    }
+}
+
+/// GHSA-6fww-xrgr-9gpp: the TOTP management routes accept only an interactive
+/// sign-in session, and setup never replaces the secret of an account that
+/// has TOTP enabled. Router-level: every request goes through
+/// `create_router`, so the `/api/v1/auth/totp` mount and its middleware are
+/// the production ones.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod totp_management_credential_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::models::user::User;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use uuid::Uuid;
+
+    const PASSWORD: &str = "Totp!Credential2026";
+
+    struct Rig {
+        pool: sqlx::PgPool,
+        state: SharedState,
+        user_id: Uuid,
+        username: String,
+        storage_dir: std::path::PathBuf,
+        /// The owner's secret, already enabled.
+        original_secret: String,
+    }
+
+    impl Rig {
+        /// A user who already has TOTP enabled with `original_secret`, and a
+        /// known password.
+        async fn new() -> Option<Self> {
+            let pool = tdh::try_pool().await?;
+            let (user_id, username) = tdh::create_user(&pool).await;
+            let secret = Secret::generate_secret().to_encoded().to_string();
+            let pwd_hash = bcrypt::hash(PASSWORD, 4).expect("bcrypt hash");
+            sqlx::query(
+                "UPDATE users SET totp_secret = $2, totp_enabled = true, password_hash = $3, \
+                 totp_backup_codes = '[]', totp_verified_at = NOW() - INTERVAL '1 hour' \
+                 WHERE id = $1",
+            )
+            .bind(user_id)
+            .bind(&secret)
+            .bind(&pwd_hash)
+            .execute(&pool)
+            .await
+            .expect("enable TOTP for the owner");
+            let storage_dir = std::env::temp_dir().join(format!("totp-cred-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&storage_dir).expect("storage dir");
+            let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+            Some(Self {
+                pool,
+                state,
+                user_id,
+                username,
+                storage_dir,
+                original_secret: secret,
+            })
+        }
+
+        /// The same user with TOTP off and no secret.
+        async fn without_totp() -> Option<Self> {
+            let rig = Self::new().await?;
+            sqlx::query(
+                "UPDATE users SET totp_secret = NULL, totp_enabled = false, \
+                 totp_backup_codes = NULL, totp_verified_at = NULL WHERE id = $1",
+            )
+            .bind(rig.user_id)
+            .execute(&rig.pool)
+            .await
+            .expect("reset totp");
+            Some(rig)
+        }
+
+        fn auth_service(&self) -> AuthService {
+            AuthService::new(self.pool.clone(), Arc::new(self.state.config.clone()))
+        }
+
+        async fn user(&self) -> User {
+            sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+                .bind(self.user_id)
+                .fetch_one(&self.pool)
+                .await
+                .expect("load user")
+        }
+
+        /// An interactive JWT session for the user, minted now, as the login,
+        /// TOTP and SSO paths mint it.
+        async fn session(&self) -> String {
+            self.auth_service()
+                .generate_session_tokens(&self.user().await)
+                .expect("jwt")
+                .access_token
+        }
+
+        /// Assert `jwt` carries no scope ceiling and no session claim, so a
+        /// refusal of it is the session check and not the scope check.
+        fn assert_unscoped_exchange(&self, jwt: &str) {
+            let claims = self
+                .auth_service()
+                .validate_access_token(jwt)
+                .expect("exchanged jwt validates");
+            assert_eq!(claims.scopes, None, "exchange minted an unscoped jwt");
+            assert!(!claims.session, "an exchange must not mint a session");
+        }
+
+        /// Send `req` through the production router.
+        async fn send(&self, req: Request<Body>) -> (StatusCode, Vec<u8>) {
+            let (status, bytes) =
+                tdh::send(crate::api::routes::create_router(self.state.clone()), req).await;
+            (status, bytes.to_vec())
+        }
+
+        fn basic(&self, secret: &str) -> String {
+            use base64::Engine as _;
+            let enc = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{secret}", self.username));
+            format!("Basic {enc}")
+        }
+
+        /// `GET /v2/token` with `authorization`; returns the minted bearer.
+        async fn oci_token(&self, authorization: &str) -> String {
+            let req = Request::builder()
+                .uri("/v2/token?service=artifact-keeper")
+                .header("authorization", authorization)
+                .body(Body::empty())
+                .expect("request");
+            let (status, body) = self.send(req).await;
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            assert_eq!(status, StatusCode::OK, "{json}");
+            json["token"].as_str().expect("token").to_string()
+        }
+
+        /// `POST /v2/token` with a form body; returns the JSON response.
+        async fn oci_token_form(&self, form: &str) -> serde_json::Value {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v2/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form.to_string()))
+                .expect("request");
+            let (status, body) = self.send(req).await;
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            assert_eq!(status, StatusCode::OK, "{json}");
+            json
+        }
+
+        /// A JWT carrying a scope ceiling, as one exchanged from an API token.
+        async fn scoped_jwt(&self, scopes: &[&str]) -> String {
+            self.auth_service()
+                .generate_tokens_with_scope(
+                    &self.user().await,
+                    Some(scopes.iter().map(|s| s.to_string()).collect()),
+                    None,
+                )
+                .expect("scoped jwt")
+                .access_token
+        }
+
+        /// An API token for the user carrying only `scopes`.
+        async fn api_token(&self, scopes: &[&str]) -> String {
+            let (token, _) = self
+                .auth_service()
+                .generate_api_token(
+                    self.user_id,
+                    "totp-credential-test",
+                    scopes.iter().map(|s| s.to_string()).collect(),
+                    Some(1),
+                )
+                .await
+                .expect("mint api token");
+            token
+        }
+
+        async fn post(
+            &self,
+            bearer: &str,
+            uri: &str,
+            body: serde_json::Value,
+        ) -> (StatusCode, serde_json::Value) {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("authorization", format!("Bearer {bearer}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .expect("request");
+            let (status, bytes) =
+                tdh::send(crate::api::routes::create_router(self.state.clone()), req).await;
+            let json = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| serde_json::json!(String::from_utf8_lossy(&bytes)));
+            (status, json)
+        }
+
+        async fn setup(&self, bearer: &str) -> (StatusCode, serde_json::Value) {
+            self.post(bearer, "/api/v1/auth/totp/setup", serde_json::json!({}))
+                .await
+        }
+
+        async fn enable(&self, bearer: &str, secret: &str) -> (StatusCode, serde_json::Value) {
+            let code = self.code(secret);
+            self.post(
+                bearer,
+                "/api/v1/auth/totp/enable",
+                serde_json::json!({ "code": code }),
+            )
+            .await
+        }
+
+        async fn disable(&self, bearer: &str) -> StatusCode {
+            let code = self.code(&self.original_secret);
+            self.post(
+                bearer,
+                "/api/v1/auth/totp/disable",
+                serde_json::json!({ "password": PASSWORD, "code": code }),
+            )
+            .await
+            .0
+        }
+
+        fn code(&self, secret: &str) -> String {
+            build_totp(
+                decode_secret(secret).expect("decode secret"),
+                self.username.clone(),
+            )
+            .expect("totp")
+            .generate_current()
+            .expect("code")
+        }
+
+        /// `(totp_secret, totp_enabled, totp_backup_codes)` as stored.
+        async fn stored(&self) -> (Option<String>, bool, Option<String>) {
+            sqlx::query_as(
+                "SELECT totp_secret, totp_enabled, totp_backup_codes FROM users WHERE id = $1",
+            )
+            .bind(self.user_id)
+            .fetch_one(&self.pool)
+            .await
+            .expect("read totp columns")
+        }
+
+        /// Run `/setup` on the enabled account, then `/enable` with a code from
+        /// whatever secret `/setup` returned. Returns the problems found.
+        async fn try_replace_secret(&self, label: &str, bearer: &str) -> Vec<String> {
+            let mut problems = Vec::new();
+            let (setup_status, setup_body) = self.setup(bearer).await;
+            if setup_status.is_success() {
+                problems.push(format!(
+                    "[{label}] /setup answered {setup_status} for an account with TOTP enabled"
+                ));
+            }
+            let (secret, enabled, _) = self.stored().await;
+            if secret.as_deref() != Some(self.original_secret.as_str()) || !enabled {
+                problems.push(format!("[{label}] /setup changed the enabled secret"));
+            }
+            if let Some(new_secret) = setup_body["secret"].as_str() {
+                let (enable_status, _) = self.enable(bearer, new_secret).await;
+                if enable_status.is_success() {
+                    problems.push(format!(
+                        "[{label}] /enable with a code from the replacement secret answered \
+                         {enable_status}"
+                    ));
+                }
+            }
+            problems
+        }
+
+        async fn cleanup(self) {
+            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+                .bind(self.user_id)
+                .execute(&self.pool)
+                .await;
+            tdh::cleanup_user(&self.pool, self.user_id).await;
+            let _ = std::fs::remove_dir_all(&self.storage_dir);
+        }
+    }
+
+    /// An interactive session on an account with TOTP enabled: `/setup` is
+    /// refused with 409 and the enabled secret stays in place.
+    #[tokio::test]
+    async fn setup_does_not_replace_enabled_secret_for_session() {
+        let Some(rig) = Rig::new().await else {
+            return;
+        };
+        let jwt = rig.session().await;
+        let (status, _) = rig.setup(&jwt).await;
+        let problems = rig.try_replace_secret("session", &jwt).await;
+        rig.cleanup().await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// A `read:artifacts` API token on an account with TOTP enabled: refused on
+    /// `/setup` and `/enable`, secret unchanged.
+    #[tokio::test]
+    async fn setup_and_enable_refuse_read_only_api_token() {
+        let Some(rig) = Rig::new().await else {
+            return;
+        };
+        let token = rig.api_token(&["read:artifacts"]).await;
+        let (status, _) = rig.setup(&token).await;
+        let (enable_status, _) = rig.enable(&token, &rig.original_secret).await;
+        let problems = rig.try_replace_secret("read-only-api-token", &token).await;
+        rig.cleanup().await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(enable_status, StatusCode::FORBIDDEN);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// A `read:artifacts` API token on an account without TOTP: refused, and
+    /// no secret is stored.
+    #[tokio::test]
+    async fn setup_refuses_read_only_api_token_without_totp() {
+        let Some(rig) = Rig::without_totp().await else {
+            return;
+        };
+        let token = rig.api_token(&["read:artifacts"]).await;
+        let (status, body) = rig.setup(&token).await;
+        let (secret, enabled, _) = rig.stored().await;
+        rig.cleanup().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(secret, None, "no secret may be provisioned");
+        assert!(!enabled);
+    }
+
+    /// A full-scope API token is refused too: the gate is on the kind of
+    /// credential, not on its scopes.
+    #[tokio::test]
+    async fn setup_refuses_full_scope_api_token() {
+        let Some(rig) = Rig::without_totp().await else {
+            return;
+        };
+        let token = rig.api_token(&["*"]).await;
+        let (status, body) = rig.setup(&token).await;
+        rig.cleanup().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    /// A JWT carrying a scope ceiling (exchanged from an API token) is not an
+    /// interactive session.
+    #[tokio::test]
+    async fn setup_refuses_scoped_jwt() {
+        let Some(rig) = Rig::without_totp().await else {
+            return;
+        };
+        let jwt = rig.scoped_jwt(&["*"]).await;
+        let (status, body) = rig.setup(&jwt).await;
+        let (secret, _, _) = rig.stored().await;
+        rig.cleanup().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(secret, None);
+    }
+
+    /// The normal flow still works for a session: setup and enable once, then
+    /// a second setup or enable is refused and changes nothing.
+    #[tokio::test]
+    async fn session_enrols_once_then_setup_and_enable_conflict() {
+        let Some(rig) = Rig::without_totp().await else {
+            return;
+        };
+        let jwt = rig.session().await;
+        let (setup_status, setup_body) = rig.setup(&jwt).await;
+        let secret = setup_body["secret"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let (enable_status, enable_body) = rig.enable(&jwt, &secret).await;
+        let after_enable = rig.stored().await;
+
+        let (second_setup, _) = rig.setup(&jwt).await;
+        let (second_enable, _) = rig.enable(&jwt, &secret).await;
+        let after_retry = rig.stored().await;
+        rig.cleanup().await;
+
+        assert_eq!(setup_status, StatusCode::OK, "{setup_body}");
+        assert_eq!(enable_status, StatusCode::OK, "{enable_body}");
+        assert_eq!(
+            enable_body["backup_codes"].as_array().map(Vec::len),
+            Some(10)
+        );
+        assert_eq!(after_enable.0.as_deref(), Some(secret.as_str()));
+        assert!(after_enable.1);
+        assert_eq!(second_setup, StatusCode::CONFLICT);
+        assert_eq!(second_enable, StatusCode::CONFLICT);
+        assert_eq!(after_retry, after_enable, "a refused retry changes nothing");
+    }
+
+    /// `/disable` refuses an API token even with the right password and code;
+    /// a session with the same proof succeeds, after which setup is open again
+    /// (the re-enrolment path).
+    #[tokio::test]
+    async fn disable_requires_session_then_reenrolment_is_possible() {
+        let Some(rig) = Rig::new().await else {
+            return;
+        };
+        let token = rig.api_token(&["*"]).await;
+        let token_status = rig.disable(&token).await;
+        let still_enabled = rig.stored().await.1;
+
+        let jwt = rig.session().await;
+        let session_status = rig.disable(&jwt).await;
+        let (setup_status, _) = rig.setup(&jwt).await;
+        rig.cleanup().await;
+
+        assert_eq!(token_status, StatusCode::FORBIDDEN);
+        assert!(still_enabled, "a refused disable must leave TOTP enabled");
+        assert_eq!(session_status, StatusCode::OK);
+        assert_eq!(setup_status, StatusCode::OK);
+    }
+
+    /// A password login at `POST /auth/login` is an interactive session.
+    #[tokio::test]
+    async fn login_session_may_set_up_totp() {
+        let Some(rig) = Rig::without_totp().await else {
+            return;
+        };
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/login")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "username": rig.username, "password": PASSWORD }).to_string(),
+            ))
+            .expect("request");
+        let (login_status, body) = rig.send(req).await;
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let jwt = json["access_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let (status, setup_body) = rig.setup(&jwt).await;
+        rig.cleanup().await;
+        assert_eq!(login_status, StatusCode::OK, "{json}");
+        assert_eq!(status, StatusCode::OK, "{setup_body}");
+    }
+
+    /// Refreshing a session keeps it a session; the refreshed access token may
+    /// still manage TOTP.
+    #[tokio::test]
+    async fn refreshed_session_stays_a_session() {
+        let Some(rig) = Rig::without_totp().await else {
+            return;
+        };
+        let auth_service = rig.auth_service();
+        let pair = auth_service
+            .generate_session_tokens(&rig.user().await)
+            .expect("session pair");
+        auth_service
+            .persist_refresh_jti_from_pair(&pair, rig.user_id)
+            .await
+            .expect("persist jti");
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/refresh")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({ "refresh_token": pair.refresh_token }).to_string(),
+            ))
+            .expect("request");
+        let (refresh_status, body) = rig.send(req).await;
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        let jwt = json["access_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let (status, setup_body) = rig.setup(&jwt).await;
+        rig.cleanup().await;
+        assert_eq!(refresh_status, StatusCode::OK, "{json}");
+        assert_eq!(status, StatusCode::OK, "{setup_body}");
+    }
+
+    /// JWTs from `GET /conan/{repo}/v2/users/authenticate` are not sessions:
+    /// neither the one exchanged from an all-scopes API token nor the
+    /// unscoped one exchanged from the password.
+    #[tokio::test]
+    async fn conan_exchanged_jwts_are_refused() {
+        let Some(rig) = Rig::without_totp().await else {
+            return;
+        };
+        let (repo_id, repo_key, repo_dir) = tdh::create_repo(&rig.pool, "local", "conan").await;
+        tdh::grant_repo_access(&rig.pool, repo_id, rig.user_id).await;
+        let all_scopes = rig
+            .api_token(&[
+                "read:artifacts",
+                "write:artifacts",
+                "delete:artifacts",
+                "admin",
+            ])
+            .await;
+        let mut statuses = Vec::new();
+        for (label, secret) in [("api-token", all_scopes.as_str()), ("password", PASSWORD)] {
+            let req = Request::builder()
+                .uri(format!("/conan/{repo_key}/v2/users/authenticate"))
+                .header("authorization", rig.basic(secret))
+                .body(Body::empty())
+                .expect("request");
+            let (status, body) = rig.send(req).await;
+            assert_eq!(status, StatusCode::OK, "[{label}] authenticate");
+            let jwt = String::from_utf8(body).expect("jwt body");
+            if label == "password" {
+                rig.assert_unscoped_exchange(&jwt);
+            }
+            let (setup, _) = rig.setup(&jwt).await;
+            let (enable, _) = rig.enable(&jwt, &rig.original_secret).await;
+            statuses.push((label, setup, enable));
+        }
+        let (secret, _, _) = rig.stored().await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&rig.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        rig.cleanup().await;
+        for (label, setup, enable) in statuses {
+            assert_eq!(setup, StatusCode::FORBIDDEN, "[{label}] setup");
+            assert_eq!(enable, StatusCode::FORBIDDEN, "[{label}] enable");
+        }
+        assert_eq!(secret, None, "no secret may be provisioned");
+    }
+
+    /// JWTs from `/v2/token` are not sessions: the Bearer swap of a real
+    /// session, the password grant, and the offline refresh grant.
+    #[tokio::test]
+    async fn oci_token_exchanges_are_refused() {
+        let Some(rig) = Rig::without_totp().await else {
+            return;
+        };
+        let session = rig.session().await;
+        let swapped = rig.oci_token(&format!("Bearer {session}")).await;
+        let password = rig.oci_token(&rig.basic(PASSWORD)).await;
+        let offline = rig
+            .oci_token_form(&format!(
+                "grant_type=password&service=artifact-keeper&access_type=offline&username={}&password={}",
+                rig.username, PASSWORD
+            ))
+            .await;
+        let refresh = offline["refresh_token"].as_str().expect("refresh token");
+        let refreshed = rig
+            .oci_token_form(&format!(
+                "grant_type=refresh_token&service=artifact-keeper&refresh_token={refresh}"
+            ))
+            .await;
+        let refreshed = refreshed["token"].as_str().expect("token").to_string();
+
+        let mut statuses = Vec::new();
+        for (label, jwt) in [
+            ("bearer-swap", &swapped),
+            ("password-grant", &password),
+            ("refresh-grant", &refreshed),
+        ] {
+            rig.assert_unscoped_exchange(jwt);
+            statuses.push((label, rig.setup(jwt).await.0));
+        }
+        rig.cleanup().await;
+        for (label, status) in statuses {
+            assert_eq!(status, StatusCode::FORBIDDEN, "[{label}]");
+        }
+    }
+
+    /// The shape a CI OIDC exchange mints for an unrestricted provider
+    /// (`generate_tokens_with_scope_ttl`, no scopes) is not a session.
+    #[tokio::test]
+    async fn ci_exchange_shaped_jwt_is_refused() {
+        let Some(rig) = Rig::without_totp().await else {
+            return;
+        };
+        let jwt = rig
+            .auth_service()
+            .generate_tokens_with_scope_ttl(
+                &rig.user().await,
+                None,
+                None,
+                chrono::Duration::minutes(5),
+            )
+            .expect("ci-shaped jwt")
+            .access_token;
+        rig.assert_unscoped_exchange(&jwt);
+        let (status, body) = rig.setup(&jwt).await;
+        rig.cleanup().await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    #[test]
+    fn require_interactive_session_needs_shape_and_marker() {
+        let session = AuthExtension {
+            iat_ms: Some(1),
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
+            ..Default::default()
+        };
+        assert!(session
+            .require_interactive_session(true, "TOTP setup")
+            .is_ok());
+        let unmarked = session
+            .require_interactive_session(false, "TOTP setup")
+            .expect_err("a session-shaped JWT without the claim is refused");
+        assert!(
+            matches!(unmarked, AppError::Authorization(_)),
+            "{unmarked:?}"
+        );
+        let token = AuthExtension {
+            is_api_token: true,
+            ..session
+        };
+        let err = token
+            .require_interactive_session(true, "TOTP setup")
+            .expect_err("API token refused");
+        assert!(matches!(err, AppError::Authorization(_)), "{err:?}");
+    }
+}
+
+/// GHSA-xr4h-42j7-f7g9: "No per-account bound on TOTP guesses". Each
+/// correct password login hands out a fresh single-use pending token, so the
+/// TOTP guess rate is the password-login rate, and that is bounded only per
+/// (username, client IP) plus a global backstop. Router-level: one
+/// `create_router` instance serves every request, so the production limiters
+/// keep their state across the run, and each request carries a
+/// `ConnectInfo` peer the way `main.rs` serves (`connect_info_make_service`),
+/// with no trusted proxies configured (the default).
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod totp_guess_budget_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use uuid::Uuid;
+
+    const PASSWORD: &str = "Totp-Budget-Pa55-Word!";
+    /// A sane per-account cap on TOTP guesses in one window.
+    const SANE_CAP: usize = 10;
+    /// Guesses the test makes, three times the cap.
+    const ATTEMPTS: usize = 30;
+
+    fn from_peer(method: &str, uri: &str, body: serde_json::Value, peer: &str) -> Request<Body> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("request");
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            peer.parse::<std::net::SocketAddr>().expect("peer addr"),
+        ));
+        req
+    }
+
+    async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let (status, bytes) = tdh::send(app.clone(), req).await;
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::json!(String::from_utf8_lossy(&bytes)));
+        (status, json)
+    }
+
+    /// A 6-digit code that is not valid at any step from 3 minutes ago to 3
+    /// minutes ahead, so it cannot match by luck while the loop runs.
+    fn wrong_code(totp: &TOTP) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let valid: Vec<String> = (0..=12u64)
+            .map(|i| totp.generate(now - 180 + i * 30))
+            .collect();
+        (0..10u32)
+            .map(|d| d.to_string().repeat(6))
+            .find(|c| !valid.contains(c))
+            .expect("some repeated-digit code is invalid")
+    }
+
+    #[tokio::test]
+    async fn totp_guesses_are_bounded_per_account_across_client_ips() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _policy = tdh::totp_policy_serial_lock().await;
+        let (id, username, totp) = seed_totp_user(&pool).await;
+        let dir = std::env::temp_dir().join(format!("totp-budget-{id}"));
+        std::fs::create_dir_all(&dir).expect("storage dir");
+        let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+        eprintln!(
+            "config: rate_limit_enabled={} login per (username, IP)={} / {}s, login global \
+             backstop={} / {}s, auth limiter (/auth/totp/verify) per IP={} / {}s, \
+             account_lockout_threshold={}, trusted proxy CIDRs={:?}",
+            state.config.rate_limit_enabled,
+            state.config.rate_limit_login_per_window,
+            state.config.rate_limit_login_window_secs,
+            state.config.rate_limit_login_global_per_window,
+            state.config.rate_limit_window_secs,
+            state.config.rate_limit_auth_per_window,
+            state.config.rate_limit_window_secs,
+            state.config.account_lockout_threshold,
+            state.config.rate_limit_trusted_proxy_cidrs,
+        );
+        // ONE router for the whole test, so the limiters keep their state.
+        let app = crate::api::routes::create_router(state.clone());
+        let login_body = serde_json::json!({"username": username, "password": PASSWORD});
+
+        // Control: the per-(username, IP) login limiter is live. From one
+        // address, the 11th correct-password login is refused.
+        let control_peer = "198.51.100.7:40000";
+        let mut control = Vec::new();
+        for _ in 0..(state.config.rate_limit_login_per_window as usize + 1) {
+            let (s, _) = call(
+                &app,
+                from_peer(
+                    "POST",
+                    "/api/v1/auth/login",
+                    login_body.clone(),
+                    control_peer,
+                ),
+            )
+            .await;
+            control.push(s.as_u16());
+        }
+        eprintln!("[control] 11 logins from {control_peer}: statuses {control:?}");
+
+        // The finding: one wrong TOTP guess per fresh password login, each
+        // from a different address in one IPv6 /64.
+        let mut evaluated = 0usize;
+        let mut refused = Vec::new();
+        for i in 0..ATTEMPTS {
+            let peer = format!("[2001:db8:a0d1:7::{:x}]:40000", i + 1);
+            let (ls, lb) = call(
+                &app,
+                from_peer("POST", "/api/v1/auth/login", login_body.clone(), &peer),
+            )
+            .await;
+            let Some(pending) = lb["totp_token"].as_str().filter(|t| !t.is_empty()) else {
+                refused.push(format!("#{i} login from {peer} -> {ls} {lb}"));
+                continue;
+            };
+            let code = wrong_code(&totp);
+            let (vs, vb) = call(
+                &app,
+                from_peer(
+                    "POST",
+                    "/api/v1/auth/totp/verify",
+                    serde_json::json!({"totp_token": pending, "code": code}),
+                    &peer,
+                ),
+            )
+            .await;
+            if i < 3 || i + 1 == ATTEMPTS {
+                eprintln!(
+                    "[guess #{}] {peer}: login -> {ls} totp_required={} ; verify code {code} \
+                     -> {vs} {vb}",
+                    i + 1,
+                    lb["totp_required"]
+                );
+            }
+            if vs == StatusCode::UNAUTHORIZED && vb.to_string().contains("Invalid TOTP code") {
+                evaluated += 1;
+            } else {
+                refused.push(format!("#{i} verify from {peer} -> {vs} {vb}"));
+            }
+        }
+
+        // After all of that, does the right code still work from a new address?
+        let peer = "[2001:db8:a0d1:7::ffff]:40000";
+        let (_, lb) = call(
+            &app,
+            from_peer("POST", "/api/v1/auth/login", login_body.clone(), peer),
+        )
+        .await;
+        let mut final_status = None;
+        let mut final_body = serde_json::Value::Null;
+        if let Some(pending) = lb["totp_token"].as_str().filter(|t| !t.is_empty()) {
+            let (vs, vb) = call(
+                &app,
+                from_peer(
+                    "POST",
+                    "/api/v1/auth/totp/verify",
+                    serde_json::json!({"totp_token": pending, "code": totp.generate_current().unwrap()}),
+                    peer,
+                ),
+            )
+            .await;
+            eprintln!(
+                "[after {ATTEMPTS} wrong guesses] correct code from {peer} -> {vs}, \
+                 access_token issued: {}",
+                vb["access_token"].as_str().is_some_and(|t| !t.is_empty())
+            );
+            final_status = Some(vs);
+            final_body = vb;
+        } else {
+            eprintln!("[after {ATTEMPTS} wrong guesses] login from {peer} refused: {lb}");
+        }
+        let (failed_attempts, locked_until): (i32, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as("SELECT failed_login_attempts, locked_until FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("read lockout columns");
+        eprintln!(
+            "users row after the run: failed_login_attempts={failed_attempts}, \
+             locked_until={locked_until:?}"
+        );
+        eprintln!(
+            "wrong TOTP codes evaluated: {evaluated} of {ATTEMPTS}; refused attempts: {refused:?}"
+        );
+        let (totp_failed, totp_locked_until): (i32, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as(
+                "SELECT totp_failed_attempts, totp_locked_until FROM users WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("read TOTP budget columns");
+        eprintln!(
+            "second-factor budget after the run: totp_failed_attempts={totp_failed}, \
+             totp_locked_until={totp_locked_until:?}"
+        );
+        tdh::cleanup_user(&pool, id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            control.last().copied(),
+            Some(429),
+            "control: the per-(username, IP) login limiter must refuse the 11th login from \
+             one address: {control:?}"
+        );
+        assert!(
+            evaluated <= SANE_CAP,
+            "one account must not get more than {SANE_CAP} TOTP guesses per window; {evaluated} \
+             wrong codes were each checked after a fresh password login from {ATTEMPTS} client \
+             IPs, none throttled; failed TOTP codes counted on the user: \
+             failed_login_attempts={failed_attempts}, locked_until={locked_until:?}; the correct \
+             code afterwards -> {final_status:?}"
+        );
+        // The fix: exactly the account's budget was checked, the rest were
+        // refused unchecked, and the lock holds against the right code too.
+        let budget = crate::services::auth_service::totp_failure_threshold(
+            state.config.account_lockout_threshold,
+        ) as usize;
+        assert_eq!(evaluated, budget, "refused: {refused:?}");
+        assert!(
+            refused.iter().all(|r| r.contains(TOTP_LOCKED_MESSAGE)),
+            "every guess past the budget is refused as locked: {refused:?}"
+        );
+        assert_eq!(
+            (final_status, final_body["message"].as_str()),
+            (Some(StatusCode::UNAUTHORIZED), Some(TOTP_LOCKED_MESSAGE)),
+            "the correct code must not get through a locked second factor"
+        );
+        assert!(
+            totp_locked_until.is_some_and(|t| t > chrono::Utc::now()),
+            "the lock is recorded on the user: {totp_failed} {totp_locked_until:?}"
+        );
+        assert_eq!(
+            totp_failed as usize, budget,
+            "refused attempts are not counted"
+        );
+    }
+
+    /// The SSO sub-claim: `/api/v1/auth/sso` (bar the LDAP password route) is
+    /// nested with no rate limiter, unlike `/auth/refresh` and
+    /// `/auth/totp/verify`, which share the per-IP auth limiter (120 per
+    /// 60 s). `/auth/sso/exchange` is the step that hands an SSO user's TOTP
+    /// pending token to the client.
+    #[tokio::test]
+    async fn sso_routes_are_rate_limited_like_other_public_auth_routes() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("sso-rl-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("storage dir");
+        let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+        let app = crate::api::routes::create_router(state.clone());
+        let n = state.config.rate_limit_auth_per_window as usize + 10;
+
+        let tally = |label: &str, counts: &std::collections::BTreeMap<u16, usize>| {
+            eprintln!("{label}: {n} requests from one address -> status counts {counts:?}");
+            counts.get(&429).copied().unwrap_or(0)
+        };
+        let run = |method: &'static str, uri: &'static str, peer: &'static str| {
+            let app = app.clone();
+            async move {
+                let mut counts = std::collections::BTreeMap::new();
+                for _ in 0..n {
+                    let (s, _) = call(
+                        &app,
+                        from_peer(
+                            method,
+                            uri,
+                            serde_json::json!({"code": "x", "refresh_token": "x"}),
+                            peer,
+                        ),
+                    )
+                    .await;
+                    *counts.entry(s.as_u16()).or_insert(0usize) += 1;
+                }
+                counts
+            }
+        };
+        let control = run("POST", "/api/v1/auth/refresh", "198.51.100.21:40000").await;
+        let exchange = run("POST", "/api/v1/auth/sso/exchange", "198.51.100.22:40000").await;
+        let callback = run(
+            "GET",
+            "/api/v1/auth/sso/oidc/callback?code=x&state=x",
+            "198.51.100.23:40000",
+        )
+        .await;
+        let control_429 = tally("[control] POST /api/v1/auth/refresh", &control);
+        let exchange_429 = tally("POST /api/v1/auth/sso/exchange", &exchange);
+        let callback_429 = tally("GET /api/v1/auth/sso/oidc/callback", &callback);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            control_429 > 0,
+            "control: /auth/refresh must hit the per-IP auth limiter: {control:?}"
+        );
+        assert!(
+            exchange_429 > 0 && callback_429 > 0,
+            "/api/v1/auth/sso routes must be rate limited like /auth/refresh: {n} requests from \
+             one address got 429 {exchange_429} times on /sso/exchange ({exchange:?}) and \
+             {callback_429} times on /sso/oidc/callback ({callback:?})"
+        );
+    }
+
+    /// A TOTP-enrolled user with a password, for the tests below.
+    async fn seed_totp_user(pool: &sqlx::PgPool) -> (Uuid, String, TOTP) {
+        let id = Uuid::new_v4();
+        let username = format!("totp-budget-{}", id.simple());
+        let secret = Secret::generate_secret().to_encoded().to_string();
+        let hash = AuthService::hash_password(PASSWORD).await.expect("hash");
+        sqlx::query(
+            "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, \
+             is_active, must_change_password, totp_enabled, totp_secret, totp_backup_codes, \
+             totp_verified_at) \
+             VALUES ($1, $2, $3, $4, 'local', false, true, false, true, $5, '[]', NOW())",
+        )
+        .bind(id)
+        .bind(&username)
+        .bind(format!("{username}@test.local"))
+        .bind(&hash)
+        .bind(&secret)
+        .execute(pool)
+        .await
+        .expect("seed TOTP-enrolled user");
+        let totp = build_totp(decode_secret(&secret).unwrap(), username.clone()).unwrap();
+        (id, username, totp)
+    }
+
+    /// A router and a pending token minter for `pool`.
+    fn rig(
+        pool: &sqlx::PgPool,
+        tag: &str,
+    ) -> (axum::Router, AuthService, SharedState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("totp-budget-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("storage dir");
+        let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+        let svc = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+        (
+            crate::api::routes::create_router(state.clone()),
+            svc,
+            state,
+            dir,
+        )
+    }
+
+    async fn user_by_id(pool: &sqlx::PgPool, id: Uuid) -> crate::models::user::User {
+        sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("user row")
+    }
+
+    async fn verify(
+        app: &axum::Router,
+        svc: &AuthService,
+        pool: &sqlx::PgPool,
+        id: Uuid,
+        code: &str,
+        peer: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let pending = svc
+            .generate_totp_pending_token(&user_by_id(pool, id).await)
+            .expect("pending token");
+        call(
+            app,
+            from_peer(
+                "POST",
+                "/api/v1/auth/totp/verify",
+                serde_json::json!({"totp_token": pending, "code": code}),
+                peer,
+            ),
+        )
+        .await
+    }
+
+    async fn budget_row(
+        pool: &sqlx::PgPool,
+        id: Uuid,
+    ) -> (i32, Option<chrono::DateTime<chrono::Utc>>) {
+        sqlx::query_as("SELECT totp_failed_attempts, totp_locked_until FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("read TOTP budget columns")
+    }
+
+    /// Wrong codes short of the budget, then the right one: the login
+    /// succeeds and the count starts again, so a user who mistypes now and
+    /// then is never locked out.
+    #[tokio::test]
+    async fn a_correct_code_gives_the_account_its_attempts_back() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (id, _, totp) = seed_totp_user(&pool).await;
+        let (app, svc, state, dir) = rig(&pool, "reset");
+        let budget = svc.totp_failure_threshold();
+        let mut log = Vec::new();
+        for round in 0..2 {
+            for _ in 1..budget {
+                let (s, b) =
+                    verify(&app, &svc, &pool, id, &wrong_code(&totp), "198.51.100.31:1").await;
+                log.push(format!("round {round} wrong -> {s} {}", b["message"]));
+            }
+            // Each round uses a code from a later step: an accepted code is
+            // not accepted again (T-151).
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let right = totp.generate(now + 30 * round);
+            let (s, b) = verify(&app, &svc, &pool, id, &right, "198.51.100.31:1").await;
+            log.push(format!(
+                "round {round} right -> {s} access_token={}",
+                b["access_token"].is_string()
+            ));
+            assert_eq!(s, StatusCode::OK, "{log:?}");
+            assert_eq!(budget_row(&pool, id).await, (0, None), "{log:?}");
+        }
+        eprintln!(
+            "budget {budget}, lockout threshold {}: {log:?}",
+            state.config.account_lockout_threshold
+        );
+        tdh::cleanup_user(&pool, id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A lock in force refuses the right code without checking it; once it
+    /// has run out the count starts from one, not from the old total.
+    #[tokio::test]
+    async fn a_lock_holds_until_it_runs_out_then_the_count_starts_again() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (id, _, totp) = seed_totp_user(&pool).await;
+        let (app, svc, _state, dir) = rig(&pool, "expiry");
+        let budget = svc.totp_failure_threshold();
+        sqlx::query(
+            "UPDATE users SET totp_failed_attempts = $2, \
+             totp_locked_until = NOW() + INTERVAL '10 minutes' WHERE id = $1",
+        )
+        .bind(id)
+        .bind(budget)
+        .execute(&pool)
+        .await
+        .expect("lock");
+        let right = totp.generate_current().unwrap();
+        let (locked_s, locked_b) = verify(&app, &svc, &pool, id, &right, "198.51.100.32:1").await;
+        let after_locked = budget_row(&pool, id).await;
+
+        sqlx::query(
+            "UPDATE users SET totp_locked_until = NOW() - INTERVAL '1 minute' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("expire the lock");
+        let (wrong_s, wrong_b) =
+            verify(&app, &svc, &pool, id, &wrong_code(&totp), "198.51.100.32:1").await;
+        let after_expiry = budget_row(&pool, id).await;
+        eprintln!(
+            "locked: right code -> {locked_s} {locked_b}, row {after_locked:?}; expired: wrong \
+             code -> {wrong_s} {wrong_b}, row {after_expiry:?}"
+        );
+        tdh::cleanup_user(&pool, id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(locked_s, StatusCode::UNAUTHORIZED);
+        assert_eq!(locked_b["message"].as_str(), Some(TOTP_LOCKED_MESSAGE));
+        assert_eq!(
+            after_locked.0, budget,
+            "a refused attempt is not counted again"
+        );
+        assert_eq!(wrong_s, StatusCode::UNAUTHORIZED);
+        assert_eq!(wrong_b["message"].as_str(), Some("Invalid TOTP code"));
+        assert_eq!(after_expiry.0, 1, "an expired lock restarts the count");
+        if budget > 1 {
+            assert_eq!(
+                after_expiry.1, None,
+                "one wrong code after expiry does not relock"
+            );
+        }
+    }
+
+    /// A user row restored from a backup taken before the budget columns
+    /// existed has a NULL count (restore goes through `jsonb_populate_record`,
+    /// which supplies NULL for a missing key). It counts as 0, and a success
+    /// resets it to 0.
+    #[tokio::test]
+    async fn a_null_count_from_an_older_backup_counts_as_zero() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (id, _, totp) = seed_totp_user(&pool).await;
+        let (app, svc, _state, dir) = rig(&pool, "null");
+        sqlx::query("UPDATE users SET totp_failed_attempts = NULL WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("null the count");
+        let (wrong_s, wrong_b) =
+            verify(&app, &svc, &pool, id, &wrong_code(&totp), "198.51.100.33:1").await;
+        let after_wrong = budget_row(&pool, id).await;
+        sqlx::query("UPDATE users SET totp_failed_attempts = NULL WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("null the count again");
+        let right = totp.generate_current().unwrap();
+        let (right_s, _) = verify(&app, &svc, &pool, id, &right, "198.51.100.33:1").await;
+        let after_right: (Option<i32>, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+            "SELECT totp_failed_attempts, totp_locked_until FROM users WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("row");
+        eprintln!(
+            "NULL count: wrong code -> {wrong_s} {wrong_b}, row {after_wrong:?}; right code -> \
+             {right_s}, row {after_right:?}"
+        );
+        tdh::cleanup_user(&pool, id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(wrong_b["message"].as_str(), Some("Invalid TOTP code"));
+        assert_eq!(after_wrong, (1, None));
+        assert_eq!(right_s, StatusCode::OK);
+        assert_eq!(
+            after_right,
+            (Some(0), None),
+            "the right code's own attempt was counted, then the success cleared it"
+        );
+    }
+
+    /// Many pending tokens verified at once (one per fresh password login)
+    /// get no more than the budget between them: the attempt is counted
+    /// before the code is checked, in one statement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_verifies_never_exceed_the_budget() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (id, _, totp) = seed_totp_user(&pool).await;
+        let (app, svc, _state, dir) = rig(&pool, "parallel");
+        let budget = svc.totp_failure_threshold() as usize;
+        let user = user_by_id(&pool, id).await;
+        let code = wrong_code(&totp);
+        let mut handles = Vec::new();
+        for i in 0..(budget * 4) {
+            let pending = svc.generate_totp_pending_token(&user).expect("pending");
+            let app = app.clone();
+            let code = code.clone();
+            handles.push(tokio::spawn(async move {
+                call(
+                    &app,
+                    from_peer(
+                        "POST",
+                        "/api/v1/auth/totp/verify",
+                        serde_json::json!({"totp_token": pending, "code": code}),
+                        &format!("[2001:db8:a0d1:9::{:x}]:40000", i + 1),
+                    ),
+                )
+                .await
+            }));
+        }
+        let mut messages = std::collections::BTreeMap::new();
+        for h in handles {
+            let (s, b) = h.await.expect("join");
+            *messages
+                .entry(format!("{s} {}", b["message"].as_str().unwrap_or("")))
+                .or_insert(0usize) += 1;
+        }
+        let row = budget_row(&pool, id).await;
+        eprintln!(
+            "{} parallel wrong codes: {messages:?}; row {row:?}",
+            budget * 4
+        );
+        tdh::cleanup_user(&pool, id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            messages.get("401 Unauthorized Invalid TOTP code").copied(),
+            Some(budget),
+            "exactly the budget is checked: {messages:?}"
+        );
+        assert_eq!(
+            messages
+                .get(&format!("401 Unauthorized {TOTP_LOCKED_MESSAGE}"))
+                .copied(),
+            Some(budget * 3),
+            "the rest are refused unchecked: {messages:?}"
+        );
+    }
+
+    /// `/disable` checks the same code against the same secret, so it spends
+    /// the same budget: a locked account cannot turn 2FA off, even with the
+    /// right password and code.
+    #[tokio::test]
+    async fn disable_spends_the_same_budget() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        // `/disable` answers 409 before the code while a policy requires TOTP.
+        let _policy = tdh::totp_policy_serial_lock().await;
+        let (id, username, totp) = seed_totp_user(&pool).await;
+        let (_app, svc, state, dir) = rig(&pool, "disable");
+        let budget = svc.totp_failure_threshold();
+        let auth = AuthExtension {
+            user_id: id,
+            username: username.clone(),
+            email: format!("{username}@test.local"),
+            is_admin: false,
+            is_api_token: false,
+            is_service_account: false,
+            scopes: None,
+            allowed_repo_ids: crate::models::access_scope::AccessScope::Admin,
+            iat_ms: Some(chrono::Utc::now().timestamp_millis()),
+        };
+        let disable = |code: String| {
+            disable_totp(
+                State(state.clone()),
+                axum::Extension(auth.clone()),
+                Some(axum::Extension(InteractiveSession)),
+                Json(TotpDisableRequest {
+                    password: PASSWORD.to_string(),
+                    code,
+                }),
+            )
+        };
+        let mut outcomes = Vec::new();
+        for _ in 0..budget {
+            outcomes.push(format!("{:?}", disable(wrong_code(&totp)).await.err()));
+        }
+        let locked = disable(totp.generate_current().unwrap()).await;
+        let row = budget_row(&pool, id).await;
+        let still_enabled: bool =
+            sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("totp_enabled");
+        eprintln!(
+            "wrong codes on /disable: {outcomes:?}; then the right code -> {locked:?}; row {row:?}"
+        );
+        tdh::cleanup_user(&pool, id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            outcomes.iter().all(|o| o.contains("Invalid TOTP code")),
+            "{outcomes:?}"
+        );
+        assert!(
+            matches!(&locked, Err(AppError::Authentication(m)) if m == TOTP_LOCKED_MESSAGE),
+            "{locked:?}"
+        );
+        assert!(still_enabled, "a locked account cannot turn 2FA off");
+        assert_eq!(row.0, budget);
+    }
+
+    /// Review (rv-xr4h-a 1, rv-xr4h-c 1): SSO traffic must not spend the
+    /// `/auth/refresh` budget. The web client treats a 429 on refresh as a
+    /// failed refresh and signs the user out, so a burst of SSO sign-ins
+    /// behind one address would sign everyone else out.
+    #[tokio::test]
+    async fn sso_traffic_does_not_spend_the_refresh_budget() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("sso-own-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("storage dir");
+        let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+        let app = crate::api::routes::create_router(state.clone());
+        let peer = "198.51.100.41:40000";
+        let n = state.config.rate_limit_auth_per_window as usize + 10;
+        let mut sso = std::collections::BTreeMap::new();
+        for _ in 0..n {
+            let (s, _) = call(
+                &app,
+                from_peer(
+                    "POST",
+                    "/api/v1/auth/sso/exchange",
+                    serde_json::json!({"code": "x"}),
+                    peer,
+                ),
+            )
+            .await;
+            *sso.entry(s.as_u16()).or_insert(0usize) += 1;
+        }
+        let (refresh, refresh_body) = call(
+            &app,
+            from_peer(
+                "POST",
+                "/api/v1/auth/refresh",
+                serde_json::json!({"refresh_token": "x"}),
+                peer,
+            ),
+        )
+        .await;
+        eprintln!(
+            "{n} SSO exchanges from {peer} -> {sso:?}; then /auth/refresh from the same \
+             address -> {refresh} {refresh_body}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            sso.get(&429).copied().unwrap_or(0) > 0,
+            "control: the SSO routes are rate limited: {sso:?}"
+        );
+        assert_ne!(
+            refresh,
+            StatusCode::TOO_MANY_REQUESTS,
+            "SSO traffic must not spend the refresh budget"
+        );
+    }
+
+    /// Review (rv-xr4h-b 1): the backup-code side of the budget. A locked
+    /// account refuses a valid backup code without consuming it; once the
+    /// lock has run out, a backup code signs in and clears the count.
+    #[tokio::test]
+    async fn backup_codes_spend_the_same_budget() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (id, _, _totp) = seed_totp_user(&pool).await;
+        let (plain, hashed) = mint_backup_codes().await.expect("backup codes");
+        sqlx::query("UPDATE users SET totp_backup_codes = $2 WHERE id = $1")
+            .bind(id)
+            .bind(&hashed)
+            .execute(&pool)
+            .await
+            .expect("store backup codes");
+        let (app, svc, _state, dir) = rig(&pool, "backup");
+        let budget = svc.totp_failure_threshold();
+        sqlx::query(
+            "UPDATE users SET totp_failed_attempts = $2, \
+             totp_locked_until = NOW() + INTERVAL '10 minutes' WHERE id = $1",
+        )
+        .bind(id)
+        .bind(budget)
+        .execute(&pool)
+        .await
+        .expect("lock");
+        let (locked_s, locked_b) =
+            verify(&app, &svc, &pool, id, &plain[0], "198.51.100.42:1").await;
+        let stored_after_lock: String =
+            sqlx::query_scalar("SELECT totp_backup_codes FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("codes");
+        sqlx::query(
+            "UPDATE users SET totp_failed_attempts = $2, \
+             totp_locked_until = NOW() - INTERVAL '1 minute' WHERE id = $1",
+        )
+        .bind(id)
+        .bind(budget - 1)
+        .execute(&pool)
+        .await
+        .expect("expire the lock");
+        let (ok_s, ok_b) = verify(&app, &svc, &pool, id, &plain[0], "198.51.100.42:1").await;
+        let row = budget_row(&pool, id).await;
+        let stored_after_use: String =
+            sqlx::query_scalar("SELECT totp_backup_codes FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("codes");
+        eprintln!(
+            "locked: backup code -> {locked_s} {}; code kept: {}; after expiry: backup code -> \
+             {ok_s} access_token={}; row {row:?}; code consumed: {}",
+            locked_b["message"],
+            stored_after_lock == hashed,
+            ok_b["access_token"].is_string(),
+            stored_after_use != hashed
+        );
+        tdh::cleanup_user(&pool, id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(locked_b["message"].as_str(), Some(TOTP_LOCKED_MESSAGE));
+        assert_eq!(
+            stored_after_lock, hashed,
+            "a refused backup code is not consumed"
+        );
+        assert_eq!(ok_s, StatusCode::OK, "{ok_b}");
+        assert_eq!(row, (0, None), "a backup code success clears the count");
+        assert_ne!(stored_after_use, hashed, "the used backup code is consumed");
+    }
+
+    /// Review (rv-xr4h-c 4, 6): raising the password lockout threshold must
+    /// not loosen the second-factor budget past a ceiling, and an absurd
+    /// lockout duration must not make every verify fail.
+    #[tokio::test]
+    async fn the_budget_has_a_ceiling_and_a_huge_lock_duration_still_works() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (id, _, totp) = seed_totp_user(&pool).await;
+        let dir = std::env::temp_dir().join(format!("totp-budget-cap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("storage dir");
+        let state = tdh::build_state_with(pool.clone(), dir.to_str().unwrap(), |c| {
+            c.account_lockout_threshold = 50;
+            c.account_lockout_duration_minutes = i64::MAX / 2;
+        });
+        let svc = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+        let app = crate::api::routes::create_router(state.clone());
+        let mut messages = Vec::new();
+        for _ in 0..12 {
+            let (s, b) = verify(&app, &svc, &pool, id, &wrong_code(&totp), "198.51.100.43:1").await;
+            messages.push(format!("{s} {}", b["message"].as_str().unwrap_or("")));
+        }
+        let row = budget_row(&pool, id).await;
+        eprintln!(
+            "lockout threshold 50, duration i64::MAX/2 minutes: 12 wrong codes -> {messages:?}; \
+             row {row:?}"
+        );
+        tdh::cleanup_user(&pool, id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let checked = messages
+            .iter()
+            .filter(|m| m.ends_with("Invalid TOTP code"))
+            .count();
+        assert_eq!(checked, 10, "the budget is capped at 10: {messages:?}");
+        assert!(
+            messages.iter().all(|m| m.starts_with("401")),
+            "no 500 from the lock arithmetic: {messages:?}"
+        );
+        assert!(row.1.is_some(), "the account is locked");
+    }
+}
+
+/// GHSA-xr4h-42j7-f7g9 review: T-151 (an accepted code can be used again
+/// within its window) and T-152 (`/auth/totp/disable` is an unlimited
+/// password oracle for a session holder; `/auth/ci/token` has no limiter).
+/// Router-level, one `create_router` per test so the limiters keep state.
+/// Self-contained, so it also runs on the base commit.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod totp_replay_and_password_limit_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use uuid::Uuid;
+
+    const PASSWORD: &str = "Totp-Replay-Pa55-Word!";
+
+    fn request(
+        method: &str,
+        uri: &str,
+        body: serde_json::Value,
+        peer: &str,
+        bearer: Option<&str>,
+    ) -> Request<Body> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        if let Some(token) = bearer {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        let mut req = req.body(Body::from(body.to_string())).expect("request");
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            peer.parse::<std::net::SocketAddr>().expect("peer addr"),
+        ));
+        req
+    }
+
+    async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let (status, bytes) = tdh::send(app.clone(), req).await;
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::json!(String::from_utf8_lossy(&bytes)));
+        (status, json)
+    }
+
+    async fn seed(pool: &sqlx::PgPool) -> (crate::models::user::User, TOTP) {
+        let id = Uuid::new_v4();
+        let username = format!("totp-replay-{}", id.simple());
+        let secret = Secret::generate_secret().to_encoded().to_string();
+        let hash = AuthService::hash_password(PASSWORD).await.expect("hash");
+        sqlx::query(
+            "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, \
+             is_active, must_change_password, totp_enabled, totp_secret, totp_backup_codes, \
+             totp_verified_at) \
+             VALUES ($1, $2, $3, $4, 'local', false, true, false, true, $5, '[]', NOW())",
+        )
+        .bind(id)
+        .bind(&username)
+        .bind(format!("{username}@test.local"))
+        .bind(&hash)
+        .bind(&secret)
+        .execute(pool)
+        .await
+        .expect("seed TOTP-enrolled user");
+        let user =
+            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .expect("user row");
+        let totp = build_totp(decode_secret(&secret).unwrap(), username).unwrap();
+        (user, totp)
+    }
+
+    fn rig(pool: &sqlx::PgPool, tag: &str) -> (axum::Router, AuthService, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("totp-r2-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("storage dir");
+        let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+        let svc = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+        (crate::api::routes::create_router(state), svc, dir)
+    }
+
+    /// T-151: a code accepted once (seen over a shoulder, or phished in real
+    /// time) must not open a second session with the password, through a
+    /// fresh pending token, while the code is still inside its window.
+    #[tokio::test]
+    async fn an_accepted_code_is_not_accepted_again() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _policy = tdh::totp_policy_serial_lock().await;
+        let (user, totp) = seed(&pool).await;
+        let (app, svc, dir) = rig(&pool, "replay");
+        let code = totp.generate_current().unwrap();
+        let mut statuses = Vec::new();
+        for (i, peer) in ["198.51.100.61:1", "198.51.100.62:1"].iter().enumerate() {
+            let pending = svc.generate_totp_pending_token(&user).expect("pending");
+            let (s, b) = call(
+                &app,
+                request(
+                    "POST",
+                    "/api/v1/auth/totp/verify",
+                    serde_json::json!({"totp_token": pending, "code": code}),
+                    peer,
+                    None,
+                ),
+            )
+            .await;
+            eprintln!(
+                "verify #{} with code {code} from {peer} -> {s}, access_token issued: {}, {}",
+                i + 1,
+                b["access_token"].is_string(),
+                b["message"]
+            );
+            statuses.push(s);
+        }
+        tdh::cleanup_user(&pool, user.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(statuses[0], StatusCode::OK, "control: the code works once");
+        assert_eq!(
+            statuses[1],
+            StatusCode::UNAUTHORIZED,
+            "the same code must not be accepted a second time"
+        );
+    }
+
+    /// T-152: a session holder (a stolen access token, no password) guessing
+    /// the password at `/auth/totp/disable`. Each guess is a bcrypt verify, so
+    /// the route needs a limit, and wrong passwords count toward the account
+    /// lockout as they do at `/auth/login`.
+    #[tokio::test]
+    async fn disable_password_guesses_are_limited_and_counted() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _policy = tdh::totp_policy_serial_lock().await;
+        let (user, totp) = seed(&pool).await;
+        let (app, svc, dir) = rig(&pool, "disable-pw");
+        let session = svc
+            .generate_session_tokens(&user)
+            .expect("session")
+            .access_token;
+        let mut counts = std::collections::BTreeMap::new();
+        for i in 0..20 {
+            let (s, _) = call(
+                &app,
+                request(
+                    "POST",
+                    "/api/v1/auth/totp/disable",
+                    serde_json::json!({
+                        "password": format!("wrong-guess-{i}"),
+                        "code": totp.generate_current().unwrap(),
+                    }),
+                    "198.51.100.63:1",
+                    Some(&session),
+                ),
+            )
+            .await;
+            *counts.entry(s.as_u16()).or_insert(0usize) += 1;
+        }
+        let (failed, locked): (i32, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as("SELECT failed_login_attempts, locked_until FROM users WHERE id = $1")
+                .bind(user.id)
+                .fetch_one(&pool)
+                .await
+                .expect("lockout columns");
+        eprintln!(
+            "20 wrong passwords on /auth/totp/disable with a session -> {counts:?}; \
+             failed_login_attempts={failed}, locked_until={locked:?}"
+        );
+        tdh::cleanup_user(&pool, user.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            counts.get(&429).copied().unwrap_or(0) > 0,
+            "the route must be rate limited: {counts:?}"
+        );
+        assert!(
+            counts.get(&401).copied().unwrap_or(0) <= 5,
+            "no more than a handful of passwords are checked: {counts:?}"
+        );
+        assert!(failed > 0, "wrong passwords count toward the lockout");
+    }
+
+    /// Review round 2: a password lockout earned at `/auth/login` (five wrong
+    /// passwords, which anyone can send) must not keep the owner, who has the
+    /// password, a session and the code, from turning 2FA off. The disable
+    /// also resets the lockout counters, as a successful login does, and
+    /// forgets the last accepted step (positive control for `/disable`).
+    #[tokio::test]
+    async fn disable_works_through_a_password_lockout_from_login() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _policy = tdh::totp_policy_serial_lock().await;
+        let (user, totp) = seed(&pool).await;
+        let (app, svc, dir) = rig(&pool, "disable-locked");
+        let mut logins = Vec::new();
+        for i in 0..5 {
+            let (s, _) = call(
+                &app,
+                request(
+                    "POST",
+                    "/api/v1/auth/login",
+                    serde_json::json!({"username": user.username, "password": format!("wrong-{i}")}),
+                    "198.51.100.65:1",
+                    None,
+                ),
+            )
+            .await;
+            logins.push(s.as_u16());
+        }
+        let locked: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT locked_until FROM users WHERE id = $1")
+                .bind(user.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let session = svc
+            .generate_session_tokens(&user)
+            .expect("session")
+            .access_token;
+        let (status, body) = call(
+            &app,
+            request(
+                "POST",
+                "/api/v1/auth/totp/disable",
+                serde_json::json!({"password": PASSWORD, "code": totp.generate_current().unwrap()}),
+                "198.51.100.65:1",
+                Some(&session),
+            ),
+        )
+        .await;
+        let row: (
+            bool,
+            Option<i64>,
+            i32,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ) = sqlx::query_as(
+            "SELECT totp_enabled, totp_last_step, failed_login_attempts, locked_until \
+                 FROM users WHERE id = $1",
+        )
+        .bind(user.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        eprintln!(
+            "5 wrong logins -> {logins:?}, locked_until={locked:?}; /disable with the right \
+             password and code -> {status} {body}; (totp_enabled, totp_last_step, \
+             failed_login_attempts, locked_until) = {row:?}"
+        );
+        tdh::cleanup_user(&pool, user.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(locked.is_some(), "control: the login lockout is on");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(row, (false, None, 0, None));
+    }
+
+    /// Review round 2: after a disable, a secret enrolled again within the
+    /// same 30-second step signs in; the disable's claimed step must not
+    /// refuse the new secret's first code as a replay.
+    #[tokio::test]
+    async fn reenabling_and_signing_in_within_the_step_works() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _policy = tdh::totp_policy_serial_lock().await;
+        let (user, totp) = seed(&pool).await;
+        let (app, svc, dir) = rig(&pool, "reenable");
+        let session = svc
+            .generate_session_tokens(&user)
+            .expect("session")
+            .access_token;
+        let (disabled, body) = call(
+            &app,
+            request(
+                "POST",
+                "/api/v1/auth/totp/disable",
+                serde_json::json!({"password": PASSWORD, "code": totp.generate_current().unwrap()}),
+                "198.51.100.66:1",
+                Some(&session),
+            ),
+        )
+        .await;
+        assert_eq!(disabled, StatusCode::OK, "control: disabled {body}");
+        // Enrolled again with a new secret (as `/setup` + `/enable` leave it).
+        let secret = Secret::generate_secret().to_encoded().to_string();
+        sqlx::query(
+            "UPDATE users SET totp_secret = $2, totp_enabled = true, \
+             totp_backup_codes = '[]', totp_verified_at = NOW() WHERE id = $1",
+        )
+        .bind(user.id)
+        .bind(&secret)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let fresh = build_totp(decode_secret(&secret).unwrap(), user.username.clone()).unwrap();
+        let user =
+            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
+                .bind(user.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let pending = svc.generate_totp_pending_token(&user).expect("pending");
+        let (status, body) = call(
+            &app,
+            request(
+                "POST",
+                "/api/v1/auth/totp/verify",
+                serde_json::json!({"totp_token": pending, "code": fresh.generate_current().unwrap()}),
+                "198.51.100.66:1",
+                None,
+            ),
+        )
+        .await;
+        eprintln!(
+            "re-enabled, first code of the new secret -> {status} {}",
+            body["message"]
+        );
+        tdh::cleanup_user(&pool, user.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// Review round 2: a replayed code is counted against the budget and is
+    /// never tried as a backup code. The account's backup codes here include
+    /// the TOTP code itself, so a fall-through would sign in and consume it.
+    #[tokio::test]
+    async fn a_replayed_code_is_counted_and_never_tried_as_a_backup_code() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _policy = tdh::totp_policy_serial_lock().await;
+        let (user, totp) = seed(&pool).await;
+        let (app, svc, dir) = rig(&pool, "replay-backup");
+        let code = totp.generate_current().unwrap();
+        let hashed =
+            serde_json::to_string(&vec![AuthService::hash_password(&code).await.unwrap()]).unwrap();
+        sqlx::query("UPDATE users SET totp_backup_codes = $2 WHERE id = $1")
+            .bind(user.id)
+            .bind(&hashed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let user =
+            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
+                .bind(user.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let mut statuses = Vec::new();
+        for peer in ["198.51.100.67:1", "198.51.100.68:1"] {
+            let pending = svc.generate_totp_pending_token(&user).expect("pending");
+            let (s, _) = call(
+                &app,
+                request(
+                    "POST",
+                    "/api/v1/auth/totp/verify",
+                    serde_json::json!({"totp_token": pending, "code": code}),
+                    peer,
+                    None,
+                ),
+            )
+            .await;
+            statuses.push(s);
+        }
+        let (count, codes): (Option<i32>, Option<String>) = sqlx::query_as(
+            "SELECT totp_failed_attempts, totp_backup_codes FROM users WHERE id = $1",
+        )
+        .bind(user.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let reused: i64 = {
+            let mut n = 0;
+            for _ in 0..50 {
+                n = sqlx::query_scalar(
+                    "SELECT count(*) FROM audit_log WHERE user_id = $1 \
+                     AND details->>'reason' = 'totp_code_reused'",
+                )
+                .bind(user.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(0);
+                if n > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            n
+        };
+        eprintln!(
+            "same code twice -> {statuses:?}; totp_failed_attempts={count:?}; backup codes \
+             unchanged: {}; totp_code_reused audit rows: {reused}",
+            codes.as_deref() == Some(hashed.as_str())
+        );
+        tdh::cleanup_user(&pool, user.id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(statuses, vec![StatusCode::OK, StatusCode::UNAUTHORIZED]);
+        assert_eq!(count, Some(1), "the replay counts against the budget");
+        assert_eq!(
+            codes.as_deref(),
+            Some(hashed.as_str()),
+            "the backup code is untouched"
+        );
+        assert_eq!(reused, 1, "one totp_code_reused audit row");
+    }
+
+    /// T-152 (second half): `/auth/ci/token` was the last unauthenticated
+    /// `/api/v1/auth` route with no rate limiter. It verifies an OIDC JWT and
+    /// may fetch the issuer's keys.
+    #[tokio::test]
+    async fn ci_token_exchange_is_rate_limited() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (app, _svc, dir) = rig(&pool, "ci");
+        let mut counts = std::collections::BTreeMap::new();
+        for _ in 0..140 {
+            let (s, _) = call(
+                &app,
+                request(
+                    "POST",
+                    "/api/v1/auth/ci/token",
+                    serde_json::json!({"token": "not.a.jwt"}),
+                    "198.51.100.64:1",
+                    None,
+                ),
+            )
+            .await;
+            *counts.entry(s.as_u16()).or_insert(0usize) += 1;
+        }
+        eprintln!("140 POST /api/v1/auth/ci/token from one address -> {counts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            counts.get(&429).copied().unwrap_or(0) > 0,
+            "the CI token exchange must be rate limited: {counts:?}"
+        );
     }
 }

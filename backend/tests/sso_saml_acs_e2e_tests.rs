@@ -227,8 +227,12 @@ async fn post_acs(
     post_acs_at(state, &provider_id.to_string(), saml_response_b64).await
 }
 
-fn happy_spec(request_id: &str, name_id: &str) -> SamlResponseSpec {
-    SamlResponseSpec::new(IDP_ENTITY_ID, SP_ENTITY_ID, request_id, name_id)
+/// A valid Response for `request_id`, issued for `provider_id`'s ACS URL
+/// (the bearer `Recipient` is required, GHSA-rppm-2gv9-j7rr).
+fn happy_spec(provider_id: Uuid, request_id: &str, name_id: &str) -> SamlResponseSpec {
+    let mut spec = SamlResponseSpec::new(IDP_ENTITY_ID, SP_ENTITY_ID, request_id, name_id);
+    spec.recipient = Some(expected_acs(provider_id));
+    spec
 }
 
 // ===========================================================================
@@ -248,7 +252,7 @@ async fn test_saml_acs_happy_path() {
 
     let name_id = format!("saml-happy-{}", Uuid::new_v4().as_simple());
     let request_id = seed_session(&pool, provider_id).await;
-    let spec = happy_spec(&request_id, &name_id);
+    let spec = happy_spec(provider_id, &request_id, &name_id);
 
     let resp = post_acs(build_state(pool.clone()), provider_id, &spec.signed_b64()).await;
 
@@ -301,7 +305,8 @@ async fn test_saml_acs_invalid_signature_rejected() {
     // (a) tampered digest: mutate a signed attribute value.
     let name_id_a = format!("saml-tamper-{}", Uuid::new_v4().as_simple());
     let request_id_a = seed_session(&pool, provider_id).await;
-    let signed = sign_saml_document(&happy_spec(&request_id_a, &name_id_a).to_unsigned_xml());
+    let signed =
+        sign_saml_document(&happy_spec(provider_id, &request_id_a, &name_id_a).to_unsigned_xml());
     let tampered = signed.replacen("SAML E2E User", "TAMPERED VALUE", 1);
     assert_ne!(signed, tampered, "the tamper must actually change the XML");
     let resp = post_acs(
@@ -326,7 +331,7 @@ async fn test_saml_acs_invalid_signature_rejected() {
         .expect("pkcs8 pem");
     let signed_other = sign_saml_document_with_key(
         other_pem.as_bytes(),
-        &happy_spec(&request_id_b, &name_id_b).to_unsigned_xml(),
+        &happy_spec(provider_id, &request_id_b, &name_id_b).to_unsigned_xml(),
     );
     let resp = post_acs(
         build_state(pool.clone()),
@@ -361,7 +366,7 @@ async fn test_saml_acs_replay_and_unsolicited_rejected() {
 
     // (a) unsolicited: no InResponseTo at all.
     let name_id_a = format!("saml-unsol-{}", Uuid::new_v4().as_simple());
-    let mut unsolicited = happy_spec("_ignored", &name_id_a);
+    let mut unsolicited = happy_spec(provider_id, "_ignored", &name_id_a);
     unsolicited.in_response_to = None;
     let resp = post_acs(
         build_state(pool.clone()),
@@ -378,7 +383,11 @@ async fn test_saml_acs_replay_and_unsolicited_rejected() {
 
     // (b) unknown InResponseTo: no matching pending session was seeded.
     let name_id_b = format!("saml-unknown-{}", Uuid::new_v4().as_simple());
-    let unknown = happy_spec(&format!("_req{}", Uuid::new_v4().as_simple()), &name_id_b);
+    let unknown = happy_spec(
+        provider_id,
+        &format!("_req{}", Uuid::new_v4().as_simple()),
+        &name_id_b,
+    );
     let resp = post_acs(
         build_state(pool.clone()),
         provider_id,
@@ -395,7 +404,7 @@ async fn test_saml_acs_replay_and_unsolicited_rejected() {
     // (c) replay: same response accepted once, then rejected on re-use.
     let name_id_c = format!("saml-replay-{}", Uuid::new_v4().as_simple());
     let request_id_c = seed_session(&pool, provider_id).await;
-    let signed = happy_spec(&request_id_c, &name_id_c).signed_b64();
+    let signed = happy_spec(provider_id, &request_id_c, &name_id_c).signed_b64();
 
     let first = post_acs(build_state(pool.clone()), provider_id, &signed).await;
     assert_eq!(
@@ -440,7 +449,7 @@ async fn test_saml_acs_destination_recipient_binding() {
         // Matching Destination + Recipient → accepted.
         let name_id_ok = format!("saml-acs-ok-{}", Uuid::new_v4().as_simple());
         let request_id_ok = seed_session(&pool, provider_id).await;
-        let mut ok = happy_spec(&request_id_ok, &name_id_ok);
+        let mut ok = happy_spec(provider_id, &request_id_ok, &name_id_ok);
         ok.destination = Some(acs.clone());
         ok.recipient = Some(acs.clone());
         let resp = post_acs(build_state(pool.clone()), provider_id, &ok.signed_b64()).await;
@@ -454,7 +463,7 @@ async fn test_saml_acs_destination_recipient_binding() {
         // Mismatched Destination → rejected.
         let name_id_bad = format!("saml-acs-bad-{}", Uuid::new_v4().as_simple());
         let request_id_bad = seed_session(&pool, provider_id).await;
-        let mut bad = happy_spec(&request_id_bad, &name_id_bad);
+        let mut bad = happy_spec(provider_id, &request_id_bad, &name_id_bad);
         bad.destination = Some("https://evil.attacker.test/api/v1/auth/sso/saml/x/acs".to_string());
         bad.recipient = Some(acs.clone());
         let resp = post_acs(build_state(pool.clone()), provider_id, &bad.signed_b64()).await;
@@ -489,7 +498,7 @@ async fn test_saml_acs_admin_group_mapping() {
     // With the admin group → is_admin = true.
     let name_id_admin = format!("saml-admin-{}", Uuid::new_v4().as_simple());
     let request_id_admin = seed_session(&pool, provider_id).await;
-    let mut admin_spec = happy_spec(&request_id_admin, &name_id_admin);
+    let mut admin_spec = happy_spec(provider_id, &request_id_admin, &name_id_admin);
     admin_spec.groups = vec!["ak-admins".to_string(), "Developers".to_string()];
     let resp = post_acs(
         build_state(pool.clone()),
@@ -506,7 +515,7 @@ async fn test_saml_acs_admin_group_mapping() {
     // Without the admin group → is_admin = false.
     let name_id_plain = format!("saml-plain-{}", Uuid::new_v4().as_simple());
     let request_id_plain = seed_session(&pool, provider_id).await;
-    let mut plain_spec = happy_spec(&request_id_plain, &name_id_plain);
+    let mut plain_spec = happy_spec(provider_id, &request_id_plain, &name_id_plain);
     plain_spec.groups = vec!["Developers".to_string()];
     let resp = post_acs(
         build_state(pool.clone()),
@@ -604,7 +613,7 @@ async fn test_saml_acs_group_membership_sync_and_isolation() {
 
     // 1. First login: groups [eng, ops].
     let request_id = seed_session(&pool, provider_id).await;
-    let mut spec = happy_spec(&request_id, &name_id);
+    let mut spec = happy_spec(provider_id, &request_id, &name_id);
     spec.groups = vec![eng.clone(), ops.clone()];
     let resp = post_acs(build_state(pool.clone()), provider_id, &spec.signed_b64()).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
@@ -661,7 +670,7 @@ async fn test_saml_acs_group_membership_sync_and_isolation() {
 
     // 2. Re-login with [eng] only → ops pruned, eng kept.
     let request_id2 = seed_session(&pool, provider_id).await;
-    let mut spec2 = happy_spec(&request_id2, &name_id);
+    let mut spec2 = happy_spec(provider_id, &request_id2, &name_id);
     spec2.groups = vec![eng.clone()];
     let resp = post_acs(build_state(pool.clone()), provider_id, &spec2.signed_b64()).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
@@ -706,7 +715,7 @@ async fn test_saml_acs_group_sync_disabled_by_default() {
     let name_id = format!("saml-gsync-off-{suffix}");
 
     let request_id = seed_session(&pool, provider_id).await;
-    let mut spec = happy_spec(&request_id, &name_id);
+    let mut spec = happy_spec(provider_id, &request_id, &name_id);
     spec.groups = vec![group_name.clone()];
     let resp = post_acs(build_state(pool.clone()), provider_id, &spec.signed_b64()).await;
     assert_eq!(
@@ -765,7 +774,7 @@ async fn test_saml_acs_out_of_subtree_groups_confer_no_membership() {
     let name_id = format!("saml-xsw-memb-{suffix}");
 
     let request_id = seed_session(&pool, provider_id).await;
-    let mut spec = happy_spec(&request_id, &name_id);
+    let mut spec = happy_spec(provider_id, &request_id, &name_id);
     spec.groups = vec![]; // signed assertion carries no groups attribute
 
     // Splice groups=[injected] as a <Response> child BEFORE the assertion —
@@ -822,7 +831,7 @@ async fn test_saml_acs_emits_audit_records() {
     let resp = post_acs(
         build_state(pool.clone()),
         provider_id,
-        &happy_spec(&request_id, &name_id).signed_b64(),
+        &happy_spec(provider_id, &request_id, &name_id).signed_b64(),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
@@ -842,6 +851,7 @@ async fn test_saml_acs_emits_audit_records() {
 
     // --- failure → LOGIN_FAILED (unsolicited response, rejected before user sync) ---
     let mut unsolicited = happy_spec(
+        provider_id,
         "_ignored",
         &format!("saml-audit-fail-{}", Uuid::new_v4().as_simple()),
     );
@@ -929,7 +939,7 @@ async fn test_saml_login_then_acs_full_flow() {
     let resp = post_acs(
         build_state(pool.clone()),
         provider_id,
-        &happy_spec(&request_id, &name_id).signed_b64(),
+        &happy_spec(provider_id, &request_id, &name_id).signed_b64(),
     )
     .await;
     assert_eq!(
@@ -971,7 +981,7 @@ async fn test_saml_acs_xsw_dual_assertion_rejected() {
     let victim = format!("saml-xsw-victim-{}", Uuid::new_v4().as_simple());
     let attacker = format!("saml-xsw-attacker-{}", Uuid::new_v4().as_simple());
     let request_id = seed_session(&pool, provider_id).await;
-    let spec = happy_spec(&request_id, &victim);
+    let spec = happy_spec(provider_id, &request_id, &victim);
 
     // Splice an UNSIGNED assertion (attacker NameID, groups=[ak-admins]) after
     // the signed one.
@@ -1021,7 +1031,7 @@ async fn test_saml_acs_xsw_duplicate_id_rejected() {
     let victim = format!("saml-xswdup-victim-{}", Uuid::new_v4().as_simple());
     let attacker = format!("saml-xswdup-attacker-{}", Uuid::new_v4().as_simple());
     let request_id = seed_session(&pool, provider_id).await;
-    let spec = happy_spec(&request_id, &victim);
+    let spec = happy_spec(provider_id, &request_id, &victim);
 
     // dup_id = true → the injected unsigned assertion reuses the signed ID.
     let payload = spec.xsw_wrapped_b64(&attacker, &["ak-admins"], true);
@@ -1064,7 +1074,7 @@ async fn test_saml_acs_xsw_attribute_before_assertion_not_admin() {
 
     let name_id = format!("saml-attrxsw-{}", Uuid::new_v4().as_simple());
     let request_id = seed_session(&pool, provider_id).await;
-    let mut spec = happy_spec(&request_id, &name_id);
+    let mut spec = happy_spec(provider_id, &request_id, &name_id);
     spec.groups = vec![]; // signed assertion carries no groups attribute
 
     let payload = spec.attribute_xsw_b64(&["ak-admins"], true);
@@ -1107,7 +1117,7 @@ async fn test_saml_acs_xsw_attribute_after_assertion_not_admin() {
 
     let name_id = format!("saml-attrxsw-after-{}", Uuid::new_v4().as_simple());
     let request_id = seed_session(&pool, provider_id).await;
-    let mut spec = happy_spec(&request_id, &name_id);
+    let mut spec = happy_spec(provider_id, &request_id, &name_id);
     spec.groups = vec![];
 
     let payload = spec.attribute_xsw_b64(&["ak-admins"], false);
@@ -1152,7 +1162,7 @@ async fn test_saml_acs_ds_object_groups_injection_not_admin() {
 
     let name_id = format!("saml-dsobjxsw-{}", Uuid::new_v4().as_simple());
     let request_id = seed_session(&pool, provider_id).await;
-    let mut spec = happy_spec(&request_id, &name_id);
+    let mut spec = happy_spec(provider_id, &request_id, &name_id);
     spec.groups = vec![]; // signed assertion carries no groups attribute
 
     let payload = spec.ds_object_groups_injection_b64(&["ak-admins"]);
@@ -1192,7 +1202,7 @@ async fn test_saml_acs_comment_split_nameid_uses_full_value() {
 
     let name_id = format!("victim-prefix-suffix-{}", Uuid::new_v4().as_simple());
     let request_id = seed_session(&pool, provider_id).await;
-    let spec = happy_spec(&request_id, &name_id);
+    let spec = happy_spec(provider_id, &request_id, &name_id);
 
     let payload = spec.nameid_comment_b64();
     let resp = post_acs(build_state(pool.clone()), provider_id, &payload).await;
@@ -1244,7 +1254,7 @@ async fn test_saml_acs_signed_values_with_escaped_characters_are_kept() {
     let name_id = format!("j&smith<x>'o\"{suffix}");
     let stripped = format!("jsmithxo{suffix}");
     let request_id = seed_session(&pool, provider_id).await;
-    let mut spec = happy_spec(&request_id, &name_id);
+    let mut spec = happy_spec(provider_id, &request_id, &name_id);
     spec.groups = vec![admin_group.to_string()];
     let xml = spec.to_unsigned_xml();
     assert!(
@@ -1330,7 +1340,8 @@ async fn test_saml_acs_resolves_provider_by_slug() {
 
     let name_id = format!("saml-slug-{}", Uuid::new_v4().as_simple());
     let request_id = seed_session(&pool, provider_id).await;
-    let spec = happy_spec(&request_id, &name_id);
+    let mut spec = happy_spec(provider_id, &request_id, &name_id);
+    spec.recipient = Some(expected_acs_for(&slug));
 
     let resp = post_acs_at(build_state(pool.clone()), &slug, &spec.signed_b64()).await;
 
@@ -1350,7 +1361,7 @@ async fn test_saml_acs_resolves_provider_by_slug() {
     let miss = post_acs_at(
         build_state(pool.clone()),
         "no-such-slug-2583",
-        &happy_spec(&request_id_404, "saml-slug-miss").signed_b64(),
+        &happy_spec(provider_id, &request_id_404, "saml-slug-miss").signed_b64(),
     )
     .await;
     assert_eq!(
@@ -1367,7 +1378,7 @@ async fn test_saml_acs_resolves_provider_by_slug() {
     let cased = post_acs_at(
         build_state(pool.clone()),
         &slug.to_uppercase(),
-        &happy_spec(&request_id_case, "saml-slug-case").signed_b64(),
+        &happy_spec(provider_id, &request_id_case, "saml-slug-case").signed_b64(),
     )
     .await;
     assert_eq!(
@@ -1409,7 +1420,7 @@ async fn test_saml_acs_slug_binding_follows_the_requested_segment() {
     // Assertion bound to the slug ACS, delivered to the slug ACS → accepted.
     let name_ok = format!("saml-bind-ok-{}", Uuid::new_v4().as_simple());
     let request_ok = seed_session(&pool, provider_id).await;
-    let mut ok = happy_spec(&request_ok, &name_ok);
+    let mut ok = happy_spec(provider_id, &request_ok, &name_ok);
     ok.destination = Some(slug_acs.clone());
     ok.recipient = Some(slug_acs.clone());
     let resp = post_acs_at(build_state(pool.clone()), &slug, &ok.signed_b64()).await;
@@ -1424,7 +1435,7 @@ async fn test_saml_acs_slug_binding_follows_the_requested_segment() {
     // slug ACS → rejected.
     let name_bad = format!("saml-bind-bad-{}", Uuid::new_v4().as_simple());
     let request_bad = seed_session(&pool, provider_id).await;
-    let mut bad = happy_spec(&request_bad, &name_bad);
+    let mut bad = happy_spec(provider_id, &request_bad, &name_bad);
     bad.destination = Some(uuid_acs.clone());
     bad.recipient = Some(uuid_acs.clone());
     let resp = post_acs_at(build_state(pool.clone()), &slug, &bad.signed_b64()).await;
@@ -1438,7 +1449,7 @@ async fn test_saml_acs_slug_binding_follows_the_requested_segment() {
     // ... and symmetrically: bound to the slug ACS, delivered to the UUID ACS.
     let name_bad2 = format!("saml-bind-bad2-{}", Uuid::new_v4().as_simple());
     let request_bad2 = seed_session(&pool, provider_id).await;
-    let mut bad2 = happy_spec(&request_bad2, &name_bad2);
+    let mut bad2 = happy_spec(provider_id, &request_bad2, &name_bad2);
     bad2.destination = Some(slug_acs.clone());
     bad2.recipient = Some(slug_acs);
     let resp = post_acs(build_state(pool.clone()), provider_id, &bad2.signed_b64()).await;
@@ -1522,7 +1533,7 @@ async fn test_saml_login_then_acs_by_slug_full_flow() {
 
     let name_id = format!("saml-slugflow-{}", Uuid::new_v4().as_simple());
     let acs = expected_acs_for(&slug);
-    let mut spec = happy_spec(&request_id, &name_id);
+    let mut spec = happy_spec(provider_id, &request_id, &name_id);
     spec.destination = Some(acs.clone());
     spec.recipient = Some(acs);
     let resp = post_acs_at(build_state(pool.clone()), &slug, &spec.signed_b64()).await;
@@ -1570,7 +1581,7 @@ async fn test_saml_acs_uuid_addressing_unchanged_without_a_slug() {
     let name_id = format!("saml-nolug-{}", Uuid::new_v4().as_simple());
     let request_id = seed_session(&pool, provider_id).await;
     let acs = expected_acs(provider_id);
-    let mut spec = happy_spec(&request_id, &name_id);
+    let mut spec = happy_spec(provider_id, &request_id, &name_id);
     spec.destination = Some(acs.clone());
     spec.recipient = Some(acs);
     let resp = post_acs(build_state(pool.clone()), provider_id, &spec.signed_b64()).await;
@@ -1635,7 +1646,7 @@ async fn test_saml_disabled_provider_cannot_log_in() {
         let resp = post_acs_at(
             build_state(pool.clone()),
             &segment,
-            &happy_spec(&request_id, &name_id).signed_b64(),
+            &happy_spec(provider_id, &request_id, &name_id).signed_b64(),
         )
         .await;
         let provisioned = get_saml_user(&pool, &name_id).await.is_some();
@@ -1681,7 +1692,7 @@ async fn test_saml_acs_challenges_a_totp_enrolled_user_5484() {
         let acs = post_acs(
             state.clone(),
             provider_id,
-            &happy_spec(&request_id, &name_id).signed_b64(),
+            &happy_spec(provider_id, &request_id, &name_id).signed_b64(),
         )
         .await;
         // The cross-site ACS POST never sets a session (#5486).
@@ -1837,7 +1848,7 @@ async fn test_saml_sign_in_completes_only_in_the_starting_browser_5486() {
     let acs = post_acs(
         build_state(pool.clone()),
         provider_id,
-        &happy_spec(&request_id, &name_id).signed_b64(),
+        &happy_spec(provider_id, &request_id, &name_id).signed_b64(),
     )
     .await;
     assert_eq!(acs.status(), StatusCode::SEE_OTHER);
@@ -1947,7 +1958,7 @@ async fn test_saml_cli_login_shows_a_code_only_the_cli_can_redeem_5486() {
     let acs = post_acs(
         build_state(pool.clone()),
         provider_id,
-        &happy_spec(&request_id, &name_id).signed_b64(),
+        &happy_spec(provider_id, &request_id, &name_id).signed_b64(),
     )
     .await;
     assert_eq!(acs.status(), StatusCode::OK);

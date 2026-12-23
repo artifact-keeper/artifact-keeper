@@ -508,11 +508,195 @@ where
     B: http_body::Body<Data = Bytes>,
     B::Error: Into<axum::BoxError>,
 {
+    receive_body_within(body, declared, max_bytes, MAX_UPLOAD_SIZE_LIMIT, budget).await
+}
+
+/// How [`receive_body`] names its cap in a 413.
+const MAX_UPLOAD_SIZE_LIMIT: &str = "maximum upload size (MAX_UPLOAD_SIZE)";
+
+/// How [`plugin_input_cap`] names the plugin's own input limit in a 413.
+pub const PLUGIN_INPUT_LIMIT: &str =
+    "input limit of the repository's format plugin (its memory_mb)";
+
+/// How [`plugin_input_cap`] names the budget's share in a 413.
+const HALF_BUDGET_LIMIT: &str =
+    "plugin input share of the in-memory upload budget (half of UPLOAD_MEMORY_BUDGET_BYTES)";
+
+/// The cap on a WASM format plugin's input and how a 413 names it: the
+/// smallest of
+/// - the plugin's input limit (`PluginRegistry::input_limit_bytes`);
+/// - `MAX_UPLOAD_SIZE` (`max_upload_bytes`, `0` = none), so a plugin route
+///   never takes more than any other upload route;
+/// - half of a limited `budget`: an input costs its buffer plus the guest
+///   copy, so a larger one could never be charged, and refusing it here
+///   names the real limit before any of it is read.
+pub fn plugin_input_cap(
+    plugin_limit: u64,
+    max_upload_bytes: u64,
+    budget: &UploadMemoryBudget,
+) -> (u64, &'static str) {
+    let mut cap = (plugin_limit, PLUGIN_INPUT_LIMIT);
+    if max_upload_bytes != 0 && max_upload_bytes < cap.0 {
+        cap = (max_upload_bytes, MAX_UPLOAD_SIZE_LIMIT);
+    }
+    let half_budget = budget.total_bytes() / 2;
+    if budget.total_bytes() != 0 && half_budget < cap.0 {
+        cap = (half_budget, HALF_BUDGET_LIMIT);
+    }
+    cap
+}
+
+/// The budget a handler charges a body it receives in full to: the one a
+/// test injected as an `Extension(Arc<UploadMemoryBudget>)`, else the
+/// process-wide one.
+pub fn request_upload_budget(extensions: &axum::http::Extensions) -> Arc<UploadMemoryBudget> {
+    extensions
+        .get::<Arc<UploadMemoryBudget>>()
+        .cloned()
+        .unwrap_or_else(|| Arc::clone(global_upload_memory_budget()))
+}
+
+/// The smallest step a plugin input's buffer (and its reservation) grows by.
+const PLUGIN_INPUT_STEP: u64 = BUDGET_UNIT;
+
+/// A WASM format plugin's input, received whole (the plugin takes it by
+/// value), with the share of the upload memory budget it holds: its buffer's
+/// capacity plus the same length again for the copy the call lowers into the
+/// guest's memory. Keep it, or the [`Reservation`] from
+/// [`into_parts`](Self::into_parts), alive until the plugin call returns.
+#[derive(Debug)]
+pub struct PluginInput {
+    data: Vec<u8>,
+    reservation: Reservation,
+}
+
+impl PluginInput {
+    /// The received bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// The bytes, to move into a plugin request without a copy, and the
+    /// reservation that must outlive the plugin call.
+    pub fn into_parts(self) -> (Vec<u8>, Reservation) {
+        (self.data, self.reservation)
+    }
+}
+
+/// Receive the input of a WASM format plugin call (GHSA-qv9j-ffjx-mj3j).
+///
+/// - A body larger than `limit` ([`plugin_input_cap`], named `what` in the
+///   413) is refused: on `declared` before any byte is read, otherwise as
+///   soon as it passes the limit.
+/// - Memory is charged to `budget` only as bytes arrive, starting from
+///   nothing and growing by half again each time the buffer fills (from
+///   [`PLUGIN_INPUT_STEP`], never past `declared` or `limit`). A body that is
+///   empty costs nothing. A client that declares a large length and then
+///   stalls holds one step, or at most about one and a half times what it
+///   has sent (the buffer it is filling). The route is not a byte-transfer
+///   path with a stall guard, and is open to anonymous callers on public
+///   repositories.
+/// - Once the body is complete the buffer is trimmed to the bytes received
+///   and the reservation also covers the guest copy (see [`PluginInput`]);
+///   when the budget cannot take that, `503`.
+pub async fn receive_plugin_input<B>(
+    body: B,
+    declared: Option<u64>,
+    limit: u64,
+    what: &'static str,
+    budget: &Arc<UploadMemoryBudget>,
+) -> Result<PluginInput, UploadBodyError>
+where
+    B: http_body::Body<Data = Bytes>,
+    B::Error: Into<axum::BoxError>,
+{
+    if declared.is_some_and(|n| n > limit) {
+        return Err(UploadBodyError::TooLarge { limit, what });
+    }
+    // The buffer never needs to grow past this.
+    let ceiling = declared.unwrap_or(limit).min(limit);
+    let mut reservation = budget.try_reserve(0)?;
+    let mut data: Vec<u8> = Vec::new();
+    let mut received: u64 = 0;
+    tokio::pin!(body);
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(f) => f,
+            Err(e) => {
+                let e: axum::BoxError = e.into();
+                return Err(classify_body_error(&*e, received, declared, limit));
+            }
+        };
+        let Ok(chunk) = frame.into_data() else {
+            continue; // trailers
+        };
+        let next = received + chunk.len() as u64;
+        if next > limit {
+            return Err(UploadBodyError::TooLarge { limit, what });
+        }
+        if declared.is_some_and(|n| next > n) {
+            return Err(UploadBodyError::ReceiveFailed {
+                received: next,
+                cause: "body longer than its Content-Length".to_string(),
+            });
+        }
+        if ((data.capacity() - data.len()) as u64) < chunk.len() as u64 {
+            let capacity = data.capacity() as u64;
+            let want = capacity
+                .saturating_add(capacity / 2)
+                .max(PLUGIN_INPUT_STEP)
+                .min(ceiling)
+                .max(next);
+            // Charge the budget for the capacity before allocating it.
+            reservation.grow_to(want)?;
+            let want_usize =
+                usize::try_from(want).map_err(|_| UploadBodyError::CapacityExhausted {
+                    requested: want,
+                    reason: "body does not fit in addressable memory".to_string(),
+                })?;
+            data.try_reserve_exact(want_usize - data.len())
+                .map_err(|e| UploadBodyError::CapacityExhausted {
+                    requested: want,
+                    reason: format!("buffer allocation failed: {e}"),
+                })?;
+        }
+        data.extend_from_slice(&chunk);
+        received = next;
+    }
+    if let Some(n) = declared {
+        if received != n {
+            return Err(UploadBodyError::Incomplete {
+                received,
+                expected: Some(n),
+            });
+        }
+    }
+    // A chunked body leaves spare capacity; drop it so the charge below is
+    // for the bytes received (a no-op when the length was declared).
+    data.shrink_to_fit();
+    // The guest copy: the call lowers the whole input into the plugin's
+    // linear memory, so it costs the same again while the plugin runs.
+    reservation.grow_to(data.capacity() as u64 + received)?;
+    Ok(PluginInput { data, reservation })
+}
+
+/// [`receive_body`] with the cap named `what` in its 413.
+async fn receive_body_within<B>(
+    body: B,
+    declared: Option<u64>,
+    max_bytes: u64,
+    what: &'static str,
+    budget: &Arc<UploadMemoryBudget>,
+) -> Result<Bytes, UploadBodyError>
+where
+    B: http_body::Body<Data = Bytes>,
+    B::Error: Into<axum::BoxError>,
+{
     if let Some(n) = declared {
         if max_bytes != 0 && n > max_bytes {
             return Err(UploadBodyError::TooLarge {
                 limit: max_bytes,
-                what: "maximum upload size (MAX_UPLOAD_SIZE)",
+                what,
             });
         }
     }
@@ -553,7 +737,7 @@ where
         if max_bytes != 0 && next > max_bytes {
             return Err(UploadBodyError::TooLarge {
                 limit: max_bytes,
-                what: "maximum upload size (MAX_UPLOAD_SIZE)",
+                what,
             });
         }
         if declared.is_some_and(|n| next > n) {
@@ -611,11 +795,7 @@ impl FromRequest<SharedState> for UploadBody {
     async fn from_request(req: Request, state: &SharedState) -> Result<Self, Self::Rejection> {
         use axum::RequestExt;
         let declared = declared_content_length(req.headers());
-        let budget = req
-            .extensions()
-            .get::<Arc<UploadMemoryBudget>>()
-            .cloned()
-            .unwrap_or_else(|| Arc::clone(global_upload_memory_budget()));
+        let budget = request_upload_budget(req.extensions());
         let max = state.config.max_upload_size_bytes;
         receive_body(req.into_limited_body(), declared, max, &budget)
             .await
@@ -891,5 +1071,247 @@ mod tests {
         .into_response();
         assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
         assert_eq!(resp.headers()[header::CONNECTION], "close");
+    }
+
+    // -----------------------------------------------------------------------
+    // GHSA-qv9j-ffjx-mj3j: plugin input
+    // -----------------------------------------------------------------------
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// A body that yields one byte and then never ends: a client that sends
+    /// a little and stalls.
+    fn one_byte_then_stall() -> StreamBody<impl futures::Stream<Item = FrameResult>> {
+        use futures::StreamExt;
+        StreamBody::new(stream::iter(vec![data(b"a")]).chain(stream::pending()))
+    }
+
+    fn bytes_of(len: usize) -> FrameResult {
+        Ok(http_body::Frame::data(Bytes::from(vec![b'x'; len])))
+    }
+
+    /// A bodyless request (an index GET) is not charged at all, even when the
+    /// budget is smaller than the plugin's limit.
+    #[tokio::test]
+    async fn empty_plugin_input_costs_nothing() {
+        let budget = UploadMemoryBudget::new(4 * MIB);
+        for declared in [None, Some(0)] {
+            let input = receive_plugin_input(
+                axum::body::Body::empty(),
+                declared,
+                64 * MIB,
+                PLUGIN_INPUT_LIMIT,
+                &budget,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("declared {declared:?}: {e}"));
+            assert!(input.as_slice().is_empty());
+            assert_eq!(budget.available_bytes(), 4 * MIB);
+        }
+    }
+
+    /// A client that sends one byte and stalls holds one budget step, not the
+    /// length it declared or a fixed chunked-upload step.
+    #[tokio::test]
+    async fn stalled_plugin_input_holds_only_what_it_sent() {
+        let budget = UploadMemoryBudget::new(64 * MIB);
+        for declared in [None, Some(32 * MIB)] {
+            let fut = receive_plugin_input(
+                one_byte_then_stall(),
+                declared,
+                64 * MIB,
+                PLUGIN_INPUT_LIMIT,
+                &budget,
+            );
+            tokio::pin!(fut);
+            assert!(futures::poll!(fut.as_mut()).is_pending());
+            assert_eq!(
+                budget.available_bytes(),
+                64 * MIB - PLUGIN_INPUT_STEP,
+                "declared {declared:?}: one step held while stalled"
+            );
+        }
+        assert_eq!(budget.available_bytes(), 64 * MIB, "released on drop");
+    }
+
+    /// The input holds its buffer plus the guest copy until both the bytes
+    /// and the reservation are gone; the bytes can move out without a copy.
+    #[tokio::test]
+    async fn plugin_input_holds_buffer_and_guest_copy_until_dropped() {
+        let budget = UploadMemoryBudget::new(16 * MIB);
+        let input = receive_plugin_input(
+            body_of(vec![bytes_of(MIB as usize)]),
+            Some(MIB),
+            8 * MIB,
+            PLUGIN_INPUT_LIMIT,
+            &budget,
+        )
+        .await
+        .unwrap();
+        assert_eq!(input.as_slice().len(), MIB as usize);
+        assert_eq!(budget.available_bytes(), 14 * MIB, "buffer + guest copy");
+        let at = input.as_slice().as_ptr();
+        let (bytes, hold) = input.into_parts();
+        assert_eq!(bytes.as_ptr(), at, "moved, not copied");
+        drop(bytes);
+        assert_eq!(
+            budget.available_bytes(),
+            14 * MIB,
+            "held by the reservation"
+        );
+        drop(hold);
+        assert_eq!(budget.available_bytes(), 16 * MIB);
+    }
+
+    /// A body without `Content-Length` grows by half again but never reserves
+    /// past the limit.
+    #[tokio::test]
+    async fn chunked_plugin_input_grows_within_the_limit() {
+        let budget = UploadMemoryBudget::new(64 * MIB);
+        let chunks = (0..9).map(|_| bytes_of(MIB as usize)).collect();
+        let input =
+            receive_plugin_input(body_of(chunks), None, 10 * MIB, PLUGIN_INPUT_LIMIT, &budget)
+                .await
+                .unwrap();
+        assert_eq!(input.as_slice().len(), 9 * MIB as usize);
+        let held = 64 * MIB - budget.available_bytes();
+        assert!(
+            held <= 10 * MIB + 9 * MIB,
+            "capacity capped at the 10 MiB limit, plus the guest copy: held {held}"
+        );
+    }
+
+    /// When the budget cannot also take the guest copy, the input is refused
+    /// 503 rather than handed to the plugin uncounted.
+    #[tokio::test]
+    async fn plugin_input_without_room_for_the_guest_copy_is_503() {
+        let budget = UploadMemoryBudget::new(4 * MIB);
+        // Another upload holds most of the budget: 1.5 MiB stays free, room
+        // for the 1 MiB buffer but not for the guest copy as well.
+        let other = budget.try_reserve(4 * MIB - (MIB + MIB / 2)).unwrap();
+        let err = receive_plugin_input(
+            body_of(vec![bytes_of(MIB as usize)]),
+            Some(MIB),
+            8 * MIB,
+            PLUGIN_INPUT_LIMIT,
+            &budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, UploadBodyError::CapacityExhausted { .. }),
+            "{err}"
+        );
+        assert_eq!(budget.available_bytes(), MIB + MIB / 2, "nothing kept");
+        drop(other);
+    }
+
+    /// Over the limit: refused on the declared length without reading, or as
+    /// soon as the bytes pass it.
+    #[tokio::test]
+    async fn oversized_plugin_input_is_413() {
+        let budget = UploadMemoryBudget::new(0);
+        let err = receive_plugin_input(
+            one_byte_then_stall(),
+            Some(2 * MIB),
+            MIB,
+            PLUGIN_INPUT_LIMIT,
+            &budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            UploadBodyError::TooLarge { limit, what: PLUGIN_INPUT_LIMIT } if limit == MIB
+        ));
+        let err = receive_plugin_input(
+            body_of(vec![bytes_of(MIB as usize), data(b"!")]),
+            None,
+            MIB,
+            PLUGIN_INPUT_LIMIT,
+            &budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, UploadBodyError::TooLarge { .. }), "{err}");
+        // A plugin with no memory takes no input, not an unlimited one.
+        let err = receive_plugin_input(
+            body_of(vec![data(b"a")]),
+            None,
+            0,
+            PLUGIN_INPUT_LIMIT,
+            &budget,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, UploadBodyError::TooLarge { limit: 0, .. }));
+    }
+
+    /// MAX_UPLOAD_SIZE, or half a limited budget, caps a plugin's input when
+    /// it is the smaller limit.
+    #[test]
+    fn plugin_input_cap_is_the_smallest_limit() {
+        let unlimited = UploadMemoryBudget::new(0);
+        assert_eq!(
+            plugin_input_cap(64 * MIB, 10 * MIB, &unlimited),
+            (10 * MIB, MAX_UPLOAD_SIZE_LIMIT)
+        );
+        assert_eq!(
+            plugin_input_cap(64 * MIB, 100 * MIB, &unlimited),
+            (64 * MIB, PLUGIN_INPUT_LIMIT)
+        );
+        assert_eq!(
+            plugin_input_cap(64 * MIB, 0, &unlimited),
+            (64 * MIB, PLUGIN_INPUT_LIMIT)
+        );
+        let budget = UploadMemoryBudget::new(32 * MIB);
+        assert_eq!(
+            plugin_input_cap(64 * MIB, 100 * MIB, &budget),
+            (16 * MIB, HALF_BUDGET_LIMIT)
+        );
+        assert_eq!(
+            plugin_input_cap(64 * MIB, 10 * MIB, &budget),
+            (10 * MIB, MAX_UPLOAD_SIZE_LIMIT)
+        );
+        assert_eq!(
+            plugin_input_cap(8 * MIB, 0, &budget),
+            (8 * MIB, PLUGIN_INPUT_LIMIT)
+        );
+        // An input at the cap fits the budget with its guest copy.
+        let (cap, _) = plugin_input_cap(64 * MIB, 0, &budget);
+        assert!(budget.try_reserve(2 * cap).is_ok());
+    }
+
+    /// A client that stalls part way holds at most about one and a half times
+    /// what it has sent.
+    #[tokio::test]
+    async fn stalled_plugin_input_holds_at_most_half_again_what_it_sent() {
+        use futures::StreamExt;
+        let budget = UploadMemoryBudget::new(64 * MIB);
+        let body = StreamBody::new(
+            stream::iter(vec![bytes_of(4 * MIB as usize), data(b"a")]).chain(stream::pending()),
+        );
+        let fut = receive_plugin_input(body, None, 64 * MIB, PLUGIN_INPUT_LIMIT, &budget);
+        tokio::pin!(fut);
+        assert!(futures::poll!(fut.as_mut()).is_pending());
+        assert_eq!(
+            64 * MIB - budget.available_bytes(),
+            6 * MIB,
+            "4 MiB + 1 byte sent: the buffer grew to 6 MiB, not 8 MiB"
+        );
+    }
+
+    /// A chunked body's spare capacity is trimmed before the guest copy is
+    /// charged, so the input holds twice what it received.
+    #[tokio::test]
+    async fn chunked_plugin_input_is_charged_for_what_it_received() {
+        let budget = UploadMemoryBudget::new(64 * MIB);
+        let chunks = (0..9).map(|_| bytes_of(MIB as usize)).collect();
+        let input =
+            receive_plugin_input(body_of(chunks), None, 32 * MIB, PLUGIN_INPUT_LIMIT, &budget)
+                .await
+                .unwrap();
+        assert_eq!(input.as_slice().len(), 9 * MIB as usize);
+        assert_eq!(64 * MIB - budget.available_bytes(), 18 * MIB);
     }
 }

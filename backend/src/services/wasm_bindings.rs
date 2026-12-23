@@ -120,14 +120,14 @@ impl From<WitHttpResponse> for WasmHttpResponse {
     }
 }
 
-impl From<&WasmHttpRequest> for WitHttpRequest {
-    fn from(r: &WasmHttpRequest) -> Self {
+impl From<WasmHttpRequest> for WitHttpRequest {
+    fn from(r: WasmHttpRequest) -> Self {
         Self {
-            method: r.method.clone(),
-            path: r.path.clone(),
-            query: r.query.clone(),
-            headers: r.headers.clone(),
-            body: r.body.clone(),
+            method: r.method,
+            path: r.path,
+            query: r.query,
+            headers: r.headers,
+            body: r.body,
         }
     }
 }
@@ -277,7 +277,7 @@ mod tests {
             headers: vec![("accept".to_string(), "text/html".to_string())],
             body: vec![],
         };
-        let wit: WitHttpRequest = (&req).into();
+        let wit: WitHttpRequest = req.into();
         assert_eq!(wit.method, "GET");
         assert_eq!(wit.path, "/simple/");
         assert_eq!(wit.query, "format=json");
@@ -295,9 +295,12 @@ mod tests {
             headers: vec![],
             body: vec![0xde, 0xad, 0xbe, 0xef],
         };
-        let wit: WitHttpRequest = (&req).into();
+        let body_at = req.body.as_ptr();
+        let wit: WitHttpRequest = req.into();
         assert_eq!(wit.method, "POST");
         assert_eq!(wit.body, vec![0xde, 0xad, 0xbe, 0xef]);
+        // GHSA-qv9j-ffjx-mj3j: the body moves, it is not copied.
+        assert_eq!(wit.body.as_ptr(), body_at);
     }
 
     // -----------------------------------------------------------------------

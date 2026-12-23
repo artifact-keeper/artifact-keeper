@@ -1418,12 +1418,14 @@ async fn complete_session_commit(
             }
             None => LockedPreconditionGate::default(),
         };
-        let inserted = sqlx::query_scalar::<_, Uuid>(
+        let inserted = sqlx::query_scalar::<_, Uuid>(concat!(
             r#"
             INSERT INTO artifacts (repository_id, path, name, version, size_bytes,
                                    checksum_sha256, content_type, storage_key, uploaded_by)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            ON CONFLICT (repository_id, path) DO UPDATE SET
+            ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+            crate::services::quarantine_service::upsert_hold_reset_sql!(),
+            r#"
                 name = $3, version = $4, size_bytes = $5, checksum_sha256 = $6,
                 content_type = $7, storage_key = $8, uploaded_by = $9,
                 updated_at = NOW(), is_deleted = false,
@@ -1440,7 +1442,7 @@ async fn complete_session_commit(
               AND (NOT $14 OR artifacts.is_deleted)
             RETURNING id
             "#,
-        )
+        ))
         .bind(session.repository_id)
         .bind(&session.artifact_path)
         .bind(artifact_name)
@@ -1510,6 +1512,22 @@ async fn complete_session_commit(
             drop(tx);
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
+    }
+    // The upload-time quarantine hold every native upload route applies, so
+    // an artifact pushed through the chunked flow is held exactly as one
+    // pushed through its format's own route. In the row's own transaction
+    // (GHSA-7jgx-44vm-93pr), after the upsert above cleared the hold state of
+    // any earlier bytes at the path. Chunked uploads only reach hosted
+    // repositories.
+    if let Err(e) = crate::services::quarantine_service::apply_upload_hold_hosted(
+        &mut tx,
+        session.repository_id,
+        artifact_id,
+    )
+    .await
+    {
+        drop(tx);
+        return Err(release_after_precommit_failure(&state.db, &session, e).await);
     }
     // #6527: a trusted peer's replication carries when the source row entered
     // its index; keep it, in the row's own transaction, so this peer serves
@@ -1668,17 +1686,6 @@ async fn complete_session_commit(
         .await;
         return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
     }
-
-    // The upload-time quarantine hold every native upload route applies
-    // (`finalize_upload`, Maven, npm), so an artifact pushed through the
-    // chunked flow is held exactly as one pushed through its format's own
-    // route. Chunked uploads only reach hosted repositories.
-    crate::services::quarantine_service::apply_upload_hold_hosted(
-        &state.db,
-        session.repository_id,
-        artifact_id,
-    )
-    .await;
 
     // #4424: the pacman file list is an auxiliary table, written after the
     // artifact transaction that stored the document without it. A failure is
@@ -5651,6 +5658,65 @@ mod tests {
         cleanup_staged_session(&f, first_session, &first_temp).await;
         cleanup_staged_session(&f, second_session, &second_temp).await;
         f.teardown().await;
+    }
+
+    /// GHSA-7jgx-44vm-93pr: a chunked upload that revives a deleted path with
+    /// new bytes starts a fresh upload hold. The deleted row's hold had
+    /// lapsed, and the revived row used to keep it, so the new bytes were
+    /// served at once.
+    #[tokio::test]
+    async fn complete_over_a_deleted_path_starts_a_fresh_hold() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        tdh::enable_proxy_quarantine(&f.pool, f.repo_id, 60).await;
+        let path = "held/reuploaded.bin";
+
+        let (first_session, first_temp) =
+            stage_completable_session_at(&f, b"chunked hold first bytes", path).await;
+        let app = upload_router_with_auth(f.state.clone(), tdh::make_auth(f.user_id, &f.username));
+        let (first, _) = tdh::send(app, complete_req(first_session)).await;
+        let (id, first_status, _) = tdh::live_hold_at(&f.pool, f.repo_id, path)
+            .await
+            .expect("first completion stored");
+        // The first bytes' hold has lapsed; then the artifact is deleted.
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_until = NOW() - INTERVAL '1 minute', \
+             is_deleted = true WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .expect("lapse and delete");
+
+        let (second_session, second_temp) =
+            stage_completable_session_at(&f, b"chunked hold OTHER bytes", path).await;
+        let app = upload_router_with_auth(f.state.clone(), tdh::make_auth(f.user_id, &f.username));
+        let (second, body) = tdh::send(app, complete_req(second_session)).await;
+        let revived = tdh::live_hold_at(&f.pool, f.repo_id, path).await;
+        cleanup_staged_session(&f, first_session, &first_temp).await;
+        cleanup_staged_session(&f, second_session, &second_temp).await;
+        f.teardown().await;
+
+        assert_eq!(first, StatusCode::OK);
+        assert_eq!(
+            first_status.as_deref(),
+            Some("quarantined"),
+            "control: held"
+        );
+        assert_eq!(
+            second,
+            StatusCode::OK,
+            "revive: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let (revived_id, status, until) = revived.expect("the revived row");
+        assert_eq!(revived_id, id, "the tombstone row is revived");
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(
+            tdh::is_fresh_hour_hold(until),
+            "new bytes must start a fresh hold, got {until:?}"
+        );
     }
 
     /// #3924's literal reproduction: the *same* content re-completed onto the

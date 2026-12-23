@@ -1,0 +1,64 @@
+-- Maven 3.9's version order, as `maven_version.rs` compares parsed versions.
+-- `Items` is `ListItem`: `num` is `Item::Int`, `sub` is `Item::List`, and `qual` is
+-- `Item::String`, which holds the bytes of its `comparable_qualifier`.
+
+from Prim.Native.Nat use ℕ
+from native.Bool use ltb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+pub data Ordering : Type 0 where
+  Less : Ordering
+  Equal : Ordering
+  Greater : Ordering
+
+pub data Items : Type 0 where
+  end : Items
+  num : ℕ → Items → Items
+  qual : List ℕ → Items → Items
+  sub : Items → Items → Items
+
+abbrev pub reversed : Ordering → Ordering
+reversed Less = Greater
+reversed Equal = Equal
+reversed Greater = Less
+
+abbrev pub andthen : Ordering → Ordering → Ordering
+andthen Less _ = Less
+andthen Equal next = next
+andthen Greater _ = Greater
+
+abbrev pub ncmp : ℕ → ℕ → Ordering
+ncmp a b = cond (ltb a b) Less (cond (ltb b a) Greater Equal)
+
+abbrev pub lex : List ℕ → List ℕ → Ordering
+lex [] [] = Equal
+lex [] (_ ∷ _) = Less
+lex (_ ∷ _) [] = Greater
+lex (a ∷ ps) (b ∷ qs) = andthen (ncmp a b) (lex ps qs)
+
+-- "5", the rank of a release
+abbrev pub release : List ℕ
+release = [ 53 ]
+
+-- How the items compare with nothing: the first that differs from nothing decides.
+abbrev pub null : Items → Ordering
+null end = Equal
+null (num n rest) = andthen (ncmp n 0) (null rest)
+null (qual q rest) = andthen (lex q release) (null rest)
+null (sub inner rest) = andthen (null inner) (null rest)
+
+abbrev pub cmp : Items → Items → Ordering
+cmp end y = reversed (null y)
+cmp (num a r) end = null (num a r)
+cmp (num a r) (num b s) = andthen (ncmp a b) (cmp r s)
+cmp (num _ _) (qual _ _) = Greater
+cmp (num _ _) (sub _ _) = Greater
+cmp (qual p r) end = null (qual p r)
+cmp (qual _ _) (num _ _) = Less
+cmp (qual p r) (qual q s) = andthen (lex p q) (cmp r s)
+cmp (qual _ _) (sub _ _) = Less
+cmp (sub x r) end = null (sub x r)
+cmp (sub _ _) (num _ _) = Less
+cmp (sub _ _) (qual _ _) = Greater
+cmp (sub x r) (sub y s) = andthen (cmp x y) (cmp r s)
