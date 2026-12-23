@@ -45,6 +45,12 @@ use crate::services::metrics_service::AuthFailureReason;
 use crate::services::oidc_service::resolve_federated_email;
 use crate::services::saml_service::SamlService;
 
+/// Body limit of the SAML assertion consumer service. The IdP posts its
+/// whole signed response, base64 encoded, with every attribute and often its
+/// certificate, so it is allowed more than the 64 KiB of the other `/auth`
+/// routes (GHSA-4qv6-f2v2-mx56).
+pub(crate) const SAML_ACS_BODY_LIMIT_BYTES: usize = 512 * 1024;
+
 /// Create public SSO routes (no auth required).
 ///
 /// The LDAP password login is not here: it is mounted from
@@ -56,7 +62,12 @@ pub fn router() -> Router<SharedState> {
         .route("/oidc/:id/login", get(oidc_login))
         .route("/oidc/:id/callback", get(oidc_callback))
         .route("/saml/:id/login", get(saml_login))
-        .route("/saml/:id/acs", post(saml_acs))
+        .route(
+            "/saml/:id/acs",
+            post(saml_acs).layer(axum::extract::DefaultBodyLimit::max(
+                SAML_ACS_BODY_LIMIT_BYTES,
+            )),
+        )
         .route("/exchange", post(exchange_code))
         .route("/complete", get(sso_complete))
 }
@@ -298,6 +309,7 @@ fn saml_service_from_row(
 ) -> SamlService {
     SamlService::from_db_config(
         db,
+        row.id,
         &row.entity_id,
         &row.sso_url,
         row.slo_url.as_deref(),
@@ -1487,11 +1499,12 @@ pub async fn saml_login(
     // steer the IdP into POSTing the signed assertion elsewhere.
     let acs_url = build_saml_acs_url(row.use_absolute_acs_url, trusted_external_url(), &segment);
 
-    // Expected ACS URL for the callback-side Destination/Recipient binding.
-    // Only computed when AK_EXTERNAL_URL is set (the trusted absolute form);
-    // otherwise `None` disables the binding check. This is independent of the
-    // wire-format opt-in above — a strict IdP echoes the absolute ACS it
-    // delivered to regardless of whether we advertised it relatively.
+    // Expected absolute ACS URL for the callback-side Destination/Recipient
+    // binding, only when AK_EXTERNAL_URL is set (the trusted absolute form).
+    // With `None` the bearer Recipient is still required, and its path must
+    // be this provider's ACS path. This is independent of the wire-format
+    // opt-in above: a strict IdP echoes the absolute ACS it delivered to
+    // whether or not we advertised it relatively.
     let expected_acs =
         trusted_external_url().map(|base| build_saml_acs_url(true, Some(base), &segment));
 
@@ -6956,6 +6969,481 @@ mod tests {
             )
             .unwrap_err();
             assert!(matches!(err, AppError::Authentication(_)));
+        }
+    }
+
+    // =======================================================================
+    // SAML ACS signature checks through the public routes
+    // (GHSA-f7q7-mc6v-49rg, GHSA-xrrx-v8ph-qf6h). GET /saml/:id/login creates
+    // the pending AuthnRequest and the binding cookie; POST /saml/:id/acs
+    // takes the Response.
+    // =======================================================================
+    mod saml_acs_signature {
+        use super::*;
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::auth_config_service::{AuthConfigService, CreateSamlConfigRequest};
+        use crate::services::saml_service::test_signing::{
+            sign_with_key, signature_template, test_idp,
+        };
+        use axum::http::{Request, StatusCode};
+        use base64::engine::general_purpose::STANDARD;
+
+        const IDP: &str = "https://idp.acs-signature.example.com";
+        const NS: &str = r#"xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion""#;
+        const SUCCESS: &str = r#"<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>"#;
+
+        /// Sign the first signature template in `template` with the IdP key,
+        /// without any XML declaration in front.
+        fn idp_sign(template: &str) -> String {
+            let signed = sign_with_key(&test_idp().key_pem, template);
+            match signed.find("<samlp:Response") {
+                Some(i) => signed[i..].to_string(),
+                None => signed,
+            }
+        }
+
+        /// An assertion for `name_id` in the Admins group, answering
+        /// `request_id` at `acs`, with an optional signature template after
+        /// its Issuer.
+        fn assertion(
+            id: &str,
+            name_id: &str,
+            request_id: &str,
+            acs: &str,
+            signature: &str,
+        ) -> String {
+            format!(
+                r#"<saml:Assertion ID="{id}" Version="2.0" IssueInstant="2026-12-18T00:00:00Z"><saml:Issuer>{IDP}</saml:Issuer>{signature}<saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">{name_id}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData InResponseTo="{request_id}" Recipient="{acs}" NotOnOrAfter="{until}"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="2020-01-01T00:00:00Z" NotOnOrAfter="2099-12-31T23:59:59Z"><saml:AudienceRestriction><saml:Audience>artifact-keeper</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AuthnStatement SessionIndex="_session"/><saml:AttributeStatement><saml:Attribute Name="email"><saml:AttributeValue>{name_id}</saml:AttributeValue></saml:Attribute><saml:Attribute Name="groups"><saml:AttributeValue>Admins</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion>"#,
+                until = minutes_from_now(5)
+            )
+        }
+
+        /// A SAML time `minutes` from now.
+        fn minutes_from_now(minutes: i64) -> String {
+            (chrono::Utc::now() + chrono::Duration::minutes(minutes))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        }
+
+        /// The relative ACS URL of provider `id` (AK_EXTERNAL_URL unset).
+        fn acs_of(id: Uuid) -> String {
+            format!("/api/v1/auth/sso/saml/{id}/acs")
+        }
+
+        /// An IdP error Response (Responder / NoPassive, no assertion) for
+        /// `request_id`, signed at Response level on its own.
+        fn signed_error_response(request_id: &str, destination: &str) -> String {
+            idp_sign(&format!(
+                r#"<samlp:Response {NS} ID="_errresp" InResponseTo="{request_id}" Destination="{destination}" Version="2.0" IssueInstant="2026-12-18T00:00:00Z"><saml:Issuer>{IDP}</saml:Issuer>{sig}<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Responder"><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:NoPassive"/></samlp:StatusCode></samlp:Status></samlp:Response>"#,
+                sig = signature_template("_errresp")
+            ))
+        }
+
+        fn nested_document(layout: &str, inner: &str, assertion: &str) -> String {
+            match layout {
+                "first-child" => format!(
+                    r#"<samlp:Response {NS} ID="_outer" Version="2.0">{inner}<saml:Issuer>{IDP}</saml:Issuer>{SUCCESS}{assertion}</samlp:Response>"#
+                ),
+                "extensions" => format!(
+                    r#"<samlp:Response {NS} Version="2.0"><saml:Issuer>{IDP}</saml:Issuer><samlp:Extensions>{inner}</samlp:Extensions>{SUCCESS}{assertion}</samlp:Response>"#
+                ),
+                _ => format!(
+                    r#"<x:Wrapper xmlns:x="urn:example:wrapper" {NS}>{inner}<saml:Issuer>{IDP}</saml:Issuer>{SUCCESS}{assertion}</x:Wrapper>"#
+                ),
+            }
+        }
+
+        async fn create_provider(pool: &sqlx::PgPool, require_signed_assertions: bool) -> Uuid {
+            AuthConfigService::create_saml(
+                pool,
+                CreateSamlConfigRequest {
+                    name: format!("acs-signature-{}", Uuid::new_v4().as_simple()),
+                    slug: None,
+                    entity_id: IDP.to_string(),
+                    sso_url: format!("{IDP}/sso"),
+                    slo_url: None,
+                    certificate: test_idp().cert_pem.clone(),
+                    name_id_format: None,
+                    attribute_mapping: None,
+                    sp_entity_id: Some("artifact-keeper".to_string()),
+                    sign_requests: Some(false),
+                    require_signed_assertions: Some(require_signed_assertions),
+                    admin_group: Some("Admins".to_string()),
+                    is_enabled: Some(true),
+                    use_absolute_acs_url: Some(false),
+                    map_groups_to_groups: Some(false),
+                },
+            )
+            .await
+            .expect("create provider")
+            .id
+        }
+
+        /// GET /saml/:id/login: returns the pending AuthnRequest id.
+        async fn start_login(state: &SharedState, pool: &sqlx::PgPool, id: Uuid) -> String {
+            let (status, _, _) = tdh::send_with_headers(
+                router().with_state(state.clone()),
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/saml/{id}/login"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::TEMPORARY_REDIRECT, "login");
+            sqlx::query_scalar("SELECT state FROM sso_sessions WHERE provider_id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .expect("pending request id")
+        }
+
+        /// POST /saml/:id/acs with `xml` as the SAMLResponse.
+        async fn post_acs(state: &SharedState, id: Uuid, xml: &str) -> (StatusCode, String) {
+            let body = format!(
+                "SAMLResponse={}",
+                urlencoding::encode(&STANDARD.encode(xml.as_bytes()))
+            );
+            let (status, body, _) = tdh::send_with_headers(
+                router().with_state(state.clone()),
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/saml/{id}/acs"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        async fn saml_user(pool: &sqlx::PgPool, name_id: &str) -> Option<bool> {
+            sqlx::query_scalar(
+                "SELECT is_admin FROM users WHERE external_id = $1 AND auth_provider = 'saml'",
+            )
+            .bind(name_id)
+            .fetch_optional(pool)
+            .await
+            .expect("user lookup")
+        }
+
+        async fn clean_up(pool: &sqlx::PgPool, id: Uuid, name_id: &str) {
+            let _ = sqlx::query("DELETE FROM users WHERE external_id = $1")
+                .bind(name_id)
+                .execute(pool)
+                .await;
+            let _ = AuthConfigService::delete_saml(pool, id).await;
+        }
+
+        #[tokio::test]
+        async fn nested_signed_error_response_does_not_log_in_through_saml_acs_route() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let dir = std::env::temp_dir().join(format!("acs-signature-{}", Uuid::new_v4()));
+            let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+
+            for layout in ["first-child", "extensions", "non-response-root"] {
+                for flag in [true, false] {
+                    let id = create_provider(&pool, flag).await;
+                    let request_id = start_login(&state, &pool, id).await;
+                    let name_id =
+                        format!("forged-admin-{}@example.com", Uuid::new_v4().as_simple());
+                    let inner = signed_error_response(&request_id, &acs_of(id));
+                    let forged = assertion("_forged", &name_id, &request_id, &acs_of(id), "");
+                    let xml = nested_document(layout, &inner, &forged);
+                    let (status, body) = post_acs(&state, id, &xml).await;
+                    let user = saml_user(&pool, &name_id).await;
+                    clean_up(&pool, id, &name_id).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::UNAUTHORIZED,
+                        "{layout}, require_signed_assertions={flag}: {body}"
+                    );
+                    assert!(
+                        body.contains("structure is not accepted"),
+                        "{layout}, require_signed_assertions={flag}: {body}"
+                    );
+                    assert_eq!(user, None, "{layout}, require_signed_assertions={flag}");
+                }
+            }
+        }
+
+        /// The GHSA-f7q7-mc6v-49rg configuration: `require_signed_assertions`
+        /// off. An unsigned Response is refused and creates no user; the same
+        /// Response with its assertion signed then signs in, so the refused
+        /// post did not use up the pending request.
+        #[tokio::test]
+        async fn unsigned_response_refused_at_acs_when_signed_assertions_not_required() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let dir = std::env::temp_dir().join(format!("acs-signature-{}", Uuid::new_v4()));
+            let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+            let id = create_provider(&pool, false).await;
+            let request_id = start_login(&state, &pool, id).await;
+            let name_id = format!("acs-unsigned-{}@example.com", Uuid::new_v4().as_simple());
+            let assertion_id = format!("_assert{}", Uuid::new_v4().as_simple());
+            let response = |signature: &str| {
+                format!(
+                    r#"<samlp:Response {NS} ID="_resp1" InResponseTo="{request_id}" Version="2.0"><saml:Issuer>{IDP}</saml:Issuer>{SUCCESS}{}</samlp:Response>"#,
+                    assertion(&assertion_id, &name_id, &request_id, &acs_of(id), signature)
+                )
+            };
+
+            let (unsigned_status, unsigned_body) = post_acs(&state, id, &response("")).await;
+            let user_after_unsigned = saml_user(&pool, &name_id).await;
+            let (signed_status, signed_body) = post_acs(
+                &state,
+                id,
+                &idp_sign(&response(&signature_template(&assertion_id))),
+            )
+            .await;
+            let user_after_signed = saml_user(&pool, &name_id).await;
+            clean_up(&pool, id, &name_id).await;
+
+            assert_eq!(unsigned_status, StatusCode::UNAUTHORIZED, "{unsigned_body}");
+            assert!(unsigned_body.contains("Signature"), "{unsigned_body}");
+            assert_eq!(
+                user_after_unsigned, None,
+                "no user from an unsigned Response"
+            );
+            assert!(
+                signed_status.is_redirection(),
+                "{signed_status}: {signed_body}"
+            );
+            assert_eq!(user_after_signed, Some(true), "signed Response signs in");
+        }
+
+        // ===================================================================
+        // GHSA-rppm-2gv9-j7rr: a captured, IdP-signed assertion wrapped in a
+        // new Response for another pending request, through the real routes:
+        // GET /saml/:id/login, POST /saml/:id/acs, GET /complete.
+        // ===================================================================
+
+        /// The IdP's Response to request `request_id` at `acs`, signed at
+        /// assertion level only (the ADFS and Entra ID default).
+        fn assertion_signed_response(request_id: &str, acs: &str, name_id: &str) -> String {
+            let assertion_id = format!("_victim{}", Uuid::new_v4().as_simple());
+            idp_sign(&format!(
+                r#"<samlp:Response {NS} ID="_victimresp" InResponseTo="{request_id}" Destination="{acs}" Version="2.0" IssueInstant="{now}"><saml:Issuer>{IDP}</saml:Issuer>{SUCCESS}{}</samlp:Response>"#,
+                assertion(
+                    &assertion_id,
+                    name_id,
+                    request_id,
+                    acs,
+                    &signature_template(&assertion_id)
+                ),
+                now = minutes_from_now(0)
+            ))
+        }
+
+        /// The signed assertion, cut byte for byte out of `xml`.
+        fn cut_assertion(xml: &str) -> String {
+            let start = xml.find("<saml:Assertion ").expect("assertion start");
+            let end =
+                xml.find("</saml:Assertion>").expect("assertion end") + "</saml:Assertion>".len();
+            xml[start..end].to_string()
+        }
+
+        /// A new, unsigned Response for `request_id` around `assertion`.
+        fn rewrap(assertion: &str, request_id: &str, acs: &str) -> String {
+            format!(
+                r#"<samlp:Response {NS} ID="_rewrapped" InResponseTo="{request_id}" Destination="{acs}" Version="2.0" IssueInstant="{now}"><saml:Issuer>{IDP}</saml:Issuer>{SUCCESS}{assertion}</samlp:Response>"#,
+                now = minutes_from_now(0)
+            )
+        }
+
+        /// GET /saml/:id/login: (pending request id, binding cookie).
+        async fn login_with_cookie(
+            state: &SharedState,
+            pool: &sqlx::PgPool,
+            id: Uuid,
+        ) -> (String, String) {
+            let (status, _, headers) = tdh::send_with_headers(
+                router().with_state(state.clone()),
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/saml/{id}/login"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::TEMPORARY_REDIRECT, "login");
+            let cookie = headers
+                .get_all("set-cookie")
+                .iter()
+                .map(|c| c.to_str().unwrap().to_string())
+                .find(|c| c.starts_with(sso_binding::BINDING_COOKIE_PREFIX))
+                .expect("binding cookie")
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string();
+            let request_id: String = sqlx::query_scalar(
+                "SELECT state FROM sso_sessions WHERE provider_id = $1 \
+                 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("pending request id");
+            (request_id, cookie)
+        }
+
+        /// POST /saml/:id/acs, then, if it redirects, GET /complete with
+        /// `cookie`. Returns the ACS status and body and the user id in the
+        /// `ak_access_token` the completion set, if any.
+        async fn acs_and_complete(
+            state: &SharedState,
+            id: Uuid,
+            xml: &str,
+            cookie: &str,
+        ) -> (StatusCode, String, Option<String>) {
+            let body = format!(
+                "SAMLResponse={}",
+                urlencoding::encode(&STANDARD.encode(xml.as_bytes()))
+            );
+            let (status, body, headers) = tdh::send_with_headers(
+                router().with_state(state.clone()),
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/saml/{id}/acs"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await;
+            let location = headers
+                .get("location")
+                .map(|l| l.to_str().unwrap().to_string());
+            let mut subject = None;
+            if let Some(rest) = location
+                .as_deref()
+                .and_then(|l| l.strip_prefix("/api/v1/auth/sso"))
+            {
+                let (_, _, completion) = tdh::send_with_headers(
+                    router().with_state(state.clone()),
+                    Request::builder()
+                        .method("GET")
+                        .uri(rest)
+                        .header("cookie", cookie)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await;
+                subject = completion
+                    .get_all("set-cookie")
+                    .iter()
+                    .filter_map(|c| c.to_str().ok()?.strip_prefix("ak_access_token="))
+                    .filter_map(|v| v.split(';').next()?.split('.').nth(1))
+                    .filter_map(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+                    .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .find_map(|claims| claims["sub"].as_str().map(str::to_string));
+            }
+            (status, String::from_utf8_lossy(&body).into_owned(), subject)
+        }
+
+        async fn saml_user_id(pool: &sqlx::PgPool, name_id: &str) -> Option<String> {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM users WHERE external_id = $1 AND auth_provider = 'saml'",
+            )
+            .bind(name_id)
+            .fetch_optional(pool)
+            .await
+            .expect("user lookup")
+            .map(|u| u.to_string())
+        }
+
+        /// The victim's genuine sign-in works (when it happens); the
+        /// attacker's own login with the victim's signed assertion re-wrapped
+        /// for it is refused at the ACS, so no session for the victim reaches
+        /// the attacker's browser.
+        #[tokio::test]
+        async fn rewrapped_signed_assertion_does_not_log_in_through_saml_routes() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let dir = std::env::temp_dir().join(format!("acs-replay-{}", Uuid::new_v4()));
+            let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+            let id = create_provider(&pool, true).await;
+            let mut insecure = Vec::new();
+
+            for with_victim_login in [true, false] {
+                let victim = format!("victim-{}@example.com", Uuid::new_v4().as_simple());
+                let (v, victim_cookie) = login_with_cookie(&state, &pool, id).await;
+                let victim_xml = assertion_signed_response(&v, &acs_of(id), &victim);
+                if with_victim_login {
+                    let (status, body, subject) =
+                        acs_and_complete(&state, id, &victim_xml, &victim_cookie).await;
+                    assert_eq!(status, StatusCode::SEE_OTHER, "victim's own login: {body}");
+                    let victim_id = saml_user_id(&pool, &victim).await;
+                    assert!(subject.is_some() && subject == victim_id, "victim session");
+                }
+
+                let (r, attacker_cookie) = login_with_cookie(&state, &pool, id).await;
+                let replay = rewrap(&cut_assertion(&victim_xml), &r, &acs_of(id));
+                let (status, body, subject) =
+                    acs_and_complete(&state, id, &replay, &attacker_cookie).await;
+                let victim_id = saml_user_id(&pool, &victim).await;
+                if status != StatusCode::UNAUTHORIZED || (subject.is_some() && subject == victim_id)
+                {
+                    insecure.push(format!(
+                        "with_victim_login={with_victim_login}: acs {status} {body}, \
+                         attacker session for the victim: {}",
+                        subject.is_some() && subject == victim_id
+                    ));
+                } else if !body.contains("not bound to this sign-in") {
+                    insecure.push(format!(
+                        "with_victim_login={with_victim_login}: refused for another reason: {body}"
+                    ));
+                }
+                let _ = sqlx::query("DELETE FROM users WHERE external_id = $1")
+                    .bind(&victim)
+                    .execute(&pool)
+                    .await;
+            }
+            let _ = AuthConfigService::delete_saml(&pool, id).await;
+            assert!(insecure.is_empty(), "{insecure:#?}");
+        }
+
+        /// A login started at configuration A, answered at configuration B's
+        /// ACS with a Response B's IdP signed for A's request, is refused and
+        /// leaves A's pending request in place.
+        #[tokio::test]
+        async fn pending_request_of_another_saml_config_is_not_consumed() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let dir = std::env::temp_dir().join(format!("acs-replay-{}", Uuid::new_v4()));
+            let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+            let (a, b) = (
+                create_provider(&pool, true).await,
+                create_provider(&pool, true).await,
+            );
+            let name_id = format!("cross-{}@example.com", Uuid::new_v4().as_simple());
+
+            let (r_a, cookie_a) = login_with_cookie(&state, &pool, a).await;
+            let xml = assertion_signed_response(&r_a, &acs_of(b), &name_id);
+            let (status, body, subject) = acs_and_complete(&state, b, &xml, &cookie_a).await;
+            let still_pending: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM sso_sessions WHERE state = $1")
+                    .bind(&r_a)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count");
+            let user = saml_user_id(&pool, &name_id).await;
+            clean_up(&pool, a, &name_id).await;
+            let _ = AuthConfigService::delete_saml(&pool, b).await;
+
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "A's request accepted at B's ACS (session {subject:?}): {body}"
+            );
+            assert!(body.contains("started at another provider"), "{body}");
+            assert_eq!(still_pending, 1, "A's pending request was used up");
+            assert_eq!(user, None);
         }
     }
 }

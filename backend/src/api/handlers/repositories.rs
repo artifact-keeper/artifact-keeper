@@ -12816,6 +12816,72 @@ impl GenericStagingPlan {
     }
 }
 
+/// Read a locally staged upload whole, as a WASM format plugin's input, but
+/// only when it is within the cap of `plugin_input_cap` (the plugin's input
+/// limit, MAX_UPLOAD_SIZE and half the upload memory budget;
+/// GHSA-qv9j-ffjx-mj3j). The staged size is the declared length, so a larger
+/// body is never read:
+/// - when the plugin validates uploads it is refused 413, as `validate`
+///   could not take it;
+/// - otherwise the only call that would take it is `parse-metadata`, whose
+///   failure never refused an upload, so it is skipped (`Ok(None)`) and the
+///   upload is stored without plugin metadata.
+///
+/// The returned input holds its share of the upload memory budget (buffer
+/// and guest copy) for as long as the caller keeps it.
+#[allow(clippy::result_large_err)]
+async fn read_staged_plugin_input(
+    state: &SharedState,
+    staged: &GenericStagedBody,
+    fk: &str,
+    needs: crate::services::plugin_registry::PluginInputNeeds,
+) -> std::result::Result<Option<super::upload_body::PluginInput>, Response> {
+    // `GenericStagingPlan` keeps a plugin repository's uploads on local
+    // scratch, so a backend-staged body here is a server bug.
+    let GenericStagedBody::Local(local) = staged else {
+        return Err(proxy_helpers::internal_error(
+            "Reading staged upload",
+            "upload body is staged on the storage backend, not local disk",
+        ));
+    };
+    // No request extensions reach this shared tail, so the process-wide
+    // budget is the one charged.
+    let budget = super::upload_body::global_upload_memory_budget();
+    let (limit, what) = super::upload_body::plugin_input_cap(
+        needs.limit_bytes,
+        state.config.max_upload_size_bytes,
+        budget,
+    );
+    let size = u64::try_from(local.size_bytes()).unwrap_or(0);
+    if size > limit && !needs.validates {
+        tracing::warn!(
+            "WASM plugin {} parse_metadata skipped: the {} byte upload is over the {} \
+             byte {}; storing it without plugin metadata",
+            fk,
+            size,
+            limit,
+            what
+        );
+        return Ok(None);
+    }
+    // Within the cap, a full budget is a 503 even when the plugin does not
+    // validate. Skipping `parse-metadata` there instead would make the stored
+    // version and content type depend on how busy the server was at that
+    // moment; a retry gets the plugin's metadata. Over the cap the skip above
+    // depends only on the size and the configuration, so it is stable.
+    let stream = proxy_helpers::open_staged_upload_stream(local).await?;
+    super::upload_body::receive_plugin_input(
+        axum::body::Body::from_stream(stream),
+        Some(size),
+        limit,
+        what,
+        budget,
+    )
+    .await
+    .map(Some)
+    .map_err(IntoResponse::into_response)
+}
+
 /// Whether `repo` has a registered WASM format plugin, which receives the
 /// whole upload body by value and so needs it as a local file.
 #[allow(clippy::result_large_err)]
@@ -13349,24 +13415,33 @@ async fn persist_generic_staged_upload(
     let mut wasm_format = false;
 
     if let (Some(ref fk), Some(ref registry)) = (&format_key, &state.plugin_registry) {
-        if registry.has_format(fk).await {
-            wasm_format = true;
-            // WASM-PLUGIN-INPUT (#2517 product decision): format plugins receive
-            // the whole artifact body by value across the WASM ABI. A repo with a
-            // registered WASM format handler therefore still materialises the
-            // staged file here, preserving the exact pre-existing plugin-input
-            // semantics rather than silently feeding the plugin a truncated view.
-            // Bounding this to a prefix read — or extending the plugin ABI to
-            // accept a stream/path so large plugin-backed formats also stay
-            // off-heap — is a separate product/ABI decision, deliberately left
-            // out of this streaming conversion. The common (non-plugin) generic
-            // upload never reaches this branch and streams end-to-end.
-            let plugin_body = match staged.local_path() {
-                Ok(local) => tokio::fs::read(local).await,
-                Err(e) => Err(e),
+        let needs = registry.upload_input_needs(fk).await;
+        // WASM-PLUGIN-INPUT (#2517 product decision): format plugins receive
+        // the whole artifact body by value across the WASM ABI, so a repo
+        // with a registered WASM format handler still reads the staged file
+        // into memory here. GHSA-qv9j-ffjx-mj3j: that read happens only when
+        // a plugin call will take the body, is bounded by the plugin's input
+        // limit (its guest memory limit, which no larger body could be
+        // lowered into anyway), MAX_UPLOAD_SIZE and half the upload memory
+        // budget, is decided on the staged size before a byte is read (see
+        // `read_staged_plugin_input`), and is charged to the upload memory
+        // budget, buffer and guest copy, until both plugin calls below have
+        // returned (`plugin_body` lives to the block end). Extending the
+        // plugin ABI to take a stream or a path, so plugin formats also stay
+        // off-heap, is still a separate decision. The common (non-plugin)
+        // generic upload never reaches this branch and streams end-to-end.
+        let plugin_body = match needs {
+            Some(needs) if needs.validates || needs.parses => {
+                read_staged_plugin_input(state, &staged, fk, needs).await?
             }
-            .map_err(|e| proxy_helpers::internal_error("Reading staged upload", e))?;
-            match registry.execute_validate(fk, &path, &plugin_body).await {
+            _ => None,
+        };
+        wasm_format = needs.is_some();
+        if let Some(plugin_body) = plugin_body {
+            match registry
+                .execute_validate(fk, &path, plugin_body.as_slice())
+                .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(validation_err)) => {
                     return Err(AppError::Validation(validation_err.to_string()).into_response());
@@ -13378,7 +13453,7 @@ async fn persist_generic_staged_upload(
             }
 
             match registry
-                .execute_parse_metadata(fk, &path, &plugin_body)
+                .execute_parse_metadata(fk, &path, plugin_body.as_slice())
                 .await
             {
                 Ok(meta) => {
@@ -13620,9 +13695,9 @@ async fn persist_generic_staged_upload(
             cache_expires_at: None,
             revision,
             version_label,
-            // The upload-time quarantine hold (`apply_upload_hold`) runs as a
-            // post-commit UPDATE after the INSERT's `RETURNING` built this
-            // struct, so the value here predates any hold. The authoritative
+            // The upload-time quarantine hold (`apply_upload_hold`) is an
+            // UPDATE after the INSERT's `RETURNING` built this struct (in the
+            // same transaction), so the value here predates any hold. The authoritative
             // per-artifact state is the listing / `GET /api/v1/quarantine/{id}`
             // (#2940).
             quarantine_status: quarantine_status_label(artifact.quarantine_status.as_deref()),
@@ -15496,7 +15571,11 @@ pub async fn download_artifact(
 /// token a peer link carries, so it needs no separate exemption: the
 /// replication header adds nothing here (#5455,
 /// [`super::trusted_peer_replication`] implies an admin).
-fn delete_blocked_by_immutability(format: &RepositoryFormat, path: &str, is_admin: bool) -> bool {
+pub(crate) fn delete_blocked_by_immutability(
+    format: &RepositoryFormat,
+    path: &str,
+    is_admin: bool,
+) -> bool {
     !is_admin && cache_classifier::classify_stored(format, path).is_immutable()
 }
 
