@@ -65,8 +65,10 @@ fn mint_token(is_admin: bool, scopes: Option<Vec<String>>) -> String {
         token_type: "access".to_string(),
         jti: None,
         family_id: None,
+        root_family_id: None,
         scan_pull_repo: None,
         scopes,
+        session: false,
     };
     encode(
         &Header::default(),

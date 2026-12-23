@@ -146,9 +146,13 @@ pub fn record_stamp_failure(site: &'static str, error: &sqlx::Error) {
 /// * `hold_until`: the upload hold the repository's quarantine config asks
 ///   for. It is applied here, in the writer's transaction, so no index build
 ///   can list (and stamp) the row in the instant between the commit and the
-///   hold. The same guard as `quarantine_service::set_quarantine` keeps a
-///   stronger state (an administrator's hold, a rejection); the post-commit
-///   `apply_upload_hold` then finds the row held and changes nothing.
+///   hold. The same guard as `quarantine_service::set_quarantine` (no hold,
+///   or a running upload hold the writer's upsert lapsed for new bytes in
+///   this transaction) keeps a stronger state (an administrator's hold, a
+///   rejection) and leaves an identical republish over a hold whose window
+///   had already passed served; the
+///   `apply_upload_hold` after it, in the same transaction, then finds the
+///   row held and changes nothing.
 /// * A row that already has an `indexed_at` keeps it: the writers' upserts
 ///   keep it for the same bytes (a re-upload or revive of an identical
 ///   package) and drop it for other bytes, which are a new indexing.
@@ -166,7 +170,10 @@ pub async fn settle_written_row(
                     (a.path LIKE '%.conda' OR a.path LIKE '%.tar.bz2') AS conda, \
                     $2::timestamptz IS NOT NULL \
                       AND (a.quarantine_status IS NULL \
-                           OR a.quarantine_status IN ('clean', 'flagged', 'unscanned', 'released')) \
+                           OR a.quarantine_status IN ('clean', 'flagged', 'unscanned', 'released') \
+                           OR (a.quarantine_status = 'quarantined' \
+                               AND a.quarantine_until = NOW() \
+                               AND a.quarantine_source = 'upload')) \
                       AS hold, \
                     EXISTS (SELECT 1 FROM scan_policies p \
                              WHERE p.is_enabled \

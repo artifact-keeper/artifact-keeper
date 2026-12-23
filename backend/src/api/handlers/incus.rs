@@ -53,6 +53,10 @@ use crate::formats::incus::IncusHandler;
 const STREAM_CHUNK_BUDGET: usize = 256 * 1024;
 const INCUS_FINALIZE_LEASE_TTL_SECS: f64 = 6.0 * 3600.0;
 
+/// The [`super::publish_lock`] namespace a failed finalize discards its
+/// object under (GHSA-vmpq-vgc9-hwh4).
+const INCUS_PUBLISH_LOCK_NAMESPACE: &str = "incus-publish";
+
 /// RFC 9745 `Deprecation` value for Incus's native chunked upload endpoints
 /// (#1846 remainder, #5002): an RFC 9651 structured-field Date naming when the
 /// endpoints became deprecated (1793404800 = 2026-10-31).
@@ -589,9 +593,20 @@ pub(crate) fn build_artifact_path(product: &str, version: &str, filename: &str) 
     format!("{}/{}/{}", product, version, filename)
 }
 
-/// Build the storage key for an Incus artifact.
-pub(crate) fn build_storage_key(repo_id: &Uuid, artifact_path: &str) -> String {
-    format!("incus/{}/{}", repo_id, artifact_path)
+/// Build the storage key one upload of an Incus image writes:
+/// `incus/{repo_id}/{upload_id}/{artifact_path}`, where `upload_id` is the
+/// upload's finalize token (GHSA-vmpq-vgc9-hwh4).
+///
+/// The key names the upload, not only the image path. Before, every upload of
+/// one path wrote the same object, and the push to storage runs before the
+/// row is written, so an upload that was then refused or failed had already
+/// replaced the bytes the committed row (and its review) described. Now an
+/// upload's bytes land beside the served object, the row is pointed at them
+/// only when the upload commits, and a refused or failed upload removes its
+/// own object ([`run_finalize`]). Rows written before this keep their
+/// `incus/{repo_id}/{artifact_path}` key and are served from it as before.
+pub(crate) fn build_storage_key(repo_id: &Uuid, upload_id: &Uuid, artifact_path: &str) -> String {
+    format!("incus/{}/{}/{}", repo_id, upload_id, artifact_path)
 }
 
 /// Extract the architecture from Incus image metadata JSON.
@@ -726,12 +741,89 @@ pub(crate) async fn store_image_metadata(
     .map_err(|e| format!("store metadata: {e}"))
 }
 
+/// The answer to an upload at an image path that is already published
+/// (GHSA-vmpq-vgc9-hwh4), the wording the other formats' immutability check
+/// uses. Also the session's `finalize_error` when the finalize refuses it.
+const IMAGE_EXISTS_MESSAGE: &str = "Artifact version already exists and is immutable";
+
+/// Refuse an upload to an image path that is already published, before the
+/// upload is accepted (GHSA-vmpq-vgc9-hwh4).
+///
+/// An Incus image file is a release coordinate: the path names the product,
+/// the version and the file. A live image at the path is refused whatever the
+/// bytes, and so is a deleted one unless the bytes are the same (restoring a
+/// deleted image). This is the check the shared upload routes apply
+/// ([`enforce_path_immutability_with`], the generic chunked completion into an
+/// Incus repository among them), so the native routes now agree with them.
+/// Before, a plain PUT replaced the image under the same row and the new bytes
+/// were served on the old bytes' quarantine release, scan and signature.
+///
+/// Not authoritative: two uploads can both pass it. [`upsert_artifact`]
+/// decides again with the row write.
+///
+/// [`enforce_path_immutability_with`]: crate::services::artifact_service::enforce_path_immutability_with
+async fn refuse_image_overwrite(
+    db: &PgPool,
+    repo_id: Uuid,
+    artifact_path: &str,
+    version: &str,
+    checksum: &str,
+) -> Result<(), Response> {
+    let repo = crate::services::repository_service::RepositoryService::new(db.clone())
+        .get_by_id(repo_id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    crate::services::artifact_service::enforce_path_immutability_with(
+        db,
+        repo_id,
+        Some(&repo),
+        artifact_path,
+        Some(version),
+        checksum,
+        false,
+    )
+    .await
+    .map_err(IntoResponse::into_response)
+}
+
+/// Refuse an upload to the path of a live image before its body is read
+/// (GHSA-vmpq-vgc9-hwh4). Any bytes over a live image are refused, so this
+/// needs neither the body nor its checksum; a client re-pushing a multi-GiB
+/// image gets its 409 up front instead of after staging the whole body. The
+/// checksum-aware [`refuse_image_overwrite`] still runs once the body is in
+/// (a deleted image's own bytes restore it), and [`upsert_artifact`] decides
+/// with the row write.
+async fn refuse_live_image_path(
+    db: &PgPool,
+    repo_id: Uuid,
+    artifact_path: &str,
+) -> Result<(), Response> {
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM artifacts \
+         WHERE repository_id = $1 AND path = $2 AND is_deleted = false)",
+    )
+    .bind(repo_id)
+    .bind(artifact_path)
+    .fetch_one(db)
+    .await
+    .map_err(db_err)?;
+    if live {
+        return Err(
+            crate::error::AppError::Conflict(IMAGE_EXISTS_MESSAGE.to_string()).into_response(),
+        );
+    }
+    Ok(())
+}
+
 /// Parameters for creating or updating an artifact record.
 struct UpsertArtifactParams<'a> {
     db: &'a PgPool,
     /// Bus the `artifact.uploaded` publish event goes out on (#3411).
     event_bus: &'a std::sync::Arc<crate::services::event_bus::EventBus>,
     repo_id: Uuid,
+    /// The repository's storage, where an object a revived row no longer
+    /// names is handed to storage GC.
+    storage_location: &'a crate::storage::StorageLocation,
     artifact_path: &'a str,
     product: &'a str,
     version: &'a str,
@@ -746,13 +838,27 @@ struct UpsertArtifactParams<'a> {
     enqueue_sync_tasks: bool,
 }
 
-/// Insert or update the artifact record and store metadata. Shared by
-/// monolithic and chunked upload finalization.
+fn db_error(e: impl Display) -> String {
+    format!("database error: {e}")
+}
+
+/// Create the artifact record and store metadata. Shared by monolithic and
+/// chunked upload finalization.
+///
+/// GHSA-vmpq-vgc9-hwh4: an image path is published once. The insert writes a
+/// new row; on a row already at the path it only revives a deleted row with
+/// the same bytes, and anything else (a live image, other bytes over a
+/// deleted one) is refused with [`IMAGE_EXISTS_MESSAGE`]. The decision is
+/// taken on the conflicting row, locked by the upsert, so of two uploads that
+/// both passed [`refuse_image_overwrite`] exactly one commits. The upload
+/// hold, when the repository's quarantine asks for one, is written in the
+/// same transaction, so the row is never visible without it.
 async fn upsert_artifact(p: UpsertArtifactParams<'_>) -> Result<Uuid, String> {
     let UpsertArtifactParams {
         db,
         event_bus,
         repo_id,
+        storage_location,
         artifact_path,
         product,
         version,
@@ -764,32 +870,48 @@ async fn upsert_artifact(p: UpsertArtifactParams<'_>) -> Result<Uuid, String> {
         enqueue_sync_tasks,
     } = p;
     let content_type = content_type_for_artifact(artifact_path);
+    // The hold the repository's quarantine config asks for now (`None` when
+    // it is off). Only hosted repositories reach here (`upload_image` and the
+    // chunked routes refuse any other).
+    let hold_until = crate::services::quarantine_service::upload_hold_until(db, repo_id).await;
 
     // Authoritative storage-quota admission, in the transaction of the row it
     // admits (#4422). The client already has its 202, so a denial is recorded
     // on the upload session as the scope's message.
-    let mut tx = db
-        .begin()
-        .await
-        .map_err(|e| format!("database error: {e}"))?;
+    let mut tx = db.begin().await.map_err(db_error)?;
     if let Some(denial) =
         super::publish_quota::locked_quota_denial(&mut tx, db, repo_id, artifact_path, size_bytes)
             .await
-            .map_err(|e| format!("database error: {e}"))?
+            .map_err(db_error)?
     {
         return Err(denial.exceeded_message());
     }
-    let artifact = sqlx::query(
+    // A deleted row the upsert below may revive, locked, for the object it
+    // names (handed to storage GC once the row names this upload's object).
+    let revived_key: Option<String> = sqlx::query_scalar(
+        "SELECT storage_key FROM artifacts \
+         WHERE repository_id = $1 AND path = $2 AND is_deleted FOR UPDATE",
+    )
+    .bind(repo_id)
+    .bind(artifact_path)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    let artifact = sqlx::query(concat!(
         r#"
         INSERT INTO artifacts (repository_id, path, name, version, size_bytes,
                                checksum_sha256, content_type, storage_key, uploaded_by)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        ON CONFLICT (repository_id, path) DO UPDATE SET
+        ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+        crate::services::quarantine_service::upsert_hold_reset_sql!(),
+        r#"
             size_bytes = $5, checksum_sha256 = $6, content_type = $7, storage_key = $8,
             uploaded_by = $9, updated_at = NOW(), is_deleted = false
+        WHERE artifacts.is_deleted
+          AND LOWER(artifacts.checksum_sha256) = LOWER(EXCLUDED.checksum_sha256)
         RETURNING id
         "#,
-    )
+    ))
     .bind(repo_id)
     .bind(artifact_path)
     .bind(product)
@@ -799,14 +921,33 @@ async fn upsert_artifact(p: UpsertArtifactParams<'_>) -> Result<Uuid, String> {
     .bind(content_type)
     .bind(storage_key)
     .bind(user_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| format!("database error: {e}"))?;
-    tx.commit()
-        .await
-        .map_err(|e| format!("database error: {e}"))?;
-
+    .map_err(db_error)?
+    .ok_or_else(|| IMAGE_EXISTS_MESSAGE.to_string())?;
     let artifact_id: Uuid = artifact.get("id");
+    if let Some(until) = hold_until {
+        crate::services::quarantine_service::set_quarantine(
+            &mut *tx,
+            artifact_id,
+            crate::models::security::QuarantineStatus::Quarantined.as_str(),
+            Some(until),
+            crate::services::quarantine_service::HoldSource::Upload,
+        )
+        .await
+        .map_err(db_error)?;
+    }
+    if let Some(old_key) = revived_key.filter(|k| k != storage_key) {
+        crate::services::artifact_service::record_replaced_object_gc_candidate_at(
+            &mut tx,
+            storage_location,
+            repo_id,
+            &old_key,
+        )
+        .await
+        .map_err(db_error)?;
+    }
+    tx.commit().await.map_err(db_error)?;
 
     store_image_metadata(db, artifact_id, metadata).await?;
 
@@ -875,6 +1016,74 @@ async fn resolve_incus_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Res
     })
 }
 
+/// The repository's live images, ordered by product and version, that the
+/// download gate serves: the rows the SimpleStreams index lists.
+///
+/// GHSA-vmpq-vgc9-hwh4: an image under the upload hold, held or rejected by an
+/// administrator, or refused by the repository's scan policy is left out, as
+/// the other formats' generated indexes leave such packages out
+/// ([`listing_refusals`]). Listing it would have `incus image list` show an
+/// image whose download `incus launch` is then refused. The download gate
+/// stays authoritative.
+///
+/// [`listing_refusals`]: crate::services::quarantine_service::listing_refusals
+///
+/// A version is listed whole or not at all: when any of its files is refused
+/// the whole version is left out, so the catalog never offers a version
+/// without, say, its rootfs. `with_metadata` joins each row's image metadata
+/// (`images.json` needs it); `index.json` lists only product names and skips
+/// the join.
+async fn servable_images(
+    db: &PgPool,
+    repo_id: Uuid,
+    with_metadata: bool,
+) -> Result<Vec<sqlx::postgres::PgRow>, Response> {
+    use crate::services::quarantine_service::{listing_refusals, ListingCandidate};
+    let mut rows = sqlx::query(
+        r#"
+        SELECT a.id, a.name, a.version, a.path, a.size_bytes, a.checksum_sha256,
+               a.quarantine_status, a.quarantine_until, am.metadata
+        FROM artifacts a
+        LEFT JOIN artifact_metadata am ON $2 AND am.artifact_id = a.id
+        WHERE a.repository_id = $1
+          AND a.is_deleted = false
+          AND a.name IS NOT NULL
+        ORDER BY a.name ASC, a.version ASC
+        "#,
+    )
+    .bind(repo_id)
+    .bind(with_metadata)
+    .fetch_all(db)
+    .await
+    .map_err(db_err)?;
+    let refused = {
+        let candidates: Vec<ListingCandidate<'_>> = rows
+            .iter()
+            .map(|r| ListingCandidate {
+                artifact_id: r.get("id"),
+                quarantine_status: r.get("quarantine_status"),
+                quarantine_until: r.get("quarantine_until"),
+            })
+            .collect();
+        listing_refusals(db, repo_id, &candidates)
+            .await
+            .map_err(IntoResponse::into_response)?
+    };
+    let image_version = |r: &sqlx::postgres::PgRow| {
+        (
+            r.get::<String, _>("name"),
+            r.get::<Option<String>, _>("version"),
+        )
+    };
+    let refused_versions: std::collections::HashSet<(String, Option<String>)> = rows
+        .iter()
+        .filter(|r| refused.contains(&r.get::<Uuid, _>("id")))
+        .map(image_version)
+        .collect();
+    rows.retain(|r| !refused_versions.contains(&image_version(r)));
+    Ok(rows)
+}
+
 // ---------------------------------------------------------------------------
 // GET /streams/v1/index.json -- SimpleStreams index
 // ---------------------------------------------------------------------------
@@ -883,24 +1092,13 @@ async fn streams_index(
     State(state): State<SharedState>,
     AxumPath(repo_key): AxumPath<String>,
 ) -> Result<Response, Response> {
-    let _repo = resolve_incus_repo(&state.db, &repo_key).await?;
+    let repo = resolve_incus_repo(&state.db, &repo_key).await?;
 
-    let rows = sqlx::query(
-        r#"
-        SELECT DISTINCT a.name
-        FROM artifacts a
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
-          AND a.name IS NOT NULL
-        ORDER BY a.name ASC
-        "#,
-    )
-    .bind(_repo.id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(db_err)?;
-
-    let products: Vec<String> = rows.iter().map(|r| r.get::<String, _>("name")).collect();
+    // The products of the images the catalog lists, so a product whose every
+    // image is held is not advertised either (GHSA-vmpq-vgc9-hwh4).
+    let rows = servable_images(&state.db, repo.id, false).await?;
+    let mut products: Vec<String> = rows.iter().map(|r| r.get::<String, _>("name")).collect();
+    products.dedup();
 
     let index = build_streams_index_json(&products);
 
@@ -923,22 +1121,7 @@ async fn streams_images(
     let repo = resolve_incus_repo(&state.db, &repo_key).await?;
     let prefix = mount_prefix_from_uri(&original_uri);
 
-    let rows = sqlx::query(
-        r#"
-        SELECT a.id, a.name, a.version, a.path, a.size_bytes, a.checksum_sha256,
-               am.metadata
-        FROM artifacts a
-        LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
-          AND a.name IS NOT NULL
-        ORDER BY a.name ASC, a.version ASC
-        "#,
-    )
-    .bind(repo.id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(db_err)?;
+    let rows = servable_images(&state.db, repo.id, true).await?;
 
     let mut products: HashMap<String, serde_json::Value> = HashMap::new();
 
@@ -1170,7 +1353,13 @@ async fn upload_image(
     // mid-receive stream error, a `?`-propagated failure, or storage failure)
     // removes it instead of leaking an orphan (#1573).
     let mut staged = StagedTempFile::new(temp_path.clone());
+    refuse_live_image_path(&state.db, repo.id, &artifact_path).await?;
     let (size_bytes, checksum) = stream_body_to_file(body, &temp_path).await?;
+    // An image path is published once (GHSA-vmpq-vgc9-hwh4): refuse a push
+    // over a live image, or other bytes over a deleted one, before the image
+    // metadata is decoded and before the 202. The finalize re-decides it with
+    // the row write.
+    refuse_image_overwrite(&state.db, repo.id, &artifact_path, &version, &checksum).await?;
 
     // Extract metadata from the file on disk. #2561: permit-scoped decode; the
     // artifact is already staged, so a server still saturated after the brief
@@ -1193,11 +1382,11 @@ async fn upload_image(
         size_bytes,
     )
     .await?;
-    let storage_key = build_storage_key(&repo.id, &artifact_path);
     let session_id = Uuid::new_v4();
     // Fresh session, but it still carries a finalize lease so the background
     // finalizer's terminal updates are token-guarded like the chunked path.
     let finalize_token = Uuid::new_v4();
+    let storage_key = build_storage_key(&repo.id, &finalize_token, &artifact_path);
     sqlx::query(
         r#"
         INSERT INTO incus_upload_sessions
@@ -1586,6 +1775,11 @@ async fn start_chunked_upload(
         )
             .into_response()
     })?;
+
+    // GHSA-vmpq-vgc9-hwh4: a live image path is refused when the session
+    // starts, not after every chunk has been uploaded. The completion still
+    // runs the checksum-aware check, and the finalize decides.
+    refuse_live_image_path(&state.db, repo.id, &artifact_path).await?;
 
     let session_id = Uuid::new_v4();
     // The local staging path is recorded for the completion's bookkeeping;
@@ -2113,6 +2307,29 @@ async fn abort_incus_finalize(
     release_incus_finalize_lease(db, session_id, finalize_token).await;
 }
 
+/// End a completing session whose upload is refused for good (a checksum
+/// mismatch, an image path that is already published): remove its staging
+/// files and its row, token-guarded so only the lease owner may delete the
+/// session out from under other requests, and then its staged chunks.
+async fn discard_refused_session(
+    state: &SharedState,
+    repo: &RepoInfo,
+    (session_id, finalize_token): (Uuid, Uuid),
+    [temp, sealed, final_path]: [&Path; 3],
+    staged_keys: &[String],
+) {
+    remove_staging_files(temp, sealed, final_path).await;
+    let deleted =
+        sqlx::query("DELETE FROM incus_upload_sessions WHERE id = $1 AND finalize_token = $2")
+            .bind(session_id)
+            .bind(finalize_token)
+            .execute(&state.db)
+            .await;
+    if matches!(deleted, Ok(r) if r.rows_affected() == 1) {
+        purge_staged_parts(state, repo, staged_keys).await;
+    }
+}
+
 /// Assemble the finalize's input under an already-claimed lease and hash it.
 /// Returns `(final_body_bytes, checksum_of_the_whole_artifact)`.
 ///
@@ -2279,19 +2496,14 @@ async fn complete_chunked_upload(
     if let Some(expected) = headers.get("X-Checksum-Sha256") {
         let expected = expected.to_str().unwrap_or("");
         if expected != checksum {
-            // Checksum mismatch — clean up (token-guarded: only the lease
-            // owner may delete the session out from under other requests)
-            remove_staging_files(&temp_path, &sealed_path, &final_path).await;
-            let deleted = sqlx::query(
-                "DELETE FROM incus_upload_sessions WHERE id = $1 AND finalize_token = $2",
+            discard_refused_session(
+                &state,
+                &repo,
+                (session_id, finalize_token),
+                [&temp_path, &sealed_path, &final_path],
+                &staged_keys,
             )
-            .bind(session_id)
-            .bind(finalize_token)
-            .execute(&state.db)
             .await;
-            if matches!(deleted, Ok(r) if r.rows_affected() == 1) {
-                purge_staged_parts(&state, &repo, &staged_keys).await;
-            }
             return Err((
                 StatusCode::BAD_REQUEST,
                 format!(
@@ -2301,6 +2513,41 @@ async fn complete_chunked_upload(
             )
                 .into_response());
         }
+    }
+
+    // GHSA-vmpq-vgc9-hwh4: an image path is published once, as on the
+    // monolithic PUT. A refusal ends the session; a failed read hands the
+    // session back to `receiving` like any other failure above.
+    if let Err(resp) = refuse_image_overwrite(
+        &state.db,
+        repo.id,
+        &session.artifact_path,
+        &session.version,
+        &checksum,
+    )
+    .await
+    {
+        if resp.status() == StatusCode::CONFLICT {
+            discard_refused_session(
+                &state,
+                &repo,
+                (session_id, finalize_token),
+                [&temp_path, &sealed_path, &final_path],
+                &staged_keys,
+            )
+            .await;
+        } else {
+            abort_incus_finalize(
+                &state.db,
+                session_id,
+                finalize_token,
+                &temp_path,
+                &sealed_path,
+                &final_path,
+            )
+            .await;
+        }
+        return Err(resp);
     }
 
     // Extract metadata from the file on disk. #2561: permit-scoped decode; the
@@ -2326,7 +2573,11 @@ async fn complete_chunked_upload(
     // retained (not deleted) so the client can poll
     // `GET /incus/{repo}/uploads/{id}` for `completed`/`failed`; the
     // stale-session reaper cleans terminal rows after `max_age_hours`.
-    let storage_key = build_storage_key(&session.repository_id, &session.artifact_path);
+    let storage_key = build_storage_key(
+        &session.repository_id,
+        &finalize_token,
+        &session.artifact_path,
+    );
     let lease_live =
         match assert_incus_finalize_lease_live(&state.db, session_id, finalize_token).await {
             Ok(live) => live,
@@ -2800,31 +3051,76 @@ async fn run_finalize(
     {
         return Err(denial.exceeded_message());
     }
-    put_staged_upload_to_storage(
-        state,
-        repo,
-        &p.storage_key,
-        &p.sealed_path,
-        p.committed_offset as u64,
-        p.final_path.as_deref(),
-    )
-    .await?;
-
-    let artifact_id = upsert_artifact(UpsertArtifactParams {
-        db: &state.db,
-        event_bus: &state.event_bus,
-        repo_id: p.repo_id,
-        artifact_path: &p.artifact_path,
-        product: &p.product,
-        version: &p.version,
-        size_bytes: p.size_bytes,
-        checksum: &p.checksum,
-        storage_key: &p.storage_key,
-        user_id: p.user_id,
-        metadata: &p.metadata,
-        enqueue_sync_tasks: p.enqueue_sync_tasks,
-    })
-    .await?;
+    let storage_location = repo.storage_location();
+    let published = async {
+        put_staged_upload_to_storage(
+            state,
+            repo,
+            &p.storage_key,
+            &p.sealed_path,
+            p.committed_offset as u64,
+            p.final_path.as_deref(),
+        )
+        .await?;
+        upsert_artifact(UpsertArtifactParams {
+            db: &state.db,
+            event_bus: &state.event_bus,
+            repo_id: p.repo_id,
+            storage_location: &storage_location,
+            artifact_path: &p.artifact_path,
+            product: &p.product,
+            version: &p.version,
+            size_bytes: p.size_bytes,
+            checksum: &p.checksum,
+            storage_key: &p.storage_key,
+            user_id: p.user_id,
+            metadata: &p.metadata,
+            enqueue_sync_tasks: p.enqueue_sync_tasks,
+        })
+        .await
+    }
+    .await;
+    // GHSA-vmpq-vgc9-hwh4: the object is this upload's own (the key names
+    // its finalize token), so an upload that was refused or failed removes
+    // it; it is kept when a committed row names it (a step after the commit
+    // failed). The served image's object was never touched.
+    if published.is_err() {
+        if let Ok(storage) = state.storage_for_repo(&storage_location) {
+            super::publish_lock::discard_unreferenced_publish_object(
+                &state.db,
+                &storage,
+                INCUS_PUBLISH_LOCK_NAMESPACE,
+                p.repo_id,
+                &repo.storage_backend,
+                &p.storage_key,
+            )
+            .await;
+        }
+    }
+    let artifact_id = match published {
+        Ok(id) => id,
+        // GHSA-vmpq-vgc9-hwh4: refused because the path is live, and the live
+        // row holds exactly these bytes (a retried push that raced the first
+        // one's finalize, or a lease reclaim after a slow finalize
+        // committed). The image is published as pushed, so the session ends
+        // `completed` on that row rather than `failed`. Its scan was
+        // triggered by the publish that committed it; this upload's own
+        // object was removed above.
+        Err(e) if e == IMAGE_EXISTS_MESSAGE => {
+            return match live_image_with_checksum(
+                &state.db,
+                p.repo_id,
+                &p.artifact_path,
+                &p.checksum,
+            )
+            .await
+            {
+                Some(id) => Ok(id),
+                None => Err(e),
+            };
+        }
+        Err(e) => return Err(e),
+    };
 
     // scan_on_upload trigger — format-native upload paths bypass
     // `ArtifactService::upload`'s auto-scan gate, so mirror it here. No-op when
@@ -2838,6 +3134,28 @@ async fn run_finalize(
     .await;
 
     Ok(artifact_id)
+}
+
+/// The live row at `artifact_path` when it holds the bytes with `checksum`.
+/// A read error is `None`: the caller then reports the refusal it has.
+async fn live_image_with_checksum(
+    db: &PgPool,
+    repo_id: Uuid,
+    artifact_path: &str,
+    checksum: &str,
+) -> Option<Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM artifacts \
+         WHERE repository_id = $1 AND path = $2 AND is_deleted = false \
+           AND LOWER(checksum_sha256) = LOWER($3)",
+    )
+    .bind(repo_id)
+    .bind(artifact_path)
+    .bind(checksum)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Run [`run_finalize`], remove the staged temp file, and only then record
@@ -3558,9 +3876,11 @@ mod tests {
     #[test]
     fn test_build_storage_key() {
         let repo_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let upload_id = Uuid::parse_str("6ba7b810-9dad-11d1-80b4-00c04fd430c8").unwrap();
         assert_eq!(
-            build_storage_key(&repo_id, "ubuntu/20240215/incus.tar.xz"),
-            "incus/550e8400-e29b-41d4-a716-446655440000/ubuntu/20240215/incus.tar.xz"
+            build_storage_key(&repo_id, &upload_id, "ubuntu/20240215/incus.tar.xz"),
+            "incus/550e8400-e29b-41d4-a716-446655440000/\
+             6ba7b810-9dad-11d1-80b4-00c04fd430c8/ubuntu/20240215/incus.tar.xz"
         );
     }
 
@@ -4242,7 +4562,7 @@ mod tests {
     fn test_storage_key_contains_artifact_path() {
         let repo_id = Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
         let artifact_path = build_artifact_path("alpine", "v3.19", "rootfs.squashfs");
-        let storage_key = build_storage_key(&repo_id, &artifact_path);
+        let storage_key = build_storage_key(&repo_id, &Uuid::nil(), &artifact_path);
 
         assert!(storage_key.starts_with("incus/"));
         assert!(storage_key.ends_with(&artifact_path));
@@ -4290,15 +4610,16 @@ mod tests {
         // Sanity check on the storage-key construction the StorageBackend
         // receives. Even after #1471 routes uploads through `put_stream`,
         // the filesystem backend still stores blobs under a 2-char shard
-        // prefix, so the key shape (`incus/<repo_id>/<path>`) and shard
-        // layout (`in/incus/<repo_id>/<path>`) must stay stable; existing
-        // on-disk artifacts depend on it.
+        // prefix, so the key shape (`incus/<repo_id>/<upload>/<path>`, and
+        // `incus/<repo_id>/<path>` for rows written before
+        // GHSA-vmpq-vgc9-hwh4) and shard layout (`in/incus/...`) must stay
+        // stable; existing on-disk artifacts depend on it.
         let tmp = std::env::temp_dir().join(format!("ak-incus-key-layout-{}", Uuid::new_v4()));
         tokio::fs::create_dir_all(&tmp).await.unwrap();
 
         let repo_id = Uuid::new_v4();
         let artifact_path = build_artifact_path("ubuntu-noble", "20240215", "incus.tar.gz");
-        let storage_key = build_storage_key(&repo_id, &artifact_path);
+        let storage_key = build_storage_key(&repo_id, &Uuid::nil(), &artifact_path);
         assert!(storage_key.starts_with("incus/"));
         let final_path = storage_path_for_key(tmp.to_str().unwrap(), &storage_key);
         let path_str = final_path.to_string_lossy();
@@ -4468,7 +4789,7 @@ mod tests {
             return;
         };
         let artifact_path = build_artifact_path("ubuntu-noble", "20240215", "incus.tar.xz");
-        let storage_key = build_storage_key(&f.repo_id, &artifact_path);
+        let storage_key = build_storage_key(&f.repo_id, &Uuid::nil(), &artifact_path);
         let metadata = serde_json::json!({ "format": "incus" });
 
         let bus = std::sync::Arc::new(crate::services::event_bus::EventBus::new(8));
@@ -4476,6 +4797,10 @@ mod tests {
             db: &f.pool,
             event_bus: &bus,
             repo_id: f.repo_id,
+            storage_location: &crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: std::env::temp_dir().to_string_lossy().into_owned(),
+            },
             artifact_path: &artifact_path,
             product: "ubuntu-noble",
             version: "20240215",
@@ -4663,7 +4988,7 @@ mod cross_repo_session_regression_tests {
         )
         .bind(f.repo_id)
         .bind(&path)
-        .bind(build_storage_key(&f.repo_id, &path))
+        .bind(build_storage_key(&f.repo_id, &Uuid::nil(), &path))
         .fetch_one(&f.pool)
         .await
         .expect("image row");
@@ -4700,7 +5025,7 @@ mod cross_repo_session_regression_tests {
         )
         .bind(f.repo_id)
         .bind(&path)
-        .bind(build_storage_key(&f.repo_id, &path))
+        .bind(build_storage_key(&f.repo_id, &Uuid::nil(), &path))
         .fetch_one(&f.pool)
         .await
         .expect("image row");
@@ -5258,7 +5583,7 @@ mod streaming_pipeline_regression_tests {
         let version = "20240215";
         let filename = "incus.tar.xz";
         let artifact_path = build_artifact_path(product, version, filename);
-        let storage_key = build_storage_key(&f.repo_id, &artifact_path);
+        let storage_key = build_storage_key(&f.repo_id, &Uuid::nil(), &artifact_path);
 
         // Insert an artifact row but never write the object — get_stream
         // will fail with "not found", which the handler must translate to
@@ -5642,7 +5967,7 @@ mod streaming_pipeline_regression_tests {
                 version: "1".to_string(),
                 size_bytes: image.len() as i64,
                 checksum: "0".repeat(64),
-                storage_key: build_storage_key(&f.repo_id, &artifact_path),
+                storage_key: build_storage_key(&f.repo_id, &finalize_token, &artifact_path),
                 user_id: f.user_id,
                 metadata: metadata.clone(),
                 sealed_path: staged.clone(),
@@ -5674,12 +5999,13 @@ mod streaming_pipeline_regression_tests {
             db: &f.pool,
             event_bus: &f.state.event_bus,
             repo_id: f.repo_id,
+            storage_location: &fixture_repo_info(&f).storage_location(),
             artifact_path: &artifact_path,
             product: "ubuntu",
             version: "1",
             size_bytes: image.len() as i64,
             checksum: &"0".repeat(64),
-            storage_key: &build_storage_key(&f.repo_id, &artifact_path),
+            storage_key: &build_storage_key(&f.repo_id, &Uuid::nil(), &artifact_path),
             user_id: f.user_id,
             metadata: &metadata,
             enqueue_sync_tasks: false,
@@ -5749,7 +6075,7 @@ mod streaming_pipeline_regression_tests {
                 version: "1".to_string(),
                 size_bytes: 0,
                 checksum: "0".repeat(64),
-                storage_key: build_storage_key(&f.repo_id, &artifact_path),
+                storage_key: build_storage_key(&f.repo_id, &finalize_token, &artifact_path),
                 user_id: f.user_id,
                 metadata: serde_json::json!({ "file_type": "unknown" }),
                 sealed_path: bogus_temp,
@@ -5876,7 +6202,7 @@ mod streaming_pipeline_regression_tests {
                 version: "1".to_string(),
                 size_bytes: 0,
                 checksum: "0".repeat(64),
-                storage_key: build_storage_key(&f.repo_id, &artifact_path),
+                storage_key: build_storage_key(&f.repo_id, &stale_token, &artifact_path),
                 user_id: f.user_id,
                 metadata: serde_json::json!({ "file_type": "unknown" }),
                 sealed_path: std::env::temp_dir().join(format!("ak-incus-missing-{session_id}")),
@@ -7466,5 +7792,774 @@ mod streaming_pipeline_regression_tests {
         assert_eq!(&body[..], &image[..]);
 
         f.teardown().await;
+    }
+}
+
+/// GHSA-vmpq-vgc9-hwh4: an Incus image upload takes the upload quarantine
+/// hold, an image path is published once, the SimpleStreams index leaves out
+/// what the download gate refuses, and an upload that is refused never
+/// touches the served image's bytes. Every request goes through
+/// `create_router`, so the format middleware, `upload_image` /
+/// `complete_chunked_upload` -> `run_finalize` -> `upsert_artifact`, the
+/// quarantine and signing admin routes and the download gate are the
+/// production ones. The uploader is the fixture user, a repository
+/// `developer` (read, write), not an administrator.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod image_publish_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::scan_result_service::ScanResultService;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use bytes::Bytes;
+    use sha2::{Digest, Sha256};
+    use uuid::Uuid;
+
+    const PRODUCT: &str = "noble";
+    const IMAGE: &str = "noble/20261201/rootfs.squashfs";
+    const B1: &[u8] = b"incus image bytes B1, reviewed, scanned and signed";
+    const B2: &[u8] = b"incus image bytes B2, other bytes for the same path";
+    const IMMUTABLE: &str = "Artifact version already exists and is immutable";
+
+    fn sha(b: &[u8]) -> String {
+        hex::encode(Sha256::digest(b))
+    }
+
+    fn text(b: &Bytes) -> String {
+        String::from_utf8_lossy(b).chars().take(240).collect()
+    }
+
+    async fn bearer(fx: &tdh::Fixture, user_id: Uuid) -> String {
+        let user =
+            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        crate::services::auth_service::AuthService::new(
+            fx.pool.clone(),
+            std::sync::Arc::new(fx.state.config.clone()),
+        )
+        .generate_tokens(&user)
+        .unwrap()
+        .access_token
+    }
+
+    async fn send(
+        fx: &tdh::Fixture,
+        bearer: &str,
+        method: &str,
+        uri: String,
+        body: Option<Vec<u8>>,
+        content_type: &str,
+    ) -> (StatusCode, Bytes) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", content_type);
+        let body = body.map(Body::from).unwrap_or_else(Body::empty);
+        tdh::send(
+            crate::api::routes::create_router(fx.state.clone()),
+            req.body(body).unwrap(),
+        )
+        .await
+    }
+
+    async fn admin(fx: &tdh::Fixture) -> (Uuid, String) {
+        let (id, _) = tdh::create_user(&fx.pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        (id, bearer(fx, id).await)
+    }
+
+    async fn enable_quarantine(fx: &tdh::Fixture) {
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', 'true'), ($1, 'quarantine_duration_minutes', '60')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable quarantine");
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+    }
+
+    /// Wait for the background finalize of `session`. Returns its terminal
+    /// status, artifact id and error.
+    async fn await_session(
+        fx: &tdh::Fixture,
+        session: Uuid,
+    ) -> (String, Option<Uuid>, Option<String>) {
+        for _ in 0..600 {
+            let row: (String, Option<Uuid>, Option<String>) = sqlx::query_as(
+                "SELECT status::text, artifact_id, finalize_error \
+                 FROM incus_upload_sessions WHERE id = $1",
+            )
+            .bind(session)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("session row");
+            if row.0 != "finalizing" {
+                return row;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("incus finalize did not finish within 30 s");
+    }
+
+    /// `PUT /incus/{key}/images/IMAGE` with `bytes`, then wait for the
+    /// background finalize. Returns the PUT status, the session's terminal
+    /// status ("refused" when the PUT was not accepted) and its artifact id.
+    async fn push(
+        fx: &tdh::Fixture,
+        bearer: &str,
+        bytes: &[u8],
+    ) -> (StatusCode, String, Option<Uuid>) {
+        let (s, b) = send(
+            fx,
+            bearer,
+            "PUT",
+            format!("/incus/{}/images/{IMAGE}", fx.repo_key),
+            Some(bytes.to_vec()),
+            "application/octet-stream",
+        )
+        .await;
+        eprintln!("PUT {IMAGE} ({} bytes) -> {s} {}", bytes.len(), text(&b));
+        if s != StatusCode::ACCEPTED {
+            return (s, "refused".to_string(), None);
+        }
+        let json: serde_json::Value = serde_json::from_slice(&b).expect("202 body is JSON");
+        let session: Uuid = json["session_id"].as_str().unwrap().parse().unwrap();
+        let (status, artifact_id, error) = await_session(fx, session).await;
+        eprintln!("  session {session} -> {status} artifact_id={artifact_id:?} error={error:?}");
+        (s, status, artifact_id)
+    }
+
+    /// `run_finalize` of `bytes` for [`IMAGE`], as the background task of an
+    /// accepted upload runs it, with its own finalize token. Returns the
+    /// outcome and whether the upload's own object is left in storage.
+    async fn finalize(fx: &tdh::Fixture, bytes: &[u8]) -> (Result<Uuid, String>, bool) {
+        let repo = super::resolve_incus_repo(&fx.pool, &fx.repo_key)
+            .await
+            .expect("repository");
+        let staged = fx
+            .storage_dir
+            .join(format!("incus-staged-{}", Uuid::new_v4()));
+        tokio::fs::write(&staged, bytes).await.unwrap();
+        let token = Uuid::new_v4();
+        let storage_key = format!("incus/{}/{token}/{IMAGE}", fx.repo_id);
+        let outcome = super::run_finalize(
+            &fx.state,
+            &repo,
+            &super::FinalizeParams {
+                session_id: Uuid::new_v4(),
+                repo_id: fx.repo_id,
+                artifact_path: IMAGE.to_string(),
+                product: PRODUCT.to_string(),
+                version: "20261201".to_string(),
+                size_bytes: bytes.len() as i64,
+                checksum: sha(bytes),
+                storage_key: storage_key.clone(),
+                user_id: fx.user_id,
+                metadata: serde_json::json!({}),
+                sealed_path: staged.clone(),
+                committed_offset: bytes.len() as i64,
+                final_path: None,
+                finalize_token: token,
+                staged_part_keys: Vec::new(),
+                enqueue_sync_tasks: false,
+            },
+        )
+        .await;
+        let _ = tokio::fs::remove_file(&staged).await;
+        let left_behind = fx
+            .state
+            .storage_for_repo(&repo.storage_location())
+            .expect("storage")
+            .exists(&storage_key)
+            .await
+            .unwrap_or(true);
+        (outcome, left_behind)
+    }
+
+    async fn row(fx: &tdh::Fixture) -> (Uuid, String, Option<String>, String) {
+        sqlx::query_as(
+            "SELECT id, checksum_sha256::text, quarantine_status, storage_key FROM artifacts \
+             WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(IMAGE)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("artifact row")
+    }
+
+    async fn download(fx: &tdh::Fixture, bearer: &str) -> (StatusCode, Bytes) {
+        send(
+            fx,
+            bearer,
+            "GET",
+            format!("/incus/{}/images/{IMAGE}", fx.repo_key),
+            None,
+            "application/octet-stream",
+        )
+        .await
+    }
+
+    /// Whether `streams/v1/images.json` and `streams/v1/index.json` list
+    /// PRODUCT.
+    async fn listed(fx: &tdh::Fixture, bearer: &str) -> (bool, bool) {
+        let mut out = [false; 2];
+        for (i, doc) in ["images.json", "index.json"].into_iter().enumerate() {
+            let (s, b) = send(
+                fx,
+                bearer,
+                "GET",
+                format!("/incus/{}/streams/v1/{doc}", fx.repo_key),
+                None,
+                "application/json",
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{doc}: {}", text(&b));
+            out[i] = String::from_utf8_lossy(&b).contains(PRODUCT);
+        }
+        (out[0], out[1])
+    }
+
+    async fn teardown(fx: tdh::Fixture, extra_users: &[Uuid]) {
+        for sql in [
+            "DELETE FROM incus_upload_sessions WHERE repository_id = $1",
+            "DELETE FROM scan_results WHERE repository_id = $1",
+            "DELETE FROM scan_policies WHERE repository_id = $1",
+            "DELETE FROM repository_config WHERE repository_id = $1",
+            "DELETE FROM repository_signing_config WHERE repository_id = $1",
+            "DELETE FROM signing_key_audit WHERE signing_key_id IN \
+             (SELECT id FROM signing_keys WHERE repository_id = $1)",
+            "DELETE FROM signing_keys WHERE repository_id = $1",
+            "DELETE FROM oci_gc_candidates WHERE source_repository_id = $1",
+        ] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(fx.repo_id)
+                .execute(&fx.pool)
+                .await;
+        }
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        for id in extra_users {
+            tdh::cleanup_user(&fx.pool, *id).await;
+        }
+        fx.teardown().await;
+    }
+
+    /// With the repository's upload quarantine on, a pushed image is held:
+    /// its row carries the upload hold and its download is refused.
+    #[tokio::test]
+    async fn upload_applies_the_upload_quarantine_hold() {
+        let Some(fx) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let dev = bearer(&fx, fx.user_id).await;
+        enable_quarantine(&fx).await;
+        // Control: the repository asks for an upload hold.
+        let hold =
+            crate::services::quarantine_service::upload_hold_until(&fx.pool, fx.repo_id).await;
+        assert!(hold.is_some(), "control: the upload quarantine is on");
+
+        let (s, status, id) = push(&fx, &dev, B1).await;
+        let (row_id, sum, q, _) = row(&fx).await;
+        let (s_dl, body) = download(&fx, &dev).await;
+        eprintln!("after push: quarantine_status={q:?}; download -> {s_dl}");
+        teardown(fx, &[]).await;
+
+        assert_eq!((s, status.as_str()), (StatusCode::ACCEPTED, "completed"));
+        assert_eq!(Some(row_id), id);
+        assert_eq!(sum.trim(), sha(B1));
+        assert_eq!(q.as_deref(), Some("quarantined"), "the image row is held");
+        assert!(
+            !s_dl.is_success() && body.as_ref() != B1,
+            "a held image is not downloadable: {s_dl}"
+        );
+    }
+
+    /// An image that was released by an administrator, scanned clean and
+    /// signed cannot be replaced by a plain PUT of other bytes to its path:
+    /// the PUT is refused and the reviewed bytes stay served.
+    #[tokio::test]
+    async fn plain_put_does_not_replace_a_reviewed_image() {
+        let Some(fx) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let dev = bearer(&fx, fx.user_id).await;
+        let (admin_id, admin) = admin(&fx).await;
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'critical', true, false, true)",
+        )
+        .bind(format!("incus-publish-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("scan policy");
+        let signing = crate::services::signing_service::SigningService::new(
+            fx.pool.clone(),
+            &fx.state.config.jwt_secret,
+        );
+        let key = signing
+            .create_key(crate::services::signing_service::CreateKeyRequest {
+                repository_id: Some(fx.repo_id),
+                name: format!("incus-publish-{}", fx.repo_key),
+                key_type: "rsa".to_string(),
+                algorithm: "rsa2048".to_string(),
+                uid_name: None,
+                uid_email: None,
+                created_by: None,
+            })
+            .await
+            .expect("create signing key");
+        signing
+            .update_signing_config(fx.repo_id, Some(key.id), false, true, false)
+            .await
+            .expect("attach signing key");
+
+        let (s, status, id) = push(&fx, &dev, B1).await;
+        assert_eq!((s, status.as_str()), (StatusCode::ACCEPTED, "completed"));
+        let id1 = id.expect("artifact id");
+        // Control: the scan gate is live, unscanned B1 is refused.
+        let (s_unscanned, _) = download(&fx, &dev).await;
+        assert_eq!(s_unscanned, StatusCode::FORBIDDEN, "unscanned B1 refused");
+
+        // Review of B1: held and released by an administrator, scanned
+        // clean, signed by an administrator.
+        let json = "application/json";
+        for action in ["quarantine", "release"] {
+            let (s_q, b) = send(
+                &fx,
+                &admin,
+                "POST",
+                format!("/api/v1/quarantine/{id1}/{action}"),
+                Some(b"{}".to_vec()),
+                json,
+            )
+            .await;
+            eprintln!("POST {action} -> {s_q} {}", text(&b));
+        }
+        let svc = ScanResultService::new(fx.pool.clone());
+        let scan = svc
+            .create_scan_result_with_checksum(id1, fx.repo_id, "dependency", Some(&sha(B1)))
+            .await
+            .expect("scan row");
+        assert!(svc
+            .complete_scan(
+                scan.id,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                Some("test"),
+                chrono::Utc::now(),
+                "complete",
+                None,
+                None,
+                None
+            )
+            .await
+            .expect("complete scan"));
+        let (s_sign, b) = send(
+            &fx,
+            &admin,
+            "POST",
+            format!("/api/v1/signing/artifacts/{id1}/sign"),
+            None,
+            json,
+        )
+        .await;
+        assert!(s_sign.is_success(), "admin signs B1: {s_sign} {}", text(&b));
+        let (_, _, q1, _) = row(&fx).await;
+        assert_eq!(q1.as_deref(), Some("released"), "B1 was released");
+        let (s_b1, body) = download(&fx, &dev).await;
+        assert_eq!(
+            (s_b1, body.as_ref()),
+            (StatusCode::OK, B1),
+            "control: reviewed B1 served"
+        );
+
+        // A plain PUT of B2 to the same path.
+        let (s2, status2, _) = push(&fx, &dev, B2).await;
+        let (row_id, sum, q2, _) = row(&fx).await;
+        let (s_dl, body) = download(&fx, &dev).await;
+        eprintln!(
+            "after B2 push: PUT {s2}, session {status2}; row checksum is B1: {}, \
+             quarantine_status={q2:?}; download -> {s_dl}, served B2: {}",
+            sum.trim() == sha(B1),
+            body.as_ref() == B2
+        );
+        teardown(fx, &[admin_id]).await;
+
+        assert_eq!(
+            s2,
+            StatusCode::CONFLICT,
+            "a published image path is refused"
+        );
+        assert_eq!(row_id, id1);
+        assert_eq!(sum.trim(), sha(B1), "the row still describes B1");
+        assert_eq!(
+            (s_dl, body.as_ref()),
+            (StatusCode::OK, B1),
+            "the reviewed B1 stays served"
+        );
+    }
+
+    /// The finalize decides again with the row write: an upload that got
+    /// past the check before its 202 (a second upload racing the first) is
+    /// refused there, and its bytes never replace the served image's.
+    #[tokio::test]
+    async fn refused_finalize_keeps_the_served_bytes() {
+        let Some(fx) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let dev = bearer(&fx, fx.user_id).await;
+        let (s, status, id) = push(&fx, &dev, B1).await;
+        assert_eq!((s, status.as_str()), (StatusCode::ACCEPTED, "completed"));
+
+        // A finalize of B2 for the same path, as the background task of an
+        // upload accepted before B1 committed runs it.
+        let (outcome, left_behind) = finalize(&fx, B2).await;
+        let (row_id, sum, _, _) = row(&fx).await;
+        let (s_dl, body) = download(&fx, &dev).await;
+        teardown(fx, &[]).await;
+
+        assert_eq!(outcome, Err(IMMUTABLE.to_string()));
+        assert_eq!(Some(row_id), id);
+        assert_eq!(sum.trim(), sha(B1));
+        assert_eq!((s_dl, body.as_ref()), (StatusCode::OK, B1));
+        assert!(!left_behind, "the refused upload removes its own object");
+    }
+
+    /// A finalize refused because the path is live, when the live image holds
+    /// exactly its bytes (a retried push that raced the first one's
+    /// finalize), reports the published image instead of a failure, and
+    /// still removes its own object.
+    #[tokio::test]
+    async fn finalize_of_the_live_images_own_bytes_completes() {
+        let Some(fx) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let dev = bearer(&fx, fx.user_id).await;
+        let (_, status, id) = push(&fx, &dev, B1).await;
+        assert_eq!(status, "completed");
+        let (outcome, left_behind) = finalize(&fx, B1).await;
+        let (row_id, sum, _, _) = row(&fx).await;
+        teardown(fx, &[]).await;
+
+        assert_eq!(
+            outcome,
+            Ok(row_id),
+            "the session completes on the live image"
+        );
+        assert_eq!(Some(row_id), id);
+        assert_eq!(sum.trim(), sha(B1));
+        assert!(!left_behind, "the duplicate upload removes its own object");
+    }
+
+    /// Two finalizes of one new image path at once publish exactly one image:
+    /// the other is refused, the row describes the bytes that are served,
+    /// and the loser's object is removed.
+    #[tokio::test]
+    async fn concurrent_finalizes_publish_one_image() {
+        let Some(fx) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let dev = bearer(&fx, fx.user_id).await;
+        let ((first, first_left), (second, second_left)) =
+            tokio::join!(finalize(&fx, B1), finalize(&fx, B2));
+        let (row_id, sum, _, _) = row(&fx).await;
+        let (s_dl, body) = download(&fx, &dev).await;
+        teardown(fx, &[]).await;
+
+        let (winner, winner_left, loser, loser_left, bytes) = match (&first, &second) {
+            (Ok(_), Err(_)) => (&first, first_left, &second, second_left, B1),
+            (Err(_), Ok(_)) => (&second, second_left, &first, first_left, B2),
+            _ => panic!("exactly one finalize publishes: {first:?} {second:?}"),
+        };
+        assert_eq!(winner, &Ok(row_id));
+        assert!(winner_left, "the published image keeps its object");
+        assert_eq!(loser, &Err(IMMUTABLE.to_string()));
+        assert!(!loser_left, "the refused finalize removes its own object");
+        assert_eq!(sum.trim(), sha(bytes));
+        assert_eq!((s_dl, body.as_ref()), (StatusCode::OK, bytes));
+    }
+
+    /// A deleted image is restored by pushing its own bytes again (the row
+    /// comes back, the object it named goes to storage GC, the upload hold
+    /// applies); other bytes for its path are refused.
+    #[tokio::test]
+    async fn deleted_image_is_restored_only_with_its_own_bytes() {
+        let Some(fx) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let dev = bearer(&fx, fx.user_id).await;
+        let (admin_id, admin) = admin(&fx).await;
+        let (_, status, id) = push(&fx, &dev, B1).await;
+        assert_eq!(status, "completed");
+        let (_, _, _, first_key) = row(&fx).await;
+        let (s_del, b) = send(
+            &fx,
+            &admin,
+            "DELETE",
+            format!("/incus/{}/images/{IMAGE}", fx.repo_key),
+            None,
+            "application/octet-stream",
+        )
+        .await;
+        assert_eq!(s_del, StatusCode::NO_CONTENT, "delete: {}", text(&b));
+        enable_quarantine(&fx).await;
+
+        let (s_other, status_other, _) = push(&fx, &dev, B2).await;
+        let (s_same, status_same, id_same) = push(&fx, &dev, B1).await;
+        let (row_id, sum, q, key) = row(&fx).await;
+        let journalled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oci_gc_candidates \
+             WHERE source_repository_id = $1 AND storage_key = $2)",
+        )
+        .bind(fx.repo_id)
+        .bind(&first_key)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        eprintln!(
+            "other bytes -> {s_other} {status_other}; same bytes -> {s_same} {status_same}; \
+             quarantine_status={q:?}; first object journalled for GC: {journalled}"
+        );
+        teardown(fx, &[admin_id]).await;
+
+        assert_eq!(s_other, StatusCode::CONFLICT, "other bytes are refused");
+        assert_eq!(
+            (s_same, status_same.as_str()),
+            (StatusCode::ACCEPTED, "completed")
+        );
+        assert_eq!((id_same, Some(row_id)), (id, id), "the same row comes back");
+        assert_eq!(sum.trim(), sha(B1));
+        assert_ne!(key, first_key, "the row names the new upload's object");
+        assert!(journalled, "the object the deleted row named goes to GC");
+        assert_eq!(q.as_deref(), Some("quarantined"), "the restore is held");
+    }
+
+    /// The chunked completion refuses a published image path too, and ends
+    /// the session.
+    #[tokio::test]
+    async fn chunked_complete_over_a_published_image_is_refused() {
+        let Some(fx) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let dev = bearer(&fx, fx.user_id).await;
+        // The session starts before B1 is published, so it gets past the
+        // start-time refusal and meets the published image at completion.
+        let (s_start, b) = send(
+            &fx,
+            &dev,
+            "POST",
+            format!("/incus/{}/images/{IMAGE}/uploads", fx.repo_key),
+            None,
+            "application/octet-stream",
+        )
+        .await;
+        assert_eq!(s_start, StatusCode::ACCEPTED, "start: {}", text(&b));
+        let json: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let session: Uuid = json["session_id"].as_str().unwrap().parse().unwrap();
+        let (_, status, _) = push(&fx, &dev, B1).await;
+        assert_eq!(status, "completed");
+        let (s_done, b) = send(
+            &fx,
+            &dev,
+            "PUT",
+            format!("/incus/{}/uploads/{session}", fx.repo_key),
+            Some(B2.to_vec()),
+            "application/octet-stream",
+        )
+        .await;
+        let outcome = if s_done == StatusCode::ACCEPTED {
+            Some(await_session(&fx, session).await)
+        } else {
+            None
+        };
+        let session_left: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM incus_upload_sessions WHERE id = $1)")
+                .bind(session)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        let (_, sum, _, _) = row(&fx).await;
+        let (s_dl, body) = download(&fx, &dev).await;
+        eprintln!(
+            "complete -> {s_done} {} (finalize {outcome:?}); session left: {session_left}",
+            text(&b)
+        );
+        teardown(fx, &[]).await;
+
+        assert_eq!(s_done, StatusCode::CONFLICT, "{}", text(&b));
+        assert!(!session_left, "the refused session is ended");
+        assert_eq!(sum.trim(), sha(B1));
+        assert_eq!((s_dl, body.as_ref()), (StatusCode::OK, B1));
+    }
+
+    /// A chunked upload to the path of a live image is refused when the
+    /// session starts, before any chunk is sent, and no session is recorded.
+    #[tokio::test]
+    async fn chunked_start_over_a_published_image_is_refused() {
+        let Some(fx) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let dev = bearer(&fx, fx.user_id).await;
+        let (_, status, _) = push(&fx, &dev, B1).await;
+        assert_eq!(status, "completed");
+        let (s_start, b) = send(
+            &fx,
+            &dev,
+            "POST",
+            format!("/incus/{}/images/{IMAGE}/uploads", fx.repo_key),
+            Some(B2.to_vec()),
+            "application/octet-stream",
+        )
+        .await;
+        let sessions: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM incus_upload_sessions \
+             WHERE repository_id = $1 AND status <> 'completed'",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        teardown(fx, &[]).await;
+
+        assert_eq!(s_start, StatusCode::CONFLICT, "start: {}", text(&b));
+        assert!(text(&b).contains(IMMUTABLE), "{}", text(&b));
+        assert_eq!(sessions, 0, "no session for a refused start");
+    }
+
+    /// An image the repository's scan policy refuses (here: unscanned, with
+    /// `block_unscanned`) is left out of `images.json` and `index.json`, as
+    /// its download is refused.
+    #[tokio::test]
+    async fn scan_policy_refused_image_is_left_out_of_the_simplestreams_index() {
+        let Some(fx) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let dev = bearer(&fx, fx.user_id).await;
+        let (_, status, _) = push(&fx, &dev, B1).await;
+        assert_eq!(status, "completed");
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'critical', true, false, true)",
+        )
+        .bind(format!("incus-index-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert block_unscanned policy");
+        let (s_dl, _) = download(&fx, &dev).await;
+        let listing = listed(&fx, &dev).await;
+        teardown(fx, &[]).await;
+
+        assert_ne!(s_dl, StatusCode::OK, "the download gate refuses the image");
+        assert_eq!(listing, (false, false), "the index leaves it out too");
+    }
+
+    /// A version is listed whole or not at all: with one of its two files
+    /// held, the version (here the product's only one) is left out, instead
+    /// of being offered without its rootfs.
+    #[tokio::test]
+    async fn version_with_a_held_file_is_left_out_whole() {
+        let Some(fx) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let dev = bearer(&fx, fx.user_id).await;
+        let (_, status, rootfs) = push(&fx, &dev, B1).await;
+        assert_eq!(status, "completed");
+        let (s, b) = send(
+            &fx,
+            &dev,
+            "PUT",
+            format!(
+                "/incus/{}/images/{PRODUCT}/20261201/incus.tar.xz",
+                fx.repo_key
+            ),
+            Some(B2.to_vec()),
+            "application/octet-stream",
+        )
+        .await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{}", text(&b));
+        let json: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        let session: Uuid = json["session_id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(await_session(&fx, session).await.0, "completed");
+        // Control: both files open, the version is listed.
+        let open = listed(&fx, &dev).await;
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_status = 'quarantined', \
+             quarantine_until = NOW() + interval '1 hour', quarantine_source = 'upload' \
+             WHERE id = $1",
+        )
+        .bind(rootfs.expect("rootfs id"))
+        .execute(&fx.pool)
+        .await
+        .expect("hold the rootfs");
+        let half_held = listed(&fx, &dev).await;
+        teardown(fx, &[]).await;
+
+        assert_eq!(open, (true, true));
+        assert_eq!(half_held, (false, false), "no half-listed version");
+    }
+
+    /// The SimpleStreams index lists only images the download gate serves:
+    /// an image under a hold is left out of `images.json` and of
+    /// `index.json`, and listed once the hold has lapsed.
+    #[tokio::test]
+    async fn held_image_is_left_out_of_the_simplestreams_index() {
+        let Some(fx) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let dev = bearer(&fx, fx.user_id).await;
+        let (_, status, id) = push(&fx, &dev, B1).await;
+        assert_eq!(status, "completed");
+        let id = id.expect("artifact id");
+        // Control: an image with no hold is listed.
+        let open = listed(&fx, &dev).await;
+
+        let set_hold = |offset: &'static str| {
+            let pool = fx.pool.clone();
+            async move {
+                sqlx::query(
+                    "UPDATE artifacts SET quarantine_status = 'quarantined', \
+                     quarantine_until = NOW() + $2::interval, quarantine_source = 'upload' \
+                     WHERE id = $1",
+                )
+                .bind(id)
+                .bind(offset)
+                .execute(&pool)
+                .await
+                .expect("set hold");
+            }
+        };
+        set_hold("1 hour").await;
+        let (s_dl, _) = download(&fx, &dev).await;
+        let held = listed(&fx, &dev).await;
+        set_hold("-1 minute").await;
+        let lapsed = listed(&fx, &dev).await;
+        eprintln!(
+            "(images.json, index.json) lists the product: open {open:?}, held {held:?} \
+             (download {s_dl}), lapsed {lapsed:?}"
+        );
+        teardown(fx, &[]).await;
+
+        assert_eq!(open, (true, true), "control: an open image is listed");
+        assert!(!s_dl.is_success(), "control: the held image is refused");
+        assert_eq!(held, (false, false), "a held image is not listed");
+        assert_eq!(lapsed, (true, true), "a lapsed hold lists it again");
     }
 }
