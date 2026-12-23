@@ -855,12 +855,7 @@ fn build_simple_root_response(
     // the request Content-Type, which is the media type of the request *body*,
     // not a negotiation signal — a client sending `Content-Type: ...+json`
     // with `Accept: text/html` would wrongly receive JSON.
-    let accept = headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let negotiation = simple_accept(accept);
+    let negotiation = simple_accept(headers);
     if negotiation.wants_json {
         let json = serde_json::json!({
             "meta": { "api-version": "1.2" },
@@ -999,12 +994,7 @@ async fn simple_project(
     // PEP 691 content negotiation also governs the proxy path: a JSON client
     // must get the upstream's JSON representation (which carries PEP 700
     // `upload-time`), not its HTML index (which rarely does).
-    let negotiation = simple_accept(
-        headers
-            .get("accept")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or(""),
-    );
+    let negotiation = simple_accept(&headers);
 
     let wants_json = negotiation.wants_json;
 
@@ -1633,12 +1623,7 @@ fn build_simple_project_response(
     artifacts: &[SimpleProjectArtifact],
     tracks: &[String],
 ) -> Result<Response, Response> {
-    let accept = headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    let negotiation = simple_accept(accept);
+    let negotiation = simple_accept(headers);
     if negotiation.wants_json {
         // PEP 691 JSON response
         let files: Vec<serde_json::Value> = artifacts
@@ -8977,11 +8962,17 @@ impl SimpleAccept {
 /// counted for either side, although RFC 9110 would let them match: counting
 /// them would change the answer for clients that send only a wildcard, which
 /// have always got the HTML default.
-fn simple_accept(accept: &str) -> SimpleAccept {
+fn simple_accept(headers: &HeaderMap) -> SimpleAccept {
     let mut versioned_q = 0.0_f32;
     let mut json_q = 0.0_f32;
     let mut html_q = 0.0_f32;
-    for range in accept.split(',') {
+    // Repeated Accept fields form one list. Compare weights across all lines.
+    let ranges = headers
+        .get_all("accept")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|line| line.split(','));
+    for range in ranges {
         let mut parts = range.split(';');
         let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
         let q = parts
@@ -16374,6 +16365,41 @@ mod tests {
     }
 
     #[test]
+    fn simple_accept_combines_repeated_fields_6368() {
+        for (first, second, expected) in [
+            (
+                "text/html;q=0.1",
+                PEP691_HTML_CONTENT_TYPE,
+                PEP691_HTML_CONTENT_TYPE,
+            ),
+            (
+                PEP691_HTML_CONTENT_TYPE,
+                PEP691_JSON_CONTENT_TYPE,
+                PEP691_JSON_CONTENT_TYPE,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json;q=0.2",
+                "text/html",
+                "text/html; charset=utf-8",
+            ),
+        ] {
+            let mut split = HeaderMap::new();
+            split.append("accept", first.parse().unwrap());
+            split.append("accept", second.parse().unwrap());
+            let mut combined = HeaderMap::new();
+            combined.insert("accept", format!("{first}, {second}").parse().unwrap());
+            for headers in [&split, &combined] {
+                for response in [
+                    build_simple_root_response(headers, "repo", &[]).unwrap(),
+                    build_simple_project_response(headers, "repo", "pkg", &[], &[]).unwrap(),
+                ] {
+                    assert_eq!(response.headers()[CONTENT_TYPE], expected, "{headers:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn simple_html_validators_are_representation_specific_6368() {
         for root in [true, false] {
             let render = |headers: &HeaderMap| {
@@ -16431,7 +16457,9 @@ mod tests {
             ("*/*", false),
             ("", false),
         ] {
-            assert_eq!(simple_accept(accept).wants_json, json, "{accept}");
+            let mut headers = HeaderMap::new();
+            headers.insert("accept", accept.parse().unwrap());
+            assert_eq!(simple_accept(&headers).wants_json, json, "{accept}");
         }
     }
 
