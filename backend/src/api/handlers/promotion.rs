@@ -307,7 +307,7 @@ pub async fn stream_copy_artifact(
 ///
 /// `NotEvaluated` covers the non-fatal cases where skipping the gate is the
 /// documented behaviour:
-///   * `skip_policy_check = true` in the request (the admin break-glass
+///   * `skip_policy_check = true` in the request (the break-glass
 ///     override, #4203)
 ///   * `quality_check_service` is not wired into application state
 ///   * the repository has no enabled gate, or the artifact has no health
@@ -614,10 +614,17 @@ fn ensure_promotion_authorized(is_admin: bool, has_promote_scope: bool) -> Resul
     Ok(())
 }
 
-/// `skip_policy_check` is a break-glass ADMIN override (#4203): one flag
-/// switches off the quality gate, the CVE/licence policy and the promotion
-/// rules together, so honouring it for any caller holding `promote:artifacts`
-/// would hand every scoped CI token a standing policy bypass. A non-admin
+/// The API-token scope that lets a non-admin caller set `skip_policy_check`.
+/// Admin-only to mint (see [`crate::services::token_service::ADMIN_ONLY_SCOPES`]).
+pub(crate) const SKIP_POLICY_SCOPE: &str = "promote:skip-policy";
+
+/// `skip_policy_check` is a break-glass override (#4203): one flag switches
+/// off the quality gate, the CVE/licence policy and the promotion rules
+/// together, so honouring it for any caller holding `promote:artifacts` would
+/// hand every scoped CI token a standing policy bypass. It is allowed for an
+/// admin, and for an API token an admin minted with the separate
+/// [`SKIP_POLICY_SCOPE`], so a release job can run the override without an
+/// admin credential while routine promotion tokens still cannot. Any other
 /// caller that sets the flag is refused with 403 naming it — failing loudly
 /// beats silently evaluating anyway, because the caller passed the flag
 /// believing the checks did not run and must not be allowed to keep that
@@ -625,12 +632,16 @@ fn ensure_promotion_authorized(is_admin: bool, has_promote_scope: bool) -> Resul
 ///
 /// Pure so the allow/deny decision is unit-testable without a database;
 /// enforced for both promote routes inside [`authorize_and_resolve_promotion`].
-fn ensure_skip_policy_check_authorized(is_admin: bool, skip_policy_check: bool) -> Result<()> {
-    if skip_policy_check && !is_admin {
-        return Err(AppError::Authorization(
-            "skip_policy_check is an admin-only override; remove the flag or promote as an admin"
-                .to_string(),
-        ));
+fn ensure_skip_policy_check_authorized(
+    is_admin: bool,
+    has_skip_policy_scope: bool,
+    skip_policy_check: bool,
+) -> Result<()> {
+    if skip_policy_check && !is_admin && !has_skip_policy_scope {
+        return Err(AppError::Authorization(format!(
+            "skip_policy_check needs an admin or a token with the '{SKIP_POLICY_SCOPE}' scope; \
+             remove the flag or use such a credential"
+        )));
     }
     Ok(())
 }
@@ -818,9 +829,11 @@ async fn authorize_and_resolve_promotion(
     // promote capability they were never granted.
     let has_promote_scope = auth.is_api_token && auth.has_scope("promote:artifacts");
     ensure_promotion_authorized(auth.is_admin, has_promote_scope)?;
-    // The break-glass override is admin-only (#4203): checked at the shared
-    // choke point so neither the single nor the bulk route can forget it.
-    ensure_skip_policy_check_authorized(auth.is_admin, skip_policy_check)?;
+    // The break-glass override (#4203): checked at the shared choke point so
+    // neither the single nor the bulk route can forget it. Same API-token
+    // guard as above: `has_scope` is true for every session.
+    let has_skip_policy_scope = auth.is_api_token && auth.has_scope(SKIP_POLICY_SCOPE);
+    ensure_skip_policy_check_authorized(auth.is_admin, has_skip_policy_scope, skip_policy_check)?;
 
     let repo_service = RepositoryService::new(state.db.clone());
 
@@ -2089,7 +2102,7 @@ pub async fn promote_artifact(
 
     let mut policy_violations: Vec<PolicyViolation> = vec![];
     let mut gate_results: Vec<GateResult> = vec![];
-    // #4203: an admin's skip_policy_check override is recorded in the audit
+    // #4203: the skip_policy_check override is recorded in the audit
     // trail as exactly that — not as a policy that ran and passed.
     let mut policy_result_json = if req.skip_policy_check {
         tracing::info!(
@@ -2097,7 +2110,7 @@ pub async fn promote_artifact(
             source_repo = %repo_key,
             target_repo = %target_key,
             promoted_by = %auth.user_id,
-            "skip_policy_check admin override used for promotion"
+            "skip_policy_check override used for promotion"
         );
         skipped_policy_result_json()
     } else {
@@ -2511,7 +2524,7 @@ pub async fn promote_artifacts_bulk(
             target_repo = %target_key,
             promoted_by = %auth.user_id,
             item_count = req.artifact_ids.len(),
-            "skip_policy_check admin override used for bulk promotion"
+            "skip_policy_check override used for bulk promotion"
         );
     }
     // Tenant-ownership gate (campaign-#4 systemic authz). Enforced once for the
@@ -2694,7 +2707,7 @@ pub async fn promote_artifacts_bulk(
                 }
             };
 
-        // #4203: an item promoted under the admin's skip_policy_check override
+        // #4203: an item promoted under the skip_policy_check override
         // carries the override marker in the audit trail (the policy never
         // ran for it), not the empty-pass document a real evaluation writes.
         let item_policy_result = if req.skip_policy_check {
@@ -4093,18 +4106,24 @@ mod tests {
 
     #[test]
     fn test_skip_policy_check_admin_allowed() {
-        assert!(ensure_skip_policy_check_authorized(true, true).is_ok());
-        assert!(ensure_skip_policy_check_authorized(true, false).is_ok());
+        assert!(ensure_skip_policy_check_authorized(true, false, true).is_ok());
+        assert!(ensure_skip_policy_check_authorized(true, false, false).is_ok());
     }
 
     #[test]
     fn test_skip_policy_check_unset_always_allowed() {
-        assert!(ensure_skip_policy_check_authorized(false, false).is_ok());
+        assert!(ensure_skip_policy_check_authorized(false, false, false).is_ok());
+    }
+
+    #[test]
+    fn test_skip_policy_check_allowed_with_the_skip_policy_scope() {
+        // A non-admin API token an admin minted with `promote:skip-policy`.
+        assert!(ensure_skip_policy_check_authorized(false, true, true).is_ok());
     }
 
     #[test]
     fn test_skip_policy_check_non_admin_denied_and_names_the_flag() {
-        let err = ensure_skip_policy_check_authorized(false, true).unwrap_err();
+        let err = ensure_skip_policy_check_authorized(false, false, true).unwrap_err();
         assert!(
             matches!(err, AppError::Authorization(_)),
             "a non-admin skip_policy_check must be a 403; got {err:?}"
@@ -4112,6 +4131,10 @@ mod tests {
         assert!(
             err.to_string().contains("skip_policy_check"),
             "the refusal must name the flag so the caller knows what to drop; got {err}"
+        );
+        assert!(
+            err.to_string().contains(SKIP_POLICY_SCOPE),
+            "the refusal must name the scope that would allow it; got {err}"
         );
     }
 
@@ -7949,6 +7972,78 @@ mod tests {
             assert!(
                 !target_has_artifact(&pool, tgt, "sbskip").await,
                 "the refused bulk promote must NOT copy the artifact"
+            );
+
+            cleanup(&pool, &[src, tgt], sa).await;
+        }
+
+        /// The same rule-BLOCKED setup as the two #4203 tests above, with a
+        /// non-admin token an admin minted with `promote:skip-policy` as well:
+        /// the override is honoured and recorded in the audit trail. The
+        /// override scope alone does not promote: without `promote:artifacts`
+        /// the request is still a 403.
+        #[tokio::test]
+        async fn test_single_promote_skip_policy_check_with_skip_policy_scope() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("skp-scope-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("skp-scope-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "skp-scope-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "skp-scope-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let sa = make_tenant_admin(&pool, "skp-scope").await;
+            grant_repo(&pool, sa, src).await;
+            grant_repo(&pool, sa, tgt).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "skpscope").await;
+            make_rule(&pool, src, tgt, None, Some(720)).await;
+            let request = || {
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                })
+            };
+
+            let err = promote_artifact(
+                State(state.clone()),
+                Extension(scoped_token_ext(sa, &[SKIP_POLICY_SCOPE])),
+                Path((src_key.clone(), artifact)),
+                request(),
+            )
+            .await
+            .expect_err("the override scope alone must not promote");
+            assert!(matches!(err, AppError::Authorization(_)), "got {err:?}");
+
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(scoped_token_ext(
+                    sa,
+                    &["promote:artifacts", SKIP_POLICY_SCOPE],
+                )),
+                Path((src_key.clone(), artifact)),
+                request(),
+            )
+            .await
+            .expect("a token with promote:skip-policy may set skip_policy_check");
+            assert!(res.0.promoted, "the scoped override must promote");
+            assert!(target_has_artifact(&pool, tgt, "skpscope").await);
+
+            let promotion_id = res.0.promotion_id.expect("promotion id");
+            let (marker,): (Option<String>,) = sqlx::query_as(
+                "SELECT policy_result->>'policy_check_skipped' FROM promotion_history WHERE id = $1",
+            )
+            .bind(promotion_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read promotion history marker");
+            assert_eq!(
+                marker.as_deref(),
+                Some("true"),
+                "the audit trail must record the scoped override"
             );
 
             cleanup(&pool, &[src, tgt], sa).await;

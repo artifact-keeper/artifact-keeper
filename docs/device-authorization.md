@@ -136,8 +136,8 @@ receive a broader, refreshable session.
 
 The tokens are capped at the requested scopes the approver may grant. A
 non-admin cannot grant the admin-only scopes (`delete:artifacts`,
-`delete:repositories`, `promote:artifacts`, `trigger:sync`, `write:users`,
-`write:findings`). If none of the requested scopes can be granted, approval is
+`delete:repositories`, `promote:artifacts`, `promote:skip-policy`,
+`trigger:sync`, `write:users`, `write:findings`). If none of the requested scopes can be granted, approval is
 refused. The tokens carry no repository restriction, because only an
 unrestricted session can approve. At redemption the approver is checked again:
 an account disabled, deleted, locked or turned into a service account since
