@@ -3020,22 +3020,44 @@ enum SigningAlgRefusal {
     /// The JWK the header selects is published for a different algorithm
     /// (its `alg`) than the header names.
     KeyAlgMismatch(jsonwebtoken::Algorithm),
+    /// The token header names an algorithm `jsonwebtoken` does not know
+    /// (`ES512`, `none`), so it cannot be in the list either.
+    UnknownAlg,
 }
 
 impl SigningAlgRefusal {
-    fn alg(self) -> jsonwebtoken::Algorithm {
+    fn alg(self) -> Option<jsonwebtoken::Algorithm> {
         match self {
-            Self::NotAllowed(alg) | Self::KeyAlgMismatch(alg) => alg,
+            Self::NotAllowed(alg) | Self::KeyAlgMismatch(alg) => Some(alg),
+            Self::UnknownAlg => None,
         }
     }
 
     /// `details.reason` of the `LOGIN_FAILED` audit row.
     fn reason(self) -> &'static str {
         match self {
-            Self::NotAllowed(_) => "signing_alg_not_allowed",
+            Self::NotAllowed(_) | Self::UnknownAlg => "signing_alg_not_allowed",
             Self::KeyAlgMismatch(_) => "signing_key_alg_mismatch",
         }
     }
+}
+
+/// Whether the header of `id_token` is a JSON object whose `alg` is a string
+/// `jsonwebtoken` cannot parse, such as `ES512` or `none` (#6810).
+fn header_names_unknown_alg(id_token: &str) -> bool {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let Some(header) = id_token
+        .split('.')
+        .next()
+        .and_then(|segment| URL_SAFE_NO_PAD.decode(segment).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    header["alg"]
+        .as_str()
+        .is_some_and(|alg| alg.parse::<jsonwebtoken::Algorithm>().is_err())
 }
 
 enum IdTokenError {
@@ -3098,8 +3120,15 @@ async fn validate_id_token(
 ) -> std::result::Result<serde_json::Value, IdTokenError> {
     use jsonwebtoken::{decode_header, Algorithm};
 
-    let header = decode_header(id_token)
-        .map_err(|e| AppError::Authentication(format!("Invalid ID token header: {e}")))?;
+    let header = match decode_header(id_token) {
+        Ok(header) => header,
+        Err(_) if allowed_algs.is_some() && header_names_unknown_alg(id_token) => {
+            return Err(IdTokenError::SigningAlg(SigningAlgRefusal::UnknownAlg));
+        }
+        Err(e) => {
+            return Err(AppError::Authentication(format!("Invalid ID token header: {e}")).into())
+        }
+    };
     enforce_signing_alg(header.alg, None, allowed_algs).map_err(IdTokenError::SigningAlg)?;
 
     let jwks_uri = discovery["jwks_uri"]
@@ -7333,7 +7362,7 @@ mod tests {
             let token = sign(RS256, &uri, "nonce-6810");
             let r = refusal(validate(&uri, "/never", &token, Some(only_rs384)).await);
             assert_eq!(r, SigningAlgRefusal::NotAllowed(RS256));
-            assert_eq!(r.alg(), RS256);
+            assert_eq!(r.alg(), Some(RS256));
             assert_eq!(r.reason(), "signing_alg_not_allowed");
 
             let token = sign(RS384, &uri, "nonce-6810");
@@ -7354,13 +7383,44 @@ mod tests {
 
             let r = refusal(validate(&uri, "/jwks", &token, Some(&[RS384])).await);
             assert_eq!(r, SigningAlgRefusal::KeyAlgMismatch(RS384));
-            assert_eq!(r.alg(), RS384);
+            assert_eq!(r.alg(), Some(RS384));
             assert_eq!(r.reason(), "signing_key_alg_mismatch");
 
             let claims = validate(&uri, "/jwks", &token, None)
                 .await
                 .unwrap_or_else(|_| panic!("no list keeps the previous behaviour"));
             assert_eq!(claims["sub"], "sub-6810");
+            server.verify().await;
+        }
+
+        /// A header alg `jsonwebtoken` does not know is refused as outside
+        /// the list when one is set, before the JWKS is fetched, and stays an
+        /// invalid header without one
+        #[tokio::test]
+        async fn validate_id_token_refuses_an_unknown_header_alg_under_a_list() {
+            use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+            use base64::Engine;
+            let (server, _guard, uri) = idp().await;
+            mount_jwks(&server, "/never", "RS256", 0).await;
+            for alg in ["ES512", "none"] {
+                let header = URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#));
+                let body = URL_SAFE_NO_PAD.encode(r#"{"sub":"sub-6810"}"#);
+                let token = format!("{header}.{body}.c2ln");
+
+                let r = refusal(validate(&uri, "/never", &token, Some(&[RS384])).await);
+                assert_eq!(r, SigningAlgRefusal::UnknownAlg, "{alg}");
+                assert_eq!(r.alg(), None);
+                assert_eq!(r.reason(), "signing_alg_not_allowed");
+
+                match validate(&uri, "/never", &token, None).await {
+                    Err(IdTokenError::Invalid(AppError::Authentication(msg))) => {
+                        assert!(msg.contains("header"), "{alg}: {msg}")
+                    }
+                    Err(IdTokenError::Invalid(e)) => panic!("{alg}: unexpected error {e}"),
+                    Err(IdTokenError::SigningAlg(r)) => panic!("{alg}: unexpected refusal {r:?}"),
+                    Ok(_) => panic!("{alg}: must not verify"),
+                }
+            }
             server.verify().await;
         }
 
