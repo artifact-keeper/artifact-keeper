@@ -310,6 +310,7 @@ pub async fn stream_copy_artifact(
 ///   * `skip_policy_check = true` in the request (the admin break-glass
 ///     override, #4203)
 ///   * `quality_check_service` is not wired into application state
+///   * the applicable gate has `enforce_on_promotion` off
 ///   * the repository has no enabled gate, or the artifact has no health
 ///     score yet (the `AppError::NotFound` defaults, #4156)
 ///
@@ -363,8 +364,12 @@ pub async fn evaluate_gate_once(
     let Some(qc) = quality_check_service else {
         return Ok(GateOutcome::NotEvaluated);
     };
-    match qc.evaluate_quality_gate(artifact_id, repository_id).await {
-        Ok(eval) => Ok(classify_gate_evaluation(eval)),
+    match qc
+        .evaluate_quality_gate_for_promotion(artifact_id, repository_id)
+        .await
+    {
+        Ok(Some(eval)) => Ok(classify_gate_evaluation(eval)),
+        Ok(None) => Ok(GateOutcome::NotEvaluated),
         Err(e) if gate_error_is_no_op(&e) => {
             tracing::debug!(
                 "Quality gate not evaluated for artifact {}: {}",
@@ -8067,6 +8072,204 @@ mod tests {
                 !target_has_artifact(&pool, tgt, "gbfclosed").await,
                 "the artifact must NOT be promoted when the gate cannot run"
             );
+
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// A blocking gate on `src` that the artifact fails (health 20 under a
+        /// minimum of 100), with `enforce_on_promotion` as given, and a state
+        /// that evaluates gates.
+        async fn state_with_failing_gate(
+            pool: &sqlx::PgPool,
+            state: &SharedState,
+            src: Uuid,
+            artifact: Uuid,
+            enforce_on_promotion: bool,
+        ) -> (SharedState, Uuid) {
+            let gate: Uuid = sqlx::query_scalar(
+                "INSERT INTO quality_gates (repository_id, name, min_health_score, action, \
+                     is_enabled, accepted_grade_status, enforce_on_promotion) \
+                 VALUES ($1, $2, 100, 'block', true, 'any', $3) RETURNING id",
+            )
+            .bind(src)
+            .bind(format!("gate-7411-{src}"))
+            .bind(enforce_on_promotion)
+            .fetch_one(pool)
+            .await
+            .expect("gate");
+            sqlx::query(
+                "INSERT INTO artifact_health_scores (artifact_id, health_score, health_grade, \
+                     calculated_at, last_checked_at) VALUES ($1, 20, 'F', NOW(), NOW())",
+            )
+            .bind(artifact)
+            .execute(pool)
+            .await
+            .expect("health");
+            let mut app = (**state).clone();
+            app.quality_check_service =
+                Some(std::sync::Arc::new(QualityCheckService::new(pool.clone())));
+            (std::sync::Arc::new(app), gate)
+        }
+
+        async fn set_enforce_on_promotion(pool: &sqlx::PgPool, gate: Uuid, on: bool) {
+            sqlx::query("UPDATE quality_gates SET enforce_on_promotion = $2 WHERE id = $1")
+                .bind(gate)
+                .bind(on)
+                .execute(pool)
+                .await
+                .expect("flip gate");
+        }
+
+        /// #7411: a gate with `enforce_on_promotion` off does not block a promotion.
+        #[tokio::test]
+        async fn test_single_promote_skips_a_gate_not_enforced_on_promotion_7411() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr7411-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr7411-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "g7411-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "g7411-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "g7411").await;
+            let base = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&base, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "g7411").await;
+            let (state, gate) = state_with_failing_gate(&pool, &base, src, artifact, true).await;
+            let promote = || {
+                promote_artifact(
+                    State(state.clone()),
+                    Extension(admin_ext(user)),
+                    Path((src_key.clone(), artifact)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: Some(tgt_key.clone()),
+                        skip_policy_check: false,
+                        notes: None,
+                    }),
+                )
+            };
+
+            let err = promote().await.expect_err("an enforced gate blocks");
+            assert!(matches!(err, AppError::Conflict(_)), "got {err:?}");
+            assert!(!target_has_artifact(&pool, tgt, "g7411").await);
+
+            set_enforce_on_promotion(&pool, gate, false).await;
+            let _promoted = promote()
+                .await
+                .expect("a gate not enforced on promotion lets it through");
+            assert!(target_has_artifact(&pool, tgt, "g7411").await);
+
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// #7411: a repository gate with `enforce_on_promotion` off is the gate
+        /// that applies, the promotion does not fall back to the global gate.
+        #[tokio::test]
+        async fn test_a_repo_gate_not_enforced_does_not_fall_back_to_the_global_gate_7411() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr7411g-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr7411g-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "g7411g-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "g7411g-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "g7411g").await;
+            let base = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&base, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "g7411g").await;
+            let (state, _gate) = state_with_failing_gate(&pool, &base, src, artifact, false).await;
+            // `warn` and a check no artifact has: a test that evaluates another
+            // ungated repository in the same moment gets a warning, not a block.
+            let check = format!("check-7411-{}", Uuid::new_v4());
+            let global: Uuid = sqlx::query_scalar(
+                "INSERT INTO quality_gates (repository_id, name, min_health_score, \
+                     max_critical_issues, required_checks, action, is_enabled) \
+                 VALUES (NULL, $1, NULL, NULL, ARRAY[$1], 'warn', true) RETURNING id",
+            )
+            .bind(&check)
+            .fetch_one(&pool)
+            .await
+            .expect("global gate");
+            let res = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: false,
+                    notes: None,
+                }),
+            )
+            .await;
+            sqlx::query("DELETE FROM quality_gates WHERE id = $1")
+                .bind(global)
+                .execute(&pool)
+                .await
+                .expect("drop global gate");
+            let res = res.expect("the repository gate is off for promotion");
+            assert!(
+                res.0
+                    .policy_violations
+                    .iter()
+                    .all(|v| v.rule != "required_checks"),
+                "the global gate must not apply: {:?}",
+                res.0.policy_violations
+            );
+            assert!(target_has_artifact(&pool, tgt, "g7411g").await);
+
+            cleanup(&pool, &[src, tgt], user).await;
+        }
+
+        /// #7411: the bulk route honours `enforce_on_promotion` the same way.
+        #[tokio::test]
+        async fn test_bulk_promote_skips_a_gate_not_enforced_on_promotion_7411() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr7411b-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr7411b-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "g7411b-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "g7411b-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "g7411b").await;
+            let base = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&base, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "g7411b").await;
+            let (state, gate) = state_with_failing_gate(&pool, &base, src, artifact, true).await;
+            let promote = || {
+                promote_artifacts_bulk(
+                    State(state.clone()),
+                    Extension(admin_ext(user)),
+                    Path(src_key.clone()),
+                    Json(BulkPromoteRequest {
+                        target_repository: Some(tgt_key.clone()),
+                        artifact_ids: vec![artifact],
+                        skip_policy_check: false,
+                        notes: None,
+                    }),
+                )
+            };
+
+            let res = promote().await.expect("bulk reports per item");
+            assert_eq!(
+                (res.0.promoted, res.0.failed),
+                (0, 1),
+                "an enforced gate blocks"
+            );
+
+            set_enforce_on_promotion(&pool, gate, false).await;
+            let res = promote().await.expect("bulk reports per item");
+            assert_eq!(
+                (res.0.promoted, res.0.failed),
+                (1, 0),
+                "a gate not enforced on promotion lets it through: {:?}",
+                res.0.results
+            );
+            assert!(target_has_artifact(&pool, tgt, "g7411b").await);
 
             cleanup(&pool, &[src, tgt], user).await;
         }
