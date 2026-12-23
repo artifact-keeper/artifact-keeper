@@ -16,6 +16,30 @@ use sqlx::{PgConnection, PgPool};
 use tracing::warn;
 use uuid::Uuid;
 
+/// Lock-name namespace of the hosted Maven publish (#4837).
+pub(crate) const MAVEN_PUBLISH_LOCK_NAMESPACE: &str = "maven-publish";
+
+/// Lock-name namespace of the hosted npm publish (#5399).
+pub(crate) const NPM_PUBLISH_LOCK_NAMESPACE: &str = "npm-publish";
+
+/// Lock-name namespace of a promotion copy into a format whose hosted publish
+/// takes no [`lock_publish_key`] (GHSA-6vhh-x2pp-j3q8).
+pub(crate) const PROMOTION_COPY_LOCK_NAMESPACE: &str = "promotion-copy";
+
+/// The namespace under which a write into a repository of `format` takes
+/// [`lock_publish_key`]: the hosted publish lock of the handler that serves
+/// the format (`handler_key()`), where it has one, so a promotion copy and a
+/// hosted publish of one object serialise.
+pub(crate) fn publish_lock_namespace(
+    format: &crate::models::repository::RepositoryFormat,
+) -> &'static str {
+    match format.handler_key() {
+        "maven" => MAVEN_PUBLISH_LOCK_NAMESPACE,
+        "npm" => NPM_PUBLISH_LOCK_NAMESPACE,
+        _ => PROMOTION_COPY_LOCK_NAMESPACE,
+    }
+}
+
 /// Take the transaction-scoped advisory lock that serialises every decision
 /// about the object at one storage key.
 ///
@@ -46,6 +70,34 @@ pub(crate) async fn lock_publish_key(
     Ok(())
 }
 
+/// Whether an `artifacts` row names the object at `storage_key`: a live row,
+/// or with `count_trashed` any row.
+///
+/// On a repo-isolated backend the same key string in another repository is a
+/// different object, so only this repository's rows count there. On a shared
+/// namespace any row naming the key shares the object.
+async fn object_referenced(
+    conn: &mut PgConnection,
+    repository_id: Uuid,
+    storage_backend: &str,
+    storage_key: &str,
+    count_trashed: bool,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM artifacts \
+         WHERE storage_key = $1 AND ($4 OR is_deleted = false) \
+           AND (repository_id = $2 OR NOT $3))",
+    )
+    .bind(storage_key)
+    .bind(repository_id)
+    .bind(crate::storage::registry::backend_is_repo_isolated(
+        storage_backend,
+    ))
+    .bind(count_trashed)
+    .fetch_one(conn)
+    .await
+}
+
 /// Whether a live `artifacts` row names the object at `storage_key`.
 ///
 /// On a repo-isolated backend the same key string in another repository is a
@@ -57,18 +109,7 @@ pub(crate) async fn object_still_published(
     storage_backend: &str,
     storage_key: &str,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM artifacts \
-         WHERE storage_key = $1 AND is_deleted = false \
-           AND (repository_id = $2 OR NOT $3))",
-    )
-    .bind(storage_key)
-    .bind(repository_id)
-    .bind(crate::storage::registry::backend_is_repo_isolated(
-        storage_backend,
-    ))
-    .fetch_one(conn)
-    .await
+    object_referenced(conn, repository_id, storage_backend, storage_key, false).await
 }
 
 /// Remove the object a publish wrote when that publish never committed, unless
@@ -87,6 +128,27 @@ pub(crate) async fn discard_unreferenced_publish_object(
     storage_backend: &str,
     storage_key: &str,
 ) {
+    discard_publish_object(
+        db,
+        storage,
+        namespace,
+        (repository_id, storage_backend, storage_key),
+        false,
+    )
+    .await;
+}
+
+/// [`discard_unreferenced_publish_object`], keeping the object when a live
+/// row names it or, with `count_trashed`, any row: a trashed row's object is
+/// what a trash restore serves, and the trash keeps it until the GC purges
+/// the row (GHSA-2mmv-j8j3-cg5p).
+pub(crate) async fn discard_publish_object(
+    db: &PgPool,
+    storage: &Arc<dyn crate::storage::StorageBackend>,
+    namespace: &str,
+    (repository_id, storage_backend, storage_key): (Uuid, &str, &str),
+    count_trashed: bool,
+) {
     let result: Result<(), String> = async {
         let mut tx = db.begin().await.map_err(|e| e.to_string())?;
         lock_publish_key(
@@ -98,9 +160,15 @@ pub(crate) async fn discard_unreferenced_publish_object(
         )
         .await
         .map_err(|e| e.to_string())?;
-        if object_still_published(&mut tx, repository_id, storage_backend, storage_key)
-            .await
-            .map_err(|e| e.to_string())?
+        if object_referenced(
+            &mut tx,
+            repository_id,
+            storage_backend,
+            storage_key,
+            count_trashed,
+        )
+        .await
+        .map_err(|e| e.to_string())?
         {
             return Ok(());
         }

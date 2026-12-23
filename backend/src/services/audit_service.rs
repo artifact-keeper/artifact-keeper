@@ -1432,6 +1432,31 @@ pub fn api_token_audit_entry(
         ))
 }
 
+/// Build the `API_TOKEN_REVOKED` audit entry for a token revoked because a
+/// token it was minted with was revoked (GHSA-756c-4f93-5cmr). `actor` is
+/// the principal whose request revoked the root (`None` for the background
+/// sweep, which has no requester), the token is the resource, and `owner`
+/// goes in the details, since the actor is often not the owner (an
+/// administrator, or the root's owner when the child belongs to someone
+/// else). Same secret-free-by-construction invariant as
+/// [`api_token_audit_entry`].
+pub fn api_token_cascade_audit_entry(
+    actor: Option<Uuid>,
+    token_id: Uuid,
+    owner: Uuid,
+    surface: &str,
+) -> AuditEntry {
+    let entry = AuditEntry::new(AuditAction::ApiTokenRevoked, ResourceType::ApiToken)
+        .resource(token_id)
+        .details_typed(
+            audit_export::details::TokenDetails::new(token_id, None, surface).with_owner(owner),
+        );
+    match actor {
+        Some(actor) => entry.user(actor),
+        None => entry,
+    }
+}
+
 /// Build the `API_TOKEN_CREATED` audit entry for a mint, recording the stamped
 /// expiry and whether the instance token expiration policy shaped it (#3460),
 /// so tokens created under an enforced policy are traceable for compliance.
