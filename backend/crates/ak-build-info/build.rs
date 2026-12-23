@@ -21,11 +21,11 @@ fn main() {
     // The commit the binary reports (`/health` `commit`, the startup log's
     // `git=`), taken ONLY from the `GIT_SHA` environment variable. Every
     // build that ships sets it: docker-publish.yml passes it as a build arg
-    // to docker/Dockerfile.backend, release.yml's `build-binaries` and
-    // release-cli-caches.yml set it from the checked-out commit, and ci.yml's
-    // PR image passes it too. Without it the value is the literal `"unknown"`,
-    // which build_info and health.rs treat as valid. Nothing here reads or
-    // watches git (#6181); to embed the real commit in a local build, pass it:
+    // to docker/Dockerfile.backend, release.yml's `build-binaries` sets it
+    // from the checked-out commit, and ci.yml's PR image passes it too.
+    // Without it the value is the literal `"unknown"`, which build_info and
+    // health.rs treat as valid. Nothing here reads or watches git (#6181); to
+    // embed the real commit in a local build, pass it:
     // `GIT_SHA=$(git rev-parse HEAD) cargo build ...`.
     let git_sha = std::env::var("GIT_SHA")
         .ok()

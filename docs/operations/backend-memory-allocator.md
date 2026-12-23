@@ -61,12 +61,11 @@ Other images and builds:
 * **Compose builds from this repository** use `docker/Dockerfile.backend` and
   inherit the default.
 * **Linux release tarballs.** `.github/workflows/release.yml` builds the
-  Linux binaries with
-  `--features vendored-openssl,jemalloc`, and `release-cli-caches.yml` warms
-  the same feature set. The aarch64 leg is cross-compiled on a 4 KiB-page
-  runner, so it sets `JEMALLOC_SYS_WITH_LG_PAGE=16`; the tarball starts on
-  both 4 KiB and 64 KiB-page kernels. The macOS and Windows tarballs keep
-  their platform allocator.
+  Linux binaries with `--features vendored-openssl,jemalloc`. The aarch64 leg
+  is cross-compiled on a 4 KiB-page runner, so it sets
+  `JEMALLOC_SYS_WITH_LG_PAGE=16`; the tarball starts on both 4 KiB and
+  64 KiB-page kernels. The macOS and Windows tarballs keep their platform
+  allocator.
 * **Source builds** (`cargo build --release`) use the system allocator unless
   you ask for jemalloc:
   ```sh
