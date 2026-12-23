@@ -16364,6 +16364,30 @@ mod registration_only_upstream_6645_tests {
     }
 
     #[tokio::test]
+    async fn a_short_upstream_version_is_listed_and_downloaded_in_its_normalized_form() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let mut short = leaf(&base, "1.0");
+        short["packageContent"] = leaf(&base, "1.0.0")["packageContent"].clone();
+        let registration = serde_json::json!({"items": [{"@id": "p", "items": [short]}]});
+        mount_feed(&upstream, registration, b"nupkg").await;
+        let state = remote_state(&fx, &upstream).await;
+
+        let (_, versions) = versions_of(&fx, &state, "demo.pkg").await;
+        let (download_status, _) = download_of(&fx, &state, "1.0.0").await;
+        fx.teardown().await;
+
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&versions).unwrap(),
+            serde_json::json!({"versions": ["1.0.0"]})
+        );
+        assert_eq!(download_status, StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn a_package_the_registrations_do_not_have_is_not_found() {
         let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
             return;
