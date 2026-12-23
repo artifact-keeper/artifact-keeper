@@ -600,8 +600,14 @@ fn registration_package_content_url(
             .or_else(|| object.get(name))
             .and_then(serde_json::Value::as_str)
     };
-    let id = normalize_registration_package_id(field("id")?).ok()?;
-    let version = flatcontainer_version(field("version")?);
+    flatcontainer_nupkg_url(ak_flat, field("id")?, field("version")?)
+}
+
+/// The `.nupkg` URL of a coordinate on this proxy's flat container, or `None`
+/// when the id or version would inject path characters into it.
+fn flatcontainer_nupkg_url(ak_flat: &str, id: &str, version: &str) -> Option<String> {
+    let id = normalize_registration_package_id(id).ok()?;
+    let version = flatcontainer_version(version);
     if version.is_empty()
         || version == "."
         || version == ".."
@@ -615,6 +621,37 @@ fn registration_package_content_url(
         "{ak_flat}/{id}/{version}/{}",
         build_nupkg_filename(&id, &version)
     ))
+}
+
+/// A standalone leaf document (`{id}/{version}.json`) usually names its
+/// `catalogEntry` by URL only, so a `packageContent` that
+/// [`rewrite_v3_registration`] could not rebuild takes its id and version from
+/// the request path. Any other document is returned unchanged.
+fn rewrite_standalone_leaf_package_content(
+    body: String,
+    ak_flat: &str,
+    package_id_lower: &str,
+    subpath_segments: &[&str],
+) -> String {
+    let [file] = subpath_segments else {
+        return body;
+    };
+    let Some(url) = file
+        .strip_suffix(".json")
+        .and_then(|version| flatcontainer_nupkg_url(ak_flat, package_id_lower, version))
+    else {
+        return body;
+    };
+    let Ok(mut document) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return body;
+    };
+    match document.get_mut("packageContent") {
+        Some(content) if !content.as_str().is_some_and(|c| c.starts_with(ak_flat)) => {
+            *content = serde_json::Value::String(url);
+            document.to_string()
+        }
+        _ => body,
+    }
 }
 
 /// True when `resource_url`'s origin (host + effective port) matches the
@@ -1007,7 +1044,16 @@ async fn proxy_v3_registration_subresource(
                 .into_response()
         })
         .inspect_err(log_decode)?;
-    let rewritten = rewrite_v3_registration(body, &resources, ak_base, client_repo_key);
+    let mut rewritten = rewrite_v3_registration(body, &resources, ak_base, client_repo_key);
+    if lacks_flat_container(&resources) {
+        let (_, ak_flat) = ak_v3_bases(ak_base, client_repo_key);
+        rewritten = rewrite_standalone_leaf_package_content(
+            rewritten,
+            &ak_flat,
+            package_id_lower,
+            subpath_segments,
+        );
+    }
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(
@@ -16261,6 +16307,55 @@ mod registration_only_upstream_6645_tests {
                 .windows(up_uri.len())
                 .any(|window| window == up_uri.as_bytes()),
             "no upstream host may leak to the client: {document}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_standalone_leaf_points_package_content_at_the_flat_container() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        mount_feed(&upstream, serde_json::json!({"items": []}), b"x").await;
+        let mut document = leaf(&base, "1.0.0");
+        document["catalogEntry"] = serde_json::json!(format!("{base}/catalog/demo.pkg.1.0.0.json"));
+        Mock::given(method("GET"))
+            .and(path("/metadata/demo.pkg/1.0.0.json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(document.to_string()),
+            )
+            .mount(&upstream)
+            .await;
+        let state = remote_state(&fx, &upstream).await;
+        let repo_key = fx.repo_key.clone();
+
+        let resp = super::registration_subresource(
+            axum::extract::State(state),
+            axum::Extension(tdh::admin_auth_ext()),
+            axum::extract::Path((
+                repo_key.clone(),
+                "Demo.Pkg".to_string(),
+                "1.0.0.json".to_string(),
+            )),
+            crate::api::extractors::RequestBaseUrl("https://ak.example".to_string()),
+        )
+        .await;
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        let served: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            served["packageContent"],
+            format!(
+                "https://ak.example/nuget/{repo_key}/v3/flatcontainer/demo.pkg/1.0.0/demo.pkg.1.0.0.nupkg"
+            ),
+            "{served}"
         );
     }
 
