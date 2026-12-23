@@ -5032,8 +5032,8 @@ async fn serve_artifact(
             // inserts its `artifacts` row in the same request. A REAL artifact
             // coordinate reaching this point with no live row therefore has no
             // publish behind it — it is the object of an upload whose ledger
-            // transaction failed (see `discard_failed_maven_publish`), and the
-            // scoped prefix must not turn that rejected deploy into a 200. Only
+            // transaction failed. The scoped prefix must not turn that
+            // rejected deploy into a 200. Only
             // the two path classes the scoped read exists for are served here;
             // published artifacts resolve through their row above.
             let rowless = is_rowless_maven_path(path);
@@ -5413,7 +5413,8 @@ use super::publish_lock::MAVEN_PUBLISH_LOCK_NAMESPACE;
 /// Two holders exist: the publishing transaction of `upload` (which holds it
 /// across the storage write, so a competing first upload cannot overwrite the
 /// winner's object, #4892) and the cleanup in
-/// [`discard_failed_maven_publish`]. The lock name is the physical object:
+/// [`super::publish_lock::discard_unreferenced_publish_object`].
+/// The lock name is the physical object:
 /// backend plus key, plus the repository id on repo-isolated backends
 /// (filesystem), where the same key string in two repositories names two
 /// different objects. A hash collision between two names only serialises two
@@ -5434,109 +5435,65 @@ async fn lock_maven_publish_key(
     .await
 }
 
-/// Discard the object a hosted Maven upload wrote when the publish it was
-/// written for never commits (#4837).
-///
-/// `upload` now stores the bytes INSIDE the transaction that inserts the
-/// `artifacts` and `artifact_metadata` rows (#4892), while holding
-/// [`lock_maven_publish_key`]. If that transaction fails after the write, or
-/// its commit fails, the client gets an error while the object may stay at
-/// `storage_key`, and the download path's row-less storage fallbacks would
-/// keep serving the rejected deploy, outside the catalog's quarantine, scan,
-/// lifecycle and download accounting.
-///
-/// # Concurrent publishes of the same key
-///
-/// Every upload of one coordinate writes the same key. This cleanup and a
-/// publishing transaction both hold [`lock_maven_publish_key`] for the key:
-///
-/// * The publishing transaction holds the lock across its storage write and
-///   its commit. A competing first upload therefore waits before it can
-///   write, then sees the winner's committed row for an immutable coordinate
-///   and answers 409 without touching the winner's object. There is no
-///   post-write restore window left for a cleanup to race into.
-/// * The cleanup decides under the same lock: a live `artifacts` row naming
-///   the key means a publish has committed, and the object is left alone.
-///   While a publish transaction holds the lock the cleanup waits, and it then
-///   sees that transaction's committed row (or its rollback, in which case the
-///   failed upload runs its own cleanup).
-///
-/// The guarantee: an `artifacts` row that commits always names an object
-/// that was present when it committed, and an object left with no row is
-/// one no publish is still going to claim.
-///
-/// The lock is held across the storage delete, which only happens on this
-/// failure path. A republishable `-SNAPSHOT` overwrite writes its new bytes
-/// to an already-published artifact's key, so the live-row rule also keeps a
-/// failed republish from deleting a published artifact's object.
-///
-/// Best-effort by design: the caller is already returning the failure that
-/// triggered this, and a cleanup error must never replace that response. Any
-/// error before the delete keeps the object (fail closed). The flat-key claim
-/// is released only after the object is gone, in the same locked
-/// transaction: releasing it on a failed delete would let another repository
-/// claim, and then be served, bytes this repository could not reclaim
-/// (#2584). A delete that fails leaves an object with no catalog row, which
-/// the row-driven orphan sweep cannot see, so the warning names the key.
-async fn discard_failed_maven_publish(
+/// Limit only the wait for this key (#7445). A local setting is scoped to
+/// the transaction, so restore it before the quota and ledger operations.
+/// Leave a shorter operator-supplied timeout alone.
+async fn begin_maven_publish(
     db: &PgPool,
-    storage: &Arc<dyn crate::storage::StorageBackend>,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,
-    claim: crate::services::maven_flat_attribution::FlatKeyWriteClaim,
-) {
-    let result: Result<(), String> = async {
-        let mut tx = db.begin().await.map_err(|e| e.to_string())?;
-        lock_maven_publish_key(&mut tx, repository_id, storage_backend, storage_key)
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Response> {
+    let mut tx = db.begin().await.map_err(map_db_err)?;
+    let previous: Option<String> = sqlx::query_scalar(
+        "SELECT current_setting('lock_timeout') \
+         WHERE current_setting('lock_timeout')::interval NOT BETWEEN \
+               interval '1 millisecond' AND interval '10 seconds'",
+    )
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_db_err)?;
+    if previous.is_some() {
+        sqlx::query("SET LOCAL lock_timeout = '10s'")
+            .execute(&mut *tx)
             .await
-            .map_err(|e| e.to_string())?;
-        let still_published = super::publish_lock::object_still_published(
-            &mut tx,
-            repository_id,
-            storage_backend,
-            storage_key,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        if still_published {
-            return Ok(());
-        }
-        if let Err(e) = storage.delete(storage_key).await {
-            warn!(
-                error = %e,
-                storage_key = %storage_key,
-                "failed to remove the object of an uncommitted Maven publish; it stays \
-                 unreferenced in storage and needs manual cleanup"
-            );
-            return Ok(());
-        }
-        if let Err(e) = crate::services::maven_flat_attribution::release_flat_key_claim(
-            &mut *tx,
-            claim,
-            repository_id,
-            storage_backend,
-            storage_key,
-        )
-        .await
-        {
-            warn!(
-                error = %e,
-                storage_key = %storage_key,
-                "failed to release flat-key write claim after a failed Maven publish; \
-                 a later write or the migration-163 backfill will reconcile it"
-            );
-        }
-        tx.commit().await.map_err(|e| e.to_string())
+            .map_err(map_db_err)?;
     }
-    .await;
-    if let Err(e) = result {
-        warn!(
-            error = %e,
-            storage_key = %storage_key,
-            "could not settle the object of a failed Maven publish; keeping it"
-        );
+
+    if let Err(err) =
+        lock_maven_publish_key(&mut tx, repository_id, storage_backend, storage_key).await
+    {
+        // A failed lock statement aborts the transaction. Don't issue another
+        // SET or try to acquire the same lock again for object cleanup.
+        tx.rollback().await.map_err(map_db_err)?;
+        if err.as_database_error().and_then(|e| e.code()).as_deref() == Some("55P03") {
+            return Err(AppError::ServiceUnavailable(
+                "Another Maven publish is still in progress for this key. Please retry.".into(),
+            )
+            .into_response());
+        }
+        return Err(map_db_err(err));
     }
+    if let Some(previous) = previous {
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(previous)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_db_err)?;
+    }
+
+    // Claim only after acquiring the lock. A timed-out waiter owns neither
+    // a claim nor an object. The atomic first-writer gate (#2586) still runs
+    // before storage and commits or rolls back with the artifact row.
+    crate::services::maven_flat_attribution::claim_flat_key_for_write_on(
+        &mut tx,
+        repository_id,
+        storage_backend,
+        storage_key,
+    )
+    .await
+    .map_err(|e| e.into_response())?;
+    Ok(tx)
 }
 
 // ---------------------------------------------------------------------------
@@ -5865,18 +5822,14 @@ async fn upload(
         file_metadata["classifier"] = serde_json::Value::String(classifier.clone());
     }
 
-    // Atomically claim the flat key BEFORE writing its bytes so a cross-
-    // repository first publish cannot race us (#2586). The claim is re-asserted
-    // inside the publishing transaction below, under the per-key lock, because
-    // a concurrent failed publish's cleanup may have released it in between.
-    let flat_key_claim = crate::services::maven_flat_attribution::claim_flat_key_for_write(
-        &state.db,
-        repo.id,
-        &repo.storage_backend,
-        &storage_key,
-    )
-    .await
-    .map_err(|e| e.into_response())?;
+    let mut tx =
+        match begin_maven_publish(&state.db, repo.id, &repo.storage_backend, &storage_key).await {
+            Ok(tx) => tx,
+            Err(response) => {
+                staged.discard().await;
+                return Err(response);
+            }
+        };
 
     // The artifact row and its `artifact_metadata` row commit together, as
     // `upload.rs` and `artifact_service.rs` already do for the shared upload
@@ -5891,13 +5844,9 @@ async fn upload(
     // without ever touching the winner's object. The winner writes under the
     // same lock, so no overlapping upload or failed-publish cleanup can
     // replace the bytes the row names. Every failure after the write rolls the
-    // row back and runs `discard_failed_maven_publish`, which takes the same
-    // lock and removes the now-unreferenced object.
+    // row and ownership claim back. Cleanup re-takes the same lock before
+    // removing an unreferenced object.
     let published: Result<(uuid::Uuid, chrono::DateTime<chrono::Utc>), Response> = async {
-        let mut tx = state.db.begin().await.map_err(map_db_err)?;
-        lock_maven_publish_key(&mut tx, repo.id, &repo.storage_backend, &storage_key)
-            .await
-            .map_err(map_db_err)?;
         // Decide the race for an immutable coordinate under the lock, BEFORE
         // the write: every hosted publish of this key holds the lock across
         // its write and its commit, so a row committed by a competing first
@@ -5921,18 +5870,6 @@ async fn upload(
                 );
             }
         }
-        // Re-assert the attribution claim under the lock: a cleanup that ran
-        // between the pre-write claim above and this transaction may have
-        // released it. The row and this claim commit or roll back together.
-        crate::services::maven_flat_attribution::claim_flat_key_for_write_on(
-            &mut tx,
-            repo.id,
-            &repo.storage_backend,
-            &storage_key,
-        )
-        .await
-        .map_err(|e| e.into_response())?;
-
         // Store the file while holding only this key's publish lock. The
         // repository-wide locks this transaction takes next (the quota
         // admission's ledger and project rows, and the usage-ledger rows the
@@ -6002,13 +5939,6 @@ async fn upload(
                 AppError::Conflict("Artifact already exists".to_string()).into_response()
             })?;
 
-        // The durable attribution claim for this key was already committed by
-        // the atomic `claim_flat_key_for_write` gate above (before the write),
-        // so it is not re-inserted here. The live `artifacts` row also
-        // attributes the key (resolution layer (a)); the durable claim
-        // additionally keeps ownership after a later soft-delete of the row,
-        // matching the #2504 write guard's soft-delete awareness.
-
         sqlx::query(
             r#"
             INSERT INTO artifact_metadata (artifact_id, format, metadata)
@@ -6042,13 +5972,13 @@ async fn upload(
     let (artifact_id, artifact_created) = match published {
         Ok(published) => published,
         Err(response) => {
-            discard_failed_maven_publish(
+            super::publish_lock::discard_unreferenced_publish_object(
                 &state.db,
                 &storage,
+                MAVEN_PUBLISH_LOCK_NAMESPACE,
                 repo.id,
                 &repo.storage_backend,
                 &storage_key,
-                flat_key_claim,
             )
             .await;
             return Err(response);
@@ -6419,29 +6349,9 @@ async fn publish_plugin_prefix_metadata(
     )
     .await?;
 
-    let flat_key_claim = crate::services::maven_flat_attribution::claim_flat_key_for_write(
-        &state.db,
-        repo.id,
-        &repo.storage_backend,
-        storage_key,
-    )
-    .await
-    .map_err(|e| e.into_response())?;
-
+    let mut tx =
+        begin_maven_publish(&state.db, repo.id, &repo.storage_backend, storage_key).await?;
     let published: Result<(Uuid, i64), Response> = async {
-        let mut tx = state.db.begin().await.map_err(map_db_err)?;
-        lock_maven_publish_key(&mut tx, repo.id, &repo.storage_backend, storage_key)
-            .await
-            .map_err(map_db_err)?;
-        crate::services::maven_flat_attribution::claim_flat_key_for_write_on(
-            &mut tx,
-            repo.id,
-            &repo.storage_backend,
-            storage_key,
-        )
-        .await
-        .map_err(|e| e.into_response())?;
-
         // A replicated mapping is merged into the one this peer already
         // holds instead of replacing it: the peer may carry prefixes the
         // source does not (a plugin deployed here, or by another peer). The
@@ -6546,13 +6456,13 @@ async fn publish_plugin_prefix_metadata(
     let (artifact_id, size_bytes) = match published {
         Ok(published) => published,
         Err(response) => {
-            discard_failed_maven_publish(
+            super::publish_lock::discard_unreferenced_publish_object(
                 &state.db,
                 storage,
+                MAVEN_PUBLISH_LOCK_NAMESPACE,
                 repo.id,
                 &repo.storage_backend,
                 storage_key,
-                flat_key_claim,
             )
             .await;
             return Err(response);
@@ -9836,10 +9746,139 @@ mod tests {
         assert_eq!(get_body, second);
     }
 
+    #[tokio::test]
+    async fn test_maven_publish_lock_cap_and_restore_7445() {
+        let Some(pool) = crate::testing::try_pool_with(2).await else {
+            return;
+        };
+        let options = (*pool.connect_options())
+            .clone()
+            .options([("lock_timeout", "1min")]);
+        let uploads = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .expect("long lock timeout");
+        let repo = Uuid::new_v4();
+        let mut holder = pool.begin().await.expect("begin holder");
+        super::lock_maven_publish_key(&mut holder, repo, "filesystem", "held")
+            .await
+            .expect("hold the target key");
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            super::begin_maven_publish(&uploads, repo, "filesystem", "held"),
+        )
+        .await
+        .expect("publish wait was not capped")
+        .expect_err("key is held");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        holder.rollback().await.expect("release key");
+
+        let mut tx = super::begin_maven_publish(&uploads, repo, "filesystem", "held")
+            .await
+            .expect("retry after release");
+        let setting: String = sqlx::query_scalar("SHOW lock_timeout")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("read restored timeout");
+        assert_eq!(setting, "1min", "publish cap leaked into later statements");
+        tx.rollback().await.expect("release retry");
+    }
+
+    /// Hold a real publish lock beyond the operator's shorter deadline.
+    /// The timeout path must not re-enter cleanup and wait for the same key.
+    #[tokio::test]
+    async fn test_maven_publish_lock_timeout_7445() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let options = (*pool.connect_options())
+            .clone()
+            .options([("lock_timeout", "500ms")]);
+        let uploads = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            .connect_with(options)
+            .await
+            .expect("short lock timeout");
+        let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "maven").await;
+        sqlx::query(
+            "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("set cloud backend");
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (state, mem) = tdh::build_state_with_cloud(uploads, "s3");
+        let router =
+            tdh::router_with_auth(super::router(), state, tdh::make_auth(user_id, &username));
+        let path = "org/example/demo/1.0/demo-1.0.jar";
+        let key = format!("maven/{repo_id}/{path}");
+        let put = |path: &str, body: &'static [u8]| {
+            tdh::put(format!("/{repo_key}/{path}"), Bytes::from_static(body))
+        };
+        let mut holder = pool.begin().await.expect("begin holder");
+        super::lock_maven_publish_key(&mut holder, repo_id, "s3", &key)
+            .await
+            .expect("hold the target key");
+
+        let (status, _, headers) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tdh::send_with_headers(router.clone(), put(path, b"timed out")),
+        )
+        .await
+        .expect("PUT ignored the shorter lock timeout or waited again in cleanup");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            headers[axum::http::header::RETRY_AFTER],
+            crate::error::RETRY_AFTER_SECS_ON_503
+        );
+        assert!(!mem.objects.lock().unwrap().contains_key(&key));
+        let residue: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM artifacts WHERE repository_id = $1 AND path = $2) \
+             OR EXISTS (SELECT 1 FROM maven_flat_object_owner WHERE storage_backend = 's3' AND storage_key = $3)",
+        )
+        .bind(repo_id)
+        .bind(path)
+        .bind(&key)
+        .fetch_one(&pool)
+        .await
+        .expect("check publish state");
+        assert!(!residue, "a timed-out PUT left a row or ownership claim");
+
+        let other = "org/example/demo/2.0/demo-2.0.jar";
+        assert_eq!(
+            tdh::send(router.clone(), put(other, b"other")).await.0,
+            StatusCode::CREATED
+        );
+        holder.rollback().await.expect("release key");
+        assert_eq!(
+            tdh::send(router.clone(), put(path, b"winner")).await.0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            tdh::send(router, put(path, b"loser")).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            mem.objects.lock().unwrap().get(&key),
+            Some(&Bytes::from_static(b"winner"))
+        );
+
+        sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("clean up claims");
+        tdh::cleanup(&pool, repo_id, user_id).await;
+    }
+
     /// #4892: the publish lock must be taken before the storage write. While a
-    /// concurrent holder owns the lock, an upload may stage its body and claim
-    /// the flat key, but it must not put the object yet: that window is exactly
-    /// where a second upload of an immutable coordinate used to overwrite the
+    /// concurrent holder owns the lock, an upload may stage its body, but
+    /// it must not put the object yet. A second upload of an immutable
+    /// coordinate in this window used to overwrite the
     /// eventual winner's bytes before losing the row insert.
     #[tokio::test]
     async fn test_publish_takes_lock_before_storing_4892() {
@@ -9884,32 +9923,25 @@ mod tests {
                 .oneshot(tdh::put(format!("/{repo_key}/{path}"), jar.clone())),
         );
 
-        // The pre-transaction claim is the last step before the upload takes
-        // the publish lock. On the fixed ordering the object is still absent
-        // when the claim appears; before #4892 the put had already landed.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        loop {
-            let claimed: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM maven_flat_object_owner \
-                 WHERE storage_backend = 's3' AND storage_key = $1)",
-            )
-            .bind(&scoped_key)
-            .fetch_one(&pool)
-            .await
-            .expect("read claim");
-            if claimed {
-                break;
+        // Wait for the actual lock barrier. The claim is now made inside
+        // the transaction, so another connection cannot observe it yet.
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+                     AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                )
+                .fetch_one(&mut *holder)
+                .await
+                .expect("check publish waiter");
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the upload never reached its pre-write claim"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        // Give a pre-#4892 put, which follows the claim directly, time to
-        // land, so the check below does not depend on poll timing. On the
-        // fixed ordering the upload is parked on the lock and stores nothing.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        })
+        .await
+        .expect("upload never waited for the publish lock");
         let stored_while_locked = mem.objects.lock().unwrap().contains_key(&scoped_key);
         holder.commit().await.expect("release publish lock");
 
