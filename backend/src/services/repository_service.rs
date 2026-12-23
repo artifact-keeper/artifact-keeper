@@ -3512,11 +3512,14 @@ impl RepositoryService {
     /// read inside the admission transaction (#2474). The caller must already
     /// hold the project row's `FOR UPDATE` lock. Sibling repositories that
     /// have no ledger row yet are seeded from their live sums via
-    /// [`Self::seed_pending_usage_from_live_sums_in_tx`] (one-time, same
-    /// contract as the single-repository admission path), so a pre-ledger
-    /// sibling is never counted as empty. Seeding uses pending deltas instead
-    /// of taking a ledger row lock, which avoids the #6745 deadlock window
-    /// with raw writers' commit-time flush (#7140).
+    /// [`Self::seed_pending_usage_from_live_sums_in_tx`] under the same
+    /// advisory lock domain as the single-repository admission path, so a
+    /// pre-ledger sibling is never counted as empty. Seeding uses pending
+    /// deltas instead of taking a ledger row lock, which avoids the #6745
+    /// deadlock window with raw writers' commit-time flush (#7140). Empty
+    /// siblings stay unseeded (no row and no queued delta), so later project
+    /// admissions repeat the live-sum check until a write or the reconciler
+    /// creates their ledger row.
     ///
     /// `seeded_repo` is a repository already seeded from live sums by the
     /// caller in this same transaction (`(repo_id, total_bytes)`); its pending
