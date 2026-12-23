@@ -3517,6 +3517,66 @@ timeout_secs = 30
         (commit, buf.to_vec())
     }
 
+    /// A tag and a branch are checked out at their own commit, files included.
+    #[tokio::test]
+    async fn test_checkout_ref_checks_out_a_tag_and_a_branch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = git2::Repository::init(dir.path()).expect("init");
+        let sig = git2::Signature::now("t", "t@example.com").expect("signature");
+        let mut parent: Option<git2::Oid> = None;
+        let mut commits = Vec::new();
+        for content in ["tagged", "branch", "tip"] {
+            let blob = repo.blob(content.as_bytes()).expect("blob");
+            let mut tree = repo.treebuilder(None).expect("treebuilder");
+            tree.insert("plugin.toml", blob, 0o100644).expect("insert");
+            let tree = repo
+                .find_tree(tree.write().expect("tree"))
+                .expect("find tree");
+            let parents: Vec<_> = parent
+                .iter()
+                .map(|id| repo.find_commit(*id).expect("parent"))
+                .collect();
+            let commit = repo
+                .commit(
+                    Some("HEAD"),
+                    &sig,
+                    &sig,
+                    content,
+                    &tree,
+                    &parents.iter().collect::<Vec<_>>(),
+                )
+                .expect("commit");
+            parent = Some(commit);
+            commits.push(commit);
+        }
+        let tagged = repo.find_object(commits[0], None).expect("tagged");
+        repo.tag("v1", &tagged, &sig, "v1", false).expect("tag");
+        repo.reference("refs/remotes/origin/next", commits[1], false, "test")
+            .expect("branch");
+
+        // A clone has its default branch checked out.
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .expect("checkout the default branch");
+
+        let svc = clone_only_service();
+        for (name, commit, content) in [
+            ("v1", commits[0], "tagged"),
+            ("next", commits[1], "branch"),
+            ("v1", commits[0], "tagged"),
+        ] {
+            svc.checkout_ref(&repo, name).expect("checkout");
+            assert!(repo.head_detached().expect("detached"), "{name}");
+            let head = repo.head().expect("head").target();
+            assert_eq!(head, Some(commit), "{name}");
+            let file = std::fs::read_to_string(dir.path().join("plugin.toml")).expect("file");
+            assert_eq!(file, content, "{name}");
+        }
+        assert!(matches!(
+            svc.checkout_ref(&repo, "no-such-ref"),
+            Err(AppError::Validation(_))
+        ));
+    }
+
     fn pkt_line(payload: &str) -> String {
         format!("{:04x}{payload}", payload.len() + 4)
     }

@@ -2196,6 +2196,42 @@ impl AuthConfigService {
         Ok(session)
     }
 
+    /// [`Self::validate_sso_session`] for a pending request that must have
+    /// been started at one provider: the row is consumed only when its
+    /// `provider_type` and `provider_id` match, so a state started at another
+    /// provider (another SAML configuration, or an OIDC login) is neither
+    /// accepted nor used up (GHSA-rppm-2gv9-j7rr).
+    pub async fn consume_sso_session_for_provider(
+        executor: impl sqlx::PgExecutor<'_>,
+        state: &str,
+        provider_type: &str,
+        provider_id: Uuid,
+    ) -> Result<SsoSession> {
+        let session = sqlx::query_as::<_, SsoSession>(
+            r#"
+            DELETE FROM sso_sessions
+            WHERE state = $1 AND provider_type = $2 AND provider_id = $3
+            RETURNING id, provider_type, provider_id, state, nonce, pkce_code_verifier,
+                      created_at, expires_at
+            "#,
+        )
+        .bind(state)
+        .bind(provider_type)
+        .bind(provider_id)
+        .fetch_optional(executor)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to validate SSO session: {e}")))?
+        .ok_or_else(|| AppError::Authentication("Invalid or expired SSO state".to_string()))?;
+
+        if session.expires_at < Utc::now() {
+            return Err(AppError::Authentication(
+                "SSO session has expired".to_string(),
+            ));
+        }
+
+        Ok(session)
+    }
+
     /// Remove expired SSO sessions: the login state of SSO flows that were
     /// started but never completed (#6657). Deletes in batches of
     /// `batch_size` rows, one short statement each, until none are left or

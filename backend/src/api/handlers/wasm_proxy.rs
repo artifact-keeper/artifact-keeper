@@ -5,7 +5,7 @@
 //! like PEP 503 (pip) or repodata (dnf) directly from WASM.
 
 use axum::{
-    body::{Body, Bytes},
+    body::Body,
     extract::{Path, State},
     http::{HeaderMap, Method, Response, StatusCode},
     routing::any,
@@ -130,8 +130,9 @@ async fn handle_wasm_request(
     base_url: RequestBaseUrl,
     Path(params): Path<Vec<(String, String)>>,
     Extension(auth): Extension<Option<AuthExtension>>,
-    body: Bytes,
+    request: axum::extract::Request,
 ) -> Result<Response<Body>, Response<Body>> {
+    let (parts, body) = request.into_parts();
     let format_key = extract_param(&params, "format_key");
     let repo_key = extract_param(&params, "repo_key");
     let sub_path = extract_param(&params, "path");
@@ -184,6 +185,40 @@ async fn handle_wasm_request(
         return Err(visibility_denial_response(&auth, e));
     }
 
+    // 3c. GHSA-qv9j-ffjx-mj3j: the plugin takes the body by value, so it is
+    // received whole, but no larger than the smallest of the plugin's input
+    // limit (its guest memory limit), MAX_UPLOAD_SIZE (a raw `Body` is
+    // outside `DefaultBodyLimit`) and half the upload memory budget (the
+    // guest copy takes the other half), refused 413 on `Content-Length`
+    // before a byte is read. It is charged to the upload memory budget as it
+    // arrives, so a bodyless GET costs nothing, and the charge is held until
+    // the plugin call returns (`_input_hold`, below).
+    let Some(plugin_limit) = registry.input_limit_bytes(format_key).await else {
+        // Unregistered since step 2.
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            &format!("No protocol handler for format '{}'", format_key),
+        ));
+    };
+    let budget = crate::api::handlers::upload_body::request_upload_budget(&parts.extensions);
+    let (limit, what) = crate::api::handlers::upload_body::plugin_input_cap(
+        plugin_limit,
+        state.config.max_upload_size_bytes,
+        &budget,
+    );
+    let input = crate::api::handlers::upload_body::receive_plugin_input(
+        body,
+        crate::api::handlers::upload_body::declared_content_length(&headers),
+        limit,
+        what,
+        &budget,
+    )
+    .await
+    .map_err(axum::response::IntoResponse::into_response)?;
+    // A named binding, not `_`: it keeps the charge until the handler returns,
+    // after the plugin call (`ext_holds_the_budget_through_the_plugin_call`).
+    let (body, _input_hold) = input.into_parts();
+
     // 4. Gather artifact metadata from DB
     let artifacts = fetch_repo_artifacts(&state, repo.id).await.map_err(|e| {
         error_response(
@@ -205,7 +240,7 @@ async fn handle_wasm_request(
 
     // 6. Execute plugin
     let response = registry
-        .execute_handle_request(format_key, &wasm_request, &wasm_context, &artifacts)
+        .execute_handle_request(format_key, wasm_request, &wasm_context, &artifacts)
         .await
         .map_err(|e| {
             tracing::error!("WASM handle_request error: {}", e);
@@ -225,7 +260,7 @@ fn build_wasm_request(
     method: &Method,
     request_base_url: &str,
     request_path: String,
-    body: Bytes,
+    body: Vec<u8>,
     format_key: &str,
     repo_key: &str,
 ) -> (WasmHttpRequest, WasmRepoContext) {
@@ -241,7 +276,7 @@ fn build_wasm_request(
         path: request_path,
         query: String::new(),
         headers: header_pairs,
-        body: body.to_vec(),
+        body,
     };
     let wasm_context = WasmRepoContext {
         repo_key: repo_key.to_string(),
@@ -554,7 +589,7 @@ mod tests {
             &Method::GET,
             "http://localhost:8080",
             "/simple/".to_string(),
-            Bytes::new(),
+            Vec::new(),
             "pypi-custom",
             "my-pypi",
         );
@@ -689,7 +724,7 @@ mod tests {
             &Method::GET,
             "http://localhost:8080",
             "/simple/".to_string(),
-            Bytes::new(),
+            Vec::new(),
             "pypi-custom",
             "my-pypi",
         );
@@ -717,7 +752,7 @@ mod tests {
             &Method::POST,
             "https://registry.example.com",
             "/upload".to_string(),
-            Bytes::from(vec![0xde, 0xad]),
+            vec![0xde, 0xad],
             "rpm-custom",
             "centos-repo",
         );
@@ -743,7 +778,7 @@ mod tests {
             &Method::GET,
             "http://localhost",
             "/".to_string(),
-            Bytes::new(),
+            Vec::new(),
             "fmt",
             "repo",
         );
@@ -841,6 +876,689 @@ mod tests {
         assert_eq!(
             resp.headers().get("content-disposition").unwrap(),
             "attachment"
+        );
+    }
+}
+
+/// GHSA-qv9j-ffjx-mj3j: a WASM format plugin takes its input by value, so the
+/// host receives the whole body before the call. These tests send streamed
+/// bodies through `create_router` to a repository bound to a plugin and check
+/// that the host reads no more than the plugin's input limit (its guest
+/// memory limit) on both carriers: the generic artifact upload, which hands
+/// the body to `validate` and `parse-metadata`, and `/ext`, which hands it to
+/// `handle-request`.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod plugin_input_limit_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::models::plugin::{PluginCapabilities, PluginResourceLimits};
+    use crate::services::plugin_registry::PluginRegistry;
+    use crate::services::wasm_runtime::wasm_test_fixtures as fx;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    /// The plugins below get the smallest memory a test can give them, so the
+    /// bodies stay small; the limit scales with `memory_mb`.
+    const MEMORY_MB: u32 = 16;
+    const LIMIT: usize = MEMORY_MB as usize * 1024 * 1024;
+    const CHUNK: usize = 64 * 1024;
+    const OVERSIZED: usize = 64 * 1024 * 1024;
+
+    /// How a test's plugin is registered.
+    #[derive(Clone, Copy)]
+    struct Setup {
+        handle_request: bool,
+        validate_artifact: bool,
+        parse_metadata: bool,
+        /// `handle-request` loops until the store runs out of fuel.
+        spin: bool,
+        /// `MAX_UPLOAD_SIZE` in bytes, when not the default.
+        max_upload: Option<u64>,
+    }
+
+    impl Setup {
+        fn new(handle_request: bool) -> Self {
+            Self {
+                handle_request,
+                validate_artifact: true,
+                parse_metadata: true,
+                spin: false,
+                max_upload: None,
+            }
+        }
+    }
+
+    async fn plugin_repo(
+        handle_request: bool,
+    ) -> Option<(tdh::Fixture, crate::api::SharedState, String, String)> {
+        plugin_repo_setup(Setup::new(handle_request)).await
+    }
+
+    /// [`plugin_repo`], with `MAX_UPLOAD_SIZE` set to `max_upload` bytes.
+    async fn plugin_repo_with(
+        handle_request: bool,
+        max_upload: Option<u64>,
+    ) -> Option<(tdh::Fixture, crate::api::SharedState, String, String)> {
+        plugin_repo_setup(Setup {
+            max_upload,
+            ..Setup::new(handle_request)
+        })
+        .await
+    }
+
+    async fn plugin_repo_setup(
+        setup: Setup,
+    ) -> Option<(tdh::Fixture, crate::api::SharedState, String, String)> {
+        let Setup {
+            handle_request,
+            validate_artifact,
+            parse_metadata,
+            spin,
+            max_upload,
+        } = setup;
+        let fxt = tdh::Fixture::setup("local", "generic").await?;
+        let key = format!("plin{}", &Uuid::new_v4().simple().to_string()[..8]);
+        sqlx::query("UPDATE repositories SET format_key = $2 WHERE id = $1")
+            .bind(fxt.repo_id)
+            .bind(&key)
+            .execute(&fxt.pool)
+            .await
+            .expect("bind repository to the plugin");
+        let reply = fx::HttpReply {
+            status: 200,
+            headers: vec![("content-type".into(), "text/plain".into())],
+            body: b"plugin-reply".to_vec(),
+            spin,
+        };
+        let registry = Arc::new(PluginRegistry::new().expect("registry"));
+        registry
+            .register(
+                Uuid::new_v4(),
+                key.clone(),
+                key.clone(),
+                "1.0.0".into(),
+                fx::component(&fx::validate_report_len(), handle_request.then_some(&reply))
+                    .as_bytes(),
+                PluginCapabilities {
+                    parse_metadata,
+                    generate_index: false,
+                    validate_artifact,
+                    handle_request,
+                },
+                PluginResourceLimits {
+                    memory_mb: MEMORY_MB,
+                    timeout_secs: if spin { 30 } else { 5 },
+                    // A spinning call runs for a few seconds on this.
+                    fuel: if spin { 3_000_000_000 } else { 500_000_000 },
+                },
+            )
+            .await
+            .expect("register plugin");
+        assert_eq!(
+            registry.input_limit_bytes(&key).await,
+            Some(LIMIT as u64),
+            "control: the input limit is the plugin's memory limit"
+        );
+        let mut state = (*fxt.state).clone();
+        state.plugin_registry = Some(registry);
+        if let Some(max) = max_upload {
+            state.config.max_upload_size_bytes = max;
+        }
+        let state = Arc::new(state);
+        let bearer = tdh::bearer_for(&state, fxt.user_id).await;
+        Some((fxt, state, key, bearer))
+    }
+
+    /// Send `total` bytes in 64 KiB chunks (with `Content-Length` when
+    /// `declare`); return the status, the response body and the number of
+    /// body bytes the server polled.
+    async fn send_streamed(
+        state: &crate::api::SharedState,
+        method: &str,
+        uri: String,
+        bearer: &str,
+        total: usize,
+        declare: bool,
+    ) -> (StatusCode, String, usize) {
+        let app = crate::api::routes::create_router(state.clone());
+        send_streamed_to(app, method, uri, bearer, total, declare).await
+    }
+
+    /// [`send_streamed`] through `app`.
+    async fn send_streamed_to(
+        app: axum::Router,
+        method: &str,
+        uri: String,
+        bearer: &str,
+        total: usize,
+        declare: bool,
+    ) -> (StatusCode, String, usize) {
+        let polled = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&polled);
+        let chunks = total.div_ceil(CHUNK);
+        let stream = futures::stream::iter((0..chunks).map(move |i| {
+            let len = CHUNK.min(total - i * CHUNK);
+            counter.fetch_add(len, Ordering::SeqCst);
+            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'a'; len]))
+        }));
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", bearer)
+            .header("content-type", "application/octet-stream");
+        if declare {
+            req = req.header("content-length", total);
+        }
+        let (status, body) = tdh::send(app, req.body(Body::from_stream(stream)).unwrap()).await;
+        (
+            status,
+            String::from_utf8_lossy(&body).into_owned(),
+            polled.load(Ordering::SeqCst),
+        )
+    }
+
+    fn vm_hwm_kib() -> Option<u64> {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()?
+            .lines()
+            .find(|l| l.starts_with("VmHWM:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    }
+
+    /// The generic upload into a plugin repository: a body within the limit
+    /// still reaches `validate` whole (the plugin reports its length), a
+    /// larger one is refused 413 with the plugin's limit before the staged
+    /// file is read into memory.
+    #[tokio::test]
+    async fn plugin_format_upload_is_bounded_by_the_plugin_input_limit() {
+        let Some((fxt, state, _key, bearer)) = plugin_repo(false).await else {
+            return;
+        };
+        let uri = |p: &str| format!("/api/v1/repositories/{}/artifacts/{p}", fxt.repo_key);
+
+        for size in [1024, 4 * 1024 * 1024] {
+            let (status, body, _) =
+                send_streamed(&state, "PUT", uri("small.bin"), &bearer, size, false).await;
+            println!("PUT {size} bytes -> {status} {body}");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "the plugin's Err is a 400");
+            assert!(
+                body.contains(&format!("\"{size}\"")),
+                "the plugin received the whole {size}-byte body in one call: {body}"
+            );
+        }
+
+        let before = vm_hwm_kib();
+        let (status, body, _) =
+            send_streamed(&state, "PUT", uri("big.bin"), &bearer, OVERSIZED, false).await;
+        let after = vm_hwm_kib();
+        println!(
+            "PUT {OVERSIZED} bytes (limit {LIMIT}) -> {status} {body}; VmHWM {before:?} KiB -> {after:?} KiB"
+        );
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "an upload over the plugin's input limit is refused: {body}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&body).expect("JSON refusal");
+        assert_eq!(json["code"], "PAYLOAD_TOO_LARGE");
+        assert_eq!(json["limit_bytes"], LIMIT as u64, "{body}");
+        if let (Some(before), Some(after)) = (before, after) {
+            assert!(
+                after.saturating_sub(before) < (OVERSIZED / 2 / 1024) as u64,
+                "the {OVERSIZED}-byte body was not read into memory: VmHWM grew by {} KiB",
+                after - before
+            );
+        }
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = 'big.bin'",
+        )
+        .bind(fxt.repo_id)
+        .fetch_one(&fxt.pool)
+        .await
+        .expect("count");
+        assert_eq!(stored, 0, "nothing is stored for a refused upload");
+    }
+
+    /// `/ext` hands the request body to `handle-request`: a small body gets
+    /// the plugin's reply, a larger one than the plugin's input limit is
+    /// refused 413 after at most the limit is read, and one that declares a
+    /// larger `Content-Length` before any byte is read.
+    #[tokio::test]
+    async fn ext_request_body_is_bounded_by_the_plugin_input_limit() {
+        let Some((fxt, state, key, bearer)) = plugin_repo(true).await else {
+            return;
+        };
+        tdh::publish_repo(&fxt.pool, fxt.repo_id).await;
+        let uri = format!("/ext/{key}/{}/upload", fxt.repo_key);
+
+        let (status, body, _) =
+            send_streamed(&state, "POST", uri.clone(), &bearer, 1024, true).await;
+        println!("POST /ext 1 KiB -> {status} {body}");
+        assert_eq!(status, StatusCode::OK, "control: the plugin answered");
+        assert_eq!(body, "plugin-reply");
+
+        for declare in [false, true] {
+            let (status, body, read) =
+                send_streamed(&state, "POST", uri.clone(), &bearer, OVERSIZED, declare).await;
+            println!(
+                "POST /ext {OVERSIZED} bytes (Content-Length {declare}, limit {LIMIT}) -> {status} {body}; read {read}"
+            );
+            assert_eq!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "a body over the plugin's input limit is refused: {body}"
+            );
+            let bound = if declare { 0 } else { LIMIT + CHUNK };
+            assert!(
+                read <= bound,
+                "read {read} bytes of a {OVERSIZED}-byte body (bound {bound})"
+            );
+        }
+    }
+
+    /// The commonest `/ext` request, a GET with no body and no
+    /// `Content-Length`, reaches the plugin and costs no upload budget, even
+    /// a budget smaller than the plugin's input limit.
+    #[tokio::test]
+    async fn bodyless_ext_get_costs_no_upload_budget() {
+        let Some((fxt, state, key, bearer)) = plugin_repo(true).await else {
+            return;
+        };
+        tdh::publish_repo(&fxt.pool, fxt.repo_id).await;
+        let budget = crate::api::handlers::upload_body::UploadMemoryBudget::new(1024 * 1024);
+        let app = crate::api::routes::create_router(state.clone())
+            .layer(axum::Extension(Arc::clone(&budget)));
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/ext/{key}/{}/simple/", fxt.repo_key))
+            .header("authorization", &bearer)
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = tdh::send(app, req).await;
+        let body = String::from_utf8_lossy(&body);
+        println!("GET /ext (no body, 1 MiB budget) -> {status} {body}");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "plugin-reply");
+        assert_eq!(budget.available_bytes(), 1024 * 1024);
+    }
+
+    /// `/ext` takes a raw body, which `DefaultBodyLimit` does not reach, so
+    /// it applies MAX_UPLOAD_SIZE itself when that is below the plugin's
+    /// limit.
+    #[tokio::test]
+    async fn ext_body_is_bounded_by_max_upload_size_too() {
+        let max = 1024 * 1024;
+        let Some((fxt, state, key, bearer)) = plugin_repo_with(true, Some(max)).await else {
+            return;
+        };
+        tdh::publish_repo(&fxt.pool, fxt.repo_id).await;
+        let uri = format!("/ext/{key}/{}/upload", fxt.repo_key);
+        for declare in [false, true] {
+            let (status, body, read) = send_streamed(
+                &state,
+                "POST",
+                uri.clone(),
+                &bearer,
+                2 * max as usize,
+                declare,
+            )
+            .await;
+            println!(
+                "POST /ext 2 MiB (MAX_UPLOAD_SIZE 1 MiB, plugin limit {LIMIT}, Content-Length {declare}) -> {status} {body}; read {read}"
+            );
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+            let json: serde_json::Value = serde_json::from_str(&body).expect("JSON refusal");
+            assert_eq!(json["limit_bytes"], max, "{body}");
+            assert!(read <= max as usize + CHUNK, "read {read}");
+        }
+    }
+
+    /// A plugin that does not validate uploads never refused one for its
+    /// size: the only call that takes the body is `parse-metadata`, whose
+    /// failure is only logged. An upload larger than its input limit is
+    /// still stored, without plugin metadata and without being read into
+    /// memory; with neither call the body is not read at all.
+    #[tokio::test]
+    async fn uploads_the_plugin_does_not_validate_are_stored_past_its_input_limit() {
+        const SIZE: usize = LIMIT + 1024 * 1024;
+        let mut growth = Vec::new();
+        for parse_metadata in [true, false] {
+            let Some((fxt, state, _key, bearer)) = plugin_repo_setup(Setup {
+                validate_artifact: false,
+                parse_metadata,
+                ..Setup::new(false)
+            })
+            .await
+            else {
+                return;
+            };
+            let uri = |p: &str| format!("/api/v1/repositories/{}/artifacts/{p}", fxt.repo_key);
+            // Within the limit the body still reaches the plugin; these also
+            // settle the process's first-request allocations before VmHWM
+            // is read.
+            for size in [1024, 4 * 1024 * 1024] {
+                let (status, body, _) = send_streamed(
+                    &state,
+                    "PUT",
+                    uri(&format!("small-{size}.bin")),
+                    &bearer,
+                    size,
+                    false,
+                )
+                .await;
+                assert!(
+                    status.is_success(),
+                    "control: {size} bytes stored: {status} {body}"
+                );
+            }
+            let before = vm_hwm_kib();
+            let (status, body, _) =
+                send_streamed(&state, "PUT", uri("big.bin"), &bearer, SIZE, false).await;
+            let after = vm_hwm_kib();
+            println!(
+                "validate off, parse_metadata {parse_metadata}: PUT {SIZE} bytes (limit {LIMIT}) -> {status} {body}; VmHWM {before:?} KiB -> {after:?} KiB"
+            );
+            assert!(
+                status.is_success(),
+                "parse_metadata {parse_metadata}: stored as on main, not refused: {status} {body}"
+            );
+            let stored: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = 'big.bin'",
+            )
+            .bind(fxt.repo_id)
+            .fetch_one(&fxt.pool)
+            .await
+            .expect("count");
+            assert_eq!(stored, 1, "parse_metadata {parse_metadata}: stored");
+            if let (Some(before), Some(after)) = (before, after) {
+                growth.push((parse_metadata, after.saturating_sub(before)));
+            }
+        }
+        for (parse_metadata, kib) in growth {
+            assert!(
+                kib < (SIZE / 2 / 1024) as u64,
+                "parse_metadata {parse_metadata}: the {SIZE}-byte body was not read into memory: VmHWM grew by {kib} KiB"
+            );
+        }
+    }
+
+    /// The body and the guest copy must both fit the upload memory budget,
+    /// so an `/ext` body over half of it is refused 413 naming that limit:
+    /// before any of it is read when it declares its length, as soon as it
+    /// passes the limit otherwise.
+    #[tokio::test]
+    async fn ext_body_over_half_the_budget_is_refused_before_it_is_read() {
+        let Some((fxt, state, key, bearer)) = plugin_repo(true).await else {
+            return;
+        };
+        tdh::publish_repo(&fxt.pool, fxt.repo_id).await;
+        const BUDGET: u64 = 4 * 1024 * 1024;
+        let budget = crate::api::handlers::upload_body::UploadMemoryBudget::new(BUDGET);
+        let app = crate::api::routes::create_router(state.clone())
+            .layer(axum::Extension(Arc::clone(&budget)));
+        let uri = format!("/ext/{key}/{}/upload", fxt.repo_key);
+        let size = 3 * 1024 * 1024;
+        for declare in [true, false] {
+            let (status, body, read) =
+                send_streamed_to(app.clone(), "POST", uri.clone(), &bearer, size, declare).await;
+            println!(
+                "POST /ext {size} bytes (budget {BUDGET}, plugin limit {LIMIT}, Content-Length {declare}) -> {status} {body}; read {read}"
+            );
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+            let json: serde_json::Value = serde_json::from_str(&body).expect("JSON refusal");
+            assert_eq!(json["limit_bytes"], BUDGET / 2, "the real limit: {body}");
+            let bound = if declare {
+                0
+            } else {
+                BUDGET as usize / 2 + CHUNK
+            };
+            assert!(read <= bound, "read {read} bytes (bound {bound})");
+            assert_eq!(budget.available_bytes(), BUDGET, "nothing kept");
+        }
+        let (status, body, _) =
+            send_streamed_to(app, "POST", uri, &bearer, BUDGET as usize / 2, true).await;
+        println!(
+            "POST /ext {} bytes (half the budget) -> {status} {body}",
+            BUDGET / 2
+        );
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "control: an input at the cap fits: {body}"
+        );
+    }
+
+    /// `/ext` holds the body's charge (buffer and guest copy) until the
+    /// plugin call returns, not just while the body is received: the budget
+    /// is read while the plugin is still running.
+    #[tokio::test]
+    async fn ext_holds_the_budget_through_the_plugin_call() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+        let Some((fxt, state, key, bearer)) = plugin_repo_setup(Setup {
+            spin: true,
+            ..Setup::new(true)
+        })
+        .await
+        else {
+            return;
+        };
+        tdh::publish_repo(&fxt.pool, fxt.repo_id).await;
+        const BUDGET: u64 = 8 * 1024 * 1024;
+        const SIZE: usize = 1024 * 1024;
+        const HELD: u64 = 2 * SIZE as u64;
+        let budget = crate::api::handlers::upload_body::UploadMemoryBudget::new(BUDGET);
+        let app = crate::api::routes::create_router(state.clone())
+            .layer(axum::Extension(Arc::clone(&budget)));
+        let req = Request::builder()
+            .method("POST")
+            .uri(format!("/ext/{key}/{}/upload", fxt.repo_key))
+            .header("authorization", &bearer)
+            .header("content-length", SIZE)
+            .body(Body::from(vec![b'a'; SIZE]))
+            .unwrap();
+        // Sample the budget from a thread of its own (the plugin call does
+        // not yield to the runtime while it spins) until the request ends.
+        // Receiving the body takes a moment; the plugin then spins for a
+        // second or more. The charge must stay on for that whole stretch,
+        // not just while the body is received.
+        let done = Arc::new(AtomicBool::new(false));
+        let sampler = {
+            let budget = Arc::clone(&budget);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let started = Instant::now();
+                let mut longest = Duration::ZERO;
+                let mut since: Option<Instant> = None;
+                let mut first_held = None;
+                while !done.load(Ordering::SeqCst) {
+                    let now = Instant::now();
+                    if BUDGET - budget.available_bytes() == HELD {
+                        first_held.get_or_insert(now - started);
+                        let from = *since.get_or_insert(now);
+                        longest = longest.max(now - from);
+                    } else {
+                        since = None;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                (first_held, longest)
+            })
+        };
+        let started = Instant::now();
+        let response = tower::ServiceExt::oneshot(app, req)
+            .await
+            .expect("infallible");
+        let total = started.elapsed();
+        done.store(true, Ordering::SeqCst);
+        let (first_held, longest) = sampler.join().expect("sampler");
+        let status = response.status();
+        let body = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .map(|b| String::from_utf8_lossy(&b.to_bytes()).into_owned())
+            .unwrap_or_default();
+        println!(
+            "/ext {SIZE}-byte body, plugin spinning: {HELD} bytes first held at {first_held:?}, \
+             held for {longest:?} without a break; answered {status} {body} after {total:?}"
+        );
+        assert!(
+            longest >= Duration::from_millis(300),
+            "the body and its guest copy stay charged while the plugin runs \
+             (held for {longest:?} of a {total:?} request)"
+        );
+        assert_eq!(
+            budget.available_bytes(),
+            BUDGET,
+            "released when the request ends"
+        );
+    }
+
+    /// Anonymous `/ext` requests that send one byte and stall must not hold
+    /// the process-wide upload memory budget: `/ext` is not a byte-transfer
+    /// route, so nothing but the 120 s request timeout ends them. While they
+    /// stall, an ordinary npm publish (an `UploadBody` route charged to the
+    /// same budget) must still go through. An anonymous POST is refused 401
+    /// before the handler, but a GET with a chunked body reaches it.
+    #[tokio::test]
+    async fn stalled_anonymous_ext_requests_do_not_starve_other_uploads() {
+        use crate::api::handlers::upload_body as ub;
+        // The process-wide budget is built on first use from this variable;
+        // nextest runs each test in its own process.
+        const BUDGET: u64 = LIMIT as u64;
+        std::env::set_var(ub::UPLOAD_MEMORY_BUDGET_ENV, BUDGET.to_string());
+        assert_eq!(
+            ub::global_upload_memory_budget().total_bytes(),
+            BUDGET,
+            "the process-wide budget was built before this test set it"
+        );
+        let Some((fxt, state, key, bearer)) = plugin_repo(true).await else {
+            return;
+        };
+        tdh::publish_repo(&fxt.pool, fxt.repo_id).await;
+        let (npm_repo, npm_key, npm_dir) = tdh::create_repo(&fxt.pool, "local", "npm").await;
+        tdh::grant_repo_access(&fxt.pool, npm_repo, fxt.user_id).await;
+        let app = crate::api::routes::create_router(state.clone());
+
+        let publish = |version: &'static str| {
+            use base64::Engine;
+            let tgz = base64::engine::general_purpose::STANDARD.encode(b"tgz");
+            let body = serde_json::json!({
+                "name": "starve-probe",
+                "versions": { version: { "name": "starve-probe", "version": version } },
+                "_attachments": { format!("starve-probe-{version}.tgz"): { "data": tgz } }
+            })
+            .to_string();
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/npm/{npm_key}/starve-probe"))
+                .header("authorization", &bearer)
+                .header("content-type", "application/json")
+                .header("content-length", body.len())
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let (status, body) = tdh::send(app.clone(), publish("1.0.0")).await;
+        println!(
+            "[control] npm publish 1.0.0 -> {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(status.is_success(), "control: npm publish works");
+
+        // Four anonymous chunked GETs that send one byte and stall.
+        const STALLED: usize = 4;
+        let polled = Arc::new(AtomicUsize::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..STALLED {
+            let counter = Arc::clone(&polled);
+            let first = futures::stream::once(async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"a"))
+            });
+            let body =
+                Body::from_stream(futures::StreamExt::chain(first, futures::stream::pending()));
+            let req = Request::builder()
+                .method("GET")
+                .uri(format!("/ext/{key}/{}/simple/", fxt.repo_key))
+                .header("content-type", "application/octet-stream")
+                .body(body)
+                .unwrap();
+            tasks.push(tokio::spawn(tower::ServiceExt::oneshot(app.clone(), req)));
+        }
+        // Wait until each one is either stalled after its byte or answered.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let answered = tasks.iter().filter(|t| t.is_finished()).count();
+            if polled.load(Ordering::SeqCst) + answered >= STALLED {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stalled requests never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let free = ub::global_upload_memory_budget().available_bytes();
+        let answered = tasks.iter().filter(|t| t.is_finished()).count();
+        println!(
+            "{STALLED} stalled anonymous /ext GETs: {} stalled, {answered} answered; budget {free} of {BUDGET} bytes free",
+            polled.load(Ordering::SeqCst)
+        );
+
+        let (status, body) = tdh::send(app.clone(), publish("1.0.1")).await;
+        let body = String::from_utf8_lossy(&body).into_owned();
+        println!("npm publish 1.0.1 while they stall -> {status} {body}");
+        let free_after_publish = ub::global_upload_memory_budget().available_bytes();
+        for t in tasks {
+            if t.is_finished() {
+                match t.await {
+                    Ok(Ok(resp)) => {
+                        println!("  a stalled /ext GET was answered {}", resp.status())
+                    }
+                    other => println!("  a stalled /ext GET ended: {other:?}"),
+                }
+            } else {
+                t.abort();
+                let _ = t.await;
+            }
+        }
+        let free_after_abort = ub::global_upload_memory_budget().available_bytes();
+        println!(
+            "budget free: {free_after_publish} after the publish, {free_after_abort} once the stalled GETs are dropped"
+        );
+        let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+            .bind(npm_repo)
+            .execute(&fxt.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&npm_dir);
+        assert!(
+            status.is_success(),
+            "an npm publish must not be refused because anonymous /ext requests \
+             hold the upload budget: {status} {body}"
+        );
+        assert_eq!(
+            answered, 0,
+            "no stalled /ext request was refused for budget"
+        );
+        // The smallest growth step of a plugin input (one budget unit).
+        let step = 64 * 1024;
+        assert_eq!(
+            free,
+            BUDGET - STALLED as u64 * step,
+            "each stalled request holds one step for the byte it sent"
+        );
+        assert_eq!(
+            free_after_publish, free,
+            "the publish released its own charge"
+        );
+        assert_eq!(
+            free_after_abort, BUDGET,
+            "dropping the requests releases it all"
         );
     }
 }
