@@ -32,7 +32,10 @@ Rules:
                     A literal other than `quarantined` / `rejected` counts
                     only next to a `quarantine_status` column. The blessed
                     shapes are the macros in BLESSED_MACROS, each exempt only
-                    in the file that defines it: use one of them.
+                    in the file that defines it: use one of them. A copy
+                    listed in BLESSED_COPIES (a compile-checked statement
+                    that carries a blessed macro verbatim, pinned by a test)
+                    is exempt too.
     swallowed-read  In a gate module, `.unwrap_or_default()`, `.ok()`,
                     `.unwrap_or(None | false | true)`,
                     `.unwrap_or_else(|_| false | true | None | Default::default()
@@ -89,6 +92,24 @@ BLESSED_MACROS = {
     "pending_row_held_sql": "services/index_time.rs",
     "hold_rank_sql": "services/oci_manifests.rs",
     "hosted_gallery_listed": "api/handlers/vscode.rs",
+    # Write side, not a gate: when an upsert writes new bytes it clears only a
+    # NULL, `released` or timed upload hold and keeps every other status, an
+    # unrecognised one included. A legacy timed hold with a NULL source counts
+    # as an upload hold (`COALESCE(quarantine_source, 'upload')`).
+    "hold_reset_on_new_bytes_sql": "services/quarantine_service.rs",
+}
+
+# Known verbatim copies of a blessed macro in a compile-checked statement
+# (`sqlx::query!` cannot take `concat!`): per file, the text that opens the
+# copy and the text that follows it. Each copy is pinned to its macro by a
+# test, so the span between the two is exempt. Each opening must occur once
+# in the file's production code; if it is missing, the copy counts as usual.
+BLESSED_COPIES = {
+    # ArtifactService::upload's upsert: hold_reset_on_new_bytes_sql through
+    # upsert_hold_reset_sql!, pinned by upload_statement_carries_the_hold_reset.
+    "services/artifact_service.rs": [
+        ("-- the compile-checked macro (pinned by a test there).", "name = EXCLUDED.name"),
+    ],
 }
 
 # The schema layer: CHECK constraints list the statuses, they are not a rule.
@@ -173,6 +194,19 @@ def macro_spans(stripped, names):
     return spans
 
 
+def copy_spans(text, rel):
+    """(start, end) offsets of the BLESSED_COPIES spans of `rel` in `text`."""
+    spans = []
+    for opening, after in BLESSED_COPIES.get(rel, []):
+        if text.count(opening) != 1:
+            continue
+        start = text.index(opening) + len(opening)
+        end = text.find(after, start)
+        if end != -1:
+            spans.append((start, end))
+    return spans
+
+
 def blank(text, spans):
     out = list(text)
     for a, b in spans:
@@ -238,6 +272,7 @@ def scan(src):
                 for n, line in enumerate(lines)]
         sql_text = "\n".join(kept)
         spans = macro_spans(stripped, {n for n, f in BLESSED_MACROS.items() if f == rel})
+        spans += copy_spans(sql_text, rel)
         hits = status_sql_sites(blank(sql_text, spans))
         if hits:
             found["status-sql"][rel] = hits

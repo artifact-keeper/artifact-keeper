@@ -158,7 +158,7 @@ impl AuthInterceptor {
         // A signed-out session's access token is refused here as on the HTTP
         // path (#4883): the DB-backed family check when a pool is wired, the
         // in-memory one otherwise.
-        if let Some(family_id) = token_data.claims.family_id {
+        for family_id in token_data.claims.session_families() {
             let revoked = match &self.db {
                 Some(db) => tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current().block_on(
@@ -192,6 +192,16 @@ impl AuthInterceptor {
             })
             .map_err(|e| Status::internal(format!("Authorization lookup failed: {}", e)))?;
             match live_authz {
+                // A flagged account (forced, reset or expired password) may
+                // only change its password, which is not a gRPC method. REST
+                // answers it with 428 on every route but the recovery ones,
+                // whatever the credential (GHSA-fhj2-x932-g4pv). A lookup
+                // error already fails closed above.
+                Some(authz) if authz.must_change_password => {
+                    return Err(Status::failed_precondition(
+                        "Password change required: rotate your password before continuing",
+                    ));
+                }
                 Some(authz) => {
                     token_data.claims.is_admin = authz.is_admin;
                     token_data.claims.is_service_account = authz.is_service_account;
@@ -251,8 +261,10 @@ mod tests {
             token_type: token_type.to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         }
     }
 
@@ -678,5 +690,218 @@ mod tests {
         assert!(interceptor
             .intercept(request_with_token(&token_for(other)))
             .is_ok());
+    }
+
+    /// A JWT exchanged from a signed-out session or a revoked API token (its
+    /// `root_family_id`) is refused on gRPC too (GHSA-r977-7gg9-r3gc).
+    #[test]
+    fn exchanged_jwt_of_a_revoked_root_rejected() {
+        let interceptor = AuthInterceptor::new("secret", None);
+        let token_for = |root: Uuid| {
+            let mut claims = test_claims(Uuid::new_v4(), true, "access", None);
+            claims.family_id = Some(Uuid::new_v4());
+            claims.root_family_id = Some(root);
+            encode(
+                &Header::default(),
+                &claims,
+                &EncodingKey::from_secret("secret".as_bytes()),
+            )
+            .unwrap()
+        };
+        let (revoked, live) = (Uuid::new_v4(), Uuid::new_v4());
+        crate::services::auth_service::mark_session_family_revoked(revoked);
+
+        let err = interceptor
+            .intercept(request_with_token(&token_for(revoked)))
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        assert!(interceptor
+            .intercept(request_with_token(&token_for(live)))
+            .is_ok());
+    }
+
+    // -----------------------------------------------------------------------
+    // Forced password change (GHSA-fhj2-x932-g4pv). A login session of an
+    // account flagged `must_change_password` (forced, reset or expired) is
+    // refused on gRPC as REST answers it with 428. DB-backed; no-op without
+    // DATABASE_URL.
+    // -----------------------------------------------------------------------
+
+    /// A local user with a known password, `password_changed_at` set
+    /// `changed_days_ago` days back. Returns the id and username.
+    async fn insert_login_user(
+        pool: &PgPool,
+        is_admin: bool,
+        must_change_password: bool,
+        changed_days_ago: i64,
+        password: &str,
+    ) -> (Uuid, String) {
+        let id = Uuid::new_v4();
+        let username = format!("grpc_pw_{}", id.simple());
+        let hash = crate::services::auth_service::AuthService::hash_password(password)
+            .await
+            .expect("hash");
+        sqlx::query(
+            "INSERT INTO users (id, username, email, password_hash, auth_provider, \
+             is_admin, is_active, must_change_password, failed_login_attempts, \
+             password_changed_at, privileges_changed_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, 'local', $5, true, $6, 0, \
+             NOW() - make_interval(days => $7::int), NOW() - INTERVAL '60 seconds', \
+             NOW() - INTERVAL '60 seconds', NOW() - INTERVAL '60 seconds')",
+        )
+        .bind(id)
+        .bind(&username)
+        .bind(format!("{username}@test.local"))
+        .bind(hash)
+        .bind(is_admin)
+        .bind(must_change_password)
+        .bind(changed_days_ago as i32)
+        .execute(pool)
+        .await
+        .expect("insert login user");
+        (id, username)
+    }
+
+    /// The access token of a password login, through the real login path.
+    async fn login_access_token(
+        pool: &PgPool,
+        config: crate::config::Config,
+        username: &str,
+        password: &str,
+    ) -> String {
+        let svc = crate::services::auth_service::AuthService::new(
+            pool.clone(),
+            std::sync::Arc::new(config),
+        );
+        svc.authenticate(username, password)
+            .await
+            .expect("password login issues a session")
+            .1
+            .access_token
+    }
+
+    async fn delete_user(pool: &PgPool, id: Uuid) {
+        let _ = sqlx::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
+            .bind(id)
+            .execute(pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(pool)
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forced_password_change_admin_session_refused_until_changed() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let config = crate::config::Config::test_config();
+        let password = "Correct!Horse9Battery";
+        let (admin, admin_name) = insert_login_user(&pool, true, true, 1, password).await;
+        let (plain, plain_name) = insert_login_user(&pool, false, false, 1, password).await;
+        let interceptor = AuthInterceptor::new(&config.jwt_secret, Some(pool.clone()));
+
+        let token = login_access_token(&pool, config.clone(), &admin_name, password).await;
+        let flagged = interceptor.intercept(request_with_token(&token));
+        sqlx::query("UPDATE users SET must_change_password = false WHERE id = $1")
+            .bind(admin)
+            .execute(&pool)
+            .await
+            .expect("clear flag");
+        let cleared = interceptor.intercept(request_with_token(&token));
+        let plain_token = login_access_token(&pool, config.clone(), &plain_name, password).await;
+        let non_admin = interceptor.intercept(request_with_token(&plain_token));
+        delete_user(&pool, admin).await;
+        delete_user(&pool, plain).await;
+
+        let err = flagged.expect_err("a flagged admin's login session is refused");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+        assert!(
+            err.message().contains("Password change required"),
+            "{err:?}"
+        );
+        assert!(
+            cleared.is_ok(),
+            "control: accepted once the flag is cleared"
+        );
+        assert_eq!(
+            non_admin.expect_err("control: a non-admin").code(),
+            tonic::Code::PermissionDenied
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expired_password_admin_session_refused() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let config = crate::config::Config {
+            password_expiry_days: 90,
+            ..crate::config::Config::test_config()
+        };
+        let password = "Correct!Horse9Battery";
+        let (admin, admin_name) = insert_login_user(&pool, true, false, 400, password).await;
+        let interceptor = AuthInterceptor::new(&config.jwt_secret, Some(pool.clone()));
+
+        let token = login_access_token(&pool, config.clone(), &admin_name, password).await;
+        let flag: bool = sqlx::query_scalar("SELECT must_change_password FROM users WHERE id = $1")
+            .bind(admin)
+            .fetch_one(&pool)
+            .await
+            .expect("flag");
+        let result = interceptor.intercept(request_with_token(&token));
+        delete_user(&pool, admin).await;
+
+        assert!(flag, "setup: the login flagged the expired password");
+        assert_eq!(
+            result
+                .expect_err("an expired admin's login session is refused")
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
+
+    /// Every gRPC method is admin-only, like the REST admin routes, which
+    /// answer a flagged account with 428 whatever the credential. So a
+    /// scope-carrying access token (exchanged from an API token) of a flagged
+    /// account is refused too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn flagged_account_scoped_token_refused() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let (admin, _) = insert_login_user(&pool, true, true, 1, "Correct!Horse9Battery").await;
+        let mut claims = test_claims(
+            admin,
+            true,
+            "access",
+            Some(chrono::Utc::now().timestamp_millis()),
+        );
+        claims.scopes = Some(vec!["*".to_string()]);
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret("secret".as_bytes()),
+        )
+        .unwrap();
+        let interceptor = AuthInterceptor::new("secret", Some(pool.clone()));
+        let flagged = interceptor.intercept(request_with_token(&token));
+        sqlx::query("UPDATE users SET must_change_password = false WHERE id = $1")
+            .bind(admin)
+            .execute(&pool)
+            .await
+            .expect("clear flag");
+        let cleared = interceptor.intercept(request_with_token(&token));
+        delete_user(&pool, admin).await;
+
+        assert_eq!(
+            flagged.expect_err("refused").code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert!(
+            cleared.is_ok(),
+            "control: accepted once the flag is cleared"
+        );
     }
 }
