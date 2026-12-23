@@ -8882,6 +8882,34 @@ async fn handle_get_blob(
                 }
                 return redirect;
             }
+            // #6791: a proper single-byte-range request is read with the
+            // backend's native ranged read, so a deep range on a large layer
+            // does not open and skip the whole object. Whole-object requests
+            // (no range, or a range covering every byte) keep the streamed +
+            // verified path below.
+            let total = size_bytes.max(0) as u64;
+            match crate::api::handlers::repositories::ranged_storage_response(
+                storage.clone(),
+                &storage_key,
+                range_header,
+                total,
+                vec![
+                    (
+                        axum::http::header::HeaderName::from_static("docker-content-digest"),
+                        digest.to_string(),
+                    ),
+                    (CONTENT_TYPE, "application/octet-stream".to_string()),
+                ],
+            ) {
+                Ok(Some((resp, _))) => {
+                    tracing::debug!(repo = %repo.key, digest = %digest, storage_key = %storage_key, "GET blob: serving ranged read from migrated oci_blobs (CAS hit)");
+                    return resp;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    warn!(repo = %repo.key, digest = %digest, storage_key = %storage_key, "GET blob: ranged storage read failed - falling back to full stream: {}", e);
+                }
+            }
             // Stream the blob straight from the backend instead of buffering the
             // whole (potentially multi-GiB) layer in heap. Content-Length comes
             // from the authoritative oci_blobs.size_bytes column. (#1528)
@@ -8980,6 +9008,32 @@ async fn handle_get_blob(
                             );
                         }
                         return redirect;
+                    }
+                    // #6791: serve a proper single-byte range with the
+                    // backend's native ranged read, so deep ranges do not
+                    // skip through the whole object. Whole-object requests
+                    // keep the verified streamed path below.
+                    let total = size_bytes.max(0) as u64;
+                    match crate::api::handlers::repositories::ranged_storage_response(
+                        storage.clone(),
+                        &storage_key,
+                        range_header,
+                        total,
+                        vec![
+                            (
+                                axum::http::header::HeaderName::from_static(
+                                    "docker-content-digest",
+                                ),
+                                digest.to_string(),
+                            ),
+                            (CONTENT_TYPE, "application/octet-stream".to_string()),
+                        ],
+                    ) {
+                        Ok(Some((resp, _))) => return resp,
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!("GET blob: ranged storage read failed for virtual member {}: {} - falling back to full stream", digest, e);
+                        }
                     }
                     // Stream rather than buffer the resolved member blob. (#1528)
                     match storage.get_stream(&storage_key).await {
