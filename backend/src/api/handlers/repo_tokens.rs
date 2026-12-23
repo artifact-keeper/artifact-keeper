@@ -20,9 +20,7 @@ use uuid::Uuid;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
-use crate::services::audit_service::{
-    api_token_audit_entry, api_token_mint_audit_entry, audit_fire_and_forget, AuditAction,
-};
+use crate::services::audit_service::{api_token_mint_audit_entry, audit_fire_and_forget};
 use crate::services::auth_service::AuthService;
 use crate::services::repository_service::RepositoryService;
 use crate::services::token_service::{is_token_expired, validate_scopes_pure};
@@ -391,6 +389,7 @@ pub async fn create_repo_token(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(key): Path<String>,
+    headers: axum::http::HeaderMap,
     // 400, not axum's 422, for a refused unknown field (#4226).
     crate::api::extractors::Json(payload): crate::api::extractors::Json<CreateRepoTokenRequest>,
 ) -> Result<Json<CreateRepoTokenResponse>> {
@@ -443,12 +442,17 @@ pub async fn create_repo_token(
 
     // Generate the token
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+    // The new token expires no later than the credential minting it, and is
+    // revoked with it (GHSA-756c-4f93-5cmr).
+    let presenter =
+        crate::api::middleware::auth::mint_presenter(&auth_service, &headers, &auth).await?;
     let minted = auth_service
         .generate_api_token_with_policy(
             auth.user_id,
             &payload.name,
             payload.scopes,
             payload.expires_in_days,
+            presenter,
         )
         .await?;
     let token_id = minted.id;
@@ -649,19 +653,13 @@ pub async fn revoke_repo_token(
     }
 
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
-    auth_service.revoke_api_token(token_id, owner.0).await?;
-
-    audit_fire_and_forget(
-        state.db.clone(),
-        api_token_audit_entry(
-            AuditAction::ApiTokenRevoked,
-            auth.user_id,
-            token_id,
-            None,
-            "repo",
-        ),
-    )
-    .await;
+    // The root's API_TOKEN_REVOKED row is written by the call that revokes
+    // it, before the cascade, so a cascade error and the retry it invites
+    // cannot lose it; a repeat DELETE only finishes the cascade
+    // (GHSA-756c-4f93-5cmr).
+    auth_service
+        .revoke_api_token_as(token_id, owner.0, auth.user_id, Some("repo"))
+        .await?;
 
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -1112,6 +1110,44 @@ mod admin_scope_policy_tests {
             .await;
     }
 
+    /// A real API token of `user_id` with `scopes`, to present in
+    /// `Authorization` where a test's injected principal is an API token: a
+    /// mint by an API token reads its bound from it (GHSA-756c-4f93-5cmr).
+    async fn presenting_token(
+        state: &crate::api::SharedState,
+        user_id: Uuid,
+        scopes: &[&str],
+    ) -> String {
+        crate::services::auth_service::AuthService::new(
+            state.db.clone(),
+            std::sync::Arc::new(state.config.clone()),
+        )
+        .generate_api_token(
+            user_id,
+            "presenting",
+            scopes.iter().map(|s| s.to_string()).collect(),
+            None,
+        )
+        .await
+        .expect("presenting token")
+        .0
+    }
+
+    /// [`post_repo_token_request`] presenting `token`.
+    fn post_repo_token_request_with(
+        repo_key: &str,
+        name: &str,
+        scopes: &[&str],
+        token: &str,
+    ) -> Request<Body> {
+        let mut req = post_repo_token_request(repo_key, name, scopes);
+        req.headers_mut().insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        req
+    }
+
     /// Build a `POST /{repo_key}/tokens` request with the given token name
     /// and scopes. Centralizing this avoids repeating the Request::builder
     /// chain across every admin-scope policy test.
@@ -1290,6 +1326,12 @@ mod admin_scope_policy_tests {
             "read:artifacts".to_string(),
             "write:artifacts".to_string(),
         ]);
+        let presented = presenting_token(
+            &state,
+            user_id,
+            &["write:repositories", "read:artifacts", "write:artifacts"],
+        )
+        .await;
 
         // (a) non-writer minting write:artifacts -> 403 (exceeds effective perm).
         let (deny_status, deny_body) = tdh::send(
@@ -1308,7 +1350,7 @@ mod admin_scope_policy_tests {
         // (b) same non-writer minting read:artifacts -> 200 (within authority).
         let (read_status, _read_body) = tdh::send(
             build_app(state.clone(), auth.clone()),
-            post_repo_token_request(&repo_key, "read-ok", &["read:artifacts"]),
+            post_repo_token_request_with(&repo_key, "read-ok", &["read:artifacts"], &presented),
         )
         .await;
         assert_eq!(
@@ -1321,7 +1363,12 @@ mod admin_scope_policy_tests {
         tdh::grant_repo_access(&pool, repo_id, user_id).await;
         let (allow_status, allow_body) = tdh::send(
             build_app(state, auth),
-            post_repo_token_request(&repo_key, "legit-write", &["write:artifacts"]),
+            post_repo_token_request_with(
+                &repo_key,
+                "legit-write",
+                &["write:artifacts"],
+                &presented,
+            ),
         )
         .await;
         assert_eq!(
@@ -1395,10 +1442,17 @@ mod admin_scope_policy_tests {
             "write:repositories".to_string(),
             "read:artifacts".to_string(),
         ]);
+        let presented =
+            presenting_token(&state, user_id, &["write:repositories", "read:artifacts"]).await;
 
         let (status, body) = tdh::send(
             build_app(state, auth),
-            post_repo_token_request(&repo_key, "within-ceiling", &["read:artifacts"]),
+            post_repo_token_request_with(
+                &repo_key,
+                "within-ceiling",
+                &["read:artifacts"],
+                &presented,
+            ),
         )
         .await;
         assert_eq!(
@@ -1486,14 +1540,35 @@ mod ownership_gate_tests {
     /// Returns the new token id.
     async fn create_token_as(state: &SharedState, creator: AuthExtension, repo_key: &str) -> Uuid {
         let body = json!({"name": "victors-token", "scopes": ["read:artifacts"]}).to_string();
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method(Method::POST)
             .uri(format!("/{}/tokens", repo_key))
-            .header("content-type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
+            .header("content-type", "application/json");
+        if creator.is_api_token {
+            // A mint by an API token reads its bound from the presented token
+            // (GHSA-756c-4f93-5cmr), so present a real one.
+            let (presented, _) = crate::services::auth_service::AuthService::new(
+                state.db.clone(),
+                std::sync::Arc::new(state.config.clone()),
+            )
+            .generate_api_token(
+                creator.user_id,
+                "presenting",
+                creator.scopes.clone().unwrap_or_default(),
+                None,
+            )
+            .await
+            .expect("presenting token");
+            req = req.header("Authorization", format!("Bearer {presented}"));
+        }
+        let req = req.body(Body::from(body)).unwrap();
         let (status, bytes) = tdh::send(app_as(state.clone(), creator), req).await;
-        assert_eq!(status, StatusCode::OK, "seed create must succeed");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "seed create must succeed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         Uuid::parse_str(v["id"].as_str().unwrap()).unwrap()
     }

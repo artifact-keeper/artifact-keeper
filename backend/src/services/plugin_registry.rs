@@ -21,6 +21,31 @@ use super::wasm_runtime::{
     WasmValidationError,
 };
 
+/// The most memory a wasm32 guest can address: 65536 pages of 64 KiB.
+const WASM32_MAX_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The input limit of a plugin with `limits`: its guest memory limit, in
+/// bytes, and never more than a wasm32 guest can address. `memory_mb` comes
+/// from the plugin's manifest (`requirements.max_memory_mb`), so the plugin
+/// author sets it, unbounded. See [`PluginRegistry::input_limit_bytes`].
+pub(crate) fn plugin_input_limit_bytes(limits: &PluginResourceLimits) -> u64 {
+    (u64::from(limits.memory_mb) * 1024 * 1024).min(WASM32_MAX_MEMORY_BYTES)
+}
+
+/// What the artifact calls of a plugin (`validate`, `parse-metadata`) need
+/// of an upload. See [`PluginRegistry::upload_input_needs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginInputNeeds {
+    /// The largest input a call can take ([`plugin_input_limit_bytes`]).
+    pub limit_bytes: u64,
+    /// The plugin validates artifacts: `validate` takes the whole upload,
+    /// and its verdict decides whether the upload is stored.
+    pub validates: bool,
+    /// The plugin parses metadata: `parse-metadata` takes the whole upload,
+    /// and a failure there only leaves the artifact without plugin metadata.
+    pub parses: bool,
+}
+
 /// Active plugin in the registry.
 ///
 /// Contains the compiled WASM component and metadata needed for execution.
@@ -236,6 +261,35 @@ impl PluginRegistry {
         by_id.get(&id).cloned()
     }
 
+    /// The largest input, in bytes, a call into the plugin registered for
+    /// `format_key` can take, or `None` when no plugin is registered for it.
+    ///
+    /// A plugin receives its input by value: the host lowers it into the
+    /// guest's linear memory, which is capped at the plugin's `memory_mb`. A
+    /// larger input can never be lowered, so a caller refuses it before
+    /// reading it instead of allocating it on the host first
+    /// (GHSA-qv9j-ffjx-mj3j).
+    pub async fn input_limit_bytes(&self, format_key: &str) -> Option<u64> {
+        self.get_by_format(format_key)
+            .await
+            .map(|plugin| plugin_input_limit_bytes(&plugin.limits))
+    }
+
+    /// The input limit of the plugin registered for `format_key` and which
+    /// of its artifact calls take the upload, or `None` when no plugin is
+    /// registered for it. A call that is not made lowers nothing, so an
+    /// upload larger than the limit is refused only when the plugin
+    /// validates it.
+    pub async fn upload_input_needs(&self, format_key: &str) -> Option<PluginInputNeeds> {
+        self.get_by_format(format_key)
+            .await
+            .map(|plugin| PluginInputNeeds {
+                limit_bytes: plugin_input_limit_bytes(&plugin.limits),
+                validates: plugin.capabilities.validate_artifact,
+                parses: plugin.capabilities.parse_metadata,
+            })
+    }
+
     /// Check if a format key is registered.
     pub async fn has_format(&self, format_key: &str) -> bool {
         let by_format = self.plugins_by_format.read().await;
@@ -439,7 +493,7 @@ impl PluginRegistry {
     pub async fn execute_handle_request(
         &self,
         format_key: &str,
-        request: &WasmHttpRequest,
+        request: WasmHttpRequest,
         context: &WasmRepoContext,
         artifacts: &[WasmMetadata],
     ) -> WasmResult<WasmHttpResponse> {
@@ -466,6 +520,7 @@ impl PluginRegistry {
             &plugin.limits,
         )?;
 
+        // By value: the body moves into the WIT request, no host copy.
         let wit_request: WitHttpRequest = request.into();
         let wit_context: WitRepoContext = context.into();
         let wit_artifacts: Vec<WitMetadataV2> = artifacts.iter().map(Into::into).collect();
@@ -563,6 +618,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_limit_is_the_guest_memory_limit() {
+        let limits = |memory_mb| PluginResourceLimits {
+            memory_mb,
+            ..PluginResourceLimits::default()
+        };
+        assert_eq!(plugin_input_limit_bytes(&limits(64)), 64 * 1024 * 1024);
+        assert_eq!(plugin_input_limit_bytes(&limits(1)), 1024 * 1024);
+        assert_eq!(plugin_input_limit_bytes(&limits(4096)), 4 << 30);
+        assert_eq!(
+            plugin_input_limit_bytes(&limits(4097)),
+            4 << 30,
+            "clamped to what a wasm32 guest can address"
+        );
+        assert_eq!(
+            plugin_input_limit_bytes(&limits(u32::MAX)),
+            4 << 30,
+            "no overflow at the largest memory limit"
+        );
+        let registry = PluginRegistry::new().unwrap();
+        assert_eq!(registry.input_limit_bytes("nonexistent").await, None);
+        assert_eq!(registry.upload_input_needs("nonexistent").await, None);
+    }
+
+    #[tokio::test]
     async fn test_execute_validate_no_plugin() {
         let registry = PluginRegistry::new().unwrap();
         let result = registry
@@ -612,7 +691,7 @@ mod tests {
                 .to_string(),
         };
         let result = registry
-            .execute_handle_request("nonexistent", &request, &context, &[])
+            .execute_handle_request("nonexistent", request, &context, &[])
             .await;
         assert!(matches!(result, Err(WasmError::ValidationFailed(_))));
     }
@@ -819,7 +898,7 @@ mod tests {
             download_base_url: "http://localhost/dl".to_string(),
         };
         let result = registry
-            .execute_handle_request("no-such-format", &request, &context, &[])
+            .execute_handle_request("no-such-format", request, &context, &[])
             .await;
         match result {
             Err(WasmError::ValidationFailed(msg)) => {
@@ -914,6 +993,39 @@ mod tests {
         let plugins = registry.list_plugins().await;
         assert_eq!(plugins.len(), 1);
         assert_eq!(plugins[0].name, "test-plugin");
+    }
+
+    #[tokio::test]
+    async fn upload_input_needs_follow_the_capabilities() {
+        let registry = PluginRegistry::new().unwrap();
+        registry
+            .register(
+                Uuid::new_v4(),
+                "needs-plugin".to_string(),
+                "needs-format".to_string(),
+                "1.0.0".to_string(),
+                MINIMAL_COMPONENT,
+                PluginCapabilities {
+                    parse_metadata: true,
+                    generate_index: false,
+                    validate_artifact: false,
+                    handle_request: false,
+                },
+                PluginResourceLimits {
+                    memory_mb: 32,
+                    ..PluginResourceLimits::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            registry.upload_input_needs("needs-format").await,
+            Some(PluginInputNeeds {
+                limit_bytes: 32 * 1024 * 1024,
+                validates: false,
+                parses: true,
+            })
+        );
     }
 
     #[tokio::test]
