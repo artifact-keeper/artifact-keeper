@@ -2966,10 +2966,13 @@ impl MigrationWorker {
                         // native publish has since typed (e.g. a `.whl` stored
                         // as `application/zip`).
                         let id: Uuid = sqlx::query_scalar(
-                            r#"
+                            concat!(
+r#"
                             INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, checksum_sha1, storage_key, content_type, origin)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                            ON CONFLICT (repository_id, path) DO UPDATE SET
+                            ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+crate::services::quarantine_service::upsert_hold_reset_sql!(),
+r#"
                                 name = EXCLUDED.name,
                                 version = EXCLUDED.version,
                                 size_bytes = EXCLUDED.size_bytes,
@@ -2989,6 +2992,7 @@ impl MigrationWorker {
                                 index_pending = false
                             RETURNING id
                             "#,
+),
                         )
                         .bind(repository_id)
                         .bind(&identity.path)
@@ -3002,6 +3006,17 @@ impl MigrationWorker {
                         .bind(&origin)
                         .fetch_one(&mut *tx)
                         .await?;
+                        // GHSA-7jgx-44vm-93pr: an import is not an upload and
+                        // is not held, but other bytes imported over a row
+                        // whose upload hold was still running keep a hold (a
+                        // fresh window) instead of being served at once.
+                        crate::services::quarantine_service::renew_hold_lapsed_by_reset(
+                            &mut tx,
+                            repository_id,
+                            id,
+                        )
+                        .await
+                        .map_err(|e| MigrationError::Other(e.to_string()))?;
                         // #3654: a repository imported before the fix holds
                         // this artifact under the version-less fallback's
                         // `<repo_key>/<source path>` row. Now that the
@@ -12332,6 +12347,83 @@ mod tests {
         );
 
         fx.teardown().await;
+    }
+
+    /// GHSA-7jgx-44vm-93pr (rv-7jgx-a N1, rv-7jgx-b NIT 1): an import is not
+    /// held, but other bytes imported over a row whose upload hold is still
+    /// running get a fresh hold instead of being served at once. Imports
+    /// over a row with no running hold (a first import, a lapsed hold) stay
+    /// unheld, as before.
+    #[tokio::test]
+    async fn test_import_over_a_running_upload_hold_keeps_a_hold() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 60).await;
+        let storage: Arc<dyn StorageBackend> = Arc::new(
+            crate::storage::filesystem::FilesystemStorage::new(fx.storage_dir.to_str().unwrap()),
+        );
+        let worker = MigrationWorker::new(
+            fx.pool.clone(),
+            Arc::new(StorageRegistry::new(
+                std::collections::HashMap::new(),
+                "filesystem".to_string(),
+            )),
+            WorkerConfig::default(),
+            CancellationToken::new(),
+        );
+        let path = "corp/1.0/held.bin";
+        let import = |body: &'static [u8]| {
+            let mut files = std::collections::HashMap::new();
+            files.insert(path.to_string(), bytes::Bytes::from_static(body));
+            let (worker, storage, key) = (&worker, &storage, fx.repo_key.clone());
+            async move {
+                transfer_one(worker, storage, &files, &key, "generic", path)
+                    .await
+                    .expect("import");
+            }
+        };
+        let hold = || async {
+            tdh::live_hold_at(&fx.pool, fx.repo_id, path)
+                .await
+                .expect("the imported row")
+        };
+        let set_upload_hold = |id: Uuid, secs: i64| {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = 'quarantined', \
+                 quarantine_source = 'upload', \
+                 quarantine_until = NOW() + make_interval(secs => $2) WHERE id = $1",
+            )
+            .bind(id)
+            .bind(secs as f64)
+            .execute(&fx.pool)
+        };
+
+        import(b"import-v1").await;
+        let (id, first, _) = hold().await;
+        set_upload_hold(id, 3000)
+            .await
+            .expect("a running upload hold");
+        import(b"import-v2").await;
+        let (_, over_running, until) = hold().await;
+        set_upload_hold(id, -60)
+            .await
+            .expect("a lapsed upload hold");
+        import(b"import-v3").await;
+        let (_, over_lapsed, _) = hold().await;
+        fx.teardown().await;
+
+        assert_eq!(first, None, "a first import is not held");
+        assert_eq!(over_running.as_deref(), Some("quarantined"));
+        assert!(
+            tdh::is_fresh_hour_hold(until),
+            "other bytes over a running hold get a fresh window, got {until:?}"
+        );
+        assert_eq!(
+            over_lapsed, None,
+            "an import over a lapsed hold is not held"
+        );
     }
 
     /// A Nexus npm tarball whose version is a numeric prerelease

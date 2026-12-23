@@ -904,6 +904,7 @@ fn cfg(storage_path: &str) -> Config {
         upload_max_in_flight_per_principal: 64,
         rate_limit_enabled: true,
         rate_limit_auth_per_window: 120,
+        rate_limit_sso_per_window: 120,
         rate_limit_api_per_window: 5000,
         rate_limit_registry_per_window: 100000,
         rate_limit_registry_per_ip_per_window: 50000,
@@ -3911,6 +3912,67 @@ pub(crate) async fn enable_proxy_quarantine(pool: &PgPool, repo_id: Uuid, minute
     .await
     .expect("enable quarantine config");
     crate::services::quarantine_service::invalidate_config_cache(repo_id);
+}
+
+/// Make every upload-hold write on `repo_id`'s artifact rows fail, as a
+/// database error would (GHSA-7jgx-44vm-93pr). A trigger scoped to the
+/// repository, so tests running in parallel on other repositories are not
+/// affected. Undo it with [`restore_upload_hold_writes`] before asserting.
+pub(crate) async fn fail_upload_hold_writes(pool: &PgPool, repo_id: Uuid) {
+    let tag = repo_id.simple();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION ak_test_fail_hold_{tag}() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'injected upload hold write failure'; END $$"
+    )))
+    .execute(pool)
+    .await
+    .expect("create the failing hold trigger function");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER ak_test_fail_hold_{tag} BEFORE UPDATE ON artifacts FOR EACH ROW \
+         WHEN (NEW.repository_id = '{repo_id}' AND NEW.quarantine_status = 'quarantined' \
+               AND NEW.quarantine_source = 'upload') \
+         EXECUTE FUNCTION ak_test_fail_hold_{tag}()"
+    )))
+    .execute(pool)
+    .await
+    .expect("create the failing hold trigger");
+}
+
+/// Undo [`fail_upload_hold_writes`].
+pub(crate) async fn restore_upload_hold_writes(pool: &PgPool, repo_id: Uuid) {
+    let tag = repo_id.simple();
+    for sql in [
+        format!("DROP TRIGGER IF EXISTS ak_test_fail_hold_{tag} ON artifacts"),
+        format!("DROP FUNCTION IF EXISTS ak_test_fail_hold_{tag}()"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(pool)
+            .await
+            .expect("drop the failing hold trigger");
+    }
+}
+
+/// The live `artifacts` row at `path` in `repo_id`: its id and hold columns.
+pub(crate) async fn live_hold_at(
+    pool: &PgPool,
+    repo_id: Uuid,
+    path: &str,
+) -> Option<(Uuid, Option<String>, Option<chrono::DateTime<chrono::Utc>>)> {
+    sqlx::query_as(
+        "SELECT id, quarantine_status, quarantine_until FROM artifacts \
+         WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
+    )
+    .bind(repo_id)
+    .bind(path)
+    .fetch_optional(pool)
+    .await
+    .expect("read the live row's hold")
+}
+
+/// Whether `until` is a fresh upload hold of about an hour (the tests'
+/// `quarantine_duration_minutes = 60`), not an inherited, nearly spent one.
+pub(crate) fn is_fresh_hour_hold(until: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+    until.is_some_and(|u| u > chrono::Utc::now() + chrono::Duration::minutes(55))
 }
 
 /// An upstream file for [`assert_age_policy_statuses`]: its path, body, and
