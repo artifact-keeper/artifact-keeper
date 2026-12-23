@@ -1768,6 +1768,15 @@ pub struct Config {
     /// Env var: `RATE_LIMIT_ENABLED` (opt-out). Default: `true` (enabled).
     pub rate_limit_enabled: bool,
     pub rate_limit_auth_per_window: u32,
+    /// Per-IP requests per `rate_limit_window_secs` on the public SSO routes
+    /// (`/api/v1/auth/sso/*`: provider list, OIDC and SAML login and
+    /// callback, `/exchange`, `/complete`). A bucket of its own, so SSO
+    /// sign-ins never spend the `/auth/refresh` budget. One browser sign-in
+    /// costs about 4 or 5 requests; behind a NAT, or a proxy without
+    /// `RATE_LIMIT_TRUSTED_PROXY_CIDRS`, every user shares one address.
+    /// Env var: `RATE_LIMIT_SSO_PER_MIN`. Default: `RATE_LIMIT_AUTH_PER_MIN`
+    /// (120).
+    pub rate_limit_sso_per_window: u32,
     pub rate_limit_api_per_window: u32,
     /// Per-principal request cap for native package-format routes and the OCI
     /// registry, keyed by the authenticated user or API token owner. Anonymous
@@ -1909,10 +1918,14 @@ pub struct Config {
 
     /// Number of consecutive failed login attempts before a local account is
     /// locked. Set to 0 to disable account lockout. Default: 5.
+    ///
+    /// Also the number of consecutive wrong two-factor codes after which an
+    /// account's second factor is refused (GHSA-xr4h-42j7-f7g9). That budget
+    /// stays on at 0, with 5 codes, see `AuthService::totp_failure_threshold`.
     pub account_lockout_threshold: u32,
 
     /// Duration in minutes that a locked account remains locked before the
-    /// user can try again. Default: 30.
+    /// user can try again. Default: 30. The second-factor lock lasts as long.
     pub account_lockout_duration_minutes: i64,
 
     /// When true, newly uploaded artifacts are held in quarantine until
@@ -2306,6 +2319,7 @@ redacted_debug!(Config {
     show scan_worker_enabled,
     show rate_limit_enabled,
     show rate_limit_auth_per_window,
+    show rate_limit_sso_per_window,
     show rate_limit_api_per_window,
     show rate_limit_registry_per_window,
     show rate_limit_registry_per_ip_per_window,
@@ -2486,6 +2500,7 @@ impl Default for Config {
             upload_max_in_flight_per_principal: 64,
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
+            rate_limit_sso_per_window: 120,
             rate_limit_api_per_window: 10000,
             rate_limit_registry_per_window: 100000,
             rate_limit_registry_per_ip_per_window: 50000,
@@ -2941,6 +2956,10 @@ impl Config {
             ),
             rate_limit_enabled: parse_opt_out_flag(env::var("RATE_LIMIT_ENABLED").ok().as_deref()),
             rate_limit_auth_per_window: env_parse("RATE_LIMIT_AUTH_PER_MIN", 120),
+            rate_limit_sso_per_window: env_parse(
+                "RATE_LIMIT_SSO_PER_MIN",
+                env_parse("RATE_LIMIT_AUTH_PER_MIN", 120),
+            ),
             rate_limit_api_per_window: env_parse("RATE_LIMIT_API_PER_MIN", 10000),
             rate_limit_registry_per_window: env_parse("RATE_LIMIT_REGISTRY_PER_MIN", 100000),
             rate_limit_registry_per_ip_per_window: env_parse(
