@@ -3321,9 +3321,10 @@ impl RepositoryService {
         // means admissions no longer hold a ledger row lock that can cycle with
         // a raw writer's commit flush (#6745).
         //
-        // Bounded overshoot remains: a raw (non-admission) writer only takes
-        // the advisory/row locks at commit flush, so an admission running
-        // while that writer is in flight may not see its bytes yet. The ledger
+        // Bounded overshoot remains: a raw (non-admission) writer takes only
+        // ledger row locks at commit flush (not the admission advisory lock),
+        // so an admission running while that writer is in flight may not see
+        // its bytes yet. The ledger
         // can exceed quota by at most the in-flight raw writers' bytes.
         // Admission-vs-admission is unchanged because both take this lock
         // before writing.
@@ -3487,10 +3488,11 @@ impl RepositoryService {
     /// The row triggers queue every delta in `repository_usage_ledger_pending`
     /// and migration 446 applies it at COMMIT. Admission still has to see the
     /// rows an earlier statement of the *same* transaction wrote, so it adds
-    /// the queued delta to the locked ledger counters (a primary-key lookup on
-    /// `(backend_pid, repository_id)`, still O(1)). Other transactions' deltas
-    /// are invisible here; they serialize on the ledger row lock and are
-    /// observed after their COMMIT applies them.
+    /// the queued delta to the ledger counters read under the admission
+    /// advisory lock (a primary-key lookup on `(backend_pid, repository_id)`,
+    /// still O(1)). Other transactions' deltas are invisible here; their
+    /// commit-time flush applies them to the ledger row, which a later
+    /// admission observes under that advisory lock (#6745/#7140).
     async fn pending_ledger_delta_in_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         repo_id: Uuid,
@@ -10584,7 +10586,7 @@ mod tests {
         /// O(repository rows) shape this slice removed; reintroducing it
         /// inside `check_quota_locked` re-serializes every same-repo upload
         /// behind a full scan. The per-path netting SUM (unique-index lookup)
-        /// and the ledger-row lock are expected to remain.
+        /// and the repository admission advisory lock are expected to remain.
         #[test]
         fn test_check_quota_locked_has_no_live_union_aggregate() {
             let src = include_str!("repository_service.rs");
