@@ -1065,7 +1065,7 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let still_down = self
                 .down
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok();
             if still_down {
                 crate::services::scan_queue::note_engine_unavailable();

@@ -13844,7 +13844,7 @@ mod tests {
                 .fetch_max(open, std::sync::atomic::Ordering::SeqCst);
             let fail = self
                 .fail_deletes
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::SeqCst,
                     std::sync::atomic::Ordering::SeqCst,
                     |n| n.checked_sub(1),

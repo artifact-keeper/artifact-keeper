@@ -27,7 +27,7 @@
 # lints get triaged, which is the whole point — one PR that has to go green,
 # instead of a surprise on `main`.
 [toolchain]
-channel = "1.98.0"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]
 # The Windows jobs (`🪟 Windows Cross-Check` in ci.yml, `🪟 Windows
 # Cross-Build` in scheduled-tests.yml, release.yml's windows leg) also pass the
