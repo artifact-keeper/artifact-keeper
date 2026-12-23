@@ -198,6 +198,12 @@ pub enum AppError {
     #[error("Validation error: {0}")]
     Validation(String),
 
+    /// The request body is larger than the route accepts (its own body limit
+    /// or the control-route default, GHSA-4qv6-f2v2-mx56). 413 with code
+    /// `PAYLOAD_TOO_LARGE`, the code an over-size upload refusal also uses.
+    #[error("Payload too large: {0}")]
+    PayloadTooLarge(String),
+
     /// A 400 that carries its own machine-readable `code` instead of the
     /// generic `VALIDATION_ERROR`, for a refusal a client is expected to
     /// recognise and act on (e.g. `PUBLIC_REMOTE_UPSTREAM_CREDENTIALS`,
@@ -470,6 +476,7 @@ impl AppError {
             Self::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
             Self::PreconditionFailed(_) => (StatusCode::PRECONDITION_FAILED, "PRECONDITION_FAILED"),
             Self::Validation(_) => (StatusCode::BAD_REQUEST, "VALIDATION_ERROR"),
+            Self::PayloadTooLarge(_) => (StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE"),
             Self::CodedValidation { code, .. } => (StatusCode::BAD_REQUEST, code),
             Self::CodedConflict { code, .. } => (StatusCode::CONFLICT, code),
             Self::UnprocessableEntity(_) => {
@@ -621,6 +628,7 @@ impl AppError {
             | Self::Conflict(msg)
             | Self::PreconditionFailed(msg)
             | Self::Validation(msg)
+            | Self::PayloadTooLarge(msg)
             | Self::UnprocessableEntity(msg)
             | Self::QuotaExceeded(msg)
             | Self::BadGateway(msg)

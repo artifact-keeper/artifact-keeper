@@ -269,6 +269,16 @@ pub fn create_router(state: SharedState) -> Router {
             upload_admission.clone(),
             per_principal_upload_admission,
         ))
+        // The visibility middleware refuses an anonymous write before its
+        // body is read, but a few protocol POSTs are anonymous reads of a
+        // public repository (npm audit, the BSR read RPCs, the LFS batch,
+        // ...) and share the format routes' upload-sized limits. Inside the
+        // visibility layer, which records the caller, a request without a
+        // credential is held to the control limit (GHSA-4qv6-f2v2-mx56).
+        .layer(middleware::from_fn_with_state(
+            control_body_limit_from_env(),
+            limit_anonymous_body,
+        ))
         // Registry request-rate limiter (#6401). Applied INSIDE the visibility
         // layer (which is last/outermost) so the auth extension it populates is
         // already present and authenticated callers key by principal.
@@ -284,11 +294,7 @@ pub fn create_router(state: SharedState) -> Router {
     // Apply the configurable upload body limit to all format handler routes.
     // Handlers that need a different limit (e.g. OCI, incus, Git LFS,
     // protobuf) keep their own per-router layer which takes precedence.
-    let format_routes = if upload_limit == 0 {
-        format_routes.layer(DefaultBodyLimit::disable())
-    } else {
-        format_routes.layer(DefaultBodyLimit::max(upload_limit as usize))
-    };
+    let format_routes = format_routes.layer(upload_body_limit(upload_limit));
 
     // Swagger UI and the OpenAPI document are unauthenticated and together
     // publish the whole API surface map, so they are strictly opt-in (#3489).
@@ -378,11 +384,17 @@ pub fn create_router(state: SharedState) -> Router {
         // All native-protocol format handler routes (repo visibility enforced)
         .merge(format_routes);
 
-    // Disable the global body limit. This is an artifact registry — uploads
-    // can be multiple GB. Without this, Axum's 2 MB default silently truncates
-    // uploads on routes that lack an explicit limit. Individual format handlers
-    // set their own limits where appropriate (e.g. 512 MB for most formats).
-    router = router.layer(DefaultBodyLimit::disable());
+    // Default request-body limit for every route that does not declare one
+    // of its own (GHSA-4qv6-f2v2-mx56): CONTROL_BODY_LIMIT_BYTES, 1 MiB
+    // unless the operator raises it. This used to be
+    // `DefaultBodyLimit::disable()`, so any route that set no limit (the
+    // unauthenticated `/api/v1/auth` routes among them) buffered a body of
+    // any size. The artifact transfer surfaces declare their own, larger
+    // limit on their routers (the format routes above, `/v2`, and the
+    // `/repositories`, `/uploads` and plugin-install nests in
+    // `api_v1_routes`); an inner `DefaultBodyLimit` overrides this one, so a
+    // new route gets the small default unless it asks for more.
+    router = router.layer(DefaultBodyLimit::max(control_body_limit_from_env()));
 
     // Quota refusals in the route's native envelope (OCI on `/v2`, npm's
     // `error` on `/npm`), and a body limit's plain-text 413 as the JSON
@@ -892,6 +904,68 @@ pub(crate) fn token_exchange_per_window(raw: Option<&str>) -> u32 {
         .unwrap_or(DEFAULT_TOKEN_EXCHANGE_PER_WINDOW)
 }
 
+/// Environment variable for the request-body limit of every route that does
+/// not declare one of its own (GHSA-4qv6-f2v2-mx56).
+pub(crate) const CONTROL_BODY_LIMIT_ENV: &str = "CONTROL_BODY_LIMIT_BYTES";
+
+/// Default request-body limit of every route that does not declare one of
+/// its own: the management API's JSON, form and small binary bodies.
+/// Artifact transfer surfaces (the format routes, `/v2`, the
+/// `/api/v1/repositories` artifact API, `/api/v1/uploads`, plugin install)
+/// declare their own larger limit.
+pub(crate) const DEFAULT_CONTROL_BODY_LIMIT_BYTES: usize = 1024 * 1024;
+
+/// Body limit of the sign-in, token-exchange and setup routes under
+/// `/api/v1/auth` and `/api/v1/setup`, most of which answer anonymous
+/// callers. Their bodies are a few hundred bytes; the SAML assertion consumer
+/// service, which receives a whole signed IdP response, declares a larger
+/// limit of its own (`sso::SAML_ACS_BODY_LIMIT_BYTES`).
+pub(crate) const AUTH_BODY_LIMIT_BYTES: usize = 64 * 1024;
+
+/// Parse [`CONTROL_BODY_LIMIT_ENV`]; unset, unparseable or zero means the
+/// default. There is deliberately no value that removes the limit.
+pub(crate) fn control_body_limit_bytes(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_CONTROL_BODY_LIMIT_BYTES)
+}
+
+/// The body limit of an artifact transfer surface: `MAX_UPLOAD_SIZE`, where
+/// `0` means no limit.
+fn upload_body_limit(upload_limit: u64) -> DefaultBodyLimit {
+    match usize::try_from(upload_limit) {
+        Ok(0) | Err(_) => DefaultBodyLimit::disable(),
+        Ok(limit) => DefaultBodyLimit::max(limit),
+    }
+}
+
+/// [`control_body_limit_bytes`] of the process environment.
+fn control_body_limit_from_env() -> usize {
+    control_body_limit_bytes(std::env::var(CONTROL_BODY_LIMIT_ENV).ok().as_deref())
+}
+
+/// Cap the body of a request that carries no credential at `limit` bytes,
+/// whatever the route's own limit. Layered inside `optional_auth_middleware`
+/// on the `/api/v1/repositories` nest, whose routes share the artifact
+/// upload limit, on `/api/v1/builds`, whose artifact-list route takes more
+/// than the default, and inside `repo_visibility_middleware` on the format
+/// routes: every write there needs a credential, so an anonymous caller has
+/// no use for a larger body (GHSA-4qv6-f2v2-mx56).
+/// Wrapping the body itself also bounds handlers that read `Body` directly.
+async fn limit_anonymous_body(State(limit): State<usize>, req: Request, next: Next) -> Response {
+    let authenticated = matches!(
+        req.extensions()
+            .get::<Option<crate::api::middleware::auth::AuthExtension>>(),
+        Some(Some(_))
+    );
+    if authenticated {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let body = axum::body::Body::new(http_body_util::Limited::new(body, limit));
+    next.run(Request::from_parts(parts, body)).await
+}
+
 /// The `/v2/token` limiter: the login state with its per-(username, IP)
 /// bucket swapped for a larger one ([`TOKEN_EXCHANGE_PER_WINDOW_ENV`], default
 /// [`DEFAULT_TOKEN_EXCHANGE_PER_WINDOW`] per `rate_limit_login_window_secs`).
@@ -993,6 +1067,7 @@ fn api_v1_routes(
     auth_service.register_for_global_flush();
 
     let upload_limit = state.config.max_upload_size_bytes;
+    let control_body_limit = control_body_limit_from_env();
 
     let plugin_routes = if state.config.plugins_enabled {
         Router::new()
@@ -1003,12 +1078,17 @@ fn api_v1_routes(
                     auth_middleware,
                 )),
             )
+            // Plugin install uploads a WASM package or a ZIP, so the admin
+            // nest is a transfer surface: the artifact upload limit, not the
+            // control-route default (GHSA-4qv6-f2v2-mx56).
             .nest(
                 "/plugins",
-                handlers::plugins::admin_router().layer(middleware::from_fn_with_state(
-                    auth_service.clone(),
-                    admin_middleware,
-                )),
+                handlers::plugins::admin_router()
+                    .layer(upload_body_limit(upload_limit))
+                    .layer(middleware::from_fn_with_state(
+                        auth_service.clone(),
+                        admin_middleware,
+                    )),
             )
             .nest(
                 "/formats",
@@ -1097,6 +1177,26 @@ fn api_v1_routes(
         )
         .named("device_token"),
     );
+    // The public SSO routes get a per-IP bucket of their own
+    // (RATE_LIMIT_SSO_PER_MIN, default the auth size), so a burst of SSO
+    // sign-ins behind one address never spends the refresh/logout/TOTP
+    // budget: the web client signs a user out when a refresh is refused
+    // (GHSA-xr4h-42j7-f7g9 review). The CI OIDC exchange likewise gets its
+    // own bucket of the auth size.
+    let sso_rate_limiter = Arc::new(
+        RateLimiter::new(
+            state.config.rate_limit_sso_per_window,
+            state.config.rate_limit_window_secs,
+        )
+        .named("sso"),
+    );
+    let ci_token_rate_limiter = Arc::new(
+        RateLimiter::new(
+            state.config.rate_limit_auth_per_window,
+            state.config.rate_limit_window_secs,
+        )
+        .named("ci_token"),
+    );
     let device_approval_rate_limiter = Arc::new(
         RateLimiter::new(
             state.config.rate_limit_auth_per_window,
@@ -1171,6 +1271,18 @@ fn api_v1_routes(
         enabled: rate_limit_enabled,
         trusted_proxies: Arc::clone(&trusted_proxies),
     };
+    let sso_rate_limit_state = RateLimitState {
+        limiter: Arc::clone(&sso_rate_limiter),
+        exemptions: Arc::clone(&exemptions),
+        enabled: rate_limit_enabled,
+        trusted_proxies: Arc::clone(&trusted_proxies),
+    };
+    let ci_token_rate_limit_state = RateLimitState {
+        limiter: Arc::clone(&ci_token_rate_limiter),
+        exemptions: Arc::clone(&exemptions),
+        enabled: rate_limit_enabled,
+        trusted_proxies: Arc::clone(&trusted_proxies),
+    };
     let device_approval_rate_limit_state = RateLimitState {
         limiter: Arc::clone(&device_approval_rate_limiter),
         exemptions: Arc::clone(&exemptions),
@@ -1192,6 +1304,8 @@ fn api_v1_routes(
         let device_code_cleanup = Arc::clone(&device_code_rate_limiter);
         let device_token_cleanup = Arc::clone(&device_token_rate_limiter);
         let device_approval_cleanup = Arc::clone(&device_approval_rate_limiter);
+        let sso_cleanup = Arc::clone(&sso_rate_limiter);
+        let ci_token_cleanup = Arc::clone(&ci_token_rate_limiter);
         let device_throttle_cleanup = device_approval_throttle.clone();
         let device_db = state.db.clone();
         tokio::spawn(async move {
@@ -1209,6 +1323,8 @@ fn api_v1_routes(
                 device_code_cleanup.cleanup_expired().await;
                 device_token_cleanup.cleanup_expired().await;
                 device_approval_cleanup.cleanup_expired().await;
+                sso_cleanup.cleanup_expired().await;
+                ci_token_cleanup.cleanup_expired().await;
                 device_throttle_cleanup.cleanup_expired().await;
                 // Delete expired device authorizations (and audit approvals
                 // nobody redeemed). Runs whether or not the grant is enabled,
@@ -1238,7 +1354,10 @@ fn api_v1_routes(
         // guest-access allowlist so the login page can show them.
         .nest("/banners", handlers::banners::public_router())
         // Setup status (public, no auth)
-        .nest("/setup", handlers::auth::setup_router())
+        .nest(
+            "/setup",
+            handlers::auth::setup_router().layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES)),
+        )
         // Auth routes - split into login / logout / public / protected (rate
         // limited). /login carries the per-(username, IP) login limiter so a
         // junk flood against one identity/origin cannot lock out other
@@ -1246,20 +1365,24 @@ fn api_v1_routes(
         // IP-keyed limiter.
         .nest(
             "/auth",
-            handlers::auth::login_router().layer(middleware::from_fn_with_state(
-                login_rate_limit_state.clone(),
-                login_rate_limit_middleware,
-            )),
+            handlers::auth::login_router()
+                .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES))
+                .layer(middleware::from_fn_with_state(
+                    login_rate_limit_state.clone(),
+                    login_rate_limit_middleware,
+                )),
         )
         // LDAP password login (#5485): the same login limiter as /auth/login
         // (per-(username, IP) bucket, global backstop, per-IP failed-login
         // budget), so a guess against either spends the other's budget.
         .nest(
             "/auth/sso",
-            handlers::sso::ldap_login_router().layer(middleware::from_fn_with_state(
-                login_rate_limit_state,
-                login_rate_limit_middleware,
-            )),
+            handlers::sso::ldap_login_router()
+                .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES))
+                .layer(middleware::from_fn_with_state(
+                    login_rate_limit_state,
+                    login_rate_limit_middleware,
+                )),
         )
         // /logout stays public (an expired-access-token caller must still be
         // able to log out) but runs through `optional_auth_middleware` so a
@@ -1273,6 +1396,7 @@ fn api_v1_routes(
         .nest(
             "/auth",
             handlers::auth::logout_router()
+                .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES))
                 .layer(middleware::from_fn_with_state(
                     auth_rate_limit_state.clone(),
                     rate_limit_middleware,
@@ -1284,14 +1408,43 @@ fn api_v1_routes(
         )
         .nest(
             "/auth",
-            handlers::auth::public_router().layer(middleware::from_fn_with_state(
-                auth_rate_limit_state,
-                rate_limit_middleware,
-            )),
+            handlers::auth::public_router()
+                .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES))
+                .layer(middleware::from_fn_with_state(
+                    auth_rate_limit_state.clone(),
+                    rate_limit_middleware,
+                )),
         )
-        .nest("/auth/sso", handlers::sso::router())
-        // CI OIDC token exchange (public, no auth — JWT is the credential)
-        .nest("/auth/ci", handlers::ci_auth::router())
+        // SSO callbacks and the code exchange. The SAML ACS route declares a
+        // larger limit of its own for the IdP's signed response.
+        // The public SSO routes (provider list, OIDC and SAML login and
+        // callback, code exchange) are limited per IP (GHSA-xr4h-42j7-f7g9).
+        // `/exchange` hands out an SSO user's TOTP pending token, and the
+        // callbacks drive provider round trips and assertion checks, so an
+        // unlimited nest was both a second-factor and a load surface. Their
+        // bucket is their own, not the refresh/logout/TOTP one.
+        .nest(
+            "/auth/sso",
+            handlers::sso::router()
+                .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES))
+                .layer(middleware::from_fn_with_state(
+                    sso_rate_limit_state,
+                    rate_limit_middleware,
+                )),
+        )
+        // CI OIDC token exchange (public, no auth: the JWT is the
+        // credential). Limited per IP like the other public auth routes, in
+        // a bucket of its own; it verifies a JWT and may fetch the issuer's
+        // keys.
+        .nest(
+            "/auth/ci",
+            handlers::ci_auth::router()
+                .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES))
+                .layer(middleware::from_fn_with_state(
+                    ci_token_rate_limit_state,
+                    rate_limit_middleware,
+                )),
+        )
         // Device Authorization Grant (RFC 8628, #3461). Every route answers
         // 404 unless DEVICE_AUTH_ENABLED=true. Bodies are tiny, so cap them
         // well below the global upload limit these routes would otherwise
@@ -1352,27 +1505,43 @@ fn api_v1_routes(
         )
         .nest(
             "/auth",
-            handlers::auth::protected_router().layer(middleware::from_fn_with_state(
-                auth_service.clone(),
-                auth_middleware,
-            )),
+            handlers::auth::protected_router()
+                .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES))
+                .layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    auth_middleware,
+                )),
         )
         // TOTP 2FA routes. The public `/verify` endpoint is the second-factor
         // exchange; rate-limit it like `/auth` above so the 6-digit code and
         // backup codes cannot be brute-forced (#1820).
         .nest(
             "/auth/totp",
-            handlers::totp::public_router().layer(middleware::from_fn_with_state(
-                totp_rate_limit_state,
-                rate_limit_middleware,
-            )),
+            handlers::totp::public_router()
+                .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES))
+                .layer(middleware::from_fn_with_state(
+                    totp_rate_limit_state,
+                    rate_limit_middleware,
+                )),
         )
         .nest(
             "/auth/totp",
-            handlers::totp::protected_router().layer(middleware::from_fn_with_state(
-                auth_service.clone(),
-                auth_middleware,
-            )),
+            handlers::totp::protected_router()
+                // `/disable` checks the account password, so it shares the
+                // per-user password-change bucket with `/users/me/password`
+                // (GHSA-xr4h-42j7-f7g9 review): a stolen session gets the
+                // same few guesses at the password on either route.
+                .merge(
+                    handlers::totp::disable_router().layer(middleware::from_fn_with_state(
+                        password_change_rate_limit_state.clone(),
+                        rate_limit_middleware,
+                    )),
+                )
+                .layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES))
+                .layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    auth_middleware,
+                )),
         )
         // Repository routes with optional auth middleware. The download
         // route (`/:key/download/*path`) carries an additional stricter
@@ -1437,11 +1606,14 @@ fn api_v1_routes(
                     upload_admission.clone(),
                     per_principal_upload_admission,
                 ))
-                .layer(if upload_limit == 0 {
-                    DefaultBodyLimit::disable()
-                } else {
-                    DefaultBodyLimit::max(upload_limit as usize)
-                })
+                .layer(upload_body_limit(upload_limit))
+                // The nest shares the upload limit above, and it is optional
+                // auth: a caller with no credential is held to the control
+                // limit instead (GHSA-4qv6-f2v2-mx56).
+                .layer(middleware::from_fn_with_state(
+                    control_body_limit,
+                    limit_anonymous_body,
+                ))
                 .layer(middleware::from_fn_with_state(
                     auth_service.clone(),
                     optional_auth_middleware,
@@ -1616,13 +1788,20 @@ fn api_v1_routes(
                     auth_middleware,
                 )),
         )
-        // Build routes with optional auth
+        // Build routes with optional auth. `POST /:id/artifacts` takes up to
+        // BUILD_ARTIFACTS_BODY_LIMIT_BYTES; a caller with no credential is
+        // held to the control limit (GHSA-4qv6-f2v2-mx56).
         .nest(
             "/builds",
-            handlers::builds::router().layer(middleware::from_fn_with_state(
-                auth_service.clone(),
-                optional_auth_middleware,
-            )),
+            handlers::builds::router()
+                .layer(middleware::from_fn_with_state(
+                    control_body_limit,
+                    limit_anonymous_body,
+                ))
+                .layer(middleware::from_fn_with_state(
+                    auth_service.clone(),
+                    optional_auth_middleware,
+                )),
         )
         // Package routes with optional auth
         .nest(
@@ -3625,5 +3804,684 @@ mod tests {
             .execute(&pool)
             .await
             .expect("delete user");
+    }
+
+    // -----------------------------------------------------------------------
+    // Request-body limits (GHSA-4qv6-f2v2-mx56). Every route that declares no
+    // limit of its own gets the control-route default; the sign-in and token
+    // routes under `/api/v1/auth` get 64 KiB (512 KiB for the SAML ACS).
+    // -----------------------------------------------------------------------
+
+    const BODY_CHUNK: usize = 64 * 1024;
+
+    /// A streamed body of `total` bytes in 64 KiB chunks of spaces, with no
+    /// Content-Length, so only a streaming limit can stop it. The returned
+    /// counter says how many bytes the server polled.
+    fn counting_body(total: usize) -> (Body, Arc<std::sync::atomic::AtomicUsize>) {
+        use futures::StreamExt;
+        let chunk = bytes::Bytes::from(vec![b' '; BODY_CHUNK]);
+        let polled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = polled.clone();
+        let stream = futures::stream::iter(0..total / BODY_CHUNK).map(move |_| {
+            counter.fetch_add(BODY_CHUNK, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, std::io::Error>(chunk.clone())
+        });
+        (Body::from_stream(stream), polled)
+    }
+
+    /// Send `method uri` with a streamed body of `total` bytes and return the
+    /// status (`None` if the request did not answer within 10 s) and the
+    /// number of body bytes the server polled.
+    async fn send_counted(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        content_type: &str,
+        authorization: Option<&str>,
+        total: usize,
+    ) -> (Option<StatusCode>, usize) {
+        let (body, polled) = counting_body(total);
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", content_type);
+        if let Some(value) = authorization {
+            req = req.header("authorization", value);
+        }
+        let req = req.body(body).expect("request");
+        let answer =
+            tokio::time::timeout(std::time::Duration::from_secs(10), app.clone().oneshot(req))
+                .await;
+        let status = answer.ok().map(|r| r.expect("infallible").status());
+        (status, polled.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    fn control_body_limit_defaults_and_parses() {
+        use super::{control_body_limit_bytes, DEFAULT_CONTROL_BODY_LIMIT_BYTES};
+        assert_eq!(DEFAULT_CONTROL_BODY_LIMIT_BYTES, 1024 * 1024);
+        for unset in [None, Some(""), Some("0"), Some("-1"), Some("1MiB")] {
+            assert_eq!(
+                control_body_limit_bytes(unset),
+                DEFAULT_CONTROL_BODY_LIMIT_BYTES,
+                "{unset:?}"
+            );
+        }
+        assert_eq!(control_body_limit_bytes(Some(" 4194304 ")), 4 * 1024 * 1024);
+    }
+
+    /// The sign-in and token-exchange routes, which answer anonymous
+    /// callers, stop reading an oversized body at their limit and answer
+    /// 413; so does an anonymous body on the `/api/v1/repositories` nest,
+    /// whose routes otherwise share the artifact upload limit. `/v2/token`
+    /// had its 8 KiB limit already and is the control.
+    #[tokio::test]
+    async fn unauthenticated_routes_refuse_oversized_bodies() {
+        use super::{AUTH_BODY_LIMIT_BYTES, DEFAULT_CONTROL_BODY_LIMIT_BYTES};
+        use crate::api::handlers::sso::SAML_ACS_BODY_LIMIT_BYTES;
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        const TOTAL: usize = 8 * 1024 * 1024;
+        // Public repositories for the format routes below: anonymous reads
+        // reach their handlers, anonymous writes are refused before them.
+        let mut public = std::collections::HashMap::new();
+        let mut repo_ids = Vec::new();
+        for format in ["npm", "protobuf", "conan", "pypi", "docker", "mcp"] {
+            let (repo_id, key, _) = tdh::create_repo(&pool, "local", format).await;
+            sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+                .bind(repo_id)
+                .execute(&pool)
+                .await
+                .expect("make repository public");
+            public.insert(format, key);
+            repo_ids.push(repo_id);
+        }
+        let state = tdh::build_state_with(pool.clone(), "/tmp/control-body-limit", |c| {
+            c.guest_access_enabled = true;
+            c.guest_access_env_pinned = true;
+        });
+        let app = super::create_router(state);
+
+        let id = uuid::Uuid::new_v4();
+        let json = "application/json";
+        let form = "application/x-www-form-urlencoded";
+        // (uri, content type, limit, whether the answer is 413). The login
+        // limiter on /auth/login and the LDAP login reads at most 64 KiB to
+        // key its bucket and hands the handler an empty body when the body
+        // is larger, and /auth/logout takes an optional body, so those
+        // three are held to the byte bound only.
+        let cases: Vec<(String, &str, usize, bool)> = vec![
+            ("/v2/token".into(), form, 8 * 1024, true),
+            (
+                "/api/v1/auth/login".into(),
+                json,
+                AUTH_BODY_LIMIT_BYTES,
+                false,
+            ),
+            (
+                "/api/v1/auth/logout".into(),
+                json,
+                AUTH_BODY_LIMIT_BYTES,
+                false,
+            ),
+            (
+                "/api/v1/auth/refresh".into(),
+                json,
+                AUTH_BODY_LIMIT_BYTES,
+                true,
+            ),
+            (
+                "/api/v1/auth/ci/token".into(),
+                json,
+                AUTH_BODY_LIMIT_BYTES,
+                true,
+            ),
+            (
+                "/api/v1/auth/sso/exchange".into(),
+                json,
+                AUTH_BODY_LIMIT_BYTES,
+                true,
+            ),
+            (
+                format!("/api/v1/auth/sso/ldap/{id}/login"),
+                json,
+                AUTH_BODY_LIMIT_BYTES,
+                false,
+            ),
+            (
+                format!("/api/v1/auth/sso/saml/{id}/acs"),
+                form,
+                SAML_ACS_BODY_LIMIT_BYTES,
+                true,
+            ),
+            (
+                "/api/v1/auth/totp/verify".into(),
+                json,
+                AUTH_BODY_LIMIT_BYTES,
+                true,
+            ),
+            (
+                "/api/v1/repositories".into(),
+                json,
+                DEFAULT_CONTROL_BODY_LIMIT_BYTES,
+                true,
+            ),
+            // Format routes. npm audit and the BSR read RPCs are anonymous
+            // reads of a public repository and read up to their own limits
+            // (MAX_UPLOAD_SIZE, 4 MiB) before this fix.
+            (
+                format!("/npm/{}/-/npm/v1/security/advisories/bulk", public["npm"]),
+                json,
+                DEFAULT_CONTROL_BODY_LIMIT_BYTES,
+                true,
+            ),
+            (
+                format!("/npm/{}/-/npm/v1/security/audits/quick", public["npm"]),
+                json,
+                DEFAULT_CONTROL_BODY_LIMIT_BYTES,
+                true,
+            ),
+            (
+                format!(
+                    "/proto/{}/buf.registry.module.v1.ModuleService/GetModules",
+                    public["protobuf"]
+                ),
+                json,
+                DEFAULT_CONTROL_BODY_LIMIT_BYTES,
+                true,
+            ),
+            // Sign-in and publish endpoints of the formats: the visibility
+            // middleware answers an anonymous write 401 before the body, so
+            // these are held to the byte bound (and stay well under it).
+            (
+                format!("/conan/{}/v2/users/authenticate", public["conan"]),
+                json,
+                AUTH_BODY_LIMIT_BYTES,
+                false,
+            ),
+            (
+                format!("/npm/{}/-/user/org.couchdb.user:sweep", public["npm"]),
+                json,
+                AUTH_BODY_LIMIT_BYTES,
+                false,
+            ),
+            (
+                format!("/pypi/{}/", public["pypi"]),
+                "multipart/form-data; boundary=sweep",
+                AUTH_BODY_LIMIT_BYTES,
+                false,
+            ),
+            (
+                format!("/v2/{}/img/blobs/uploads/", public["docker"]),
+                "application/octet-stream",
+                AUTH_BODY_LIMIT_BYTES,
+                false,
+            ),
+            (
+                format!("/mcp/{}/v0.1/auth/github-oidc", public["mcp"]),
+                json,
+                crate::api::handlers::mcp_edges::AUTH_BODY_MAX,
+                false,
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        for (uri, ctype, limit, want_413) in &cases {
+            // npm's legacy login (`adduser`) is a PUT; everything else a POST.
+            let method = if uri.contains("/-/user/") {
+                Method::PUT
+            } else {
+                Method::POST
+            };
+            let (status, read) = send_counted(&app, method.clone(), uri, ctype, None, TOTAL).await;
+            eprintln!(
+                "{method} {uri} with a {TOTAL}-byte streamed body -> {status:?}; read {read}"
+            );
+            if read > limit + BODY_CHUNK
+                || (*want_413 && status != Some(StatusCode::PAYLOAD_TOO_LARGE))
+            {
+                failures.push(format!(
+                    "{uri} -> {status:?} after reading {read} bytes (limit {limit})"
+                ));
+            }
+        }
+        for repo_id in repo_ids {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(repo_id)
+                .execute(&pool)
+                .await;
+        }
+        assert!(
+            failures.is_empty(),
+            "these routes read past their body limit or did not answer 413: {failures:#?}"
+        );
+    }
+
+    /// Routes allowed to read more than the control-route default from the
+    /// caller this test sends as, with the reason. Everything else under
+    /// `/api/v1`, and every route a new change adds there, must stop at the
+    /// default. `authenticated` is false for the anonymous pass.
+    fn larger_body_allowed(authenticated: bool, path: &str) -> Option<&'static str> {
+        if authenticated
+            && (path == "/api/v1/repositories" || path.starts_with("/api/v1/repositories/"))
+        {
+            return Some("artifact API nest: MAX_UPLOAD_SIZE for signed-in callers");
+        }
+        if path == "/api/v1/uploads" || path.starts_with("/api/v1/uploads/") {
+            return Some("chunked upload sessions: 256 MiB per chunk");
+        }
+        if path == "/api/v1/instances" || path.starts_with("/api/v1/instances/") {
+            return Some("remote-instance proxy: REMOTE_PROXY_BODY_LIMIT_BYTES");
+        }
+        match path {
+            "/api/v1/builds/:id/artifacts" if authenticated => {
+                Some("build artifact list: BUILD_ARTIFACTS_BODY_LIMIT_BYTES")
+            }
+            // Admin only: the user pass cannot reach these handlers, so they
+            // are named for the record and the anonymous pass still checks
+            // that the 401 comes before any body is read.
+            "/api/v1/admin/config/import" if authenticated => {
+                Some("config-as-code import: CONFIG_IMPORT_BODY_LIMIT_BYTES")
+            }
+            "/api/v1/migrations" if authenticated => {
+                Some("migration job: CREATE_MIGRATION_BODY_LIMIT_BYTES")
+            }
+            "/api/v1/sbom/environment" => Some("lockfile upload: DEFAULT_MAX_LOCKFILE_BYTES"),
+            "/api/v1/security/findings/external" => {
+                Some("external findings: EXTERNAL_FINDINGS_BODY_LIMIT_BYTES")
+            }
+            _ => None,
+        }
+    }
+
+    /// A request URI that reaches `path`: each `:param` a UUID (so typed path
+    /// extractors accept it and the body is reached), each `*rest` two
+    /// segments.
+    fn probe_uri(path: &str) -> String {
+        let id = uuid::Uuid::nil().to_string();
+        path.split('/')
+            .map(|seg| {
+                if seg.starts_with(':') {
+                    id.clone()
+                } else if seg.starts_with('*') {
+                    "a/b".to_string()
+                } else {
+                    seg.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    /// Every `/api/v1` route in the built router (enumerated the way the
+    /// route inventory does, so a new route is covered without editing this
+    /// test) stops reading a body at the control-route default, both for an
+    /// anonymous caller and for a signed-in non-admin user, unless
+    /// [`larger_body_allowed`] names it. This also catches a handler that
+    /// takes `Body` or `Request` directly, which `DefaultBodyLimit` does not
+    /// bound.
+    ///
+    /// Not covered: routes whose middleware refuses the caller before the
+    /// handler (admin-only nests for the user pass, the authenticated nests
+    /// for the anonymous pass), and handlers whose path or query extractor
+    /// refuses the probe URI first. Admin-only nests are left out on purpose:
+    /// an admin sweep would run their state-changing handlers against the
+    /// shared test database; they carry an explicit 1 MiB limit or the
+    /// upload limit. The minimum-count check (144 of the requests answered
+    /// 413 when this was written) keeps the sweep from passing vacuously.
+    #[tokio::test]
+    async fn every_api_route_stops_reading_at_the_control_body_limit() {
+        use super::DEFAULT_CONTROL_BODY_LIMIT_BYTES as LIMIT;
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state_with(pool.clone(), "/tmp/control-body-limit-sweep", |c| {
+            c.guest_access_env_pinned = true;
+            c.rate_limit_enabled = false;
+        });
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let bearer = tdh::bearer_for(&state, user_id).await;
+        let app = super::create_router(state);
+
+        let (routes, _) = crate::api::route_inventory::enumerate(&app);
+        let routes: Vec<_> = routes
+            .into_iter()
+            .filter(|r| r.path == "/api/v1" || r.path.starts_with("/api/v1/"))
+            .filter(|r| r.method != "OTHER")
+            .collect();
+        assert!(
+            routes.len() > 400,
+            "only {} /api/v1 routes found",
+            routes.len()
+        );
+
+        let mut failures = Vec::new();
+        let mut refused_413 = 0usize;
+        let mut statuses = std::collections::BTreeMap::<(&str, String), usize>::new();
+        for (who, authorization) in [("anonymous", None), ("user", Some(bearer.as_str()))] {
+            for route in &routes {
+                if larger_body_allowed(authorization.is_some(), &route.path).is_some() {
+                    continue;
+                }
+                // Signing out revokes the sweep's own session; the anonymous
+                // pass and `unauthenticated_routes_refuse_oversized_bodies`
+                // cover the route.
+                if authorization.is_some() && route.path == "/api/v1/auth/logout" {
+                    continue;
+                }
+                let method = match route.method.as_str() {
+                    "ANY" | "FALLBACK" => Method::POST,
+                    m => Method::from_bytes(m.as_bytes()).expect("method"),
+                };
+                let uri = probe_uri(&route.path);
+                let (status, read) = send_counted(
+                    &app,
+                    method.clone(),
+                    &uri,
+                    "application/json",
+                    authorization,
+                    LIMIT + 4 * BODY_CHUNK,
+                )
+                .await;
+                if status == Some(StatusCode::PAYLOAD_TOO_LARGE) {
+                    refused_413 += 1;
+                }
+                let entry = statuses
+                    .entry((who, format!("{method} {status:?}")))
+                    .or_default();
+                *entry += 1;
+                if read > LIMIT + BODY_CHUNK {
+                    failures.push(format!(
+                        "{who}: {method} {uri} ({}) -> {status:?} after reading {read} bytes",
+                        route.path
+                    ));
+                }
+            }
+        }
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("delete user");
+
+        eprintln!(
+            "{refused_413} requests answered 413; by caller, method and status: {statuses:?}"
+        );
+        assert!(
+            failures.is_empty(),
+            "{} route(s) read more than the {LIMIT}-byte control body limit. A route \
+             that has to accept larger bodies must declare its own limit and be named \
+             in `larger_body_allowed`:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        assert!(
+            refused_413 >= 120,
+            "only {refused_413} requests reached a body extractor and answered 413; \
+             the sweep is not exercising the routes"
+        );
+    }
+
+    /// The control and admin routes that legitimately take more than the
+    /// control-route default read a body past it from the caller they serve
+    /// (the body is not JSON, so the handler answers 400 after the read and
+    /// changes nothing), and an anonymous caller is still held to the
+    /// default on the optional-auth build nest.
+    #[tokio::test]
+    async fn larger_body_routes_read_past_the_default_for_their_callers() {
+        use super::DEFAULT_CONTROL_BODY_LIMIT_BYTES as LIMIT;
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state_with(pool.clone(), "/tmp/control-body-limit-larger", |c| {
+            c.guest_access_env_pinned = true;
+            c.rate_limit_enabled = false;
+        });
+        let (admin_id, _) = tdh::create_user(&pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&pool)
+            .await
+            .expect("promote admin");
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let admin = tdh::bearer_for(&state, admin_id).await;
+        let user = tdh::bearer_for(&state, user_id).await;
+        let app = super::create_router(state);
+
+        const TOTAL: usize = 4 * 1024 * 1024;
+        let build = format!("/api/v1/builds/{}/artifacts", uuid::Uuid::nil());
+        let cases: Vec<(&str, Option<&str>, bool)> = vec![
+            // `mode` is required before the body is read; `plan` writes nothing.
+            (
+                "/api/v1/admin/config/import?mode=plan",
+                Some(admin.as_str()),
+                true,
+            ),
+            ("/api/v1/migrations", Some(admin.as_str()), true),
+            (build.as_str(), Some(user.as_str()), true),
+            (build.as_str(), None, false),
+        ];
+        let mut failures = Vec::new();
+        for (uri, authorization, larger) in &cases {
+            let (status, read) = send_counted(
+                &app,
+                Method::POST,
+                uri,
+                "application/json",
+                *authorization,
+                TOTAL,
+            )
+            .await;
+            let who = if authorization.is_some() {
+                "signed in"
+            } else {
+                "anonymous"
+            };
+            eprintln!("{who}: POST {uri} with a {TOTAL}-byte body -> {status:?}; read {read}");
+            let ok = if *larger {
+                read == TOTAL && status == Some(StatusCode::BAD_REQUEST)
+            } else {
+                read <= LIMIT + BODY_CHUNK && status == Some(StatusCode::PAYLOAD_TOO_LARGE)
+            };
+            if !ok {
+                failures.push(format!(
+                    "{who}: {uri} -> {status:?} after reading {read} bytes"
+                ));
+            }
+        }
+        for id in [admin_id, user_id] {
+            sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("delete user");
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A request URI that reaches format route `path` on a repository: the
+    /// `:repo_key` segment is the key `repo_for` gives for the route's format
+    /// prefix, a `:token` is a junk credential, any other `:param` a UUID
+    /// (`@:scope` keeps its `@`), each `*rest` two segments.
+    fn format_probe_uri(path: &str, repo_for: &dyn Fn(&str) -> String) -> String {
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        let prefix = match segments.as_slice() {
+            ["api", second, ..] => *second,
+            ["t", _, third, ..] => *third,
+            [first, ..] => *first,
+            [] => "",
+        };
+        let id = uuid::Uuid::nil().to_string();
+        let mapped: Vec<String> = segments
+            .iter()
+            .map(|seg| {
+                if *seg == ":repo_key" {
+                    repo_for(prefix)
+                } else if *seg == ":token" {
+                    "not-a-token".to_string()
+                } else if seg.starts_with("@:") {
+                    "@scope".to_string()
+                } else if seg.starts_with(':') {
+                    id.clone()
+                } else if seg.starts_with('*') {
+                    "a/b".to_string()
+                } else {
+                    seg.to_string()
+                }
+            })
+            .collect();
+        format!("/{}", mapped.join("/"))
+    }
+
+    /// Every route outside `/api/v1` (the format routes, `/v2`, the MCP and
+    /// device edges), enumerated from the built router, stops reading an
+    /// anonymous body at the control-route default when it targets an
+    /// existing public repository of the route's format. Anonymous writes
+    /// are refused by `repo_visibility_middleware` before the handler, but a
+    /// few protocol POSTs are anonymous reads on a public repository, and a
+    /// handler that reads its body before refusing an anonymous caller would
+    /// buffer it up to `MAX_UPLOAD_SIZE` (GHSA-4qv6-f2v2-mx56). Each route is
+    /// sent a JSON, an octet-stream and a multipart body, since an extractor
+    /// may refuse a content type before it reads.
+    #[tokio::test]
+    async fn every_format_route_stops_reading_anonymous_bodies() {
+        use super::DEFAULT_CONTROL_BODY_LIMIT_BYTES as LIMIT;
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        // One public repository per format whose routes are prefix-specific
+        // enough to matter; every other prefix uses the generic one.
+        let formats = [
+            ("npm", "npm"),
+            ("pypi", "pypi"),
+            ("lfs", "gitlfs"),
+            ("vscode", "vscode"),
+            ("proto", "protobuf"),
+            ("mcp", "mcp"),
+            ("conan", "conan"),
+            ("v2", "docker"),
+            ("cargo", "cargo"),
+            ("helm", "helm"),
+            ("maven", "maven"),
+            ("generic", "generic"),
+        ];
+        let mut repos = std::collections::HashMap::new();
+        let mut repo_ids = Vec::new();
+        for (prefix, format) in formats {
+            let (id, key, _) = tdh::create_repo(&pool, "local", format).await;
+            sqlx::query("UPDATE repositories SET visibility = 'public' WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("make repository public");
+            repos.insert(prefix, key);
+            repo_ids.push(id);
+        }
+        let repo_for = |prefix: &str| -> String {
+            repos
+                .get(prefix)
+                .unwrap_or_else(|| &repos["generic"])
+                .clone()
+        };
+        let state = tdh::build_state_with(pool.clone(), "/tmp/format-body-limit-sweep", |c| {
+            c.guest_access_enabled = true;
+            c.guest_access_env_pinned = true;
+            c.rate_limit_enabled = false;
+        });
+        let app = super::create_router(state);
+
+        let (routes, _) = crate::api::route_inventory::enumerate(&app);
+        let mut probes: Vec<(Method, String, String)> = routes
+            .into_iter()
+            .filter(|r| r.path != "/api/v1" && !r.path.starts_with("/api/v1/"))
+            .filter(|r| r.method != "OTHER")
+            .map(|r| {
+                let method = match r.method.as_str() {
+                    "ANY" | "FALLBACK" => Method::POST,
+                    m => Method::from_bytes(m.as_bytes()).expect("method"),
+                };
+                (method, format_probe_uri(&r.path, &repo_for), r.path)
+            })
+            .collect();
+        // `/v2` is one fallback in the inventory; name its write surfaces.
+        let oci = repo_for("v2");
+        let upload = uuid::Uuid::nil();
+        let digest = format!("sha256:{}", "0".repeat(64));
+        for (method, uri) in [
+            (Method::POST, format!("/v2/{oci}/img/blobs/uploads/")),
+            (
+                Method::PATCH,
+                format!("/v2/{oci}/img/blobs/uploads/{upload}"),
+            ),
+            (
+                Method::PUT,
+                format!("/v2/{oci}/img/blobs/uploads/{upload}?digest={digest}"),
+            ),
+            (Method::PUT, format!("/v2/{oci}/img/manifests/latest")),
+            (Method::POST, "/v2/token".to_string()),
+        ] {
+            probes.push((method, uri, "/v2 (named)".to_string()));
+        }
+        assert!(probes.len() > 300, "only {} probes", probes.len());
+
+        let mut failures = Vec::new();
+        let mut statuses = std::collections::BTreeMap::<String, usize>::new();
+        let mut refused_413 = 0usize;
+        for (method, uri, path) in &probes {
+            for ctype in [
+                "application/json",
+                "application/octet-stream",
+                "multipart/form-data; boundary=sweep",
+            ] {
+                let (status, read) = send_counted(
+                    &app,
+                    method.clone(),
+                    uri,
+                    ctype,
+                    None,
+                    LIMIT + 4 * BODY_CHUNK,
+                )
+                .await;
+                if status == Some(StatusCode::PAYLOAD_TOO_LARGE) {
+                    refused_413 += 1;
+                }
+                *statuses.entry(format!("{status:?}")).or_default() += 1;
+                if read > LIMIT + BODY_CHUNK {
+                    failures.push(format!(
+                        "{method} {uri} ({path}, {ctype}) -> {status:?} after reading {read} bytes"
+                    ));
+                }
+            }
+        }
+        for id in repo_ids {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+        eprintln!(
+            "{} probes; {refused_413} answered 413; statuses: {statuses:?}",
+            probes.len()
+        );
+        assert!(
+            failures.is_empty(),
+            "{} anonymous request(s) read more than the {LIMIT}-byte control body limit:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        assert!(
+            refused_413 >= 40,
+            "only {refused_413} anonymous requests reached a body extractor and answered \
+             413; the sweep is not exercising the routes"
+        );
     }
 }

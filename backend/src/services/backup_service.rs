@@ -436,6 +436,24 @@ const REPOSITORIES_SCOPED_EXPORT_SQL: &str =
        CASE WHEN t.curation_target_repo_id = ANY($1) THEN t.curation_target_repo_id END) \
      FROM repositories t";
 
+/// The `api_tokens` export, every parent before the tokens it minted
+/// (`parent_token_id`, GHSA-756c-4f93-5cmr). Restore inserts rows one by one
+/// in export order and the foreign key is checked per row (a non-strict
+/// restore commits each row on its own, so a deferred constraint would not
+/// help), while a plain scan returns rows in heap order, where a parent that
+/// was used or revoked after minting can sit after its child. Ordered by
+/// generation, computed from the links themselves, not by `created_at`, so
+/// the order does not depend on the clock. A LEFT JOIN, so a row the walk
+/// cannot reach from a root (only a hand-made cycle of links could be one)
+/// is still exported, last, instead of silently dropped.
+const API_TOKENS_EXPORT_SQL: &str = "WITH RECURSIVE generation(id, depth) AS ( \
+       SELECT id, 0 FROM api_tokens WHERE parent_token_id IS NULL \
+       UNION ALL \
+       SELECT t.id, g.depth + 1 FROM api_tokens t JOIN generation g ON t.parent_token_id = g.id \
+     ) \
+     SELECT row_to_json(t) FROM api_tokens t LEFT JOIN generation g ON g.id = t.id \
+     ORDER BY g.depth NULLS LAST, t.created_at, t.id";
+
 /// Validate that a table name is in the export allowlist.
 fn validate_export_table(table: &str) -> Result<()> {
     if !ALLOWED_EXPORT_TABLES.contains(&table) {
@@ -2577,6 +2595,8 @@ impl BackupService {
         // Export table data as JSON array
         let query = if table == "repositories" {
             REPOSITORIES_EXPORT_SQL.to_string()
+        } else if table == "api_tokens" {
+            API_TOKENS_EXPORT_SQL.to_string()
         } else {
             format!("SELECT row_to_json(t) FROM {} t", table)
         };
@@ -3958,6 +3978,10 @@ mod rpm_depth_tests;
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
 mod scope_tests;
+
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod api_token_order_tests;
 
 #[cfg(test)]
 mod test_archives;

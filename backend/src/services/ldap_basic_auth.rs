@@ -2039,9 +2039,13 @@ mod tests {
         let provider_id = create_provider(&pool, &format!("fmt-{suffix}"), port).await;
         insert_known_user(&pool, &dir_user, &dn, provider_id).await;
         let local_hash = AuthService::hash_password("Local!Secret9").await.unwrap();
+        // An admin: the enabled directory above makes local login SSO-only,
+        // which refuses a local non-admin's password on the format routes as
+        // at `/auth/login` (GHSA-jfxh-j4rh-4crg); the verified-admin
+        // break-glass keeps the "local password still works" check below.
         sqlx::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_active, is_admin) \
-             VALUES ($1, $2, $3, $4, 'local', true, false)",
+             VALUES ($1, $2, $3, $4, 'local', true, true)",
         )
         .bind(Uuid::new_v4())
         .bind(&local_user)
@@ -2968,5 +2972,83 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["auth_method"], "basic");
         assert_eq!(rows[0]["reason"], "ldap_passthrough_rate_limited");
+    }
+
+    /// GHSA-jfxh-j4rh-4crg review: a correct local password that the
+    /// format-route policy refuses (the account must change it) is not handed
+    /// to the passthrough. The directory sees no connect and no bind, and the
+    /// request's one `LOGIN_FAILED` row is the local refusal, not an LDAP
+    /// `not_directory_account` row; the passthrough would also have taken a
+    /// token from the shared login budget.
+    #[tokio::test]
+    async fn policy_refused_local_password_never_reaches_the_passthrough() {
+        use crate::api::middleware::auth::{
+            try_resolve_auth_outcome_with_passthrough, AuthOutcome, ExtractedToken,
+        };
+        if !encryption_key_available() {
+            return;
+        }
+        let Some(pool) = test_db_helpers::try_pool().await else {
+            return;
+        };
+        let suffix = Uuid::new_v4().simple().to_string();
+        let dir_user = format!("ldapmcp{suffix}");
+        let local_user = format!("localmcp{suffix}");
+        let dn = format!("uid={dir_user},ou=people,{BASE}");
+        // The directory accepts any password, so only AK's own guards refuse.
+        let (port, ops) = scripted_directory(&dir_user, &dn, 0x00).await;
+        let provider_id = create_provider(&pool, &format!("mcp-{suffix}"), port).await;
+        let hash = AuthService::hash_password("Local!Secret9").await.unwrap();
+        // An admin, so the enabled directory's SSO-only rule does not answer
+        // first and the refusal is the forced password change.
+        sqlx::query(
+            "INSERT INTO users (id, username, email, password_hash, auth_provider, is_active, \
+             is_admin, must_change_password) VALUES ($1, $2, $3, $4, 'local', true, true, true)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(&local_user)
+        .bind(format!("{local_user}@example.com"))
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .expect("insert local user");
+        let auth = test_auth_service(&pool);
+        let _pin = test_seam::SettingsOverride::set(settings());
+        let connects_before = count(&ops, "connect");
+        let binds_before = count(&ops, "bind");
+        let basic = basic_pair(&local_user, "Local!Secret9");
+        let outcome = try_resolve_auth_outcome_with_passthrough(
+            &auth,
+            ExtractedToken::Basic(&basic),
+            true,
+            "/pypi/private/simple/pkg/",
+            "GET",
+        )
+        .await;
+        let connects = count(&ops, "connect") - connects_before;
+        let binds = count(&ops, "bind") - binds_before;
+        let rows = login_failed_rows(&pool, &local_user).await;
+        let _ = sqlx::query("DELETE FROM audit_log WHERE details->>'username' = $1")
+            .bind(&local_user)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE username = $1")
+            .bind(&local_user)
+            .execute(&pool)
+            .await;
+        cleanup(&pool, provider_id, &dir_user).await;
+        eprintln!("outcome {outcome:?}, connects {connects}, binds {binds}, rows {rows:?}");
+        assert!(
+            matches!(outcome, AuthOutcome::InvalidCredential),
+            "{outcome:?}"
+        );
+        assert_eq!(binds, 0, "a refused local password must not bind");
+        assert_eq!(
+            connects, 0,
+            "a refused local password must not reach the directory"
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["reason"], "password_change_required", "{rows:?}");
+        assert_ne!(rows[0]["provider"], "ldap", "{rows:?}");
     }
 }

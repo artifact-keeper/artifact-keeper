@@ -6,14 +6,14 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::error::{AppError, Result};
-use crate::models::api_token::{ApiToken, ApiTokenCreated};
+use crate::models::api_token::ApiToken;
 use crate::services::auth_service::AuthService;
 
 /// Token validation result
@@ -301,69 +301,6 @@ impl TokenService {
         Self { db, config }
     }
 
-    /// Create a new API token for a user.
-    ///
-    /// # Arguments
-    /// * `user_id` - The user to create the token for
-    /// * `request` - Token creation parameters
-    ///
-    /// # Returns
-    /// * `Ok(ApiTokenCreated)` - The created token with the actual token value
-    /// * `Err(AppError)` - If creation fails
-    ///
-    /// Note: The actual token value is only returned once at creation time
-    /// and cannot be retrieved later.
-    pub async fn create_token(
-        &self,
-        user_id: Uuid,
-        request: CreateTokenRequest,
-    ) -> Result<ApiTokenCreated> {
-        // Validate scopes
-        self.validate_scopes(&request.scopes)?;
-
-        // Validate expiration
-        if let Some(days) = request.expires_in_days {
-            if !(1..=365).contains(&days) {
-                return Err(AppError::Validation(
-                    "Token expiration must be between 1 and 365 days".to_string(),
-                ));
-            }
-        }
-
-        // Delegate to AuthService for actual token generation
-        let auth_service = AuthService::new(self.db.clone(), self.config.clone());
-        let (token, token_id) = auth_service
-            .generate_api_token(
-                user_id,
-                &request.name,
-                request.scopes.clone(),
-                request.expires_in_days,
-            )
-            .await?;
-
-        let expires_at = request
-            .expires_in_days
-            .map(|days| Utc::now() + Duration::days(days));
-
-        Ok(ApiTokenCreated {
-            id: token_id,
-            user_id,
-            name: request.name,
-            token,
-            token_prefix: token_id.to_string()[..8].to_string(),
-            scopes: request.scopes,
-            expires_at,
-            created_at: Utc::now(),
-            description: None,
-            repository_ids: vec![],
-        })
-    }
-
-    /// Validate token scopes against allowed scopes.
-    fn validate_scopes(&self, scopes: &[String]) -> Result<()> {
-        validate_scopes_pure(scopes).map_err(AppError::Validation)
-    }
-
     /// List all tokens for a user.
     ///
     /// # Arguments
@@ -461,11 +398,28 @@ impl TokenService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
+        crate::services::auth_service::mark_api_tokens_revoked(&token_ids);
+        // JWTs exchanged from the tokens carry their ids as their family.
         for id in &token_ids {
-            crate::services::auth_service::mark_api_token_revoked(*id);
+            crate::services::auth_service::mark_session_family_revoked(*id);
         }
+        // Tokens these minted, including other users' (GHSA-756c-4f93-5cmr).
+        // The roots are all of the user's tokens, revoked ones included, so a
+        // cascade an earlier call did not finish is finished now.
+        let roots: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM api_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_all(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let descendants = crate::services::auth_service::revoke_descendants(
+            &self.db,
+            roots,
+            Some(user_id),
+            "parent_revoked",
+        )
+        .await?;
 
-        Ok(result.rows_affected())
+        Ok(result.rows_affected() + descendants.len() as u64)
     }
 
     /// Validate a token and return its details.
@@ -624,6 +578,7 @@ pub struct TokenStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
 
     #[test]
     fn only_a_ci_account_is_refused_a_mint() {
@@ -644,6 +599,116 @@ mod tests {
         }
         // An unknown caller is left to the handler's own checks.
         assert_eq!(ci_account_mint_refusal(None), Ok(()));
+    }
+
+    /// GHSA-rcx4-wrm2-5m2r: every handler that mints an API token refuses a
+    /// CI OIDC caller, or is admin-only. Two `/users` mint routes once
+    /// skipped the refusal, so this reads every top-level function under
+    /// `src/api` that calls a mint method and requires one of the two guards
+    /// before the mint, in code rather than in a comment. A new mint route
+    /// that forgets both fails here.
+    ///
+    /// It cannot pass vacuously: renaming a mint method or a guard fails the
+    /// first checks, and finding fewer call sites than the five mint handlers
+    /// of today (profile, auth, users, repository and service-account
+    /// tokens) fails the count.
+    #[test]
+    fn every_api_token_mint_route_refuses_a_ci_caller() {
+        const MINTS: [&str; 3] = [
+            "generate_api_token",
+            "generate_api_token_with_policy",
+            "generate_api_token_with_value",
+        ];
+        const GUARDS: [&str; 2] = ["refuse_ci_account_mint(", ".require_admin()"];
+        const KNOWN_SITES: usize = 5;
+
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |rel: &str| {
+            std::fs::read_to_string(manifest.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+        };
+        // The names this test looks for still exist.
+        let auth_service = read("src/services/auth_service.rs");
+        for m in MINTS {
+            assert!(
+                auth_service.contains(&format!("pub async fn {m}(")),
+                "mint method `{m}` not found: update this test"
+            );
+        }
+        // Read the guard's definition from the production part of this
+        // file, so the string in this test cannot satisfy the check.
+        let token_service = read("src/services/token_service.rs");
+        let production = token_service
+            .split("#[cfg(test)]")
+            .next()
+            .expect("split always yields one part");
+        assert!(production.contains("pub(crate) async fn refuse_ci_account_mint("));
+        assert!(read("src/api/middleware/auth.rs").contains("pub fn require_admin(&self)"));
+
+        fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read src/api") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    rs_files(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        fn is_code(line: &str) -> bool {
+            let t = line.trim_start();
+            !(t.starts_with("//") || t.starts_with('*') || t.starts_with("/*"))
+        }
+
+        let mut files = Vec::new();
+        rs_files(&manifest.join("src/api"), &mut files);
+        let calls: Vec<String> = MINTS.iter().map(|m| format!(".{m}(")).collect();
+        let (mut sites, mut unguarded) = (Vec::new(), Vec::new());
+        for file in files {
+            let src = std::fs::read_to_string(&file).expect("read source");
+            let lines: Vec<&str> = src.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                if !is_code(line) || !calls.iter().any(|c| line.contains(c.as_str())) {
+                    continue;
+                }
+                // The enclosing top-level (column 0) function. Test code is
+                // nested in `mod` blocks and so never matches.
+                let Some(start) = (0..=i).rev().find(|&j| {
+                    let l = lines[j];
+                    [
+                        "pub async fn ",
+                        "async fn ",
+                        "pub(crate) async fn ",
+                        "pub fn ",
+                        "fn ",
+                    ]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+                }) else {
+                    continue;
+                };
+                if lines[start..i].iter().any(|l| l.starts_with('}')) {
+                    continue; // the call is not inside that function
+                }
+                let site = format!("{}:{}", file.display(), i + 1);
+                let guarded = lines[start..i]
+                    .iter()
+                    .filter(|l| is_code(l))
+                    .any(|l| GUARDS.iter().any(|g| l.contains(g)));
+                if !guarded {
+                    unguarded.push(site.clone());
+                }
+                sites.push(site);
+            }
+        }
+        assert!(
+            sites.len() >= KNOWN_SITES,
+            "expected at least {KNOWN_SITES} API-token mint call sites, found {sites:?}"
+        );
+        assert!(
+            unguarded.is_empty(),
+            "API-token mint without refuse_ci_account_mint or require_admin before it: \
+             {unguarded:?}"
+        );
     }
 
     #[tokio::test]

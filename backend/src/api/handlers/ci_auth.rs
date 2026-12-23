@@ -2808,6 +2808,144 @@ mod tests {
             }
         }
 
+        /// GHSA-rcx4-wrm2-5m2r: an exchanged credential cannot mint an API
+        /// token through ANY self-service mint route. `/profile/access-tokens`
+        /// and `/auth/tokens` already refused it; `/users/me/tokens` and
+        /// `/users/{id}/tokens` minted a token with no expiry, turning the CI
+        /// credential into a permanent one. The repository-token route is
+        /// covered too. Every route answers 403 and no row is written, for
+        /// both a pull-only Kubernetes credential and an unrestricted GitLab
+        /// one. An admin can still mint a token for the CI account.
+        #[tokio::test]
+        async fn an_exchanged_credential_cannot_mint_an_api_token_on_any_route() {
+            let mut failures: Vec<String> = Vec::new();
+            for provider_type in ["kubernetes", "gitlab"] {
+                let Some(mut fx) = Fixture::with_provider_type(provider_type).await else {
+                    return;
+                };
+                let (assertion, filters) = if provider_type == "kubernetes" {
+                    (
+                        k8s("payments", "api", Some("api-7d9f")),
+                        json!({"/kubernetes.io/namespace": "payments"}),
+                    )
+                } else {
+                    (
+                        gitlab("group/app", "main"),
+                        json!({"project_path": "group/app"}),
+                    )
+                };
+                fx.mapping(filters, None, None).await;
+                let (user, tokens) = fx.exchange(assertion).await.unwrap();
+                let auth_provider: String =
+                    sqlx::query_scalar("SELECT auth_provider::text FROM users WHERE id = $1")
+                        .bind(user.id)
+                        .fetch_one(&fx.pool)
+                        .await
+                        .unwrap();
+                assert_eq!(
+                    auth_provider, "ci",
+                    "the exchange's account is a CI account"
+                );
+                // A public repository, so the repository-token route reaches
+                // its mint checks rather than hiding the repository.
+                let (repo_id, repo_key, dir) = tdh::create_repo(&fx.pool, "local", "generic").await;
+                fx.repos.push((repo_id, dir));
+                sqlx::query(
+                    "UPDATE repositories SET is_public = true, \
+                     visibility = 'public'::repository_visibility WHERE id = $1",
+                )
+                .bind(repo_id)
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+
+                let post = |uri: String, bearer: String| {
+                    let state = fx.state.clone();
+                    async move {
+                        let req = axum::http::Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("Authorization", format!("Bearer {bearer}"))
+                            .header("Content-Type", "application/json")
+                            .body(axum::body::Body::from(
+                                json!({"name": "keep", "scopes": ["read:artifacts"]}).to_string(),
+                            ))
+                            .unwrap();
+                        let (status, body) =
+                            tdh::send(crate::api::routes::create_router(state), req).await;
+                        (status, String::from_utf8_lossy(&body).into_owned())
+                    }
+                };
+
+                for uri in [
+                    "/api/v1/profile/access-tokens".to_string(),
+                    "/api/v1/auth/tokens".to_string(),
+                    "/api/v1/users/me/tokens".to_string(),
+                    format!("/api/v1/users/{}/tokens", user.id),
+                    format!("/api/v1/repositories/{repo_key}/tokens"),
+                ] {
+                    let (status, body) = post(uri.clone(), tokens.access_token.clone()).await;
+                    if status != axum::http::StatusCode::FORBIDDEN {
+                        failures.push(format!(
+                            "{provider_type} POST {uri}: expected 403, got {status}: {body}"
+                        ));
+                    }
+                }
+                let minted: Vec<(Option<chrono::DateTime<chrono::Utc>>,)> =
+                    sqlx::query_as("SELECT expires_at FROM api_tokens WHERE user_id = $1")
+                        .bind(user.id)
+                        .fetch_all(&fx.pool)
+                        .await
+                        .unwrap();
+                if !minted.is_empty() {
+                    failures.push(format!(
+                        "{provider_type}: {} API token row(s) minted by the CI account, \
+                         expires_at {minted:?}",
+                        minted.len()
+                    ));
+                }
+
+                // Control: an administrator may still issue a token for the
+                // CI account; the refusal is about the CI account minting.
+                let (admin_id, _) = tdh::create_user(&fx.pool).await;
+                sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+                    .bind(admin_id)
+                    .execute(&fx.pool)
+                    .await
+                    .unwrap();
+                let admin = sqlx::query_as::<_, crate::models::user::User>(
+                    "SELECT * FROM users WHERE id = $1",
+                )
+                .bind(admin_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+                let session = AuthService::new(fx.pool.clone(), Arc::new(fx.state.config.clone()))
+                    .generate_tokens(&admin)
+                    .unwrap()
+                    .access_token;
+                let (admin_status, admin_body) =
+                    post(format!("/api/v1/users/{}/tokens", user.id), session).await;
+
+                let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+                    .bind(user.id)
+                    .execute(&fx.pool)
+                    .await;
+                tdh::cleanup_user(&fx.pool, admin_id).await;
+                fx.cleanup().await;
+                assert_eq!(
+                    admin_status,
+                    axum::http::StatusCode::OK,
+                    "{provider_type}: control, an admin mints for the CI account: {admin_body}"
+                );
+            }
+            assert!(
+                failures.is_empty(),
+                "a CI OIDC exchanged credential minted an API token:\n{}",
+                failures.join("\n")
+            );
+        }
+
         /// 4.3 — two workloads through one mapping leave the same display
         /// name, which carries neither of them.
         #[tokio::test]

@@ -2682,6 +2682,7 @@ mod tests {
                 State(f.state.clone()),
                 Extension(Some(f.auth.clone())),
                 Path(key.clone()),
+                axum::http::HeaderMap::new(),
                 RJson(mint),
             )
             .await

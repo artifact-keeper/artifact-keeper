@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT totp_secret, username FROM users WHERE id = $1",
+  "query": "SELECT totp_secret, totp_enabled, username FROM users WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -16,6 +16,17 @@
       },
       {
         "ordinal": 1,
+        "name": "totp_enabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "users",
+            "name": "totp_enabled"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
         "name": "username",
         "type_info": "Varchar",
         "origin": {
@@ -33,8 +44,9 @@
     },
     "nullable": [
       true,
+      false,
       false
     ]
   },
-  "hash": "cf3b42aeb4d2f2f4db609a8ba3dd9ea2d41cc16937061f05db2d654cbe6a222f"
+  "hash": "90637137e2dd61535fd80c58a06eed35420a255089182ad5d89ecac58fe9ebfc"
 }

@@ -249,6 +249,9 @@ pub async fn apply_invalidation_event(
     match event {
         InvalidationEvent::ApiTokenRevoked { token_id } => {
             auth_service::mark_api_token_revoked(*token_id);
+            // JWTs exchanged from the token carry its id as their root
+            // family (GHSA-r977-7gg9-r3gc): refuse them here at once too.
+            auth_service::mark_session_family_revoked(*token_id);
         }
         InvalidationEvent::UserApiTokensInvalidated { user_id } => {
             auth_service::invalidate_user_token_cache_entries(*user_id);

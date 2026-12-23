@@ -1493,6 +1493,7 @@ pub(crate) mod tests {
             upload_max_in_flight_per_principal: 64,
             rate_limit_enabled: true,
             rate_limit_auth_per_window: 120,
+            rate_limit_sso_per_window: 120,
             rate_limit_api_per_window: 5000,
             rate_limit_registry_per_window: 100000,
             rate_limit_registry_per_ip_per_window: 50000,
