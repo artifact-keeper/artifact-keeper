@@ -16275,13 +16275,12 @@ mod registration_only_upstream_6645_tests {
             serde_json::json!({"items": [{"@id": "http://other.invalid/page/1.json"}]});
         mount_feed(&upstream, registration, b"x").await;
         let state = remote_state(&fx, &upstream).await;
-        let (off_origin, _) = versions_of(&fx, &state, "demo.pkg").await;
+        let (off_origin, body) = versions_of(&fx, &state, "demo.pkg").await;
         fx.teardown().await;
-        assert_eq!(
-            off_origin,
-            StatusCode::BAD_GATEWAY,
-            "a page off the upstream's host is refused, as every discovered base is"
-        );
+        assert_eq!(off_origin, StatusCode::BAD_GATEWAY);
+        // An unreachable host answers 502 too, so only the message proves the
+        // page was refused rather than requested.
+        assert!(body.contains("off the configured upstream host"), "{body}");
     }
 
     #[tokio::test]
