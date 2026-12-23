@@ -169,7 +169,7 @@ flowchart TD
 
 | Format | Aliases | Ecosystem |
 |--------|---------|-----------|
-| **VS Code** | | Extension marketplace (VS Code, Cursor, Windsurf, Kiro) |
+| **[VS Code](docs/vscode.md)** | | Extension marketplace (VS Code, Cursor, Windsurf, Kiro) |
 | **JetBrains** | | Plugin repository |
 
 ### Schemas

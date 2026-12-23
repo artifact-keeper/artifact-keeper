@@ -9,9 +9,9 @@
 //!   GET  /vscode/{repo_key}/api/extensions/{publisher}/{name}/latest         - Latest version info
 //!
 //! The `/gallery/...` routes are an Open VSX gateway for public Remote
-//! repositories. They intentionally coexist with the legacy routes above:
-//! hosted VSIX publishing and its existing clients continue using the legacy
-//! surface.
+//! repositories. Hosted gallery package links use the download route above.
+//! An explicit `targetPlatform` selects that build or, if absent, the universal build.
+//! Links without a target prefer universal and can still install a lone build.
 
 use crate::api::handlers::upload_body::UploadBody;
 use axum::body::Body;
@@ -636,6 +636,15 @@ fn normal_target_platform(platform: Option<&str>) -> Cow<'_, str> {
         Cow::Borrowed(value)
     }
 }
+
+// PostgreSQL BTRIM defaults to spaces. Match str::trim in
+// normal_target_platform using Unicode White_Space, independent of locale.
+const PLATFORM_WHITESPACE: &str = concat!(
+    "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}",
+    "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}",
+    "\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}",
+    "\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}",
+);
 
 /// Identity used by the shared age-gate policy. Gallery publisher and
 /// extension names are case-insensitive, while Open VSX platform variants are
@@ -2659,7 +2668,13 @@ async fn gallery_vspackage(
     let repo = resolve_vscode_repo(&state.db, &repo_key).await?;
     if repo.repo_type == RepositoryType::Local {
         gallery_gate(&state.db, &repo).await?;
-        return hosted_vsix_redirect(&repo_key, &publisher, &name, &version);
+        return hosted_vsix_redirect(
+            &repo_key,
+            &publisher,
+            &name,
+            &version,
+            query.target_platform.as_deref(),
+        );
     }
     let upstream_url = gallery_upstream(&state.db, &repo).await?;
     let target_platform = normal_target_platform(query.target_platform.as_deref());
@@ -2736,7 +2751,13 @@ async fn gallery_asset(
         if kind != GalleryAssetKind::Package {
             return Err((StatusCode::NOT_FOUND, "Asset not found").into_response());
         }
-        return hosted_vsix_redirect(&repo_key, &publisher, &name, &version);
+        return hosted_vsix_redirect(
+            &repo_key,
+            &publisher,
+            &name,
+            &version,
+            Some(&target_platform),
+        );
     }
     let upstream_url = gallery_upstream(&state.db, &repo).await?;
     let target_platform = normal_target_platform(Some(&target_platform));
@@ -3280,16 +3301,37 @@ fn hosted_extensions(rows: Vec<HostedGalleryRow>) -> Vec<HostedExtension> {
     extensions
 }
 
+/// Keep an omitted target distinct from an explicit universal request.
+#[allow(clippy::result_large_err)]
+fn hosted_target_platform(raw: Option<&str>) -> Result<Option<Cow<'_, str>>, Response> {
+    let Some(value) = raw else { return Ok(None) };
+    let platform = normal_target_platform(Some(value));
+    validate_gallery_request_segment(&platform)?;
+    validate_target_platform(&platform, false)?;
+    Ok(Some(platform))
+}
+
 /// The existing hosted download route, not a new gallery asset route: those
 /// bytes are already served there, quarantine-checked and download-counted.
-fn hosted_vsix_path(repo_key: &str, publisher: &str, name: &str, version: &str) -> String {
-    format!(
+fn hosted_vsix_path(
+    repo_key: &str,
+    publisher: &str,
+    name: &str,
+    version: &str,
+    target: Option<&str>,
+) -> String {
+    let mut path = format!(
         "/vscode/{}/extensions/{}/{}/{}/download",
         urlencoding::encode(repo_key),
         urlencoding::encode(publisher),
         urlencoding::encode(name),
         urlencoding::encode(version),
-    )
+    );
+    if let Some(platform) = target {
+        path.push_str("?targetPlatform=");
+        path.push_str(&urlencoding::encode(platform));
+    }
+    path
 }
 
 fn hosted_vsix_url(
@@ -3297,12 +3339,19 @@ fn hosted_vsix_url(
     repo_key: &str,
     publisher: &str,
     name: &str,
-    version: &str,
+    version: &HostedVersion,
 ) -> String {
     format!(
         "{}{}",
         base_url.as_str().trim_end_matches('/'),
-        hosted_vsix_path(repo_key, publisher, name, version)
+        hosted_vsix_path(
+            repo_key,
+            publisher,
+            name,
+            &version.version,
+            (version.target_platform != DEFAULT_TARGET_PLATFORM)
+                .then_some(version.target_platform.as_str())
+        )
     )
 }
 
@@ -3314,11 +3363,14 @@ fn hosted_vsix_redirect(
     publisher: &str,
     name: &str,
     version: &str,
+    target: Option<&str>,
 ) -> Result<Response, Response> {
     for segment in [repo_key, publisher, name, version] {
         validate_gallery_request_segment(segment)?;
     }
-    Ok(Redirect::temporary(&hosted_vsix_path(repo_key, publisher, name, version)).into_response())
+    let platform = hosted_target_platform(target)?;
+    let path = hosted_vsix_path(repo_key, publisher, name, version, platform.as_deref());
+    Ok(Redirect::temporary(&path).into_response())
 }
 
 fn hosted_version_json(
@@ -3328,6 +3380,13 @@ fn hosted_version_json(
     repo_key: &str,
     flags: u32,
 ) -> serde_json::Value {
+    // Keep metadata for unknown stored targets, but never advertise a
+    // download through either the file list or the asset base URIs.
+    let flags = if is_known_target_platform(&version.target_platform) {
+        flags
+    } else {
+        flags & !(GALLERY_INCLUDE_FILES_FLAG | GALLERY_INCLUDE_ASSET_URI_FLAG)
+    };
     let mut entry = serde_json::json!({
         "version": version.version,
         "lastUpdated": version.last_updated.to_rfc3339(),
@@ -3362,7 +3421,7 @@ fn hosted_version_json(
                 repo_key,
                 &extension.publisher,
                 &extension.name,
-                &version.version,
+                version,
             ),
         }]);
     }
@@ -3859,13 +3918,22 @@ async fn query_extensions(
                 .unwrap_or(&a.name);
             let version = a.version.clone().unwrap_or_default();
 
+            let mut build = serde_json::json!({ "version": version });
+            if let Some(url) = build_vscode_download_url(
+                &repo_key,
+                publisher,
+                ext_name,
+                &version,
+                a.metadata
+                    .as_ref()
+                    .filter(|_| repo.repo_type == RepositoryType::Local),
+            ) {
+                build["assetUri"] = url.into();
+            }
             serde_json::json!({
                 "publisher": { "publisherName": publisher },
                 "extensionName": ext_name,
-                "versions": [{
-                    "version": version,
-                    "assetUri": build_vscode_download_url(&repo_key, publisher, ext_name, &version),
-                }],
+                "versions": [build],
             })
         })
         .collect();
@@ -4126,17 +4194,57 @@ async fn resolve_legacy_vsix_unscanned(
     }
 }
 
-async fn download_vsix(
-    State(state): State<SharedState>,
-    Extension(auth): Extension<Option<AuthExtension>>,
-    Path((repo_key, publisher, name, version)): Path<(String, String, String, String)>,
-    ctx: crate::api::middleware::download_telemetry::DownloadContext,
-) -> Result<Response, Response> {
-    let repo = resolve_vscode_repo(&state.db, &repo_key).await?;
+#[derive(sqlx::FromRow)]
+struct VsixDownload {
+    id: uuid::Uuid,
+    storage_key: String,
+    size_bytes: i64,
+}
 
-    let extension_id = build_extension_id(&publisher, &name);
+async fn vsix_download_row(
+    db: &PgPool,
+    repo: &RepoInfo,
+    extension_id: &str,
+    version: &str,
+    uri: &axum::http::Uri,
+) -> Result<Option<VsixDownload>, Response> {
+    if repo.repo_type == RepositoryType::Local {
+        let Query(query) =
+            Query::<GalleryAssetQuery>::try_from_uri(uri).map_err(IntoResponse::into_response)?;
+        let target = hosted_target_platform(query.target_platform.as_deref())?;
+        // Rank live builds before any serve checks. A held or broken exact
+        // match must fail at the gate below, never expose a different build.
+        return sqlx::query_as::<_, VsixDownload>(
+            r#"
+            WITH builds AS (
+                SELECT a.id, a.storage_key, a.size_bytes, a.created_at,
+                       COUNT(*) OVER () AS build_count,
+                       COALESCE(NULLIF(LOWER(BTRIM(am.metadata->>'target_platform',
+                                                  $5) COLLATE "C"), ''), 'universal') AS platform
+                FROM artifacts a
+                LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
+                WHERE a.repository_id = $1 AND NOT a.is_deleted
+                  AND LOWER(a.name) = LOWER($2) AND a.version = $3
+            )
+            SELECT id, storage_key, size_bytes FROM builds
+            WHERE platform = $4 OR platform = 'universal'
+               OR ($4 IS NULL AND build_count = 1)
+            ORDER BY (platform = COALESCE($4, 'universal')) DESC, created_at DESC, id
+            LIMIT 1
+            "#,
+        )
+        .bind(repo.id)
+        .bind(extension_id)
+        .bind(version)
+        .bind(target.as_deref())
+        .bind(PLATFORM_WHITESPACE)
+        .fetch_optional(db)
+        .await
+        .map_err(crate::api::handlers::db_err);
+    }
 
-    let artifact = sqlx::query!(
+    // The legacy proxy route has no platform coordinate.
+    sqlx::query!(
         r#"
         SELECT id, storage_key, size_bytes
         FROM artifacts
@@ -4150,9 +4258,30 @@ async fn download_vsix(
         extension_id,
         version
     )
-    .fetch_optional(&state.db)
+    .fetch_optional(db)
     .await
-    .map_err(crate::api::handlers::db_err)?;
+    .map(|row| {
+        row.map(|a| VsixDownload {
+            id: a.id,
+            storage_key: a.storage_key,
+            size_bytes: a.size_bytes,
+        })
+    })
+    .map_err(crate::api::handlers::db_err)
+}
+
+async fn download_vsix(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path((repo_key, publisher, name, version)): Path<(String, String, String, String)>,
+    uri: axum::http::Uri,
+    ctx: crate::api::middleware::download_telemetry::DownloadContext,
+) -> Result<Response, Response> {
+    let repo = resolve_vscode_repo(&state.db, &repo_key).await?;
+
+    let extension_id = build_extension_id(&publisher, &name);
+
+    let artifact = vsix_download_row(&state.db, &repo, &extension_id, &version, &uri).await?;
     // #6433: a proxy-cache row is served only after its cache sidecar is
     // checked: one nothing vouches for is no row (a Remote resolves it through
     // its proxy path below), a held or refused one is the gate's answer.
@@ -4164,6 +4293,7 @@ async fn download_vsix(
 
     let artifact = match artifact {
         Ok(a) => a,
+        Err(not_found) if repo.repo_type == RepositoryType::Local => return Err(not_found),
         Err(not_found) => {
             // This legacy route synthesizes an upstream download path; it has no
             // gallery document to resolve publish time from and no platform in
@@ -4605,14 +4735,25 @@ async fn latest_version(
 
     let version = artifact.version.clone().unwrap_or_default();
 
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "publisher": publisher,
         "name": name,
         "version": version,
         "sha256": artifact.checksum_sha256,
         "size": artifact.size_bytes,
-        "downloadUrl": build_vscode_download_url(&repo_key, &publisher, &name, &version),
     });
+    if let Some(url) = build_vscode_download_url(
+        &repo_key,
+        &publisher,
+        &name,
+        &version,
+        artifact
+            .metadata
+            .as_ref()
+            .filter(|_| repo.repo_type == RepositoryType::Local),
+    ) {
+        json["downloadUrl"] = url.into();
+    }
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -4665,12 +4806,26 @@ fn build_vscode_storage_key(
     )
 }
 
-/// Build the download URL for a VS Code extension.
-fn build_vscode_download_url(repo_key: &str, publisher: &str, name: &str, version: &str) -> String {
-    format!(
-        "/vscode/{}/extensions/{}/{}/{}/download",
-        repo_key, publisher, name, version
-    )
+/// Legacy endpoints select a single row. Link to that build even when
+/// several platforms share its version. Proxy rows have no hosted metadata.
+fn build_vscode_download_url(
+    repo_key: &str,
+    publisher: &str,
+    name: &str,
+    version: &str,
+    hosted_metadata: Option<&serde_json::Value>,
+) -> Option<String> {
+    let raw = match hosted_metadata.and_then(|m| m.get("target_platform")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_str()?),
+    };
+    let platform = normal_target_platform(raw);
+    // Dropping an unknown target could link the universal build to this row's checksum.
+    if !is_known_target_platform(&platform) {
+        return None;
+    }
+    let target = (platform != DEFAULT_TARGET_PLATFORM).then_some(platform.as_ref());
+    Some(hosted_vsix_path(repo_key, publisher, name, version, target))
 }
 
 /// Build the Content-Disposition filename for a VSIX download.
@@ -8830,20 +8985,51 @@ mod tests {
     #[test]
     fn test_build_vscode_download_url() {
         assert_eq!(
-            build_vscode_download_url("vscode-local", "ms-vscode", "cpptools", "1.18.0"),
+            build_vscode_download_url("vscode-local", "ms-vscode", "cpptools", "1.18.0", None)
+                .unwrap(),
             "/vscode/vscode-local/extensions/ms-vscode/cpptools/1.18.0/download"
         );
     }
 
     #[test]
+    fn legacy_download_url_preserves_known_hosted_targets() {
+        let path = "/vscode/repo/extensions/pub/ext/1/download";
+        for (stored, suffix) in [
+            (" Darwin-ARM64 ", "?targetPlatform=darwin-arm64"),
+            ("universal", ""),
+            (" ", ""),
+        ] {
+            let metadata = serde_json::json!({"target_platform": stored});
+            assert_eq!(
+                build_vscode_download_url("repo", "pub", "ext", "1", Some(&metadata)).unwrap(),
+                format!("{path}{suffix}")
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_download_url_omits_unsupported_targets() {
+        for target in [
+            serde_json::json!("linux-x64&other"),
+            serde_json::json!("future-arm64"),
+            serde_json::json!(42),
+        ] {
+            let metadata = serde_json::json!({"target_platform": target});
+            assert!(
+                build_vscode_download_url("repo", "pub", "ext", "1", Some(&metadata)).is_none()
+            );
+        }
+    }
+
+    #[test]
     fn test_build_vscode_download_url_starts_with_vscode() {
-        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0");
+        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0", None).unwrap();
         assert!(url.starts_with("/vscode/"));
     }
 
     #[test]
     fn test_build_vscode_download_url_ends_with_download() {
-        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0");
+        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0", None).unwrap();
         assert!(url.ends_with("/download"));
     }
 
@@ -9330,7 +9516,7 @@ mod hosted_gallery_tests {
         );
         assert_eq!(
             version["files"][0]["source"],
-            "https://ak.example/vscode/vscode-internal/extensions/acme/demo/2.0.0/download"
+            "https://ak.example/vscode/vscode-internal/extensions/acme/demo/2.0.0/download?targetPlatform=linux-x64"
         );
         assert_eq!(
             version["properties"][0]["key"], GALLERY_ENGINE_PROPERTY,
@@ -9353,7 +9539,31 @@ mod hosted_gallery_tests {
             "vscode-internal",
             GALLERY_LATEST_VERSION_QUERY_FLAGS,
         );
+        assert_eq!(
+            platformless["versions"][0]["files"][0]["source"],
+            "https://ak.example/vscode/vscode-internal/extensions/other/tool/0.1.0/download"
+        );
         assert!(platformless["versions"][0].get("targetPlatform").is_none());
+    }
+
+    #[test]
+    fn invalid_hosted_target_has_no_package_link() {
+        let mut extensions = demo();
+        for target in ["linux-x64&other", "unknown-x64"] {
+            extensions[0].versions[0].target_platform = target.into();
+            let entry = hosted_extension_json(
+                &extensions[0],
+                &base_url(),
+                "repo",
+                GALLERY_LATEST_VERSION_QUERY_FLAGS,
+            );
+            let version = &entry["versions"][0];
+            assert_eq!(version["targetPlatform"], target);
+            assert_eq!(version["properties"][0]["value"], "^1.75.0");
+            for field in ["files", "assetUri", "fallbackAssetUri"] {
+                assert!(version.get(field).is_none(), "{target} exposed {field}");
+            }
+        }
     }
 
     /// A client gets only what its flags asked for.
@@ -9542,6 +9752,7 @@ mod virtual_gallery_db_tests {
             "extension_name": name,
             "version": "1.0.0",
             "engine": "^1.75.0",
+            "target_platform": "linux-x64",
             "display_name": display_name,
         }))
         .execute(&fx.pool)
@@ -9748,17 +9959,21 @@ mod virtual_gallery_db_tests {
             tdh::get(format!("/{}/gallery/acme/demo/latest", fx.repo_key)),
         )
         .await;
-        fx.teardown().await;
-
         assert_eq!(status, StatusCode::OK);
+        assert_eq!(latest_status, StatusCode::OK);
         let extension = &json["results"][0]["extensions"][0];
         assert_eq!(extension["extensionName"], "demo");
-        assert!(extension["versions"][0]["files"][0]["source"]
-            .as_str()
-            .is_some_and(|source| source.contains(&format!("/vscode/{member_key}/extensions/"))),
-            "the package URL must resolve through the member that holds the bytes");
-        assert_eq!(latest_status, StatusCode::OK);
         let latest: serde_json::Value = serde_json::from_slice(&latest).expect("extension JSON");
+        let path =
+            format!("/{member_key}/extensions/acme/demo/1.0.0/download?targetPlatform=linux-x64");
+        for entry in [extension, &latest] {
+            let source = entry["versions"][0]["files"][0]["source"].as_str().unwrap();
+            assert!(source.ends_with(&format!("/vscode{path}")), "{source}");
+        }
+        let (status, bytes) = tdh::send(fx.router_anon(super::router()), tdh::get(path)).await;
+        fx.teardown().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes.as_ref(), b"vsix");
         assert_eq!(latest["versions"][0]["version"], "1.0.0");
     }
 
@@ -9897,18 +10112,31 @@ mod hosted_gallery_db_tests {
         name: &str,
         version: &str,
     ) -> uuid::Uuid {
+        seed_build(fx, publisher, name, version, "linux-x64").await
+    }
+
+    async fn seed_build(
+        fx: &tdh::Fixture,
+        publisher: &str,
+        name: &str,
+        version: &str,
+        platform: &'static str,
+    ) -> uuid::Uuid {
         let id = format!("{publisher}.{name}");
-        let artifact_id = tdh::seed_artifact(
+        let bytes = axum::body::Bytes::from_static(platform.as_bytes());
+        let checksum = super::proxy_helpers::sha256_hex(&bytes);
+        let artifact_id = tdh::seed_artifact_with_checksum(
             &fx.state,
             &fx.pool,
             &fx.repo_info("local", None),
-            &format!("vscode/{publisher}/{name}/{id}-{version}.vsix"),
-            &format!("{publisher}/{name}/{id}-{version}.vsix"),
+            &format!("vscode/{publisher}/{name}/{id}-{version}-{platform}.vsix"),
+            &format!("{publisher}/{name}/{id}-{version}-{platform}.vsix"),
             &id,
             version,
             "application/vsix",
-            axum::body::Bytes::from_static(b"vsix"),
+            bytes,
             fx.user_id,
+            &checksum,
         )
         .await;
         sqlx::query(
@@ -9922,12 +10150,337 @@ mod hosted_gallery_db_tests {
             "version": version,
             "engine": "^1.75.0",
             "display_name": "Widget Tools",
-            "target_platform": "linux-x64",
+            "target_platform": platform,
         }))
         .execute(&fx.pool)
         .await
         .expect("seed artifact_metadata");
         artifact_id
+    }
+
+    async fn download(fx: &tdh::Fixture, path: &str) -> (StatusCode, axum::body::Bytes) {
+        tdh::send(
+            fx.router_anon(super::router()),
+            tdh::get(path.strip_prefix("/vscode").unwrap().to_owned()),
+        )
+        .await
+    }
+
+    async fn follow_package(fx: &tdh::Fixture, route: &str, expected: &str, bytes: &[u8]) {
+        let (status, _, headers) = tdh::send_with_headers(
+            fx.router_anon(super::router()),
+            tdh::get(format!("/{}/{route}", fx.repo_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        let location = headers["location"].to_str().unwrap();
+        assert_eq!(location, expected);
+        let (status, body) = download(fx, location).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_ref(), bytes);
+    }
+
+    #[tokio::test]
+    async fn legacy_unknown_target_never_links_to_universal_bytes() {
+        let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        seed_build(&fx, "acme", "demo", "1", "universal").await;
+        let unknown = seed_build(&fx, "acme", "demo", "1", "future-arm64").await;
+        let checksum =
+            super::proxy_helpers::sha256_hex(&axum::body::Bytes::from_static(b"future-arm64"));
+        sqlx::query("UPDATE artifacts SET created_at = now() + interval '1 minute' WHERE id = $1")
+            .bind(unknown)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+
+        for (route, pointer) in [
+            ("extensions/acme/demo/latest", "/downloadUrl"),
+            (
+                "extensionquery",
+                "/results/0/extensions/0/versions/0/assetUri",
+            ),
+        ] {
+            let (status, body) = tdh::send(
+                fx.router_anon(super::router()),
+                tdh::get(format!("/{}/api/{route}", fx.repo_key)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if route == "extensionquery" {
+                assert_eq!(
+                    json["results"][0]["extensions"][0]["versions"][0]["version"],
+                    "1"
+                );
+            } else {
+                assert_eq!(json["sha256"], checksum);
+            }
+            assert!(json.pointer(pointer).is_none(), "{json}");
+        }
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_links_select_a_build_when_no_universal_exists() {
+        let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        for platform in ["linux-x64", "darwin-arm64"] {
+            seed_build(&fx, "acme", "demo", "1", platform).await;
+        }
+        for (route, pointer) in [
+            (
+                "extensionquery",
+                "/results/0/extensions/0/versions/0/assetUri",
+            ),
+            ("extensions/acme/demo/latest", "/downloadUrl"),
+        ] {
+            let (status, body) = tdh::send(
+                fx.router_anon(super::router()),
+                tdh::get(format!("/{}/api/{route}", fx.repo_key)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let url = json.pointer(pointer).unwrap().as_str().unwrap();
+            let (_, target) = url.split_once("?targetPlatform=").unwrap();
+            assert!(matches!(target, "linux-x64" | "darwin-arm64"));
+            let (status, body) = download(&fx, url).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body.as_ref(), target.as_bytes());
+            if pointer == "/downloadUrl" {
+                assert_eq!(json["sha256"], super::proxy_helpers::sha256_hex(&body));
+            }
+        }
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_platform_downloads_select_the_requested_bytes() {
+        let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let mut platforms = ["linux-x64", "darwin-arm64"];
+        for version in ["3.1.4", "3.1.5"] {
+            for platform in platforms {
+                seed_build(&fx, "acme", "widget-tools", version, platform).await;
+            }
+            let page = query(
+                &fx,
+                serde_json::json!([]),
+                1,
+                10,
+                super::GALLERY_INCLUDE_VERSIONS_FLAG | super::GALLERY_INCLUDE_FILES_FLAG,
+            )
+            .await;
+            let versions = page["results"][0]["extensions"][0]["versions"]
+                .as_array()
+                .unwrap();
+            let builds: Vec<_> = versions
+                .iter()
+                .filter(|v| v["version"] == version)
+                .collect();
+            assert_eq!(builds.len(), platforms.len());
+            let base = format!(
+                "/vscode/{}/extensions/acme/widget-tools/{version}/download",
+                fx.repo_key
+            );
+            let mut observed = Vec::new();
+            for platform in platforms {
+                let build = builds
+                    .iter()
+                    .find(|v| v["targetPlatform"] == platform)
+                    .unwrap();
+                let file = &build["files"][0];
+                assert_eq!(file["assetType"], super::GALLERY_VSIX_ASSET_TYPE);
+                let source: axum::http::Uri = file["source"].as_str().unwrap().parse().unwrap();
+                let path = source.path_and_query().unwrap().as_str();
+                assert_eq!(path, format!("{base}?targetPlatform={platform}"));
+                let (status, body) = download(&fx, path).await;
+                assert_eq!(status, StatusCode::OK);
+                observed.push(String::from_utf8(body.to_vec()).unwrap());
+            }
+            assert_eq!(observed, platforms);
+            assert_eq!(download(&fx, &base).await.0, StatusCode::NOT_FOUND);
+            for platform in platforms {
+                let expected = format!("{base}?targetPlatform={platform}");
+                for route in [
+                    format!("asset/acme/widget-tools/{version}/{platform}/{}", super::GALLERY_VSIX_ASSET_TYPE),
+                    format!("gallery/publishers/acme/vsextensions/widget-tools/{version}/vspackage?targetPlatform={platform}"),
+                ] {
+                    follow_package(&fx, &route, &expected, platform.as_bytes()).await;
+                }
+            }
+            platforms.reverse();
+        }
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_download_normalizes_unicode_whitespace_like_the_gallery() {
+        let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let exact = seed_build(&fx, "acme", "demo", "1", "darwin-arm64").await;
+        let universal = seed_build(&fx, "acme", "demo", "1", "universal").await;
+        for (id, value) in [
+            (exact, "\u{a0}Darwin-ARM64\u{3000}"),
+            (universal, "\u{2003}\u{202f}"),
+        ] {
+            sqlx::query(
+                "UPDATE artifact_metadata
+                 SET metadata = jsonb_set(metadata, '{target_platform}', to_jsonb($2::text))
+                 WHERE artifact_id = $1",
+            )
+            .bind(id)
+            .bind(value)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        }
+
+        let page = query(
+            &fx,
+            serde_json::json!([]),
+            1,
+            10,
+            super::GALLERY_INCLUDE_VERSIONS_FLAG | super::GALLERY_INCLUDE_FILES_FLAG,
+        )
+        .await;
+        let builds = page["results"][0]["extensions"][0]["versions"]
+            .as_array()
+            .unwrap();
+        let darwin = builds
+            .iter()
+            .find(|v| v["targetPlatform"] == "darwin-arm64")
+            .unwrap();
+        let source: axum::http::Uri = darwin["files"][0]["source"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (status, bytes) = download(&fx, source.path_and_query().unwrap().as_str()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes.as_ref(), b"darwin-arm64");
+        let (status, bytes) =
+            download(&fx, &format!("{}?targetPlatform=linux-x64", source.path())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes.as_ref(), b"universal");
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn hosted_fallback_never_bypasses_an_exact_build() {
+        let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let exact = seed_extension(&fx, "acme", "demo", "1.0.0").await;
+        let universal = seed_build(&fx, "acme", "demo", "1.0.0", "universal").await;
+        let base = format!(
+            "/vscode/{}/extensions/ACME/Demo/1.0.0/download",
+            fx.repo_key
+        );
+        let linux = format!("{base}?targetPlatform=%20Linux-X64%20");
+        assert_eq!(download(&fx, &linux).await.1.as_ref(), b"linux-x64");
+        follow_package(
+            &fx,
+            &format!(
+                "asset/ACME/Demo/1.0.0/universal/{}",
+                super::GALLERY_VSIX_ASSET_TYPE
+            ),
+            &format!("{base}?targetPlatform=universal"),
+            b"universal",
+        )
+        .await;
+        for suffix in [
+            "",
+            "?targetPlatform=universal",
+            "?targetPlatform=",
+            "?targetPlatform=darwin-arm64",
+        ] {
+            assert_eq!(
+                download(&fx, &format!("{base}{suffix}")).await.1.as_ref(),
+                b"universal"
+            );
+        }
+        sqlx::query("UPDATE artifacts SET storage_key = 'missing.vsix' WHERE id = $1")
+            .bind(exact)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        assert!(!download(&fx, &linux).await.0.is_success());
+        for (set, deleted, expected) in [
+            ("quarantined", false, StatusCode::CONFLICT),
+            ("rejected", false, StatusCode::FORBIDDEN),
+            ("rejected", true, StatusCode::OK),
+        ] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2, is_deleted = $3 WHERE id = $1",
+            )
+            .bind(exact)
+            .bind(set)
+            .bind(deleted)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+            let (status, body) = download(&fx, &linux).await;
+            assert_eq!(status, expected, "{set}");
+            if status.is_success() {
+                assert_eq!(body.as_ref(), b"universal");
+            }
+        }
+        for change in [
+            r#"UPDATE artifact_metadata SET metadata = '{"target_platform": " "}' WHERE artifact_id = $1"#,
+            "UPDATE artifact_metadata SET metadata = '{}' WHERE artifact_id = $1",
+            "DELETE FROM artifact_metadata WHERE artifact_id = $1",
+        ] {
+            sqlx::query(change)
+                .bind(universal)
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+            assert_eq!(download(&fx, &linux).await.1.as_ref(), b"universal");
+        }
+        assert_eq!(
+            tdh::download_count_eventually(&fx.pool, universal, 9).await,
+            9
+        );
+        assert_eq!(tdh::download_count_eventually(&fx.pool, exact, 1).await, 1);
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_hosted_platform_is_rejected_before_redirect_or_fallback() {
+        let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        seed_build(&fx, "acme", "demo", "1", "universal").await;
+        for bad in ["linux-riscv64", "linux%3Fx"] {
+            for route in [
+                format!("asset/acme/demo/1/{bad}/{}", super::GALLERY_VSIX_ASSET_TYPE),
+                format!(
+                    "gallery/publishers/acme/vsextensions/demo/1/vspackage?targetPlatform={bad}"
+                ),
+                format!("extensions/acme/demo/1/download?targetPlatform={bad}"),
+            ] {
+                let (status, _, headers) = tdh::send_with_headers(
+                    fx.router_anon(super::router()),
+                    tdh::get(format!("/{}/{route}", fx.repo_key)),
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{route}");
+                assert!(!headers.contains_key("location"));
+            }
+        }
+        fx.teardown().await;
     }
 
     /// POST an `extensionquery` and return the parsed envelope.
@@ -10163,7 +10716,7 @@ mod hosted_gallery_db_tests {
         assert!(extension["versions"][0]["files"][0]["source"]
             .as_str()
             .is_some_and(|source| source.ends_with(&format!(
-                "/vscode/{}/extensions/acme/widget-tools/3.1.4/download",
+                "/vscode/{}/extensions/acme/widget-tools/3.1.4/download?targetPlatform=linux-x64",
                 fx.repo_key
             ))));
     }
@@ -10195,19 +10748,32 @@ mod hosted_gallery_db_tests {
         let latest: serde_json::Value = serde_json::from_slice(&latest).expect("extension JSON");
         assert_eq!(latest["versions"][0]["version"], "3.1.4");
 
-        let (status, _) = tdh::send(
-            fx.router_anon(super::router()),
-            tdh::get(format!(
-                "/{}/gallery/publishers/acme/vsextensions/widget-tools/3.1.4/vspackage",
-                fx.repo_key
-            )),
+        let base = format!(
+            "/vscode/{}/extensions/acme/widget-tools/3.1.4/download",
+            fx.repo_key
+        );
+        let expected = format!("{base}?targetPlatform=linux-x64");
+        assert!(latest["versions"][0]["files"][0]["source"]
+            .as_str()
+            .unwrap()
+            .ends_with(&expected));
+        let route = "gallery/publishers/acme/vsextensions/widget-tools/3.1.4/vspackage";
+        follow_package(&fx, route, &base, b"linux-x64").await;
+        follow_package(
+            &fx,
+            &format!("{route}?targetPlatform=%20Linux-X64%20"),
+            &expected,
+            b"linux-x64",
         )
         .await;
-        assert_eq!(
-            status,
-            StatusCode::TEMPORARY_REDIRECT,
-            "a hosted package request goes to the route that already serves those bytes"
-        );
+        for platform in ["universal", "darwin-arm64"] {
+            assert_eq!(
+                download(&fx, &format!("{base}?targetPlatform={platform}"))
+                    .await
+                    .0,
+                StatusCode::NOT_FOUND
+            );
+        }
 
         // The asset route answers for the package and nothing else.
         let (status, _) = tdh::send(
@@ -10235,6 +10801,38 @@ mod hosted_gallery_db_tests {
         let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
             return;
         };
+        use crate::api::middleware::auth::{repo_visibility_middleware, RepoVisibilityState};
+        use crate::services::auth_service::AuthService;
+        use std::sync::Arc;
+
+        seed_extension(&fx, "acme", "demo", "1").await;
+        seed_build(&fx, "acme", "demo", "1", "universal").await;
+        let visibility = RepoVisibilityState {
+            db: fx.pool.clone(),
+            auth_service: Arc::new(AuthService::new(
+                fx.pool.clone(),
+                Arc::new(fx.state.config.clone()),
+            )),
+            repo_cache: fx.state.repo_cache.clone(),
+            repo_miss_cache: fx.state.repo_miss_cache.clone(),
+            permission_service: fx.state.permission_service.clone(),
+        };
+        let app = axum::Router::new()
+            .nest("/vscode", fx.router_anon(super::router()))
+            .layer(axum::middleware::from_fn_with_state(
+                visibility,
+                repo_visibility_middleware,
+            ));
+        let (status, _) = tdh::send(
+            app,
+            tdh::get(format!(
+                "/vscode/{}/extensions/acme/demo/1/download?targetPlatform=linux-x64",
+                fx.repo_key
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
         let (status, _) = tdh::send(
             fx.router_with_auth(super::router()),
             tdh::get(format!("/{}/gallery/manifest", fx.repo_key)),
