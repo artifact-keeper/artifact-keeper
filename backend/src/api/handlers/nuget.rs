@@ -3128,6 +3128,20 @@ async fn proxy_v2_download(
         match discover_upstream_protocol(proxy, repo_id, repo_key, upstream_url).await {
             // An upstream that did not answer in time is not asked again.
             Err(resp) if !fallback.allows(started.elapsed()) => return Err(resp),
+            // No `PackageBaseAddress`: the leaf's `packageContent` names the
+            // package, as for a V3 client (#6645).
+            Ok(UpstreamProtocol::V3(resources)) if lacks_flat_container(&resources) => {
+                let sub_path = flatcontainer_package_sub_path(&id_lower, version, &filename);
+                registration_flatcontainer_target(
+                    proxy,
+                    repo_id,
+                    repo_key,
+                    upstream_url,
+                    &resources,
+                    &sub_path,
+                )
+                .await?
+            }
             // `id` and `version` arrive DECODED from the route, so a `?`, `#`
             // or `/` in them would change the upstream request if pasted into
             // the URL as is. Each is encoded as one path segment, the way
@@ -16291,6 +16305,63 @@ mod registration_only_upstream_6645_tests {
             "{}",
             String::from_utf8_lossy(&body)
         );
+    }
+
+    async fn v2_get(
+        fx: &tdh::Fixture,
+        state: &SharedState,
+        odata: &str,
+        query: Option<&str>,
+    ) -> (StatusCode, Vec<u8>) {
+        let resp = super::v2_odata(
+            axum::extract::State(state.clone()),
+            axum::Extension(tdh::admin_auth_ext()),
+            axum::extract::Path((fx.repo_key.clone(), odata.to_string())),
+            axum::extract::RawQuery(query.map(str::to_string)),
+            crate::api::extractors::RequestBaseUrl("https://ak.example".to_string()),
+            Default::default(),
+        )
+        .await;
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        (
+            status,
+            to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_v2_client_downloads_the_versions_it_is_offered() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let nupkg = b"PK\x03\x04-v2-client-nupkg";
+        let registration =
+            serde_json::json!({"items": [{"@id": "p", "items": [leaf(&base, "1.0.0")]}]});
+        mount_feed(&upstream, registration, nupkg).await;
+        let state = remote_state(&fx, &upstream).await;
+
+        let (list_status, feed) =
+            v2_get(&fx, &state, "FindPackagesById()", Some("id='Demo.Pkg'")).await;
+        let (download_status, download) = v2_get(&fx, &state, "package/Demo.Pkg/1.0.0", None).await;
+        let repo_key = fx.repo_key.clone();
+        fx.teardown().await;
+
+        let feed = String::from_utf8_lossy(&feed);
+        assert_eq!(list_status, StatusCode::OK, "{feed}");
+        assert!(
+            feed.contains(&format!("/nuget/{repo_key}/v2/package/Demo.Pkg/1.0.0")),
+            "{feed}"
+        );
+        assert_eq!(
+            download_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&download)
+        );
+        assert_eq!(download, nupkg);
     }
 
     #[tokio::test]
