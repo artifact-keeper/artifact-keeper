@@ -587,25 +587,13 @@ fn release_link_mismatch(linked_key: Option<&str>, actual_target_key: &str) -> S
     }
 }
 
-/// Authorize a direct promotion request.
-///
-/// Promoting an artifact into a release repository is an admin-only action,
-/// matching the authorization on the approval workflow's
-/// `POST /api/v1/approval/{id}/approve` endpoint. Without this gate the
-/// approval/governance workflow could be bypassed by promoting directly via
-/// the `/promote` routes.
-///
-/// Split into a pure helper so the gate decision is shared by the single and
-/// bulk promote handlers and can be unit tested without a DB or storage.
-///
-/// Promotion is authorized when the caller is an admin OR presents an API token
-/// carrying the grantable `promote:artifacts` scope. The scope is admin-only to
-/// mint (see [`crate::services::token_service::ADMIN_ONLY_SCOPES`]) and only ever
-/// consulted for API-token principals at the call sites, so a JWT/session user
-/// cannot acquire promote capability through it. The tenant-ownership and
-/// approval/governance gates run independently and still apply to scoped tokens.
-fn ensure_promotion_authorized(is_admin: bool, has_promote_scope: bool) -> Result<()> {
-    if !is_admin && !has_promote_scope {
+/// Promotion and rejection require an admin or an admin-granted scope on an
+/// API token or scoped JWT (including device sessions). Tenant and approval
+/// checks apply independently.
+fn ensure_promotion_authorized(auth: &AuthExtension) -> Result<()> {
+    // `has_scope` alone also passes unscoped sessions, which have no explicit grant.
+    let has_promote_scope = auth.scopes.is_some() && auth.has_scope("promote:artifacts");
+    if !auth.is_admin && !has_promote_scope {
         return Err(AppError::Authorization(
             "Only admins or tokens with the 'promote:artifacts' scope can promote artifacts"
                 .to_string(),
@@ -812,12 +800,7 @@ async fn authorize_and_resolve_promotion(
     requested_target: Option<&str>,
     skip_policy_check: bool,
 ) -> Result<PromotionEndpoints> {
-    // `promote:artifacts` is a grantable, admin-only-to-mint API-token scope.
-    // Only trust it for API-token principals: `has_scope` returns true for JWT
-    // sessions, so the `is_api_token` guard prevents a session user from gaining
-    // promote capability they were never granted.
-    let has_promote_scope = auth.is_api_token && auth.has_scope("promote:artifacts");
-    ensure_promotion_authorized(auth.is_admin, has_promote_scope)?;
+    ensure_promotion_authorized(auth)?;
     // The break-glass override is admin-only (#4203): checked at the shared
     // choke point so neither the single nor the bulk route can forget it.
     ensure_skip_policy_check_authorized(auth.is_admin, skip_policy_check)?;
@@ -3097,8 +3080,7 @@ pub async fn reject_artifact(
     // The visibility check returns early for a public repository, so the
     // token allowlist is applied here as well (GHSA-v5vh-rj82-h9p9).
     require_repo_in_scope_or_missing(&auth, source_repo.id)?;
-    let has_promote_scope = auth.is_api_token && auth.has_scope("promote:artifacts");
-    ensure_promotion_authorized(auth.is_admin, has_promote_scope)?;
+    ensure_promotion_authorized(&auth)?;
     // The shared gate words its refusal for a promotion; say what was refused
     // here.
     require_promotion_tenant_access(&repo_service, auth.user_id, &source_repo, &source_repo)
@@ -3970,27 +3952,41 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // ensure_promotion_authorized (admin-only gate on /promote routes)
-    //
-    // Regression for the direct-promotion authorization bug: a non-admin
-    // caller could promote artifacts straight into a release repository via
-    // the `/promote` routes, bypassing the admin-gated approval workflow.
-    // The single and bulk promote handlers now both call this helper.
+    // ensure_promotion_authorized
     // -----------------------------------------------------------------------
 
     #[test]
     fn test_ensure_promotion_authorized_admin_ok() {
-        // Admin passes regardless of scope.
-        assert!(ensure_promotion_authorized(true, false).is_ok());
-        assert!(ensure_promotion_authorized(true, true).is_ok());
+        let admin = AuthExtension {
+            is_admin: true,
+            ..Default::default()
+        };
+        assert!(ensure_promotion_authorized(&admin).is_ok());
     }
 
     #[test]
     fn test_ensure_promotion_authorized_promote_scope_ok() {
-        // A non-admin caller presenting the `promote:artifacts` scope is
-        // authorized (the scope is admin-only to mint and is only consulted
-        // for API-token principals at the call sites).
-        assert!(ensure_promotion_authorized(false, true).is_ok());
+        for is_api_token in [false, true] {
+            let auth = AuthExtension {
+                is_api_token,
+                scopes: Some(vec!["promote:artifacts".into()]),
+                ..Default::default()
+            };
+            assert!(ensure_promotion_authorized(&auth).is_ok());
+        }
+    }
+
+    #[test]
+    fn test_ensure_promotion_authorized_non_admin_denied() {
+        for scopes in [None, Some(vec![]), Some(vec!["write:artifacts".into()])] {
+            let auth = AuthExtension {
+                scopes,
+                ..Default::default()
+            };
+            let err = ensure_promotion_authorized(&auth).unwrap_err();
+            assert!(matches!(err, AppError::Authorization(_)));
+            assert!(err.to_string().contains("promote"));
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -4071,16 +4067,6 @@ mod tests {
         assert_eq!(out[1].message, "a2");
         assert_eq!(out[2].rule, "rule-b");
         assert_eq!(out[2].message, "b1");
-    }
-
-    #[test]
-    fn test_ensure_promotion_authorized_non_admin_denied() {
-        // Neither admin nor promote scope -> denied.
-        let err = ensure_promotion_authorized(false, false).unwrap_err();
-        // Non-admin promotion is an authorization failure (HTTP 403), matching
-        // the approval workflow's approve/reject endpoints.
-        assert!(matches!(err, AppError::Authorization(_)));
-        assert!(err.to_string().contains("promote"));
     }
 
     // -----------------------------------------------------------------------
@@ -10356,20 +10342,22 @@ mod tests {
             assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
             assert_eq!(f.rejections().await, 0);
 
-            // 3) A `promote:artifacts` token of that member: allowed.
-            let promoter = AuthExtension {
-                is_api_token: true,
-                scopes: Some(vec!["promote:artifacts".to_string()]),
-                ..f.member()
-            };
-            let (status, json) = f.reject(artifact, promoter).await;
-            assert_eq!(status, StatusCode::OK, "{json}");
-            assert_eq!(f.rejections().await, 1);
+            // 3) The member's API token and device session both hold the scope.
+            for is_api_token in [true, false] {
+                let promoter = AuthExtension {
+                    is_api_token,
+                    scopes: Some(vec!["promote:artifacts".to_string()]),
+                    ..f.member()
+                };
+                let (status, json) = f.reject(artifact, promoter).await;
+                assert_eq!(status, StatusCode::OK, "{json}");
+            }
+            assert_eq!(f.rejections().await, 2);
 
             // 4) A global admin: allowed.
             let (status, json) = f.reject(artifact, tdh::admin_auth(f.user, "root")).await;
             assert_eq!(status, StatusCode::OK, "{json}");
-            assert_eq!(f.rejections().await, 2);
+            assert_eq!(f.rejections().await, 3);
 
             let _ = sqlx::query("DELETE FROM promotion_history WHERE source_repo_id = $1")
                 .bind(f.staging.0)
