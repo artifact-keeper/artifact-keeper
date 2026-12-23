@@ -2669,6 +2669,10 @@ async fn registration_only_versions(
 /// version's leaf, which must lie on the configured upstream's origin (#2925:
 /// the repository's credentials go to no other host). Any other file of the
 /// coordinate has no equivalent in a registration.
+///
+/// Unlike a feed with a `PackageBaseAddress`, the URL is only known from the
+/// registration, so it is looked up before the package cache: a cached
+/// `.nupkg` is a 404 once the upstream registration drops its version.
 async fn registration_flatcontainer_target(
     proxy: &crate::services::proxy_service::ProxyService,
     repo_id: uuid::Uuid,
