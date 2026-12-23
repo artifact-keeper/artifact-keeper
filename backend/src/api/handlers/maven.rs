@@ -5436,8 +5436,8 @@ fn should_enqueue_maven_sync_tasks(headers: &HeaderMap) -> bool {
     !super::is_replication_request(headers)
 }
 
-/// Lock-name namespace of [`lock_maven_publish_key`].
-const MAVEN_PUBLISH_LOCK_NAMESPACE: &str = "maven-publish";
+// Lock-name namespace of [`lock_maven_publish_key`], shared with promotion.
+use super::publish_lock::MAVEN_PUBLISH_LOCK_NAMESPACE;
 
 /// Take the transaction-scoped lock that serialises every decision about the
 /// object at one hosted Maven storage key (#4837).
@@ -5983,7 +5983,7 @@ async fn upload(
         super::publish_quota::admit_publish_in_tx(&mut tx, &state.db, repo.id, &path, size_bytes)
             .await?;
         let (artifact_id, artifact_created): (uuid::Uuid, chrono::DateTime<chrono::Utc>) =
-            sqlx::query_as(
+            sqlx::query_as(concat!(
                 r#"
                 INSERT INTO artifacts (
                     repository_id, path, name, version, size_bytes,
@@ -5991,7 +5991,9 @@ async fn upload(
                     content_type, storage_key, uploaded_by
                 )
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                ON CONFLICT (repository_id, path) DO UPDATE SET
+                ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+                crate::services::quarantine_service::upsert_hold_reset_sql!(),
+                r#"
                     name = EXCLUDED.name,
                     version = EXCLUDED.version,
                     size_bytes = EXCLUDED.size_bytes,
@@ -6006,7 +6008,7 @@ async fn upload(
                 WHERE $12::boolean
                 RETURNING id, created_at
                 "#,
-            )
+            ))
             .bind(repo.id)
             .bind(&path)
             .bind(&name)
@@ -6052,6 +6054,15 @@ async fn upload(
         .await
         .map_err(map_db_err)?;
 
+        // The upload hold commits with the row (GHSA-7jgx-44vm-93pr), after
+        // the upsert above cleared the hold state of any earlier bytes.
+        crate::services::quarantine_service::apply_upload_hold_hosted(
+            &mut tx,
+            repo.id,
+            artifact_id,
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
         tx.commit().await.map_err(map_db_err)?;
         Ok((artifact_id, artifact_created))
     }
@@ -6076,8 +6087,6 @@ async fn upload(
         }
     };
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -6499,7 +6508,14 @@ async fn publish_plugin_prefix_metadata(
         super::publish_quota::admit_publish_in_tx(&mut tx, &state.db, repo.id, path, size_bytes)
             .await?;
 
-        let artifact_id: Uuid = sqlx::query_scalar(
+        // NO-UPLOAD-HOLD: what this writer stores, the group's validated
+        // plugin-prefix document, is never held, even on a first write.
+        // Admin and scan-policy holds carry no expiry, so the reset keeps
+        // them. For other bytes the reset clears a release or a timed hold
+        // that had run out, and lapses a running timed hold in place;
+        // nothing is applied after it, as for a first write of this row
+        // (GHSA-7jgx-44vm-93pr).
+        let artifact_id: Uuid = sqlx::query_scalar(concat!(
             r#"
             INSERT INTO artifacts (
                 repository_id, path, name, version, size_bytes,
@@ -6507,7 +6523,9 @@ async fn publish_plugin_prefix_metadata(
                 content_type, storage_key, uploaded_by
             )
             VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10)
-            ON CONFLICT (repository_id, path) DO UPDATE SET
+            ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+            crate::services::quarantine_service::upsert_hold_reset_sql!(),
+            r#"
                 name = EXCLUDED.name,
                 version = EXCLUDED.version,
                 size_bytes = EXCLUDED.size_bytes,
@@ -6521,7 +6539,7 @@ async fn publish_plugin_prefix_metadata(
                 updated_at = NOW()
             RETURNING id
             "#,
-        )
+        ))
         .bind(repo.id)
         .bind(path)
         .bind(&name)
@@ -8685,6 +8703,85 @@ mod tests {
         assert_eq!(rows, 1, "a redeploy rewrites the one row in place");
     }
 
+    /// GHSA-7jgx-44vm-93pr: a rebuilt snapshot deployed over a held one
+    /// starts its own upload hold instead of inheriting the old bytes'
+    /// nearly spent window, and an identical redeploy keeps the window.
+    #[tokio::test]
+    async fn test_maven_redeploy_of_new_bytes_starts_a_fresh_hold() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 60).await;
+        let path = "com/example/held/1.0-SNAPSHOT/held-1.0-20261217.101500-1-clear.jar";
+        let uri = format!("/{}/{}", fx.repo_key, path);
+        let deploy = |body: &'static [u8]| {
+            let app = fx.router_with_auth(super::router());
+            tdh::send(app, tdh::put(uri.clone(), bytes::Bytes::from_static(body)))
+        };
+
+        let (first, _) = deploy(b"held.jar first build").await;
+        let (id, _, _) = tdh::live_hold_at(&fx.pool, fx.repo_id, path)
+            .await
+            .expect("first deploy stored");
+        // The first build's hold is nearly spent.
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_until = NOW() + INTERVAL '59 seconds' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .expect("age the first hold");
+        let (identical, _) = deploy(b"held.jar first build").await;
+        let after_identical = tdh::live_hold_at(&fx.pool, fx.repo_id, path).await;
+        let (rebuilt, _) = deploy(b"held.jar rebuilt, other bytes").await;
+        let after_rebuild = tdh::live_hold_at(&fx.pool, fx.repo_id, path).await;
+        // Through the Maven download route: refused while held, served once
+        // the new bytes' own window has passed (rv-7jgx-c 2).
+        let fetch = || {
+            let app = fx.router_with_auth(super::router());
+            tdh::send(app, tdh::get(uri.clone()))
+        };
+        let (held_get, _) = fetch().await;
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_until = NOW() - INTERVAL '1 minute' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .expect("let the rebuild's hold lapse");
+        let (lapsed_get, lapsed_body) = fetch().await;
+        fx.teardown().await;
+
+        assert_eq!(held_get, StatusCode::CONFLICT, "the rebuild is held");
+        assert_eq!(lapsed_get, StatusCode::OK, "served once its window passed");
+        assert_eq!(&lapsed_body[..], b"held.jar rebuilt, other bytes");
+
+        assert_eq!(
+            (first, identical, rebuilt),
+            (
+                StatusCode::CREATED,
+                StatusCode::CREATED,
+                StatusCode::CREATED
+            )
+        );
+        let (_, status, until) = after_identical.expect("row after the identical redeploy");
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(
+            !tdh::is_fresh_hour_hold(until),
+            "identical bytes keep their window, got {until:?}"
+        );
+        let (rebuilt_id, status, until) = after_rebuild.expect("row after the rebuild");
+        assert_eq!(rebuilt_id, id, "a redeploy rewrites the one row in place");
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(
+            tdh::is_fresh_hour_hold(until),
+            "new bytes must start a fresh hold, got {until:?}"
+        );
+    }
+
     /// #3587: concurrent Maven uploads of the SAME path must not surface
     /// `duplicate key value violates unique constraint
     /// "artifacts_repository_id_path_key"` as a 500.
@@ -9036,6 +9133,61 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         fx.teardown().await;
+    }
+
+    /// The generated `maven-metadata.xml` must not depend on the order Postgres
+    /// returns the version rows in, which changes with the query plan: a sort
+    /// returns them in text order, a hash aggregate in hash order. The pairs
+    /// below are equal to Maven 3.9, so the row order used to pick `<latest>`,
+    /// `<release>` and the `<versions>` order (#7429).
+    #[tokio::test]
+    async fn test_generated_metadata_ignores_the_row_order_of_the_query_plan() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let ga = "com/example/roworder/widget";
+        for major in 1..=6 {
+            for ver in [format!("{major}.0"), format!("{major}.0.0")] {
+                let path = format!("/{}/{ga}/{ver}/widget-{ver}.jar", fx.repo_key);
+                let body = bytes::Bytes::from(format!("jar-bytes-{ver}"));
+                let router = fx.router_with_auth(super::router());
+                let (status, _) = tdh::send(router, tdh::put(path, body)).await;
+                assert_eq!(status, StatusCode::CREATED);
+            }
+        }
+
+        let mut bodies = Vec::new();
+        for disabled_plan in ["enable_hashagg", "enable_sort"] {
+            let options = (*fx.pool.connect_options())
+                .clone()
+                .options([(disabled_plan, "off")]);
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect_with(options)
+                .await
+                .expect("connect with a planner setting");
+            let state = tdh::build_state(pool.clone(), fx.storage_dir.to_str().unwrap());
+            let auth = tdh::make_auth(fx.user_id, &fx.username);
+            let router = tdh::router_with_auth(super::router(), state, auth);
+            super::invalidate_maven_metadata_cache(fx.repo_id, "com.example.roworder", "widget")
+                .await;
+            let uri = format!("/{}/{ga}/maven-metadata.xml", fx.repo_key);
+            let (status, body) = tdh::send(router, tdh::get(uri)).await;
+            assert_eq!(status, StatusCode::OK);
+            bodies.push(String::from_utf8_lossy(&body).into_owned());
+            pool.close().await;
+        }
+        fx.teardown().await;
+
+        assert!(
+            bodies[0].contains("<latest>6.0.0</latest>"),
+            "{}",
+            bodies[0]
+        );
+        assert_eq!(bodies[0], bodies[1], "the query plan changed the metadata");
     }
 
     /// Maven uploads must keep a physical artifact row for every uploaded

@@ -11505,16 +11505,20 @@ pub async fn insert_artifact(db: &PgPool, art: NewArtifact<'_>) -> Result<Uuid, 
         super::publish_quota::begin_admitted_publish(db, repository_id, art.path, art.size_bytes)
             .await?;
     let id = insert_artifact_row(&mut tx, art).await?;
-    tx.commit()
-        .await
-        .map_err(|e| internal_error("Database", e))?;
 
     // Apply the upload-time quarantine hold at the shared chokepoint used by the
     // helper-based format handlers (helm, hex, cran, ansible, puppet, rubygems,
     // rpm, huggingface). Scoped to hosted repositories so proxy/remote cache
-    // inserts — which carry their own sidecar quarantine state — are not
-    // double-held. Best-effort: never fails the insert.
-    crate::services::quarantine_service::apply_upload_hold_hosted(db, repository_id, id).await;
+    // inserts, which carry their own sidecar quarantine state, are not
+    // double-held. In the row's own transaction (GHSA-7jgx-44vm-93pr): the
+    // row never commits without its hold, and a hold that cannot be written
+    // fails the insert.
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repository_id, id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    tx.commit()
+        .await
+        .map_err(|e| internal_error("Database", e))?;
 
     Ok(id)
 }
@@ -11529,12 +11533,10 @@ pub async fn insert_artifact(db: &PgPool, art: NewArtifact<'_>) -> Result<Uuid, 
 /// what keeps a half-written upload retryable instead of wedging the coordinate
 /// behind a 409 (#2635).
 ///
-/// The caller owns two follow-ups that deliberately do **not** belong inside the
-/// transaction:
-///   * `quarantine_service::apply_upload_hold_hosted` — it reads the artifact
-///     row through the pool, so it must run *after* the commit makes the row
-///     visible.
-///   * `record_artifact_metadata` — already best-effort/post-commit by contract.
+/// The caller applies the upload hold to each row it inserts with
+/// `quarantine_service::apply_upload_hold_hosted` on the same transaction,
+/// before the commit (GHSA-7jgx-44vm-93pr), and owns
+/// `record_artifact_metadata`, which is best-effort/post-commit by contract.
 #[allow(clippy::result_large_err)]
 pub async fn insert_artifact_row(
     conn: &mut sqlx::PgConnection,
@@ -25383,6 +25385,7 @@ mod tests {
                 upload_max_in_flight_per_principal: 64,
                 rate_limit_enabled: true,
                 rate_limit_auth_per_window: 120,
+                rate_limit_sso_per_window: 120,
                 rate_limit_api_per_window: 5000,
                 rate_limit_registry_per_window: 100000,
                 rate_limit_registry_per_ip_per_window: 50000,
@@ -25596,6 +25599,54 @@ mod tests {
                 .execute(pool)
                 .await;
         }
+    }
+
+    // ── insert_artifact: the upload hold commits with the row ───────────
+
+    /// GHSA-7jgx-44vm-93pr: the helper-based hosted publishes (helm, hex,
+    /// cran, ansible, puppet, rubygems, rpm, huggingface) insert through
+    /// `insert_artifact`. Its row is held when it becomes visible, and a hold
+    /// that cannot be written fails the insert and leaves no row.
+    #[tokio::test]
+    async fn insert_artifact_commits_the_row_with_its_hold() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _, dir) = tdh::create_repo(&pool, "local", "helm").await;
+        tdh::enable_proxy_quarantine(&pool, repo_id, 60).await;
+        let row = |path: &'static str| NewArtifact {
+            repository_id: repo_id,
+            path,
+            name: "chart",
+            version: "1.0.0",
+            size_bytes: 7,
+            checksum_sha256: "deadbeef",
+            content_type: "application/gzip",
+            storage_key: path,
+            uploaded_by: user_id,
+        };
+
+        let held = insert_artifact(&pool, row("chart-1.0.0.tgz")).await.is_ok();
+        let held_row = tdh::live_hold_at(&pool, repo_id, "chart-1.0.0.tgz").await;
+
+        tdh::fail_upload_hold_writes(&pool, repo_id).await;
+        let failed = insert_artifact(&pool, row("chart-2.0.0.tgz")).await;
+        tdh::restore_upload_hold_writes(&pool, repo_id).await;
+        let failed_row = tdh::live_hold_at(&pool, repo_id, "chart-2.0.0.tgz").await;
+
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(held, "control: the insert succeeds");
+        let (_, status, until) = held_row.expect("control: the row is stored");
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(tdh::is_fresh_hour_hold(until), "fresh hold, got {until:?}");
+        assert!(
+            failed.is_err(),
+            "an insert whose hold could not be written must fail"
+        );
+        assert!(failed_row.is_none(), "no row may commit without its hold");
     }
 
     // ── insert_artifact + find_artifact_by_name_lowercase ───────────────
