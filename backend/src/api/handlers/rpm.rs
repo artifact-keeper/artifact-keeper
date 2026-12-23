@@ -3643,11 +3643,13 @@ async fn store_rpm(
         write_rpm_metadata_in_tx(&mut tx, id, &rpm_metadata)
             .await
             .map_err(|e| proxy_helpers::internal_error("Database", e))?;
+        // As `proxy_helpers::insert_artifact` does: the hold commits with the row.
+        crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, id)
+            .await
+            .map_err(IntoResponse::into_response)?;
         tx.commit()
             .await
             .map_err(|e| proxy_helpers::internal_error("Database", e))?;
-        // As `proxy_helpers::insert_artifact` does once its row commits.
-        crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, id).await;
         // #4166: the ArtifactService branch above scans via finalize_upload;
         // this direct insert has to trigger scan-on-upload itself.
         crate::services::scanner_service::trigger_scan_on_upload(

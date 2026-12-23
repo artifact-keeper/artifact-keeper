@@ -12,9 +12,7 @@ use uuid::Uuid;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::Result;
-use crate::services::audit_service::{
-    api_token_audit_entry, api_token_mint_audit_entry, audit_fire_and_forget, AuditAction,
-};
+use crate::services::audit_service::{api_token_mint_audit_entry, audit_fire_and_forget};
 use crate::services::auth_service::AuthService;
 
 use super::users::{ApiTokenCreatedResponse, ApiTokenListResponse};
@@ -53,6 +51,7 @@ async fn list_access_tokens(
 async fn create_access_token(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
+    headers: axum::http::HeaderMap,
     // 400, not axum's 422, for a refused unknown field (#4226).
     crate::api::extractors::Json(payload): crate::api::extractors::Json<CreateAccessTokenRequest>,
 ) -> Result<Json<ApiTokenCreatedResponse>> {
@@ -88,12 +87,17 @@ async fn create_access_token(
     let inherited = auth.mint_repo_ceiling(false)?;
 
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+    // The new token expires no later than the credential minting it, and is
+    // revoked with it (GHSA-756c-4f93-5cmr).
+    let presenter =
+        crate::api::middleware::auth::mint_presenter(&auth_service, &headers, &auth).await?;
     let minted = auth_service
         .generate_api_token_with_policy(
             auth.user_id,
             &payload.name,
             scopes,
             payload.expires_in_days,
+            presenter,
         )
         .await?;
     if let Some(ids) = inherited {
@@ -134,21 +138,13 @@ async fn revoke_access_token(
     Path(token_id): Path<Uuid>,
 ) -> Result<()> {
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+    // The root's API_TOKEN_REVOKED row is written by the call that revokes
+    // it, before the cascade, so a cascade error and the retry it invites
+    // cannot lose it; a repeat DELETE only finishes the cascade
+    // (GHSA-756c-4f93-5cmr).
     auth_service
-        .revoke_api_token(token_id, auth.user_id)
+        .revoke_api_token_as(token_id, auth.user_id, auth.user_id, Some("profile"))
         .await?;
-
-    audit_fire_and_forget(
-        state.db.clone(),
-        api_token_audit_entry(
-            AuditAction::ApiTokenRevoked,
-            auth.user_id,
-            token_id,
-            None,
-            "profile",
-        ),
-    )
-    .await;
 
     Ok(())
 }

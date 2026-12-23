@@ -352,10 +352,38 @@ pub fn cap_access_expiry(
     }
 }
 
+/// Cap a new API token's expiry (`None` = never) at the expiry of the
+/// credential that presented the mint (`None` = no cap), so a token cannot
+/// mint a token that outlives it (GHSA-756c-4f93-5cmr). A request for no
+/// expiry gets the presenter's.
+pub fn cap_api_token_expiry(
+    requested: Option<DateTime<Utc>>,
+    presenter_exp: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    match requested {
+        Some(exp) => Some(cap_access_expiry(exp, presenter_exp)),
+        None => presenter_exp,
+    }
+}
+
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_token_expiry_is_capped_at_the_presenter() {
+        let now = Utc::now();
+        let (hour, week) = (
+            now + chrono::Duration::hours(1),
+            now + chrono::Duration::days(7),
+        );
+        assert_eq!(cap_api_token_expiry(None, None), None);
+        assert_eq!(cap_api_token_expiry(Some(week), None), Some(week));
+        assert_eq!(cap_api_token_expiry(None, Some(hour)), Some(hour));
+        assert_eq!(cap_api_token_expiry(Some(week), Some(hour)), Some(hour));
+        assert_eq!(cap_api_token_expiry(Some(hour), Some(week)), Some(hour));
+    }
 
     fn enforcing() -> ApiTokenExpiryPolicy {
         ApiTokenExpiryPolicy {

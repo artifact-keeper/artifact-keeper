@@ -1474,11 +1474,15 @@ impl FindingAcknowledgementService {
             if !cleared {
                 continue;
             }
-            if let Err(e) = quarantine_service::release_cleared_scan_policy_hold(
+            // Bound to the acknowledged bytes the row was selected on: an
+            // overwrite between that read and this write keeps the hold on
+            // the new bytes, which no policy evaluation here covered.
+            if let Err(e) = quarantine_service::release_cleared_scan_policy_hold_bound(
                 &self.db,
                 artifact_id,
                 actor,
                 "finding_acknowledgement",
+                Some(checksum_sha256),
             )
             .await
             {

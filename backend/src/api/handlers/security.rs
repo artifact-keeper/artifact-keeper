@@ -87,7 +87,15 @@ pub fn router() -> Router<SharedState> {
         .route("/scans/:id/findings", get(list_findings))
         .route("/artifacts/:artifact_id/scans", get(list_artifact_scans))
         // External findings ingestion (#3411)
-        .route("/findings/external", post(ingest_external_findings))
+        // Up to MAX_EXTERNAL_FINDINGS_PER_SUBMISSION findings with their
+        // descriptions: more than the 1 MiB control-route default
+        // (GHSA-4qv6-f2v2-mx56), so the route declares its own limit.
+        .route(
+            "/findings/external",
+            post(ingest_external_findings).layer(axum::extract::DefaultBodyLimit::max(
+                EXTERNAL_FINDINGS_BODY_LIMIT_BYTES,
+            )),
+        )
         // Finding acknowledgment
         .route("/findings/:id/acknowledge", post(acknowledge_finding))
         .route("/findings/:id/acknowledge", delete(revoke_acknowledgment))
@@ -2073,6 +2081,10 @@ pub(crate) const EXTERNAL_SCAN_TYPE: &str = "external";
 /// paginate; the batch insert is a single statement and an unbounded body is a
 /// memory and lock-duration hazard.
 const MAX_EXTERNAL_FINDINGS_PER_SUBMISSION: usize = 5_000;
+
+/// Body limit of one external-findings submission: room for
+/// [`MAX_EXTERNAL_FINDINGS_PER_SUBMISSION`] findings at about 6 KiB each.
+pub(crate) const EXTERNAL_FINDINGS_BODY_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Token scope required to ingest external findings.
 ///
