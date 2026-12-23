@@ -1431,6 +1431,14 @@ async fn publish_release(
             crate::api::handlers::db_err_message(&e),
         )
     })?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(|e| {
+            swift_error_response(
+                crate::api::handlers::db_status(&e),
+                crate::api::handlers::db_err_message(&e),
+            )
+        })?;
     tx.commit().await.map_err(|e| {
         swift_error_response(
             crate::api::handlers::db_status(&e),
@@ -1438,8 +1446,6 @@ async fn publish_release(
         )
     })?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),

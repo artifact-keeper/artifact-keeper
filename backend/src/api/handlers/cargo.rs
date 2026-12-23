@@ -1795,21 +1795,69 @@ async fn check_duplicate_crate(
     .map_err(map_db_err)?;
 
     if existing.is_some() {
-        return Err(Response::builder()
-            .status(StatusCode::CONFLICT)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                serde_json::json!({"errors": [{"detail": format!(
-                    "crate version `{}@{}` already exists",
-                    name, version
-                )}]})
-                .to_string(),
-            ))
-            .unwrap());
+        return Err(crate_version_exists(name, version));
     }
 
     Ok(())
 }
+
+/// The 409 a publish of an already-published crate version answers.
+fn crate_version_exists(name: &str, version: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::CONFLICT)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({"errors": [{"detail": format!(
+                "crate version `{}@{}` already exists",
+                name, version
+            )}]})
+            .to_string(),
+        ))
+        .unwrap()
+}
+
+/// The checked purge of a trashed crate at `artifact_path`, on the publishing
+/// transaction under the publish lock (GHSA-2mmv-j8j3-cg5p). A trashed row
+/// whose checksum differs is refused with the 409 the release-immutability
+/// guard answers; one with the same bytes is deleted here. Every crate file
+/// is a release, so this does not ask the cache classifier.
+async fn purge_trashed_crate_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repository_id: uuid::Uuid,
+    artifact_path: &str,
+    checksum: &str,
+) -> Result<(), Response> {
+    let prior: Option<String> = sqlx::query_scalar(
+        "SELECT checksum_sha256 FROM artifacts \
+         WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
+    )
+    .bind(repository_id)
+    .bind(artifact_path)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_db_err)?;
+    let Some(prior) = prior else {
+        return Ok(());
+    };
+    if !prior.eq_ignore_ascii_case(checksum) {
+        return Err(AppError::Conflict(
+            "Artifact version already exists and is immutable".to_string(),
+        )
+        .into_response());
+    }
+    sqlx::query(
+        "DELETE FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
+    )
+    .bind(repository_id)
+    .bind(artifact_path)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_db_err)?;
+    Ok(())
+}
+
+/// Lock-name namespace of the hosted Cargo publish lock (GHSA-2mmv-j8j3-cg5p).
+const CARGO_PUBLISH_LOCK_NAMESPACE: &str = "cargo-publish";
 
 /// The storage key a new `.crate` file is written to, for the
 /// `{name}/{version}/{name}-{version}.crate` artifact path.
@@ -1879,56 +1927,122 @@ async fn store_crate_artifact(
     let storage = state
         .storage_for_repo(&repo.storage_location())
         .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, crate_bytes.clone())
-        .await
-        .map_err(map_storage_err)?;
-
     let size_bytes = crate_bytes.len() as i64;
 
-    super::cleanup_soft_deleted_artifact_checked(
-        &state.db,
-        &crate::models::repository::RepositoryFormat::Cargo,
-        repo.id,
-        &artifact_path,
-        checksum,
-    )
-    .await
-    .map_err(|e| e.into_response())?;
-
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
-    )
-    .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
+    // GHSA-2mmv-j8j3-cg5p: every publish of one crate version writes the same
+    // path-derived key, and the duplicate check in `publish` is an unlocked
+    // read, so it cannot decide a race. The write runs inside the publishing
+    // transaction, after `lock_publish_key`: concurrent publishes of one
+    // version serialise there, and a loser sees the winner's committed row
+    // under the lock and answers 409 before it writes. A publish that fails
+    // after its write rolls the row back and removes its object through
+    // `discard_unreferenced_publish_object`, which keeps it when a committed
+    // row names it. Same protocol as the npm publish (#5399).
+    let mut wrote = false;
+    let published: Result<uuid::Uuid, Response> = async {
+        let mut tx = state.db.begin().await.map_err(map_db_err)?;
+        super::publish_lock::lock_publish_key(
+            &mut tx,
+            CARGO_PUBLISH_LOCK_NAMESPACE,
+            repo.id,
+            &repo.storage_backend,
+            &storage_key,
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        name_lower,
-        crate_version,
-        size_bytes,
-        checksum,
-        "application/x-tar",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(map_db_err)?;
-    tx.commit().await.map_err(map_db_err)?;
+        .await
+        .map_err(map_db_err)?;
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM artifacts \
+             WHERE repository_id = $1 AND is_deleted = false \
+               AND (path = $2 OR (name = $3 AND version = $4)))",
+        )
+        .bind(repo.id)
+        .bind(&artifact_path)
+        .bind(name_lower)
+        .bind(crate_version)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_err)?;
+        if taken {
+            return Err(crate_version_exists(name_lower, crate_version));
+        }
+        // Under the lock and before the write: a trashed release at the path
+        // comes back with its own bytes only, and its tombstone is purged in
+        // this transaction, so a rollback restores it. Purged before the lock,
+        // a republish of the trashed bytes opened a window in which another
+        // publish saw neither row and published other bytes as the release.
+        purge_trashed_crate_in_tx(&mut tx, repo.id, &artifact_path, checksum).await?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
+        wrote = true;
+        storage
+            .put(&storage_key, crate_bytes.clone())
+            .await
+            .map_err(map_storage_err)?;
+
+        super::publish_quota::admit_publish_in_tx(
+            &mut tx,
+            &state.db,
+            repo.id,
+            &artifact_path,
+            size_bytes,
+        )
+        .await?;
+        // `ON CONFLICT DO NOTHING`: a writer that does not take the publish
+        // lock may have committed this path first; answer the same 409.
+        let artifact_id: uuid::Uuid = sqlx::query_scalar(
+            r#"
+            INSERT INTO artifacts (
+                repository_id, path, name, version, size_bytes,
+                checksum_sha256, content_type, storage_key, uploaded_by
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (repository_id, path) DO NOTHING
+            RETURNING id
+            "#,
+        )
+        .bind(repo.id)
+        .bind(&artifact_path)
+        .bind(name_lower)
+        .bind(crate_version)
+        .bind(size_bytes)
+        .bind(checksum)
+        .bind("application/x-tar")
+        .bind(&storage_key)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_db_err)?
+        .ok_or_else(|| crate_version_exists(name_lower, crate_version))?;
+        // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
+        crate::services::quarantine_service::apply_upload_hold_hosted(
+            &mut tx,
+            repo.id,
+            artifact_id,
+        )
+        .await
+        .map_err(IntoResponse::into_response)?;
+        tx.commit().await.map_err(map_db_err)?;
+        Ok(artifact_id)
+    }
+    .await;
+    let artifact_id = match published {
+        Ok(id) => id,
+        Err(response) => {
+            if wrote {
+                // A trashed row's object is what a restore serves: it is kept
+                // as a reference like a live row's.
+                super::publish_lock::discard_publish_object(
+                    &state.db,
+                    &storage,
+                    CARGO_PUBLISH_LOCK_NAMESPACE,
+                    (repo.id, &repo.storage_backend, &storage_key),
+                    true,
+                )
+                .await;
+            }
+            return Err(response);
+        }
+    };
+
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -10791,6 +10905,375 @@ mod duplicate_entry_tests {
             ("demo-1.0.0/src/lib.rs", b""),
         ]);
         assert!(established(&check(&single).1));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GHSA-2mmv-j8j3-cg5p: a publish of a crate version that loses to another
+// publish of the same version (both past the unlocked duplicate check) is
+// refused without touching the object the winner's row names.
+// ---------------------------------------------------------------------------
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod duplicate_publish_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::api::SharedState;
+    use axum::http::{HeaderMap, StatusCode};
+    use sha2::{Digest, Sha256};
+
+    fn sha256(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    struct Registry {
+        pool: sqlx::PgPool,
+        state: SharedState,
+        repo_id: uuid::Uuid,
+        repo_key: String,
+        user_id: uuid::Uuid,
+        dir: std::path::PathBuf,
+    }
+
+    impl Registry {
+        /// A hosted Cargo repository with a pool large enough for one publish
+        /// parked inside its transaction while another runs.
+        async fn setup() -> Option<Self> {
+            let pool = crate::testing::try_pool_with(8).await?;
+            let (repo_id, repo_key, dir) = tdh::create_repo(&pool, "local", "cargo").await;
+            let (user_id, _) = tdh::create_user(&pool).await;
+            let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+            Some(Self {
+                pool,
+                state,
+                repo_id,
+                repo_key,
+                user_id,
+                dir,
+            })
+        }
+
+        /// `store_crate_artifact` as `publish` calls it after its unlocked
+        /// duplicate check.
+        async fn store(&self, version: &str, bytes: &'static [u8]) -> Result<(), StatusCode> {
+            let repo =
+                super::resolve_cargo_repo(&self.state.db, &self.repo_key, &self.state.repo_cache)
+                    .await
+                    .map_err(|r| r.status())?;
+            super::store_crate_artifact(
+                &self.state,
+                &repo,
+                "dupcrate",
+                version,
+                bytes::Bytes::from_static(bytes),
+                &sha256(bytes),
+                serde_json::json!({}),
+                self.user_id,
+                &HeaderMap::new(),
+            )
+            .await
+            .map_err(|r| r.status())
+        }
+
+        /// The checksum of the live row of `version` and the bytes stored
+        /// under the key it names.
+        async fn committed(&self, version: &str) -> (String, bytes::Bytes) {
+            let (checksum, key): (String, String) = sqlx::query_as(
+                "SELECT checksum_sha256, storage_key FROM artifacts \
+                 WHERE repository_id = $1 AND version = $2 AND is_deleted = false",
+            )
+            .bind(self.repo_id)
+            .bind(version)
+            .fetch_one(&self.pool)
+            .await
+            .expect("committed row");
+            let repo =
+                super::resolve_cargo_repo(&self.state.db, &self.repo_key, &self.state.repo_cache)
+                    .await
+                    .expect("repo");
+            let stored = self
+                .state
+                .storage_for_repo(&repo.storage_location())
+                .expect("storage")
+                .get(&key)
+                .await
+                .expect("stored object");
+            (checksum, stored)
+        }
+
+        async fn teardown(self) {
+            tdh::cleanup(&self.pool, self.repo_id, self.user_id).await;
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A second publish of a version that already has a committed row (it
+    /// passed the unlocked check before that row committed) is refused, and
+    /// the stored object keeps the first publish's bytes.
+    #[tokio::test]
+    async fn refused_duplicate_publish_keeps_the_stored_crate() {
+        let Some(reg) = Registry::setup().await else {
+            return;
+        };
+        const FIRST: &[u8] = b"first-publisher-crate-bytes";
+        const SECOND: &[u8] = b"second-publisher-crate-byte";
+        let first = reg.store("1.0.0", FIRST).await;
+        let second = reg.store("1.0.0", SECOND).await;
+        let (checksum, stored) = reg.committed("1.0.0").await;
+        reg.teardown().await;
+
+        assert_eq!(first, Ok(()));
+        assert_eq!(checksum, sha256(FIRST), "the first publish keeps the row");
+        assert_eq!(
+            &stored[..],
+            FIRST,
+            "the refused publish left the bytes alone"
+        );
+        assert_eq!(second, Err(StatusCode::CONFLICT));
+    }
+
+    /// Two publishes of one version at once. A trigger parks the first right
+    /// after its `artifacts` insert, inside its publishing transaction; the
+    /// second starts only then. The second must wait for the first, see its
+    /// row and answer 409 without writing, so storage holds the bytes the
+    /// committed row describes.
+    #[tokio::test]
+    async fn concurrent_duplicate_publish_keeps_the_winners_crate() {
+        let Some(reg) = Registry::setup().await else {
+            return;
+        };
+        const WINNER: &[u8] = b"parked-winner-crate-bytes";
+        const LOSER: &[u8] = b"racing-loser-crate-bytes!";
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let seq = format!("ak_test_cargo_race_{suffix}");
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SEQUENCE {seq}")))
+            .execute(&reg.pool)
+            .await
+            .expect("create sequence");
+        let fault = tdh::install_artifact_row_fault(
+            &reg.pool,
+            &suffix,
+            &sha256(WINNER),
+            "AFTER",
+            &format!("PERFORM nextval('{seq}'); PERFORM pg_sleep(3);"),
+        )
+        .await;
+
+        let loser = async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let parked: bool =
+                    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT is_called FROM {seq}")))
+                        .fetch_one(&reg.pool)
+                        .await
+                        .expect("read race sequence");
+                if parked {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the first publish never reached its artifacts insert"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            reg.store("1.0.0", LOSER).await
+        };
+        let (winner, loser) = tokio::join!(reg.store("1.0.0", WINNER), loser);
+
+        tdh::drop_test_trigger(&reg.pool, "artifacts", &fault, &fault).await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP SEQUENCE IF EXISTS {seq}"
+        )))
+        .execute(&reg.pool)
+        .await;
+        let (checksum, stored) = reg.committed("1.0.0").await;
+        reg.teardown().await;
+
+        assert_eq!(winner, Ok(()));
+        assert_eq!(checksum, sha256(WINNER));
+        assert_eq!(
+            &stored[..],
+            WINNER,
+            "storage holds the bytes the committed row describes"
+        );
+        assert_eq!(loser, Err(StatusCode::CONFLICT));
+    }
+
+    impl Registry {
+        async fn trash_all(&self) {
+            sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+                .bind(self.repo_id)
+                .execute(&self.pool)
+                .await
+                .expect("trash");
+        }
+
+        /// The trashed row of `version`, if any, and the bytes under its key.
+        async fn trashed(&self, version: &str) -> Option<(String, Option<bytes::Bytes>)> {
+            let row: Option<(String, String)> = sqlx::query_as(
+                "SELECT checksum_sha256, storage_key FROM artifacts \
+             WHERE repository_id = $1 AND version = $2 AND is_deleted = true",
+            )
+            .bind(self.repo_id)
+            .bind(version)
+            .fetch_optional(&self.pool)
+            .await
+            .expect("trashed row");
+            let (checksum, key) = row?;
+            let repo =
+                super::resolve_cargo_repo(&self.state.db, &self.repo_key, &self.state.repo_cache)
+                    .await
+                    .expect("repo");
+            let stored = self
+                .state
+                .storage_for_repo(&repo.storage_location())
+                .expect("storage")
+                .get(&key)
+                .await
+                .ok();
+            Some((checksum, stored))
+        }
+    }
+
+    /// A trashed row that is still at the path when the purge runs (here its
+    /// DELETE fails) keeps its object: the refused or failed publish never
+    /// removes an object a trashed row names.
+    #[tokio::test]
+    async fn trashed_row_whose_purge_fails_keeps_its_object() {
+        let reg = Registry::setup().await.expect("database required");
+        const A: &[u8] = b"trashed-release-crate-bytes-A";
+        assert_eq!(reg.store("1.0.0", A).await, Ok(()));
+        reg.trash_all().await;
+        let name = format!("ak_test_nodelete_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN \
+         IF OLD.repository_id = '{}' THEN RAISE EXCEPTION 'injected delete fault'; END IF; \
+         RETURN OLD; END $f$",
+            reg.repo_id
+        )))
+        .execute(&reg.pool)
+        .await
+        .expect("fault fn");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER {name} BEFORE DELETE ON artifacts FOR EACH ROW EXECUTE FUNCTION {name}()"
+    )))
+        .execute(&reg.pool)
+        .await
+        .expect("fault trigger");
+
+        let second = reg.store("1.0.0", A).await;
+        tdh::drop_test_trigger(&reg.pool, "artifacts", &name, &name).await;
+        let trashed = reg.trashed("1.0.0").await;
+        reg.teardown().await;
+
+        assert!(
+            second.is_err(),
+            "a purge that fails fails the publish: {second:?}"
+        );
+        let (checksum, stored) = trashed.expect("the trashed row survives the failed purge");
+        assert_eq!(checksum, sha256(A));
+        assert_eq!(
+            stored.as_deref(),
+            Some(A),
+            "the trashed release's object must not be deleted"
+        );
+    }
+
+    /// A publish of other bytes over a trashed release is refused and keeps the
+    /// tombstone. The purge decides this itself for a crate file, so it does not
+    /// depend on the cache classifier calling the hosted layout a release.
+    #[tokio::test]
+    async fn trashed_release_swap_is_refused() {
+        let reg = Registry::setup().await.expect("database required");
+        const X: &[u8] = b"trashed-release-bytes-X-0001";
+        const Y: &[u8] = b"attacker-swapped-bytes-Y-002";
+        assert_eq!(reg.store("1.0.0", X).await, Ok(()));
+        reg.trash_all().await;
+        let swap = reg.store("1.0.0", Y).await;
+        let trashed = reg.trashed("1.0.0").await;
+        reg.teardown().await;
+        assert_eq!(swap, Err(StatusCode::CONFLICT));
+        let (checksum, stored) = trashed.expect("the tombstone is kept");
+        assert_eq!(checksum, sha256(X));
+        assert_eq!(
+            stored.as_deref(),
+            Some(X),
+            "the trashed object is untouched"
+        );
+    }
+
+    /// The purge of a trashed release runs under the publish lock, in the
+    /// publishing transaction. Before, a republish of the trashed bytes purged the
+    /// tombstone first and only then waited for the lock; in that window a
+    /// publish of other bytes saw neither a live row nor a tombstone and became
+    /// the release. Here the test holds the lock, so the republish waits on it,
+    /// and the tombstone must still be there while it waits.
+    #[tokio::test]
+    async fn trashed_release_purge_waits_for_the_publish_lock() {
+        let reg = Registry::setup().await.expect("database required");
+        const X: &[u8] = b"trashed-release-bytes-X-0001";
+        assert_eq!(reg.store("1.0.0", X).await, Ok(()));
+        reg.trash_all().await;
+        let repo = super::resolve_cargo_repo(&reg.state.db, &reg.repo_key, &reg.state.repo_cache)
+            .await
+            .expect("repo");
+        let key = super::crate_storage_key(
+            crate::storage::StorageKeyScheme::from_env(),
+            &repo.storage_backend,
+            repo.id,
+            "dupcrate/1.0.0/dupcrate-1.0.0.crate",
+        );
+        let mut holder = reg.pool.begin().await.expect("begin holder");
+        super::super::publish_lock::lock_publish_key(
+            &mut holder,
+            super::CARGO_PUBLISH_LOCK_NAMESPACE,
+            repo.id,
+            &repo.storage_backend,
+            &key,
+        )
+        .await
+        .expect("hold the publish lock");
+        let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *holder)
+            .await
+            .expect("holder pid");
+
+        let revive = reg.store("1.0.0", X);
+        let observe = async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                )
+                .bind(holder_pid)
+                .fetch_one(&reg.pool)
+                .await
+                .expect("blocked backends");
+                if waiting {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the republish never waited for the publish lock"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let tombstone_while_waiting = reg.trashed("1.0.0").await.is_some();
+            holder.rollback().await.expect("release the publish lock");
+            tombstone_while_waiting
+        };
+        let (revived, tombstone_while_waiting) = tokio::join!(revive, observe);
+        let (checksum, served) = reg.committed("1.0.0").await;
+        reg.teardown().await;
+
+        assert!(
+            tombstone_while_waiting,
+            "the tombstone was purged before the publish lock was taken"
+        );
+        assert_eq!(revived, Ok(()), "the trashed bytes come back");
+        assert_eq!(checksum, sha256(X));
+        assert_eq!(&served[..], X);
     }
 }
 

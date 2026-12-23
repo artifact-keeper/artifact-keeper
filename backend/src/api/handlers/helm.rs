@@ -1248,15 +1248,19 @@ async fn upload_chart(
         None => None,
     };
 
+    // The upload holds commit with the rows (GHSA-7jgx-44vm-93pr).
+    for id in std::iter::once(artifact_id).chain(prov_artifact_id) {
+        quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, id)
+            .await
+            .map_err(IntoResponse::into_response)?;
+    }
+
     // Until this returns, a fault has left the repository exactly as it was.
     tx.commit()
         .await
         .map_err(|e| proxy_helpers::internal_error("Database", e))?;
 
-    // Post-commit follow-ups. The quarantine hold reads the artifact row back
-    // through the pool, so it can only run once the rows are visible; metadata
-    // recording is best-effort by contract.
-    quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id).await;
+    // Post-commit follow-ups: metadata recording is best-effort by contract.
 
     // Build metadata JSON including the full Chart.yaml data
     let helm_metadata = serde_json::json!({
@@ -1303,8 +1307,6 @@ async fn upload_chart(
     .await;
 
     if let Some(prov_artifact_id) = prov_artifact_id {
-        quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, prov_artifact_id).await;
-
         proxy_helpers::record_artifact_metadata(
             &state.db,
             prov_artifact_id,

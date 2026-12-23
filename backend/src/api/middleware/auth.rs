@@ -34,7 +34,7 @@ use crate::models::access_scope::AccessScope;
 use crate::models::repository::{is_deleting_key, RepositoryVisibility};
 use crate::models::user::User;
 use crate::services::auth_service::{
-    is_api_token_shape, is_jwt_shape, AuthService, Claims, TimingPad,
+    is_api_token_shape, is_jwt_shape, AuthService, Claims, MintPresenter, TimingPad,
 };
 use crate::services::metrics_service::{
     record_auth_failure, AuthFailureReason, AuthFailureSurface,
@@ -149,6 +149,59 @@ fn record_request_user(auth: Option<&AuthExtension>) {
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadTicketAuth;
 
+/// Marker request extension inserted by [`auth_middleware`] alongside
+/// [`AuthExtension`] when the caller presented a JWT minted by an interactive
+/// sign-in (its `session` claim, see `Claims::session`), as opposed to one
+/// minted by a credential exchange. A separate extension for the same reason
+/// as [`DownloadTicketAuth`]: the `AuthExtension` literals stay unchanged.
+/// Read by [`AuthExtension::require_interactive_session`].
+#[derive(Debug, Clone, Copy)]
+pub struct InteractiveSession;
+
+/// Request extension `repo_visibility_middleware` inserts alongside
+/// [`AuthExtension`]: what a credential exchange needs to know about the
+/// credential that authenticated the request.
+///
+/// Recorded where the credential is validated, so it is right for every
+/// carrier the middleware accepts (`Basic`, `Bearer`, `Token`, `ApiKey`, a
+/// scheme-less value, `X-API-Key`, the session cookie, a URL token). A
+/// credential exchange such as Conan `users/authenticate` reads it instead of
+/// re-reading the request headers, which missed some carriers and let the
+/// exchange extend lifetime (GHSA-r977-7gg9-r3gc).
+///
+/// Not inserted for a download-ticket principal. An exchange that finds none
+/// cannot bound what it mints and must refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentedCredential {
+    /// When the credential stops being valid; `None` when it does not expire
+    /// (a password, or an API token minted without an expiry). A minted JWT
+    /// is capped at it.
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The root family a JWT minted from this credential records as its
+    /// `root_family_id`: the API token's id, or a presented JWT's
+    /// [`Claims::exchange_root`]; `None` for a password. A JWT whose root is
+    /// a revoked API token or a signed-out session is refused, so the minted
+    /// JWT ends with the credential at the root of the exchange chain.
+    pub root_family_id: Option<Uuid>,
+}
+
+impl PresentedCredential {
+    /// A password: it does not expire and roots no family.
+    pub const PASSWORD: Self = Self {
+        expires_at: None,
+        root_family_id: None,
+    };
+
+    /// A validated JWT. `None` (unknown) when `exp` is out of range, so a
+    /// caller that needs it fails closed.
+    fn of_jwt(claims: &Claims) -> Option<Self> {
+        chrono::DateTime::from_timestamp(claims.exp, 0).map(|exp| Self {
+            expires_at: Some(exp),
+            root_family_id: claims.exchange_root(),
+        })
+    }
+}
+
 impl AuthExtension {
     /// Calling token's **millisecond** issued-at, or `None` for non-JWT
     /// principals. See [`AuthExtension::iat_ms`]. Handlers performing a
@@ -157,6 +210,60 @@ impl AuthExtension {
     /// (#1370).
     pub fn caller_iat_ms(&self) -> Option<i64> {
         self.iat_ms
+    }
+
+    /// Why this principal is not an interactive sign-in session, or `None`
+    /// if it is one.
+    ///
+    /// Only a session JWT qualifies: no API token, no service account, no
+    /// non-JWT credential (Basic password, ticket), no JWT carrying a scope
+    /// ceiling (exchanged from an API token, #2430, or device-issued) and no
+    /// repository-restricted JWT. Account-security changes (second factor,
+    /// device approval) accept nothing else, because each of those
+    /// credentials is either a machine credential or one whose reach is
+    /// deliberately narrower than the account's.
+    pub fn interactive_session_refusal(&self) -> Option<&'static str> {
+        if self.is_api_token {
+            Some("api_token")
+        } else if self.is_service_account {
+            Some("service_account")
+        } else if self.iat_ms.is_none() {
+            // Not a JWT: Basic username/password, download ticket and similar.
+            Some("not_a_session")
+        } else if self.scopes.is_some() {
+            // Session JWTs carry no scope ceiling; exchanged ones (#2430) and
+            // device-issued ones do.
+            Some("scoped_credential")
+        } else if !matches!(self.allowed_repo_ids, AccessScope::Admin) {
+            Some("repository_restricted_credential")
+        } else {
+            None
+        }
+    }
+
+    /// 403 unless this principal is an interactive sign-in session, for
+    /// handlers that change the account's own credentials.
+    ///
+    /// Two conditions: the [`Self::interactive_session_refusal`] shape test,
+    /// and `session` (the [`InteractiveSession`] marker the middleware sets
+    /// from the JWT's `session` claim). The marker is what tells a login apart
+    /// from a JWT a credential exchange minted (Conan, OCI `/v2/token`, CI),
+    /// which has the same shape when it carries no scope ceiling.
+    pub fn require_interactive_session(
+        &self,
+        session: bool,
+        action: &str,
+    ) -> std::result::Result<(), AppError> {
+        let refusal = self
+            .interactive_session_refusal()
+            .or((!session).then_some("not_an_interactive_sign_in"));
+        match refusal {
+            None => Ok(()),
+            Some(_) => Err(AppError::Authorization(format!(
+                "{action} requires an interactive sign-in session; \
+                 API tokens and other credentials are not accepted"
+            ))),
+        }
     }
 
     /// Check whether this auth context has a required scope.
@@ -587,9 +694,12 @@ pub async fn require_auth_with_bearer_fallback(
                 .body(axum::body::Body::from("Invalid credentials"))
                 .unwrap()
         })?;
-    // #5484: as on the other format-route password paths, an account with
-    // TOTP enrolled must present an API token, not its password.
-    if let Some(refusal) = format_route_password_refusal(&user) {
+    // #5484: as on the other format-route password paths, an account the
+    // password-only policy refuses must present an API token instead.
+    let refusal = format_route_password_refusal(&auth_service, &user)
+        .await
+        .map_err(|_| service_unavailable_response())?;
+    if let Some(refusal) = refusal {
         tracing::info!(
             target: "security",
             username = %user.username,
@@ -1221,6 +1331,49 @@ fn decode_basic_credentials(encoded: &str) -> Option<(String, String)> {
     Some((user.to_owned(), pass.to_owned()))
 }
 
+/// The [`MintPresenter`] of an API-token mint: the credential that bounds the
+/// token it mints (GHSA-756c-4f93-5cmr).
+///
+/// An interactive login (`scopes: None`, not an API token: a web or CLI
+/// session, or a username and password) is not bounded: the console issues
+/// long-lived tokens on purpose. Otherwise the credential is read from the
+/// request with [`resolve_credential`], the same precedence the auth
+/// middleware used, and handed to
+/// [`AuthService::mint_presenter_for_credential`], which validates it again
+/// (a cache hit for an API token) and derives the bound. A device-grant
+/// session's scoped JWT is unbounded there too. Anything that cannot be
+/// resolved is refused, so a mint never goes ahead unbounded for a bounded
+/// credential.
+///
+/// This is the only caller of [`MintPresenter::interactive_session`]
+/// (`every_request_api_token_mint_passes_its_presenter`).
+pub async fn mint_presenter(
+    auth_service: &AuthService,
+    headers: &HeaderMap,
+    auth: &AuthExtension,
+) -> crate::error::Result<MintPresenter> {
+    if !auth.is_api_token && auth.scopes.is_none() {
+        return Ok(MintPresenter::interactive_session());
+    }
+    let unresolved = || {
+        AppError::Authentication(
+            "The credential presented for this request cannot mint an API token".to_string(),
+        )
+    };
+    let basic_password;
+    let secret = match resolve_credential(headers).1 {
+        ExtractedToken::Bearer(token) | ExtractedToken::ApiKey(token) => token.trim(),
+        ExtractedToken::Basic(encoded) => {
+            basic_password = decode_basic_credentials(encoded).ok_or_else(unresolved)?.1;
+            basic_password.as_str()
+        }
+        ExtractedToken::None | ExtractedToken::Invalid => return Err(unresolved()),
+    };
+    auth_service
+        .mint_presenter_for_credential(secret, auth.user_id)
+        .await
+}
+
 /// Decode the `username:password` carried by a credential that can reach the
 /// LDAP Basic-auth passthrough: an HTTP `Basic` header, or the base64 form
 /// npm/cargo/goproxy sometimes put under `Bearer`.
@@ -1300,6 +1453,147 @@ async fn principal_must_change_password(db: &sqlx::PgPool, user_id: Uuid) -> boo
     .unwrap_or(false)
 }
 
+/// What the optional-auth forced-rotation gate does with a request.
+enum OptionalRotationGate {
+    /// Not gated: serve the request as the principal.
+    Pass,
+    /// Serve it, but as an anonymous caller.
+    Anonymous,
+    /// Answer with this response.
+    Refuse(Response),
+}
+
+/// The forced-rotation gate of `optional_auth_middleware`
+/// (GHSA-fgc8-hm6g-q68p).
+///
+/// - An API token, or a JWT exchanged from one (`scopes` set), passes, as on
+///   the format routes: the token is the way in for an account that must
+///   change its password. (`auth_middleware` still answers such a token with
+///   428 on the management routes it guards; that is unchanged.)
+/// - Exact paths, not [`path_exempt_from_password_change`]'s suffixes: an
+///   artifact path is the caller's to choose, so
+///   `PUT .../artifacts/<x>/password` must not pass as a recovery route.
+///   Open: `/api/v1/auth/logout` and `/api/v1/system/quota` (the web UI's
+///   quota banner). `/api/v1/system/config`, which the UI reads before it can
+///   render the password-change screen, is served, but to a flagged caller
+///   as to an anonymous one, so a flagged administrator does not get the
+///   unredacted view.
+/// - `live_must_change` is the flag the JWT validation already read; any
+///   other principal (a verified Basic password) reads it here. A failed
+///   read is a retryable 503, as on the format routes, never an open gate.
+async fn optional_rotation_gate(
+    db: &sqlx::PgPool,
+    ext: &AuthExtension,
+    live_must_change: Option<bool>,
+    path: &str,
+) -> OptionalRotationGate {
+    if ext.is_api_token || ext.scopes.is_some() {
+        return OptionalRotationGate::Pass;
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if path == "/api/v1/auth/logout" || path == "/api/v1/system/quota" {
+        return OptionalRotationGate::Pass;
+    }
+    let flagged = match live_must_change {
+        Some(flag) => flag,
+        None => match must_change_password_now(db, ext.user_id).await {
+            Ok(flag) => flag,
+            Err(e) => {
+                tracing::error!(error = %e, "must_change_password lookup failed; refusing");
+                return OptionalRotationGate::Refuse(service_unavailable_response());
+            }
+        },
+    };
+    if !flagged {
+        OptionalRotationGate::Pass
+    } else if path == "/api/v1/system/config" {
+        OptionalRotationGate::Anonymous
+    } else {
+        OptionalRotationGate::Refuse(must_change_password_response())
+    }
+}
+
+/// Whether `ext` came from a session JWT: a token this server signed for an
+/// interactive login, a refresh, a password exchange (`/v2/token` with a
+/// password, Conan `users/authenticate` with a password) or a CI login, as
+/// opposed to an API token or a JWT exchanged from one (which carries the
+/// token's `scopes`, #2430) or a verified password (no `iat_ms`).
+///
+/// Any user JWT that is not token-derived counts, whatever minted it. This is
+/// not GHSA-6fww's `Claims::session`, which marks only an interactive sign-in.
+/// A device-flow JWT carries the approved scopes, so it counts as
+/// non-session here, like an API token.
+fn is_session_jwt(ext: &AuthExtension) -> bool {
+    ext.iat_ms.is_some() && !ext.is_api_token && ext.scopes.is_none()
+}
+
+/// The live `must_change_password` flag of `user_id`, failing closed: unlike
+/// [`principal_must_change_password`], a query error is an error, so the
+/// format routes answer a retryable 503 instead of admitting a session the
+/// flag may refuse. A missing or inactive row is `false`; the token checks
+/// already refuse it.
+pub(crate) async fn must_change_password_now(
+    db: &sqlx::PgPool,
+    user_id: Uuid,
+) -> std::result::Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT must_change_password FROM users WHERE id = $1 AND is_active = true",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or(false))
+}
+
+/// GHSA-fgc8-hm6g-q68p: on the format and registry routes, refuse a session
+/// JWT whose account must change its password.
+///
+/// `POST /api/v1/auth/login` answers a password that must change (expired
+/// under `password_expiry_days`, or flagged by an administrator) with a
+/// session, so the web UI can run the change. The management API answers that
+/// session's requests with 428, but a package client cannot change a
+/// password, and the format routes used to accept the session as it was. API
+/// tokens, and JWTs exchanged from them, stay the way in for such an account,
+/// as for a password ([`format_route_password_refusal`]).
+///
+/// `live_must_change` is the flag the JWT validation already read
+/// ([`try_resolve_auth_outcome_live`]); the row is read again only when it
+/// is missing.
+async fn refuse_session_that_must_change(
+    auth_service: &AuthService,
+    outcome: AuthOutcome,
+    live_must_change: Option<bool>,
+) -> AuthOutcome {
+    let AuthOutcome::Resolved(ext) = &outcome else {
+        return outcome;
+    };
+    if !is_session_jwt(ext) {
+        return outcome;
+    }
+    let flagged = match live_must_change {
+        Some(flag) => Ok(flag),
+        None => must_change_password_now(auth_service.db(), ext.user_id).await,
+    };
+    match flagged {
+        Ok(false) => outcome,
+        Ok(true) => {
+            tracing::info!(
+                target: "security",
+                username = %ext.username,
+                reason = crate::services::auth_service::PasswordOnlyRefusal::PasswordChangeRequired
+                    .as_str(),
+                "session refused on a format route; the account must change its password"
+            );
+            record_auth_failure(AuthFailureSurface::Api, AuthFailureReason::Scope);
+            AuthOutcome::InvalidCredential
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "must_change_password lookup failed; refusing");
+            AuthOutcome::Overloaded
+        }
+    }
+}
+
 /// Authentication middleware function - requires valid token
 ///
 /// Supports multiple authentication schemes:
@@ -1325,6 +1619,10 @@ pub async fn auth_middleware(
     // 401 message stays informative when only a ?ticket= was supplied.
     let had_header_credentials = !matches!(extracted, ExtractedToken::None);
 
+    // Set from the JWT's `session` claim on the Bearer path only; every other
+    // credential is not an interactive sign-in (GHSA-6fww-xrgr-9gpp).
+    let mut interactive_session = false;
+
     // The resolved principal. The JWT `iat` used by credential-change
     // invalidation (TOTP, password) to exempt the calling session's own token
     // now travels as `AuthExtension::iat_ms`, stamped at the single
@@ -1341,7 +1639,10 @@ pub async fn auth_middleware(
         // PR #1190 was supposed to close.
         ExtractedToken::Bearer(token) => {
             match auth_service.validate_access_token_async(token).await {
-                Ok(claims) => Ok(AuthExtension::from(claims)),
+                Ok(claims) => {
+                    interactive_session = claims.session;
+                    Ok(AuthExtension::from(claims))
+                }
                 // The JWT's signature already verified (the DB is only reached
                 // after `decode_token`), so a DB failure in the live-user /
                 // credential-watermark lookup is infrastructure, not a bad
@@ -1394,6 +1695,8 @@ pub async fn auth_middleware(
                     false,
                     &mut failure,
                     &mut refused,
+                    &mut None,
+                    &mut None,
                 )
                 .await;
                 // This surface answers the request and never runs the LDAP
@@ -1475,6 +1778,9 @@ pub async fn auth_middleware(
             record_request_user(Some(&ext));
             request.extensions_mut().insert(Some(ext.clone()));
             request.extensions_mut().insert(ext);
+            if interactive_session {
+                request.extensions_mut().insert(InteractiveSession);
+            }
             return next.run(request).await;
         }
         Err(msg) => msg,
@@ -1594,12 +1900,27 @@ async fn validate_api_token_with_scopes(
     auth_service: &AuthService,
     token: &str,
 ) -> Result<AuthExtension, TokenAuthError> {
+    validate_api_token_with_credential(auth_service, token)
+        .await
+        .map(|(ext, _)| ext)
+}
+
+/// [`validate_api_token_with_scopes`] that also returns the token's
+/// [`PresentedCredential`] (its expiry, and its id as the root family).
+async fn validate_api_token_with_credential(
+    auth_service: &AuthService,
+    token: &str,
+) -> Result<(AuthExtension, PresentedCredential), TokenAuthError> {
     let validation = auth_service
         .validate_api_token(token)
         .await
         .map_err(classify_token_validation_err)?;
+    let presented = PresentedCredential {
+        expires_at: validation.expires_at,
+        root_family_id: Some(validation.token_id),
+    };
 
-    Ok(AuthExtension {
+    let ext = AuthExtension {
         user_id: validation.user.id,
         username: validation.user.username,
         email: validation.user.email,
@@ -1614,7 +1935,8 @@ async fn validate_api_token_with_scopes(
     // An admin-owned token only wields admin when its scope ceiling grants
     // the `admin` scope (or `*`); a narrow-scoped token is demoted to a
     // non-admin principal here (GHSA-vvc3).
-    .with_scope_gated_admin())
+    .with_scope_gated_admin();
+    Ok((ext, presented))
 }
 
 /// Outcome of resolving an authentication credential.
@@ -1703,18 +2025,37 @@ pub(crate) async fn try_resolve_auth_outcome(
     extracted: ExtractedToken<'_>,
     allow_basic_api_token: bool,
 ) -> AuthOutcome {
+    try_resolve_auth_outcome_live(auth_service, extracted, allow_basic_api_token)
+        .await
+        .0
+}
+
+/// [`try_resolve_auth_outcome`], also returning the account's live
+/// `must_change_password` when the credential was a JWT: the flag comes from
+/// the row the JWT validation already read ([`LiveUserAuthz`]), so the
+/// forced-rotation gate needs no second read. `None` for every other
+/// credential.
+///
+/// [`LiveUserAuthz`]: crate::services::auth_service::LiveUserAuthz
+async fn try_resolve_auth_outcome_live(
+    auth_service: &AuthService,
+    extracted: ExtractedToken<'_>,
+    allow_basic_api_token: bool,
+) -> (AuthOutcome, Option<bool>) {
     let mut refused = None;
-    let outcome = try_resolve_auth_outcome_deferring_audit(
+    let mut live_must_change = None;
+    let outcome = resolve_counting_failures(
         auth_service,
         extracted,
         allow_basic_api_token,
         &mut refused,
+        &mut live_must_change,
     )
     .await;
     // The caller answers with this outcome and no LDAP passthrough follows:
     // a refused Basic password is audited here (#5653).
     record_basic_refusal(auth_service, refused, None).await;
-    outcome
+    (outcome, live_must_change)
 }
 
 /// [`try_resolve_auth_outcome`] that leaves the `LOGIN_FAILED` row of a
@@ -1731,6 +2072,25 @@ pub(crate) async fn try_resolve_auth_outcome_deferring_audit(
     allow_basic_api_token: bool,
     refused: &mut Option<BasicRefusal>,
 ) -> AuthOutcome {
+    resolve_counting_failures(
+        auth_service,
+        extracted,
+        allow_basic_api_token,
+        refused,
+        &mut None,
+    )
+    .await
+}
+
+/// [`resolve_auth_outcome`], counting an `InvalidCredential` in
+/// `ak_auth_failures_total`.
+async fn resolve_counting_failures(
+    auth_service: &AuthService,
+    extracted: ExtractedToken<'_>,
+    allow_basic_api_token: bool,
+    refused: &mut Option<BasicRefusal>,
+    live_must_change: &mut Option<bool>,
+) -> AuthOutcome {
     let mut failure = None;
     let outcome = resolve_auth_outcome(
         auth_service,
@@ -1738,6 +2098,8 @@ pub(crate) async fn try_resolve_auth_outcome_deferring_audit(
         allow_basic_api_token,
         &mut failure,
         refused,
+        &mut None,
+        live_must_change,
     )
     .await;
     if matches!(outcome, AuthOutcome::InvalidCredential) {
@@ -1763,6 +2125,12 @@ pub(crate) async fn try_resolve_auth_outcome_deferring_audit(
 /// `LDAP_BASIC_AUTH_PASSTHROUGH=true`, rate-limited through the shared
 /// `/v2/token` limiter, and cached per credential (see
 /// `services::ldap_basic_auth`).
+///
+/// On the format surfaces it also refuses a session JWT whose account must
+/// change its password ([`refuse_session_that_must_change`],
+/// GHSA-fgc8-hm6g-q68p). Every format-route middleware resolves through here;
+/// the guest-access guard does not, so a flagged user's web session still
+/// reaches the management API's 428 and its password-change route.
 #[tracing::instrument(name = "authenticate", level = "info", skip_all)]
 pub(crate) async fn try_resolve_auth_outcome_with_passthrough(
     auth_service: &AuthService,
@@ -1771,21 +2139,89 @@ pub(crate) async fn try_resolve_auth_outcome_with_passthrough(
     path: &str,
     method: &str,
 ) -> AuthOutcome {
+    try_resolve_auth_outcome_with_credential(
+        auth_service,
+        extracted,
+        allow_basic_api_token,
+        path,
+        method,
+    )
+    .await
+    .0
+}
+
+/// [`try_resolve_auth_outcome_with_passthrough`] that also returns the
+/// [`PresentedCredential`] of the credential it resolved: `Some` only
+/// with [`AuthOutcome::Resolved`], and then only when its expiry is known.
+/// `repo_visibility_middleware` records it for credential exchanges.
+///
+/// The session check of GHSA-fgc8-hm6g-q68p runs here, so it covers
+/// `repo_visibility_middleware` too, which resolves through this function.
+#[tracing::instrument(name = "authenticate", level = "info", skip_all)]
+pub(crate) async fn try_resolve_auth_outcome_with_credential(
+    auth_service: &AuthService,
+    extracted: ExtractedToken<'_>,
+    allow_basic_api_token: bool,
+    path: &str,
+    method: &str,
+) -> (AuthOutcome, Option<PresentedCredential>) {
+    let mut live_must_change = None;
+    let (outcome, presented) = resolve_with_passthrough(
+        auth_service,
+        extracted,
+        allow_basic_api_token,
+        path,
+        method,
+        &mut live_must_change,
+    )
+    .await;
+    if allow_basic_api_token {
+        let outcome =
+            refuse_session_that_must_change(auth_service, outcome, live_must_change).await;
+        let presented = presented.filter(|_| matches!(outcome, AuthOutcome::Resolved(_)));
+        (outcome, presented)
+    } else {
+        (outcome, presented)
+    }
+}
+
+/// [`try_resolve_auth_outcome_with_credential`] without the session check.
+async fn resolve_with_passthrough(
+    auth_service: &AuthService,
+    extracted: ExtractedToken<'_>,
+    allow_basic_api_token: bool,
+    path: &str,
+    method: &str,
+    live_must_change: &mut Option<bool>,
+) -> (AuthOutcome, Option<PresentedCredential>) {
     let mut failure = None;
     let mut refused = None;
+    let mut presented = None;
     let outcome = resolve_auth_outcome(
         auth_service,
         extracted,
         allow_basic_api_token,
         &mut failure,
         &mut refused,
+        &mut presented,
+        live_must_change,
     )
     .await;
 
     // Whether the passthrough refused the credential and wrote its own
     // `provider: ldap` LOGIN_FAILED row, which then stands for this request.
     let mut passthrough_audited = false;
-    if matches!(outcome, AuthOutcome::InvalidCredential) && allow_basic_api_token {
+    // A correct local password the policy refused is not a directory
+    // credential, so it is not handed on. The passthrough never binds a local
+    // account (`authenticate_uncached` refuses it first), but it would still
+    // take a token from the shared login budget, could answer 429 in place of
+    // this refusal, and would replace this refusal's audit row with an LDAP
+    // `not_directory_account` one (GHSA-jfxh-j4rh-4crg review).
+    let password_verified = refused.as_ref().is_some_and(|r| r.password_verified);
+    if matches!(outcome, AuthOutcome::InvalidCredential)
+        && allow_basic_api_token
+        && !password_verified
+    {
         // `resolve_auth_outcome` already tried the same decoded pair as
         // bcrypt (and the Bearer form as a JWT/API token), so this only
         // reaches the directory after every cheaper form has failed.
@@ -1817,7 +2253,10 @@ pub(crate) async fn try_resolve_auth_outcome_with_passthrough(
                         record_auth_failure(surface, reason);
                     }
                     record_basic_refusal(auth_service, ldap_refused, None).await;
-                    return outcome;
+                    // A directory password does not expire.
+                    let presented = matches!(outcome, AuthOutcome::Resolved(_))
+                        .then_some(PresentedCredential::PASSWORD);
+                    return (outcome, presented);
                 }
                 crate::services::ldap_basic_auth::Outcome::RateLimited(retry_after) => {
                     // The directory was never asked, so nothing else records
@@ -1828,10 +2267,10 @@ pub(crate) async fn try_resolve_auth_outcome_with_passthrough(
                         Some("ldap_passthrough_rate_limited"),
                     )
                     .await;
-                    return AuthOutcome::RateLimited(retry_after);
+                    return (AuthOutcome::RateLimited(retry_after), None);
                 }
                 crate::services::ldap_basic_auth::Outcome::Unavailable => {
-                    return AuthOutcome::Overloaded;
+                    return (AuthOutcome::Overloaded, None);
                 }
                 crate::services::ldap_basic_auth::Outcome::Invalid => {
                     // An enabled passthrough audits every refusal of a
@@ -1854,31 +2293,39 @@ pub(crate) async fn try_resolve_auth_outcome_with_passthrough(
     if !passthrough_audited {
         record_basic_refusal(auth_service, refused, None).await;
     }
-    outcome
+    let presented = presented.filter(|_| matches!(outcome, AuthOutcome::Resolved(_)));
+    (outcome, presented)
 }
 
 /// [`try_resolve_auth_outcome`]'s decision tree. Sets `failure` to the
-/// `ak_auth_failures_total` labels before answering `InvalidCredential`.
+/// `ak_auth_failures_total` labels before answering `InvalidCredential`, and
+/// `presented` to the resolved credential's [`PresentedCredential`] before
+/// answering `Resolved` (left `None` when its expiry is unknown).
 async fn resolve_auth_outcome(
     auth_service: &AuthService,
     extracted: ExtractedToken<'_>,
     allow_basic_api_token: bool,
     failure: &mut Option<AuthFailureLabels>,
     refused: &mut Option<BasicRefusal>,
+    presented: &mut Option<PresentedCredential>,
+    live_must_change: &mut Option<bool>,
 ) -> AuthOutcome {
     match extracted {
         ExtractedToken::Bearer(token) => {
             // See `auth_middleware` for why this is the async variant. Same
             // rationale: optional-auth routes still need to reject pre-change
             // tokens across replicas (#1173).
-            let jwt_err = match auth_service.validate_access_token_async(token).await {
-                Ok(claims) => return AuthOutcome::Resolved(AuthExtension::from(claims)),
+            let jwt_err = match auth_service.validate_access_token_live(token).await {
+                Ok((claims, live)) => {
+                    *live_must_change = Some(live.must_change_password);
+                    return resolved_jwt(claims, presented);
+                }
                 // Signature verified, DB lookup failed: retryable 503 (#4750).
                 Err(ref e) if e.is_db_unavailable() => return AuthOutcome::Overloaded,
                 Err(e) => e,
             };
-            match validate_api_token_with_scopes(auth_service, token).await {
-                Ok(ext) => return AuthOutcome::Resolved(ext),
+            match validate_api_token_with_credential(auth_service, token).await {
+                Ok(resolved) => return resolved_api_token(resolved, presented),
                 // A transient bcrypt-capacity shed must surface as 503, not
                 // 401. See `AuthOutcome::Overloaded`.
                 Err(TokenAuthError::Overloaded) => return AuthOutcome::Overloaded,
@@ -1902,6 +2349,8 @@ async fn resolve_auth_outcome(
                     allow_basic_api_token,
                     &mut pair_failure,
                     refused,
+                    presented,
+                    live_must_change,
                 )
                 .await
                 {
@@ -1912,8 +2361,8 @@ async fn resolve_auth_outcome(
             AuthOutcome::InvalidCredential
         }
         ExtractedToken::ApiKey(token) => {
-            match validate_api_token_with_scopes(auth_service, token).await {
-                Ok(ext) => AuthOutcome::Resolved(ext),
+            match validate_api_token_with_credential(auth_service, token).await {
+                Ok(resolved) => resolved_api_token(resolved, presented),
                 // See `AuthOutcome::Overloaded`: saturated bcrypt cap is a
                 // retryable 503, never a 401.
                 Err(TokenAuthError::Overloaded) => AuthOutcome::Overloaded,
@@ -1935,6 +2384,8 @@ async fn resolve_auth_outcome(
                 allow_basic_api_token,
                 failure,
                 refused,
+                presented,
+                live_must_change,
             )
             .await
         }
@@ -1944,6 +2395,23 @@ async fn resolve_auth_outcome(
             AuthOutcome::InvalidCredential
         }
     }
+}
+
+/// [`AuthOutcome::Resolved`] for a validated JWT, recording its `exp` and
+/// exchange root as the [`PresentedCredential`].
+fn resolved_jwt(claims: Claims, presented: &mut Option<PresentedCredential>) -> AuthOutcome {
+    *presented = PresentedCredential::of_jwt(&claims);
+    AuthOutcome::Resolved(AuthExtension::from(claims))
+}
+
+/// [`AuthOutcome::Resolved`] for a validated API token, recording its
+/// `expires_at` and id as the [`PresentedCredential`].
+fn resolved_api_token(
+    (ext, token_credential): (AuthExtension, PresentedCredential),
+    presented: &mut Option<PresentedCredential>,
+) -> AuthOutcome {
+    *presented = Some(token_credential);
+    AuthOutcome::Resolved(ext)
 }
 
 // ---------------------------------------------------------------------------
@@ -1987,6 +2455,7 @@ async fn resolve_auth_outcome(
 ///
 /// Sets `failure` to the `ak_auth_failures_total` labels before answering
 /// [`AuthOutcome::InvalidCredential`].
+#[allow(clippy::too_many_arguments)]
 async fn resolve_basic_pair(
     auth_service: &AuthService,
     username: &str,
@@ -1994,10 +2463,15 @@ async fn resolve_basic_pair(
     allow_basic_api_token: bool,
     failure: &mut Option<AuthFailureLabels>,
     refused: &mut Option<BasicRefusal>,
+    presented: &mut Option<PresentedCredential>,
+    live_must_change: &mut Option<bool>,
 ) -> AuthOutcome {
     if is_jwt_shape(password) {
-        return match auth_service.validate_access_token_async(password).await {
-            Ok(claims) => AuthOutcome::Resolved(AuthExtension::from(claims)),
+        return match auth_service.validate_access_token_live(password).await {
+            Ok((claims, live)) => {
+                *live_must_change = Some(live.must_change_password);
+                resolved_jwt(claims, presented)
+            }
             // Signature verified, DB lookup failed: retryable 503 (#4750).
             Err(ref e) if e.is_db_unavailable() => AuthOutcome::Overloaded,
             Err(e) => {
@@ -2023,8 +2497,8 @@ async fn resolve_basic_pair(
             *failure = Some((AuthFailureSurface::Basic, AuthFailureReason::InvalidToken));
             return AuthOutcome::InvalidCredential;
         }
-        return match validate_api_token_with_scopes(auth_service, password).await {
-            Ok(ext) => AuthOutcome::Resolved(ext),
+        return match validate_api_token_with_credential(auth_service, password).await {
+            Ok(resolved) => resolved_api_token(resolved, presented),
             // A live token's first (uncached) verify runs bcrypt under the
             // process-wide cap; a shed there is a retryable 503, not a 401.
             Err(TokenAuthError::Overloaded) => AuthOutcome::Overloaded,
@@ -2039,7 +2513,14 @@ async fn resolve_basic_pair(
         // #5484: a verified password is admitted only when it is all this
         // surface may ask of the account.
         BasicPasswordOutcome::Verified(user) => {
-            password_outcome(auth_service, *user, allow_basic_api_token, failure, refused).await
+            let outcome =
+                password_outcome(auth_service, *user, allow_basic_api_token, failure, refused)
+                    .await;
+            // A password does not expire.
+            if matches!(outcome, AuthOutcome::Resolved(_)) {
+                *presented = Some(PresentedCredential::PASSWORD);
+            }
+            outcome
         }
         BasicPasswordOutcome::RateLimited(retry_after) => AuthOutcome::RateLimited(retry_after),
         BasicPasswordOutcome::Overloaded => AuthOutcome::Overloaded,
@@ -2053,6 +2534,7 @@ async fn resolve_basic_pair(
             *refused = Some(BasicRefusal {
                 username: username.to_string(),
                 reason: audit_reason,
+                password_verified: false,
             });
             AuthOutcome::InvalidCredential
         }
@@ -2151,6 +2633,19 @@ pub(crate) async fn verify_basic_password(
 pub(crate) struct BasicRefusal {
     username: String,
     reason: &'static str,
+    /// The password was correct and a policy refused it (#5484), as opposed
+    /// to a wrong or unverifiable password.
+    password_verified: bool,
+}
+
+impl BasicRefusal {
+    /// A correct password refused only because the account must change it.
+    pub(crate) fn is_password_change_required(&self) -> bool {
+        self.password_verified
+            && self.reason
+                == crate::services::auth_service::PasswordOnlyRefusal::PasswordChangeRequired
+                    .as_str()
+    }
 }
 
 /// How long one `(username, source IP)` pair's failed Basic logins are folded
@@ -2262,10 +2757,11 @@ pub(crate) async fn record_basic_refusal(
 /// * Management API (`allow_basic_api_token = false`): every policy
 ///   `POST /api/v1/auth/login` applies after the password
 ///   ([`AuthService::password_only_refusal`]).
-/// * Format and registry routes (`true`): an account with TOTP enrolled is
-///   refused, as `/v2/token` already refuses it, since a package client
-///   cannot answer a TOTP challenge. The user-and-API-token form is the way
-///   in for such an account.
+/// * Format and registry routes (`true`): the same policies, plus an account
+///   that must change its password ([`format_route_password_refusal`]),
+///   since a package client can neither answer a TOTP challenge, nor go to
+///   SSO, nor change a password. The user-and-API-token form is the way in
+///   for such an account.
 ///
 /// A refused account gets the same 401 as a wrong password.
 pub(crate) async fn password_outcome(
@@ -2276,7 +2772,7 @@ pub(crate) async fn password_outcome(
     refused: &mut Option<BasicRefusal>,
 ) -> AuthOutcome {
     let refusal = if allow_basic_api_token {
-        Ok(format_route_password_refusal(&user))
+        format_route_password_refusal(auth_service, &user).await
     } else {
         auth_service.password_only_refusal(&user).await
     };
@@ -2295,6 +2791,7 @@ pub(crate) async fn password_outcome(
             *refused = Some(BasicRefusal {
                 username: user.username.clone(),
                 reason: refusal.as_str(),
+                password_verified: true,
             });
             AuthOutcome::InvalidCredential
         }
@@ -2307,13 +2804,24 @@ pub(crate) async fn password_outcome(
     }
 }
 
-/// The #5484 policy for a password on the format and registry routes: an
-/// account with TOTP enrolled must use an API token instead.
-pub(crate) fn format_route_password_refusal(
+/// The #5484 policy for a password on the format and registry routes.
+///
+/// Everything `POST /api/v1/auth/login` would refuse a password alone for
+/// ([`AuthService::password_only_refusal`]: TOTP enrolled, a TOTP policy that
+/// requires the account to enrol, local login disabled because SSO is
+/// configured), plus an account that must change its password, which the
+/// management API answers with 428 and a package client cannot act on. Such
+/// an account uses an API token as its password on these routes.
+pub(crate) async fn format_route_password_refusal(
+    auth_service: &AuthService,
     user: &User,
-) -> Option<crate::services::auth_service::PasswordOnlyRefusal> {
-    user.totp_enabled
-        .then_some(crate::services::auth_service::PasswordOnlyRefusal::SecondFactorRequired)
+) -> crate::error::Result<Option<crate::services::auth_service::PasswordOnlyRefusal>> {
+    if let Some(refusal) = auth_service.password_only_refusal(user).await? {
+        return Ok(Some(refusal));
+    }
+    Ok(user
+        .must_change_password
+        .then_some(crate::services::auth_service::PasswordOnlyRefusal::PasswordChangeRequired))
 }
 
 /// Extract the value of a `ticket` query parameter from a URI's query string.
@@ -2572,7 +3080,8 @@ pub async fn optional_auth_middleware(
     // /api/v1 optional-auth route: an API token is NOT accepted as the Basic
     // password (`allow_basic_api_token=false`) — the /api/v1 Basic-auth boundary
     // (#2806). Bearer/X-Api-Key token auth and bcrypt/JWT Basic auth still work.
-    let outcome = try_resolve_auth_outcome(&auth_service, extracted, false).await;
+    let (outcome, live_must_change) =
+        try_resolve_auth_outcome_live(&auth_service, extracted, false).await;
     // A transient bcrypt-capacity shed surfaces here as `Overloaded`. Return a
     // retryable 503 immediately rather than silently dropping to anonymous and
     // letting a downstream `require_auth_basic*` turn it into a misleading 401
@@ -2618,6 +3127,25 @@ pub async fn optional_auth_middleware(
     // package clients keep the full challenge set.
     if credential_invalid && auth_ext.is_none() {
         return unauthorized_response_for(request.headers());
+    }
+
+    // GHSA-fgc8-hm6g-q68p: a forced-rotation gate like `auth_middleware`'s.
+    // These routes include the REST artifact upload and repository create,
+    // update and delete, so a session or a Basic password of an account that
+    // must change its password gets 428 here too. See
+    // `optional_rotation_gate` for what passes. A ticket is not gated: it was
+    // minted for one read of one path.
+    if let Some(ext) = auth_ext.as_ref().filter(|_| !authed_via_ticket) {
+        let gate_path = request
+            .extensions()
+            .get::<OriginalUri>()
+            .map(|o| o.0.path().to_string())
+            .unwrap_or_else(|| request.uri().path().to_string());
+        match optional_rotation_gate(auth_service.db(), ext, live_must_change, &gate_path).await {
+            OptionalRotationGate::Pass => {}
+            OptionalRotationGate::Anonymous => auth_ext = None,
+            OptionalRotationGate::Refuse(response) => return response,
+        }
     }
 
     record_request_user(auth_ext.as_ref());
@@ -3539,7 +4067,7 @@ fn challenge_unauthorized_response(challenge_basic: bool) -> Response {
 ///
 /// `pub(super)` so the sibling `guest_access_guard` can return the same 503 for
 /// an `AuthOutcome::Overloaded` shed instead of collapsing it into a 401.
-pub(super) fn service_unavailable_response() -> Response {
+pub(crate) fn service_unavailable_response() -> Response {
     Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
         .header(axum::http::header::RETRY_AFTER, "1")
@@ -4139,7 +4667,9 @@ pub async fn repo_visibility_middleware(
     let extracted = extract_visibility_token(&request);
     // Format/registry endpoint: preserve pip-netrc / Artifactory-style
     // `username:<api_token>` Basic auth (`allow_basic_api_token=true`, #2786).
-    let outcome = try_resolve_auth_outcome_with_passthrough(
+    // The credential's expiry and family ride along for credential exchanges
+    // (`PresentedCredential`, GHSA-r977-7gg9-r3gc).
+    let (outcome, presented) = try_resolve_auth_outcome_with_credential(
         &vis_state.auth_service,
         extracted,
         true,
@@ -4202,6 +4732,10 @@ pub async fn repo_visibility_middleware(
     request.extensions_mut().insert(auth_ext.clone());
     if authed_via_ticket {
         request.extensions_mut().insert(DownloadTicketAuth);
+    } else if let (Some(_), Some(presented)) = (auth_ext.as_ref(), presented) {
+        // Only for the header credential that produced `auth_ext`: a ticket
+        // principal gets none, so an exchange refuses it.
+        request.extensions_mut().insert(presented);
     }
 
     // #508: Write operations (PUT, POST, PATCH, DELETE) always require
@@ -5105,8 +5639,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
 
         let effective = claims.effective_iat_ms();
@@ -5208,10 +5744,12 @@ mod tests {
         assert!(failure.is_none());
     }
 
-    /// #5484: on the format routes the gate needs no lookup. A TOTP account's
-    /// password is refused and labelled; any other password is admitted.
+    /// #5484: on the format routes a TOTP account's password is refused and
+    /// labelled without a lookup. Any other password is held to the same
+    /// policy lookups as the management API, so when the database cannot
+    /// answer it is a retryable 503 (`Overloaded`), not admitted.
     #[tokio::test]
-    async fn password_outcome_on_format_routes_needs_no_lookup_5484() {
+    async fn password_outcome_on_format_routes_applies_the_full_policy_5484() {
         let svc = make_test_auth_service();
         let mut failure = None;
         let mut refused = None;
@@ -5236,7 +5774,7 @@ mod tests {
         assert_eq!(refused.username, "pw-5484");
         assert_eq!(refused.reason, "second_factor_required");
         let mut failure = None;
-        let admitted = password_outcome(
+        let unchecked = password_outcome(
             &svc,
             password_only_test_user(false),
             true,
@@ -5244,7 +5782,10 @@ mod tests {
             &mut None,
         )
         .await;
-        assert!(matches!(admitted, AuthOutcome::Resolved(_)), "{admitted:?}");
+        assert!(
+            matches!(unchecked, AuthOutcome::Overloaded),
+            "{unchecked:?}"
+        );
         assert!(failure.is_none());
     }
 
@@ -5258,6 +5799,10 @@ mod tests {
         assert_eq!(
             PasswordOnlyRefusal::SsoRequired.as_str(),
             "local_login_disabled_sso"
+        );
+        assert_eq!(
+            PasswordOnlyRefusal::PasswordChangeRequired.as_str(),
+            "password_change_required"
         );
     }
 
@@ -5276,8 +5821,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
 
         let ext = AuthExtension::from(claims);
@@ -5328,8 +5875,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes,
+            session: false,
         }
     }
 
@@ -5696,8 +6245,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: Some(vec!["read:artifacts".to_string()]),
+            session: false,
         };
         let ext = AuthExtension::from(claims);
         // is_api_token stays false (this is a JWT session), but the ceiling
@@ -8873,8 +9424,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(
             &Header::default(),
@@ -10435,8 +10988,10 @@ mod tests {
                 token_type: "access".to_string(),
                 jti: None,
                 family_id: None,
+                root_family_id: None,
                 scan_pull_repo: None,
                 scopes: None,
+                session: false,
             };
             expired_claims.iat_ms = Some(expired_claims.iat * 1000);
             let expired_jwt = encode(
@@ -12127,8 +12682,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(
             &Header::default(),
@@ -15972,13 +16529,13 @@ mod tests {
         /// break-glass (#443) is kept, exactly as at `/auth/login`.
         #[tokio::test]
         async fn basic_password_honours_the_sso_only_local_login_policy() {
-            let Some(pool) = tdh::try_pool().await else {
+            // The enabled provider lives in a database of its own: on the
+            // shared one it would turn every other test's local password away
+            // while this test runs.
+            let Some(db) = crate::testing::try_isolated_pool().await else {
                 return;
             };
-            let _guard = tdh::sso_provider_serial_lock().await;
-            // Nor on a TOTP or token-expiry policy another test set.
-            let _totp = tdh::totp_policy_serial_lock().await;
-            let _token = tdh::token_policy_serial_lock().await;
+            let pool = db.pool.clone();
             let state = state(&pool, |_| {});
             let provider = format!("ph-5484-ldap-{}", Uuid::new_v4().simple());
             sqlx::query(
@@ -16122,6 +16679,1179 @@ mod tests {
             );
             assert_eq!(allowed.ok(), Some(plain));
         }
+
+        // -------------------------------------------------------------------
+        // GHSA-jfxh-j4rh-4crg, GHSA-fgc8-hm6g-q68p: on the format and
+        // registry routes a password is held to everything
+        // `POST /api/v1/auth/login` holds it to, and refused when the account
+        // must change it. Each case runs on a database of its own
+        // (`try_isolated_pool`), so an enabled SSO provider or a flagged
+        // account is seen by no other test, and the TOTP enrolment policy is
+        // set on the test's own `Config` (`totp_policy` overrides the stored
+        // setting), so no shared row is touched at all.
+        // -------------------------------------------------------------------
+
+        /// The account condition a case sets up.
+        #[derive(Clone, Copy, Debug)]
+        enum Policy {
+            /// TOTP policy `required_for_admins`, an admin not yet enrolled.
+            EnrolmentRequired,
+            /// An SSO provider enabled, a local non-admin account.
+            SsoOnly,
+            /// An administrator forced a password change.
+            PasswordChangeForced,
+            /// `password_expiry_days = 90`, password last changed 400 days ago.
+            PasswordExpired,
+        }
+
+        /// One account under one policy, on its own database, with a public
+        /// Conan repository and a private Maven repository it may write to.
+        struct PolicyRig {
+            _db: crate::testing::IsolatedDb,
+            pool: PgPool,
+            state: crate::api::SharedState,
+            user: Uuid,
+            name: String,
+            conan_key: String,
+            maven_key: String,
+            dirs: Vec<std::path::PathBuf>,
+        }
+
+        impl PolicyRig {
+            async fn new(policy: Policy) -> Option<Self> {
+                let db = crate::testing::try_isolated_pool().await?;
+                let pool = db.pool.clone();
+                let state = state(&pool, |c| match policy {
+                    Policy::EnrolmentRequired => {
+                        c.totp_policy =
+                            Some(crate::services::totp_policy::TotpPolicy::RequiredForAdmins);
+                    }
+                    Policy::PasswordExpired => c.password_expiry_days = 90,
+                    Policy::SsoOnly | Policy::PasswordChangeForced => {}
+                });
+                let is_admin = matches!(policy, Policy::EnrolmentRequired);
+                let (user, name) = seed_local_user(&pool, is_admin, false).await;
+                let setup = match policy {
+                    Policy::SsoOnly => Some(
+                        "INSERT INTO ldap_configs (name, server_url, user_base_dn, is_enabled) \
+                         VALUES ('format-policy-ldap', 'ldap://test.invalid', 'dc=test', true)",
+                    ),
+                    Policy::PasswordChangeForced => {
+                        Some("UPDATE users SET must_change_password = true")
+                    }
+                    Policy::PasswordExpired => {
+                        Some("UPDATE users SET password_changed_at = NOW() - INTERVAL '400 days'")
+                    }
+                    Policy::EnrolmentRequired => None,
+                };
+                if let Some(sql) = setup {
+                    sqlx::query(sql).execute(&pool).await.expect("policy setup");
+                }
+                let (conan_id, conan_key, conan_dir) =
+                    tdh::create_repo(&pool, "local", "conan").await;
+                tdh::publish_repo(&pool, conan_id).await;
+                let (maven_id, maven_key, maven_dir) =
+                    tdh::create_repo(&pool, "local", "maven").await;
+                tdh::grant_repo_access(&pool, maven_id, user).await;
+                Some(Self {
+                    _db: db,
+                    pool,
+                    state,
+                    user,
+                    name,
+                    conan_key,
+                    maven_key,
+                    dirs: vec![conan_dir, maven_dir],
+                })
+            }
+
+            /// An API token of the account: the way in these routes offer.
+            async fn api_token(&self) -> String {
+                crate::services::auth_service::AuthService::new(
+                    self.pool.clone(),
+                    std::sync::Arc::new(self.state.config.clone()),
+                )
+                .generate_api_token(
+                    self.user,
+                    "format-policy",
+                    vec!["read:artifacts".into(), "write:artifacts".into()],
+                    Some(1),
+                )
+                .await
+                .expect("mint API token")
+                .0
+            }
+
+            async fn send(
+                &self,
+                method: Method,
+                uri: &str,
+                authorization: String,
+                body: &'static str,
+            ) -> (StatusCode, String) {
+                send_with(&self.state, method, uri, authorization, body).await
+            }
+
+            /// The exchange with `user:secret`; returns the status and the JWT
+            /// it handed out, if any.
+            async fn exchange(
+                &self,
+                which: Exchange,
+                secret: &str,
+            ) -> (StatusCode, Option<String>) {
+                let (method, uri) = match which {
+                    Exchange::V2Token => (Method::GET, "/v2/token".to_string()),
+                    Exchange::ConanAuthenticate => (
+                        Method::POST,
+                        format!("/conan/{}/v2/users/authenticate", self.conan_key),
+                    ),
+                };
+                let (status, body) = self
+                    .send(method, &uri, basic_pair(&self.name, secret), "")
+                    .await;
+                let token = (status == StatusCode::OK)
+                    .then(|| match which {
+                        Exchange::V2Token => serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| v["token"].as_str().map(String::from)),
+                        Exchange::ConanAuthenticate => Some(body.trim().to_string()),
+                    })
+                    .flatten()
+                    .filter(|t| !t.is_empty());
+                (status, token)
+            }
+
+            async fn cleanup(self) {
+                for dir in &self.dirs {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            }
+        }
+
+        /// One request through a router built from `state`.
+        async fn send_with(
+            state: &crate::api::SharedState,
+            method: Method,
+            uri: &str,
+            authorization: String,
+            body: &'static str,
+        ) -> (StatusCode, String) {
+            let mut req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", authorization);
+            if body.starts_with('{') {
+                req = req.header("Content-Type", "application/json");
+            }
+            let req = req.body(axum::body::Body::from(body)).unwrap();
+            let (status, body) =
+                tdh::send(crate::api::routes::create_router(state.clone()), req).await;
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+
+        fn basic_pair(username: &str, secret: &str) -> String {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{username}:{secret}"))
+            )
+        }
+
+        /// Which password-to-JWT exchange a test drives.
+        #[derive(Clone, Copy, Debug)]
+        enum Exchange {
+            V2Token,
+            ConanAuthenticate,
+        }
+
+        /// The interactive login and management Basic refuse the password
+        /// (the controls); the exchange must refuse it too and hand out no
+        /// JWT, so no API token can be minted from one. The account's API
+        /// token still works on the same exchange.
+        async fn exchange_case(which: Exchange, policy: Policy) {
+            let Some(rig) = PolicyRig::new(policy).await else {
+                return;
+            };
+            let login = {
+                let req = axum::http::Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/login")
+                    .header("Content-Type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({"username": rig.name, "password": PASSWORD}).to_string(),
+                    ))
+                    .unwrap();
+                let (status, body) =
+                    tdh::send(crate::api::routes::create_router(rig.state.clone()), req).await;
+                let session = serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| v["access_token"].as_str().map(|t| !t.is_empty()))
+                    .unwrap_or(false);
+                (status, session)
+            };
+            let basic_mint = mint_with_password(&rig.state, &rig.name).await;
+            let (password_status, jwt) = rig.exchange(which, PASSWORD).await;
+            let minted_via_jwt = match jwt.as_deref() {
+                Some(j) => {
+                    rig.send(
+                        Method::POST,
+                        "/api/v1/auth/tokens",
+                        format!("Bearer {j}"),
+                        r#"{"name":"from-format-route","scopes":["read:artifacts"]}"#,
+                    )
+                    .await
+                    .0
+                }
+                None => StatusCode::UNAUTHORIZED,
+            };
+            let tokens_after = tokens_of(&rig.pool, rig.user).await;
+            let api_token = rig.api_token().await;
+            let (token_status, token_jwt) = rig.exchange(which, &api_token).await;
+            rig.cleanup().await;
+
+            eprintln!(
+                "[{which:?} / {policy:?}] login -> {} session: {}; management Basic mint -> \
+                 {basic_mint}; password exchange -> {password_status}, JWT: {}; mint with it \
+                 -> {minted_via_jwt}; api_tokens rows: {tokens_after}; API-token exchange -> \
+                 {token_status}",
+                login.0,
+                login.1,
+                jwt.is_some()
+            );
+            // Controls: what #5484 already enforces.
+            match policy {
+                Policy::PasswordChangeForced | Policy::PasswordExpired => {
+                    assert_eq!(
+                        basic_mint,
+                        StatusCode::PRECONDITION_REQUIRED,
+                        "control: management Basic answers 428"
+                    );
+                }
+                Policy::EnrolmentRequired | Policy::SsoOnly => {
+                    assert!(!login.1, "control: /auth/login issues no session");
+                    assert_eq!(
+                        basic_mint,
+                        StatusCode::UNAUTHORIZED,
+                        "control: management Basic is refused"
+                    );
+                }
+            }
+            assert_eq!(
+                password_status,
+                StatusCode::UNAUTHORIZED,
+                "{which:?} / {policy:?}: the password must be refused"
+            );
+            assert!(jwt.is_none(), "{which:?} / {policy:?}: no JWT");
+            assert_eq!(
+                tokens_after, 0,
+                "{which:?} / {policy:?}: no API token minted"
+            );
+            assert_eq!(
+                token_status,
+                StatusCode::OK,
+                "{which:?} / {policy:?}: the account's API token still works"
+            );
+            assert!(token_jwt.is_some());
+        }
+
+        #[tokio::test]
+        async fn v2_token_password_grant_honours_totp_enrolment_policy() {
+            exchange_case(Exchange::V2Token, Policy::EnrolmentRequired).await;
+        }
+
+        #[tokio::test]
+        async fn v2_token_password_grant_honours_sso_only_local_login() {
+            exchange_case(Exchange::V2Token, Policy::SsoOnly).await;
+        }
+
+        #[tokio::test]
+        async fn v2_token_password_grant_refuses_a_password_that_must_change() {
+            exchange_case(Exchange::V2Token, Policy::PasswordChangeForced).await;
+        }
+
+        #[tokio::test]
+        async fn conan_authenticate_honours_totp_enrolment_policy() {
+            exchange_case(Exchange::ConanAuthenticate, Policy::EnrolmentRequired).await;
+        }
+
+        #[tokio::test]
+        async fn conan_authenticate_honours_sso_only_local_login() {
+            exchange_case(Exchange::ConanAuthenticate, Policy::SsoOnly).await;
+        }
+
+        #[tokio::test]
+        async fn conan_authenticate_refuses_a_password_that_must_change() {
+            exchange_case(Exchange::ConanAuthenticate, Policy::PasswordChangeForced).await;
+        }
+
+        /// Every other format-route password path under one policy: the
+        /// middleware's Basic and base64-in-Bearer forms (a Maven upload and
+        /// download through the router), the npm/cargo/goproxy Bearer
+        /// fallback, and the OCI registry's direct Basic (`docker login`
+        /// probe and a pull). The account's API token as the password still
+        /// works on each.
+        async fn format_routes_case(policy: Policy) {
+            use super::super::{
+                try_resolve_auth_outcome_with_passthrough, AuthOutcome, ExtractedToken,
+            };
+            let Some(rig) = PolicyRig::new(policy).await else {
+                return;
+            };
+            let api_token = rig.api_token().await;
+            let svc = crate::services::auth_service::AuthService::new(
+                rig.pool.clone(),
+                std::sync::Arc::new(rig.state.config.clone()),
+            );
+            let mut problems = Vec::new();
+
+            let pom = format!("/maven/{}/com/example/p/1.0/p-1.0.pom", rig.maven_key);
+            let (put_pw, _) = rig
+                .send(
+                    Method::PUT,
+                    &pom,
+                    basic_pair(&rig.name, PASSWORD),
+                    "<project/>",
+                )
+                .await;
+            let token_pom = format!("/maven/{}/com/example/t/1.0/t-1.0.pom", rig.maven_key);
+            let (put_token, _) = rig
+                .send(
+                    Method::PUT,
+                    &token_pom,
+                    basic_pair(&rig.name, &api_token),
+                    "<project/>",
+                )
+                .await;
+            // Read the artifact the API token stored, so a refusal is a 401
+            // and not a 404 for a file the refused PUT never wrote.
+            let (get_pw, _) = rig
+                .send(Method::GET, &token_pom, basic_pair(&rig.name, PASSWORD), "")
+                .await;
+            eprintln!(
+                "[{policy:?}] Maven PUT/GET with the password -> {put_pw}/{get_pw}; PUT with the \
+                 API token -> {put_token}"
+            );
+            if put_pw.is_success() || get_pw != StatusCode::UNAUTHORIZED {
+                problems.push(format!(
+                    "Maven with the password: PUT {put_pw}, GET {get_pw}"
+                ));
+            }
+            if !put_token.is_success() {
+                problems.push(format!("Maven PUT with the API token: {put_token}"));
+            }
+
+            let pair = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{PASSWORD}", rig.name));
+            for (form, extracted) in [
+                ("Basic", ExtractedToken::Basic(&pair)),
+                ("base64 Bearer", ExtractedToken::Bearer(&pair)),
+            ] {
+                let outcome = try_resolve_auth_outcome_with_passthrough(
+                    &svc,
+                    extracted,
+                    true,
+                    "/pypi/format-policy/simple/",
+                    "GET",
+                )
+                .await;
+                if !matches!(outcome, AuthOutcome::InvalidCredential) {
+                    problems.push(format!("middleware {form} password: {outcome:?}"));
+                }
+            }
+
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {pair}").parse().unwrap(),
+            );
+            let fallback = super::super::require_auth_with_bearer_fallback(
+                None,
+                &headers,
+                &rig.pool,
+                &rig.state.config,
+                "npm",
+            )
+            .await
+            .map_err(|r| r.status());
+            if fallback != Err(StatusCode::UNAUTHORIZED) {
+                problems.push(format!("Bearer fallback password: {fallback:?}"));
+            }
+
+            // The npm client's form through the router: the base64
+            // `user:password` pair in the Bearer slot.
+            let (npm_id, npm_key, npm_dir) = tdh::create_repo(&rig.pool, "local", "npm").await;
+            tdh::grant_repo_access(&rig.pool, npm_id, rig.user).await;
+            let npm_pkg = format!("/npm/{npm_key}/format-policy-pkg");
+            let (npm_pw, _) = rig
+                .send(Method::GET, &npm_pkg, format!("Bearer {pair}"), "")
+                .await;
+            let (npm_token, _) = rig
+                .send(Method::GET, &npm_pkg, format!("Bearer {api_token}"), "")
+                .await;
+            let _ = std::fs::remove_dir_all(&npm_dir);
+            eprintln!(
+                "[{policy:?}] npm GET with the base64 Bearer password -> {npm_pw}, with the API \
+                 token -> {npm_token}"
+            );
+            if npm_pw != StatusCode::UNAUTHORIZED {
+                problems.push(format!("npm base64 Bearer password: {npm_pw}"));
+            }
+            if npm_token == StatusCode::UNAUTHORIZED {
+                problems.push(format!("npm with the API token: {npm_token}"));
+            }
+
+            let (probe_pw, _) = rig
+                .send(Method::GET, "/v2/", basic_pair(&rig.name, PASSWORD), "")
+                .await;
+            let (probe_token, _) = rig
+                .send(Method::GET, "/v2/", basic_pair(&rig.name, &api_token), "")
+                .await;
+            let (pull_pw, _) = rig
+                .send(
+                    Method::GET,
+                    "/v2/format-policy/app/manifests/latest",
+                    basic_pair(&rig.name, PASSWORD),
+                    "",
+                )
+                .await;
+            eprintln!(
+                "[{policy:?}] OCI GET /v2/ with the password -> {probe_pw}, with the API token -> \
+                 {probe_token}; manifest pull with the password -> {pull_pw}"
+            );
+            if probe_pw != StatusCode::UNAUTHORIZED || pull_pw != StatusCode::UNAUTHORIZED {
+                problems.push(format!("OCI password: probe {probe_pw}, pull {pull_pw}"));
+            }
+            if probe_token != StatusCode::OK {
+                problems.push(format!("OCI probe with the API token: {probe_token}"));
+            }
+            rig.cleanup().await;
+            assert!(problems.is_empty(), "{policy:?}:\n{}", problems.join("\n"));
+        }
+
+        /// `POST /api/v1/auth/login` with the password; the session JWT and
+        /// the response's `must_change_password`.
+        async fn login(rig: &PolicyRig) -> (StatusCode, String, serde_json::Value) {
+            let req = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"username": rig.name, "password": PASSWORD}).to_string(),
+                ))
+                .unwrap();
+            let (status, body) =
+                tdh::send(crate::api::routes::create_router(rig.state.clone()), req).await;
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let jwt = json["access_token"].as_str().unwrap_or("").to_string();
+            (status, jwt, json["must_change_password"].clone())
+        }
+
+        /// GHSA-fgc8-hm6g-q68p (proof-review round 2): `/auth/login` answers a
+        /// password that must change with a session, so the web UI can run
+        /// the change. That session must not read or write packages, nor be
+        /// swapped for a registry or Conan token, and the management API's
+        /// optional-auth routes answer it (and the Basic password) with 428.
+        /// API tokens, and JWTs exchanged from them, stay the way in, and the
+        /// same session works once the flag is cleared: the check is live.
+        async fn login_jwt_case(policy: Policy) {
+            let rig = PolicyRig::new(policy)
+                .await
+                .expect("isolated database required");
+            let api_token = rig.api_token().await;
+            let (login_status, jwt, must_change) = login(&rig).await;
+            assert_eq!(
+                login_status,
+                StatusCode::OK,
+                "control: login answers a session"
+            );
+            assert_eq!(must_change, serde_json::json!(true), "control: flagged");
+            assert!(!jwt.is_empty(), "control: a session JWT");
+            let bearer = format!("Bearer {jwt}");
+            let mut problems = Vec::new();
+            let mut lines = Vec::new();
+
+            // An artifact the API token stores, so a refused read is a 401
+            // and never a 404 for a file a refused write did not store.
+            let stored = format!("/maven/{}/com/example/t/1.0/t-1.0.pom", rig.maven_key);
+            let (put_token, _) = rig
+                .send(
+                    Method::PUT,
+                    &stored,
+                    basic_pair(&rig.name, &api_token),
+                    "<project/>",
+                )
+                .await;
+            assert!(put_token.is_success(), "control: API token PUT {put_token}");
+
+            let pom = format!("/maven/{}/com/example/j/1.0/j-1.0.pom", rig.maven_key);
+            let (put_jwt, _) = rig
+                .send(Method::PUT, &pom, bearer.clone(), "<project/>")
+                .await;
+            let (get_jwt, _) = rig.send(Method::GET, &stored, bearer.clone(), "").await;
+            let (v2_basic, v2_basic_body) = rig
+                .send(Method::GET, "/v2/token", basic_pair(&rig.name, &jwt), "")
+                .await;
+            let (v2_bearer, v2_bearer_body) =
+                rig.send(Method::GET, "/v2/token", bearer.clone(), "").await;
+            let (probe, _) = rig.send(Method::GET, "/v2/", bearer.clone(), "").await;
+            let (probe_basic, _) = rig
+                .send(Method::GET, "/v2/", basic_pair(&rig.name, &jwt), "")
+                .await;
+            let manifest = "/v2/format-policy/app/manifests/latest";
+            let (pull, _) = rig.send(Method::GET, manifest, bearer.clone(), "").await;
+            let (pull_basic, _) = rig
+                .send(Method::GET, manifest, basic_pair(&rig.name, &jwt), "")
+                .await;
+            let (conan, _) = rig
+                .send(
+                    Method::POST,
+                    &format!("/conan/{}/v2/users/authenticate", rig.conan_key),
+                    bearer.clone(),
+                    "",
+                )
+                .await;
+            lines.push(format!(
+                "Maven PUT/GET session -> {put_jwt}/{get_jwt}; /v2/token Basic name:jwt -> \
+                 {v2_basic}, Bearer -> {v2_bearer}; /v2/ probe Bearer/Basic -> \
+                 {probe}/{probe_basic}; manifest pull Bearer/Basic -> {pull}/{pull_basic}; \
+                 Conan authenticate -> {conan}"
+            ));
+            for (what, status) in [
+                ("Maven PUT with the session", put_jwt),
+                ("Maven GET with the session", get_jwt),
+                ("/v2/token Basic name:session", v2_basic),
+                ("/v2/token Bearer session", v2_bearer),
+                ("/v2/ probe Bearer session", probe),
+                ("/v2/ probe Basic name:session", probe_basic),
+                ("OCI pull Bearer session", pull),
+                ("OCI pull Basic name:session", pull_basic),
+                ("Conan authenticate with the session", conan),
+            ] {
+                if status != StatusCode::UNAUTHORIZED {
+                    problems.push(format!("{what}: {status}, want 401"));
+                }
+            }
+            for body in [&v2_basic_body, &v2_bearer_body] {
+                if body.contains("\"token\"") {
+                    problems.push(format!("/v2/token issued a token: {body}"));
+                }
+            }
+
+            // The management API's optional-auth routes: 428, as on the
+            // routes behind `auth_middleware`.
+            let rest = format!(
+                "/api/v1/repositories/{}/artifacts/com/x/1.0/x-1.0.pom",
+                rig.maven_key
+            );
+            let password = basic_pair(&rig.name, PASSWORD);
+            let (rest_pw, _) = rig
+                .send(Method::PUT, &rest, password.clone(), "<project/>")
+                .await;
+            let (rest_jwt, _) = rig
+                .send(Method::PUT, &rest, bearer.clone(), "<project/>")
+                .await;
+            // Its own path: the API token's write is stored, and the check
+            // below counts only what the refused writes would have stored.
+            let (rest_token, _) = rig
+                .send(
+                    Method::PUT,
+                    &format!(
+                        "/api/v1/repositories/{}/artifacts/com/x/1.0/x-token.pom",
+                        rig.maven_key
+                    ),
+                    format!("Bearer {api_token}"),
+                    "<project/>",
+                )
+                .await;
+            lines.push(format!(
+                "REST PUT password/session/API token -> {rest_pw}/{rest_jwt}/{rest_token}"
+            ));
+            for (what, status) in [
+                ("REST PUT with the password", rest_pw),
+                ("REST PUT with the session", rest_jwt),
+            ] {
+                if status != StatusCode::PRECONDITION_REQUIRED {
+                    problems.push(format!("{what}: {status}, want 428"));
+                }
+            }
+            // The API token is the way in, here as on the format routes.
+            if !rest_token.is_success() {
+                problems.push(format!(
+                    "REST PUT with the API token: {rest_token}, want 2xx"
+                ));
+            }
+            for uri in [
+                "/api/v1/repositories".to_string(),
+                format!("/api/v1/repositories/{}", rig.maven_key),
+                "/api/v1/packages".to_string(),
+                "/api/v1/search/quick?q=x".to_string(),
+                format!("/api/v1/tree?repository_key={}", rig.maven_key),
+                format!("/api/v1/artifacts/{}", Uuid::new_v4()),
+            ] {
+                for (form, auth) in [("password", &password), ("session", &bearer)] {
+                    let (status, _) = rig.send(Method::GET, &uri, auth.clone(), "").await;
+                    if status != StatusCode::PRECONDITION_REQUIRED {
+                        problems.push(format!("GET {uri} with the {form}: {status}, want 428"));
+                    }
+                }
+            }
+            // Left open: the UI's configuration read and the way out.
+            let (config, _) = rig
+                .send(Method::GET, "/api/v1/system/config", bearer.clone(), "")
+                .await;
+            if config == StatusCode::PRECONDITION_REQUIRED {
+                problems.push("GET /api/v1/system/config with the session: 428".into());
+            }
+
+            // The way in for package clients: the API token, and a JWT
+            // exchanged from it.
+            let (get_token, _) = rig
+                .send(Method::GET, &stored, basic_pair(&rig.name, &api_token), "")
+                .await;
+            let (exchanged_status, exchanged) = rig.exchange(Exchange::V2Token, &api_token).await;
+            let get_exchanged = match exchanged.as_deref() {
+                Some(t) => {
+                    rig.send(Method::GET, &stored, format!("Bearer {t}"), "")
+                        .await
+                        .0
+                }
+                None => StatusCode::UNAUTHORIZED,
+            };
+            lines.push(format!(
+                "API token GET -> {get_token}; API-token /v2/token -> {exchanged_status}, \
+                 GET with that JWT -> {get_exchanged}"
+            ));
+            if get_token != StatusCode::OK {
+                problems.push(format!("Maven GET with the API token: {get_token}"));
+            }
+            if get_exchanged != StatusCode::OK {
+                problems.push(format!(
+                    "Maven GET with the API-token-exchanged JWT: {get_exchanged}"
+                ));
+            }
+
+            // Live: once the flag is cleared the same session works.
+            sqlx::query("UPDATE users SET must_change_password = false WHERE id = $1")
+                .bind(rig.user)
+                .execute(&rig.pool)
+                .await
+                .expect("clear the flag");
+            let (get_after, _) = rig.send(Method::GET, &stored, bearer.clone(), "").await;
+            let (v2_after, _) = rig
+                .send(Method::GET, "/v2/token", basic_pair(&rig.name, &jwt), "")
+                .await;
+            let (repos_after, _) = rig
+                .send(Method::GET, "/api/v1/repositories", bearer.clone(), "")
+                .await;
+            let (probe_after, _) = rig.send(Method::GET, "/v2/", bearer.clone(), "").await;
+            let (pull_after, _) = rig.send(Method::GET, manifest, bearer.clone(), "").await;
+            let (conan_after, _) = rig
+                .send(
+                    Method::POST,
+                    &format!("/conan/{}/v2/users/authenticate", rig.conan_key),
+                    bearer.clone(),
+                    "",
+                )
+                .await;
+            lines.push(format!(
+                "flag cleared: Maven GET session -> {get_after}; /v2/token -> {v2_after}; \
+                 GET /api/v1/repositories -> {repos_after}; /v2/ probe -> {probe_after}; \
+                 manifest pull -> {pull_after}; Conan authenticate -> {conan_after}"
+            ));
+            // The OCI pull of an image that does not exist: authenticated, so
+            // anything but 401.
+            if pull_after == StatusCode::UNAUTHORIZED {
+                problems.push("OCI pull after the flag cleared: 401".into());
+            }
+            for (what, status) in [
+                (
+                    "Maven GET with the session after the flag cleared",
+                    get_after,
+                ),
+                (
+                    "/v2/token with the session after the flag cleared",
+                    v2_after,
+                ),
+                (
+                    "GET /api/v1/repositories after the flag cleared",
+                    repos_after,
+                ),
+                ("/v2/ probe after the flag cleared", probe_after),
+                ("Conan authenticate after the flag cleared", conan_after),
+            ] {
+                if status != StatusCode::OK {
+                    problems.push(format!("{what}: {status}, want 200"));
+                }
+            }
+            let stored_rows: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM artifacts \
+                 WHERE path IN ('com/example/j/1.0/j-1.0.pom', 'com/x/1.0/x-1.0.pom') \
+                 AND NOT is_deleted",
+            )
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
+            if stored_rows != 0 {
+                problems.push(format!("refused writes stored {stored_rows} rows"));
+            }
+            rig.cleanup().await;
+            eprintln!("[{policy:?}] {}", lines.join(" | "));
+            assert!(problems.is_empty(), "{policy:?}:\n{}", problems.join("\n"));
+        }
+
+        #[tokio::test]
+        async fn login_jwt_forced_change_is_refused_on_package_routes() {
+            login_jwt_case(Policy::PasswordChangeForced).await;
+        }
+
+        #[tokio::test]
+        async fn login_jwt_expired_password_is_refused_on_package_routes() {
+            login_jwt_case(Policy::PasswordExpired).await;
+        }
+
+        /// With guest access off, the guard in front of everything used to
+        /// answer a correct password that must change with 401
+        /// GUEST_ACCESS_DISABLED, even on `POST /api/v1/users/me/password`,
+        /// the one route that fixes it. On the management API it now reaches
+        /// the inner layer: 428, and the password change itself goes through.
+        /// The package routes still refuse the password.
+        #[tokio::test]
+        async fn guest_guard_lets_a_password_that_must_change_reach_the_428() {
+            let rig = PolicyRig::new(Policy::PasswordChangeForced)
+                .await
+                .expect("isolated database required");
+            let guest_off = state(&rig.pool, |c| {
+                c.guest_access_enabled = false;
+                c.guest_access_env_pinned = true;
+            });
+            let password = basic_pair(&rig.name, PASSWORD);
+            let (repos, repos_body) = send_with(
+                &guest_off,
+                Method::GET,
+                "/api/v1/repositories",
+                password.clone(),
+                "",
+            )
+            .await;
+            let pom = format!("/maven/{}/com/example/g/1.0/g-1.0.pom", rig.maven_key);
+            let (maven, _) = send_with(&guest_off, Method::GET, &pom, password.clone(), "").await;
+            let (anonymous, _) = send_with(
+                &guest_off,
+                Method::GET,
+                "/api/v1/repositories",
+                basic_pair(&rig.name, "not-the-password"),
+                "",
+            )
+            .await;
+            let (change, change_body) = send_with(
+                &guest_off,
+                Method::POST,
+                "/api/v1/users/me/password",
+                password.clone(),
+                r#"{"current_password":"Victim-Pa55word!","new_password":"Rotated-Pa55word!7"}"#,
+            )
+            .await;
+            let flag: bool =
+                sqlx::query_scalar("SELECT must_change_password FROM users WHERE id = $1")
+                    .bind(rig.user)
+                    .fetch_one(&rig.pool)
+                    .await
+                    .unwrap();
+            rig.cleanup().await;
+            eprintln!(
+                "guest off: GET /api/v1/repositories password -> {repos} ({repos_body}); Maven \
+                 GET password -> {maven}; wrong password -> {anonymous}; POST \
+                 /users/me/password -> {change} ({change_body}); flag after: {flag}"
+            );
+            assert_eq!(repos, StatusCode::PRECONDITION_REQUIRED, "{repos_body}");
+            assert_eq!(change, StatusCode::OK, "{change_body}");
+            assert!(!flag, "the change cleared the flag");
+            assert_eq!(maven, StatusCode::UNAUTHORIZED, "package route");
+            assert_eq!(anonymous, StatusCode::UNAUTHORIZED, "a wrong password");
+        }
+
+        #[tokio::test]
+        async fn v2_token_password_grant_refuses_an_expired_password() {
+            exchange_case(Exchange::V2Token, Policy::PasswordExpired).await;
+        }
+
+        #[tokio::test]
+        async fn conan_authenticate_refuses_an_expired_password() {
+            exchange_case(Exchange::ConanAuthenticate, Policy::PasswordExpired).await;
+        }
+
+        #[tokio::test]
+        async fn format_routes_honour_totp_enrolment_policy() {
+            format_routes_case(Policy::EnrolmentRequired).await;
+        }
+
+        #[tokio::test]
+        async fn format_routes_honour_sso_only_local_login() {
+            format_routes_case(Policy::SsoOnly).await;
+        }
+
+        #[tokio::test]
+        async fn format_routes_refuse_a_password_that_must_change() {
+            format_routes_case(Policy::PasswordChangeForced).await;
+        }
+
+        /// An expired password (`password_expiry_days`): the management API
+        /// answers 428 and sets the flag; Maven, OCI and the other password
+        /// paths refuse the same password.
+        #[tokio::test]
+        async fn format_routes_refuse_an_expired_password() {
+            format_routes_case(Policy::PasswordExpired).await;
+        }
+
+        /// The verified-admin break-glass (#443) holds on the format routes as
+        /// at `/auth/login`: under SSO a local admin's password still works.
+        #[tokio::test]
+        async fn format_routes_keep_the_admin_break_glass_under_sso() {
+            let Some(rig) = PolicyRig::new(Policy::SsoOnly).await else {
+                return;
+            };
+            let (admin, admin_name) = seed_local_user(&rig.pool, true, false).await;
+            let (probe, _) = rig
+                .send(Method::GET, "/v2/", basic_pair(&admin_name, PASSWORD), "")
+                .await;
+            let (exchange, _) = rig
+                .send(
+                    Method::POST,
+                    &format!("/conan/{}/v2/users/authenticate", rig.conan_key),
+                    basic_pair(&admin_name, PASSWORD),
+                    "",
+                )
+                .await;
+            let _ = admin; // dropped with the isolated database
+            rig.cleanup().await;
+            assert_eq!(probe, StatusCode::OK, "OCI probe");
+            assert_eq!(exchange, StatusCode::OK, "Conan authenticate");
+        }
+
+        // -------------------------------------------------------------------
+        // GHSA-jfxh-j4rh-4crg / GHSA-fgc8-hm6g-q68p review round 2: the
+        // optional-auth 428 gate.
+        // -------------------------------------------------------------------
+
+        /// A request with no `Authorization` header (a download ticket or an
+        /// anonymous read).
+        async fn send_bare(state: &crate::api::SharedState, uri: &str) -> (StatusCode, String) {
+            let req = axum::http::Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let (status, body) =
+                tdh::send(crate::api::routes::create_router(state.clone()), req).await;
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+
+        /// The suffix-based exemptions of `auth_middleware` (`.../password`,
+        /// `.../auth/me`, `.../auth/logout`) must not open optional-auth
+        /// routes whose path merely ends that way: an artifact path is the
+        /// caller's to choose. Only the exact recovery and configuration
+        /// paths stay open.
+        #[tokio::test]
+        async fn optional_gate_exempts_only_exact_paths() {
+            let rig = PolicyRig::new(Policy::PasswordChangeForced)
+                .await
+                .expect("isolated database required");
+            let (_, jwt, _) = login(&rig).await;
+            assert!(!jwt.is_empty(), "control: a session JWT");
+            let bearer = format!("Bearer {jwt}");
+            let password = basic_pair(&rig.name, PASSWORD);
+            let base = format!("/api/v1/repositories/{}/artifacts", rig.maven_key);
+            let mut problems = Vec::new();
+            let mut lines = Vec::new();
+            for (method, uri) in [
+                (Method::PUT, format!("{base}/com/x/1.0/password")),
+                (Method::GET, format!("{base}/com/x/1.0/password")),
+                (Method::DELETE, format!("{base}/com/x/1.0/password")),
+                (Method::GET, format!("{base}/auth/me")),
+                (Method::GET, format!("{base}/auth/logout")),
+            ] {
+                for (form, auth) in [("password", &password), ("session", &bearer)] {
+                    let body = if method == Method::PUT {
+                        "<project/>"
+                    } else {
+                        ""
+                    };
+                    let (status, _) = rig.send(method.clone(), &uri, auth.clone(), body).await;
+                    lines.push(format!("{method} {uri} {form} -> {status}"));
+                    if status != StatusCode::PRECONDITION_REQUIRED {
+                        problems.push(format!(
+                            "{method} {uri} with the {form}: {status}, want 428"
+                        ));
+                    }
+                }
+            }
+            for uri in ["/api/v1/system/config", "/api/v1/system/quota"] {
+                let (status, _) = rig.send(Method::GET, uri, bearer.clone(), "").await;
+                lines.push(format!("GET {uri} session -> {status}"));
+                if status == StatusCode::PRECONDITION_REQUIRED {
+                    problems.push(format!("GET {uri} with the session: 428, want it open"));
+                }
+            }
+            let stored: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM artifacts WHERE path LIKE '%password' AND NOT is_deleted",
+            )
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
+            if stored != 0 {
+                problems.push(format!("a refused write stored {stored} rows"));
+            }
+            rig.cleanup().await;
+            eprintln!("{}", lines.join(" | "));
+            assert!(problems.is_empty(), "{}", problems.join("\n"));
+        }
+
+        /// A flagged administrator's session on `/api/v1/system/config` gets
+        /// the anonymous view: the route stays open so the web UI can render
+        /// the password-change screen, but not the security-posture fields
+        /// only an administrator sees. Live: once the flag is cleared the
+        /// same session gets the administrator's view.
+        #[tokio::test]
+        async fn flagged_admin_reads_system_config_as_anonymous() {
+            let rig = PolicyRig::new(Policy::PasswordChangeForced)
+                .await
+                .expect("isolated database required");
+            let (admin, admin_name) = seed_local_user(&rig.pool, true, false).await;
+            sqlx::query("UPDATE users SET must_change_password = true WHERE id = $1")
+                .bind(admin)
+                .execute(&rig.pool)
+                .await
+                .unwrap();
+            let req = axum::http::Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/login")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({"username": admin_name, "password": PASSWORD}).to_string(),
+                ))
+                .unwrap();
+            let (_, body) =
+                tdh::send(crate::api::routes::create_router(rig.state.clone()), req).await;
+            let jwt = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default()
+                ["access_token"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            assert!(!jwt.is_empty(), "control: a session JWT");
+            let read = || async {
+                let (status, body) = rig
+                    .send(
+                        Method::GET,
+                        "/api/v1/system/config",
+                        format!("Bearer {jwt}"),
+                        "",
+                    )
+                    .await;
+                let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                (status, json["auth"]["admin_break_glass_enabled"].clone())
+            };
+            let (anon_status, anon_body) = send_bare(&rig.state, "/api/v1/system/config").await;
+            let anon: serde_json::Value = serde_json::from_str(&anon_body).unwrap_or_default();
+            let (flagged_status, flagged) = read().await;
+            sqlx::query("UPDATE users SET must_change_password = false WHERE id = $1")
+                .bind(admin)
+                .execute(&rig.pool)
+                .await
+                .unwrap();
+            let (cleared_status, cleared) = read().await;
+            rig.cleanup().await;
+            eprintln!(
+                "system/config auth.admin_break_glass_enabled: anonymous {anon_status} -> {}; \
+                 flagged admin session {flagged_status} -> {flagged}; after the flag cleared \
+                 {cleared_status} -> {cleared}",
+                anon["auth"]["admin_break_glass_enabled"]
+            );
+            assert_eq!(flagged_status, StatusCode::OK);
+            assert!(
+                flagged.is_null(),
+                "a flagged admin gets the anonymous view: {flagged}"
+            );
+            assert!(
+                !cleared.is_null(),
+                "control: the same session after the flag cleared is an admin: {cleared}"
+            );
+        }
+
+        /// API tokens, and JWTs exchanged from them, pass the optional-auth
+        /// gate as they pass the format routes: the token is the way in for
+        /// an account that must change its password. The session still gets
+        /// 428 (control).
+        #[tokio::test]
+        async fn optional_gate_lets_api_tokens_and_scoped_jwts_through() {
+            let rig = PolicyRig::new(Policy::PasswordChangeForced)
+                .await
+                .expect("isolated database required");
+            let api_token = rig.api_token().await;
+            let (_, jwt, _) = login(&rig).await;
+            let token = format!("Bearer {api_token}");
+            let (_, exchanged) = rig.exchange(Exchange::V2Token, &api_token).await;
+            let exchanged = format!("Bearer {}", exchanged.expect("API-token /v2/token JWT"));
+            let rest = format!(
+                "/api/v1/repositories/{}/artifacts/com/t/1.0/t-1.0.pom",
+                rig.maven_key
+            );
+            let (put, put_body) = rig
+                .send(Method::PUT, &rest, token.clone(), "<project/>")
+                .await;
+            let (list, _) = rig
+                .send(Method::GET, "/api/v1/repositories", token.clone(), "")
+                .await;
+            let (search, _) = rig
+                .send(Method::GET, "/api/v1/search/quick?q=t", token.clone(), "")
+                .await;
+            let (list_exchanged, _) = rig
+                .send(Method::GET, "/api/v1/repositories", exchanged.clone(), "")
+                .await;
+            let (list_session, _) = rig
+                .send(
+                    Method::GET,
+                    "/api/v1/repositories",
+                    format!("Bearer {jwt}"),
+                    "",
+                )
+                .await;
+            rig.cleanup().await;
+            eprintln!(
+                "flagged account: API token REST PUT -> {put}, list -> {list}, search -> \
+                 {search}; API-token-exchanged JWT list -> {list_exchanged}; session list -> \
+                 {list_session}"
+            );
+            assert!(put.is_success(), "API token REST PUT: {put} {put_body}");
+            assert_eq!(list, StatusCode::OK, "API token list");
+            assert_eq!(search, StatusCode::OK, "API token search");
+            assert_eq!(list_exchanged, StatusCode::OK, "exchanged JWT list");
+            assert_eq!(
+                list_session,
+                StatusCode::PRECONDITION_REQUIRED,
+                "control: the session is gated"
+            );
+        }
+
+        /// The optional-auth gate's decisions, and its failure mode: a failed
+        /// read of the flag is a retryable 503, never an open gate (it used to
+        /// read the flag fail-open, through `principal_must_change_password`).
+        #[tokio::test]
+        async fn optional_rotation_gate_decides_and_fails_closed() {
+            use super::super::{optional_rotation_gate, OptionalRotationGate};
+            // Nothing listens on port 1: every query fails at once.
+            let dead = sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(std::time::Duration::from_millis(300))
+                .connect_lazy("postgres://nobody:nothing@127.0.0.1:1/none")
+                .expect("lazy pool");
+            let password = tdh::make_auth(Uuid::new_v4(), "gate-user");
+            let mut token = password.clone();
+            token.is_api_token = true;
+            let mut scoped = password.clone();
+            scoped.iat_ms = Some(1);
+            scoped.scopes = Some(vec!["read:artifacts".into()]);
+            let mut session = password.clone();
+            session.iat_ms = Some(1);
+            let status = |g: OptionalRotationGate| match g {
+                OptionalRotationGate::Pass => "pass".to_string(),
+                OptionalRotationGate::Anonymous => "anonymous".to_string(),
+                OptionalRotationGate::Refuse(r) => r.status().as_u16().to_string(),
+            };
+            let repos = "/api/v1/repositories";
+            let cases = [
+                ("password, read fails", &password, None, repos, "503"),
+                ("session, flagged", &session, Some(true), repos, "428"),
+                ("session, not flagged", &session, Some(false), repos, "pass"),
+                ("API token, read fails", &token, None, repos, "pass"),
+                ("scoped JWT, flagged", &scoped, Some(true), repos, "pass"),
+                (
+                    "session, flagged, artifact .../password",
+                    &session,
+                    Some(true),
+                    "/api/v1/repositories/k/artifacts/a/password",
+                    "428",
+                ),
+                (
+                    "session, flagged, system/config",
+                    &session,
+                    Some(true),
+                    "/api/v1/system/config/",
+                    "anonymous",
+                ),
+                (
+                    "password, read fails, system/quota",
+                    &password,
+                    None,
+                    "/api/v1/system/quota",
+                    "pass",
+                ),
+                (
+                    "session, flagged, auth/logout",
+                    &session,
+                    Some(true),
+                    "/api/v1/auth/logout",
+                    "pass",
+                ),
+            ];
+            let mut wrong = Vec::new();
+            for (what, ext, live, path, want) in cases {
+                let got = status(optional_rotation_gate(&dead, ext, live, path).await);
+                eprintln!("{what} -> {got}");
+                if got != want {
+                    wrong.push(format!("{what}: {got}, want {want}"));
+                }
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// A download ticket is not gated: it was minted for one read of one
+        /// path, by a session that could mint it.
+        #[tokio::test]
+        async fn optional_gate_does_not_gate_a_download_ticket() {
+            let rig = PolicyRig::new(Policy::PasswordChangeForced)
+                .await
+                .expect("isolated database required");
+            let api_token = rig.api_token().await;
+            let (put, _) = rig
+                .send(
+                    Method::PUT,
+                    &format!("/maven/{}/com/example/k/1.0/k-1.0.pom", rig.maven_key),
+                    basic_pair(&rig.name, &api_token),
+                    "<project/>",
+                )
+                .await;
+            assert!(put.is_success(), "control: stored {put}");
+            let path = format!(
+                "/api/v1/repositories/{}/artifacts/com/example/k/1.0/k-1.0.pom",
+                rig.maven_key
+            );
+            let ticket =
+                crate::services::auth_config_service::AuthConfigService::create_download_ticket(
+                    &rig.pool,
+                    rig.user,
+                    &crate::models::access_scope::AccessScope::Admin,
+                    "download",
+                    Some(path.as_str()),
+                )
+                .await
+                .expect("ticket");
+            let (with_ticket, body) =
+                send_bare(&rig.state, &format!("{path}?ticket={ticket}")).await;
+            let (session_status, _) = {
+                let (_, jwt, _) = login(&rig).await;
+                rig.send(Method::GET, &path, format!("Bearer {jwt}"), "")
+                    .await
+            };
+            rig.cleanup().await;
+            eprintln!(
+                "flagged account: ticket GET {path} -> {with_ticket}; session GET -> \
+                 {session_status}"
+            );
+            assert_eq!(with_ticket, StatusCode::OK, "{body}");
+            assert_eq!(
+                session_status,
+                StatusCode::PRECONDITION_REQUIRED,
+                "control: the session is gated"
+            );
+        }
     }
 }
 
@@ -16249,5 +17979,243 @@ mod mint_repo_ceiling_laws {
         for requested in [None, Some(&universe()[..1])] {
             assert!(mint(&AccessScope::Restricted(Vec::new()), requested).is_none());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GHSA-462q-22qv-6crj: a download ticket is not exchanged for an access token
+// on any credential-exchange route. Every request goes through
+// `create_router`, so the real middleware stack and handlers run.
+// ---------------------------------------------------------------------------
+#[allow(clippy::disallowed_methods)]
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod exchange_refuses_download_tickets {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::models::user::User;
+    use crate::services::auth_service::AuthService;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use sqlx::PgPool;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    /// A non-admin user with a session, and a public local Conan repository.
+    struct Fx {
+        pool: PgPool,
+        state: crate::api::SharedState,
+        auth: AuthService,
+        user: User,
+        session: String,
+        repo_id: Uuid,
+        repo_key: String,
+    }
+
+    impl Fx {
+        async fn new(pool: &PgPool) -> Self {
+            let (user_id, _name) = tdh::create_user(pool).await;
+            let (repo_id, repo_key, dir) = tdh::create_repo(pool, "local", "conan").await;
+            tdh::publish_repo(pool, repo_id).await;
+            let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+            let auth = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+            let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(pool)
+                .await
+                .expect("load user");
+            let session = auth.generate_tokens(&user).expect("session").access_token;
+            Self {
+                pool: pool.clone(),
+                state,
+                auth,
+                user,
+                session,
+                repo_id,
+                repo_key,
+            }
+        }
+
+        async fn send(&self, req: Request<Body>) -> (StatusCode, String) {
+            let (status, body) =
+                tdh::send(crate::api::routes::create_router(self.state.clone()), req).await;
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+
+        /// An unbound download ticket (`POST /api/v1/auth/ticket` with no
+        /// `resource_path`), minted by the user's session.
+        async fn ticket(&self) -> String {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/ticket")
+                .header("Authorization", format!("Bearer {}", self.session))
+                .header("Content-Type", "application/json")
+                .body(Body::from(r#"{"purpose":"exchange-test"}"#))
+                .unwrap();
+            let (status, body) = self.send(req).await;
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            v.get("ticket")
+                .and_then(|t| t.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| panic!("ticket mint: {status} {body}"))
+        }
+
+        /// Whether `token` is an access JWT for this user.
+        fn is_user_jwt(&self, token: &str) -> bool {
+            self.auth
+                .validate_access_token(token)
+                .is_ok_and(|c| c.sub == self.user.id)
+        }
+
+        /// API tokens of this user named `name`.
+        async fn api_tokens_named(&self, name: &str) -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1 AND name = $2")
+                .bind(self.user.id)
+                .bind(name)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap()
+        }
+
+        async fn cleanup(&self) {
+            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+                .bind(self.user.id)
+                .execute(&self.pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM download_tickets WHERE user_id = $1")
+                .bind(self.user.id)
+                .execute(&self.pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(self.repo_id)
+                .execute(&self.pool)
+                .await;
+            tdh::cleanup_user(&self.pool, self.user.id).await;
+        }
+    }
+
+    /// The access tokens in a `/v2/token` JSON answer.
+    fn v2_tokens(body: &str) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        ["token", "access_token", "refresh_token"]
+            .iter()
+            .filter_map(|k| v.get(k).and_then(|t| t.as_str()).map(String::from))
+            .collect()
+    }
+
+    /// Conan `users/authenticate` with only `?ticket=` answers 401 and
+    /// issues no token, so nothing is left to mint an API token with.
+    #[tokio::test]
+    async fn conan_authenticate_refuses_a_download_ticket() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+
+        // Control: the same ticket shape is refused on the API-token mint.
+        let t1 = fx.ticket().await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/v1/auth/tokens?ticket={t1}"))
+            .header("Content-Type", "application/json")
+            .body(Body::from(
+                r#"{"name":"ticket-direct","scopes":["read:artifacts"]}"#,
+            ))
+            .unwrap();
+        let (direct_status, _) = fx.send(req).await;
+
+        let t2 = fx.ticket().await;
+        let req = Request::builder()
+            .uri(format!(
+                "/conan/{}/v2/users/authenticate?ticket={t2}",
+                fx.repo_key
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = fx.send(req).await;
+        let jwt = body.trim().to_string();
+        let issued = status == StatusCode::OK && fx.is_user_jwt(&jwt);
+        let (mint_status, _) = if issued {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/tokens")
+                .header("Authorization", format!("Bearer {jwt}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(
+                    r#"{"name":"from-ticket","scopes":["read:artifacts"]}"#,
+                ))
+                .unwrap();
+            fx.send(req).await
+        } else {
+            (StatusCode::UNAUTHORIZED, String::new())
+        };
+        let minted = fx.api_tokens_named("from-ticket").await;
+        fx.cleanup().await;
+
+        assert_eq!(
+            direct_status,
+            StatusCode::UNAUTHORIZED,
+            "control: a ticket cannot mint an API token directly"
+        );
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "users/authenticate must refuse a download ticket (issued a token: {issued}; \
+             POST /api/v1/auth/tokens with it -> {mint_status}, rows: {minted})"
+        );
+        assert_eq!(minted, 0);
+    }
+
+    /// Docker `/v2/token` does not read `?ticket=`: with no other credential
+    /// the answer carries no access token for the ticket's owner.
+    #[tokio::test]
+    async fn v2_token_does_not_exchange_a_download_ticket() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let t = fx.ticket().await;
+        let req = Request::builder()
+            .uri(format!("/v2/token?offline_token=true&ticket={t}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = fx.send(req).await;
+        fx.cleanup().await;
+
+        let user_tokens: Vec<_> = v2_tokens(&body)
+            .into_iter()
+            .filter(|t| fx.is_user_jwt(t))
+            .collect();
+        assert!(
+            user_tokens.is_empty(),
+            "/v2/token?ticket= must not issue a token for the ticket's owner ({status})"
+        );
+    }
+
+    /// The OCI refresh grant only accepts a registry refresh token: a ticket
+    /// presented as the `refresh_token` is refused.
+    #[tokio::test]
+    async fn oci_refresh_grant_refuses_a_download_ticket() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let t = fx.ticket().await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v2/token?ticket={t}"))
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "grant_type=refresh_token&refresh_token={t}"
+            )))
+            .unwrap();
+        let (status, body) = fx.send(req).await;
+        fx.cleanup().await;
+
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a ticket is not a refresh token: {body}"
+        );
+        assert!(v2_tokens(&body).iter().all(|t| !fx.is_user_jwt(t)));
     }
 }
