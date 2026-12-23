@@ -2778,29 +2778,38 @@ fn decoding_key_from_jwk(jwk: &serde_json::Value) -> Result<jsonwebtoken::Decodi
 /// JWK JSON value so the caller can inspect the modulus length before
 /// deciding between the strict (jsonwebtoken + aws_lc_rs) and the legacy
 /// RSA-1024 (manual `rsa` + `sha2`) verification paths.
+///
+/// `prefer` is the header's algorithm when the provider sets
+/// `allowed_signing_algs` (#6810): among the candidates, a key published for
+/// it wins over the first one. Without a list the first candidate is taken,
+/// as before.
 fn select_jwk(
     keys: &[serde_json::Value],
     kid: Option<&str>,
-    alg: jsonwebtoken::Algorithm,
+    prefer: Option<jsonwebtoken::Algorithm>,
 ) -> Result<serde_json::Value> {
-    if let Some(kid) = kid {
-        return keys
+    let candidates: Vec<&serde_json::Value> = match kid {
+        Some(kid) => keys
             .iter()
-            .find(|k| k["kid"].as_str() == Some(kid))
-            .cloned()
-            .ok_or_else(|| AppError::Authentication("No matching JWK found for kid".into()));
-    }
-    // Without a kid, a key published for the header's algorithm wins over the
-    // first usable one (#6810).
-    let usable = || {
-        keys.iter()
+            .filter(|k| k["kid"].as_str() == Some(kid))
+            .collect(),
+        None => keys
+            .iter()
             .filter(|k| matches!(k["kty"].as_str(), Some("RSA" | "EC")))
+            .collect(),
     };
-    usable()
-        .find(|k| k["alg"].as_str().and_then(|a| a.parse().ok()) == Some(alg))
-        .or_else(|| usable().next())
-        .cloned()
-        .ok_or_else(|| AppError::Internal("No usable JWK found in JWKS".into()))
+    let preferred = prefer.and_then(|alg| {
+        candidates
+            .iter()
+            .find(|k| k["alg"].as_str().and_then(|a| a.parse().ok()) == Some(alg))
+    });
+    match (preferred.or(candidates.first()), kid) {
+        (Some(jwk), _) => Ok((*jwk).clone()),
+        (None, Some(_)) => Err(AppError::Authentication(
+            "No matching JWK found for kid".into(),
+        )),
+        (None, None) => Err(AppError::Internal("No usable JWK found in JWKS".into())),
+    }
 }
 
 /// Return the bit length of the RSA modulus encoded in a JWK, or `None` if
@@ -3115,7 +3124,11 @@ async fn validate_id_token(
         .as_array()
         .ok_or_else(|| AppError::Internal("JWKS missing keys array".into()))?;
 
-    let jwk = select_jwk(keys, header.kid.as_deref(), header.alg)?;
+    let jwk = select_jwk(
+        keys,
+        header.kid.as_deref(),
+        allowed_algs.map(|_| header.alg),
+    )?;
     enforce_signing_alg(header.alg, Some(&jwk), allowed_algs).map_err(IdTokenError::SigningAlg)?;
 
     let alg = match header.alg {
@@ -6870,16 +6883,14 @@ mod tests {
                 json!({"kty": "RSA", "kid": "A", "n": "x", "e": "y"}),
                 json!({"kty": "RSA", "kid": "B", "n": "x", "e": "y"}),
             ];
-            let jwk =
-                super::super::select_jwk(&keys, Some("B"), jsonwebtoken::Algorithm::RS256).unwrap();
+            let jwk = super::super::select_jwk(&keys, Some("B"), None).unwrap();
             assert_eq!(jwk["kid"].as_str(), Some("B"));
         }
 
         #[test]
         fn test_select_jwk_kid_no_match_returns_auth_error() {
             let keys = vec![json!({"kty": "RSA", "kid": "A", "n": "x", "e": "y"})];
-            let err = super::super::select_jwk(&keys, Some("Z"), jsonwebtoken::Algorithm::RS256)
-                .unwrap_err();
+            let err = super::super::select_jwk(&keys, Some("Z"), None).unwrap_err();
             assert!(matches!(err, AppError::Authentication(_)));
         }
 
@@ -6889,9 +6900,45 @@ mod tests {
                 json!({"kty": "oct", "k": "secret"}),
                 json!({"kty": "RSA", "n": "x", "e": "y"}),
             ];
-            let jwk =
-                super::super::select_jwk(&keys, None, jsonwebtoken::Algorithm::RS256).unwrap();
+            let jwk = super::super::select_jwk(&keys, None, None).unwrap();
             assert_eq!(jwk["kty"].as_str(), Some("RSA"));
+        }
+
+        /// Without a list the first usable key is taken even when a later
+        /// one is published for the header's algorithm, as before #6810
+        #[test]
+        fn test_select_jwk_no_list_keeps_the_first_usable_6810() {
+            let keys = vec![
+                json!({"kty": "RSA", "n": "a", "e": "y"}),
+                json!({"kty": "RSA", "alg": "RS256", "n": "b", "e": "y"}),
+            ];
+            let jwk = super::super::select_jwk(&keys, None, None).unwrap();
+            assert_eq!(jwk["n"], json!("a"));
+            let jwk = super::super::select_jwk(&keys, None, Some(jsonwebtoken::Algorithm::RS256))
+                .unwrap();
+            assert_eq!(jwk["n"], json!("b"));
+        }
+
+        /// The same key listed twice under one kid, for RS256 then PS256: a
+        /// PS256 token under a list gets the PS256 entry
+        #[test]
+        fn test_select_jwk_kid_prefers_the_header_alg_6810() {
+            let keys = vec![
+                json!({"kty": "RSA", "kid": "k", "alg": "RS256", "n": "a", "e": "y"}),
+                json!({"kty": "RSA", "kid": "k", "alg": "PS256", "n": "a", "e": "y"}),
+                json!({"kty": "RSA", "kid": "other", "alg": "PS256", "n": "b", "e": "y"}),
+            ];
+            let pick = |prefer| super::super::select_jwk(&keys, Some("k"), prefer).unwrap();
+            let jwk = pick(Some(jsonwebtoken::Algorithm::PS256));
+            assert_eq!(
+                (jwk["kid"].clone(), jwk["alg"].clone()),
+                (json!("k"), json!("PS256"))
+            );
+            assert_eq!(pick(None)["alg"], json!("RS256"));
+            assert_eq!(
+                pick(Some(jsonwebtoken::Algorithm::ES256))["alg"],
+                json!("RS256")
+            );
         }
 
         #[test]
@@ -6901,7 +6948,7 @@ mod tests {
                 json!({"kty": "RSA", "alg": "PS384", "n": "b", "e": "y"}),
                 json!({"kty": "RSA", "n": "c", "e": "y"}),
             ];
-            let pick = |alg| super::super::select_jwk(&keys, None, alg).unwrap()["n"].clone();
+            let pick = |alg| super::super::select_jwk(&keys, None, Some(alg)).unwrap()["n"].clone();
             assert_eq!(pick(jsonwebtoken::Algorithm::PS384), json!("b"));
             assert_eq!(pick(jsonwebtoken::Algorithm::RS256), json!("a"));
             assert_eq!(pick(jsonwebtoken::Algorithm::ES384), json!("a"));
@@ -6910,7 +6957,7 @@ mod tests {
         #[test]
         fn test_select_jwk_no_usable_returns_error() {
             let keys = vec![json!({"kty": "oct", "k": "secret"})];
-            assert!(super::super::select_jwk(&keys, None, jsonwebtoken::Algorithm::RS256).is_err());
+            assert!(super::super::select_jwk(&keys, None, None).is_err());
         }
 
         // ------------------------------------------------------------------
