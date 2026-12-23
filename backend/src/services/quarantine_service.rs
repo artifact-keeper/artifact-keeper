@@ -843,6 +843,33 @@ pub async fn upload_hold_until(db: &PgPool, repository_id: Uuid) -> Option<DateT
     should_quarantine(&config).then(|| quarantine_until(&config, Utc::now()))
 }
 
+/// Apply the upload hold `until` (from [`upload_hold_until`]) to `artifact_id`
+/// inside the writer's own transaction, so the row is never committed
+/// downloadable (#5188: a mutable-repository replacement). The same guard as
+/// [`set_quarantine`] keeps a stronger state; the post-commit
+/// [`apply_upload_hold`] then finds the row held and changes nothing. Unlike
+/// that best-effort call, an error here fails the caller's publish.
+pub(crate) async fn apply_upload_hold_in_tx(
+    conn: &mut sqlx::PgConnection,
+    artifact_id: Uuid,
+    until: DateTime<Utc>,
+) -> Result<bool> {
+    let result = sqlx::query(concat!(
+        "UPDATE artifacts SET quarantine_status = $2, quarantine_until = $3, \
+                              quarantine_source = $4 \
+         WHERE id = $1 AND is_deleted = false AND ",
+        carries_no_hold_sql!(),
+    ))
+    .bind(artifact_id)
+    .bind(QuarantineStatus::Quarantined.as_str())
+    .bind(until)
+    .bind(HoldSource::Upload.as_str())
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Apply the upload-time quarantine hold to a freshly-written artifact row,
 /// inside the transaction that writes the row.
 ///

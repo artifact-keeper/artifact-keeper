@@ -104,6 +104,13 @@
     {
       "if": {
         "required": ["action"],
+        "properties": { "action": { "const": "ARTIFACT_OVERWRITTEN" } }
+      },
+      "then": { "properties": { "details": { "anyOf": [{ "$ref": "#/$defs/ArtifactOverwriteDetails" }, { "$ref": "#/$defs/TruncatedDetails" }, { "type": "null" }] } } }
+    },
+    {
+      "if": {
+        "required": ["action"],
         "properties": { "action": { "const": "SETTING_CHANGED" } }
       },
       "then": { "properties": { "details": { "anyOf": [{ "$ref": "#/$defs/SettingDetails" }, { "$ref": "#/$defs/TruncatedDetails" }, { "type": "null" }] } } }
@@ -208,6 +215,16 @@
             "upstream_mode": { "type": "string", "enum": ["online", "cache_only"] }
           }
         },
+        "immutability_change": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["previous_immutability", "immutability"],
+          "description": "Present when PATCH /api/v1/repositories/{key} changed the repository's immutability mode (#5188).",
+          "properties": {
+            "previous_immutability": { "type": "string", "enum": ["write_once", "mutable"] },
+            "immutability": { "type": "string", "enum": ["write_once", "mutable"] }
+          }
+        },
         "upstream_limits_change": {
           "type": "object",
           "additionalProperties": false,
@@ -309,6 +326,41 @@
         "size_bytes": { "type": "integer", "minimum": 0 },
         "digest": { "type": "string" },
         "uploaded_by": { "type": "string", "format": "uuid" }
+      }
+    },
+    "ArtifactOverwriteDetails": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["repository_id", "path", "artifact_id", "retired_artifact_id", "previous_digest", "digest"],
+      "description": "details for ARTIFACT_OVERWRITTEN: a mutable repository replaced the content at a path (#5188).",
+      "properties": {
+        "repository_id": { "type": "string", "format": "uuid" },
+        "path": { "type": "string" },
+        "artifact_id": { "type": "string", "format": "uuid", "description": "The artifact id the replacement was written under." },
+        "retired_artifact_id": { "type": "string", "format": "uuid" },
+        "previous_digest": { "type": "string" },
+        "digest": { "type": "string" },
+        "previous_scan_verdict": { "type": "string" },
+        "previous_scan_results": {
+          "type": "array",
+          "description": "The retired artifact's most recent scan result of each scan type.",
+          "items": {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["scan_type", "status", "findings_count", "critical_count", "high_count", "medium_count", "low_count", "info_count"],
+            "properties": {
+              "scan_type": { "type": "string" },
+              "status": { "type": "string" },
+              "findings_count": { "type": "integer" },
+              "critical_count": { "type": "integer" },
+              "high_count": { "type": "integer" },
+              "medium_count": { "type": "integer" },
+              "low_count": { "type": "integer" },
+              "info_count": { "type": "integer" },
+              "completed_at": { "type": "string", "format": "date-time" }
+            }
+          }
+        }
       }
     },
     "SettingDetails": {
