@@ -23,8 +23,8 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::services::audit_service::{
-    api_token_audit_entry, api_token_mint_audit_entry, audit_fire_and_forget, AuditAction,
-    AuditEntry, AuditService, ResourceType,
+    api_token_mint_audit_entry, audit_fire_and_forget, AuditAction, AuditEntry, AuditService,
+    ResourceType,
 };
 use crate::services::auth_config_service::AuthConfigService;
 use crate::services::auth_service::{local_login_gate, AuthService, LocalLoginGate, TimingPad};
@@ -450,7 +450,10 @@ pub async fn login(
 /// authenticated this request (#4831): the JWT in `Authorization: Bearer`, or
 /// the web UI's `ak_access_token` cookie. Access tokens minted with a refresh
 /// token carry its `family_id`; API keys, Basic credentials, access-only
-/// mints and tokens minted before #4831 carry none. The token was already
+/// mints and tokens minted before #4831 carry none. A JWT a credential
+/// exchange minted has a family of its own, so presenting one ends that JWT
+/// alone, not the session or API token it was exchanged from (its
+/// `root_family_id`, GHSA-r977-7gg9-r3gc). The token was already
 /// validated by the auth middleware; it is decoded again only to read the
 /// claim, and must belong to the authenticated user.
 fn presenting_session_family(
@@ -719,6 +722,7 @@ pub struct CreateApiTokenResponse {
 pub async fn create_api_token(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
+    headers: HeaderMap,
     Json(payload): Json<CreateApiTokenRequest>,
 ) -> Result<Json<CreateApiTokenResponse>> {
     // Refuse admin-class scopes from non-admin callers. The legacy check
@@ -752,6 +756,10 @@ pub async fn create_api_token(
     };
 
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+    // The new token expires no later than the credential minting it, and is
+    // revoked with it (GHSA-756c-4f93-5cmr).
+    let presenter =
+        crate::api::middleware::auth::mint_presenter(&auth_service, &headers, &auth).await?;
 
     let minted = auth_service
         .generate_api_token_with_policy(
@@ -759,6 +767,7 @@ pub async fn create_api_token(
             &payload.name,
             payload.scopes,
             payload.expires_in_days,
+            presenter,
         )
         .await?;
 
@@ -1019,21 +1028,13 @@ pub async fn revoke_api_token(
 ) -> Result<()> {
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
 
+    // The root's API_TOKEN_REVOKED row is written by the call that revokes
+    // it, before the cascade, so a cascade error and the retry it invites
+    // cannot lose it; a repeat DELETE only finishes the cascade
+    // (GHSA-756c-4f93-5cmr).
     auth_service
-        .revoke_api_token(token_id, auth.user_id)
+        .revoke_api_token_as(token_id, auth.user_id, auth.user_id, Some("user_self"))
         .await?;
-
-    audit_fire_and_forget(
-        state.db.clone(),
-        api_token_audit_entry(
-            AuditAction::ApiTokenRevoked,
-            auth.user_id,
-            token_id,
-            None,
-            "user_self",
-        ),
-    )
-    .await;
 
     Ok(())
 }
@@ -3241,6 +3242,7 @@ mod tests {
 mod admin_scope_policy_tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::audit_service::api_token_audit_entry;
     use axum::body::Body;
     use axum::http::{Method, Request, StatusCode};
     use axum::Extension as AxumExtension;
@@ -3552,19 +3554,31 @@ mod mint_scope_validation_tests {
         auth: AuthExtension,
         scopes: serde_json::Value,
     ) -> (StatusCode, axum::body::Bytes) {
+        mint_presenting(state, auth, scopes, None).await
+    }
+
+    /// [`mint`] with the presenting credential in `Authorization`, which a
+    /// mint by an API token reads its bound from (GHSA-756c-4f93-5cmr).
+    async fn mint_presenting(
+        state: SharedState,
+        auth: AuthExtension,
+        scopes: serde_json::Value,
+        bearer: Option<&str>,
+    ) -> (StatusCode, axum::body::Bytes) {
         let body = json!({
             "name": format!("t-{}", Uuid::new_v4()),
             "scopes": scopes,
             "expires_in_days": 30_i64,
         })
         .to_string();
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method(Method::POST)
             .uri("/tokens")
-            .header("content-type", "application/json")
-            .body(Body::from(body))
-            .unwrap();
-        tdh::send(build_app(state, auth), req).await
+            .header("content-type", "application/json");
+        if let Some(bearer) = bearer {
+            req = req.header("Authorization", format!("Bearer {bearer}"));
+        }
+        tdh::send(build_app(state, auth), req.body(Body::from(body)).unwrap()).await
     }
 
     /// The closed escalation: a non-admin presenting a `read:artifacts` API
@@ -3611,7 +3625,12 @@ mod mint_scope_validation_tests {
         let mut scoped = tdh::make_auth(user_id, &username);
         scoped.is_api_token = true;
         scoped.scopes = Some(vec!["read:artifacts".to_string()]);
-        let (status, body) = mint(state, scoped, json!(["read:artifacts"])).await;
+        let (presented, _) = AuthService::new(pool.clone(), Arc::new(state.config.clone()))
+            .generate_api_token(user_id, "presenting", vec!["read:artifacts".into()], None)
+            .await
+            .expect("presenting token");
+        let (status, body) =
+            mint_presenting(state, scoped, json!(["read:artifacts"]), Some(&presented)).await;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -4411,5 +4430,549 @@ mod personal_token_repo_selector_tests {
             .execute(&rig.pool)
             .await;
         cleanup(&rig).await;
+    }
+}
+
+// ===========================================================================
+// GHSA-756c-4f93-5cmr: an API token minted by another credential expires no
+// later than that credential, and is revoked with it.
+// ===========================================================================
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod child_token_bound_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::models::user::User;
+    use crate::services::auth_service::AuthService;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use chrono::{DateTime, Duration, Utc};
+    use serde_json::{json, Value};
+    use sqlx::PgPool;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    /// Slack, in seconds, between "no later than the parent" and the clock.
+    const SLACK: i64 = 5;
+
+    /// A user, a public local repository, the router state, and the users
+    /// and tokens to clean up. Serialised on the token expiry policy so
+    /// another test's policy cannot move the expiries measured here.
+    struct Fx {
+        pool: PgPool,
+        state: crate::api::SharedState,
+        auth: AuthService,
+        user: User,
+        repo_id: Uuid,
+        repo_key: String,
+        extra_users: Vec<Uuid>,
+        _policy: tdh::TokenPolicySerialGuard,
+    }
+
+    impl Fx {
+        async fn new(pool: &PgPool) -> Self {
+            let policy = tdh::token_policy_serial_lock().await;
+            let (user_id, _) = tdh::create_user(pool).await;
+            let (repo_id, repo_key, dir) = tdh::create_repo(pool, "local", "generic").await;
+            tdh::publish_repo(pool, repo_id).await;
+            let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+            let auth = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+            let user = load_user(pool, user_id).await;
+            Self {
+                pool: pool.clone(),
+                state,
+                auth,
+                user,
+                repo_id,
+                repo_key,
+                extra_users: Vec::new(),
+                _policy: policy,
+            }
+        }
+
+        /// An API token of `user` with `scopes`, expiring `secs` from now
+        /// (`None`: never).
+        async fn token(&self, user: Uuid, scopes: &[&str], secs: Option<i64>) -> (String, Uuid) {
+            let (tok, id) = self
+                .auth
+                .generate_api_token(
+                    user,
+                    &format!("parent-{}", Uuid::new_v4().simple()),
+                    scopes.iter().map(|s| s.to_string()).collect(),
+                    None,
+                )
+                .await
+                .expect("mint parent token");
+            sqlx::query(
+                "UPDATE api_tokens SET expires_at = NOW() + make_interval(secs => $2) \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(secs.map(|s| s as f64))
+            .execute(&self.pool)
+            .await
+            .expect("set parent expiry");
+            (tok, id)
+        }
+
+        async fn expires_at(&self, id: Uuid) -> Option<DateTime<Utc>> {
+            sqlx::query_scalar("SELECT expires_at FROM api_tokens WHERE id = $1")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await
+                .expect("read expiry")
+        }
+
+        async fn send(
+            &self,
+            method: Method,
+            uri: &str,
+            bearer: &str,
+            body: Option<Value>,
+        ) -> (StatusCode, Value) {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", format!("Bearer {bearer}"));
+            if body.is_some() {
+                req = req.header("Content-Type", "application/json");
+            }
+            let req = req
+                .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+                .unwrap();
+            let (status, bytes) =
+                tdh::send(crate::api::routes::create_router(self.state.clone()), req).await;
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+
+        /// Mint a `read:artifacts` token on `route` with `bearer`; the
+        /// status, the token and its `expires_at`.
+        async fn mint(
+            &self,
+            route: &str,
+            bearer: &str,
+            expires_in_days: Option<i64>,
+        ) -> (StatusCode, Option<String>, Option<DateTime<Utc>>) {
+            let mut body = json!({
+                "name": format!("child-{}", Uuid::new_v4().simple()),
+                "scopes": ["read:artifacts"],
+            });
+            if let Some(days) = expires_in_days {
+                body["expires_in_days"] = json!(days);
+            }
+            let (status, v) = self.send(Method::POST, route, bearer, Some(body)).await;
+            let token = v["token"].as_str().map(String::from);
+            let exp = v["expires_at"]
+                .as_str()
+                .and_then(|e| DateTime::parse_from_rfc3339(e).ok())
+                .map(|e| e.with_timezone(&Utc));
+            (status, token, exp)
+        }
+
+        async fn me(&self, bearer: &str) -> StatusCode {
+            self.send(Method::GET, "/api/v1/auth/me", bearer, None)
+                .await
+                .0
+        }
+
+        fn session(&self, user: &User) -> String {
+            self.auth
+                .generate_tokens(user)
+                .expect("session")
+                .access_token
+        }
+
+        /// The owner revokes `token_id` through `DELETE /api/v1/auth/tokens/{id}`.
+        async fn revoke(&self, user: &User, token_id: Uuid) -> StatusCode {
+            let session = self.session(user);
+            self.send(
+                Method::DELETE,
+                &format!("/api/v1/auth/tokens/{token_id}"),
+                &session,
+                None,
+            )
+            .await
+            .0
+        }
+
+        /// The four routes a user mints their own token on.
+        fn self_routes(&self) -> [String; 4] {
+            [
+                "/api/v1/auth/tokens".to_string(),
+                "/api/v1/profile/access-tokens".to_string(),
+                "/api/v1/users/me/tokens".to_string(),
+                format!("/api/v1/repositories/{}/tokens", self.repo_key),
+            ]
+        }
+
+        async fn cleanup(&self) {
+            for u in std::iter::once(self.user.id).chain(self.extra_users.iter().copied()) {
+                let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+                    .bind(u)
+                    .execute(&self.pool)
+                    .await;
+            }
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(self.repo_id)
+                .execute(&self.pool)
+                .await;
+            for u in std::iter::once(self.user.id).chain(self.extra_users.iter().copied()) {
+                let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                    .bind(u)
+                    .execute(&self.pool)
+                    .await;
+            }
+        }
+    }
+
+    async fn load_user(pool: &PgPool, id: Uuid) -> User {
+        sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("load user")
+    }
+
+    fn outlives(exp: Option<DateTime<Utc>>, parent: DateTime<Utc>) -> bool {
+        !exp.is_some_and(|e| e <= parent + Duration::seconds(SLACK))
+    }
+
+    /// An API token that expires in an hour mints a token on each of the
+    /// four self-service routes, with no requested expiry and with one
+    /// longer than its own. Every child expires no later than the parent,
+    /// and every child is refused once the parent is revoked.
+    #[tokio::test]
+    async fn minted_token_is_bounded_by_the_presenting_api_token() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let (t1, t1_id) = fx
+            .token(
+                fx.user.id,
+                &["read:artifacts", "write:repositories"],
+                Some(3600),
+            )
+            .await;
+        let t1_exp = fx.expires_at(t1_id).await.expect("T1 expires");
+        let t1_before = fx.me(&t1).await;
+
+        let mut failures = Vec::new();
+        let mut children = Vec::new();
+        for route in fx.self_routes() {
+            for days in [None, Some(30)] {
+                let (status, token, exp) = fx.mint(&route, &t1, days).await;
+                match token {
+                    Some(token) if status.is_success() => {
+                        if outlives(exp, t1_exp) {
+                            failures.push(format!(
+                                "{route} (expires_in_days {days:?}): child expires {exp:?}, \
+                                 after T1 ({t1_exp})"
+                            ));
+                        }
+                        children.push((route.clone(), token));
+                    }
+                    _ => failures.push(format!("{route}: mint -> {status}")),
+                }
+            }
+        }
+
+        for (route, token) in &children {
+            let status = fx.me(token).await;
+            if status != StatusCode::OK {
+                failures.push(format!("{route}: child before T1 is revoked -> {status}"));
+            }
+        }
+        let revoke = fx.revoke(&fx.user, t1_id).await;
+        let t1_after = fx.me(&t1).await;
+        for (route, token) in &children {
+            let status = fx.me(token).await;
+            if status != StatusCode::UNAUTHORIZED {
+                failures.push(format!("{route}: child after T1 is revoked -> {status}"));
+            }
+        }
+        fx.cleanup().await;
+
+        assert_eq!(t1_before, StatusCode::OK, "control: T1 authenticates");
+        assert!(revoke.is_success(), "control: revoke T1 -> {revoke}");
+        assert_eq!(t1_after, StatusCode::UNAUTHORIZED, "control: T1 revoked");
+        assert!(
+            failures.is_empty(),
+            "a token minted by an expiring API token must not outlive it:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// An administrator's expiring API token minting for another user
+    /// (`/users/{id}/tokens`) or a service account
+    /// (`/service-accounts/{id}/tokens`) is bounded the same way.
+    #[tokio::test]
+    async fn admin_minted_token_is_bounded_by_the_presenting_api_token() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut fx = Fx::new(&pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(fx.user.id)
+            .execute(&pool)
+            .await
+            .expect("make admin");
+        let (other, _) = tdh::create_user(&pool).await;
+        let (sa, _) = tdh::create_service_account(&pool).await;
+        fx.extra_users.extend([other, sa]);
+        let (t1, t1_id) = fx.token(fx.user.id, &["*"], Some(3600)).await;
+        let t1_exp = fx.expires_at(t1_id).await.expect("T1 expires");
+
+        let mut failures = Vec::new();
+        let mut children = Vec::new();
+        for route in [
+            format!("/api/v1/users/{other}/tokens"),
+            format!("/api/v1/service-accounts/{sa}/tokens"),
+        ] {
+            let (status, token, exp) = fx.mint(&route, &t1, None).await;
+            match token {
+                Some(token) if status.is_success() => {
+                    if outlives(exp, t1_exp) {
+                        failures.push(format!("{route}: child expires {exp:?}, after T1"));
+                    }
+                    children.push((route, token));
+                }
+                _ => failures.push(format!("{route}: mint -> {status}")),
+            }
+        }
+        for (route, token) in &children {
+            let status = fx.me(token).await;
+            if status != StatusCode::OK {
+                failures.push(format!("{route}: child before T1 is revoked -> {status}"));
+            }
+        }
+        let revoke = fx.revoke(&fx.user, t1_id).await;
+        for (route, token) in &children {
+            let status = fx.me(token).await;
+            if status != StatusCode::UNAUTHORIZED {
+                failures.push(format!("{route}: child after T1 is revoked -> {status}"));
+            }
+        }
+        fx.cleanup().await;
+
+        assert!(revoke.is_success(), "control: revoke T1 -> {revoke}");
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Revocation reaches every generation: T1 mints C, C mints G; revoking
+    /// T1 ends both. A non-expiring parent bounds nothing by expiry but is
+    /// still revoked with its children.
+    #[tokio::test]
+    async fn revoking_a_token_revokes_every_generation_it_minted() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let (t1, t1_id) = fx.token(fx.user.id, &["read:artifacts"], None).await;
+        let (s1, c, c_exp) = fx.mint("/api/v1/auth/tokens", &t1, None).await;
+        let c = c.unwrap_or_else(|| panic!("T1 mints C: {s1}"));
+        let (s2, g, _) = fx.mint("/api/v1/profile/access-tokens", &c, None).await;
+        let g = g.unwrap_or_else(|| panic!("C mints G: {s2}"));
+        let before = (fx.me(&c).await, fx.me(&g).await);
+        let revoke = fx.revoke(&fx.user, t1_id).await;
+        let after = (fx.me(&c).await, fx.me(&g).await);
+        // A repeat DELETE succeeds and writes no second row for T1.
+        let repeat = fx.revoke(&fx.user, t1_id).await;
+        // Each cascaded revocation is audited (fire-and-forget, so poll).
+        let child_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM api_tokens WHERE parent_token_id IS NOT NULL AND user_id = $1",
+        )
+        .bind(fx.user.id)
+        .fetch_all(&pool)
+        .await
+        .expect("child ids");
+        let mut audited = 0_i64;
+        for _ in 0..50 {
+            audited = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_log WHERE resource_id = ANY($1) \
+                 AND action = 'API_TOKEN_REVOKED' AND details->>'surface' = 'parent_revoked'",
+            )
+            .bind(&child_ids)
+            .fetch_one(&pool)
+            .await
+            .expect("count audit rows");
+            if audited >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let root_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM audit_log WHERE resource_id = $1 AND action = 'API_TOKEN_REVOKED'",
+        )
+        .bind(t1_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count root audit rows");
+        let _ =
+            sqlx::query("DELETE FROM audit_log WHERE resource_id = ANY($1) OR resource_id = $2")
+                .bind(&child_ids)
+                .bind(t1_id)
+                .execute(&pool)
+                .await;
+        fx.cleanup().await;
+
+        assert_eq!(c_exp, None, "a non-expiring parent leaves no expiry cap");
+        assert_eq!(before, (StatusCode::OK, StatusCode::OK), "control");
+        assert!(revoke.is_success(), "control: revoke T1 -> {revoke}");
+        assert_eq!(
+            after,
+            (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+            "C and G after T1 is revoked"
+        );
+        assert_eq!(child_ids.len(), 2, "C and G record their parents");
+        assert_eq!(audited, 2, "one audit row per cascaded revocation");
+        assert!(repeat.is_success(), "a repeat DELETE succeeds: {repeat}");
+        assert_eq!(root_rows, 1, "T1's revocation is audited once");
+    }
+
+    /// A JWT exchanged from an API token (`scopes: Some`) mints a token that
+    /// expires no later than the JWT. An interactive session mints as
+    /// before: the requested expiry, or none.
+    #[tokio::test]
+    async fn exchanged_jwt_bounds_the_mint_and_a_session_does_not() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let jwt_exp = Utc::now() + Duration::seconds(600);
+        let exchanged = fx
+            .auth
+            .generate_tokens_with_scope_capped(
+                &fx.user,
+                Some(vec!["read:artifacts".to_string()]),
+                None,
+                Some(jwt_exp),
+            )
+            .expect("exchanged JWT")
+            .access_token;
+        let (s1, _, from_jwt) = fx.mint("/api/v1/auth/tokens", &exchanged, None).await;
+        let session = fx.session(&fx.user);
+        let (s2, _, from_session) = fx.mint("/api/v1/auth/tokens", &session, None).await;
+        let (s3, _, from_session_30d) =
+            fx.mint("/api/v1/users/me/tokens", &session, Some(30)).await;
+        fx.cleanup().await;
+
+        assert!(s1.is_success() && s2.is_success() && s3.is_success());
+        assert!(
+            !outlives(from_jwt, jwt_exp),
+            "a token minted by an exchanged JWT expires {from_jwt:?}, after the JWT ({jwt_exp})"
+        );
+        assert_eq!(from_session, None, "a session mints a non-expiring token");
+        assert!(
+            from_session_30d.is_some_and(|e| e > Utc::now() + Duration::days(29)),
+            "a session gets the expiry it asks for: {from_session_30d:?}"
+        );
+    }
+    /// A device-grant CLI session is an interactive session: its JWT carries
+    /// the granted scopes (`scopes: Some`) but belongs to a refresh session,
+    /// so a 90-day mint is not capped at the 30-minute access JWT. The default
+    /// `ak auth login` at a terminal uses the device grant when the server
+    /// enables it. A scoped JWT with no refresh session (an exchange) is
+    /// still capped, and so is the device session once it is signed out.
+    #[tokio::test]
+    async fn device_grant_session_mints_like_a_session() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let pair = crate::api::handlers::device::mint_device_tokens(
+            &fx.auth,
+            &fx.user,
+            vec!["read:artifacts".to_string()],
+        )
+        .await
+        .expect("device grant");
+        let (s1, _, from_device) = fx
+            .mint("/api/v1/auth/tokens", &pair.access_token, Some(90))
+            .await;
+        let (s2, _, from_device_none) = fx
+            .mint("/api/v1/auth/tokens", &pair.access_token, None)
+            .await;
+        // The same kind of scoped JWT, never registered: capped at its exp.
+        let unregistered = fx
+            .auth
+            .generate_tokens_with_scope(&fx.user, Some(vec!["read:artifacts".to_string()]), None)
+            .expect("unregistered pair");
+        let jwt_exp = DateTime::<Utc>::from_timestamp(
+            fx.auth
+                .validate_access_token(&unregistered.access_token)
+                .expect("claims")
+                .exp,
+            0,
+        )
+        .expect("exp");
+        let (s3, _, from_unregistered) = fx
+            .mint("/api/v1/auth/tokens", &unregistered.access_token, Some(30))
+            .await;
+        // Sign the device session out (logout revokes its family): the door
+        // refuses its JWT, and its presenter is no longer unbounded (the
+        // revoked family is refused outright; without a live refresh row it
+        // would at most be capped at the JWT's expiry).
+        let family = fx
+            .auth
+            .validate_access_token(&pair.access_token)
+            .expect("device claims")
+            .family_id
+            .expect("device family");
+        fx.auth
+            .revoke_refresh_token_family(family)
+            .await
+            .expect("sign out");
+        let (s4, signed_out_token, _) = fx
+            .mint("/api/v1/auth/tokens", &pair.access_token, Some(90))
+            .await;
+        let signed_out = fx
+            .auth
+            .mint_presenter_for_credential(&pair.access_token, fx.user.id)
+            .await
+            .map(|p| p.expires_at());
+        let _ = sqlx::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
+            .bind(fx.user.id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM session_family_revocations WHERE family_id = $1")
+            .bind(family)
+            .execute(&pool)
+            .await;
+        fx.cleanup().await;
+
+        assert!(
+            s1.is_success() && s2.is_success() && s3.is_success(),
+            "{s1} {s2} {s3}"
+        );
+        assert!(
+            from_device.is_some_and(|e| e > Utc::now() + Duration::days(89)),
+            "a device-grant session gets the expiry it asks for: {from_device:?}"
+        );
+        assert_eq!(
+            from_device_none, None,
+            "and no expiry when it asks for none"
+        );
+        assert!(
+            !outlives(from_unregistered, jwt_exp),
+            "a scoped JWT with no refresh session stays capped: {from_unregistered:?}"
+        );
+        assert_eq!(
+            (s4, signed_out_token),
+            (StatusCode::UNAUTHORIZED, None),
+            "a signed-out device session cannot mint"
+        );
+        assert!(
+            match &signed_out {
+                Err(_) => true,
+                Ok(cap) => cap.is_some_and(|e| e <= Utc::now() + Duration::hours(1)),
+            },
+            "a signed-out device session's presenter is refused or capped, never unbounded: \
+             {signed_out:?}"
+        );
     }
 }
