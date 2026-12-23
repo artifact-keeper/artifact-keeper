@@ -7507,6 +7507,18 @@ mod tests {
                 .await;
         }
 
+        async fn login_failed_rows(pool: &sqlx::PgPool, provider_id: Uuid) -> i64 {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM audit_log \
+                 WHERE action = 'LOGIN_FAILED' AND details->>'provider_id' = $1 \
+                 AND details->>'provider' = 'oidc'",
+            )
+            .bind(provider_id.to_string())
+            .fetch_one(pool)
+            .await
+            .expect("count audit_log")
+        }
+
         async fn refusal_audit_reason(pool: &sqlx::PgPool, provider_id: Uuid) -> Option<String> {
             for _ in 0..50 {
                 let reason: Option<String> = sqlx::query_scalar(
@@ -7555,12 +7567,16 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("sso-6810-{}", Uuid::new_v4()));
             let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
 
+            // The nonce mismatch goes first, so its row, if it wrote one,
+            // is in place by the time the refusal's row is
+            mount_token_once(&server, sign(RS384, &issuer, "another-nonce")).await;
+            let invalid = callback(&state, provider_id).await;
+
             mount_token_once(&server, sign(RS256, &issuer, "nonce-6810")).await;
             let refused = callback(&state, provider_id).await;
             let reason = refusal_audit_reason(&pool, provider_id).await;
-
-            mount_token_once(&server, sign(RS384, &issuer, "another-nonce")).await;
-            let invalid = callback(&state, provider_id).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let rows = login_failed_rows(&pool, provider_id).await;
 
             let _ = AuthConfigService::delete_oidc(&pool, provider_id).await;
             assert!(
@@ -7568,6 +7584,7 @@ mod tests {
                 "{refused}"
             );
             assert_eq!(reason.as_deref(), Some("signing_alg_not_allowed"));
+            assert_eq!(rows, 1, "only the alg refusal writes a LOGIN_FAILED row");
             assert!(
                 matches!(&invalid, AppError::Authentication(m) if m.contains("nonce")),
                 "{invalid}"
