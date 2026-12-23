@@ -1845,6 +1845,7 @@ mod tests {
                     package_version: Some("0.15.0".to_string()),
                     fixed_version: Some("0.15.3".to_string()),
                     title: None,
+                    match_basis: "unknown".to_string(),
                 }],
             )
             .await
@@ -1922,6 +1923,7 @@ mod tests {
                     package_version: Some("0.15.0".to_string()),
                     fixed_version: None,
                     title: None,
+                    match_basis: "unknown".to_string(),
                 }],
             )
             .await
@@ -1987,6 +1989,7 @@ mod tests {
                     package_version: Some("0.15.0".to_string()),
                     fixed_version: Some("0.15.3".to_string()),
                     title: None,
+                    match_basis: "unknown".to_string(),
                 }],
             )
             .await

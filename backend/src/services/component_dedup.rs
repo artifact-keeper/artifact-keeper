@@ -435,6 +435,23 @@ pub fn merge_artifact_self_findings(
             })
         };
 
+        let match_basis = {
+            fn rank(b: crate::models::security::MatchBasis) -> u8 {
+                match b {
+                    crate::models::security::MatchBasis::VersionEvaluated => 4,
+                    crate::models::security::MatchBasis::EngineReported => 3,
+                    crate::models::security::MatchBasis::NoVersionBounds => 2,
+                    crate::models::security::MatchBasis::AmbiguousIdentity => 1,
+                    crate::models::security::MatchBasis::Unknown => 0,
+                }
+            }
+            members
+                .iter()
+                .map(|&i| findings[i].match_basis)
+                .max_by_key(|b| rank(*b))
+                .unwrap_or(base.match_basis)
+        };
+
         let merged = RawFinding {
             severity: base.severity,
             title: base.title.clone(),
@@ -451,6 +468,7 @@ pub fn merge_artifact_self_findings(
                 .iter()
                 .map(|&i| findings[i].finding_class)
                 .fold(base.finding_class, |acc, c| acc.most_severe(c)),
+            match_basis,
         };
 
         merged_at.insert(members[0], merged);
@@ -545,6 +563,7 @@ mod tests {
             source: Some(source.to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            match_basis: crate::models::security::MatchBasis::Unknown,
         }
     }
 
@@ -949,6 +968,27 @@ mod tests {
             assert_eq!(
                 merged[0].finding_class,
                 crate::models::security::FindingClass::Malicious
+            );
+        }
+    }
+
+    /// #5179: merged findings keep the strongest match basis.
+    #[test]
+    fn merge_keeps_the_strongest_match_basis() {
+        let scope = numpy_scope();
+        let mut weak = finding(Severity::High, "CVE-2024-4242", "numpy", "1.26.4", "grype");
+        weak.match_basis = crate::models::security::MatchBasis::EngineReported;
+        let mut strong = finding(Severity::High, "CVE-2024-4242", "numpy", "1.26.4", "osv");
+        strong.match_basis = crate::models::security::MatchBasis::VersionEvaluated;
+        for order in [
+            vec![weak.clone(), strong.clone()],
+            vec![strong.clone(), weak.clone()],
+        ] {
+            let merged = merge_artifact_self_findings(order, &scope);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(
+                merged[0].match_basis,
+                crate::models::security::MatchBasis::VersionEvaluated
             );
         }
     }
