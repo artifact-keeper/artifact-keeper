@@ -671,18 +671,19 @@ jobs:
       # never reads and leave the build cold anyway. A fresh namespace
       # repopulates from the first `main` push.
       #
-      # save-if: only `main` (and release/**) pushes write the cache. A
-      # cache saved under a `refs/pull/N/merge` ref can only ever be restored
-      # by that same PR, and one saved under a merge group's
-      # `gh-readonly-queue/...` ref by nothing at all; every PR and merge
-      # group restores from the `refs/heads/main` entry (exact key or prefix
-      # fallback). The repository sits at the 10 GiB cache limit, and
-      # per-ref entries nobody restores are what push main's own entries out.
+      # save-if: only `main` writes the cache. A cache saved under a
+      # `refs/pull/N/merge` ref can only ever be restored by that same PR,
+      # and one saved under a merge group's `gh-readonly-queue/...` ref by
+      # nothing at all; every PR, merge group and release branch restores
+      # from the `refs/heads/main` entry (exact key or prefix fallback).
+      # `release/**` pushes saved their own copy until 2026-12-22: about
+      # 2.7 GB per line, which with three lines filled the 10 GB cache limit
+      # and evicted main's entries, so PR runs compiled ~780 crates cold.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v2-rust
           shared-key: clippy
-          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -1283,7 +1284,7 @@ jobs:
         with:
           prefix-key: v1-rust
           shared-key: unit-shard-instrumented
-          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && matrix.shard == 'router' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 'router' }}
 
       # Resolve and fetch in a step of its own, with a retry -- the recipe
       # the pool job adopted after a stale/truncated crates.io index failed
@@ -1689,7 +1690,7 @@ jobs:
         with:
           prefix-key: v2-rust
           shared-key: integration
-          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Resolve and fetch in a step of its own with a retry, after a
       # stale/truncated crates.io index failed `main` before any test ran
@@ -2213,7 +2214,7 @@ jobs:
         with:
           prefix-key: v2-rust
           shared-key: integration
-          save-if: ${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
+          save-if: false
 
       - name: Fetch dependencies
         run: |

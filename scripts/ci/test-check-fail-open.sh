@@ -59,6 +59,7 @@ mod tests {
 }
 RS
 printf 'pub fn evaluate() -> bool { true }\n' >"$src/services/policy_service.rs"
+printf 'pub fn upload() {}\n' >"$src/services/artifact_service.rs"
 printf 'pub fn classify() -> u8 { 0 }\n' >"$src/services/scan_state.rs"
 cat >"$src/services/other.rs" <<'RS'
 // Not a gate module: the Rust rules do not look here.
@@ -176,6 +177,28 @@ without $X 'pub const A: &str = concat!("WHERE id = $1 AND ", quarantine_may_lan
   "a blessed macro call passes"
 without $X 'pub const A: &str = "WHERE s.verdict IN ('"'"'clean'"'"', '"'"'flagged'"'"')";' \
   "a list of non-hold statuses away from the column passes"
+COPY_OPEN='-- the compile-checked macro (pinned by a test there).'
+COPY_SQL='WHERE NOT (a.quarantine_status IS NULL OR a.quarantine_status = '"'"'released'"'"')'
+without services/artifact_service.rs "pub const U: &str = \"ON CONFLICT DO UPDATE SET
+    $COPY_OPEN
+    $COPY_SQL,
+    name = EXCLUDED.name\";" \
+  "a listed blessed copy passes"
+with services/artifact_service.rs "pub const U: &str = \"ON CONFLICT DO UPDATE SET
+    $COPY_SQL,
+    name = EXCLUDED.name\";" \
+  "the copy without its opening is counted" status-sql
+with services/artifact_service.rs "pub const U: &str = \"$COPY_OPEN $COPY_OPEN
+    $COPY_SQL,
+    name = EXCLUDED.name\";" \
+  "a copy whose opening appears twice is counted" status-sql
+with services/artifact_service.rs "pub const U: &str = \"$COPY_OPEN
+    name = EXCLUDED.name, $COPY_SQL\";" \
+  "SQL after the copy's end is counted" status-sql
+with $X "pub const U: &str = \"$COPY_OPEN
+    $COPY_SQL,
+    name = EXCLUDED.name\";" \
+  "the copy's opening in another file exempts nothing" status-sql
 without db/schema.rs 'pub const B: &str = "quarantine_status NOT IN ('"'"'quarantined'"'"')";' \
   "the schema layer is exempt"
 
