@@ -509,7 +509,7 @@ impl From<&Artifact> for ArtifactInfo {
 /// redundant-but-successful write into a failed upload, so a failed probe
 /// falls back to writing. A backend that is genuinely down still surfaces its
 /// error from the write itself.
-async fn dedup_probe(storage: &dyn StorageBackend, storage_key: &str) -> bool {
+pub(crate) async fn dedup_probe(storage: &dyn StorageBackend, storage_key: &str) -> bool {
     match storage.content_already_stored(storage_key).await {
         Ok(exists) => exists,
         Err(e) => {
