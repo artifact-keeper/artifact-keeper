@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{DefaultBodyLimit, Extension, Path, Query, State},
     routing::{get, post},
     Router,
 };
@@ -34,11 +34,19 @@ use crate::services::config_document::{
 use crate::services::repository_service::{RepoVisibility, RepositoryService};
 use crate::services::upstream_filter::UpstreamFilter;
 
+/// Request-body limit of `POST /import`. The document carries every
+/// repository of the instance with its settings, a few KiB each, so an
+/// instance with thousands of repositories posts several MiB; the admin
+/// nest's 1 MiB default would refuse it. Only an administrator reaches the
+/// handler: `admin_middleware` answers everyone else before the body is read.
+pub(crate) const CONFIG_IMPORT_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Routes nested at `/api/v1/admin/config` (behind `admin_middleware`).
 pub fn router() -> Router<SharedState> {
-    Router::new()
-        .route("/export", get(export_config))
-        .route("/import", post(import_config))
+    Router::new().route("/export", get(export_config)).route(
+        "/import",
+        post(import_config).layer(DefaultBodyLimit::max(CONFIG_IMPORT_BODY_LIMIT_BYTES)),
+    )
 }
 
 #[derive(OpenApi)]
