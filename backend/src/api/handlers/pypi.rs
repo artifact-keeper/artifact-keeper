@@ -17596,6 +17596,14 @@ mod tests {
 
         tdh::wait_for_cache_commit(&tmp, wheel_body.len() as u64).await;
         let cache_path = "simple/numpy/numpy-2.0.0-py3-none-any.whl";
+        // The sidecar becomes visible before the writer invalidates the
+        // cached metadata miss. Wait for this wheel's publish tail too.
+        crate::services::proxy_service::await_catalog_fill(
+            repo_id,
+            |path| path == cache_path,
+            std::time::Duration::from_secs(60),
+        )
+        .await;
         let metadata_key = crate::services::proxy_service::ProxyService::cache_metadata_key(
             &crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
             &repo_key,
