@@ -1,0 +1,13 @@
+name: Mac build trial (throwaway)
+on:
+  push:
+    branches: [fix/7476-mac-build-trial]
+permissions: {}
+jobs:
+  build-binaries:
+    name: Build
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-binaries.yml
+    with:
+      names: '["artifact-keeper-darwin-amd64","artifact-keeper-darwin-arm64"]'

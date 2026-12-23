@@ -60,7 +60,7 @@ jobs:
               {"name": "artifact-keeper-linux-amd64", "target": "x86_64-unknown-linux-gnu", "os": "ubuntu-latest", "features": "vendored-openssl,jemalloc"},
               {"name": "artifact-keeper-linux-arm64", "target": "aarch64-unknown-linux-gnu", "os": "ubuntu-latest", "features": "vendored-openssl,jemalloc"},
               {"name": "artifact-keeper-darwin-amd64", "target": "x86_64-apple-darwin", "os": "macos-15-intel", "features": "vendored-openssl"},
-              {"name": "artifact-keeper-darwin-arm64", "target": "aarch64-apple-darwin", "os": "macos-latest", "features": "vendored-openssl"},
+              {"name": "artifact-keeper-darwin-arm64", "target": "aarch64-apple-darwin", "os": "macos-15-intel", "features": "vendored-openssl"},
               {"name": "artifact-keeper-windows-amd64", "target": "x86_64-pc-windows-gnu", "os": "ubuntu-latest", "features": "vendored-openssl"}
             ]
         run: |
@@ -141,12 +141,24 @@ jobs:
           swapon --show
           free -m
 
-      - name: Install build dependencies (macOS)
+      # protoc is all the build needs. The release's own universal binary,
+      # pinned by sha256 like the one in docker/Dockerfile.backend, because
+      # `brew install protobuf` hung past 10 minutes on the Intel runner.
+      - name: Install protoc (macOS)
         if: runner.os == 'macOS'
-        timeout-minutes: 10
+        timeout-minutes: 5
         env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: brew install protobuf || { sleep 10; brew install protobuf; }
+          PROTOC_VERSION: '36.1'
+          PROTOC_SHA256: 09cd927fd2a132e8fa5e2663f4cb6f11168126eb62cf21da68b51d74c2107a7e
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/protoc.zip"
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 60 \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-osx-universal_binary.zip" -o "$zip"
+          echo "${PROTOC_SHA256}  ${zip}" | shasum -a 256 -c -
+          unzip -q "$zip" -d "$RUNNER_TEMP/protoc"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
 
       # #6218: the macos-latest runner is a 3-core M1 VM with 7 GiB of RAM
       # and no fixed swap. With the release profile's `codegen-units = 1`
