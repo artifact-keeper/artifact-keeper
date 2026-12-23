@@ -773,6 +773,40 @@ mod tests {
         }
     }
 
+    /// #7270: the dataset pattern the Hugging Face page documents admits a
+    /// dataset's three path shapes, and a pattern written for models refuses
+    /// them, so an existing allow-list does not widen.
+    #[test]
+    fn documented_huggingface_dataset_filter_admits_dataset_paths_only() {
+        const PATTERN: &str = "^(api/)?datasets/acme/[^/]+(/|$)";
+        for doc in [
+            include_str!("../../../docs/huggingface.md"),
+            include_str!("../../../docs/upstream-filter.md"),
+        ] {
+            assert!(doc.contains(&format!("`{PATTERN}`")));
+        }
+        let datasets = compiled(&[PATTERN], &[]);
+        let models = compiled(&["^(api/models/)?acme/[^/]+(/|$)"], &[]);
+        let dataset_paths = |id: &str| {
+            [
+                format!("api/datasets/{id}"),
+                format!("api/datasets/{id}/revision/main"),
+                format!("api/datasets/{id}/tree/main?recursive=true"),
+                format!("datasets/{id}/resolve/main/data/train.parquet"),
+            ]
+        };
+        for path in dataset_paths("acme/faces") {
+            assert!(datasets.allows(&path), "{path}");
+            assert!(!models.allows(&path), "{path}");
+        }
+        for path in dataset_paths("acme-evil/faces")
+            .into_iter()
+            .chain(hf_upstream_paths("acme/faces"))
+        {
+            assert!(!datasets.allows(&path), "{path}");
+        }
+    }
+
     /// #5290: the general page's two-shape rows (npm and Hugging Face).
     #[test]
     fn documented_two_shape_patterns_in_the_general_page_hold() {
