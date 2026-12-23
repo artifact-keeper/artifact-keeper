@@ -3939,6 +3939,7 @@ jobs:
       backend: ${{ steps.filter.outputs.backend }}
       openscap: ${{ steps.filter.outputs.openscap }}
       docker: ${{ steps.filter.outputs.docker }}
+      edge_tls: ${{ steps.filter.outputs.edge_tls }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
@@ -3969,6 +3970,21 @@ jobs:
               - 'docker/**'
               # The image smoke the build job runs (#6752).
               - 'scripts/ci/tls-pq-smoke.sh'
+            edge_tls:
+              - 'docker-compose.yml'
+              - 'docker/Caddyfile'
+              - 'scripts/ci/tls-pq-edge-smoke.sh'
+              - '.github/workflows/ci.yml'
+
+  edge-tls-smoke:
+    name: Compose edge TLS smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: detect-changes
+    if: needs.detect-changes.outputs.edge_tls == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash scripts/ci/tls-pq-edge-smoke.sh
 
   build-backend-image:
     name: 🐳 Build Backend Image
@@ -4295,7 +4311,7 @@ jobs:
     # Not smoke-e2e, build-backend-image or build-openscap-image: they are
     # advisory (see the container-chain note in the step below), and a
     # `needs` edge would make this required context wait ~25 min for them.
-    needs: [changes, detect-changes, release-bump, check-rust, windows-cross-check, test-backend-unit-shard, test-backend-unit, workflow-contracts, shell-tests, version-pin-bump, scanner-adapter-go, go-floor-agreement, coverage-gates, security-audit]
+    needs: [changes, detect-changes, edge-tls-smoke, release-bump, check-rust, windows-cross-check, test-backend-unit-shard, test-backend-unit, workflow-contracts, shell-tests, version-pin-bump, scanner-adapter-go, go-floor-agreement, coverage-gates, security-audit]
     if: always()
     # The coverage decision reads the PR's live labels/draft state, the
     # override label's `labeled` events and `/coverage-override` comments,
@@ -4319,6 +4335,9 @@ jobs:
         # directly into the script body so a job result string can never alter
         # the shell control flow.
         env:
+          RESULT_EDGE_TLS: ${{ needs.edge-tls-smoke.result }}
+          EDGE_TLS_CHANGED: ${{ needs.detect-changes.outputs.edge_tls }}
+          RESULT_DETECT_CHANGES: ${{ needs.detect-changes.result }}
           RESULT_CHECK_RUST: ${{ needs.check-rust.result }}
           RESULT_WINDOWS_CHECK: ${{ needs.windows-cross-check.result }}
           RESULT_UNIT: ${{ needs.test-backend-unit.result }}
@@ -4355,6 +4374,21 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
 
           failed=false
+
+          # Only unrelated changes and merge groups may skip this smoke test.
+          case "$RESULT_DETECT_CHANGES:$EDGE_TLS_CHANGED:$RESULT_EDGE_TLS" in
+            success:true:success|success:false:skipped) ;;
+            skipped::skipped)
+              if [[ "$GITHUB_EVENT_NAME" != "merge_group" ]]; then
+                echo "::error::Edge TLS change detection was skipped"
+                failed=true
+              fi
+              ;;
+            *)
+              echo "::error::Unexpected edge TLS result ($RESULT_DETECT_CHANGES/$EDGE_TLS_CHANGED/$RESULT_EDGE_TLS)"
+              failed=true
+              ;;
+          esac
 
           # Docs-only PRs legitimately skip the Tier 1 jobs (see the
           # `changes` job). Version-bump-only release PRs legitimately skip
