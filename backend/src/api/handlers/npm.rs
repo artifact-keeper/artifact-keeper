@@ -6674,6 +6674,79 @@ fn json_contains_nul(value: &serde_json::Value) -> bool {
     }
 }
 
+/// The `_attachments` entry that holds the tarball of `package_name@version`.
+///
+/// Matched by name only (#7389). npm clients key the tarball by the FULL
+/// package name (`@scope/name-1.0.0.tgz`); the unscoped file name
+/// (`name-1.0.0.tgz`) is accepted as well. There is no fallback to "some other
+/// attachment": a publish may also carry a `.sigstore` provenance bundle, which
+/// used to be stored and served as the package because it sorts before the
+/// `.tgz`.
+#[allow(clippy::result_large_err)]
+fn find_npm_tarball_attachment<'a>(
+    package_name: &str,
+    version: &str,
+    tarball_filename: &str,
+    attachments_obj: &'a serde_json::Map<String, serde_json::Value>,
+) -> Result<&'a serde_json::Value, Response> {
+    let full_name_key = format!("{}-{}.tgz", package_name, version);
+    attachments_obj
+        .get(&full_name_key)
+        .or_else(|| attachments_obj.get(tarball_filename))
+        .ok_or_else(|| {
+            AppError::Validation(format!(
+                "No tarball attachment found for version {}: expected '{}' in '_attachments'",
+                version, full_name_key
+            ))
+            .into_response()
+        })
+}
+
+/// Refuse a publish whose tarball is not the one its own metadata describes
+/// (#7389): `dist.integrity` (the strongest supported SRI token) and
+/// `dist.shasum` are each compared with the decoded bytes.
+///
+/// A digest that is absent or not in a form [`parse_npm_sri`] /
+/// [`normalize_npm_shasum`] accept is not checked, the same rule the proxy
+/// download gate applies: clients that send no digest keep working.
+#[allow(clippy::result_large_err)]
+fn verify_npm_publish_digests(
+    version: &str,
+    version_data: &serde_json::Value,
+    tarball_bytes: &[u8],
+    sha256: &str,
+    sha1: &str,
+) -> Result<(), Response> {
+    use crate::services::proxy_service::CacheCommitDigest;
+
+    let sent = |field: &str| version_data.get("dist")?.get(field)?.as_str();
+    let mismatch = |field: &str| {
+        AppError::Validation(format!(
+            "The tarball for version {} does not match the 'dist.{}' sent with it",
+            version, field
+        ))
+        .into_response()
+    };
+
+    let integrity_matches = match sent("integrity").and_then(parse_npm_sri) {
+        Some(CacheCommitDigest::Sha512Hex(expected)) => {
+            format!("{:x}", sha2::Sha512::digest(tarball_bytes)) == expected
+        }
+        Some(CacheCommitDigest::Sha256Hex(expected)) => sha256 == expected,
+        Some(CacheCommitDigest::Sha1Hex(expected)) => sha1 == expected,
+        None => true,
+    };
+    if !integrity_matches {
+        return Err(mismatch("integrity"));
+    }
+
+    let shasum = sent("shasum").and_then(|raw| normalize_npm_shasum(&raw.to_ascii_lowercase()));
+    if shasum.is_some_and(|expected| expected != sha1) {
+        return Err(mismatch("shasum"));
+    }
+    Ok(())
+}
+
 /// Extract and decode the tarball for a single version from the attachments map.
 #[allow(clippy::result_large_err)]
 fn extract_version_tarball(
@@ -6682,20 +6755,9 @@ fn extract_version_tarball(
     version_data: serde_json::Value,
     attachments_obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<NpmVersionToPublish, Response> {
-    let tarball_filename = if package_name.starts_with('@') {
-        let short_name = package_name.rsplit('/').next().unwrap_or(package_name);
-        format!("{}-{}.tgz", short_name, version)
-    } else {
-        format!("{}-{}.tgz", package_name, version)
-    };
-
-    let attachment_data = attachments_obj
-        .get(&tarball_filename)
-        .or_else(|| attachments_obj.values().next())
-        .ok_or_else(|| {
-            AppError::Validation(format!("No attachment found for version {}", version))
-                .into_response()
-        })?;
+    let tarball_filename = build_npm_tarball_filename(package_name, version);
+    let attachment_data =
+        find_npm_tarball_attachment(package_name, version, &tarball_filename, attachments_obj)?;
 
     let base64_data = attachment_data
         .get("data")
@@ -6712,6 +6774,7 @@ fn extract_version_tarball(
     hasher.update(&tarball_bytes);
     let sha256 = format!("{:x}", hasher.finalize());
     let sha1 = compute_npm_sha1(&tarball_bytes);
+    verify_npm_publish_digests(version, &version_data, &tarball_bytes, &sha256, &sha1)?;
 
     Ok(NpmVersionToPublish {
         version: version.to_string(),
@@ -12403,22 +12466,123 @@ mod tests {
         assert_eq!(ver.sha256.len(), 64);
     }
 
+    /// The key an npm client sends (the full name) and the unscoped file name
+    /// both match, and the stored file name is the unscoped one either way.
     #[test]
     fn test_extract_version_tarball_scoped() {
-        let attachments = make_attachments("core-7.0.0.tgz", b"scoped data");
-
-        let ver =
-            extract_version_tarball("@babel/core", "7.0.0", serde_json::json!({}), &attachments)
-                .unwrap();
-        assert_eq!(ver.tarball_filename, "core-7.0.0.tgz");
+        for key in ["@babel/core-7.0.0.tgz", "core-7.0.0.tgz"] {
+            let attachments = make_attachments(key, b"scoped data");
+            let ver = extract_version_tarball(
+                "@babel/core",
+                "7.0.0",
+                serde_json::json!({}),
+                &attachments,
+            )
+            .unwrap();
+            assert_eq!(ver.tarball_filename, "core-7.0.0.tgz", "key {key}");
+            assert_eq!(ver.tarball_bytes, b"scoped data", "key {key}");
+        }
     }
 
+    /// #7389: `npm publish --provenance` sends a `.sigstore` bundle next to the
+    /// tarball. It sorts before the `.tgz`, so the old first-attachment
+    /// fallback stored the bundle as the package (base64 `data`), or failed the
+    /// publish with 400 (raw JSON `data`, what libnpmpublish sends).
     #[test]
-    fn test_extract_version_tarball_falls_back_to_first_attachment() {
-        let attachments = make_attachments("different-name.tgz", b"fallback data");
-        assert!(
-            extract_version_tarball("mylib", "1.0.0", serde_json::json!({}), &attachments).is_ok()
-        );
+    fn test_extract_version_tarball_ignores_other_attachments_7389() {
+        let bundle_b64 = base64::engine::general_purpose::STANDARD.encode(b"{\"bundle\":1}");
+        for (package, extra_key, extra_data) in [
+            ("@scope/prov", "@scope/prov-1.0.0.sigstore", &*bundle_b64),
+            (
+                "@scope/prov",
+                "@scope/prov-1.0.0.sigstore",
+                "{\"bundle\":1}",
+            ),
+            ("@scope/prov", "@scope/prov-1.0.0.aaa-extra", &*bundle_b64),
+            ("prov", "prov-1.0.0.sigstore", &*bundle_b64),
+        ] {
+            let mut attachments = make_attachments(&format!("{package}-1.0.0.tgz"), b"the tarball");
+            attachments.insert(
+                extra_key.to_string(),
+                serde_json::json!({ "data": extra_data }),
+            );
+            let ver =
+                extract_version_tarball(package, "1.0.0", serde_json::json!({}), &attachments)
+                    .unwrap_or_else(|r| panic!("{extra_key}: refused with {}", r.status()));
+            assert_eq!(ver.tarball_bytes, b"the tarball", "{extra_key}");
+        }
+    }
+
+    /// #7389: no attachment is named after the version, so nothing is stored.
+    #[test]
+    fn test_extract_version_tarball_rejects_unmatched_attachment_7389() {
+        for (package, key) in [
+            ("mylib", "different-name.tgz"),
+            ("mylib", "mylib-2.0.0.tgz"),
+            ("@scope/prov", "@scope/prov-1.0.0.sigstore"),
+            ("@scope/prov", "@other/prov-1.0.0.tgz"),
+        ] {
+            let attachments = make_attachments(key, b"some bytes");
+            let refused =
+                extract_version_tarball(package, "1.0.0", serde_json::json!({}), &attachments)
+                    .err()
+                    .unwrap_or_else(|| panic!("{package} accepted attachment {key}"));
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{key}");
+        }
+    }
+
+    /// #7389: the digests sent with a version must describe its tarball. A
+    /// missing or unusable digest is not a mismatch.
+    #[test]
+    fn test_extract_version_tarball_checks_sent_digests_7389() {
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let sri512 = |bytes: &[u8]| format!("sha512-{}", b64(&sha2::Sha512::digest(bytes)));
+        let sri256 = |bytes: &[u8]| format!("sha256-{}", b64(&Sha256::digest(bytes)));
+        let good: &[u8] = b"the tarball";
+        let bad: &[u8] = b"another tarball";
+        let attachments = make_attachments("pkg-1.0.0.tgz", good);
+
+        for (dist, accepted) in [
+            (serde_json::json!({ "integrity": sri512(good) }), true),
+            (serde_json::json!({ "integrity": sri256(good) }), true),
+            (
+                serde_json::json!({ "shasum": compute_npm_sha1(good) }),
+                true,
+            ),
+            (
+                serde_json::json!({ "shasum": compute_npm_sha1(good).to_uppercase() }),
+                true,
+            ),
+            (serde_json::json!({}), true),
+            (
+                serde_json::json!({ "integrity": "sha512-short", "shasum": "nope" }),
+                true,
+            ),
+            (serde_json::json!({ "integrity": sri512(bad) }), false),
+            (serde_json::json!({ "integrity": sri256(bad) }), false),
+            (
+                serde_json::json!({ "shasum": compute_npm_sha1(bad) }),
+                false,
+            ),
+            (
+                serde_json::json!({ "integrity": sri512(good), "shasum": compute_npm_sha1(bad) }),
+                false,
+            ),
+        ] {
+            let result = extract_version_tarball(
+                "pkg",
+                "1.0.0",
+                serde_json::json!({ "dist": dist.clone() }),
+                &attachments,
+            );
+            match result {
+                Ok(_) => assert!(accepted, "accepted {dist}"),
+                Err(refused) => {
+                    assert!(!accepted, "refused {dist}");
+                    assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{dist}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -25499,6 +25663,111 @@ mod delete_cleanup_5604_tests {
         );
         assert_eq!(listed.0, "1.1.0");
         assert_eq!(listed.1, vec!["1.1.0", "1.0.0"]);
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod publish_attachments_7389_tests {
+    //! #7389: a hosted publish stores the tarball attachment, never another
+    //! attachment of the same document.
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use base64::Engine;
+
+    const TARBALL: &[u8] = b"the published tarball";
+    const BUNDLE: &str = r#"{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}"#;
+
+    fn sri512(bytes: &[u8]) -> String {
+        use sha2::Digest;
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes))
+        )
+    }
+
+    /// The document `npm publish` sends, with attachments keyed by the full
+    /// package name; `bundle_data` adds the one `--provenance` sends.
+    fn publish_body(package: &str, bundle_data: Option<&str>, integrity: &str) -> bytes::Bytes {
+        let tarball_b64 = base64::engine::general_purpose::STANDARD.encode(TARBALL);
+        let mut attachments = serde_json::json!({
+            format!("{package}-1.0.0.tgz"): {
+                "content_type": "application/octet-stream",
+                "data": tarball_b64,
+                "length": TARBALL.len(),
+            },
+        });
+        if let Some(data) = bundle_data {
+            attachments[format!("{package}-1.0.0.sigstore")] = serde_json::json!({
+                "content_type": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                "data": data,
+                "length": data.len(),
+            });
+        }
+        bytes::Bytes::from(
+            serde_json::json!({
+                "_id": package,
+                "name": package,
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": { "1.0.0": {
+                    "name": package,
+                    "version": "1.0.0",
+                    "dist": { "integrity": integrity },
+                } },
+                "_attachments": attachments,
+            })
+            .to_string(),
+        )
+    }
+
+    async fn publish(fx: &tdh::Fixture, name: &str, body: bytes::Bytes) -> StatusCode {
+        let uri = format!("/{}/@demo%2f{name}", fx.repo_key);
+        tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::put_json(uri, body),
+        )
+        .await
+        .0
+    }
+
+    async fn download(fx: &tdh::Fixture, name: &str) -> (StatusCode, bytes::Bytes) {
+        let uri = format!("/{}/@demo/{name}/-/{name}-1.0.0.tgz", fx.repo_key);
+        tdh::send(fx.router_with_auth(super::router()), tdh::get(uri)).await
+    }
+
+    #[tokio::test]
+    async fn scoped_publish_with_a_provenance_bundle_serves_the_tarball_7389_db() {
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        tdh::grant_repo_role(&fx.pool, fx.repo_id, fx.user_id, "repository-owner").await;
+        let bundle_b64 = base64::engine::general_purpose::STANDARD.encode(BUNDLE);
+        // Raw JSON is what libnpmpublish sends; base64 is the variant that used
+        // to be stored and served as the package.
+        for (name, bundle_data) in [("raw", BUNDLE), ("encoded", bundle_b64.as_str())] {
+            let body = publish_body(
+                &format!("@demo/{name}"),
+                Some(bundle_data),
+                &sri512(TARBALL),
+            );
+            assert_eq!(publish(&fx, name, body).await, StatusCode::OK, "{name}");
+            let (status, served) = download(&fx, name).await;
+            assert_eq!(status, StatusCode::OK, "{name}");
+            assert_eq!(served.as_ref(), TARBALL, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_whose_integrity_is_for_other_bytes_stores_nothing_7389_db() {
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        tdh::grant_repo_role(&fx.pool, fx.repo_id, fx.user_id, "repository-owner").await;
+        let body = publish_body("@demo/wrong", None, &sri512(b"other bytes"));
+        assert_eq!(publish(&fx, "wrong", body).await, StatusCode::BAD_REQUEST);
+        assert_eq!(download(&fx, "wrong").await.0, StatusCode::NOT_FOUND);
     }
 }
 
