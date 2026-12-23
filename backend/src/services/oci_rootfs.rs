@@ -589,7 +589,8 @@ impl RootfsBuilder {
             match std::fs::symlink_metadata(&source) {
                 Ok(m) if m.is_file() && source != target => {
                     remove_any(&target)?;
-                    std::fs::hard_link(&source, &target).map_err(|e| hard_link_error(&target, e))?;
+                    std::fs::hard_link(&source, &target)
+                        .map_err(|e| hard_link_error(&target, e))?;
                 }
                 _ => {}
             }
@@ -1176,7 +1177,11 @@ mod tests {
     #[test]
     fn hard_link_limit_points_to_the_shared_workspace() {
         let path = Path::new("rootfs/bin/tool");
-        let err = hard_link_error(path, std::io::ErrorKind::TooManyLinks.into());
+        #[cfg(target_os = "linux")]
+        let cause = std::io::Error::from_raw_os_error(libc::EMLINK);
+        #[cfg(not(target_os = "linux"))]
+        let cause = std::io::Error::from(std::io::ErrorKind::TooManyLinks);
+        let err = hard_link_error(path, cause);
         assert!(matches!(err, AppError::Internal(_)));
         let message = err.to_string();
         assert!(message.contains("EMLINK"));
