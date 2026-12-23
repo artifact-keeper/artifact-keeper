@@ -16388,6 +16388,40 @@ mod registration_only_upstream_6645_tests {
     }
 
     #[tokio::test]
+    async fn a_virtual_repository_lists_the_versions_of_a_registration_only_member() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let registration =
+            serde_json::json!({"items": [{"@id": "p", "items": [leaf(&base, "1.0.0")]}]});
+        mount_feed(&upstream, registration, b"x").await;
+        let state = remote_state(&fx, &upstream).await;
+        let (virtual_id, virtual_key, virtual_dir) =
+            tdh::create_repo(&fx.pool, "virtual", "nuget").await;
+        tdh::link_virtual_member(&fx.pool, virtual_id, fx.repo_id, 1).await;
+
+        let resp = super::flatcontainer_versions(
+            axum::extract::State(state),
+            axum::Extension(tdh::admin_auth_ext()),
+            axum::extract::Path((virtual_key, "demo.pkg".to_string())),
+        )
+        .await;
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        tdh::cleanup_member_repo(&fx.pool, virtual_id, &virtual_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"versions": ["1.0.0"]})
+        );
+    }
+
+    #[tokio::test]
     async fn a_package_the_registrations_do_not_have_is_not_found() {
         let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
             return;
