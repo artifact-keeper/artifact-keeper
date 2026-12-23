@@ -715,6 +715,24 @@ fn classify_oci(lower: &str) -> Mutability {
     Mutability::mutable_default()
 }
 
+/// Go module proxy protocol documents: `<module>/@v/list`,
+/// `<module>/@latest` and `<module>/@v/<version>.info`. They are not module
+/// files, and `proxy.golang.org` sends no `Last-Modified` on them, so the
+/// Package Age Policy would otherwise start a hold at the moment of the
+/// fetch while the sibling `.mod` (which does carry `Last-Modified`) is
+/// already served. The `.mod` and `.zip` stay under that hold, as do the
+/// checksum-database paths cached under `sumdb/` (#7052).
+fn is_go_protocol_metadata(path: &str) -> bool {
+    if path.starts_with("sumdb/") {
+        return false;
+    }
+    if path.ends_with("/@v/list") || path.ends_with("/@latest") {
+        return true;
+    }
+    path.rsplit_once("/@v/")
+        .is_some_and(|(_, leaf)| !leaf.contains('/') && leaf.ends_with(".info"))
+}
+
 /// Go module proxy: `<module>/@v/<version>.{info,mod,zip}` is immutable only
 /// for a canonical `vMAJOR.MINOR.PATCH[-pre][+build]` version (pseudo-versions
 /// and `+incompatible` included). `@v/list`, `@latest` and a query such as
@@ -1110,8 +1128,9 @@ fn hf_revision_verdict(rev: &str) -> HfPath {
 /// Whether `path` is a package's version listing: an npm packument, a PyPI
 /// simple page, a `maven-metadata.xml` (or one of its checksums) or a Cargo
 /// sparse index file (#5933), a NuGet version list, registration index or
-/// page, or a Terraform registry `versions` or mirror download document
-/// (#7232). Upstream rewrites these on every publish, so the Package Age
+/// page, a Terraform registry `versions` or mirror download document
+/// (#7232), or a Go `.info`, `@v/list` or `@latest` document (#7052).
+/// Upstream rewrites these on every publish, so the Package Age
 /// Policy holds the files they point at, never the listing.
 /// Narrower than "not immutable": a mutable payload (a SNAPSHOT jar, a Cargo
 /// `download` redirect) is still held.
@@ -1137,6 +1156,7 @@ pub fn is_version_listing(format: &RepositoryFormat, path: &str) -> bool {
             is_nuget_listing_path(&lower)
         }
         RepositoryFormat::Terraform => is_terraform_listing_path(&lower),
+        RepositoryFormat::Go => is_go_protocol_metadata(&lower),
         _ => false,
     }
 }
@@ -1484,6 +1504,35 @@ fn is_pypi_package_file(leaf: &str, pep658: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_protocol_metadata_is_a_listing_only_for_go() {
+        let metadata = [
+            "github.com/magefile/mage/@v/list",
+            "github.com/magefile/mage/@v/v1.17.1.info",
+            "github.com/magefile/mage/@latest",
+            "/github.com/pelletier/go-toml/v2/@v/v2.2.3.info",
+            "github.com/!azure/go-sdk/@v/v2.0.0.info",
+        ];
+        for path in metadata {
+            assert!(is_version_listing(&RepositoryFormat::Go, path), "{path}");
+        }
+        let held = [
+            "github.com/magefile/mage/@v/v1.17.1.mod",
+            "github.com/magefile/mage/@v/v1.17.1.zip",
+            "sumdb/sum.golang.org/latest",
+            "sumdb/sum.golang.org/lookup/github.com/magefile/mage@v1.17.1",
+        ];
+        for path in held {
+            assert!(!is_version_listing(&RepositoryFormat::Go, path), "{path}");
+        }
+        // The exemption is scoped to Go repositories (#7052).
+        for format in [RepositoryFormat::Generic, RepositoryFormat::Conan] {
+            for path in metadata {
+                assert!(!is_version_listing(&format, path), "{format:?} {path}");
+            }
+        }
+    }
 
     #[test]
     fn version_listings_are_the_metadata_files_only() {
