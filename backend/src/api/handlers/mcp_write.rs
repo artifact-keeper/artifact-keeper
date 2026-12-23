@@ -815,14 +815,6 @@ async fn edit_impl(
             return Err(resp);
         }
     };
-    // New bytes are a new upload: the repository's upload quarantine hold
-    // applies as on a publish.
-    crate::services::quarantine_service::apply_upload_hold_hosted(
-        &state.db,
-        repo.id,
-        current.artifact_id,
-    )
-    .await;
     mcp_lint::record_after_write(
         &state.db,
         current.artifact_id,
@@ -925,10 +917,14 @@ async fn write_edit(
             serde_json::json!({}),
         ));
     }
-    sqlx::query(
-        "UPDATE artifacts SET size_bytes = $2, checksum_sha256 = $3, storage_key = $4, \
+    // New bytes start a new upload hold (GHSA-7jgx-44vm-93pr): the row's
+    // lapsable hold state is cleared here and the hold applied before commit.
+    sqlx::query(concat!(
+        "UPDATE artifacts SET ",
+        crate::services::quarantine_service::hold_reset_on_new_bytes_sql!("$3"),
+        "size_bytes = $2, checksum_sha256 = $3, storage_key = $4, \
          updated_at = NOW() WHERE id = $1",
-    )
+    ))
     .bind(current.artifact_id)
     .bind(size)
     .bind(sha256)
@@ -963,6 +959,15 @@ async fn write_edit(
     surface::recompute_latest_in(&mut tx, repo.id, &current.name)
         .await
         .map_err(internal)?;
+    // New bytes are a new upload: the repository's upload quarantine hold
+    // applies as on a publish, and commits with the edit.
+    crate::services::quarantine_service::apply_upload_hold_hosted(
+        &mut tx,
+        repo.id,
+        current.artifact_id,
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
     tx.commit().await.map_err(internal)?;
     Ok(hold_rows)
 }
@@ -1558,8 +1563,6 @@ async fn upload_bundle(
             return Err(resp);
         }
     };
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -1646,9 +1649,10 @@ async fn insert_bundle_row(
     artifact: super::proxy_helpers::NewArtifact<'_>,
     facts: &serde_json::Value,
 ) -> Result<Uuid, Response> {
+    let repository_id = artifact.repository_id;
     let mut tx = super::publish_quota::begin_admitted_publish(
         db,
-        artifact.repository_id,
+        repository_id,
         artifact.path,
         artifact.size_bytes,
     )
@@ -1671,6 +1675,10 @@ async fn insert_bundle_row(
     .execute(&mut *tx)
     .await
     .map_err(internal)?;
+    // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repository_id, id)
+        .await
+        .map_err(IntoResponse::into_response)?;
     tx.commit().await.map_err(internal)?;
     Ok(id)
 }
@@ -2258,6 +2266,58 @@ mod tests {
             (StatusCode::CONFLICT, Some("mcp_version_exists"))
         );
         env.teardown().await;
+    }
+
+    /// GHSA-7jgx-44vm-93pr (rv-7jgx-a N4, rv-7jgx-b NIT 3): the admin edit
+    /// stores new bytes in place (an `UPDATE` carrying the hold reset with a
+    /// bind, not an upsert). Under the repository's upload quarantine it
+    /// starts a fresh hold, both over a hold that is still running (not the
+    /// old bytes' nearly spent window) and over one that lapsed (not served
+    /// at once).
+    #[tokio::test]
+    async fn edit_of_new_bytes_starts_a_fresh_hold() {
+        let Some(env) = Env::new().await else {
+            return;
+        };
+        tdh::enable_proxy_quarantine(&env.fx.pool, env.fx.repo_id, 60).await;
+        let d = doc("com.acme/h", "1.0.0", serde_json::json!([]));
+        let (s, b) = env.json(env.member(), "POST", "/publish", Some(&d)).await;
+        assert_eq!(s, StatusCode::OK, "{b}");
+        let id = env.artifact("com.acme/h", "1.0.0").await;
+        let tail = "/servers/com.acme/h/versions/1.0.0";
+        let mut seen = Vec::new();
+        for (n, until_secs) in [(1, 59_i64), (2, -60)] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = 'quarantined', \
+                 quarantine_source = 'upload', \
+                 quarantine_until = NOW() + make_interval(secs => $2) WHERE id = $1",
+            )
+            .bind(id)
+            .bind(until_secs as f64)
+            .execute(&env.fx.pool)
+            .await
+            .expect("set the timed hold");
+            let mut edited = d.clone();
+            edited["description"] = format!("Edit {n}").into();
+            let (s, b) = env.json(env.admin(), "PUT", tail, Some(&edited)).await;
+            assert_eq!(s, StatusCode::OK, "edit {n}: {b}");
+            let (status, until): (Option<String>, Option<chrono::DateTime<chrono::Utc>>) =
+                sqlx::query_as(
+                    "SELECT quarantine_status, quarantine_until FROM artifacts WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&env.fx.pool)
+                .await
+                .expect("read the hold");
+            seen.push((until_secs, status, tdh::is_fresh_hour_hold(until)));
+        }
+        env.teardown().await;
+        let held = Some("quarantined".to_string());
+        assert_eq!(
+            seen,
+            vec![(59, held.clone(), true), (-60, held, true)],
+            "(earlier hold expiry, status, fresh window) after an edit of new bytes"
+        );
     }
 
     /// Item 1 (#5253): the admin edit runs the publish gates (deny list,

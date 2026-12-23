@@ -140,6 +140,7 @@ fn test_config(storage_path: &str) -> Config {
         upload_max_in_flight_per_principal: 64,
         rate_limit_enabled: true,
         rate_limit_auth_per_window: 120,
+        rate_limit_sso_per_window: 120,
         rate_limit_api_per_window: 5000,
         rate_limit_registry_per_window: 100000,
         rate_limit_registry_per_ip_per_window: 50000,
@@ -919,12 +920,13 @@ async fn test_resume_after_partial_upload() {
 }
 
 // ===========================================================================
-// 7. Duplicate upload (upsert) — upload same path twice, verify only one record
+// 7. Duplicate upload: a second upload of other bytes to the same path is
+//    refused and the first image stays (GHSA-vmpq-vgc9-hwh4)
 // ===========================================================================
 
 #[tokio::test]
 #[ignore]
-async fn test_duplicate_upload_upserts() {
+async fn test_duplicate_upload_is_refused() {
     let pool = PgPool::connect(&std::env::var("DATABASE_URL").unwrap())
         .await
         .unwrap();
@@ -968,16 +970,11 @@ async fn test_duplicate_upload_upserts() {
         .body(Body::from(data2))
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let session2 = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["session_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let progress = await_finalize(&state, &key, &session2).await;
-    assert_eq!(progress["status"].as_str(), Some("completed"));
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "a published image path is refused (GHSA-vmpq-vgc9-hwh4)"
+    );
 
     // Verify only one artifact record exists
     let count: i64 = sqlx::query_scalar(
@@ -989,17 +986,17 @@ async fn test_duplicate_upload_upserts() {
     .unwrap();
     assert_eq!(
         count, 1,
-        "should have exactly one artifact record after upsert"
+        "should have exactly one artifact record after the refused upload"
     );
 
-    // Verify the artifact has the second upload's data
+    // Verify the artifact still has the first upload's data
     let artifact = sqlx::query("SELECT size_bytes, checksum_sha256 FROM artifacts WHERE repository_id = $1 AND path = 'ubuntu/22.04/rootfs.tar.xz'")
         .bind(repo_id)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(artifact.get::<i64, _>("size_bytes"), 1024 * 75);
-    assert_eq!(artifact.get::<String, _>("checksum_sha256"), sha2);
+    assert_eq!(artifact.get::<i64, _>("size_bytes"), 1024 * 50);
+    assert_eq!(artifact.get::<String, _>("checksum_sha256"), sha1);
     assert_ne!(sha1, sha2, "sanity check: checksums should differ");
 
     // Cleanup

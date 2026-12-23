@@ -1,0 +1,10 @@
+---
+section: Security
+issues: [#7452]
+risk: behavior-change
+migration: none
+affects: [quarantine, incus, maven, generic, replication]
+action_required: true
+---
+- **New bytes uploaded to an existing path now always get a fresh upload quarantine hold** (#7452, GHSA-7jgx-44vm-93pr). When an upload replaced the bytes at an existing path, or restored a deleted artifact, the new content could keep the previous content's quarantine state instead of starting a new hold. The hold is now written in the same transaction as the uploaded artifact's record, so the record never commits without it, and an upload whose hold cannot be written fails instead of succeeding unheld. New bytes written over an artifact whose timed hold has run out (still marked quarantined, never released) are now held again too, instead of being served at once. Re-publishing identical bytes keeps an existing hold, and leaves bytes whose hold had already run out served; a rejected or permanently quarantined artifact stays so. A running timed hold replaced for new bytes stays in the quarantined state throughout, so its record of the content it was placed on (GHSA-qj5p-g25j-f7cx) stays on the reviewed content. Incus and LXC image uploads now get the upload hold like every other hosted format. A migration import is still not held, but other bytes imported over an artifact whose upload hold is still running get a fresh hold. With a repository's upload quarantine turned off, new bytes over an old timed hold are served at once rather than inheriting its remaining window.
+  **Action required:** only repositories with upload quarantine turned on are affected. Content re-published in place is now held for the quarantine window (or until a scan releases it) where it used to be served at once: non-unique Maven `-SNAPSHOT` jars (timestamped snapshots already got a fresh hold), generic or raw "latest"-style paths, Incus and LXC images, and possibly replication re-syncs into a replica with upload quarantine on. CI jobs that consume such a path right after publishing should expect to wait for the window or the scan. npm tarballs, OCI tags and `maven-metadata.xml` are unchanged.
