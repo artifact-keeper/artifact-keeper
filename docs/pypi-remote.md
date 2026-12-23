@@ -73,5 +73,11 @@ request's `Accept` header:
   zero and at least the best HTML `q`; otherwise HTML. A tie goes to JSON.
 - `*/*`, `text/*` and a missing `Accept` get HTML.
 
-pip and uv send JSON first with HTML at a lower `q`, so they get JSON. The
-HTML page is served as `text/html` whichever HTML type was asked for.
+pip and uv send JSON first with HTML at a lower `q`, so they get JSON.
+
+On both the root index and project pages, an HTML client that prefers
+`application/vnd.pypi.simple.v1+html` or its `latest+html` alias receives
+`Content-Type: application/vnd.pypi.simple.v1+html`. This also applies when
+the versioned type ties with `text/html` at a positive weight. Other HTML
+requests receive `text/html`. The two HTML representations have distinct
+ETags and both vary on `Accept`.

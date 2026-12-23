@@ -855,12 +855,8 @@ fn build_simple_root_response(
     // the request Content-Type, which is the media type of the request *body*,
     // not a negotiation signal — a client sending `Content-Type: ...+json`
     // with `Accept: text/html` would wrongly receive JSON.
-    let accept = headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    if accept_prefers_pep691_json(accept) {
+    let negotiation = simple_accept(headers);
+    if negotiation.wants_json {
         let json = serde_json::json!({
             "meta": { "api-version": "1.2" },
             "projects": packages.iter().map(|p| {
@@ -889,38 +885,19 @@ fn build_simple_root_response(
     // anchor-rendering rules have pure unit coverage (B8).
     let html = PypiHandler::render_simple_root_html(repo_key, packages);
 
-    // HTTP caching (#2773): compute a strong ETag over the rendered body and
-    // honor If-None-Match here (rather than via the shared cacheable_response)
-    // so the PEP 503 security headers below are preserved on the 200 path.
-    //
-    // #3406: this arm is the HTML half of an `Accept`-negotiated pair, so it
-    // carries the same `Vary`/`Cache-Control` the shared helper emits for the
-    // JSON half above. Open-coding the response must not open-code a weaker
-    // cache contract.
-    let cache_control = negotiated_cache_control(headers);
-    let body = html.into_bytes();
-    let etag = compute_etag(&body);
-    if let Some(not_modified) =
-        check_conditional_request_with(headers, &etag, cache_control, Some(VARY_ACCEPT))
-    {
-        return Ok(not_modified);
-    }
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "text/html; charset=utf-8")
-        // pip/uv only consume the link list; deny everything else so a
-        // hypothetical injection cannot exfiltrate cookies or load images.
-        .header(
+    let mut response = negotiation.html_response(html, headers);
+    if response.status() == StatusCode::OK {
+        response.headers_mut().insert(
             "Content-Security-Policy",
-            "default-src 'none'; style-src 'unsafe-inline'",
-        )
-        .header("X-Content-Type-Options", "nosniff")
-        .header(ETAG, &etag)
-        .header(CACHE_CONTROL, cache_control)
-        .header(VARY, VARY_ACCEPT)
-        .body(Body::from(body))
-        .unwrap())
+            "default-src 'none'; style-src 'unsafe-inline'"
+                .parse()
+                .unwrap(),
+        );
+        response
+            .headers_mut()
+            .insert("X-Content-Type-Options", "nosniff".parse().unwrap());
+    }
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1017,12 +994,9 @@ async fn simple_project(
     // PEP 691 content negotiation also governs the proxy path: a JSON client
     // must get the upstream's JSON representation (which carries PEP 700
     // `upload-time`), not its HTML index (which rarely does).
-    let wants_json = accept_prefers_pep691_json(
-        headers
-            .get("accept")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or(""),
-    );
+    let negotiation = simple_accept(&headers);
+
+    let wants_json = negotiation.wants_json;
 
     // Find all artifacts that belong to this package.
     // We normalize the name for matching: replace [_.-]+ with - then lowercase.
@@ -1098,11 +1072,7 @@ async fn simple_project(
                     )
                     .await;
                     // HTTP caching (#2773): ETag + Cache-Control + 304.
-                    return Ok(negotiated_cacheable_response(
-                        rewritten.into_bytes(),
-                        &ct,
-                        &headers,
-                    ));
+                    return Ok(negotiation.html_response(rewritten, &headers));
                 }
 
                 // #2801: the upstream Content-Type is neither JSON (handled
@@ -1145,11 +1115,7 @@ async fn simple_project(
                             rewritten,
                         )
                         .await;
-                        Ok(negotiated_cacheable_response(
-                            rewritten.into_bytes(),
-                            "text/html; charset=utf-8",
-                            &headers,
-                        ))
+                        Ok(negotiation.html_response(rewritten, &headers))
                     }
                     SniffedSimpleIndex::Binary => Ok(bad_upstream_simple_index()),
                 };
@@ -1476,11 +1442,7 @@ async fn simple_project(
                                     &local_artifacts,
                                     &tracks,
                                 );
-                                Ok(negotiated_cacheable_response(
-                                    merged.into_bytes(),
-                                    "text/html; charset=utf-8",
-                                    &headers,
-                                ))
+                                Ok(negotiation.html_response(merged, &headers))
                             }
                             // Fail closed: filter emitted nothing usable → empty
                             // listing, never raw upstream bytes.
@@ -1535,11 +1497,7 @@ async fn simple_project(
                             &tracks,
                         );
                         // HTTP caching (#2773): ETag + Cache-Control + 304.
-                        return Ok(negotiated_cacheable_response(
-                            merged.into_bytes(),
-                            &ct,
-                            &headers,
-                        ));
+                        return Ok(negotiation.html_response(merged, &headers));
                     }
 
                     // #2801: the upstream Content-Type is neither JSON (handled
@@ -1576,11 +1534,7 @@ async fn simple_project(
                                 &local_artifacts,
                                 &tracks,
                             );
-                            Ok(negotiated_cacheable_response(
-                                merged.into_bytes(),
-                                "text/html; charset=utf-8",
-                                &headers,
-                            ))
+                            Ok(negotiation.html_response(merged, &headers))
                         }
                         SniffedSimpleIndex::Binary => Ok(bad_upstream_simple_index()),
                     };
@@ -1669,12 +1623,8 @@ fn build_simple_project_response(
     artifacts: &[SimpleProjectArtifact],
     tracks: &[String],
 ) -> Result<Response, Response> {
-    let accept = headers
-        .get("accept")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    if accept_prefers_pep691_json(accept) {
+    let negotiation = simple_accept(headers);
+    if negotiation.wants_json {
         // PEP 691 JSON response
         let files: Vec<serde_json::Value> = artifacts
             .iter()
@@ -1775,13 +1725,7 @@ fn build_simple_project_response(
 
     html.push_str("</body>\n</html>\n");
 
-    // HTTP caching (#2773): ETag + Cache-Control + 304. This HTML variant
-    // carries no extra security headers, so the shared helper suffices.
-    Ok(negotiated_cacheable_response(
-        html.into_bytes(),
-        "text/html; charset=utf-8",
-        headers,
-    ))
+    Ok(negotiation.html_response(html, headers))
 }
 
 /// Splice local-member entries into a remote-member PEP 503 HTML response so
@@ -8964,8 +8908,47 @@ fn rewrite_upstream_urls(html: &str, repo_key: &str, project: &str) -> String {
 /// PEP 691 JSON simple-index media type.
 const PEP691_JSON_CONTENT_TYPE: &str = "application/vnd.pypi.simple.v1+json";
 
-/// Whether a Simple API request's `Accept` header asks for the PEP 691 JSON
-/// form rather than HTML (#5643).
+const PEP691_HTML_CONTENT_TYPE: &str = "application/vnd.pypi.simple.v1+html";
+
+struct SimpleAccept {
+    wants_json: bool,
+    versioned_html: bool,
+}
+
+impl SimpleAccept {
+    // A Remote may return HTML even for a JSON request. Select the best HTML
+    // type independently of the upstream's Content-Type, after rewriting.
+    fn html_response(&self, html: String, headers: &HeaderMap) -> Response {
+        let body = html.into_bytes();
+        let cache_control = negotiated_cache_control(headers);
+        let mut etag = compute_etag(&body);
+        let content_type = if self.versioned_html {
+            // Identical bytes, distinct representations (#6368). Keep legacy
+            // validators stable and distinguish the variant before revalidation.
+            etag.insert_str(1, "v1-html-");
+            PEP691_HTML_CONTENT_TYPE
+        } else {
+            "text/html; charset=utf-8"
+        };
+        if let Some(not_modified) =
+            check_conditional_request_with(headers, &etag, cache_control, Some(VARY_ACCEPT))
+        {
+            return not_modified;
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_LENGTH, body.len())
+            .header(ETAG, etag)
+            .header(CACHE_CONTROL, cache_control)
+            .header(VARY, VARY_ACCEPT)
+            .body(Body::from(body))
+            .unwrap()
+    }
+}
+
+/// Negotiate a Simple API response (#5643, #6368). Among equally preferred
+/// HTML types, an explicit versioned type wins over the generic fallback.
 ///
 /// The JSON media types are `application/vnd.pypi.simple.v1+json` and its
 /// alias `application/vnd.pypi.simple.latest+json`; the HTML ones are
@@ -8979,10 +8962,17 @@ const PEP691_JSON_CONTENT_TYPE: &str = "application/vnd.pypi.simple.v1+json";
 /// counted for either side, although RFC 9110 would let them match: counting
 /// them would change the answer for clients that send only a wildcard, which
 /// have always got the HTML default.
-fn accept_prefers_pep691_json(accept: &str) -> bool {
+fn simple_accept(headers: &HeaderMap) -> SimpleAccept {
+    let mut versioned_q = 0.0_f32;
     let mut json_q = 0.0_f32;
     let mut html_q = 0.0_f32;
-    for range in accept.split(',') {
+    // Repeated Accept fields form one list. Compare weights across all lines.
+    let ranges = headers
+        .get_all("accept")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|line| line.split(','));
+    for range in ranges {
         let mut parts = range.split(';');
         let media = parts.next().unwrap_or("").trim().to_ascii_lowercase();
         let q = parts
@@ -8998,13 +8988,17 @@ fn accept_prefers_pep691_json(accept: &str) -> bool {
             "application/vnd.pypi.simple.v1+json" | "application/vnd.pypi.simple.latest+json" => {
                 json_q = json_q.max(q)
             }
-            "text/html"
-            | "application/vnd.pypi.simple.v1+html"
-            | "application/vnd.pypi.simple.latest+html" => html_q = html_q.max(q),
+            "text/html" => html_q = html_q.max(q),
+            PEP691_HTML_CONTENT_TYPE | "application/vnd.pypi.simple.latest+html" => {
+                versioned_q = versioned_q.max(q)
+            }
             _ => {}
         }
     }
-    json_q > 0.0 && json_q >= html_q
+    SimpleAccept {
+        wants_json: json_q > 0.0 && json_q >= html_q.max(versioned_q),
+        versioned_html: versioned_q > 0.0 && versioned_q >= html_q,
+    }
 }
 
 /// Cache-path suffix under which the PEP 691 JSON representation of a Simple
@@ -16335,10 +16329,107 @@ mod tests {
         h
     }
 
-    /// Both halves of both negotiated emitters must declare the selecting
-    /// header. The HTML root arm is the one that matters most here: it builds
-    /// its response by hand (to keep the PEP 503 CSP headers) and so does not
-    /// inherit the shared helper's contract automatically.
+    #[test]
+    fn simple_html_negotiation_6368() {
+        let versioned = "application/vnd.pypi.simple.v1+html";
+        let plain = "text/html; charset=utf-8";
+        for (accept, expected) in [
+            (versioned, versioned),
+            ("application/vnd.pypi.simple.latest+html", versioned),
+            (
+                "text/html;q=0.1, APPLICATION/VND.PYPI.SIMPLE.V1+HTML; Q=0.7",
+                versioned,
+            ),
+            ("text/html, application/vnd.pypi.simple.v1+html", versioned),
+            (
+                "application/vnd.pypi.simple.v1+html;q=0.2, text/html",
+                plain,
+            ),
+            ("application/vnd.pypi.simple.v1+html;q=0", plain),
+            ("*/*", plain),
+            (
+                "application/vnd.pypi.simple.v1+html, application/vnd.pypi.simple.v1+json",
+                PEP691_JSON_CONTENT_TYPE,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("accept", accept.parse().unwrap());
+            for response in [
+                build_simple_root_response(&headers, "repo", &[]).unwrap(),
+                build_simple_project_response(&headers, "repo", "pkg", &[], &[]).unwrap(),
+            ] {
+                assert_eq!(response.headers()[CONTENT_TYPE], expected, "{accept}");
+                assert_eq!(response.headers()[VARY], "Accept");
+            }
+        }
+    }
+
+    #[test]
+    fn simple_accept_combines_repeated_fields_6368() {
+        for (first, second, expected) in [
+            (
+                "text/html;q=0.1",
+                PEP691_HTML_CONTENT_TYPE,
+                PEP691_HTML_CONTENT_TYPE,
+            ),
+            (
+                PEP691_HTML_CONTENT_TYPE,
+                PEP691_JSON_CONTENT_TYPE,
+                PEP691_JSON_CONTENT_TYPE,
+            ),
+            (
+                "application/vnd.pypi.simple.v1+json;q=0.2",
+                "text/html",
+                "text/html; charset=utf-8",
+            ),
+        ] {
+            let mut split = HeaderMap::new();
+            split.append("accept", first.parse().unwrap());
+            split.append("accept", second.parse().unwrap());
+            let mut combined = HeaderMap::new();
+            combined.insert("accept", format!("{first}, {second}").parse().unwrap());
+            for headers in [&split, &combined] {
+                for response in [
+                    build_simple_root_response(headers, "repo", &[]).unwrap(),
+                    build_simple_project_response(headers, "repo", "pkg", &[], &[]).unwrap(),
+                ] {
+                    assert_eq!(response.headers()[CONTENT_TYPE], expected, "{headers:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simple_html_validators_are_representation_specific_6368() {
+        for root in [true, false] {
+            let render = |headers: &HeaderMap| {
+                if root {
+                    build_simple_root_response(headers, "repo", &[]).unwrap()
+                } else {
+                    build_simple_project_response(headers, "repo", "pkg", &[], &[]).unwrap()
+                }
+            };
+            let mut headers = HeaderMap::new();
+            let plain = render(&headers);
+            headers.insert("if-none-match", plain.headers()[ETAG].clone());
+            headers.insert("accept", PEP691_HTML_CONTENT_TYPE.parse().unwrap());
+            let versioned = render(&headers);
+            assert_eq!(versioned.status(), StatusCode::OK);
+            assert_ne!(versioned.headers()[ETAG], plain.headers()[ETAG]);
+            headers.insert("if-none-match", versioned.headers()[ETAG].clone());
+            headers.insert(
+                "accept",
+                "application/vnd.pypi.simple.latest+html".parse().unwrap(),
+            );
+            let cached = render(&headers);
+            assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(cached.headers()[VARY], "Accept");
+            assert_eq!(cached.headers()[ETAG], versioned.headers()[ETAG]);
+            headers.remove("accept");
+            assert_eq!(render(&headers).status(), StatusCode::OK);
+        }
+    }
+
     #[test]
     fn test_accept_prefers_pep691_json_reads_q_values_and_latest_alias() {
         // #5643: substring matching ignored q-values and the `latest` alias.
@@ -16366,7 +16457,9 @@ mod tests {
             ("*/*", false),
             ("", false),
         ] {
-            assert_eq!(accept_prefers_pep691_json(accept), json, "{accept}");
+            let mut headers = HeaderMap::new();
+            headers.insert("accept", accept.parse().unwrap());
+            assert_eq!(simple_accept(&headers).wants_json, json, "{accept}");
         }
     }
 
@@ -17503,6 +17596,14 @@ mod tests {
 
         tdh::wait_for_cache_commit(&tmp, wheel_body.len() as u64).await;
         let cache_path = "simple/numpy/numpy-2.0.0-py3-none-any.whl";
+        // The sidecar becomes visible before the writer invalidates the
+        // cached metadata miss. Wait for this wheel's publish tail too.
+        crate::services::proxy_service::await_catalog_fill(
+            repo_id,
+            |path| path == cache_path,
+            std::time::Duration::from_secs(60),
+        )
+        .await;
         let metadata_key = crate::services::proxy_service::ProxyService::cache_metadata_key(
             &crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
             &repo_key,
@@ -29608,6 +29709,49 @@ mod age_policy_listing_7177_tests {
             .collect();
         assert_eq!(files, [OLD_SDIST], "{body}");
         assert_eq!(doc["versions"], serde_json::json!(["1.0.0"]), "{body}");
+    }
+
+    #[tokio::test]
+    async fn remote_and_virtual_negotiate_html_from_the_same_member_6368() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "pypi").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let uri = upstream.uri();
+        mount_index(&upstream, undated_index(&uri), "text/html").await;
+        let (member, member_key, member_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "pypi", &uri, 1).await;
+        let state = state_for(&fx);
+        for key in [&member_key, &fx.repo_key] {
+            let mut previous = None;
+            for accept in ["text/html", "application/vnd.pypi.simple.latest+html"] {
+                let request = Request::builder()
+                    .uri(format!("/{key}/simple/heldpkg/"))
+                    .header("accept", accept)
+                    .body(Body::empty())
+                    .unwrap();
+                let (status, body, headers) = tdh::send_with_headers(
+                    tdh::router_anon(super::router(), state.clone()),
+                    request,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert!(String::from_utf8_lossy(&body).contains(OLD_WHEEL));
+                assert_eq!(headers["vary"], "Accept");
+                if let Some(etag) = &previous {
+                    assert_eq!(headers["content-type"], super::PEP691_HTML_CONTENT_TYPE);
+                    assert_ne!(&headers["etag"], etag);
+                } else {
+                    assert!(headers["content-type"]
+                        .to_str()
+                        .unwrap()
+                        .starts_with("text/html"));
+                    previous = Some(headers["etag"].clone());
+                }
+            }
+        }
+        tdh::cleanup_member_repo(&fx.pool, member, &member_dir).await;
+        fx.teardown().await;
     }
 
     /// #7177 through a Virtual: the member's own policy hides its held files
