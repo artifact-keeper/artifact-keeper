@@ -12,13 +12,13 @@ use jsonwebtoken::{
     decode, encode, Algorithm, DecodingKey, EncodingKey, Header, TokenData, Validation,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 use tracing::info;
 use uuid::Uuid;
 
 use crate::config::Config;
+use crate::crypto::digest::sha256_hex;
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
 use crate::models::user::{AuthProvider, User};
@@ -4171,7 +4171,7 @@ impl AuthService {
         };
         // Hash the raw token before using it as cache key so plaintext tokens
         // are never stored in memory.
-        let cache_key = format!("{:x}", Sha256::digest(token.as_bytes()));
+        let cache_key = sha256_hex(token.as_bytes());
 
         if let Some(hit) = self.cached_api_token(&cache_key) {
             return Self::record_validated_api_token(hit);
@@ -8316,32 +8316,39 @@ mod tests {
     #[test]
     fn test_token_cache_key_is_sha256_hex() {
         let token = "ak_12345678_secret_token_value";
-        let key = format!("{:x}", Sha256::digest(token.as_bytes()));
+        let key = sha256_hex(token.as_bytes());
+        // Preserve the key produced by the previous SHA-256 implementation.
+        assert_eq!(
+            key,
+            "afa320815d6823954d9866667c7420e9c16e3393c4e4aa61679710f940e48d1d"
+        );
         // SHA-256 hex output is always 64 characters
         assert_eq!(key.len(), 64);
         // Must be lowercase hex
-        assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(key
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
     }
 
     #[test]
     fn test_token_cache_key_deterministic() {
         let token = "ak_abcdefgh_my_token";
-        let k1 = format!("{:x}", Sha256::digest(token.as_bytes()));
-        let k2 = format!("{:x}", Sha256::digest(token.as_bytes()));
+        let k1 = sha256_hex(token.as_bytes());
+        let k2 = sha256_hex(token.as_bytes());
         assert_eq!(k1, k2);
     }
 
     #[test]
     fn test_token_cache_key_different_tokens_produce_different_keys() {
-        let k1 = format!("{:x}", Sha256::digest(b"ak_aaaaaaaa_token1"));
-        let k2 = format!("{:x}", Sha256::digest(b"ak_bbbbbbbb_token2"));
+        let k1 = sha256_hex(b"ak_aaaaaaaa_token1");
+        let k2 = sha256_hex(b"ak_bbbbbbbb_token2");
         assert_ne!(k1, k2);
     }
 
     #[test]
     fn test_token_cache_key_does_not_contain_raw_token() {
         let token = "ak_12345678_very_secret";
-        let key = format!("{:x}", Sha256::digest(token.as_bytes()));
+        let key = sha256_hex(token.as_bytes());
         assert!(!key.contains("ak_12345678"));
         assert!(!key.contains("very_secret"));
     }
@@ -8406,7 +8413,7 @@ mod tests {
     fn test_token_cache_insert_and_read() {
         let cache: RwLock<HashMap<String, (CachedApiTokenEntry, Instant)>> =
             RwLock::new(HashMap::new());
-        let key = format!("{:x}", Sha256::digest(b"ak_testtest_token"));
+        let key = sha256_hex(b"ak_testtest_token");
         let entry = dummy_cached_entry(Uuid::nil(), "testuser", vec!["read:artifacts".to_string()]);
         cache
             .write()
@@ -8423,7 +8430,7 @@ mod tests {
     fn test_token_cache_eviction() {
         let cache: RwLock<HashMap<String, (CachedApiTokenEntry, Instant)>> =
             RwLock::new(HashMap::new());
-        let key = format!("{:x}", Sha256::digest(b"ak_stalekey_token"));
+        let key = sha256_hex(b"ak_stalekey_token");
         let entry = dummy_cached_entry(Uuid::nil(), "stale", vec![]);
 
         // Insert with a backdated timestamp

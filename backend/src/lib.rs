@@ -51,6 +51,7 @@ pub mod api;
 pub mod build_info;
 pub mod cli;
 pub mod config;
+pub(crate) mod crypto;
 pub mod db;
 pub mod error;
 pub mod formats;
