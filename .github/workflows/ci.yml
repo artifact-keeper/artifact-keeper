@@ -2155,8 +2155,8 @@ jobs:
   #   - `ci_test_surface::` (backend/src/ci_test_surface.rs) reads every
   #     workflow and pins how ci.yml invokes nextest;
   #   - `config::` (backend/src/config.rs) pins docker-publish.yml,
-  #     release.yml, release-cli-caches.yml and the cancel-in-progress
-  #     setting of every image-publishing workflow;
+  #     release.yml and the cancel-in-progress setting of every
+  #     image-publishing workflow;
   #   - `workflow_scan_gate_tests` (backend/tests/) reads docker-publish.yml;
   #   - `test-shards.py check` (Check Rust) compares ci.yml's unit-test matrix
   #     with its shard list.
@@ -2573,11 +2573,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/check-gate-workflow-pins.sh reachable "origin/${GITHUB_BASE_REF}"
-
-      # The CLI cache warm-up dispatch (#6089): a 5xx or 429 is retried and
-      # then only warns, any other error still fails. Stubs `gh`; offline, ~1s.
-      - name: Check the CLI cache warm-up dispatch retries only transient errors
-        run: bash scripts/ci/test-dispatch-cli-cache-warmup.sh
 
       # The nightly release gate (#6073): which lines and images it tests,
       # how it gives way to a release candidate on the shared pool, and the
