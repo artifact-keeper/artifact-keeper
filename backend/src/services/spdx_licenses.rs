@@ -425,6 +425,15 @@ fn is_spdx_idstring(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
 }
 
+/// A standalone reference can be joined as written, without wrapping it
+/// in another LicenseRef or looking it up in the license ID list.
+pub(crate) fn is_spdx_license_reference(term: &str) -> bool {
+    if let Some(id) = term.strip_prefix("LicenseRef-") {
+        return is_spdx_idstring(id);
+    }
+    term.starts_with("DocumentRef-") && term.contains(':') && is_spdx_simple_expression(term)
+}
+
 /// A `simple-expression` operand: `license-id ["+"]`, `LicenseRef-<id>` or
 /// `DocumentRef-<id>:LicenseRef-<id>`.
 fn is_spdx_simple_expression(term: &str) -> bool {
@@ -653,7 +662,11 @@ fn denied_term(denied: &[String], term: &str) -> bool {
 }
 
 fn term_standing(term: &str, denied: &[String], allowed: &[String]) -> LicenseStanding {
-    if denied_term(denied, term) {
+    // Joining a reference must preserve the standalone checks for suffixes
+    // and embedded LicenseRefs as well as the fully qualified reference.
+    if denied_term(denied, term)
+        || (is_spdx_license_reference(term) && names_a_denied_license(term, denied))
+    {
         LicenseStanding::Denied
     } else if !allowed.is_empty() && !listed(allowed, term) {
         LicenseStanding::Unlisted

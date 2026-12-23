@@ -413,23 +413,52 @@ struct GrypeRun {
 const CYCLONEDX_PACKAGE_TYPES: &[&str] =
     &["library", "application", "operating-system", "framework"];
 
-/// Read one CycloneDX `licenses` entry into a display string.
-///
-/// Syft emits three shapes: `{"license": {"id": "MIT"}}` (SPDX id),
-/// `{"license": {"name": "Dual License"}}` (non-SPDX text), and
-/// `{"expression": "MIT OR Apache-2.0"}` (SPDX expression). Taking only `id`
-/// would silently drop the licenses of every package whose declaration is not
-/// a clean SPDX id.
+/// Syft can put a compound declaration in a license name alongside an id
+/// (#6458). Keep the previously visible first value verbatim: canonicalizing
+/// it could hide a denied operand such as PSF-2.0 behind a LicenseRef.
 fn cyclonedx_license(component: &serde_json::Value) -> Option<String> {
+    use crate::services::spdx_licenses::{
+        conjunctive_spdx_expression, is_spdx_license_reference, is_valid_spdx_identifier,
+        sanitize_license_term,
+    };
+
     let entries = component.get("licenses")?.as_array()?;
-    entries.iter().find_map(|entry| {
+    let mut values = entries.iter().filter_map(|entry| {
         let text = entry
             .get("license")
             .and_then(|l| l.get("id").or_else(|| l.get("name")))
             .or_else(|| entry.get("expression"))
             .and_then(|v| v.as_str())?;
-        (!text.is_empty()).then(|| text.to_string())
-    })
+        (!text.trim().is_empty()).then_some(text)
+    });
+    let first = values.next()?;
+    let mut joined = first.to_owned();
+    // Only extend a single operand. A leading expression can have an
+    // exact policy rule that would stop matching if we appended to it.
+    if entries.len() == 1
+        || !(is_valid_spdx_identifier(first) || is_spdx_license_reference(first.trim()))
+    {
+        return Some(joined);
+    }
+
+    let mut seen = std::collections::HashSet::from([first.trim()]);
+    for value in values.map(str::trim) {
+        if !seen.insert(value) {
+            continue;
+        }
+        let term = if is_spdx_license_reference(value) {
+            Some(value.to_owned())
+        } else if is_valid_spdx_identifier(value) {
+            sanitize_license_term(value)
+        } else {
+            conjunctive_spdx_expression(value)
+        };
+        if let Some(term) = term {
+            joined.push_str(" AND ");
+            joined.push_str(&term);
+        }
+    }
+    Some(joined)
 }
 
 /// Syft records the ecosystem it catalogued a component from as a property;
@@ -2664,6 +2693,208 @@ mod tests {
         // An unversioned component is still a component; only the empty name
         // is dropped.
         assert_eq!(packages[5].version, None);
+    }
+
+    // #6458: Grype 0.121.3 emits the simple id first and the compound
+    // declaration as a name. A clean package has no matches[].artifact.
+    #[test]
+    fn grype_inventory_keeps_conjunctive_licenses_6458() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+
+        let catalog = parse_cyclonedx_packages(
+            br#"{"components":[{
+                "type":"library","name":"dtf/joined","version":"1.0.0",
+                "purl":"pkg:composer/dtf/joined@1.0.0",
+                "licenses":[{"license":{"id":"ISC"}},{"license":{"name":"MIT AND PSF-2.0"}}]
+            }]}"#,
+        );
+        let (packages, truncated) = merge_inventory(catalog, vec![]);
+        assert!(!truncated);
+        assert_eq!(packages.len(), 1);
+        let license = packages[0].license.as_deref().unwrap();
+        assert_eq!(license, "ISC AND MIT AND LicenseRef-PSF-2.0");
+        assert_eq!(
+            license_standing(license, &["MIT".into()], &[]),
+            LicenseStanding::Denied
+        );
+    }
+
+    #[test]
+    fn cyclonedx_license_lists_6458() {
+        use serde_json::json;
+
+        let isc = json!({"license":{"id":"ISC"}});
+        let mit = json!({"license":{"id":"MIT"}});
+        let compound = json!({"license":{"name":"MIT AND PSF-2.0"}});
+        let exception = json!({"expression":"Apache-2.0 WITH LLVM-exception"});
+        let choice = json!({"expression":"MIT OR Apache-2.0"});
+        let free = json!({"license":{"name":"Public Domain"}});
+        for (licenses, expected) in [
+            (json!([compound, isc]), "MIT AND PSF-2.0"),
+            (json!([mit, isc]), "MIT AND ISC"),
+            (
+                json!([mit, exception]),
+                "MIT AND Apache-2.0 WITH LLVM-exception",
+            ),
+            (json!([mit, mit]), "MIT"),
+            (json!([mit, isc, mit]), "MIT AND ISC"),
+            (json!([isc, choice]), "ISC"),
+            (
+                json!([isc, {"license":{"name":"LicenseRef-Custom"}}]),
+                "ISC AND LicenseRef-Custom",
+            ),
+            (
+                json!([null, compound, {"license":{"id":""}}]),
+                "MIT AND PSF-2.0",
+            ),
+            (
+                json!([isc, {"license":{"name":"DocumentRef-a:LicenseRef-X"}}]),
+                "ISC AND DocumentRef-a:LicenseRef-X",
+            ),
+            (json!([choice, isc]), "MIT OR Apache-2.0"),
+            (json!([free, isc]), "Public Domain"),
+        ] {
+            assert_eq!(
+                cyclonedx_license(&json!({"licenses": licenses})).as_deref(),
+                Some(expected),
+                "{licenses}"
+            );
+        }
+        assert_eq!(cyclonedx_license(&json!({})), None);
+        assert_eq!(cyclonedx_license(&json!({"licenses":[null, {}]})), None);
+    }
+
+    #[test]
+    fn cyclonedx_preserves_visible_operands_and_policy_precedence_6458() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use serde_json::json;
+
+        // Grype can emit two names when the first expression contains
+        // an unknown identifier. Extending it would bypass an exact deny.
+        for first in [
+            "MIT AND CustomLicense",
+            "Apache-2.0 WITH Custom-exception",
+            "MIT AND PSF-2.0",
+            "MIT AND LicenseRef-Custom",
+        ] {
+            let component = json!({"licenses":[
+                {"license":{"name":first}}, {"license":{"name":"Zlib AND ISC"}}
+            ]});
+            let visible = cyclonedx_license(&component).unwrap();
+            let exact = [first.to_owned()];
+            assert_eq!(
+                license_standing(&visible, &exact, &[]),
+                LicenseStanding::Denied
+            );
+            assert_eq!(
+                license_standing(&visible, &[], &exact),
+                LicenseStanding::Accepted
+            );
+            assert_eq!(visible, first);
+        }
+
+        for first in ["MIT", "LicenseRef-Custom"] {
+            let component = json!({"licenses":[
+                {"license":{"name":first}}, {"license":{"id":"ISC"}}
+            ]});
+            let joined = cyclonedx_license(&component).unwrap();
+            assert_eq!(joined, format!("{first} AND ISC"));
+            let deny = [first.to_owned()];
+            for value in [first, joined.as_str()] {
+                assert_eq!(license_standing(value, &deny, &[]), LicenseStanding::Denied);
+            }
+
+            // Exact whole-expression rules take precedence over operand rules.
+            let exact = std::slice::from_ref(&joined);
+            assert_eq!(
+                license_standing(&joined, exact, exact),
+                LicenseStanding::Denied
+            );
+            assert_eq!(
+                license_standing(&joined, &deny, exact),
+                LicenseStanding::Accepted
+            );
+            assert_eq!(
+                license_standing(&joined, &[], &[first.to_owned()]),
+                LicenseStanding::Unlisted
+            );
+        }
+    }
+
+    #[test]
+    fn cyclonedx_join_preserves_normalized_reference_denials() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use serde_json::json;
+
+        let denied = ["LicenseRef-Custom".to_owned()];
+        for first in [
+            "LicenseRef-Custom.txt",
+            "LicenseRef-Custom.html",
+            "LicenseRef-Custom-",
+        ] {
+            let component = json!({"licenses":[
+                {"license":{"name":first}}, {"license":{"id":"MIT"}}
+            ]});
+            let joined = cyclonedx_license(&component).unwrap();
+            assert_eq!(joined, format!("{first} AND MIT"));
+            for value in [first, joined.as_str()] {
+                assert_eq!(
+                    license_standing(value, &denied, &[]),
+                    LicenseStanding::Denied,
+                    "{value}"
+                );
+            }
+            assert_eq!(
+                license_standing(&joined, &["LicenseRef-Other".into()], &[]),
+                LicenseStanding::Accepted
+            );
+        }
+    }
+
+    #[test]
+    fn cyclonedx_join_preserves_document_reference_denials() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use serde_json::json;
+
+        let reference = "DocumentRef-a:LicenseRef-X";
+        let component = json!({"licenses":[
+            {"license":{"name":reference}}, {"license":{"id":"MIT"}}
+        ]});
+        let joined = cyclonedx_license(&component).unwrap();
+        assert_eq!(joined, "DocumentRef-a:LicenseRef-X AND MIT");
+        for denied in [reference, "LicenseRef-X"] {
+            let rule = [denied.to_owned()];
+            for value in [reference, joined.as_str()] {
+                assert_eq!(license_standing(value, &rule, &[]), LicenseStanding::Denied);
+            }
+        }
+        assert_eq!(
+            license_standing(&joined, &["DocumentRef-b:LicenseRef-X".into()], &[]),
+            LicenseStanding::Accepted
+        );
+    }
+
+    #[test]
+    fn cyclonedx_unsupported_entries_do_not_discard_known_terms_6458() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use serde_json::json;
+
+        let isc = json!({"license":{"id":"ISC"}});
+        let mit = json!({"license":{"id":"MIT"}});
+        for other in [
+            json!({"license":{"name":"Public Domain"}}),
+            json!({"expression":"MIT OR Apache-2.0"}),
+            json!({"license":{"name":"LicenseRef-"}}),
+        ] {
+            for licenses in [json!([isc, mit, other]), json!([isc, other, mit])] {
+                let joined = cyclonedx_license(&json!({"licenses": licenses})).unwrap();
+                assert_eq!(joined, "ISC AND MIT", "{licenses}");
+                assert_eq!(
+                    license_standing(&joined, &["MIT".into()], &[]),
+                    LicenseStanding::Denied
+                );
+            }
+        }
     }
 
     /// Syft names every catalogued FILE as a component whose `name` is its
