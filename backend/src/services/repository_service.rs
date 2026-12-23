@@ -3533,10 +3533,12 @@ impl RepositoryService {
                 // The caller already computed this repo's live total under its
                 // admission lock; keep it and exclude its seeded pending base.
                 total += seeded_total;
+                seeded_ids.push(repo_id);
             }
-            // Caller enqueued a base delta for this repo (or determined none
-            // was needed). Exclude it from the pending sum either way.
-            seeded_ids.push(repo_id);
+            // A raw writer may have created the ledger row after the caller's
+            // "no row" read (between the seed and this query). The row is in
+            // `total`, so keep the caller's pending base in the pending sum to
+            // avoid dropping those bytes (#7140).
         }
         unseeded.retain(|id| !seeded_ids.contains(id));
         unseeded.sort();
@@ -9172,6 +9174,75 @@ mod tests {
             assert_eq!(ledger_hosted, 600);
 
             cleanup_repo(&pool, repo.id).await;
+        }
+
+        /// #7140: when a raw writer creates the target repo's ledger row after
+        /// the caller seeded its pending base but before `project_ledger_rows`
+        /// reads the project sum, the pending base must still be added to the
+        /// ledger row total — otherwise the project total drops those bytes.
+        #[tokio::test]
+        async fn test_project_ledger_usage_counts_seeded_repo_when_raw_flush_lands_in_window_7140()
+        {
+            let _serial = tdh::usage_ledger_serial_lock().await;
+            let Some(pool) = crate::testing::try_pool_with(4).await else {
+                return;
+            };
+            let service = RepositoryService::new(pool.clone());
+            let (project, repos) = project_with_repos(&pool, &service, Some(10_000), 1).await;
+            let repo = repos[0];
+            set_quota(&pool, repo, Some(10_000)).await;
+
+            insert_artifact(&pool, repo, "preledger/base", "cas/preledger/base", 100).await;
+            sqlx::query("DELETE FROM repository_usage_ledger WHERE repository_id = $1")
+                .bind(repo)
+                .execute(&pool)
+                .await
+                .expect("delete ledger row");
+
+            // Own the no-row admission window: take the advisory lock, observe
+            // no ledger row, and seed the 100-byte base into pending.
+            let mut admission_tx = pool.begin().await.expect("begin admission");
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtext('ak_usage_ledger'), hashtext($1::text))",
+            )
+            .bind(repo)
+            .execute(&mut *admission_tx)
+            .await
+            .expect("admission advisory lock");
+            let (hosted, proxy, oci) =
+                RepositoryService::seed_pending_usage_from_live_sums_in_tx(&mut admission_tx, repo)
+                    .await
+                    .expect("seed pending");
+            assert_eq!(hosted + proxy + oci, 100);
+
+            // Raw writer commits 500 bytes while admission holds the advisory
+            // lock; its flush creates the ledger row with 500.
+            let mut raw_tx = pool.begin().await.expect("begin raw");
+            insert_artifact_in_tx(&mut raw_tx, repo, "preledger/raw", 500)
+                .await
+                .expect("raw insert");
+            raw_tx.commit().await.expect("raw commit");
+            assert_eq!(ledger_hosted(&pool, repo).await, Some(500));
+
+            let project_total = RepositoryService::project_ledger_usage_in_tx(
+                &mut admission_tx,
+                project,
+                Some((repo, 100)),
+            )
+            .await
+            .expect("project ledger usage");
+            assert_eq!(
+                project_total, 600,
+                "project total must include the ledger row plus the pending base"
+            );
+            admission_tx.commit().await.expect("admission commit");
+            assert_eq!(
+                ledger_hosted(&pool, repo).await,
+                Some(600),
+                "commit flush must apply the 100-byte base on top of the raw writer's 500"
+            );
+
+            cleanup_project_with_repos(&pool, project, &repos).await;
         }
 
         /// #6745 / PR #6996: a commit-time flush must not land between
