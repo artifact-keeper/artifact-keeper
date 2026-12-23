@@ -89,6 +89,12 @@ pub struct ApprovalResponse {
     #[schema(value_type = Option<Object>)]
     pub policy_result: Option<serde_json::Value>,
     pub notes: Option<String>,
+    /// The sha256 of the artifact bytes this request was filed for. Approving
+    /// it promotes those bytes and no others: if the artifact has been
+    /// overwritten since, it can be neither approved nor consumed. `None` for
+    /// a request filed before requests recorded it; such a request cannot be
+    /// approved and must be filed again.
+    pub artifact_checksum_sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -106,6 +112,14 @@ pub struct ReviewRequest {
     /// the approval-execute path has the same documented escape hatch.
     #[serde(default)]
     pub skip_policy_check: bool,
+    /// The sha256 of the bytes the reviewer inspected (`<hex>` or
+    /// `sha256:<hex>`): the request's `artifact_checksum_sha256` as shown at
+    /// review time. When given, the approval lands only if the request is for
+    /// exactly these bytes, so bytes the requester restored after the review
+    /// started are not approved in their place. A client sends the value it
+    /// displayed, never one read again at approve time.
+    #[serde(default)]
+    pub expected_checksum_sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -142,6 +156,7 @@ struct ApprovalRow {
     review_notes: Option<String>,
     policy_result: Option<serde_json::Value>,
     notes: Option<String>,
+    artifact_checksum_sha256: Option<String>,
     // Joined columns
     source_repo_key: Option<String>,
     target_repo_key: Option<String>,
@@ -177,6 +192,7 @@ impl ApprovalRow {
             review_notes: self.review_notes,
             policy_result: self.policy_result,
             notes: self.notes,
+            artifact_checksum_sha256: self.artifact_checksum_sha256,
         }
     }
 }
@@ -226,6 +242,10 @@ pub async fn check_approval_required(db: &sqlx::PgPool, repo_id: Uuid) -> Result
 pub(crate) enum ApprovalConsumeOutcome {
     /// An approved + unconsumed row exists and is ready to be consumed.
     Ready,
+    /// No approved row exists for the artifact's current bytes, but an
+    /// approved, unconsumed one exists for other bytes: the artifact was
+    /// overwritten after that request was filed.
+    OtherBytes,
     /// No approved row exists, but a pending request is outstanding.
     Pending,
     /// No approved (or pending) row exists for this exact pair.
@@ -236,14 +256,19 @@ pub(crate) enum ApprovalConsumeOutcome {
 /// outcome used to build the 409 response. Pure so it is unit-testable.
 ///
 /// `approved_unconsumed` is the count of APPROVED + not-yet-consumed rows for the
-/// exact `(artifact, source, target)` pair; `pending` is the count of still
-/// outstanding (pending) requests for the same pair.
+/// exact `(artifact, source, target)` pair and the artifact's current bytes;
+/// `approved_other_bytes` the APPROVED + unconsumed rows for the pair that
+/// were filed for other bytes; `pending` is the count of still outstanding
+/// (pending) requests for the same pair.
 pub(crate) fn classify_approval_consume(
     approved_unconsumed: i64,
+    approved_other_bytes: i64,
     pending: i64,
 ) -> ApprovalConsumeOutcome {
     if approved_unconsumed > 0 {
         ApprovalConsumeOutcome::Ready
+    } else if approved_other_bytes > 0 {
+        ApprovalConsumeOutcome::OtherBytes
     } else if pending > 0 {
         ApprovalConsumeOutcome::Pending
     } else {
@@ -262,6 +287,12 @@ pub(crate) fn approval_required_conflict(outcome: &ApprovalConsumeOutcome) -> Ap
              Submit a new approval request via POST /api/v1/approval/request."
                 .to_string()
         }
+        ApprovalConsumeOutcome::OtherBytes => {
+            "Approval required: no approved request for this artifact and target is for \
+             the bytes it holds now (overwritten since, or filed before the upgrade). \
+             Submit a new request via POST /api/v1/approval/request."
+                .to_string()
+        }
         ApprovalConsumeOutcome::Pending => {
             "This repository requires approval for promotions and a request for this \
              artifact and target is still pending review. It must be approved via \
@@ -278,18 +309,25 @@ pub(crate) fn approval_required_conflict(outcome: &ApprovalConsumeOutcome) -> Ap
 }
 
 /// Atomically claim (consume) an APPROVED + unconsumed approval row for the exact
-/// `(artifact, source, target)` pair, stamping `consumed_at = NOW()`.
+/// `(artifact, source, target)` pair and the bytes `checksum_sha256` being
+/// promoted, stamping `consumed_at = NOW()`.
 ///
 /// Returns the number of rows claimed. The single-row UPDATE with the
 /// `consumed_at IS NULL` guard is the concurrency boundary: at most one
 /// concurrent promotion can win the claim, so an approved request is spent
 /// exactly once and cannot be replayed. Callers MUST treat a return of `0` as
 /// "no consumable approval" (deny) and `1` as "claimed" (proceed).
+///
+/// An approval authorizes the bytes it was filed for
+/// (`artifact_checksum_sha256`), not the artifact id: once the artifact is
+/// overwritten in place (same id, new bytes) its approval no longer matches,
+/// and a request recorded without a checksum matches nothing.
 pub(crate) async fn try_consume_approval(
     db: impl sqlx::PgExecutor<'_>,
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
+    checksum_sha256: &str,
 ) -> Result<u64> {
     let result = sqlx::query(
         r#"
@@ -300,6 +338,7 @@ pub(crate) async fn try_consume_approval(
             WHERE artifact_id = $1
               AND source_repo_id = $2
               AND target_repo_id = $3
+              AND artifact_checksum_sha256 = $4::bpchar
               AND status = 'approved'
               AND consumed_at IS NULL
             ORDER BY reviewed_at DESC NULLS LAST
@@ -311,6 +350,7 @@ pub(crate) async fn try_consume_approval(
     .bind(artifact_id)
     .bind(source_repo_id)
     .bind(target_repo_id)
+    .bind(checksum_sha256.trim())
     .execute(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -318,42 +358,62 @@ pub(crate) async fn try_consume_approval(
     Ok(result.rows_affected())
 }
 
-/// Count outstanding PENDING approval requests for the exact pair, used to make
-/// the 409 message actionable (pending-vs-absent) when no approved row is
-/// consumable.
-pub(crate) async fn count_pending_approvals(
+/// The approval rows for one `(artifact, source, target)` pair, counted
+/// against the bytes `checksum_sha256` a promotion would copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+struct ApprovalCounts {
+    /// APPROVED + unconsumed, for these bytes: consumable.
+    ready: i64,
+    /// APPROVED for these bytes, consumed or not.
+    approved: i64,
+    /// APPROVED + unconsumed, for other bytes (or none recorded).
+    other_bytes: i64,
+    /// PENDING, for any bytes.
+    pending: i64,
+}
+
+async fn approval_counts(
     db: impl sqlx::PgExecutor<'_>,
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
-) -> Result<i64> {
-    let (count,): (i64,) = sqlx::query_as(
+    checksum_sha256: &str,
+) -> Result<ApprovalCounts> {
+    sqlx::query_as(
         r#"
-        SELECT COUNT(*)::BIGINT FROM promotion_approvals
+        SELECT
+            COUNT(*) FILTER (WHERE status = 'approved' AND consumed_at IS NULL
+                               AND artifact_checksum_sha256 = $4::bpchar)::BIGINT AS ready,
+            COUNT(*) FILTER (WHERE status = 'approved'
+                               AND artifact_checksum_sha256 = $4::bpchar)::BIGINT AS approved,
+            COUNT(*) FILTER (WHERE status = 'approved' AND consumed_at IS NULL
+                               AND artifact_checksum_sha256 IS DISTINCT FROM $4::bpchar)::BIGINT
+                AS other_bytes,
+            COUNT(*) FILTER (WHERE status = 'pending')::BIGINT AS pending
+        FROM promotion_approvals
         WHERE artifact_id = $1
           AND source_repo_id = $2
           AND target_repo_id = $3
-          AND status = 'pending'
         "#,
     )
     .bind(artifact_id)
     .bind(source_repo_id)
     .bind(target_repo_id)
+    .bind(checksum_sha256.trim())
     .fetch_one(db)
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    Ok(count)
+    .map_err(|e| AppError::Database(e.to_string()))
 }
 
 /// Require and consume an approved approval for an approval-required promotion.
 ///
 /// Called from the /promote routes (single + bulk) only inside the
 /// `check_approval_required == true` branch. Atomically consumes one APPROVED +
-/// unconsumed row for the exact `(artifact, source, target)` pair; on a miss
-/// (no approval, only a pending request, or a concurrent double-spend) returns a
-/// 409 whose wording distinguishes pending vs absent. On success the row is spent
-/// and cannot be replayed.
+/// unconsumed row for the exact `(artifact, source, target)` pair and the
+/// bytes `checksum_sha256` being promoted; on a miss (no approval, one for
+/// other bytes, only a pending request, or a concurrent double-spend) returns
+/// a 409 whose wording says which. On success the row is spent and cannot be
+/// replayed.
 ///
 /// `conn` runs the claim and the reads behind its refusal: the promotion's
 /// own insert transaction, so a promotion refused or failed after its copy
@@ -365,72 +425,134 @@ pub(crate) async fn require_and_consume_approval(
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
+    checksum_sha256: &str,
 ) -> Result<()> {
-    let claimed =
-        try_consume_approval(&mut *conn, artifact_id, source_repo_id, target_repo_id).await?;
+    let claimed = try_consume_approval(
+        &mut *conn,
+        artifact_id,
+        source_repo_id,
+        target_repo_id,
+        checksum_sha256,
+    )
+    .await?;
     if claimed == 1 {
         return Ok(());
     }
-    // Nothing claimed. An approved row for the pair that could not be claimed
-    // was spent, or is being spent by a promotion still in flight (its row
-    // lock is skipped): that approval has been used. Otherwise distinguish
-    // pending vs absent for an actionable message.
-    let (approved,): (i64,) = sqlx::query_as(
-        r#"
-        SELECT COUNT(*)::BIGINT FROM promotion_approvals
-        WHERE artifact_id = $1
-          AND source_repo_id = $2
-          AND target_repo_id = $3
-          AND status = 'approved'
-        "#,
+    // Nothing claimed. An approved row for the pair and these bytes that
+    // could not be claimed was spent, or is being spent by a promotion still
+    // in flight (its row lock is skipped): that approval has been used.
+    // Otherwise say whether the approval was for other bytes, or is pending.
+    let counts = approval_counts(
+        &mut *conn,
+        artifact_id,
+        source_repo_id,
+        target_repo_id,
+        checksum_sha256,
     )
-    .bind(artifact_id)
-    .bind(source_repo_id)
-    .bind(target_repo_id)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-    let pending =
-        count_pending_approvals(&mut *conn, artifact_id, source_repo_id, target_repo_id).await?;
+    .await?;
     Err(approval_required_conflict(&classify_approval_consume(
-        approved, pending,
+        counts.approved,
+        counts.other_bytes,
+        counts.pending,
     )))
 }
 
 /// Refuse, with [`require_and_consume_approval`]'s 409, an approval-required
 /// promotion that has no APPROVED + unconsumed approval row for its exact
-/// pair, without spending one. Run before the copy, so a promotion that could
-/// not consume an approval writes nothing; the claim itself is made by
+/// pair and the bytes `checksum_sha256` it would copy, without spending one.
+/// Run before the copy, so a promotion that could not consume an approval
+/// writes nothing; the claim itself is made by
 /// [`require_and_consume_approval`] where the copy is recorded.
 pub(crate) async fn require_consumable_approval(
     db: &sqlx::PgPool,
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
+    checksum_sha256: &str,
 ) -> Result<()> {
-    let (ready,): (i64,) = sqlx::query_as(
-        r#"
-        SELECT COUNT(*)::BIGINT FROM promotion_approvals
-        WHERE artifact_id = $1
-          AND source_repo_id = $2
-          AND target_repo_id = $3
-          AND status = 'approved'
-          AND consumed_at IS NULL
-        "#,
+    let counts = approval_counts(
+        db,
+        artifact_id,
+        source_repo_id,
+        target_repo_id,
+        checksum_sha256,
     )
-    .bind(artifact_id)
-    .bind(source_repo_id)
-    .bind(target_repo_id)
-    .fetch_one(db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-    if ready > 0 {
+    .await?;
+    if counts.ready > 0 {
         return Ok(());
     }
-    let pending = count_pending_approvals(db, artifact_id, source_repo_id, target_repo_id).await?;
     Err(approval_required_conflict(&classify_approval_consume(
-        0, pending,
+        0,
+        counts.other_bytes,
+        counts.pending,
     )))
+}
+
+/// The 409 for approving a request that does not record the bytes it was
+/// filed for, or was filed for other bytes than the artifact holds now;
+/// `None` when the request is for exactly `current`. Pure so it is
+/// unit-testable.
+///
+/// An approval is a reviewer's decision about specific bytes. Re-uploading to
+/// the same path keeps the artifact id, so without this an approval granted
+/// on reviewed bytes would promote whatever was uploaded there afterwards.
+fn approval_bytes_refusal(requested: Option<&str>, current: &str) -> Option<AppError> {
+    let current = current.trim();
+    match requested.map(str::trim) {
+        None => Some(AppError::Conflict(
+            "This request does not record which bytes it was filed for, so it cannot \
+             be approved. Reject it and submit a new request."
+                .to_string(),
+        )),
+        Some(requested) if requested != current => Some(AppError::Conflict(format!(
+            "The artifact was overwritten after this request (requested sha256:{}..., \
+             now sha256:{}...). Reject it and submit a new request.",
+            short_digest(requested),
+            short_digest(current)
+        ))),
+        Some(_) => None,
+    }
+}
+
+/// The first 12 hex digits of a sha256, for a refusal message: the web UI
+/// shows a toast cut at 240 characters, so a message names digests short.
+pub(crate) fn short_digest(hex: &str) -> &str {
+    let hex = hex.trim();
+    hex.get(..12).unwrap_or(hex)
+}
+
+/// The refusal for an approval whose reviewer inspected other bytes than the
+/// request is for (`expected` is the `expected_checksum_sha256` the reviewer
+/// sent, `requested` the request's recorded checksum); `Ok(None)` when no
+/// digest was sent, or it matches, or the request records none (that case is
+/// [`approval_bytes_refusal`]'s). A malformed digest is a 400.
+fn reviewed_bytes_refusal(
+    expected: Option<&str>,
+    requested: Option<&str>,
+) -> Result<Option<AppError>> {
+    let Some(expected) = expected else {
+        return Ok(None);
+    };
+    let hex = expected.trim();
+    let hex = hex.strip_prefix("sha256:").unwrap_or(hex);
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::Validation(
+            "expected_checksum_sha256 must be a sha256 (64 hex digits, optionally \
+             prefixed sha256:)"
+                .to_string(),
+        ));
+    }
+    Ok(match requested.map(str::trim) {
+        Some(requested) if !requested.eq_ignore_ascii_case(hex) => {
+            Some(AppError::Conflict(format!(
+                "This request is for sha256:{}..., not the sha256:{}... you reviewed. \
+                 Nothing was approved; review the request again.",
+                short_digest(requested),
+                short_digest(hex)
+            )))
+        }
+        _ => None,
+    })
 }
 
 /// Whether this caller may see WHO requested and reviewed approvals whose
@@ -471,6 +593,7 @@ const SELECT_APPROVAL: &str = r#"
         pa.review_notes,
         pa.policy_result,
         pa.notes,
+        pa.artifact_checksum_sha256,
         sr.key AS source_repo_key,
         tr.key AS target_repo_key,
         requester.username AS requested_by_username,
@@ -610,35 +733,39 @@ pub async fn request_approval(
     .await?;
     validate_promotion_repos(&source_repo, &target_repo)?;
 
-    // Verify the artifact exists in the source repo
-    let artifact_exists: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM artifacts WHERE id = $1 AND repository_id = $2 AND is_deleted = false",
+    // Verify the artifact exists in the source repo, and read the bytes the
+    // request is for: the request records them, and only those bytes can be
+    // approved and promoted under it.
+    let (checksum_sha256,): (String,) = sqlx::query_as(
+        "SELECT checksum_sha256 FROM artifacts \
+         WHERE id = $1 AND repository_id = $2 AND is_deleted = false",
     )
     .bind(req.artifact_id)
     .bind(source_repo.id)
     .fetch_optional(&state.db)
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-
-    if artifact_exists.is_none() {
-        return Err(AppError::NotFound(
-            "Artifact not found in source repository".to_string(),
-        ));
-    }
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::NotFound("Artifact not found in source repository".to_string()))?;
+    let checksum_sha256 = checksum_sha256.trim().to_string();
 
     // Check for an existing pending approval for the same artifact + repos
+    // and the same bytes. A pending request for bytes the artifact no longer
+    // holds cannot be approved, so it does not stand in the way of a request
+    // for the current ones.
     let existing: Option<(Uuid,)> = sqlx::query_as(
         r#"
         SELECT id FROM promotion_approvals
         WHERE artifact_id = $1
           AND source_repo_id = $2
           AND target_repo_id = $3
+          AND artifact_checksum_sha256 = $4::bpchar
           AND status = 'pending'
         "#,
     )
     .bind(req.artifact_id)
     .bind(source_repo.id)
     .bind(target_repo.id)
+    .bind(&checksum_sha256)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -695,9 +822,9 @@ pub async fn request_approval(
         INSERT INTO promotion_approvals (
             id, artifact_id, source_repo_id, target_repo_id,
             requested_by, requested_at, status, policy_result,
-            skip_policy_check, notes
+            skip_policy_check, notes, artifact_checksum_sha256
         )
-        VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9)
+        VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10)
         "#,
     )
     .bind(id)
@@ -709,6 +836,7 @@ pub async fn request_approval(
     .bind(&policy_result)
     .bind(req.skip_policy_check)
     .bind(&req.notes)
+    .bind(&checksum_sha256)
     .execute(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -716,6 +844,7 @@ pub async fn request_approval(
     tracing::info!(
         approval_id = %id,
         artifact = %req.artifact_id,
+        checksum_sha256 = %checksum_sha256,
         source = %req.source_repository,
         target = %req.target_repository,
         requested_by = %auth.user_id,
@@ -739,6 +868,7 @@ pub async fn request_approval(
             review_notes: None,
             policy_result,
             notes: req.notes,
+            artifact_checksum_sha256: Some(checksum_sha256),
         }),
     ))
 }
@@ -931,10 +1061,12 @@ pub async fn approve_promotion(
         target_repo_id: Uuid,
         requested_by: Uuid,
         status: String,
+        artifact_checksum_sha256: Option<String>,
     }
 
     let approval: SimpleRow = sqlx::query_as(
-        "SELECT id, artifact_id, source_repo_id, target_repo_id, requested_by, status FROM promotion_approvals WHERE id = $1",
+        "SELECT id, artifact_id, source_repo_id, target_repo_id, requested_by, status, \
+         artifact_checksum_sha256 FROM promotion_approvals WHERE id = $1",
     )
     .bind(approval_id)
     .fetch_optional(&state.db)
@@ -1026,6 +1158,27 @@ pub async fn approve_promotion(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("Artifact not found in source repository".to_string()))?;
+
+    // The request is for the bytes it recorded: if the artifact has been
+    // overwritten since (same id, new bytes), approving would promote bytes
+    // nobody reviewed. Refused before anything is copied; the claim below
+    // binds the same bytes, and the source row is read again where the copy
+    // is recorded.
+    // The reviewer's bytes first: a request restored to its recorded bytes
+    // after the review started passes the check below, so the digest the
+    // reviewer saw must name the same bytes (rv-3637-a/b/c).
+    if let Some(refusal) = reviewed_bytes_refusal(
+        req.expected_checksum_sha256.as_deref(),
+        approval.artifact_checksum_sha256.as_deref(),
+    )? {
+        return Err(refusal);
+    }
+    if let Some(refusal) = approval_bytes_refusal(
+        approval.artifact_checksum_sha256.as_deref(),
+        &artifact.checksum_sha256,
+    ) {
+        return Err(refusal);
+    }
 
     // A held or rejected source (or, for a manifest, any alias of its digest)
     // is refused as a download of it would be, before anything is copied.
@@ -1164,6 +1317,24 @@ pub async fn approve_promotion(
     )
     .await?;
 
+    // GHSA-6vhh-x2pp-j3q8: the target must be able to take the copy BEFORE
+    // it is written, under the target's publish lock for the object, held
+    // until the claim below commits the copy's row in this transaction.
+    let reserved = match crate::api::handlers::promotion::reserve_promotion_target(
+        &state.db,
+        &target_repo,
+        &artifact.path,
+        &artifact.storage_key,
+        &artifact.checksum_sha256,
+    )
+    .await?
+    {
+        crate::api::handlers::promotion::TargetReservation::Free(tx) => tx,
+        crate::api::handlers::promotion::TargetReservation::Taken(taken) => {
+            return Err(taken.conflict(&artifact.path, &artifact.storage_key))
+        }
+    };
+
     // Copy storage content
     let source_storage = state.storage_for_repo(&source_repo.storage_location())?;
     let target_storage = state.storage_for_repo(&target_repo.storage_location())?;
@@ -1209,7 +1380,8 @@ pub async fn approve_promotion(
         }
     };
 
-    super::cleanup_soft_deleted_artifact(&state.db, target_repo.id, &artifact.path).await;
+    // A deleted row at the target path was purged in the reserved
+    // transaction (`reserve_promotion_target`), so a refusal below restores it.
 
     // Carry the SOURCE artifact's origin onto the copy (#4152). The
     // approval path is a third promote path and must record provenance the
@@ -1232,8 +1404,10 @@ pub async fn approve_promotion(
             }
         };
 
-    // Claim the request and record the copy in one short transaction, after
-    // the policy checks and the copy: one guarded statement claims it, so of
+    // Claim the request and record the copy in one transaction, after the
+    // policy checks and the copy (the transaction `reserve_promotion_target`
+    // opened before the copy, holding the target's publish lock): one guarded
+    // statement claims it, so of
     // an approve and a reject (or two approves) racing on the same request
     // exactly one acts and the others answer 409. The row lock the claim
     // takes is held until the promoted row commits: a concurrent claim waits,
@@ -1249,23 +1423,21 @@ pub async fn approve_promotion(
     // Set when the transaction below is refused by a hold, for the audit.
     let held = std::sync::atomic::AtomicBool::new(false);
     let recorded: Result<()> = async {
-        let mut tx = state
-            .db
-            .begin()
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let mut tx = reserved;
         let claimed = sqlx::query(
             r#"
             UPDATE promotion_approvals
             SET status = 'approved', reviewed_by = $1, reviewed_at = $2, review_notes = $3,
                 consumed_at = NOW()
             WHERE id = $4 AND status = 'pending'
+              AND artifact_checksum_sha256 = $5::bpchar
             "#,
         )
         .bind(auth.user_id)
         .bind(Utc::now())
         .bind(&req.notes)
         .bind(approval_id)
+        .bind(artifact.checksum_sha256.trim())
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
@@ -1407,6 +1579,7 @@ pub async fn approve_promotion(
             "approval_id": approval_id,
             "artifact_id": approval.artifact_id,
             "artifact_path": artifact.path,
+            "artifact_checksum_sha256": artifact.checksum_sha256.trim(),
             "source_repository": source_repo_key.0,
             "target_repository": target_repo_key.0,
             "requested_by": approval.requested_by,
@@ -1848,7 +2021,7 @@ mod tests {
             .find("require_visible_for_action(")
             .expect("request_approval must gate the source repo's visibility (xtenant)");
         let probe = body
-            .find("SELECT id FROM artifacts WHERE id = $1")
+            .find("SELECT checksum_sha256 FROM artifacts")
             .expect("artifact existence probe not found");
         assert!(
             gate < probe,
@@ -1882,11 +2055,11 @@ mod tests {
     fn test_classify_approval_consume_ready() {
         // An approved + unconsumed row beats any pending count.
         assert_eq!(
-            classify_approval_consume(1, 0),
+            classify_approval_consume(1, 0, 0),
             ApprovalConsumeOutcome::Ready
         );
         assert_eq!(
-            classify_approval_consume(2, 3),
+            classify_approval_consume(2, 1, 3),
             ApprovalConsumeOutcome::Ready
         );
     }
@@ -1895,7 +2068,7 @@ mod tests {
     fn test_classify_approval_consume_pending() {
         // No approved row, but a pending request -> Pending (actionable message).
         assert_eq!(
-            classify_approval_consume(0, 1),
+            classify_approval_consume(0, 0, 1),
             ApprovalConsumeOutcome::Pending
         );
     }
@@ -1904,9 +2077,125 @@ mod tests {
     fn test_classify_approval_consume_absent() {
         // Neither approved nor pending -> Absent.
         assert_eq!(
-            classify_approval_consume(0, 0),
+            classify_approval_consume(0, 0, 0),
             ApprovalConsumeOutcome::Absent
         );
+    }
+
+    #[test]
+    fn test_classify_approval_consume_other_bytes() {
+        // An approval for other bytes beats a pending request, and loses to
+        // one for the current bytes.
+        assert_eq!(
+            classify_approval_consume(0, 1, 1),
+            ApprovalConsumeOutcome::OtherBytes
+        );
+        assert_eq!(
+            classify_approval_consume(1, 1, 0),
+            ApprovalConsumeOutcome::Ready
+        );
+        match approval_required_conflict(&ApprovalConsumeOutcome::OtherBytes) {
+            AppError::Conflict(msg) => {
+                assert!(msg.contains("bytes it holds now"), "{msg}");
+                assert!(msg.contains("/api/v1/approval/request"), "{msg}");
+            }
+            other => panic!("expected Conflict (409), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_approval_bytes_refusal() {
+        let b1 = "a".repeat(64);
+        let b2 = "b".repeat(64);
+        assert!(approval_bytes_refusal(Some(&b1), &b1).is_none());
+        // CHAR(64) padding and stray whitespace do not make a mismatch.
+        assert!(approval_bytes_refusal(Some(&format!("{b1} ")), &b1).is_none());
+        match approval_bytes_refusal(Some(&b1), &b2) {
+            Some(AppError::Conflict(msg)) => {
+                assert!(
+                    msg.contains(short_digest(&b1)) && msg.contains(short_digest(&b2)),
+                    "{msg}"
+                );
+            }
+            other => panic!("other bytes are a 409, got {other:?}"),
+        }
+        match approval_bytes_refusal(None, &b1) {
+            Some(AppError::Conflict(msg)) => assert!(msg.contains("new request"), "{msg}"),
+            other => panic!("a request with no recorded bytes is a 409, got {other:?}"),
+        }
+    }
+
+    /// Every refusal this binding adds fits the web UI's 240-character toast,
+    /// and names the digests it compares in short form.
+    #[test]
+    fn test_byte_refusals_fit_the_ui_toast() {
+        let (b1, b2) = (
+            "0123456789ab".repeat(5) + "cdef",
+            "fedcba987654".repeat(5) + "3210",
+        );
+        let mut messages = vec![
+            approval_bytes_refusal(Some(&b1), &b2),
+            approval_bytes_refusal(None, &b1),
+            reviewed_bytes_refusal(Some(&b2), Some(&b1)).expect("well-formed"),
+            Some(approval_required_conflict(
+                &ApprovalConsumeOutcome::OtherBytes,
+            )),
+        ];
+        let scope = crate::api::handlers::promotion::SourceHoldScope::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "pkg/1.0/pkg.tgz",
+            &b1,
+        );
+        messages.push(crate::api::handlers::promotion::source_bytes_refusal_for_test(&scope, &b2));
+        for m in messages {
+            match m {
+                Some(AppError::Conflict(msg)) => {
+                    assert!(msg.chars().count() < 240, "{} chars: {msg}", msg.len());
+                    assert!(
+                        !msg.contains(&b1) && !msg.contains(&b2),
+                        "full digest: {msg}"
+                    );
+                }
+                other => panic!("a 409, got {other:?}"),
+            }
+        }
+    }
+
+    /// The reviewer's digest binds the approval to the request's bytes:
+    /// absent, it does not apply; equal (either form, any case), it passes;
+    /// different, it is a 409 naming both; malformed, a 400.
+    #[test]
+    fn test_reviewed_bytes_refusal() {
+        let (b1, b2) = ("a".repeat(64), "b".repeat(64));
+        assert!(matches!(reviewed_bytes_refusal(None, Some(&b1)), Ok(None)));
+        assert!(matches!(
+            reviewed_bytes_refusal(Some(&b1), Some(&b1)),
+            Ok(None)
+        ));
+        assert!(matches!(
+            reviewed_bytes_refusal(Some(&format!("sha256:{}", b1.to_uppercase())), Some(&b1)),
+            Ok(None)
+        ));
+        assert!(matches!(reviewed_bytes_refusal(Some(&b1), None), Ok(None)));
+        match reviewed_bytes_refusal(Some(&b2), Some(&b1)) {
+            Ok(Some(AppError::Conflict(msg))) => assert!(
+                msg.contains(&format!("sha256:{}...", &b1[..12]))
+                    && msg.contains(&format!("sha256:{}...", &b2[..12]))
+                    && msg.contains("you reviewed"),
+                "{msg}"
+            ),
+            other => panic!("other reviewed bytes are a 409, got {other:?}"),
+        }
+        for bad in ["", "sha256:", "abc", &"g".repeat(64)] {
+            assert!(
+                matches!(
+                    reviewed_bytes_refusal(Some(bad), Some(&b1)),
+                    Err(AppError::Validation(_))
+                ),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -2046,6 +2335,7 @@ mod tests {
             review_notes: None,
             policy_result: None,
             notes: Some("Test".to_string()),
+            artifact_checksum_sha256: Some("a".repeat(64)),
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["status"], "pending");
@@ -2071,6 +2361,7 @@ mod tests {
             review_notes: Some("LGTM".to_string()),
             policy_result: Some(serde_json::json!({"passed": true})),
             notes: None,
+            artifact_checksum_sha256: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["status"], "approved");
@@ -2144,6 +2435,7 @@ mod tests {
             review_notes: None,
             policy_result: None,
             notes: Some("test notes".to_string()),
+            artifact_checksum_sha256: Some("c".repeat(64)),
             source_repo_key: Some("staging-maven".to_string()),
             target_repo_key: Some("release-maven".to_string()),
             requested_by_username: Some("ci-promoter".to_string()),
@@ -2174,6 +2466,7 @@ mod tests {
             review_notes: Some("Not ready".to_string()),
             policy_result: Some(serde_json::json!({"passed": false})),
             notes: None,
+            artifact_checksum_sha256: None,
             source_repo_key: None,
             target_repo_key: None,
             requested_by_username: None,
@@ -3388,6 +3681,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: None,
                     skip_policy_check: false,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
@@ -3443,6 +3737,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: Some("ok".to_string()),
                     skip_policy_check: false,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
@@ -3507,6 +3802,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: None,
                     skip_policy_check: false,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
@@ -3596,6 +3892,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: None,
                     skip_policy_check: false,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
@@ -3610,6 +3907,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: None,
                     skip_policy_check: true,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
@@ -3698,6 +3996,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: None,
                     skip_policy_check: false,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
@@ -3749,6 +4048,7 @@ mod tests {
                     Json(ReviewRequest {
                         notes: None,
                         skip_policy_check: true,
+                        expected_checksum_sha256: None,
                     }),
                 )
                 .await;
@@ -3794,6 +4094,500 @@ mod tests {
             cleanup_user(&pool, requester).await;
             let _ = std::fs::remove_dir_all(&sdir);
             let _ = std::fs::remove_dir_all(&tdir);
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// Write `content` over `artifact`'s object and row in place, as a
+        /// re-upload to the same path does: the row keeps its id and gets new
+        /// bytes. Returns the new sha256.
+        async fn overwrite_artifact_bytes(
+            pool: &PgPool,
+            storage: &Arc<dyn crate::storage::StorageBackend>,
+            artifact: Uuid,
+            content: &'static [u8],
+        ) -> String {
+            let checksum = {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(content))
+            };
+            let (key,): (String,) =
+                sqlx::query_as("SELECT storage_key FROM artifacts WHERE id = $1")
+                    .bind(artifact)
+                    .fetch_one(pool)
+                    .await
+                    .expect("storage key");
+            storage
+                .put(&key, bytes::Bytes::from_static(content))
+                .await
+                .expect("overwrite object");
+            sqlx::query(
+                "UPDATE artifacts SET checksum_sha256 = $2, size_bytes = $3, updated_at = NOW() \
+                 WHERE id = $1",
+            )
+            .bind(artifact)
+            .bind(&checksum)
+            .bind(content.len() as i64)
+            .execute(pool)
+            .await
+            .expect("overwrite row");
+            checksum
+        }
+
+        /// The sha256 of every live row in `repo`.
+        async fn checksums_in(pool: &PgPool, repo: Uuid) -> Vec<String> {
+            sqlx::query_scalar(
+                "SELECT checksum_sha256 FROM artifacts WHERE repository_id = $1 \
+                 AND is_deleted = false ORDER BY path",
+            )
+            .bind(repo)
+            .fetch_all(pool)
+            .await
+            .expect("target checksums")
+        }
+
+        /// A request is for the bytes it was filed for. Bytes written over the
+        /// artifact afterwards (same id, same path) are not what the reviewer
+        /// approves: the approve answers 409, nothing reaches the target, and
+        /// the request stays pending.
+        #[tokio::test]
+        async fn test_approve_refuses_bytes_written_after_the_request() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-aswap-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-aswap-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "aswap-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "aswap-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let reviewer = make_admin(&pool, "aswap").await;
+            let requester = make_requester(&pool, "aswap").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "aswap").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+            let written =
+                overwrite_artifact_bytes(&pool, &storage, artifact, b"bytes written after review")
+                    .await;
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(reviewer)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: true,
+                    expected_checksum_sha256: None,
+                }),
+            )
+            .await;
+            let promoted = checksums_in(&pool, tgt).await;
+            let review = approval_status(&pool, approval).await;
+            cleanup(&pool, &[src, tgt], reviewer).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            match &res {
+                Err(AppError::Conflict(msg)) if msg.contains(short_digest(&written)) => {}
+                other => failures.push(format!(
+                    "approving a request whose artifact was overwritten answers 409 naming \
+                     the current bytes, got {:?}",
+                    other
+                        .as_ref()
+                        .map(|r| r.0.status.clone())
+                        .map_err(|e| e.to_string())
+                )),
+            }
+            if !promoted.is_empty() {
+                failures.push(format!(
+                    "nothing may reach the target, found {promoted:?} (overwritten: {written})"
+                ));
+            }
+            if review != "pending" {
+                failures.push(format!("the request stays pending, it is {review:?}"));
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// The approval is bound to the bytes the reviewer inspected, not only
+        /// to the ones the request recorded. The pending listing returns the
+        /// request's checksum; an approve that names other bytes than the
+        /// request is for answers 409 and leaves it pending (bytes restored
+        /// after the review started are not approved in place of the ones
+        /// reviewed), and an approve naming the listed checksum promotes.
+        #[tokio::test]
+        async fn test_approve_binds_the_reviewed_checksum() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-arev-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-arev-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "arev-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "arev-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let reviewer = make_admin(&pool, "arev").await;
+            let requester = make_requester(&pool, "arev").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "arev").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+            let current: String =
+                sqlx::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
+                    .bind(artifact)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("source checksum");
+
+            let listing = list_pending_approvals(
+                State(state.clone()),
+                Extension(admin_ext(reviewer)),
+                Query(PendingQuery {
+                    page: None,
+                    per_page: Some(100),
+                    source_repository: Some(src_key.clone()),
+                }),
+            )
+            .await
+            .map(|r| {
+                r.0.items
+                    .into_iter()
+                    .find(|i| i.id == approval)
+                    .and_then(|i| i.artifact_checksum_sha256)
+            });
+            let other = "f".repeat(64);
+            let approve = |expected: String| {
+                approve_promotion(
+                    State(state.clone()),
+                    Extension(admin_ext(reviewer)),
+                    Path(approval),
+                    Json(ReviewRequest {
+                        notes: None,
+                        skip_policy_check: true,
+                        expected_checksum_sha256: Some(expected),
+                    }),
+                )
+            };
+            let refused = approve(other.clone()).await;
+            let after_refusal = approval_status(&pool, approval).await;
+            let listed = listing.as_ref().ok().cloned().flatten();
+            let approved = approve(format!(
+                "sha256:{}",
+                listed.clone().unwrap_or_default().trim()
+            ))
+            .await;
+            let promoted = checksums_in(&pool, tgt).await;
+            cleanup(&pool, &[src, tgt], reviewer).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            if listed.as_deref().map(str::trim) != Some(current.trim()) {
+                failures.push(format!(
+                    "the pending listing returns the request's checksum {current}, got {listing:?}"
+                ));
+            }
+            match &refused {
+                Err(AppError::Conflict(msg))
+                    if msg.contains("you reviewed") && msg.contains(&other[..12]) => {}
+                other => failures.push(format!(
+                    "an approve naming other bytes answers 409, got {:?}",
+                    other
+                        .as_ref()
+                        .map(|r| r.0.status.clone())
+                        .map_err(|e| e.to_string())
+                )),
+            }
+            if after_refusal != "pending" {
+                failures.push(format!(
+                    "the refused request stays pending, it is {after_refusal:?}"
+                ));
+            }
+            if approved.as_ref().map(|r| r.0.status.as_str()).ok() != Some("approved") {
+                failures.push(format!(
+                    "an approve naming the listed checksum promotes, got {:?}",
+                    approved.map(|r| r.0.status).map_err(|e| e.to_string())
+                ));
+            }
+            if promoted.iter().map(|c| c.trim()).collect::<Vec<_>>() != vec![current.trim()] {
+                failures.push(format!(
+                    "the reviewed bytes reach the target, found {promoted:?}"
+                ));
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// The approve path re-reads the source where the copy is recorded: a
+        /// source trashed after the copy and before the commit (here, by a
+        /// trigger on this request's claim, inside the approve's transaction)
+        /// answers 409, the request stays pending and unconsumed, the target
+        /// gets no row, and the copied object is journalled for collection.
+        #[tokio::test]
+        async fn test_approve_refuses_a_source_trashed_during_the_copy() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-atrash-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-atrash-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "atrash-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "atrash-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let reviewer = make_admin(&pool, "atrash").await;
+            let requester = make_requester(&pool, "atrash").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let target_storage = storage_for(&state, &pool, tgt).await;
+            let artifact = make_artifact(&pool, src, &storage, "atrash").await;
+            let path: String = sqlx::query_scalar("SELECT path FROM artifacts WHERE id = $1")
+                .bind(artifact)
+                .fetch_one(&pool)
+                .await
+                .expect("source path");
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+            let tag = approval.simple();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE FUNCTION ak_test_trash_{tag}() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$ BEGIN UPDATE artifacts SET is_deleted = true WHERE id = '{artifact}'; \
+                 RETURN NEW; END $$"
+            )))
+            .execute(&pool)
+            .await
+            .expect("trigger function");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TRIGGER ak_test_trash_{tag} AFTER UPDATE ON promotion_approvals \
+                 FOR EACH ROW WHEN (NEW.id = '{approval}' AND NEW.consumed_at IS NOT NULL) \
+                 EXECUTE FUNCTION ak_test_trash_{tag}()"
+            )))
+            .execute(&pool)
+            .await
+            .expect("trigger");
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(reviewer)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: true,
+                    expected_checksum_sha256: None,
+                }),
+            )
+            .await;
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP TRIGGER IF EXISTS ak_test_trash_{tag} ON promotion_approvals"
+            )))
+            .execute(&pool)
+            .await;
+            let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP FUNCTION IF EXISTS ak_test_trash_{tag}()"
+            )))
+            .execute(&pool)
+            .await;
+            let (review, unspent): (String, bool) = sqlx::query_as(
+                "SELECT status, consumed_at IS NULL FROM promotion_approvals WHERE id = $1",
+            )
+            .bind(approval)
+            .fetch_one(&pool)
+            .await
+            .expect("approval row");
+            let promoted = checksums_in(&pool, tgt).await;
+            let object_left = target_storage.exists(&path).await.unwrap_or(false);
+            let (journalled,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM oci_gc_candidates \
+                 WHERE storage_key = $1 AND source_repository_id = $2",
+            )
+            .bind(&path)
+            .bind(tgt)
+            .fetch_one(&pool)
+            .await
+            .expect("gc candidates");
+            let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE source_repository_id = $1")
+                .bind(tgt)
+                .execute(&pool)
+                .await;
+            cleanup(&pool, &[src, tgt], reviewer).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            match &res {
+                Err(AppError::Conflict(msg)) if msg.contains("deleted") => {}
+                other => failures.push(format!(
+                    "a source trashed during the copy answers 409, got {:?}",
+                    other
+                        .as_ref()
+                        .map(|r| r.0.status.clone())
+                        .map_err(|e| e.to_string())
+                )),
+            }
+            if review != "pending" || !unspent {
+                failures.push(format!(
+                    "the request stays pending and unconsumed, it is {review:?} (unspent {unspent})"
+                ));
+            }
+            if !promoted.is_empty() {
+                failures.push(format!("nothing may reach the target, found {promoted:?}"));
+            }
+            if object_left && journalled == 0 {
+                failures.push("the copied object is orphaned in the target storage".into());
+            }
+            if !object_left && journalled == 0 {
+                failures
+                    .push("the copy did not happen, so the test did not reach the commit".into());
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// A request filed before requests recorded their bytes (no checksum)
+        /// cannot be approved: nothing says which bytes its reviewer saw.
+        #[tokio::test]
+        async fn test_approve_refuses_a_request_with_no_recorded_bytes() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-anull-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-anull-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "anull-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "anull-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let reviewer = make_admin(&pool, "anull").await;
+            let requester = make_requester(&pool, "anull").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "anull").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+            sqlx::query(
+                "UPDATE promotion_approvals SET artifact_checksum_sha256 = NULL WHERE id = $1",
+            )
+            .bind(approval)
+            .execute(&pool)
+            .await
+            .expect("a request from before the column");
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(reviewer)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: true,
+                    expected_checksum_sha256: None,
+                }),
+            )
+            .await;
+            let promoted = checksums_in(&pool, tgt).await;
+            let review = approval_status(&pool, approval).await;
+            cleanup(&pool, &[src, tgt], reviewer).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(
+                matches!(res, Err(AppError::Conflict(_))),
+                "a request with no recorded bytes answers 409"
+            );
+            assert!(
+                promoted.is_empty(),
+                "nothing reaches the target: {promoted:?}"
+            );
+            assert_eq!(review, "pending");
+        }
+
+        /// The whole review cycle across an overwrite: a request filed for B1,
+        /// B2 written over the artifact, a second request filed for B2 (the
+        /// pending one for B1 does not stand in its way). The B1 request
+        /// cannot be approved; the B2 one can, and promotes B2.
+        #[tokio::test]
+        async fn test_a_new_request_covers_bytes_written_after_the_first() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-arereq-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-arereq-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "arereq-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "arereq-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let reviewer = make_admin(&pool, "arereq").await;
+            let requester = make_admin(&pool, "arereq-r").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "arereq").await;
+            let file = |state: SharedState| {
+                request_approval(
+                    State(state),
+                    Extension(admin_ext(requester)),
+                    Json(ApprovalRequest {
+                        source_repository: src_key.clone(),
+                        target_repository: tgt_key.clone(),
+                        artifact_id: artifact,
+                        skip_policy_check: true,
+                        notes: None,
+                    }),
+                )
+            };
+            let approve = |state: SharedState, id: Uuid| {
+                approve_promotion(
+                    State(state),
+                    Extension(admin_ext(reviewer)),
+                    Path(id),
+                    Json(ReviewRequest {
+                        notes: None,
+                        skip_policy_check: true,
+                        expected_checksum_sha256: None,
+                    }),
+                )
+            };
+
+            let first = file(state.clone()).await.map(|(_, r)| r.0.id);
+            let written =
+                overwrite_artifact_bytes(&pool, &storage, artifact, b"bytes of the second request")
+                    .await;
+            let second = file(state.clone()).await.map(|(_, r)| r.0.id);
+            let stale = match &first {
+                Ok(id) => Some(approve(state.clone(), *id).await),
+                Err(_) => None,
+            };
+            let current = match &second {
+                Ok(id) => Some(approve(state.clone(), *id).await),
+                Err(_) => None,
+            };
+            let promoted = checksums_in(&pool, tgt).await;
+            cleanup(&pool, &[src, tgt], reviewer).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            let mut failures = Vec::new();
+            if let Err(e) = &first {
+                failures.push(format!("the first request is filed, got {e}"));
+            }
+            if let Err(e) = &second {
+                failures.push(format!(
+                    "a request for the overwritten bytes is filed despite the pending one \
+                     for the old bytes, got {e}"
+                ));
+            }
+            if !matches!(stale, None | Some(Err(AppError::Conflict(_)))) {
+                failures.push("the request for the old bytes cannot be approved".to_string());
+            }
+            if !matches!(current, None | Some(Ok(_))) {
+                failures.push(format!(
+                    "the request for the current bytes is approved, got {:?}",
+                    current.map(|r| r.map(|r| r.0.status).map_err(|e| e.to_string()))
+                ));
+            }
+            if second.is_ok() && promoted != vec![written.clone()] {
+                failures.push(format!(
+                    "the target holds the reviewed current bytes {written}, found {promoted:?}"
+                ));
+            }
             assert!(failures.is_empty(), "{failures:#?}");
         }
 
@@ -3849,6 +4643,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: None,
                     skip_policy_check: true,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
@@ -3986,6 +4781,7 @@ mod tests {
                     Json(ReviewRequest {
                         notes: None,
                         skip_policy_check: true,
+                        expected_checksum_sha256: None,
                     }),
                 ))
             };
@@ -4122,6 +4918,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: None,
                     skip_policy_check: true,
+                    expected_checksum_sha256: None,
                 })
             };
             let approve = tokio::spawn(approve_promotion(
@@ -4207,6 +5004,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: Some(notes.to_string()),
                     skip_policy_check: false,
+                    expected_checksum_sha256: None,
                 })
             };
 
@@ -4282,6 +5080,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: None,
                     skip_policy_check: true,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
@@ -4326,6 +5125,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: None,
                     skip_policy_check: false,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
@@ -4380,6 +5180,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: Some("second pair of eyes".to_string()),
                     skip_policy_check: false,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
@@ -4441,6 +5242,7 @@ mod tests {
                 Json(ReviewRequest {
                     notes: None,
                     skip_policy_check: false,
+                    expected_checksum_sha256: None,
                 }),
             )
             .await;
@@ -4470,7 +5272,7 @@ mod tests {
 
         // -------------------------------------------------------------------
         // require_and_consume_approval / try_consume_approval /
-        // count_pending_approvals (promotion-approval-gate-bypass).
+        // approval_counts (promotion-approval-gate-bypass).
         //
         // These exercise the new DB-backed consume gate directly: the
         // single-row `SET consumed_at` claim, its `consumed_at IS NULL` guard,
@@ -4529,6 +5331,8 @@ mod tests {
             user: Uuid,
             requester: Uuid,
             artifact: Uuid,
+            /// The artifact's current sha256, the bytes a promotion copies.
+            checksum: String,
         }
 
         async fn consume_setup(tag: &str) -> Option<ConsumeSetup> {
@@ -4544,6 +5348,12 @@ mod tests {
             let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
             let storage = storage_for(&state, &pool, src).await;
             let artifact = make_artifact(&pool, src, &storage, tag).await;
+            let checksum: String =
+                sqlx::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
+                    .bind(artifact)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("artifact checksum");
             Some(ConsumeSetup {
                 pool,
                 src,
@@ -4551,6 +5361,7 @@ mod tests {
                 user,
                 requester,
                 artifact,
+                checksum,
             })
         }
 
@@ -4575,6 +5386,7 @@ mod tests {
                 s.artifact,
                 s.src,
                 s.tgt,
+                &s.checksum,
             )
             .await;
             assert!(res.is_ok(), "an approved+unconsumed row must be consumable");
@@ -4601,6 +5413,7 @@ mod tests {
                 s.artifact,
                 s.src,
                 s.tgt,
+                &s.checksum,
             )
             .await;
             assert!(first.is_ok(), "first consume must succeed");
@@ -4610,6 +5423,7 @@ mod tests {
                 s.artifact,
                 s.src,
                 s.tgt,
+                &s.checksum,
             )
             .await;
             match second {
@@ -4636,9 +5450,10 @@ mod tests {
             let _pending =
                 make_pending_approval(&s.pool, s.artifact, s.src, s.tgt, s.requester).await;
             assert_eq!(
-                count_pending_approvals(&s.pool, s.artifact, s.src, s.tgt)
+                approval_counts(&s.pool, s.artifact, s.src, s.tgt, &s.checksum)
                     .await
-                    .expect("count pending"),
+                    .expect("count pending")
+                    .pending,
                 1,
                 "the seeded pending request must be counted"
             );
@@ -4648,6 +5463,7 @@ mod tests {
                 s.artifact,
                 s.src,
                 s.tgt,
+                &s.checksum,
             )
             .await;
             match res {
@@ -4672,9 +5488,10 @@ mod tests {
                 return;
             };
             assert_eq!(
-                count_pending_approvals(&s.pool, s.artifact, s.src, s.tgt)
+                approval_counts(&s.pool, s.artifact, s.src, s.tgt, &s.checksum)
                     .await
-                    .expect("count pending"),
+                    .expect("count pending")
+                    .pending,
                 0,
                 "no approval exists for this pair"
             );
@@ -4684,6 +5501,7 @@ mod tests {
                 s.artifact,
                 s.src,
                 s.tgt,
+                &s.checksum,
             )
             .await;
             assert!(
@@ -4692,6 +5510,66 @@ mod tests {
             );
 
             consume_teardown(&s).await;
+        }
+
+        /// Other-bytes path: an approved row for the pair whose recorded bytes
+        /// are not the ones being promoted (the artifact was overwritten after
+        /// the request, or the request predates recording them) is neither
+        /// consumable nor consumed, and the 409 says why.
+        #[tokio::test]
+        async fn test_consume_refuses_an_approval_for_other_bytes() {
+            let Some(s) = consume_setup("otherbytes").await else {
+                return;
+            };
+            let approval =
+                make_approved_approval(&s.pool, s.artifact, s.src, s.tgt, s.requester).await;
+            let other = "0".repeat(64);
+            let mut outcomes = Vec::new();
+            for recorded in [Some(s.checksum.as_str()), None] {
+                sqlx::query(
+                    "UPDATE promotion_approvals SET artifact_checksum_sha256 = $2 WHERE id = $1",
+                )
+                .bind(approval)
+                .bind(recorded)
+                .execute(&s.pool)
+                .await
+                .expect("set recorded bytes");
+                let promoting = if recorded.is_some() {
+                    other.as_str()
+                } else {
+                    s.checksum.as_str()
+                };
+                let precheck =
+                    require_consumable_approval(&s.pool, s.artifact, s.src, s.tgt, promoting).await;
+                let consume = require_and_consume_approval(
+                    &mut s.pool.acquire().await.expect("conn"),
+                    s.artifact,
+                    s.src,
+                    s.tgt,
+                    promoting,
+                )
+                .await;
+                outcomes.push((recorded.is_some(), precheck, consume));
+            }
+            let spent = is_consumed(&s.pool, approval).await;
+            consume_teardown(&s).await;
+
+            for (recorded, precheck, consume) in outcomes {
+                for res in [precheck, consume] {
+                    match res {
+                        Err(AppError::Conflict(msg)) => assert!(
+                            msg.contains("bytes it holds now"),
+                            "recorded={recorded}: {msg}"
+                        ),
+                        other => panic!(
+                            "recorded={recorded}: an approval for other bytes is a 409, \
+                             got ok={:?}",
+                            other.is_ok()
+                        ),
+                    }
+                }
+            }
+            assert!(!spent, "an approval for other bytes is not spent");
         }
 
         /// Wrong-target path: an approved row exists for (artifact, src, OTHER
@@ -4714,6 +5592,7 @@ mod tests {
                 s.artifact,
                 s.src,
                 s.tgt,
+                &s.checksum,
             )
             .await;
             assert!(
