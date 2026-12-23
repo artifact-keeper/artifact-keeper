@@ -284,7 +284,10 @@ struct ReconcileOutcome {
 ///    index with an `oci_manifest_refs` child that resolves to neither a tag
 ///    nor a blob. These cannot be fixed here (the bytes were never
 ///    transferred); they are counted and their repositories returned for a
-///    WARN so operators re-migrate.
+///    WARN so operators re-migrate. Remote repositories are not checked: a
+///    pull-through cache routinely holds an index without the children of
+///    platforms nobody pulled, or a manifest whose layers the client already
+///    had, and fetches either from its upstream on first request (#7159).
 async fn reconcile_hollow_and_orphan_tags(db: &PgPool) -> sqlx::Result<ReconcileOutcome> {
     let mut outcome = ReconcileOutcome::default();
 
@@ -314,12 +317,29 @@ async fn reconcile_hollow_and_orphan_tags(db: &PgPool) -> sqlx::Result<Reconcile
     outcome.orphan_tags_reconciled = dropped.rows_affected() as usize;
 
     // --- 2. Flag hollow tags (referenced content incomplete). ---
-    let rows = sqlx::query(
+    let per_repo = hollow_tags_per_repo(db).await?;
+    outcome.hollow_tags_flagged = per_repo.iter().map(|(_, tags)| *tags as usize).sum();
+    outcome.hollow_repos = per_repo.into_iter().map(|(key, _)| key).collect();
+    Ok(outcome)
+}
+
+/// Hollow tags per repository key (see [`reconcile_hollow_and_orphan_tags`]), so
+/// the caller reports tags, not repositories (#7159). Remote repositories are
+/// skipped: what a Remote has not cached yet it fetches from its upstream.
+///
+/// `COUNT(*)` also counts the digest-named `oci_tags` rows that
+/// `register_child_manifest_from_artifacts` creates for each child of an index:
+/// an index with one tag and three registered children that each lack a layer
+/// is reported as 3 hollow tags, all of them digest rows. They are counted on
+/// purpose: in that case they are the only rows that flag the repository.
+async fn hollow_tags_per_repo(db: &PgPool) -> sqlx::Result<Vec<(String, i64)>> {
+    sqlx::query_as(
         r#"
-        SELECT DISTINCT r.key AS repo_key, ot.repository_id AS repository_id
+        SELECT r.key, COUNT(*)
         FROM oci_tags ot
         JOIN repositories r ON r.id = ot.repository_id
         WHERE lower(r.format::text) IN ('docker', 'oci')
+          AND r.repo_type <> 'remote'
           AND (
             -- image manifest: a referenced blob has no oci_blobs row
             EXISTS (
@@ -344,21 +364,12 @@ async fn reconcile_hollow_and_orphan_tags(db: &PgPool) -> sqlx::Result<Reconcile
                   )
             )
           )
+        GROUP BY r.key
+        ORDER BY r.key
         "#,
     )
     .fetch_all(db)
-    .await?;
-
-    let mut repos: Vec<String> = Vec::new();
-    for row in &rows {
-        let key: String = row.try_get("repo_key").unwrap_or_default();
-        if !repos.contains(&key) {
-            repos.push(key);
-        }
-    }
-    outcome.hollow_tags_flagged = rows.len();
-    outcome.hollow_repos = repos;
-    Ok(outcome)
+    .await
 }
 
 /// Blob + child-manifest registration counts from processing one candidate.
@@ -1309,6 +1320,205 @@ mod tests {
             .execute(&pool)
             .await
             .expect("cleanup repo");
+    }
+
+    /// #7159: the hollow check counts hollow tags (not repositories) and skips
+    /// Remote repositories, which fetch a missing child manifest or layer from
+    /// their upstream on first request.
+    #[tokio::test]
+    async fn hollow_check_counts_tags_and_skips_remote_repos_7159_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _serial = tdh::oci_reindex_serial_lock().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let suffix = Uuid::new_v4().to_string()[..8].to_string();
+        let local_id = Uuid::new_v4();
+        let local_key = format!("reidxhollow-local-{suffix}");
+        let remote_id = Uuid::new_v4();
+        let remote_key = format!("reidxhollow-remote-{suffix}");
+        let staging_id = Uuid::new_v4();
+        let staging_key = format!("reidxhollow-staging-{suffix}");
+        for (id, key, repo_type, upstream) in [
+            (local_id, &local_key, "local", None),
+            (
+                remote_id,
+                &remote_key,
+                "remote",
+                Some("https://registry-1.docker.io"),
+            ),
+            (staging_id, &staging_key, "staging", None),
+        ] {
+            sqlx::query(
+                "INSERT INTO repositories \
+                 (id, key, name, storage_path, repo_type, format, is_public, upstream_url) \
+                 VALUES ($1, $2, $2, $3, $4::repository_type, 'docker'::repository_format, true, $5)",
+            )
+            .bind(id)
+            .bind(key)
+            .bind(tmp.path().join(key).to_str().unwrap())
+            .bind(repo_type)
+            .bind(upstream)
+            .execute(&pool)
+            .await
+            .expect("insert repo");
+        }
+
+        // The same two hollow tags in each repository: an image manifest whose
+        // layer has no oci_blobs row, and an image index whose child manifest
+        // is not registered.
+        let image = format!("sha256:{}", "c".repeat(64));
+        let index = format!("sha256:{}", "d".repeat(64));
+        for repo_id in [local_id, remote_id] {
+            for (name, digest, media_type) in [
+                ("img", &image, "application/vnd.oci.image.manifest.v1+json"),
+                ("idx", &index, "application/vnd.oci.image.index.v1+json"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
+                     VALUES ($1, $2, 'latest', $3, $4)",
+                )
+                .bind(repo_id)
+                .bind(name)
+                .bind(digest)
+                .bind(media_type)
+                .execute(&pool)
+                .await
+                .expect("insert tag");
+            }
+            sqlx::query(
+                "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
+                 VALUES ($1, $2, $3, 'layer')",
+            )
+            .bind(&image)
+            .bind(format!("sha256:{}", "e".repeat(64)))
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("insert blob ref");
+            sqlx::query(
+                "INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id) \
+                 VALUES ($1, $2, $3)",
+            )
+            .bind(&index)
+            .bind(format!("sha256:{}", "f".repeat(64)))
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("insert child ref");
+        }
+
+        // A complete tag in the local repository (its one layer is stored) must
+        // not be counted, so the local count stays 2: this fails if the hollow
+        // predicate is dropped.
+        let complete = format!("sha256:{}", "a".repeat(64));
+        let stored_layer = format!("sha256:{}", "b".repeat(64));
+        sqlx::query(
+            "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
+             VALUES ($1, 'ok', 'latest', $2, 'application/vnd.oci.image.manifest.v1+json')",
+        )
+        .bind(local_id)
+        .bind(&complete)
+        .execute(&pool)
+        .await
+        .expect("insert complete tag");
+        sqlx::query(
+            "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
+             VALUES ($1, $2, $3, 'layer')",
+        )
+        .bind(&complete)
+        .bind(&stored_layer)
+        .bind(local_id)
+        .execute(&pool)
+        .await
+        .expect("insert complete blob ref");
+        sqlx::query(
+            "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
+             VALUES ($1, $2, 1, $3)",
+        )
+        .bind(local_id)
+        .bind(&stored_layer)
+        .bind(format!("oci-blobs/{stored_layer}"))
+        .execute(&pool)
+        .await
+        .expect("insert stored layer");
+        // One hollow tag in a staging repository: staging is checked like local,
+        // so this fails if the filter is narrowed to `repo_type = 'local'`.
+        sqlx::query(
+            "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
+             VALUES ($1, 'img', 'latest', $2, 'application/vnd.oci.image.manifest.v1+json')",
+        )
+        .bind(staging_id)
+        .bind(&image)
+        .execute(&pool)
+        .await
+        .expect("insert staging tag");
+        sqlx::query(
+            "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
+             VALUES ($1, $2, $3, 'layer')",
+        )
+        .bind(&image)
+        .bind(format!("sha256:{}", "e".repeat(64)))
+        .bind(staging_id)
+        .execute(&pool)
+        .await
+        .expect("insert staging blob ref");
+
+        let per_repo = hollow_tags_per_repo(&pool).await;
+        // The reported total, read while the same rows are seeded.
+        let outcome = reconcile_hollow_and_orphan_tags(&pool).await;
+        // Clean up before asserting, so a failure does not leave hollow rows
+        // behind for the next run.
+        for id in [local_id, remote_id, staging_id] {
+            sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect("cleanup repo");
+        }
+        let per_repo = per_repo.expect("hollow query");
+        let tags_of = |key: &str| per_repo.iter().find(|(k, _)| k == key).map(|(_, n)| *n);
+        assert_eq!(
+            tags_of(&local_key),
+            Some(2),
+            "both hollow tags of the local repository are counted, got {per_repo:?}"
+        );
+        assert_eq!(
+            tags_of(&remote_key),
+            None,
+            "a Remote fetches what it has not cached; it must not be flagged, got {per_repo:?}"
+        );
+        assert_eq!(
+            tags_of(&staging_key),
+            Some(1),
+            "a staging repository is checked like a local one, got {per_repo:?}"
+        );
+        // The summary counts tags: our local repository alone has 2, so the
+        // total exceeds the number of flagged repositories (a repository count
+        // would equal it).
+        let outcome = outcome.expect("reconcile");
+        assert!(
+            outcome.hollow_tags_flagged > per_repo.len(),
+            "hollow_tags_flagged {} must count tags, not the {} repositories",
+            outcome.hollow_tags_flagged,
+            per_repo.len()
+        );
+        assert!(
+            outcome.hollow_repos.contains(&local_key),
+            "{:?}",
+            outcome.hollow_repos
+        );
+        assert!(
+            outcome.hollow_repos.contains(&staging_key),
+            "{:?}",
+            outcome.hollow_repos
+        );
+        assert!(
+            !outcome.hollow_repos.contains(&remote_key),
+            "{:?}",
+            outcome.hollow_repos
+        );
     }
 
     // --- #4450: a manifest deleted by digest must stay deleted ---------------
