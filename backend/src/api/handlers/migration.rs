@@ -7,7 +7,7 @@
 //! - Assessment and reporting
 
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{DefaultBodyLimit, Extension, Path, Query, State},
     http::StatusCode,
     response::{sse::Event, IntoResponse, Sse},
     routing::{get, post},
@@ -76,6 +76,14 @@ use crate::services::source_registry::SourceRegistry;
 
 use crate::api::validation::validate_outbound_url;
 
+/// Request-body limit of `POST /` (create a migration job). Its
+/// `MigrationConfig` lists repositories to include and exclude and a
+/// source-to-target name mapping, so a job over tens of thousands of
+/// repositories can pass the 1 MiB control-route default. The nest is
+/// admin-only and `admin_middleware` answers everyone else before the body is
+/// read.
+pub(crate) const CREATE_MIGRATION_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Create the migration router
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -94,7 +102,12 @@ pub fn router() -> Router<SharedState> {
             get(list_source_repositories),
         )
         // Migration jobs
-        .route("/", get(list_migrations).post(create_migration))
+        .route(
+            "/",
+            get(list_migrations)
+                .post(create_migration)
+                .layer(DefaultBodyLimit::max(CREATE_MIGRATION_BODY_LIMIT_BYTES)),
+        )
         .route("/:id", get(get_migration).delete(delete_migration))
         .route("/:id/start", post(start_migration))
         .route("/:id/pause", post(pause_migration))

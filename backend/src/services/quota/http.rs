@@ -523,9 +523,24 @@ fn render(refusal: &QuotaRefusal, envelope: Envelope) -> Response {
 
 /// Whether a plain `413` on `path` comes from `MAX_UPLOAD_SIZE` (the body
 /// limit every upload route applies) rather than from a smaller limit of its
-/// own (the OCI token exchange, the Protobuf routes).
-fn upload_limit_413(path: &str) -> bool {
-    !(path.starts_with("/proto/") || path == "/v2/token" || path.starts_with("/api/v1/auth"))
+/// own (the OCI token exchange, the Protobuf routes). On the management API
+/// only the artifact upload surfaces have `MAX_UPLOAD_SIZE`; every other
+/// `/api/v1` route has the control-route default or a limit of its own
+/// (GHSA-4qv6-f2v2-mx56).
+fn upload_limit_413(method: &Method, path: &str) -> bool {
+    if path.starts_with("/api/v1/") {
+        return write_target(method, path).is_some_and(|t| t.size_limited);
+    }
+    !(path.starts_with("/proto/") || path == "/v2/token")
+}
+
+/// The JSON `413` for a management API body over its route's limit, in the
+/// standard error envelope.
+fn control_body_413() -> Response {
+    crate::error::AppError::PayloadTooLarge(
+        "Request body is larger than this endpoint accepts".to_string(),
+    )
+    .into_response()
 }
 
 fn is_json(response: &Response) -> bool {
@@ -540,6 +555,7 @@ fn is_json(response: &Response) -> bool {
 /// native envelope, and make a body-limit `413` the JSON refusal.
 pub async fn quota_envelope(State(max_upload): State<u64>, req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
+    let method = req.method().clone();
     let response = next.run(req).await;
     let envelope = envelope_for(&path);
     if let Some(refusal) = response.extensions().get::<QuotaRefusal>() {
@@ -552,7 +568,7 @@ pub async fn quota_envelope(State(max_upload): State<u64>, req: Request, next: N
     if response.status() == StatusCode::PAYLOAD_TOO_LARGE
         && max_upload > 0
         && !is_json(&response)
-        && upload_limit_413(&path)
+        && upload_limit_413(&method, &path)
     {
         let refusal = QuotaRefusal::upload_size(max_upload, None);
         // Counted and logged like every other refusal.
@@ -561,6 +577,12 @@ pub async fn quota_envelope(State(max_upload): State<u64>, req: Request, next: N
             Envelope::Standard => standard,
             other => render(&refusal, other),
         };
+    }
+    if response.status() == StatusCode::PAYLOAD_TOO_LARGE
+        && !is_json(&response)
+        && path.starts_with("/api/v1/")
+    {
+        return control_body_413();
     }
     response
 }
@@ -918,6 +940,16 @@ mod tests {
                 "/proto/p/big",
                 put(|| async { (StatusCode::PAYLOAD_TOO_LARGE, "length limit exceeded") }),
             )
+            .route(
+                "/api/v1/repositories/r/artifacts/big.bin",
+                put(|| async { (StatusCode::PAYLOAD_TOO_LARGE, "length limit exceeded") }),
+            )
+            .route(
+                "/api/v1/users",
+                axum::routing::post(|| async {
+                    (StatusCode::PAYLOAD_TOO_LARGE, "length limit exceeded")
+                }),
+            )
             .layer(axum::middleware::from_fn_with_state(100u64, quota_envelope));
 
         let (status, _, body) = call(&app, Method::POST, "/v2/d/app/blobs/uploads/").await;
@@ -945,6 +977,25 @@ mod tests {
         let (status, _, body) = call(&app, Method::PUT, "/proto/p/big").await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(&body[..], b"length limit exceeded");
+
+        // The repository artifact API is an upload surface: MAX_UPLOAD_SIZE.
+        let (status, _, body) = call(
+            &app,
+            Method::PUT,
+            "/api/v1/repositories/r/artifacts/big.bin",
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["limit_bytes"], 100);
+
+        // A management API route over its own limit is a 413 in the standard
+        // envelope, not an upload-size refusal (GHSA-4qv6-f2v2-mx56).
+        let (status, _, body) = call(&app, Method::POST, "/api/v1/users").await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "PAYLOAD_TOO_LARGE");
+        assert!(json.get("limit_bytes").is_none(), "{json}");
     }
 
     /// A state over `pool` with an instance storage quota of `quota` bytes,
