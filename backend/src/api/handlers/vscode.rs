@@ -3918,16 +3918,22 @@ async fn query_extensions(
                 .unwrap_or(&a.name);
             let version = a.version.clone().unwrap_or_default();
 
+            let mut build = serde_json::json!({ "version": version });
+            if let Some(url) = build_vscode_download_url(
+                &repo_key,
+                publisher,
+                ext_name,
+                &version,
+                a.metadata
+                    .as_ref()
+                    .filter(|_| repo.repo_type == RepositoryType::Local),
+            ) {
+                build["assetUri"] = url.into();
+            }
             serde_json::json!({
                 "publisher": { "publisherName": publisher },
                 "extensionName": ext_name,
-                "versions": [{
-                    "version": version,
-                    "assetUri": build_vscode_download_url(
-                        &repo_key, publisher, ext_name, &version,
-                        a.metadata.as_ref().filter(|_| repo.repo_type == RepositoryType::Local),
-                    ),
-                }],
+                "versions": [build],
             })
         })
         .collect();
@@ -4729,17 +4735,25 @@ async fn latest_version(
 
     let version = artifact.version.clone().unwrap_or_default();
 
-    let json = serde_json::json!({
+    let mut json = serde_json::json!({
         "publisher": publisher,
         "name": name,
         "version": version,
         "sha256": artifact.checksum_sha256,
         "size": artifact.size_bytes,
-        "downloadUrl": build_vscode_download_url(
-            &repo_key, &publisher, &name, &version,
-            artifact.metadata.as_ref().filter(|_| repo.repo_type == RepositoryType::Local),
-        ),
     });
+    if let Some(url) = build_vscode_download_url(
+        &repo_key,
+        &publisher,
+        &name,
+        &version,
+        artifact
+            .metadata
+            .as_ref()
+            .filter(|_| repo.repo_type == RepositoryType::Local),
+    ) {
+        json["downloadUrl"] = url.into();
+    }
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -4800,15 +4814,18 @@ fn build_vscode_download_url(
     name: &str,
     version: &str,
     hosted_metadata: Option<&serde_json::Value>,
-) -> String {
-    let platform = normal_target_platform(
-        hosted_metadata
-            .and_then(|m| m.get("target_platform"))
-            .and_then(serde_json::Value::as_str),
-    );
-    let target = (platform != DEFAULT_TARGET_PLATFORM && is_known_target_platform(&platform))
-        .then_some(platform.as_ref());
-    hosted_vsix_path(repo_key, publisher, name, version, target)
+) -> Option<String> {
+    let raw = match hosted_metadata.and_then(|m| m.get("target_platform")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_str()?),
+    };
+    let platform = normal_target_platform(raw);
+    // Dropping an unknown target could link the universal build to this row's checksum.
+    if !is_known_target_platform(&platform) {
+        return None;
+    }
+    let target = (platform != DEFAULT_TARGET_PLATFORM).then_some(platform.as_ref());
+    Some(hosted_vsix_path(repo_key, publisher, name, version, target))
 }
 
 /// Build the Content-Disposition filename for a VSIX download.
@@ -8968,7 +8985,8 @@ mod tests {
     #[test]
     fn test_build_vscode_download_url() {
         assert_eq!(
-            build_vscode_download_url("vscode-local", "ms-vscode", "cpptools", "1.18.0", None),
+            build_vscode_download_url("vscode-local", "ms-vscode", "cpptools", "1.18.0", None)
+                .unwrap(),
             "/vscode/vscode-local/extensions/ms-vscode/cpptools/1.18.0/download"
         );
     }
@@ -8980,25 +8998,38 @@ mod tests {
             (" Darwin-ARM64 ", "?targetPlatform=darwin-arm64"),
             ("universal", ""),
             (" ", ""),
-            ("linux-x64&other", ""),
         ] {
             let metadata = serde_json::json!({"target_platform": stored});
             assert_eq!(
-                build_vscode_download_url("repo", "pub", "ext", "1", Some(&metadata)),
+                build_vscode_download_url("repo", "pub", "ext", "1", Some(&metadata)).unwrap(),
                 format!("{path}{suffix}")
             );
         }
     }
 
     #[test]
+    fn legacy_download_url_omits_unsupported_targets() {
+        for target in [
+            serde_json::json!("linux-x64&other"),
+            serde_json::json!("future-arm64"),
+            serde_json::json!(42),
+        ] {
+            let metadata = serde_json::json!({"target_platform": target});
+            assert!(
+                build_vscode_download_url("repo", "pub", "ext", "1", Some(&metadata)).is_none()
+            );
+        }
+    }
+
+    #[test]
     fn test_build_vscode_download_url_starts_with_vscode() {
-        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0", None);
+        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0", None).unwrap();
         assert!(url.starts_with("/vscode/"));
     }
 
     #[test]
     fn test_build_vscode_download_url_ends_with_download() {
-        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0", None);
+        let url = build_vscode_download_url("repo", "pub", "ext", "1.0.0", None).unwrap();
         assert!(url.ends_with("/download"));
     }
 
@@ -10092,7 +10123,9 @@ mod hosted_gallery_db_tests {
         platform: &'static str,
     ) -> uuid::Uuid {
         let id = format!("{publisher}.{name}");
-        let artifact_id = tdh::seed_artifact(
+        let bytes = axum::body::Bytes::from_static(platform.as_bytes());
+        let checksum = super::proxy_helpers::sha256_hex(&bytes);
+        let artifact_id = tdh::seed_artifact_with_checksum(
             &fx.state,
             &fx.pool,
             &fx.repo_info("local", None),
@@ -10101,8 +10134,9 @@ mod hosted_gallery_db_tests {
             &id,
             version,
             "application/vsix",
-            axum::body::Bytes::from_static(platform.as_bytes()),
+            bytes,
             fx.user_id,
+            &checksum,
         )
         .await;
         sqlx::query(
@@ -10147,6 +10181,49 @@ mod hosted_gallery_db_tests {
     }
 
     #[tokio::test]
+    async fn legacy_unknown_target_never_links_to_universal_bytes() {
+        let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        seed_build(&fx, "acme", "demo", "1", "universal").await;
+        let unknown = seed_build(&fx, "acme", "demo", "1", "future-arm64").await;
+        let checksum =
+            super::proxy_helpers::sha256_hex(&axum::body::Bytes::from_static(b"future-arm64"));
+        sqlx::query("UPDATE artifacts SET created_at = now() + interval '1 minute' WHERE id = $1")
+            .bind(unknown)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+
+        for (route, pointer) in [
+            ("extensions/acme/demo/latest", "/downloadUrl"),
+            (
+                "extensionquery",
+                "/results/0/extensions/0/versions/0/assetUri",
+            ),
+        ] {
+            let (status, body) = tdh::send(
+                fx.router_anon(super::router()),
+                tdh::get(format!("/{}/api/{route}", fx.repo_key)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if route == "extensionquery" {
+                assert_eq!(
+                    json["results"][0]["extensions"][0]["versions"][0]["version"],
+                    "1"
+                );
+            } else {
+                assert_eq!(json["sha256"], checksum);
+            }
+            assert!(json.pointer(pointer).is_none(), "{json}");
+        }
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
     async fn legacy_links_select_a_build_when_no_universal_exists() {
         let Some(fx) = tdh::Fixture::setup("local", "vscode").await else {
             return;
@@ -10175,6 +10252,9 @@ mod hosted_gallery_db_tests {
             let (status, body) = download(&fx, url).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(body.as_ref(), target.as_bytes());
+            if pointer == "/downloadUrl" {
+                assert_eq!(json["sha256"], super::proxy_helpers::sha256_hex(&body));
+            }
         }
         fx.teardown().await;
     }

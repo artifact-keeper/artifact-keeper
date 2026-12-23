@@ -33,5 +33,9 @@ when a universal build exists.
 A missing or blank platform in stored metadata counts as universal. Universal
 gallery links keep their original URL without a query string.
 
+If a stored build names an unrecognized platform, the legacy query and latest
+endpoints retain its metadata and omit the respective `assetUri` and
+`downloadUrl` fields. An untargeted URL could otherwise return a different VSIX.
+
 Publishing a second platform under the same extension ID and version can
 still return 409 because hosted uploads share a version path.
