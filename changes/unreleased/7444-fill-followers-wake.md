@@ -1,0 +1,5 @@
+---
+section: Fixed
+issues: [#7444]
+---
+- **Requests waiting on a buffered proxy fill whose cache write failed get an answer once the fill ends, not at their 65-second timeout** (#7444). When the store refused the write (a versioned bucket at its version limit, #7443), only the request that led the fill was answered. With `PROXY_SINGLEFLIGHT_ADVISORY_LOCKS_ENABLED=true` every other request, on the same replica too, polled the cache until `PROXY_SINGLEFLIGHT_LOCK_WAIT_TIMEOUT_SECS` ran out, so OpenTofu and Terragrunt, which send several identical requests at once and give up after 10 s, saw most of them fail. Without the flag the waiters each fetched again, one after another. Now a request that waits on a detached fill in its own process gets the bytes that fill fetched, and joins a fill of the key running in its process instead of waiting on the cluster lock. A request waiting on another replica's fill takes the lock once that fill frees it and fetches on its own. Every format that goes through the buffered proxy fill gets this, and so do the missing-file repair and re-read paths under the advisory lock. Reported by @phihos. Contributed by @nicola-preda.

@@ -29050,6 +29050,111 @@ mod tests {
         assert_eq!(hits_after_late, 2, "a later request fetches again");
     }
 
+    /// An object store that refuses every write, as a versioned bucket does
+    /// for an object at its version limit (#7444), and holds nothing.
+    struct WriteRefusingStorage;
+
+    #[async_trait::async_trait]
+    impl ServiceStorageBackend for WriteRefusingStorage {
+        async fn put(&self, key: &str, _content: Bytes) -> Result<()> {
+            Err(AppError::Storage(format!("too many versions of {key}")))
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            Err(AppError::NotFound(key.to_string()))
+        }
+        async fn exists(&self, _key: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn delete(&self, _key: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn list(&self, _prefix: Option<&str>) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn copy(&self, _source: &str, dest: &str) -> Result<()> {
+            Err(AppError::Storage(format!("too many versions of {dest}")))
+        }
+        async fn size(&self, key: &str) -> Result<u64> {
+            Err(AppError::NotFound(key.to_string()))
+        }
+        async fn put_stream(
+            &self,
+            key: &str,
+            _stream: ServiceBoxStream<'static, Result<Bytes>>,
+        ) -> Result<ServicePutStreamResult> {
+            Err(AppError::Storage(format!("too many versions of {key}")))
+        }
+    }
+
+    /// #7444: the cache write of a buffered fill fails. Every request that
+    /// waited on the fill is answered with the fetched bytes once it ends,
+    /// and the upstream is asked once. Under the advisory-lock coordinator
+    /// the waiters used to poll the cache until their 65-second timeout.
+    async fn assert_waiters_get_an_unwritten_fill(advisory: bool) {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/providers/acme/thing/versions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"provider-versions".as_ref())
+                    .set_delay(Duration::from_millis(200)),
+            )
+            .mount(&server)
+            .await;
+        let mut proxy = ProxyService::new(
+            pool,
+            Arc::new(RealStorageService::new(Arc::new(WriteRefusingStorage))),
+            crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+        );
+        if advisory {
+            proxy.coordinator = HydrationCoordinator::Advisory(
+                crate::services::proxy_hydration::AdvisoryLockCoordinator::new(
+                    Arc::new(crate::services::cluster_lock::InMemoryClusterLock::default()),
+                    Duration::from_millis(200),
+                    crate::services::proxy_hydration::DEFAULT_PROXY_HYDRATION_WAIT_TIMEOUT,
+                ),
+            );
+        }
+        let repo = wiremock_remote_repo("unwritten-fill", &server.uri(), "/nonexistent");
+
+        let started = std::time::Instant::now();
+        let served = tokio::time::timeout(
+            Duration::from_secs(10),
+            futures::future::join_all(
+                (0..4).map(|_| proxy.fetch_artifact(&repo, "v1/providers/acme/thing/versions")),
+            ),
+        )
+        .await
+        .expect("every waiter is answered once the fill ends");
+        for result in served {
+            let (body, _) = result.expect("served");
+            assert_eq!(body.as_ref(), b"provider-versions");
+        }
+        assert_eq!(
+            server.received_requests().await.unwrap_or_default().len(),
+            1,
+            "the waiters took the fill's bytes, nothing fetched again"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn waiters_get_an_unwritten_fill_7444() {
+        assert_waiters_get_an_unwritten_fill(false).await;
+    }
+
+    #[tokio::test]
+    async fn waiters_get_an_unwritten_fill_with_advisory_locks_7444() {
+        assert_waiters_get_an_unwritten_fill(true).await;
+    }
+
     // -- get_cache_ttl_for_repo: DB lookup with default fallback -------------
 
     #[tokio::test]
