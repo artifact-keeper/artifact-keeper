@@ -2512,7 +2512,8 @@ fn parse_registration_index(index: &serde_json::Value) -> RegistrationIndex {
 /// package's registration takes the key the registration route gives it
 /// (`proxy_v3_registration_subresource`), so a client's page request and this
 /// read share one entry. Any other URL is hashed, so a page that moves to
-/// another range never answers from another page's entry.
+/// another range never answers from another page's entry, under a prefix the
+/// registration route cannot produce.
 fn registration_page_cache_path(reg_base: &str, package_id_lower: &str, page_url: &str) -> String {
     let prefix = format!("{}/{}/", reg_base.trim_end_matches('/'), package_id_lower);
     if let Some(subpath) = page_url
@@ -2523,7 +2524,7 @@ fn registration_page_cache_path(reg_base: &str, package_id_lower: &str, page_url
     }
     let digest = hex::encode(Sha256::digest(page_url.as_bytes()));
     format!(
-        "v3/registration/{}/page-{}.json",
+        "v3/registration-page/{}/{}.json",
         package_id_lower,
         &digest[..16]
     )
@@ -16031,7 +16032,7 @@ mod registration_only_upstream_6645_tests {
         let other = registration_page_cache_path(reg, "demo.pkg", "https://f.example/a/2.json");
         assert_eq!(first, again);
         assert_ne!(first, other);
-        assert!(first.starts_with("v3/registration/demo.pkg/page-") && first.ends_with(".json"));
+        assert!(first.starts_with("v3/registration-page/demo.pkg/") && first.ends_with(".json"));
         assert!(
             !first.contains(".."),
             "the URL never reaches the key: {first}"
@@ -16042,7 +16043,7 @@ mod registration_only_upstream_6645_tests {
             "https://f.example/metadata/demo.pkg/../other/1.json",
         );
         assert!(
-            dotted.starts_with("v3/registration/demo.pkg/page-"),
+            dotted.starts_with("v3/registration-page/demo.pkg/"),
             "{dotted}"
         );
     }
