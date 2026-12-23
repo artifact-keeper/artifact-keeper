@@ -75,7 +75,14 @@ impl<T> From<T> for Json<T> {
 /// it. Internal details (line/column numbers from serde_json) are passed
 /// through because they help client developers diagnose malformed payloads —
 /// none of the rejection variants leak server state.
+///
+/// A body over the route's limit is the exception: it stays a 413
+/// (`PAYLOAD_TOO_LARGE`), so a client can tell "too big" from "malformed"
+/// (GHSA-4qv6-f2v2-mx56).
 fn map_json_rejection(rejection: JsonRejection) -> AppError {
+    if rejection.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+        return AppError::PayloadTooLarge(rejection.body_text());
+    }
     AppError::Validation(rejection.body_text())
 }
 
@@ -682,6 +689,32 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(body["code"], "VALIDATION_ERROR");
         assert!(body["message"].is_string());
+    }
+
+    /// A body over the route's limit stays a 413 `PAYLOAD_TOO_LARGE` rather
+    /// than becoming a 400 (GHSA-4qv6-f2v2-mx56).
+    #[tokio::test]
+    async fn body_over_the_limit_returns_413_payload_too_large() {
+        let body = Body::new(http_body_util::Limited::new(
+            Body::from(r#"{"name": "a", "count": 1}"#),
+            4,
+        ));
+        let req = Request::builder()
+            .method("POST")
+            .uri("/")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .unwrap();
+        let err = Json::<Sample>::from_request(req, &())
+            .await
+            .expect_err("an over-limit body must be rejected");
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body_bytes = axum::body::to_bytes(response.into_body(), 65_536)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["code"], "PAYLOAD_TOO_LARGE");
     }
 
     /// A request that parses as JSON but is missing a required field must
