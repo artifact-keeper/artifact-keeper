@@ -16,9 +16,9 @@
 //!   predicate, also requires no `proxy_download_statistics` row inside the
 //!   window and an entry older than the window.
 //!
-//! `match.path_prefix` applies to the catalogue's logical `path`. Version
-//! exclusions, `match.version_pattern` and `min_keep` cannot be evaluated
-//! against a cache entry, which has no version, and a `composite` policy
+//! `match.path_prefix` applies to the catalogue's logical `path`. Exclusions,
+//! `match.version_pattern`, `match.labels` and `min_keep` cannot be evaluated
+//! against a cache entry, which has no version and no labels, and a `composite` policy
 //! (#2024) has no cache arm, so a policy that carries them does not touch the cache
 //! (and is refused for an explicit Remote assignment) rather than deleting
 //! what it was written to protect.
@@ -98,7 +98,14 @@ pub(crate) fn proxy_cache_arm(
     let filters = parse_policy_filters(config)?;
     if !filters.exclusions.is_empty() {
         return Ok(ProxyCacheArm::Unsupported(
-            "exclude matches artifact versions, which proxy-cache entries do not carry; \
+            "exclude matches artifact versions and labels, which proxy-cache entries do not \
+             carry; scope the policy with match.path_prefix instead"
+                .to_string(),
+        ));
+    }
+    if !filters.labels.is_empty() {
+        return Ok(ProxyCacheArm::Unsupported(
+            "match.labels matches artifact labels, which proxy-cache entries do not carry; \
              scope the policy with match.path_prefix instead"
                 .to_string(),
         ));
