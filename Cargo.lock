@@ -325,6 +325,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "jsonwebtoken 11.1.0",

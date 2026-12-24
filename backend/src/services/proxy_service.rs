@@ -5492,7 +5492,7 @@ impl UpstreamClient {
             }
             if let Some(call) = call {
                 call.finish(match &result {
-                    Ok(response) => CallOutcome::of_status(response.status()),
+                    Ok(response) => CallOutcome::of_response(response.status(), response.headers()),
                     Err(err) => CallOutcome::of_transport_error(err, is_ssrf_block_error(err)),
                 });
             }
@@ -21493,6 +21493,62 @@ mod tests {
                 "the configured upstream must still receive its credentials"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn upstream_send_skips_rate_limited_host_on_other_paths_7490() {
+        use crate::services::upstream_circuit::UpstreamCircuits;
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+
+        let limited = MockServer::start().await;
+        let alternate = MockServer::start().await;
+        Mock::given(path("/first.bin"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "30"))
+            .expect(1)
+            .mount(&limited)
+            .await;
+        Mock::given(path("/other.bin"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&alternate)
+            .await;
+
+        let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unused").unwrap();
+        let http = Client::builder().no_proxy().build().unwrap();
+        let client = UpstreamClient::new(pool, http.clone())
+            .with_circuits(Arc::new(UpstreamCircuits::default()));
+        let repo = Uuid::new_v4();
+        client
+            .egress_client_cache
+            .write()
+            .await
+            .insert(repo, (Some((http.clone(), false)), Instant::now()));
+        let send =
+            |target: String| client.send(http.get(target), Some(repo), UpstreamCaller::Proxy);
+
+        let initial = send(format!("{}/first.bin", limited.uri()))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(initial.status(), StatusCode::TOO_MANY_REQUESTS);
+        for name in ["other.bin", "another.bin"] {
+            let refused = send(format!("{}/{name}", limited.uri()))
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(refused, UpstreamSendError::CircuitOpen(_)));
+            let err = refused.into_app_error(|err| panic!("no send expected: {err}"));
+            assert_eq!(
+                classify_member_fetch_failure(&err),
+                MemberFetchFailure::Unavailable
+            );
+        }
+        let fallback = send(format!("{}/other.bin", alternate.uri()))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(fallback.status(), StatusCode::OK);
+        assert_eq!(limited.received_requests().await.unwrap().len(), 1);
     }
 
     /// #5013: after `AK_UPSTREAM_CIRCUIT_FAILURES` failures in a row from a
