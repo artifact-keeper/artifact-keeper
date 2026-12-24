@@ -2352,6 +2352,7 @@ fn build_oidc_bootstrap_request(
         map_groups_to_groups: std::env::var("OIDC_MAP_GROUPS_TO_GROUPS").ok(),
         auto_create_users: std::env::var("OIDC_AUTO_CREATE_USERS").ok(),
         pkce_enabled: std::env::var("OIDC_PKCE_ENABLED").ok(),
+        allowed_signing_algs: std::env::var("OIDC_ALLOWED_SIGNING_ALGS").ok(),
     })
 }
 
@@ -4786,6 +4787,7 @@ mod tests {
         "OIDC_CLIENT_SECRET",
         "OIDC_CLIENT_SECRET_FILE",
         "OIDC_ADMIN_GROUP",
+        "OIDC_ALLOWED_SIGNING_ALGS",
     ];
 
     /// Every reconcile the OIDC env bootstrap can make, boot after boot on
@@ -4831,6 +4833,38 @@ mod tests {
                 "OIDC_ADMIN_GROUP={group:?}"
             );
         }
+
+        // #6810: a valid OIDC_ALLOWED_SIGNING_ALGS is stored, an invalid one
+        // stops the boot and leaves the stored restriction in place, and
+        // unsetting it removes the restriction
+        let pool = &iso;
+        let stored_algs = move || async move {
+            AuthConfigService::list_oidc(pool).await.unwrap()[0].attribute_mapping
+                ["allowed_signing_algs"]
+                .clone()
+        };
+        let mut env = base.to_vec();
+        env.push(("OIDC_ALLOWED_SIGNING_ALGS", "RS384, PS384"));
+        set_only_env(OIDC_ENV, &env);
+        bootstrap_oidc_from_env(&iso).await.expect("valid algs");
+        assert_eq!(stored_algs().await, serde_json::json!(["RS384", "PS384"]));
+        for invalid in ["rs256", ",", "HS256"] {
+            let mut env = base.to_vec();
+            env.push(("OIDC_ALLOWED_SIGNING_ALGS", invalid));
+            set_only_env(OIDC_ENV, &env);
+            assert!(
+                bootstrap_oidc_from_env(&iso).await.is_err(),
+                "OIDC_ALLOWED_SIGNING_ALGS={invalid:?} must stop the boot"
+            );
+            assert_eq!(
+                stored_algs().await,
+                serde_json::json!(["RS384", "PS384"]),
+                "{invalid:?}"
+            );
+        }
+        set_only_env(OIDC_ENV, &base);
+        bootstrap_oidc_from_env(&iso).await.expect("unset algs");
+        assert_eq!(stored_algs().await, serde_json::Value::Null);
 
         let mut env = base.to_vec();
         env.push(("OIDC_NAME", "corp-sso"));
