@@ -2053,13 +2053,23 @@ pub(crate) async fn wait_for_cached_blob(dir: &std::path::Path, min_size: u64) {
 /// `min_size` bytes: a `{base}__content__` object of that size whose
 /// matching `{base}__cache_meta__.json` sidecar exists.
 pub fn committed_cache_entry_exists(dir: &std::path::Path, min_size: u64) -> bool {
+    committed_cache_entry_sized(dir, &|len| len >= min_size)
+}
+
+/// [`committed_cache_entry_exists`] for an entry of exactly `len` bytes, so a
+/// larger entry cached next to it (an index file) does not match.
+pub fn committed_cache_entry_of_len(dir: &std::path::Path, len: u64) -> bool {
+    committed_cache_entry_sized(dir, &|size| size == len)
+}
+
+fn committed_cache_entry_sized(dir: &std::path::Path, size_ok: &dyn Fn(u64) -> bool) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if committed_cache_entry_exists(&path, min_size) {
+            if committed_cache_entry_sized(&path, size_ok) {
                 return true;
             }
             continue;
@@ -2070,7 +2080,7 @@ pub fn committed_cache_entry_exists(dir: &std::path::Path, min_size: u64) -> boo
         let Some(base) = name.strip_suffix("__content__") else {
             continue;
         };
-        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) < min_size {
+        if !size_ok(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)) {
             continue;
         }
         if path

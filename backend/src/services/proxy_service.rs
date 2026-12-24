@@ -84,6 +84,15 @@ const UPSTREAM_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// single-flight slot instead of holding it forever.
 const DETACHED_FILL_COMMIT_ALLOWANCE: Duration = Duration::from_secs(60);
 
+/// Message prefix of a buffered read aborted at the caller's byte ceiling.
+const METADATA_OVER_CAP_MESSAGE: &str = "Upstream metadata response exceeded";
+
+/// Whether `err` is the byte-ceiling abort of a buffered upstream read
+/// ([`ProxyService::read_upstream_response_capped`]).
+pub(crate) fn is_metadata_over_cap_error(err: &AppError) -> bool {
+    matches!(err, AppError::BadGateway(m) if m.starts_with(METADATA_OVER_CAP_MESSAGE))
+}
+
 /// Message prefix of a follower that gave up waiting for a cache fill.
 const HYDRATION_WAIT_TIMEOUT_MESSAGE: &str = "Timed out waiting for proxy cache hydration";
 
@@ -6019,8 +6028,7 @@ impl UpstreamClient {
                     max
                 );
                 return Err(AppError::BadGateway(format!(
-                    "Upstream metadata response exceeded the {}-byte limit",
-                    max
+                    "{METADATA_OVER_CAP_MESSAGE} the {max}-byte limit"
                 )));
             }
             buf.extend_from_slice(&chunk);
@@ -8919,6 +8927,14 @@ impl ProxyService {
                     }
                     self.write_negative_cache(cache_key, metadata_key, cache_path)
                         .await;
+                    return Err(upstream_err);
+                }
+                // #6621: a body over the caller's ceiling is an answer from a
+                // healthy upstream, not a failure. Serving the stale copy here
+                // would hide every change upstream made until the grace ends,
+                // and a caller that rereads at a larger ceiling would never
+                // get to it.
+                if is_metadata_over_cap_error(&upstream_err) {
                     return Err(upstream_err);
                 }
                 self.stale_if_error(repo, full_url, cache_key, metadata_key, upstream_err)
