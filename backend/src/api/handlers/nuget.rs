@@ -326,7 +326,13 @@ fn parse_upstream_resources(index: &serde_json::Value) -> NugetUpstreamResources
         .and_then(|r| r.as_array())
         .unwrap_or(&empty);
     NugetUpstreamResources {
-        registration_base: pick_resource(resources, "RegistrationsBaseUrl", "RegistrationsBaseUrl")
+        // NuGet.org lists the legacy resource first. Only 3.6.0 includes
+        // SemVer 2 versions, including dotted prereleases such as 1.0.0-dev.1.
+        registration_base: resources
+            .iter()
+            .find(|r| r["@type"] == "RegistrationsBaseUrl/3.6.0")
+            .and_then(|r| r["@id"].as_str())
+            .or_else(|| pick_resource(resources, "RegistrationsBaseUrl", "RegistrationsBaseUrl"))
             .map(|s| s.trim_end_matches('/').to_string()),
         package_base: pick_resource(resources, "PackageBaseAddress/3.0.0", "PackageBaseAddress")
             .map(|s| s.trim_end_matches('/').to_string()),
@@ -753,14 +759,16 @@ async fn fetch_v3_registration(
     ))?;
     let fetch_url = registration_fetch_url(&reg_base, package_id_lower, &["index.json"])?;
     let cache_path = format!("v3/registration/{}/index.json", package_id_lower);
-    let (content, content_type) = proxy_helpers::proxy_fetch_capped_with_cache_key(
+    let (content, content_type, _permit) = proxy_helpers::proxy_fetch_parsed_budgeted(
         proxy,
         fetch_repo_id,
         fetch_repo_key,
         upstream_url,
         &fetch_url,
         &cache_path,
+        None,
         proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
+        RepositoryFormat::Nuget,
     )
     .await
     .inspect_err(upstream_failure(
@@ -889,14 +897,16 @@ async fn proxy_v3_registration_subresource(
         package_id_lower,
         subpath_segments.join("/")
     );
-    let (content, content_type) = proxy_helpers::proxy_fetch_capped_with_cache_key(
+    let (content, content_type, _permit) = proxy_helpers::proxy_fetch_parsed_budgeted(
         proxy,
         fetch_repo_id,
         fetch_repo_key,
         upstream_url,
         &fetch_url,
         &cache_path,
+        None,
         proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
+        RepositoryFormat::Nuget,
     )
     .await
     .inspect_err(upstream_failure(
@@ -8505,6 +8515,31 @@ mod read_db_tests {
     }
 
     #[test]
+    fn test_parse_upstream_resources_prefers_semver2_and_keeps_legacy_fallback() {
+        let mut index = serde_json::json!({
+            "resources": [
+                {"@id": "https://feed.example/legacy/", "@type": "RegistrationsBaseUrl"},
+                {"@id": "https://feed.example/gzip/", "@type": "RegistrationsBaseUrl/3.4.0"},
+                {"@id": "https://feed.example/semver2/", "@type": "RegistrationsBaseUrl/3.6.0"}
+            ]
+        });
+        assert_eq!(
+            parse_upstream_resources(&index)
+                .registration_base
+                .as_deref(),
+            Some("https://feed.example/semver2")
+        );
+
+        index["resources"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            parse_upstream_resources(&index)
+                .registration_base
+                .as_deref(),
+            Some("https://feed.example/legacy")
+        );
+    }
+
+    #[test]
     fn test_parse_upstream_resources_picks_registration_and_package_bases() {
         // Real nuget.org advertises the bases at non-trivial paths under
         // versioned @types — a hard-coded `v3/flatcontainer` path never resolves.
@@ -13490,6 +13525,23 @@ mod remote_discovery_tests {
         assert_eq!(versions["totalHits"], 3);
     }
 
+    async fn mount_gzip_registration(upstream: &MockServer, at: &str, body: serde_json::Value) {
+        use flate2::{write::GzEncoder, Compression};
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        serde_json::to_writer(&mut encoder, &body).unwrap();
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(encoder.finish().unwrap()),
+            )
+            .mount(upstream)
+            .await;
+    }
+
     /// The paginated registration page a remote index links to (Serilog's
     /// `page/0.1.6/1.2.47.json`) must resolve through AK, rewritten onto AK.
     #[tokio::test]
@@ -13498,19 +13550,20 @@ mod remote_discovery_tests {
             return;
         };
         let upstream = v3_upstream(&[
+            ("RegistrationsBaseUrl", "/legacy/"),
             ("RegistrationsBaseUrl/3.6.0", "/v3-registration/"),
             ("PackageBaseAddress/3.0.0", "/v3-flatcontainer/"),
         ])
         .await;
         let uri = upstream.uri();
         let page = format!("{uri}/v3-registration/serilog/page/0.1.6/1.2.47.json");
-        mount_json(
+        mount_gzip_registration(
             &upstream,
             "/v3-registration/serilog/index.json",
             serde_json::json!({"count": 1, "items": [{"@id": page}]}),
         )
         .await;
-        mount_json(
+        mount_gzip_registration(
             &upstream,
             "/v3-registration/serilog/page/0.1.6/1.2.47.json",
             serde_json::json!({
