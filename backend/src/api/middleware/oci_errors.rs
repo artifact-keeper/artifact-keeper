@@ -30,6 +30,8 @@ use axum::{
     response::Response,
 };
 
+use crate::formats::oci::OciErrorCode;
+
 /// Service identifier this registry advertises in `WWW-Authenticate` and
 /// expects to see in the `?service=` query parameter on `/v2/token` (#1175).
 /// Kept as a single module-level constant so the challenge-building sites
@@ -109,6 +111,7 @@ pub(crate) fn oci_denied_response(status: StatusCode, code: &str, message: &str)
     });
     HttpResponse::builder()
         .status(status)
+        .extension(OciErrorCode::new(code))
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .unwrap()

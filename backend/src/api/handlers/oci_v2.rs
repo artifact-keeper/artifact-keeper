@@ -42,6 +42,7 @@ use crate::api::handlers::oci_digest::{
 };
 use crate::api::handlers::proxy_helpers;
 use crate::api::handlers::queue_push_sync_tasks_for_upload;
+use crate::formats::oci::OciErrorCode;
 // The bearer challenge is built in the middleware half so this module and
 // `guest_access_guard` emit byte-identical `WWW-Authenticate` values (#3854).
 use crate::api::middleware::auth::{verify_basic_password, AuthExtension, BasicPasswordOutcome};
@@ -128,6 +129,7 @@ fn oci_error_detail(
     super::with_retry_after_on_503(
         Response::builder()
             .status(status)
+            .extension(OciErrorCode::new(code))
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(json))
             .unwrap(),
@@ -370,9 +372,10 @@ fn unauthorized_challenge(base_url: &str) -> Response {
 }
 
 fn unauthorized_challenge_with_scope(base_url: &str, scope: Option<&str>) -> Response {
+    let code = "UNAUTHORIZED";
     let body = OciErrorResponse {
         errors: vec![OciErrorEntry {
-            code: "UNAUTHORIZED".to_string(),
+            code: code.to_string(),
             message: "authentication required".to_string(),
             detail: None,
         }],
@@ -380,6 +383,7 @@ fn unauthorized_challenge_with_scope(base_url: &str, scope: Option<&str>) -> Res
     let json = serde_json::to_string(&body).unwrap_or_default();
     Response::builder()
         .status(StatusCode::UNAUTHORIZED)
+        .extension(OciErrorCode::new(code))
         .header("WWW-Authenticate", www_authenticate_header(base_url, scope))
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(json))
@@ -17897,6 +17901,108 @@ mod tests {
     use jsonwebtoken::{encode, EncodingKey, Header};
     use std::sync::Arc;
 
+    #[test]
+    fn only_final_oci_errors_are_counted() {
+        use crate::api::handlers::test_db_helpers::{capture_metrics, captured_metric};
+        use crate::api::middleware::metrics::metrics_middleware;
+        use metrics_util::debugging::DebugValue;
+        use tower::ServiceExt;
+
+        const METRIC: &str = "ak_oci_error_responses_total";
+        const BASE: &str = "https://registry.example";
+        let app = Router::new()
+            .route(
+                "/retry",
+                get(|| async {
+                    oci_error(StatusCode::SERVICE_UNAVAILABLE, "INTERNAL_ERROR", "retry")
+                }),
+            )
+            .route("/challenge", get(|| async { unauthorized_challenge(BASE) }))
+            .route(
+                "/success",
+                get(|| async {
+                    drop(oci_error(
+                        StatusCode::NOT_FOUND,
+                        "BLOB_UNKNOWN",
+                        "member miss",
+                    ));
+                    StatusCode::OK
+                }),
+            )
+            .route(
+                "/changed",
+                get(|| async {
+                    let mut response = oci_error(StatusCode::NOT_FOUND, "NAME_UNKNOWN", "miss");
+                    *response.status_mut() = StatusCode::OK;
+                    response
+                }),
+            )
+            .route("/plain", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/cancel",
+                get(|| async {
+                    let response = oci_error(StatusCode::NOT_FOUND, "BLOB_UNKNOWN", "miss");
+                    std::future::pending::<()>().await;
+                    response
+                }),
+            )
+            .layer(axum::middleware::from_fn(metrics_middleware));
+
+        let send = |method: &'static str, uri: &'static str| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        for (method, path, status, code) in [
+            ("GET", "/retry", 503, "UNAVAILABLE"),
+            ("HEAD", "/retry", 503, "UNAVAILABLE"),
+            ("GET", "/challenge", 401, "UNAUTHORIZED"),
+        ] {
+            let ((), metrics) = capture_metrics(|| async {
+                let response = send(method, path).await.unwrap();
+                assert_eq!(response.status(), status);
+                if status == 503 {
+                    assert_eq!(response.headers()["retry-after"], "1");
+                } else {
+                    assert_eq!(
+                        response.headers()["www-authenticate"],
+                        www_authenticate_header(BASE, None)
+                    );
+                }
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                if method == "HEAD" {
+                    assert!(body.is_empty());
+                } else {
+                    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(json["errors"][0]["code"], code);
+                }
+            });
+            assert_eq!(
+                captured_metric(
+                    &metrics,
+                    METRIC,
+                    &[("method", method), ("path", path), ("code", code)]
+                ),
+                Some(&DebugValue::Counter(1))
+            );
+        }
+
+        let ((), metrics) = capture_metrics(|| async {
+            for (path, status) in [("/success", 200), ("/changed", 200), ("/plain", 404)] {
+                assert_eq!(send("GET", path).await.unwrap().status(), status);
+            }
+            let mut cancelled = Box::pin(send("GET", "/cancel"));
+            assert!(futures::poll!(&mut cancelled).is_pending());
+        });
+        assert!(!metrics.iter().any(|(name, _, _)| name == METRIC));
+    }
+
     /// #4765: an OCI upload-session lookup that hits a database outage must
     /// answer a retryable 503 with `Retry-After: 1` and the registry's
     /// `UNAVAILABLE` code (as the `/v2/` credential check already does), not
@@ -25219,18 +25325,42 @@ mod virtual_blob_streaming_fallback_tests {
 
         let (member_a, _) = insert_remote_repo(&pool, &server_a.uri()).await;
         let (member_b, _) = insert_remote_repo(&pool, &server_b.uri()).await;
-        let (virt_id, _) = insert_virtual_repo(&pool).await;
+        let (virt_id, virt_key) = insert_virtual_repo(&pool).await;
         link_member(&pool, virt_id, member_a, 1).await;
         link_member(&pool, virt_id, member_b, 2).await;
 
-        let resolution =
-            super::resolve_virtual_blob(&state, None, virt_id, "myimage", &digest, false)
-                .await
-                .expect("must fall through the 404 member to the one that serves the blob");
-        let (status, dcd, got) = render_and_collect(resolution, &digest).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(dcd.as_deref(), Some(digest.as_str()));
+        // Only the final 200 reaches the caller. The first member's miss
+        // must never appear as an OCI error in the scrape (#7435).
+        use crate::api::middleware::metrics::metrics_middleware;
+        use tower::ServiceExt;
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let handle = recorder.handle();
+        let errors = || {
+            handle
+                .render()
+                .lines()
+                .filter(|line| line.starts_with("ak_oci_error_responses_total{"))
+                .count()
+        };
+        let app = Router::new()
+            .nest("/v2", super::router(None))
+            .layer(axum::middleware::from_fn(metrics_middleware))
+            .with_state(state);
+        let request = Request::builder()
+            .uri(format!("/v2/{virt_key}/myimage/blobs/{digest}"))
+            .header(AUTHORIZATION, "Bearer anonymous")
+            .body(Body::empty())
+            .unwrap();
+        let before = errors();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["Docker-Content-Digest"], digest);
+        let got = axum::body::to_bytes(response.into_body(), body.len())
+            .await
+            .unwrap();
         assert_eq!(got, body);
+        assert_eq!(errors(), before);
 
         drop(server_a);
         drop(server_b);
