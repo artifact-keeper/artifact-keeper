@@ -843,21 +843,25 @@ const REPOSITORIES_SQL: &str = r#"
 /// 3. manifests this repository recorded edges FOR: an image manifest's
 ///    `manifest_blob_refs` rows or an index's `oci_manifest_refs` parent rows,
 ///    written per repository at push time and kept across a tag overwrite.
-///    They are the proof the #1681 content-addressable fallback accepts, so
-///    a manifest whose tag moved before migration 268 is still pullable by
-///    digest on a 1.11 replica and needs its row before the readers move to
-///    this table. Not when every manifest-shaped `artifacts` row of the
-///    digest is in the trash (a delete or a lifecycle expiry; the readers
-///    treat that as deleted, #4525), the same exception as arm 4 of
-///    [`ROW_IS_STALE_SQL`].
+///    They are the proof the #1681 content-addressable fallback accepts.
+///    For a sha256 digest, this arm also requires a live `artifacts` row
+///    with the matching checksum in the same repository (any path). This
+///    excludes edges left behind by a delete, lifecycle expiry or purge
+///    when no such row remains. Otherwise stale edges can stay candidates
+///    forever and every pass re-reads a missing body. A tag overwritten
+///    before migration 268 can also leave only edges, even if its old body
+///    still exists; that digest is no longer a candidate through this arm.
+///    Migration 268 shipped in 1.11.0; upgrades from 1.10 or earlier must
+///    go through 1.12 before upgrading to this release. This is
+///    stricter than arm 4 of [`ROW_IS_STALE_SQL`], which keeps a row while
+///    its edge rows exist; the remove half is unchanged.
 ///
 /// `recorded_type` is the best media type the database already holds (the
 /// tag's, else the artifact's); the body decides when it is empty. Timestamps
 /// carry the earliest/latest known commit so a backfilled row is not dated to
 /// the upgrade. Every arm filters on `repository_id` so each page reads one
 /// repository's rows through its index, not the whole table.
-const CANDIDATE_PAGE_SQL: &str = concat!(
-    r#"
+const CANDIDATE_PAGE_SQL: &str = r#"
     SELECT c.digest,
            MAX(NULLIF(c.recorded_type, '')) AS recorded_type,
            MIN(c.first_seen) AS first_seen,
@@ -892,15 +896,6 @@ const CANDIDATE_PAGE_SQL: &str = concat!(
         ) e
         WHERE NOT (
             e.digest LIKE 'sha256:%'
-            AND EXISTS (
-                SELECT 1 FROM artifacts a
-                WHERE a.repository_id = $1
-                  AND a.is_deleted = true
-                  AND a.checksum_sha256 = SUBSTRING(e.digest FROM 8)::bpchar
-                  AND "#,
-    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
-    r#"
-            )
             AND NOT EXISTS (
                 SELECT 1 FROM artifacts a
                 WHERE a.repository_id = $1
@@ -916,8 +911,7 @@ const CANDIDATE_PAGE_SQL: &str = concat!(
     GROUP BY c.digest
     ORDER BY c.digest
     LIMIT $3
-"#
-);
+"#;
 
 /// Insert-time re-check of arm 1, locking the tag row against a concurrent
 /// delete (`FOR KEY SHARE` conflicts with `DELETE FROM oci_tags`).
@@ -945,11 +939,11 @@ const STILL_LOCAL_CHILD_SQL: &str = r#"
 /// Insert-time re-check of arm 3: the repository still holds its proof of the
 /// push. `FOR KEY SHARE` conflicts with the delete unwind's `DELETE` of the
 /// edge rows, so a delete either commits first or waits for the insert and
-/// then removes the row itself. The trash exception is re-checked without a
-/// lock: a lifecycle expiry racing the insert leaves a row the reconcile
-/// removes on its next pass.
-const STILL_EVIDENCED_SQL: &str = concat!(
-    r#"
+/// then removes the row itself. For a sha256 digest, the requirement for a
+/// live artifact row with the matching checksum in the same repository is
+/// re-checked without a lock: a lifecycle expiry racing the insert leaves
+/// a row the reconcile removes on its next pass.
+const STILL_EVIDENCED_SQL: &str = r#"
     SELECT 1 AS present
     FROM (
         SELECT 1 FROM manifest_blob_refs mbr
@@ -959,15 +953,6 @@ const STILL_EVIDENCED_SQL: &str = concat!(
     ) proof
     WHERE NOT (
         $2 LIKE 'sha256:%'
-        AND EXISTS (
-            SELECT 1 FROM artifacts a
-            WHERE a.repository_id = $1
-              AND a.is_deleted = true
-              AND a.checksum_sha256 = SUBSTRING($2 FROM 8)::bpchar
-              AND "#,
-    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
-    r#"
-        )
         AND NOT EXISTS (
             SELECT 1 FROM artifacts a
             WHERE a.repository_id = $1
@@ -975,12 +960,10 @@ const STILL_EVIDENCED_SQL: &str = concat!(
               AND a.checksum_sha256 = SUBSTRING($2 FROM 8)::bpchar
         )
     )
-"#
-);
+"#;
 
 /// [`STILL_EVIDENCED_SQL`] for an index's parent edges.
-const STILL_EVIDENCED_INDEX_SQL: &str = concat!(
-    r#"
+const STILL_EVIDENCED_INDEX_SQL: &str = r#"
     SELECT 1 AS present
     FROM (
         SELECT 1 FROM oci_manifest_refs own
@@ -990,15 +973,6 @@ const STILL_EVIDENCED_INDEX_SQL: &str = concat!(
     ) proof
     WHERE NOT (
         $2 LIKE 'sha256:%'
-        AND EXISTS (
-            SELECT 1 FROM artifacts a
-            WHERE a.repository_id = $1
-              AND a.is_deleted = true
-              AND a.checksum_sha256 = SUBSTRING($2 FROM 8)::bpchar
-              AND "#,
-    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
-    r#"
-        )
         AND NOT EXISTS (
             SELECT 1 FROM artifacts a
             WHERE a.repository_id = $1
@@ -1006,8 +980,7 @@ const STILL_EVIDENCED_INDEX_SQL: &str = concat!(
               AND a.checksum_sha256 = SUBSTRING($2 FROM 8)::bpchar
         )
     )
-"#
-);
+"#;
 
 // Pin the `oci-manifests/` literals above to the key the read builds.
 const _: () = assert!(crate::storage::keys::prefix_matches("oci-manifests/"));
@@ -2988,8 +2961,9 @@ mod tests {
     }
 
     /// #1683: the add half records a manifest a 1.11 reader serves by digest
-    /// from its blob refs alone (its tag moved before migration 268, so it
-    /// never had a row), and not one whose rows are all in the trash.
+    /// from its blob refs while it still has a live `artifacts` row (its tag
+    /// moved before migration 268, so it never had an `oci_manifests` row),
+    /// and not one whose rows are all in the trash.
     #[tokio::test]
     async fn reconcile_adds_rows_for_manifests_proven_by_blob_refs_1683() {
         let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
@@ -2999,13 +2973,10 @@ mod tests {
         let proven_digest = compute_sha256(&proven);
         let expired = image_body("expired-1683");
         let expired_digest = compute_sha256(&expired);
-        for (tag, digest, body) in [
-            ("p", &proven_digest, &proven),
-            ("e", &expired_digest, &expired),
-        ] {
-            persist_image(&fx.pool, fx.repo_id, tag, digest, body).await;
-            seed_body(&fx, digest, body).await;
-        }
+        push_image(&fx.pool, fx.repo_id, "p", &proven_digest, &proven).await;
+        seed_body(&fx, &proven_digest, &proven).await;
+        persist_image(&fx.pool, fx.repo_id, "e", &expired_digest, &expired).await;
+        seed_body(&fx, &expired_digest, &expired).await;
         sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2")
             .bind(fx.repo_id)
             .bind(&proven_digest)
@@ -3027,6 +2998,57 @@ mod tests {
         assert!(proven_row.is_some(), "{stats:?}");
         assert_eq!(expired_row, None, "{stats:?}");
         assert_eq!(stats.added.rows_inserted, 1);
+    }
+
+    /// A stale `manifest_blob_refs` edge left behind with no `artifacts` row
+    /// at all (what a lifecycle or retention purge leaves when the unwind did
+    /// not run) is not a backfill candidate: its body is gone from storage,
+    /// so every pass used to retry the same digest and fail with 404. A
+    /// manifest that still has a live `artifacts` row is recorded as before.
+    #[tokio::test]
+    async fn reconcile_skips_orphan_blob_refs_without_a_live_artifact() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let orphan = format!("sha256:{}", "7".repeat(64));
+        let orphan_blob = format!("sha256:{}", "8".repeat(64));
+        sqlx::query(
+            "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
+             VALUES ($1, $2, $3, 'layer')",
+        )
+        .bind(&orphan)
+        .bind(&orphan_blob)
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed orphan blob ref");
+
+        let kept = image_body("proven-with-live-artifact");
+        let kept_digest = compute_sha256(&kept);
+        push_image(&fx.pool, fx.repo_id, "p", &kept_digest, &kept).await;
+        seed_body(&fx, &kept_digest, &kept).await;
+        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2")
+            .bind(fx.repo_id)
+            .bind(&kept_digest)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM oci_manifests WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+
+        let stats = reconcile(&fx).await;
+        let orphan_row = manifest_row(&fx.pool, fx.repo_id, &orphan).await;
+        let kept_row = manifest_row(&fx.pool, fx.repo_id, &kept_digest).await;
+        fx.teardown().await;
+
+        assert_eq!(orphan_row, None);
+        assert!(kept_row.is_some(), "{stats:?}");
+        assert_eq!(stats.added.candidates_scanned, 1, "{stats:?}");
+        assert_eq!(stats.added.candidates_failed, 0, "{stats:?}");
+        assert_eq!(stats.added.rows_inserted, 1, "{stats:?}");
     }
 
     /// #1683: a row found stale by the scan but re-tagged before its removal
