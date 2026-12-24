@@ -170,8 +170,8 @@ pub(crate) const LATEST_COMPLETED_PER_SCAN_TYPE_SQL: &str = r#"
 "#;
 
 /// Run [`LATEST_COMPLETED_PER_SCAN_TYPE_SQL`] for one artifact.
-pub(crate) async fn latest_completed_per_scan_type(
-    db: &sqlx::PgPool,
+pub(crate) async fn latest_completed_per_scan_type<'e, E: sqlx::PgExecutor<'e>>(
+    db: E,
     artifact_id: uuid::Uuid,
 ) -> crate::error::Result<Vec<ScanStateRow>> {
     sqlx::query_as(LATEST_COMPLETED_PER_SCAN_TYPE_SQL)

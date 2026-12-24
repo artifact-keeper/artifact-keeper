@@ -380,6 +380,20 @@ impl QualityCheckService {
         let details = serde_json::to_value(&output.details)
             .map_err(|e| AppError::Internal(format!("Failed to serialize details: {}", e)))?;
 
+        let mut tx = self.db.begin().await.map_err(db_err)?;
+        lock_artifact_health(&mut tx, artifact_id).await?;
+        // Suppressions on the previous result carry over to the same issue.
+        let previous: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM quality_check_results \
+             WHERE artifact_id = $1 AND check_type = $2 AND status = 'completed' \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(artifact_id)
+        .bind(check_type)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
         let check_result_id: Uuid = sqlx::query_scalar(
             r#"
             INSERT INTO quality_check_results (
@@ -403,17 +417,27 @@ impl QualityCheckService {
         .bind(low_count)
         .bind(info_count)
         .bind(checker_version)
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .map_err(db_err)?;
 
-        // Persist individual issues
         for issue in &output.issues {
             sqlx::query(
                 r#"
                 INSERT INTO quality_check_issues (
-                    check_result_id, artifact_id, severity, category, title, description, location
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    check_result_id, artifact_id, severity, category, title, description,
+                    location, is_suppressed, suppressed_by, suppressed_reason, suppressed_at
+                )
+                SELECT $1, $2, $3, $4, $5, $6, $7,
+                       p.id IS NOT NULL, p.suppressed_by, p.suppressed_reason, p.suppressed_at
+                FROM (SELECT 1) one
+                LEFT JOIN LATERAL (
+                    SELECT id, suppressed_by, suppressed_reason, suppressed_at
+                    FROM quality_check_issues
+                    WHERE check_result_id = $8 AND is_suppressed
+                      AND category = $4 AND title = $5 AND location IS NOT DISTINCT FROM $7
+                    LIMIT 1
+                ) p ON true
                 "#,
             )
             .bind(check_result_id)
@@ -423,7 +447,8 @@ impl QualityCheckService {
             .bind(&issue.title)
             .bind(&issue.description)
             .bind(&issue.location)
-            .execute(&self.db)
+            .bind(previous)
+            .execute(&mut *tx)
             .await
             .map_err(|e| {
                 error!(
@@ -435,54 +460,101 @@ impl QualityCheckService {
                 AppError::Database(e.to_string())
             })?;
         }
+        tx.commit().await.map_err(db_err)?;
 
         Ok(check_result_id)
     }
 
     /// [`Self::recalculate_artifact_health`], only if the artifact has a health row.
     pub async fn refresh_existing_health(&self, artifact_id: Uuid) -> Result<()> {
+        let mut tx = self.db.begin().await.map_err(db_err)?;
+        lock_artifact_health(&mut tx, artifact_id).await?;
+        self.refresh_existing_in(&mut tx, artifact_id, true).await?;
+        tx.commit().await.map_err(db_err)
+    }
+
+    async fn refresh_existing_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        artifact_id: Uuid,
+        checked: bool,
+    ) -> Result<()> {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM artifact_health_scores WHERE artifact_id = $1)",
         )
         .bind(artifact_id)
-        .fetch_one(&self.db)
+        .fetch_one(&mut **tx)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .map_err(db_err)?;
         if exists {
-            self.recalculate_artifact_health(artifact_id).await?;
+            self.recalculate_in(tx, artifact_id, checked).await?;
         }
         Ok(())
     }
 
-    /// Recalculate the composite health score for a single artifact.
-    pub async fn recalculate_artifact_health(&self, artifact_id: Uuid) -> Result<()> {
-        // 1. Get all completed quality check results for this artifact
-        //    (deduplicate by check_type, keeping latest)
-        let rows: Vec<CheckScoreRow> = sqlx::query_as(
+    /// The latest completed result per check type, with severity counts of its
+    /// unsuppressed issues.
+    async fn latest_check_rows<'e, E: sqlx::PgExecutor<'e>>(
+        db: E,
+        artifact_id: Uuid,
+    ) -> Result<Vec<CheckScoreRow>> {
+        sqlx::query_as(
             r#"
-            SELECT DISTINCT ON (check_type)
-                check_type, score, passed, critical_count, high_count, medium_count, low_count
-            FROM quality_check_results
-            WHERE artifact_id = $1 AND status = 'completed'
-              -- #5656: a metadata score recorded before the check stopped
-              -- running for formats without package metadata no longer
-              -- counts.
-              AND NOT (
-                  check_type = 'metadata_completeness'
-                  AND EXISTS (
-                      SELECT 1 FROM artifacts a
-                      JOIN repositories r ON r.id = a.repository_id
-                      WHERE a.id = $1 AND r.format::text = ANY($2)
+            SELECT r.check_type, r.score, r.passed,
+                   c.critical_count, c.high_count, c.medium_count, c.low_count
+            FROM (
+                SELECT DISTINCT ON (check_type) id, check_type, score, passed
+                FROM quality_check_results
+                WHERE artifact_id = $1 AND status = 'completed'
+                  -- #5656: a metadata score recorded before the check stopped
+                  -- running for formats without package metadata no longer
+                  -- counts.
+                  AND NOT (
+                      check_type = 'metadata_completeness'
+                      AND EXISTS (
+                          SELECT 1 FROM artifacts a
+                          JOIN repositories rp ON rp.id = a.repository_id
+                          WHERE a.id = $1 AND rp.format::text = ANY($2)
+                      )
                   )
-              )
-            ORDER BY check_type, created_at DESC
+                ORDER BY check_type, created_at DESC
+            ) r
+            CROSS JOIN LATERAL (
+                SELECT
+                    (COUNT(*) FILTER (WHERE severity = 'critical'))::int4 AS critical_count,
+                    (COUNT(*) FILTER (WHERE severity = 'high'))::int4 AS high_count,
+                    (COUNT(*) FILTER (WHERE severity = 'medium'))::int4 AS medium_count,
+                    (COUNT(*) FILTER (WHERE severity = 'low'))::int4 AS low_count
+                FROM quality_check_issues i
+                WHERE i.check_result_id = r.id AND NOT i.is_suppressed
+            ) c
             "#,
         )
         .bind(artifact_id)
         .bind(FORMATS_WITHOUT_PACKAGE_METADATA)
-        .fetch_all(&self.db)
+        .fetch_all(db)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Recalculate the composite health score for a single artifact.
+    pub async fn recalculate_artifact_health(&self, artifact_id: Uuid) -> Result<()> {
+        let mut tx = self.db.begin().await.map_err(db_err)?;
+        lock_artifact_health(&mut tx, artifact_id).await?;
+        self.recalculate_in(&mut tx, artifact_id, true).await?;
+        tx.commit().await.map_err(db_err)
+    }
+
+    /// The recalculation inside a transaction that holds the artifact's health
+    /// lock. `checked` is false when nothing was checked (a suppression), so
+    /// `last_checked_at` keeps its value.
+    async fn recalculate_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        artifact_id: Uuid,
+        checked: bool,
+    ) -> Result<()> {
+        let rows = Self::latest_check_rows(&mut **tx, artifact_id).await?;
 
         // 2. Get security score from repo_security_scores (if exists)
         let security_score: Option<i32> = sqlx::query_scalar(
@@ -493,7 +565,7 @@ impl QualityCheckService {
             "#,
         )
         .bind(artifact_id)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -501,7 +573,7 @@ impl QualityCheckService {
         // nobody graded would weigh in as a perfect one. It has no security
         // component until a scan grades it.
         let latest_completed =
-            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
+            crate::services::scan_state::latest_completed_per_scan_type(&mut **tx, artifact_id)
                 .await?;
         let ungraded =
             crate::services::scan_state::any_scanner_left_os_package_ungraded(&latest_completed);
@@ -576,7 +648,8 @@ impl QualityCheckService {
                 critical_issues = EXCLUDED.critical_issues,
                 checks_passed = EXCLUDED.checks_passed,
                 checks_total = EXCLUDED.checks_total,
-                last_checked_at = NOW(),
+                last_checked_at = CASE WHEN $12 THEN NOW()
+                                       ELSE artifact_health_scores.last_checked_at END,
                 calculated_at = NOW()
             "#,
         )
@@ -591,7 +664,8 @@ impl QualityCheckService {
         .bind(critical_issues)
         .bind(checks_passed)
         .bind(checks_total)
-        .execute(&self.db)
+        .bind(checked)
+        .execute(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -694,8 +768,29 @@ impl QualityCheckService {
         artifact_id: Uuid,
         repository_id: Uuid,
     ) -> Result<QualityGateEvaluation> {
-        // 1. Get enabled quality gate for this repository (or global fallback)
-        let gate: QualityGate = sqlx::query_as(
+        let gate = self.applicable_gate(repository_id).await?;
+        self.evaluate_against_gate(&gate, artifact_id).await
+    }
+
+    /// [`Self::evaluate_quality_gate`] for a promotion: `None` when the
+    /// applicable gate has `enforce_on_promotion` off.
+    pub async fn evaluate_quality_gate_for_promotion(
+        &self,
+        artifact_id: Uuid,
+        repository_id: Uuid,
+    ) -> Result<Option<QualityGateEvaluation>> {
+        let gate = self.applicable_gate(repository_id).await?;
+        if !gate.enforce_on_promotion {
+            return Ok(None);
+        }
+        self.evaluate_against_gate(&gate, artifact_id)
+            .await
+            .map(Some)
+    }
+
+    /// The enabled gate of the repository, or the global one.
+    async fn applicable_gate(&self, repository_id: Uuid) -> Result<QualityGate> {
+        sqlx::query_as(
             r#"
             SELECT id, repository_id, name, description,
                    min_health_score, min_security_score, min_quality_score, min_metadata_score,
@@ -714,8 +809,14 @@ impl QualityCheckService {
         .map_err(|e| AppError::Database(e.to_string()))?
         .ok_or_else(|| {
             AppError::NotFound("No enabled quality gate found for this repository".to_string())
-        })?;
+        })
+    }
 
+    async fn evaluate_against_gate(
+        &self,
+        gate: &QualityGate,
+        artifact_id: Uuid,
+    ) -> Result<QualityGateEvaluation> {
         // 2. Get artifact health score
         let health: ArtifactHealthScore = sqlx::query_as(
             r#"
@@ -773,61 +874,68 @@ impl QualityCheckService {
                 });
             }
         } else {
-            check_min_score(
+            check_min_component(
                 &mut violations,
                 "min_security_score",
                 "Security",
                 gate.min_security_score,
-                health.security_score.unwrap_or(0),
+                health.security_score,
             );
         }
-        check_min_score(
+        check_min_component(
             &mut violations,
             "min_quality_score",
             "Quality",
             gate.min_quality_score,
-            health.quality_score.unwrap_or(0),
+            health.quality_score,
         );
-        check_min_score(
+        check_min_component(
             &mut violations,
             "min_metadata_score",
             "Metadata",
             gate.min_metadata_score,
-            health.metadata_score.unwrap_or(0),
+            health.metadata_score,
         );
 
-        check_max_issues(
-            &mut violations,
-            "max_critical_issues",
-            "Critical",
-            gate.max_critical_issues,
-            health.critical_issues,
-        );
-        check_max_issues(
-            &mut violations,
-            "max_high_issues",
-            "High",
-            gate.max_high_issues,
-            health.total_issues - health.critical_issues,
-        );
-        check_max_issues(
-            &mut violations,
-            "max_medium_issues",
-            "Total",
-            gate.max_medium_issues,
-            health.total_issues,
-        );
+        if gate.max_critical_issues.is_some()
+            || gate.max_high_issues.is_some()
+            || gate.max_medium_issues.is_some()
+        {
+            let rows = Self::latest_check_rows(&self.db, artifact_id).await?;
+            let count = |f: fn(&CheckScoreRow) -> i32| rows.iter().map(f).sum::<i32>();
+            check_max_issues(
+                &mut violations,
+                "max_critical_issues",
+                "Critical",
+                gate.max_critical_issues,
+                count(|r| r.critical_count),
+            );
+            check_max_issues(
+                &mut violations,
+                "max_high_issues",
+                "High",
+                gate.max_high_issues,
+                count(|r| r.high_count),
+            );
+            check_max_issues(
+                &mut violations,
+                "max_medium_issues",
+                "Medium",
+                gate.max_medium_issues,
+                count(|r| r.medium_count),
+            );
+        }
 
         // #4994: the score thresholds read the repository security score,
         // which stays 100 when its scans failed or cataloged nothing; check
         // the repository's grade status too, failing closed by default.
-        if gate_checks_grade_status(&gate) {
+        if gate_checks_grade_status(gate) {
             let state = crate::services::scan_result_service::repo_grade_state_of_artifact(
                 &self.db,
                 artifact_id,
             )
             .await?;
-            violations.extend(grade_status_violation_for(&gate, &state));
+            violations.extend(grade_status_violation_for(gate, &state));
         }
 
         // Check required_checks: verify each check_type exists in completed results
@@ -1283,7 +1391,9 @@ impl QualityCheckService {
 
     /// Suppress a quality issue.
     pub async fn suppress_issue(&self, issue_id: Uuid, user_id: Uuid, reason: &str) -> Result<()> {
-        let rows_affected = sqlx::query(
+        let mut tx = self.db.begin().await.map_err(db_err)?;
+        let artifact_id = lock_issue_of_latest_result(&mut tx, issue_id).await?;
+        let rows = sqlx::query(
             r#"
             UPDATE quality_check_issues
             SET is_suppressed = true, suppressed_by = $2, suppressed_reason = $3, suppressed_at = NOW()
@@ -1293,16 +1403,18 @@ impl QualityCheckService {
         .bind(issue_id)
         .bind(user_id)
         .bind(reason)
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?
+        .map_err(db_err)?
         .rows_affected();
-
-        if rows_affected == 0 {
+        if rows == 0 {
             return Err(AppError::NotFound(
                 "Quality check issue not found".to_string(),
             ));
         }
+        self.refresh_existing_in(&mut tx, artifact_id, false)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
 
         info!(issue_id = %issue_id, user_id = %user_id, "Quality issue suppressed");
         Ok(())
@@ -1310,7 +1422,9 @@ impl QualityCheckService {
 
     /// Unsuppress a quality issue.
     pub async fn unsuppress_issue(&self, issue_id: Uuid) -> Result<()> {
-        let rows_affected = sqlx::query(
+        let mut tx = self.db.begin().await.map_err(db_err)?;
+        let artifact_id = lock_issue_of_latest_result(&mut tx, issue_id).await?;
+        let rows = sqlx::query(
             r#"
             UPDATE quality_check_issues
             SET is_suppressed = false, suppressed_by = NULL, suppressed_reason = NULL, suppressed_at = NULL
@@ -1318,16 +1432,18 @@ impl QualityCheckService {
             "#,
         )
         .bind(issue_id)
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?
+        .map_err(db_err)?
         .rows_affected();
-
-        if rows_affected == 0 {
+        if rows == 0 {
             return Err(AppError::NotFound(
                 "Quality check issue not found".to_string(),
             ));
         }
+        self.refresh_existing_in(&mut tx, artifact_id, false)
+            .await?;
+        tx.commit().await.map_err(db_err)?;
 
         info!(issue_id = %issue_id, "Quality issue unsuppressed");
         Ok(())
@@ -1551,6 +1667,67 @@ struct RepoAggregateRow {
     failing: i32,
 }
 
+fn db_err(e: sqlx::Error) -> AppError {
+    AppError::Database(e.to_string())
+}
+
+/// Take the health lock of the issue's artifact. An issue of an older result
+/// of its check counts nowhere, so changing it is refused with 409.
+async fn lock_issue_of_latest_result(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    issue_id: Uuid,
+) -> Result<Uuid> {
+    let not_found = || AppError::NotFound("Quality check issue not found".to_string());
+    let artifact_id: Uuid =
+        sqlx::query_scalar("SELECT artifact_id FROM quality_check_issues WHERE id = $1")
+            .bind(issue_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(not_found)?;
+    lock_artifact_health(tx, artifact_id).await?;
+    let on_latest: bool = sqlx::query_scalar(
+        r#"
+        SELECT i.check_result_id = (
+            SELECT l.id FROM quality_check_results l
+            WHERE l.artifact_id = r.artifact_id AND l.check_type = r.check_type
+              AND l.status = 'completed'
+            ORDER BY l.created_at DESC LIMIT 1
+        )
+        FROM quality_check_issues i
+        JOIN quality_check_results r ON r.id = i.check_result_id
+        WHERE i.id = $1
+        "#,
+    )
+    .bind(issue_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_err)?
+    .ok_or_else(not_found)?;
+    if !on_latest {
+        return Err(AppError::Conflict(
+            "This issue belongs to an older run of its check; change the issue on the latest \
+             result instead"
+                .to_string(),
+        ));
+    }
+    Ok(artifact_id)
+}
+
+/// Serialise writers of one artifact's quality issues and health row until the
+/// transaction ends.
+async fn lock_artifact_health(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    artifact_id: Uuid,
+) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("artifact-health\u{1f}{artifact_id}"))
+        .execute(&mut **tx)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
 /// Push a violation if `actual` is below `threshold`.
 fn check_min_score(
     violations: &mut Vec<QualityGateViolation>,
@@ -1584,6 +1761,27 @@ fn unrated_health_violation(min: i32) -> QualityGateViolation {
             "Health is unrated (no security, license, quality or metadata score), \
              below minimum {min}"
         ),
+    }
+}
+
+/// [`check_min_score`] for a component score. A component the artifact has no
+/// score for does not meet a minimum above 0, like an unrated health (#5656).
+fn check_min_component(
+    violations: &mut Vec<QualityGateViolation>,
+    rule: &str,
+    label: &str,
+    threshold: Option<i32>,
+    actual: Option<i32>,
+) {
+    match (threshold, actual) {
+        (Some(_), Some(score)) => check_min_score(violations, rule, label, threshold, score),
+        (Some(min), None) if min > 0 => violations.push(QualityGateViolation {
+            rule: rule.to_string(),
+            expected: format!(">= {min}"),
+            actual: "not scored".to_string(),
+            message: format!("{label} is not scored for this artifact, below minimum {min}"),
+        }),
+        _ => {}
     }
 }
 
@@ -1944,6 +2142,233 @@ mod tests {
             "{:?}",
             evaluation.violations
         );
+    }
+
+    fn issue_7411(severity: &str, title: &str) -> RawQualityIssue {
+        RawQualityIssue {
+            severity: severity.to_string(),
+            category: "metadata".to_string(),
+            title: title.to_string(),
+            description: None,
+            location: Some("pom.xml".to_string()),
+        }
+    }
+
+    fn output_7411(issues: Vec<RawQualityIssue>) -> QualityCheckOutput {
+        QualityCheckOutput {
+            score: 70,
+            passed: false,
+            issues,
+            details: serde_json::json!({}),
+        }
+    }
+
+    async fn seed_7411(fx: &crate::api::handlers::test_db_helpers::Fixture, path: &str) -> Uuid {
+        crate::api::handlers::test_db_helpers::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            path,
+            path,
+            "demo",
+            "1.0",
+            "application/java-archive",
+            bytes::Bytes::from(format!("payload {path}")),
+            fx.user_id,
+        )
+        .await
+    }
+
+    /// A check result and its issues are written together: an issue that can't
+    /// be stored leaves no result behind, so the gate never counts a result
+    /// with part of its issues.
+    #[tokio::test]
+    async fn test_a_check_result_and_its_issues_commit_together_7411() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let artifact = seed_7411(&fx, "com/example/demo/1.0/demo-1.0.jar").await;
+        let svc = QualityCheckService::new(fx.pool.clone());
+        let res = svc
+            .persist_check_result(
+                artifact,
+                fx.repo_id,
+                "metadata_completeness",
+                "1.0.0",
+                &output_7411(vec![
+                    issue_7411("medium", "Missing license declaration"),
+                    issue_7411("not-a-severity", "Missing description"),
+                ]),
+            )
+            .await;
+        let (results, issues): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM quality_check_results WHERE artifact_id = $1), \
+                    (SELECT COUNT(*) FROM quality_check_issues WHERE artifact_id = $1)",
+        )
+        .bind(artifact)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("count");
+        fx.teardown().await;
+        assert!(res.is_err(), "the second issue violates the severity check");
+        assert_eq!(
+            (results, issues),
+            (0, 0),
+            "nothing of the failed write stays"
+        );
+    }
+
+    /// A suppression survives a new run of the same check, and a suppression
+    /// recalculates the counts without moving `last_checked_at`.
+    #[tokio::test]
+    async fn test_a_suppression_survives_a_rerun_of_the_check_7411() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let artifact = seed_7411(&fx, "com/example/demo/1.0/demo-1.0.jar").await;
+        let svc = QualityCheckService::new(fx.pool.clone());
+        let issues = || {
+            output_7411(vec![
+                issue_7411("medium", "Missing license declaration"),
+                issue_7411("low", "Missing description"),
+            ])
+        };
+        let first = svc
+            .persist_check_result(
+                artifact,
+                fx.repo_id,
+                "metadata_completeness",
+                "1.0.0",
+                &issues(),
+            )
+            .await
+            .expect("first run");
+        svc.recalculate_artifact_health(artifact)
+            .await
+            .expect("health");
+        sqlx::query(
+            "UPDATE artifact_health_scores SET last_checked_at = NOW() - INTERVAL '1 day' \
+             WHERE artifact_id = $1",
+        )
+        .bind(artifact)
+        .execute(&fx.pool)
+        .await
+        .expect("age the row");
+        let license: Uuid = sqlx::query_scalar(
+            "SELECT id FROM quality_check_issues WHERE check_result_id = $1 AND severity = 'medium'",
+        )
+        .bind(first)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("issue");
+        svc.suppress_issue(license, fx.user_id, "accepted")
+            .await
+            .expect("suppress");
+        let after_suppress: (i32, bool) = sqlx::query_as(
+            "SELECT total_issues, last_checked_at < NOW() - INTERVAL '1 hour' \
+             FROM artifact_health_scores WHERE artifact_id = $1",
+        )
+        .bind(artifact)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("health row");
+
+        let second = svc
+            .persist_check_result(
+                artifact,
+                fx.repo_id,
+                "metadata_completeness",
+                "1.0.0",
+                &issues(),
+            )
+            .await
+            .expect("second run");
+        svc.recalculate_artifact_health(artifact)
+            .await
+            .expect("health");
+        let carried: Vec<(String, bool, Option<String>)> = sqlx::query_as(
+            "SELECT severity, is_suppressed, suppressed_reason FROM quality_check_issues \
+             WHERE check_result_id = $1 ORDER BY severity",
+        )
+        .bind(second)
+        .fetch_all(&fx.pool)
+        .await
+        .expect("issues");
+        let total: i32 = sqlx::query_scalar(
+            "SELECT total_issues FROM artifact_health_scores WHERE artifact_id = $1",
+        )
+        .bind(artifact)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("health row");
+        fx.teardown().await;
+
+        assert_eq!(
+            after_suppress,
+            (1, true),
+            "counts drop, last_checked_at stays"
+        );
+        assert_eq!(
+            carried,
+            vec![
+                ("low".to_string(), false, None),
+                ("medium".to_string(), true, Some("accepted".to_string())),
+            ]
+        );
+        assert_eq!(total, 1, "the carried suppression still leaves the count");
+    }
+
+    /// Every write that holds the artifact's health lock runs on its own
+    /// connection: with a one-connection pool, persisting a result, recalculating,
+    /// refreshing and suppressing all complete instead of waiting on the pool.
+    #[tokio::test]
+    async fn test_health_writes_need_one_connection_7411() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let artifact = seed_7411(&fx, "com/example/demo/1.0/demo-1.0.jar").await;
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+        let one = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(3))
+            .connect(&url)
+            .await
+            .expect("one-connection pool");
+        let svc = QualityCheckService::new(one);
+        let result = svc
+            .persist_check_result(
+                artifact,
+                fx.repo_id,
+                "metadata_completeness",
+                "1.0.0",
+                &output_7411(vec![issue_7411("medium", "Missing license declaration")]),
+            )
+            .await;
+        let recalc = svc.recalculate_artifact_health(artifact).await;
+        let refresh = svc.refresh_existing_health(artifact).await;
+        let issue: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM quality_check_issues WHERE artifact_id = $1")
+                .bind(artifact)
+                .fetch_optional(&fx.pool)
+                .await
+                .expect("issue");
+        let suppress = match issue {
+            Some(id) => svc.suppress_issue(id, fx.user_id, "accepted").await,
+            None => Err(AppError::NotFound("no issue".to_string())),
+        };
+        let unsuppress = match issue {
+            Some(id) => svc.unsuppress_issue(id).await,
+            None => Err(AppError::NotFound("no issue".to_string())),
+        };
+        fx.teardown().await;
+        assert!(result.is_ok(), "persist: {result:?}");
+        assert!(recalc.is_ok(), "recalculate: {recalc:?}");
+        assert!(refresh.is_ok(), "refresh: {refresh:?}");
+        assert!(suppress.is_ok(), "suppress: {suppress:?}");
+        assert!(unsuppress.is_ok(), "unsuppress: {unsuppress:?}");
     }
 
     /// A rescan's result reaches a health row that exists.
