@@ -1717,6 +1717,61 @@ async fn resolve_npm_tarball_upstream(
     }
 }
 
+/// The integrity a Virtual's Remote `member` publishes for `filename` in its
+/// own packument (#7320), the gate a direct pull of that member gets from
+/// [`resolve_npm_tarball_upstream`]. Deferred, so it is read only when the
+/// walk fetches the tarball from the member's upstream, alongside the body,
+/// never on a cache hit. The member's cached packument comes first, expired or
+/// not, since a version's integrity never changes: npm reads the packument
+/// through the Virtual, which caches every member's, just before the tarball.
+/// A client installing from a lockfile (`npm ci`, pnpm, yarn) asks for the
+/// tarball alone, so a packument that is not cached is fetched from the
+/// member's upstream as the direct arm does. SRI names its own algorithm, so
+/// the tee hashes for any of them.
+fn npm_member_digest(
+    proxy: Option<&Arc<crate::services::proxy_service::ProxyService>>,
+    member: &crate::models::repository::Repository,
+    package_name: &str,
+    filename: &str,
+) -> Option<crate::services::proxy_service::ExpectedCommitDigest> {
+    let proxy = Arc::clone(proxy?);
+    let upstream_url = member.upstream_url.clone()?;
+    let (member_id, member_key) = (member.id, member.key.clone());
+    let (package_name, filename) = (package_name.to_string(), filename.to_string());
+    Some(proxy_helpers::deferred_member_digest(
+        crate::services::proxy_service::CommitDigestAlgorithm::Any,
+        async move {
+            let cached = proxy
+                .get_cached_artifact_by_path_ignoring_expiry(&member_key, &package_name)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|body| {
+                    let (content, _ct, _encoding) = body.into_parts();
+                    let packument = parse_npm_packument_dists(&content)?;
+                    npm_integrity_for_filename_on_upstream(
+                        &packument,
+                        &filename,
+                        Some(&upstream_url),
+                    )
+                });
+            if cached.is_some() {
+                return cached;
+            }
+            resolve_npm_tarball_upstream(
+                &proxy,
+                member_id,
+                &member_key,
+                &upstream_url,
+                &package_name,
+                &filename,
+            )
+            .await
+            .integrity
+        },
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Repository resolution
 // ---------------------------------------------------------------------------
@@ -5811,13 +5866,21 @@ async fn serve_tarball(
                         not_hosting.insert(member.id);
                     }
                     AgeGateOutcome::Substitute((lkg_path, lkg_filename)) => {
-                        let lkg = proxy_helpers::proxy_fetch_streaming_with_cache_key(
+                        // #7320: gated on the member's own integrity for the
+                        // substituted tarball, as the direct Remote arm is.
+                        let lkg = proxy_helpers::proxy_fetch_streaming_with_cache_key_expected(
                             proxy,
                             member.id,
                             &member.key,
                             member_upstream,
                             &lkg_path,
                             &lkg_path,
+                            npm_member_digest(
+                                state.proxy_service.as_ref(),
+                                member,
+                                package_name,
+                                &lkg_filename,
+                            ),
                             member.format.clone(),
                             ctx.is_head,
                         )
@@ -5955,6 +6018,11 @@ async fn serve_tarball(
         let member_fetch_urls =
             npm_virtual_member_fetch_urls(proxy_for_virtual, &members, package_name, filename)
                 .await;
+        // #7320: a Remote member's tarball is gated on the integrity its own
+        // packument publishes, as on a direct pull of the member.
+        let member_digest = |member: &crate::models::repository::Repository| {
+            npm_member_digest(state.proxy_service.as_ref(), member, package_name, filename)
+        };
         // #5129: these members serve without the inline scan, so a Remote
         // member's fresh cached tarball may be answered with a presigned
         // redirect once every fast-path gate passes.
@@ -5965,6 +6033,7 @@ async fn serve_tarball(
             proxy_for_virtual,
             &upstream_path,
             &member_fetch_urls,
+            Some(&member_digest),
             ctx,
             |member_id, location| {
                 let db = db.clone();
@@ -14441,9 +14510,11 @@ mod tests {
     }
 
     /// #3785 coverage: the virtual relocation lookup is CACHE-ONLY. A GH-shaped
-    /// Remote member whose packument is not cached must receive ZERO packument
-    /// requests while its tarball is served; the resolver still fetches the
-    /// canonical tarball path (the member's fallback).
+    /// Remote member whose packument is not cached must receive NO packument
+    /// request before its tarball is asked for; the resolver still fetches the
+    /// canonical tarball path (the member's fallback). The cold fill's own
+    /// integrity gate (#7320) may read the packument once the tarball is on
+    /// its way, alongside the body.
     #[tokio::test]
     async fn test_virtual_relocation_lookup_makes_no_upstream_packument_request_3785_db() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -14460,8 +14531,8 @@ mod tests {
                 ResponseTemplate::new(200)
                     .set_body_json(ghp_packument(&upstream.uri(), "sha512-x")),
             )
-            .expect(0)
-            .named("packument (must not be requested by the lookup)")
+            .expect(0..=1)
+            .named("packument (only the cold fill's integrity gate, after the tarball)")
             .mount(&upstream)
             .await;
         Mock::given(method("GET"))
@@ -14478,11 +14549,20 @@ mod tests {
         let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
         let state = tdh::build_state_with_proxy(fx.pool.clone(), &storage, proxy);
         let served = drain_download(ghp_download(&state, &fx.repo_key).await).await;
+        let requests = upstream.received_requests().await.unwrap_or_default();
 
         tdh::cleanup_member_repo(&fx.pool, remote_id, &remote_dir).await;
         fx.teardown().await;
         assert_priority_one_served(served);
-        // wiremock verifies expect(0) / expect(1) on drop.
+        assert_eq!(
+            requests
+                .first()
+                .map(|r| r.url.path().to_string())
+                .as_deref(),
+            Some(format!("/{GHP_SCOPED}/-/example-package-1.2.3.tgz").as_str()),
+            "the lookup asks no packument before the tarball"
+        );
+        // wiremock verifies the expectations on drop.
     }
 
     /// #3785 coverage: more Remote members than `MAX_VIRTUAL_FANOUT` — the
@@ -25784,6 +25864,310 @@ mod hosted_serve_verification_4989_tests {
         fx.teardown().await;
         tdh::assert_integrity_refusal(get_0, &body_0, b"stored bytes 498X");
         assert_eq!(head_0, StatusCode::OK, "a HEAD reads and verifies nothing");
+    }
+}
+
+/// #7320: a Virtual's Remote member tarball is gated on the integrity that
+/// member's own packument publishes, as a direct pull of the member is.
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod virtual_member_digest_7320 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const GOOD: &[u8] = b"\x1f\x8b\x08 the published tarball";
+    const CORRUPT: &[u8] = b"\x1f\x8b\x08 a mirror's broken copy";
+
+    fn sri(bytes: &[u8]) -> String {
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(bytes))
+        )
+    }
+
+    fn shasum(bytes: &[u8]) -> String {
+        hex::encode(sha1::Sha1::digest(bytes))
+    }
+
+    struct Rig {
+        fx: tdh::Fixture,
+        state: SharedState,
+        _cache: tempfile::TempDir,
+        members: Vec<(uuid::Uuid, std::path::PathBuf, MockServer)>,
+    }
+
+    impl Rig {
+        async fn new() -> Option<Self> {
+            let fx = tdh::Fixture::setup("virtual", "npm").await?;
+            let cache = tempfile::tempdir().expect("tempdir");
+            let root = cache.path().to_str().unwrap().to_string();
+            let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &root);
+            let state = tdh::build_state_with_proxy(fx.pool.clone(), &root, proxy);
+            Some(Self {
+                fx,
+                state,
+                _cache: cache,
+                members: Vec::new(),
+            })
+        }
+
+        /// A Remote member whose packument for `pkg@1.0.0` carries `dist`.
+        async fn add_remote(&mut self, priority: i32, pkg: &str, dist: serde_json::Value) -> usize {
+            let server = MockServer::start().await;
+            let (id, _key, dir) = tdh::create_repo(&self.fx.pool, "remote", "npm").await;
+            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                .bind(server.uri())
+                .bind(id)
+                .execute(&self.fx.pool)
+                .await
+                .expect("point the member at its upstream");
+            tdh::publish_repo(&self.fx.pool, id).await;
+            tdh::link_virtual_member(&self.fx.pool, self.fx.repo_id, id, priority).await;
+            let mut dist = dist;
+            dist["tarball"] = format!("{}/{pkg}/-/{pkg}-1.0.0.tgz", server.uri()).into();
+            Mock::given(method("GET"))
+                .and(path(format!("/{pkg}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "name": pkg,
+                    "dist-tags": {"latest": "1.0.0"},
+                    "versions": {"1.0.0": {"name": pkg, "version": "1.0.0", "dist": dist}},
+                })))
+                .mount(&server)
+                .await;
+            self.members.push((id, dir, server));
+            self.members.len() - 1
+        }
+
+        /// The member's upstream answers the tarball with each body in turn,
+        /// `times` requests each.
+        async fn serve(&self, member: usize, pkg: &str, bodies: &[(&'static [u8], u64)]) {
+            for (body, times) in bodies {
+                Mock::given(method("GET"))
+                    .and(path(format!("/{pkg}/-/{pkg}-1.0.0.tgz")))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(*body))
+                    .up_to_n_times(*times)
+                    .mount(&self.members[member].2)
+                    .await;
+            }
+        }
+
+        /// What npm does before every tarball: read the packument through
+        /// the Virtual, which caches each member's.
+        async fn packument(&self, pkg: &str) {
+            let read = super::get_package_metadata(
+                &self.state,
+                tdh::admin_auth_ext().as_ref(),
+                &self.fx.repo_key,
+                pkg,
+                "http://localhost",
+                false,
+            )
+            .await;
+            assert!(read.is_ok(), "the Virtual packument must resolve");
+        }
+
+        async fn pull_as(&self, pkg: &str, is_head: bool) -> (StatusCode, Bytes) {
+            self.packument(pkg).await;
+            self.tarball(pkg, is_head).await
+        }
+
+        /// The tarball alone, as `npm ci` asks for it from a lockfile.
+        async fn tarball(&self, pkg: &str, is_head: bool) -> (StatusCode, Bytes) {
+            let ctx = crate::api::middleware::download_telemetry::DownloadContext {
+                is_head,
+                ..Default::default()
+            };
+            let result = super::download_tarball(
+                axum::extract::State(self.state.clone()),
+                axum::Extension(tdh::admin_auth_ext()),
+                axum::extract::Path((
+                    self.fx.repo_key.clone(),
+                    pkg.to_string(),
+                    format!("{pkg}-1.0.0.tgz"),
+                )),
+                ctx,
+            )
+            .await;
+            let (status, body, _) = tdh::collect_response(result.unwrap_or_else(|resp| resp)).await;
+            // The fill's tee writer commits after the body is drained.
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            (status, body)
+        }
+
+        async fn pull(&self, pkg: &str) -> (StatusCode, Bytes) {
+            self.pull_as(pkg, false).await
+        }
+
+        async fn teardown(self) {
+            for (id, dir, _server) in &self.members {
+                tdh::cleanup_member_repo(&self.fx.pool, *id, dir).await;
+            }
+            self.fx.teardown().await;
+        }
+    }
+
+    /// The issue's reproduction: the member serves a tarball that fails its
+    /// own `dist.integrity`, npm refuses it, the upstream is repaired, and the
+    /// next pull through the Virtual gets the repaired tarball with no
+    /// invalidation.
+    #[tokio::test]
+    async fn virtual_tarball_failing_member_integrity_is_not_cached_7320_db() {
+        let pkg = "vmd-integrity";
+        let Some(mut rig) = Rig::new().await else {
+            return;
+        };
+        let member = rig
+            .add_remote(1, pkg, serde_json::json!({"integrity": sri(GOOD)}))
+            .await;
+        rig.serve(member, pkg, &[(CORRUPT, 1), (GOOD, 1)]).await;
+
+        let first = rig.pull(pkg).await;
+        let second = rig.pull(pkg).await;
+        rig.teardown().await;
+
+        assert_eq!(first, (StatusCode::OK, Bytes::from_static(CORRUPT)));
+        assert_eq!(
+            second,
+            (StatusCode::OK, Bytes::from_static(GOOD)),
+            "the corrupt tarball must not be kept in the member's cache"
+        );
+    }
+
+    /// A lockfile install (`npm ci`, pnpm, yarn) asks for the tarball without
+    /// reading the packument, so the member's packument is not cached: the
+    /// cold fill reads it from the member's upstream and gates the same.
+    #[tokio::test]
+    async fn virtual_tarball_from_a_lockfile_is_gated_without_a_cached_packument_7320_db() {
+        let pkg = "vmd-lockfile";
+        let Some(mut rig) = Rig::new().await else {
+            return;
+        };
+        let member = rig
+            .add_remote(1, pkg, serde_json::json!({"integrity": sri(GOOD)}))
+            .await;
+        rig.serve(member, pkg, &[(CORRUPT, 1), (GOOD, 1)]).await;
+
+        let first = rig.tarball(pkg, false).await;
+        let second = rig.tarball(pkg, false).await;
+        rig.teardown().await;
+
+        assert_eq!(first, (StatusCode::OK, Bytes::from_static(CORRUPT)));
+        assert_eq!(
+            second,
+            (StatusCode::OK, Bytes::from_static(GOOD)),
+            "the corrupt tarball must not be kept in the member's cache"
+        );
+    }
+
+    /// A packument with only the legacy `dist.shasum` (SHA-1) gates the same.
+    #[tokio::test]
+    async fn virtual_tarball_failing_member_shasum_is_not_cached_7320_db() {
+        let pkg = "vmd-shasum";
+        let Some(mut rig) = Rig::new().await else {
+            return;
+        };
+        let member = rig
+            .add_remote(1, pkg, serde_json::json!({"shasum": shasum(GOOD)}))
+            .await;
+        rig.serve(member, pkg, &[(CORRUPT, 1), (GOOD, 1)]).await;
+
+        let first = rig.pull(pkg).await;
+        let second = rig.pull(pkg).await;
+        rig.teardown().await;
+
+        assert_eq!(first, (StatusCode::OK, Bytes::from_static(CORRUPT)));
+        assert_eq!(second, (StatusCode::OK, Bytes::from_static(GOOD)));
+    }
+
+    /// A `HEAD` through the Virtual fills the member's cache like a GET, so
+    /// it carries the same gate: the GET that follows gets the repaired
+    /// tarball.
+    #[tokio::test]
+    async fn virtual_tarball_head_carries_the_member_integrity_7320_db() {
+        let pkg = "vmd-head";
+        let Some(mut rig) = Rig::new().await else {
+            return;
+        };
+        let member = rig
+            .add_remote(1, pkg, serde_json::json!({"integrity": sri(GOOD)}))
+            .await;
+        rig.serve(member, pkg, &[(CORRUPT, 1), (GOOD, 1)]).await;
+
+        let (head, _) = rig.pull_as(pkg, true).await;
+        let get = rig.pull(pkg).await;
+        rig.teardown().await;
+
+        assert_eq!(head, StatusCode::OK);
+        assert_eq!(get, (StatusCode::OK, Bytes::from_static(GOOD)));
+    }
+
+    /// Two Remote members publishing different integrities: each member's
+    /// tarball is checked against its own packument, never another's. The
+    /// first member does not have the file; the second one's repaired body,
+    /// which matches only its own integrity, is kept, and served warm after
+    /// its upstream breaks again.
+    #[tokio::test]
+    async fn virtual_tarball_each_member_is_gated_on_its_own_integrity_7320_db() {
+        const SECOND: &[u8] = b"\x1f\x8b\x08 the second member's rebuild";
+        let pkg = "vmd-two-members";
+        let Some(mut rig) = Rig::new().await else {
+            return;
+        };
+        let first = rig
+            .add_remote(1, pkg, serde_json::json!({"integrity": sri(GOOD)}))
+            .await;
+        let second = rig
+            .add_remote(2, pkg, serde_json::json!({"integrity": sri(SECOND)}))
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{pkg}/-/{pkg}-1.0.0.tgz")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&rig.members[first].2)
+            .await;
+        rig.serve(
+            second,
+            pkg,
+            &[(CORRUPT, 1), (SECOND, 1), (b"broken again", 5)],
+        )
+        .await;
+
+        let pulls = [
+            rig.pull(pkg).await,
+            rig.pull(pkg).await,
+            rig.pull(pkg).await,
+        ];
+        rig.teardown().await;
+
+        assert_eq!(pulls[0], (StatusCode::OK, Bytes::from_static(CORRUPT)));
+        assert_eq!(pulls[1], (StatusCode::OK, Bytes::from_static(SECOND)));
+        assert_eq!(
+            pulls[2],
+            (StatusCode::OK, Bytes::from_static(SECOND)),
+            "the second member's matching tarball is cached under it"
+        );
+    }
+
+    /// A packument that publishes no digest for the file leaves the commit
+    /// ungated, as before: there is nothing to check the body against.
+    #[tokio::test]
+    async fn virtual_tarball_without_a_member_digest_commits_as_before_7320_db() {
+        let pkg = "vmd-no-digest";
+        let Some(mut rig) = Rig::new().await else {
+            return;
+        };
+        let member = rig.add_remote(1, pkg, serde_json::json!({})).await;
+        rig.serve(member, pkg, &[(CORRUPT, 1), (GOOD, 1)]).await;
+
+        let first = rig.pull(pkg).await;
+        let second = rig.pull(pkg).await;
+        rig.teardown().await;
+
+        assert_eq!(first, (StatusCode::OK, Bytes::from_static(CORRUPT)));
+        assert_eq!(second, (StatusCode::OK, Bytes::from_static(CORRUPT)));
     }
 }
 

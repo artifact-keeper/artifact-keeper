@@ -556,26 +556,67 @@ fn composer_inline_uid(name: &str, version: &str, checksum_sha256: &str) -> i64 
 //
 // The fix mirrors the proven PyPI remote pattern (`resolve_pypi_remote_fetch_target`
 // + `fetch_from_pypi_remote_streaming`): rewrite every served `dist.url` back to
-// our in-registry `/composer/{key}/dist/...` form (preserving `reference` /
-// `shasum`), then in `download_archive` resolve the real upstream dist URL from
-// the (warm-cached) metadata, SSRF-check it, and stream+tee it into the proxy
-// cache keyed by the content digest.
+// our in-registry `/composer/{key}/dist/...` form (preserving `reference`,
+// serving `shasum` empty, #6767), then in `download_archive` resolve the real
+// upstream dist URL from the (warm-cached) metadata, SSRF-check it, and
+// stream+tee it into the proxy cache pinned by reference, checked against the
+// upstream sha1 on the fill.
 //
 // The small URL-split helper is kept LOCAL to this handler on purpose: composer.rs
 // is jscpd-exempt (see `.jscpd.json`), and the shared `proxy_helpers` module is
 // owned by an in-flight PR, so a local copy avoids parallel-merge drift.
 // ---------------------------------------------------------------------------
 
+/// The version a composer version entry is served under: its own `version`,
+/// or `version_hint` when it has none (the v1 wire shape keys versions by the
+/// map key rather than an inline field).
+fn composer_entry_version(entry: &serde_json::Value, version_hint: &str) -> String {
+    entry
+        .get("version")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(version_hint)
+        .to_string()
+}
+
+/// The last segment of the in-registry dist URL served for a version entry:
+/// the git `reference`, else the version, so it stays the same however often
+/// the upstream rebuilds the archive (#6767; an upstream `shasum` changes with
+/// every build). A value outside the reference charset the download route
+/// accepts ([`is_valid_dist_reference`]) is served as `x` plus the first 40
+/// hex of its SHA-256 instead of a URL that route would refuse. The route
+/// finds the entry again by this exact value.
+fn served_dist_reference(
+    dist: &serde_json::Map<String, serde_json::Value>,
+    version: &str,
+) -> String {
+    let raw = dist
+        .get("reference")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(version);
+    if is_valid_dist_reference(raw) {
+        raw.to_string()
+    } else {
+        format!("x{}", &hex::encode(Sha256::digest(raw.as_bytes()))[..40])
+    }
+}
+
 /// Rewrite the `dist.url` of a single composer version entry to the ABSOLUTE
 /// in-registry download URL (`base_url` prefixed, same derivation as
-/// [`build_version_entry`]), preserving every other field (notably
-/// `dist.reference` and `dist.shasum`). Composer does not resolve a
-/// root-relative `dist.url` against the repository URL, so a relative form
-/// makes it fall back to a source clone and bypass the proxy cache (#2370).
-/// Entries without a `dist.url` (e.g. the delta rows of the "minified"
-/// format) are left untouched. `version_hint` is used when the entry itself
-/// omits a `version` field (the v1 wire shape keys versions by the map key
-/// rather than an inline field).
+/// [`build_version_entry`]), preserving `dist.reference` and every other
+/// field. Composer does not resolve a root-relative `dist.url` against the
+/// repository URL, so a relative form makes it fall back to a source clone and
+/// bypass the proxy cache (#2370). Entries without a `dist.url` (e.g. the
+/// delta rows of the "minified" format) are left untouched. `version_hint` is
+/// used when the entry itself omits a `version` field.
+///
+/// `dist.shasum` is served empty, as for hosted packages (#2361). The
+/// upstream value describes the archive the upstream built for that one
+/// document, and an upstream that builds archives on request (#6767) answers
+/// a later fetch with different bytes, so a client checking it fails. Artifact
+/// Keeper checks the upstream sha1 itself when it fills the cache and pins the
+/// archive by reference, see [`composer_dist_cache_path`].
 fn rewrite_dist_url_in_entry(
     base_url: &str,
     repo_key: &str,
@@ -583,12 +624,7 @@ fn rewrite_dist_url_in_entry(
     version_hint: &str,
     entry: &mut serde_json::Value,
 ) {
-    let version = entry
-        .get("version")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| version_hint.to_string());
+    let version = composer_entry_version(entry, version_hint);
 
     let Some(dist) = entry.get_mut("dist").and_then(|d| d.as_object_mut()) else {
         return;
@@ -597,20 +633,7 @@ fn rewrite_dist_url_in_entry(
         return;
     }
 
-    // Prefer the immutable git `reference` for the download path; fall back to
-    // `shasum`, then the version, so the URL always has a stable last segment
-    // even when the upstream omits `reference`.
-    let reference = dist
-        .get("reference")
-        .and_then(|r| r.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            dist.get("shasum")
-                .and_then(|s| s.as_str())
-                .filter(|s| !s.is_empty())
-        })
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| version.clone());
+    let reference = served_dist_reference(dist, &version);
 
     dist.insert(
         "url".to_string(),
@@ -619,6 +642,12 @@ fn rewrite_dist_url_in_entry(
             base_url, repo_key, name, version, reference
         )),
     );
+    if dist.contains_key("shasum") {
+        dist.insert(
+            "shasum".to_string(),
+            serde_json::Value::String(String::new()),
+        );
+    }
 }
 
 /// Rewrite every `packages.*[].dist.url` in a proxied composer metadata document
@@ -665,11 +694,13 @@ fn rewrite_remote_metadata_body(base_url: &str, repo_key: &str, content: &Bytes)
     }
 }
 
-/// Split a URL into its base (scheme + authority) and path components, e.g.
-/// `https://api.github.com/repos/x/y/zipball/ref` →
-/// `("https://api.github.com", "repos/x/y/zipball/ref")`. Returns `None` for a
-/// non-http(s) scheme or an empty path. Kept local to this jscpd-exempt handler
-/// to avoid editing the shared `proxy_helpers` module (#1652).
+/// Split a URL into its base (scheme + authority) and path (+ query)
+/// components, e.g. `https://api.github.com/repos/x/y/zipball/ref?t=1` →
+/// `("https://api.github.com", "repos/x/y/zipball/ref?t=1")`. The query is
+/// kept: a gateway or signed dist URL names the archive with it (#6767).
+/// Returns `None` for a non-http(s) scheme or an empty path. Kept local to
+/// this jscpd-exempt handler to avoid editing the shared `proxy_helpers`
+/// module (#1652).
 fn split_url_base_and_path(url_str: &str) -> Option<(String, String)> {
     let parsed = url::Url::parse(url_str).ok()?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -680,70 +711,127 @@ fn split_url_base_and_path(url_str: &str) -> Option<(String, String)> {
     if path.is_empty() {
         return None;
     }
-    Some((base, path.to_string()))
+    match parsed.query() {
+        Some(query) => Some((base, format!("{path}?{query}"))),
+        None => Some((base, path.to_string())),
+    }
 }
 
-/// Locate the real upstream `dist.url` (+ optional non-empty `shasum`) for a
-/// specific version/reference inside a proxied composer metadata document.
-/// Matches the version entry by `dist.reference == reference` first, then falls
-/// back to `version` match. Pure + DB-free for unit testing (#1652).
+/// A Composer `dist.shasum` as the lowercase SHA-1 hex the cache commit gate
+/// compares, or `None` when it is not one (absent, empty, or another shape,
+/// which an upstream may serve but nothing can check against).
+fn normalize_composer_shasum(raw: &str) -> Option<String> {
+    let candidate = raw.trim();
+    (candidate.len() == 40 && candidate.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| candidate.to_ascii_lowercase())
+}
+
+/// Locate the real upstream `dist.url` (+ its `shasum`, when it is a SHA-1)
+/// for a specific version/reference inside a proxied composer metadata
+/// document. Matches only the entry whose served version and dist reference
+/// ([`served_dist_reference`]) are exactly the requested ones, so a dist URL
+/// can only ever fill the cache key of the entry it was served for (#6767).
+/// Pure + DB-free for unit testing (#1652).
+#[cfg(test)]
 fn find_remote_dist(
     doc: &serde_json::Value,
     full_name: &str,
     version: &str,
     reference: &str,
 ) -> Option<(String, Option<String>)> {
+    find_remote_dist_entry(doc, full_name, version, reference).map(|e| (e.url, e.sha1))
+}
+
+/// The dist entry [`find_remote_dist_entry`] matched.
+struct RemoteDistEntry {
+    url: String,
+    /// Its `shasum`, when it is a SHA-1.
+    sha1: Option<String>,
+    /// Its [`served_dist_reference`], which keys its cache.
+    served: String,
+    /// Whether it names a git `reference`, which fixes its content.
+    has_reference: bool,
+}
+
+/// [`find_remote_dist`], with what keys the entry's cache. A request may also
+/// name a reference-less entry by its `shasum`, the segment URLs served before
+/// #6767 ended in, so lockfiles written then still resolve, to the same cache
+/// key.
+fn find_remote_dist_entry(
+    doc: &serde_json::Value,
+    full_name: &str,
+    version: &str,
+    reference: &str,
+) -> Option<RemoteDistEntry> {
     let versions = doc.get("packages")?.get(full_name)?;
-    let entries: Vec<&serde_json::Value> = match versions {
-        serde_json::Value::Array(arr) => arr.iter().collect(),
-        serde_json::Value::Object(map) => map.values().collect(),
+    let entries: Vec<(&serde_json::Value, &str)> = match versions {
+        serde_json::Value::Array(arr) => arr.iter().map(|e| (e, "dev-main")).collect(),
+        serde_json::Value::Object(map) => map.iter().map(|(k, e)| (e, k.as_str())).collect(),
         _ => return None,
     };
 
-    let pick = entries
-        .iter()
-        .find(|e| {
-            e.get("dist")
-                .and_then(|d| d.get("reference"))
-                .and_then(|r| r.as_str())
-                == Some(reference)
-        })
-        .or_else(|| {
-            entries
-                .iter()
-                .find(|e| e.get("version").and_then(|v| v.as_str()) == Some(version))
-        })?;
+    let (dist, served) = entries.iter().find_map(|(entry, hint)| {
+        let entry_version = composer_entry_version(entry, hint);
+        if entry_version != version {
+            return None;
+        }
+        let dist = entry.get("dist")?.as_object()?;
+        let served = served_dist_reference(dist, &entry_version);
+        let legacy = || {
+            dist.get("reference")
+                .and_then(|v| v.as_str())
+                .is_none_or(str::is_empty)
+                && dist.get("shasum").and_then(|v| v.as_str()) == Some(reference)
+        };
+        (served == reference || legacy()).then_some((dist, served))
+    })?;
 
-    let url = pick
-        .get("dist")
-        .and_then(|d| d.get("url"))
-        .and_then(|u| u.as_str())?
-        .to_string();
-    let shasum = pick
-        .get("dist")
-        .and_then(|d| d.get("shasum"))
+    let url = dist.get("url").and_then(|u| u.as_str())?.to_string();
+    let shasum = dist
+        .get("shasum")
         .and_then(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
-    Some((url, shasum))
+        .and_then(normalize_composer_shasum);
+    let has_reference = dist
+        .get("reference")
+        .and_then(|v| v.as_str())
+        .is_some_and(|r| !r.is_empty());
+    Some(RemoteDistEntry {
+        url,
+        sha1: shasum,
+        served,
+        has_reference,
+    })
 }
 
-/// Content-addressed proxy-cache key for a remote composer dist. Prefers the
-/// `dist.shasum` digest so identical archives dedup across versions / mirror
-/// rotation and the key stays stable across upstream URL churn (packagist dist
-/// URLs rotate hosts and carry expiring query params — never key the cache by
-/// the URL). Falls back to the immutable git `reference` when no shasum is
-/// present. Pure (#1652).
+/// Proxy-cache key for a remote composer dist, by version and reference
+/// (#6767), never by the upstream URL (packagist dist URLs rotate hosts and
+/// carry expiring query params) nor by the upstream `shasum` (an upstream that
+/// builds archives on request publishes a new one per document).
+///
+/// `pinned` is for an archive checked against the upstream sha1 when it was
+/// filled: it lives under `dist-pinned/`, which the cache classifier keeps for
+/// good, so every later lockfile install gets the same bytes. An archive the
+/// upstream published no sha1 for lives under `dist/` and revalidates like
+/// before, as do entries cached by earlier releases. Pure (#1652).
 fn composer_dist_cache_path(
     full_name: &str,
     version: &str,
     reference: &str,
-    shasum: Option<&str>,
+    pinned: bool,
 ) -> String {
-    match shasum {
-        Some(s) => format!("dist/{}/{}.zip", full_name, s),
-        None => format!("dist/{}/{}/{}.zip", full_name, version, reference),
-    }
+    let root = if pinned { "dist-pinned" } else { "dist" };
+    format!("{}/{}/{}/{}.zip", root, full_name, version, reference)
+}
+
+/// Whether a client-supplied dist reference may become part of a proxy-cache
+/// key (#6767): a git sha, a sha1, or a version string, and nothing else.
+fn is_valid_dist_reference(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference.len() <= 128
+        && !reference.starts_with('.')
+        && reference
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
 }
 
 /// Resolved fetch target for a remote composer dist archive.
@@ -751,10 +839,14 @@ fn composer_dist_cache_path(
 struct ComposerRemoteDistTarget {
     /// `scheme://authority` of the REAL upstream dist URL.
     fetch_base: String,
-    /// Path (+query) of the REAL upstream dist URL, relative to `fetch_base`.
+    /// The REAL upstream dist URL, absolute, so its query reaches the
+    /// upstream as published, `/` included, as on the Virtual walk.
     fetch_path: String,
-    /// Stable, content-addressed proxy-cache key (independent of the volatile URL).
+    /// Stable proxy-cache key (independent of the volatile URL).
     cache_path: String,
+    /// The upstream's `dist.shasum` (lowercase SHA-1 hex) in the document the
+    /// dist URL was read from. A fresh fill must match it (#6767).
+    expected_sha1: Option<String>,
 }
 
 /// Turn a parsed composer metadata document into a [`ComposerRemoteDistTarget`]:
@@ -772,20 +864,19 @@ fn build_remote_dist_target(
     version: &str,
     reference: &str,
 ) -> Result<ComposerRemoteDistTarget, Response> {
-    let (real_url, shasum) =
-        find_remote_dist(doc, full_name, version, reference).ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                "Package version not found in upstream metadata",
-            )
-                .into_response()
-        })?;
+    let entry = find_remote_dist_entry(doc, full_name, version, reference).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            "Package version not found in upstream metadata",
+        )
+            .into_response()
+    })?;
 
     // SSRF guard: a hostile or compromised upstream could point `dist.url` at a
     // loopback / link-local / cloud-metadata address (169.254.169.254,
     // 127.0.0.1, a cluster service name, ...). Refuse before any outbound fetch,
     // exactly as the PyPI remote path does (pypi.rs).
-    validate_outbound_url(&real_url, "Composer upstream dist URL").map_err(|e| {
+    validate_outbound_url(&entry.url, "Composer upstream dist URL").map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             format!("Upstream metadata contains a disallowed dist URL: {}", e),
@@ -793,20 +884,30 @@ fn build_remote_dist_target(
             .into_response()
     })?;
 
-    let (fetch_base, fetch_path) = split_url_base_and_path(&real_url).ok_or_else(|| {
+    let (fetch_base, relative_path) = split_url_base_and_path(&entry.url).ok_or_else(|| {
         (
             StatusCode::BAD_GATEWAY,
             "Upstream dist URL is not a valid http(s) URL",
         )
             .into_response()
     })?;
+    let fetch_path = format!("{fetch_base}/{relative_path}");
 
-    let cache_path = composer_dist_cache_path(full_name, version, reference, shasum.as_deref());
+    // Pinned only when checked AND fixed by a git reference: an archive named
+    // only by its version can be rebuilt, so it revalidates (#6767).
+    let cache_path = composer_dist_cache_path(
+        full_name,
+        version,
+        &entry.served,
+        entry.sha1.is_some() && entry.has_reference,
+    );
+    let shasum = entry.sha1;
 
     Ok(ComposerRemoteDistTarget {
         fetch_base,
         fetch_path,
         cache_path,
+        expected_sha1: shasum,
     })
 }
 
@@ -864,8 +965,8 @@ async fn resolve_composer_remote_dist_target(
 // package existed upstream (#2693).
 //
 // When the direct fetch of the requested metadata path 404s, we now read the
-// upstream's OWN `packages.json` and — if and only if it does NOT advertise
-// the v2 `metadata-url` — follow whichever v1 mechanism it declares. Every hop
+// upstream's OWN `packages.json` and follow its v2 `metadata-url` when it
+// advertises one (#6767), otherwise whichever v1 mechanism it declares. Every hop
 // rides `proxy_fetch_capped`, so the root index, the provider indexes (which
 // are hash-named and therefore immutable) and the final package document are
 // all proxy-cached like any other metadata fetch.
@@ -924,15 +1025,117 @@ fn v1_provider_hash(doc: &serde_json::Value, package: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Resolve a package's metadata document from a Composer v1-protocol upstream
-/// by following the mechanism its root `packages.json` advertises.
+/// Whether `full_name` is a Composer package name (`vendor/package`, plus the
+/// Composer 2 `~dev` suffix), the only text the upstream's `metadata-url`
+/// template is filled with (#6767).
+fn is_composer_package_name(full_name: &str) -> bool {
+    let part = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let base = full_name.strip_suffix("~dev").unwrap_or(full_name);
+    matches!(base.split_once('/'), Some((vendor, package)) if part(vendor) && part(package))
+}
+
+/// The absolute URL of `full_name`'s v2 metadata document an upstream
+/// advertises with `metadata-url` in its root `packages.json` (#6767):
+/// `%package%` filled once, the result resolved against the `packages.json`
+/// URL the way Composer resolves it, so `/composer/p2/%package%.json` is
+/// relative to the host root. `None` unless it is an http(s) URL.
+fn composer_metadata_url(upstream_url: &str, template: &str, full_name: &str) -> Option<url::Url> {
+    let expanded = crate::util::template::expand_markers(template, &[("%package%", full_name)]);
+    let root = url::Url::parse(&format!(
+        "{}/packages.json",
+        upstream_url.trim_end_matches('/')
+    ))
+    .ok()?;
+    let joined = root.join(&expanded).ok()?;
+    matches!(joined.scheme(), "http" | "https").then_some(joined)
+}
+
+/// Fetch a v2 metadata document through the upstream's own `metadata-url`
+/// (#6767), for an upstream whose `packages.json` puts its documents somewhere
+/// other than `<upstream>/p2/` (the October CMS gateway serves them under
+/// `/composer/p2/` of its host root). Only asked after `<upstream>/p2/...`
+/// answered 404, so a packagist-style upstream pays nothing.
 ///
-/// Returns `Ok(None)` when the upstream turns out to speak v2 (`metadata-url`
-/// present — the caller's original 404 was authoritative), advertises no v1
-/// mechanism, or does not know the package; the caller then surfaces its
-/// original 404 unchanged. Discovery-step failures degrade to `Ok(None)` for
-/// the same reason; only a non-404 failure fetching the final package
-/// document is propagated.
+/// Same origin as the configured upstream: fetched like any upstream path.
+/// Another origin: refused unless it passes the outbound address policy, and
+/// fetched WITHOUT the upstream credentials (the proxy withholds them
+/// off-origin, GHSA-24rf-2gv2-j47c). Cached under its own key, since the
+/// direct `p2/` path holds the negative-cached 404.
+///
+/// `Ok(None)` when there is nothing more to try (a v1 request, a name that is
+/// not a package name, a template that resolves to the path that just 404'd,
+/// a refused address, or a 404 there too).
+async fn fetch_via_metadata_url(
+    proxy: &crate::services::proxy_service::ProxyService,
+    (repo_id, repo_key): (uuid::Uuid, &str),
+    upstream_url: &str,
+    template: &str,
+    upstream_path: &str,
+    full_name: &str,
+) -> Result<Option<(Bytes, Option<String>)>, Response> {
+    let v2_path = composer_v2_upstream_path(full_name);
+    if upstream_path != v2_path || !is_composer_package_name(full_name) {
+        return Ok(None);
+    }
+    let Some(target) = composer_metadata_url(upstream_url, template, full_name) else {
+        return Ok(None);
+    };
+    let direct = url::Url::parse(&format!(
+        "{}/{}",
+        upstream_url.trim_end_matches('/'),
+        v2_path
+    ))
+    .ok();
+    if direct.as_ref() == Some(&target) {
+        return Ok(None);
+    }
+    let same_origin = url::Url::parse(upstream_url)
+        .is_ok_and(|configured| configured.origin() == target.origin());
+    if !same_origin {
+        if let Err(e) = validate_outbound_url(target.as_str(), "Composer upstream metadata-url") {
+            tracing::warn!(
+                repo_key = %repo_key,
+                "upstream metadata-url refused by the outbound address policy: {e}"
+            );
+            return Ok(None);
+        }
+    }
+    let cache_path = format!("metadata-url/{v2_path}");
+    let _budget_permit = proxy_helpers::proxy_metadata_budget()
+        .reserve(proxy_helpers::LARGE_METADATA_MAX_BYTES)
+        .await;
+    match proxy_helpers::proxy_fetch_capped_with_cache_key(
+        proxy,
+        repo_id,
+        repo_key,
+        upstream_url,
+        target.as_str(),
+        &cache_path,
+        proxy_helpers::LARGE_METADATA_MAX_BYTES,
+    )
+    .await
+    {
+        Ok(fetched) => Ok(Some(fetched)),
+        Err(resp) if resp.status() == StatusCode::NOT_FOUND => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolve a package's metadata document from an upstream whose direct
+/// `p2/...` (or `p/...`) path 404'd, by following the mechanism its root
+/// `packages.json` advertises: the v2 `metadata-url` (#6767), or the v1
+/// provider chain.
+///
+/// Returns `Ok(None)` when `metadata-url` leads nowhere either, the upstream
+/// advertises no v1 mechanism, or does not know the package; the caller then
+/// surfaces its original 404 unchanged. Discovery-step failures degrade to
+/// `Ok(None)` for the same reason; only a non-404 failure fetching the final
+/// package document is propagated.
 ///
 /// Every fetch here reserves from the shared buffered-metadata budget (#2684),
 /// and each reservation is scoped so it is released before the next one is
@@ -943,6 +1146,7 @@ async fn resolve_v1_provider_metadata(
     repo_id: uuid::Uuid,
     repo_key: &str,
     upstream_url: &str,
+    upstream_path: &str,
     full_name: &str,
 ) -> Result<Option<(Bytes, Option<String>)>, Response> {
     let package = composer_v1_base_name(full_name);
@@ -983,9 +1187,21 @@ async fn resolve_v1_provider_metadata(
         root
     };
 
-    // v2 upstream: the direct `p2/...` (or `p/...`) 404 was authoritative.
-    if root.get("metadata-url").is_some() {
-        return Ok(None);
+    // v2 upstream: its `metadata-url` names where the documents live. The
+    // root's budget permit is already released here (#4162).
+    if let Some(template) = root.get("metadata-url") {
+        let Some(template) = template.as_str() else {
+            return Ok(None);
+        };
+        return fetch_via_metadata_url(
+            proxy,
+            (repo_id, repo_key),
+            upstream_url,
+            template,
+            upstream_path,
+            full_name,
+        )
+        .await;
     }
 
     // Find the package's provider hash: the root's inline `providers` map
@@ -1068,9 +1284,10 @@ async fn resolve_v1_provider_metadata(
 
 /// Fetch a composer metadata document from a Remote repo's upstream: try the
 /// requested wire path (`p2/...` or `p/...`) directly, and on an upstream 404
-/// fall back to Composer v1 provider discovery (#2693). Non-404 failures and
-/// v2-upstream misses surface unchanged, so behaviour against a genuine v2
-/// upstream (packagist.org) is identical to the direct fetch.
+/// follow the upstream's own `metadata-url` (#6767) or fall back to Composer
+/// v1 provider discovery (#2693). Non-404 failures and misses there too
+/// surface unchanged, so behaviour against a genuine v2 upstream
+/// (packagist.org) is identical to the direct fetch.
 async fn fetch_remote_composer_metadata(
     proxy: &crate::services::proxy_service::ProxyService,
     repo_id: uuid::Uuid,
@@ -1092,8 +1309,15 @@ async fn fetch_remote_composer_metadata(
     {
         Ok((content, content_type, _budget_permit)) => Ok((content, content_type)),
         Err(resp) if resp.status() == StatusCode::NOT_FOUND => {
-            match resolve_v1_provider_metadata(proxy, repo_id, repo_key, upstream_url, full_name)
-                .await?
+            match resolve_v1_provider_metadata(
+                proxy,
+                repo_id,
+                repo_key,
+                upstream_url,
+                upstream_path,
+                full_name,
+            )
+            .await?
             {
                 Some(fetched) => Ok(fetched),
                 None => Err(resp),
@@ -1341,10 +1565,17 @@ async fn download_archive(
     let reference = reference.trim_end_matches(".zip");
     // #4365 item 3 (#4105): on a proxying repository these segments name the
     // upstream metadata document and the dist the gate fetches and caches.
+    let proxied =
+        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual;
     proxy_helpers::reject_ambiguous_client_segments(
-        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual,
+        proxied,
         &[&vendor, &package, &version, reference],
     )?;
+    // #6767: on a proxying repository the reference names the proxy-cache
+    // key the archive is pinned under.
+    if proxied && !is_valid_dist_reference(reference) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid dist reference").into_response());
+    }
 
     // Find the artifact by name, version, and sha256 reference
     let artifact = sqlx::query!(
@@ -1403,9 +1634,8 @@ async fn download_archive(
                     .await?;
                     // #4105: scan-on-proxy routes the dist archive through the
                     // inline scan-and-block gate INSTEAD of the streaming path
-                    // below, under the same content-addressed cache key.
-                    // Repositories that have not opted in keep the untouched
-                    // streaming path.
+                    // below, under the same cache key. Repositories that have
+                    // not opted in keep the streaming path.
                     if let Some(policy) =
                         proxy_helpers::remote_scan_policy(&state.db, repo.id).await?
                     {
@@ -1427,18 +1657,9 @@ async fn download_archive(
                         )
                         .await;
                     }
-                    let response = proxy_helpers::proxy_fetch_streaming_response_with_cache_key(
-                        proxy,
-                        repo.id,
-                        &repo_key,
-                        &target.fetch_base,
-                        &target.fetch_path,
-                        &target.cache_path,
-                        "application/zip",
-                        RepositoryFormat::Composer,
-                        ctx.is_head,
-                    )
-                    .await?;
+                    let response =
+                        serve_remote_composer_dist(proxy, (repo.id, &repo_key), &target, &ctx)
+                            .await?;
                     // #3649: count the proxied serve. The streaming helper answers a warm
                     // cache HIT from storage and a cold MISS from upstream through the same
                     // call, so recording once it resolves counts both -- the cache hit #3649
@@ -1476,7 +1697,6 @@ async fn download_archive(
                         proxy,
                         repo.id,
                         &dist,
-                        &vendor,
                         &ctx,
                     )
                     .await?
@@ -1546,6 +1766,8 @@ async fn download_archive(
         ComposerDist {
             full_name: &full_name,
             version: &version,
+            expected_sha1: None,
+            cached_sha256: None,
         },
     )
     .await?;
@@ -1567,6 +1789,70 @@ async fn download_archive(
             .body(Body::from_stream(stream))
             .unwrap(),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Remote dist serve, checked against the upstream sha1 on a fill (#6767)
+// ---------------------------------------------------------------------------
+
+/// The SHA-256 of the archive the cache holds for `target` now, from its
+/// sidecar alone (#6767). That entry was checked against the document it was
+/// filled from and is served as it is, even after an upstream that builds
+/// archives on request publishes another sha1 for the same reference.
+async fn composer_cached_sha256(
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo_key: &str,
+    target: &ComposerRemoteDistTarget,
+) -> Option<String> {
+    target.expected_sha1.as_ref()?;
+    proxy
+        .fresh_cache_validator(repo_key, &target.cache_path)
+        .await
+}
+
+/// Serve one dist archive of a Remote that does not scan: a cached reference
+/// as it is, a fill only once it matches the sha1 of the document its URL was
+/// read from (#6767), so neither the client nor the cache ever gets an
+/// archive the upstream did not vouch for. A mismatch is a `502` and is not
+/// cached.
+async fn serve_remote_composer_dist(
+    proxy: &crate::services::proxy_service::ProxyService,
+    (repo_id, repo_key): (uuid::Uuid, &str),
+    target: &ComposerRemoteDistTarget,
+    ctx: &crate::api::middleware::download_telemetry::DownloadContext,
+) -> Result<Response, Response> {
+    let Some(sha1) = target.expected_sha1.as_deref() else {
+        let result = proxy_helpers::proxy_fetch_streaming_with_cache_key(
+            proxy,
+            repo_id,
+            repo_key,
+            &target.fetch_base,
+            &target.fetch_path,
+            &target.cache_path,
+            RepositoryFormat::Composer,
+            ctx.is_head,
+        )
+        .await?;
+        return proxy_helpers::stream_fetch_result(result, "application/zip", None);
+    };
+    // A cached reference is served as it is, by the SHA-256 its sidecar
+    // recorded; anything fetched, including a refill of an entry that went
+    // away in between, has to match the sha1.
+    let cached = composer_cached_sha256(proxy, repo_key, target).await;
+    let result = proxy_helpers::proxy_fetch_streaming_with_cache_key_sha1(
+        proxy,
+        repo_id,
+        repo_key,
+        &target.fetch_base,
+        &target.fetch_path,
+        &target.cache_path,
+        sha1,
+        cached.as_deref(),
+        RepositoryFormat::Composer,
+        ctx.is_head,
+    )
+    .await?;
+    proxy_helpers::stream_fetch_result(result, "application/zip", None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1598,10 +1884,15 @@ fn composer_dist_serve_key(cache_path: &str) -> crate::services::proxy_service::
 }
 
 /// The Composer half of the generic gate: a dist archive must be the
-/// package the request names (#4105).
+/// package the request names (#4105), and a fill must match the sha1 its
+/// upstream published (#6767).
 struct ComposerDist<'a> {
     full_name: &'a str,
     version: &'a str,
+    /// The sha1 the dist URL's document published (#6767).
+    expected_sha1: Option<String>,
+    /// The SHA-256 of the entry already cached for it, when one was.
+    cached_sha256: Option<String>,
 }
 
 impl crate::api::handlers::proxy_scan_archive::ArchiveKind for ComposerDist<'_> {
@@ -1618,6 +1909,14 @@ impl crate::api::handlers::proxy_scan_archive::ArchiveKind for ComposerDist<'_> 
         bytes: &Bytes,
     ) -> crate::api::handlers::proxy_scan_archive::ArchiveIdentity {
         composer_dist_identity(self.full_name, self.version, bytes)
+    }
+
+    fn expected_sha1(&self) -> Option<&str> {
+        self.expected_sha1.as_deref()
+    }
+
+    fn cached_sha256(&self) -> Option<&str> {
+        self.cached_sha256.as_deref()
     }
 }
 
@@ -1712,6 +2011,8 @@ async fn serve_scanned_composer_dist(
         kind: ComposerDist {
             full_name: dist.full_name,
             version: dist.version,
+            expected_sha1: target.expected_sha1.clone(),
+            cached_sha256: composer_cached_sha256(proxy, repo_key, target).await,
         },
         disposition,
     };
@@ -1719,7 +2020,8 @@ async fn serve_scanned_composer_dist(
 }
 
 /// The real upstream dist URL of a Remote member, resolved from that member's
-/// own metadata, keyed by member id.
+/// own metadata, keyed by member id, and the sha1 that metadata publishes for
+/// it, which a fill from that member must match (#6767).
 ///
 /// A Composer dist URL cannot be synthesized from the member's upstream base:
 /// Packagist-style upstreams advertise the archive on a different host (a
@@ -1731,15 +2033,16 @@ async fn composer_virtual_member_dist_urls(
     proxy: &crate::services::proxy_service::ProxyService,
     members: &[crate::models::repository::Repository],
     dist: &ComposerDistCoordinate<'_>,
-) -> std::collections::HashMap<uuid::Uuid, String> {
-    let mut urls = std::collections::HashMap::new();
+) -> ComposerVirtualDistTargets {
+    let mut targets = ComposerVirtualDistTargets::default();
+    let mut cache_paths = std::collections::BTreeSet::new();
     let remotes: Vec<_> = members
         .iter()
         .filter(|m| m.repo_type == RepositoryType::Remote && m.upstream_url.is_some())
         .collect();
     for batch in remotes.chunks(proxy_helpers::MAX_VIRTUAL_FANOUT) {
         let lookups = batch.iter().map(|member| async move {
-            let upstream_url = member.upstream_url.as_deref()?;
+            let upstream_url = member.upstream_url.as_deref().unwrap_or_default();
             let target = resolve_composer_remote_dist_target(
                 proxy,
                 member.id,
@@ -1749,21 +2052,48 @@ async fn composer_virtual_member_dist_urls(
                 dist.version,
                 dist.reference,
             )
-            .await
-            .ok()?;
-            Some((
-                member.id,
-                format!("{}/{}", target.fetch_base, target.fetch_path),
-            ))
+            .await;
+            (member.id, target)
         });
-        urls.extend(
-            futures::future::join_all(lookups)
-                .await
-                .into_iter()
-                .flatten(),
-        );
+        for (member_id, target) in futures::future::join_all(lookups).await {
+            match target {
+                Ok(target) => {
+                    targets.urls.insert(member_id, target.fetch_path);
+                    if let Some(sha1) = target.expected_sha1 {
+                        targets.sha1.insert(member_id, sha1);
+                    }
+                    cache_paths.insert(target.cache_path);
+                }
+                Err(resp) if proxy_helpers::is_member_unavailable_response(&resp) => {
+                    targets.unavailable.insert(member_id);
+                }
+                Err(_) => {}
+            }
+        }
     }
-    urls
+    // The key each member's own Remote route keeps the archive under, when
+    // they agree, so a member serves the same bytes whichever route filled
+    // it. Otherwise the revalidating key of the requested reference, which no
+    // unchecked fill can pin (#6767).
+    targets.cache_path = match cache_paths.len() {
+        1 => cache_paths.pop_first(),
+        _ => None,
+    };
+    targets
+}
+
+/// What [`composer_virtual_member_dist_urls`] resolved for the Remote members
+/// of a Virtual dist walk (#4951, #6767).
+#[derive(Default)]
+struct ComposerVirtualDistTargets {
+    /// The real dist URL each member's metadata names.
+    urls: std::collections::HashMap<uuid::Uuid, String>,
+    /// The sha1 that metadata published, when it did.
+    sha1: std::collections::HashMap<uuid::Uuid, String>,
+    /// Members whose metadata could not be read (an upstream outage).
+    unavailable: std::collections::HashSet<uuid::Uuid>,
+    /// The cache key every resolved member's Remote route uses, if one.
+    cache_path: Option<String>,
 }
 
 /// The Virtual dist walk (#4105, #4951).
@@ -1780,16 +2110,18 @@ async fn serve_virtual_composer_dist(
     proxy: &crate::services::proxy_service::ProxyService,
     virtual_id: uuid::Uuid,
     dist: &ComposerDistCoordinate<'_>,
-    vendor: &str,
     ctx: &crate::api::middleware::download_telemetry::DownloadContext,
 ) -> Result<Option<Result<Response, Response>>, Response> {
     let members = proxy_helpers::authorized_virtual_members(&state.db, auth, virtual_id).await?;
-    let upstream_path = format!(
-        "dist/{}/{}/{}/{}.zip",
-        vendor, dist.package, dist.version, dist.reference
-    );
     let filename = dist.filename();
-    let member_fetch_urls = composer_virtual_member_dist_urls(proxy, &members, dist).await;
+    let targets = composer_virtual_member_dist_urls(proxy, &members, dist).await;
+    let upstream_path = targets.cache_path.clone().unwrap_or_else(|| {
+        composer_dist_cache_path(dist.full_name, dist.version, dist.reference, false)
+    });
+    let verified = proxy_helpers::VerifiedMemberFetch {
+        sha1: &targets.sha1,
+        unavailable: &targets.unavailable,
+    };
     let (name, version) = (dist.full_name, dist.version);
     let local_fetch = |member_id: uuid::Uuid, location: crate::storage::StorageLocation| async move {
         proxy_helpers::local_fetch_by_name_version(
@@ -1800,7 +2132,8 @@ async fn serve_virtual_composer_dist(
     let runs = crate::api::handlers::proxy_scan_archive::UnscannedArchiveRuns {
         proxy,
         path: &upstream_path,
-        member_fetch_urls: &member_fetch_urls,
+        member_fetch_urls: &targets.urls,
+        verified: Some(&verified),
         local_fetch: &local_fetch,
         default_content_type: "application/zip",
         disposition: Some(&filename),
@@ -1848,12 +2181,13 @@ async fn serve_virtual_composer_dist(
 
     // #5810: no member scans; the virtual's member-fallback policy.
     let fallback = proxy_helpers::virtual_member_fallback(&state.db, virtual_id).await;
-    let result = proxy_helpers::resolve_virtual_download_from_members_with_fetch_urls(
+    let result = proxy_helpers::resolve_virtual_download_from_members_with_verified_fetch_urls(
         members,
         fallback,
         Some(proxy),
         &upstream_path,
-        &member_fetch_urls,
+        &targets.urls,
+        &verified,
         Some(ctx),
         &local_fetch,
     )
@@ -2562,12 +2896,12 @@ mod tests {
         let ok = dist_url.starts_with("http://localhost/")
             && dist_url.ends_with(&expected_suffix)
             && entry["dist"]["reference"] == serde_json::json!("abc123")
-            && entry["dist"]["shasum"] == serde_json::json!("deadbeef")
+            && entry["dist"]["shasum"] == serde_json::json!("")
             && served["minified"] == serde_json::json!("composer/2.0");
         teardown().await;
         assert!(
             ok,
-            "remote metadata dist.url must be rewritten in-registry with reference/shasum/minified preserved, got: {}",
+            "remote metadata dist.url must be rewritten in-registry with reference/minified preserved and shasum served empty (#6767), got: {}",
             serde_json::to_string(&served).unwrap()
         );
     }
@@ -5583,7 +5917,7 @@ mod metadata_db_tests {
                         "type": "zip",
                         "url": "https://api.github.com/repos/Seldaek/monolog/zipball/aaa111",
                         "reference": "aaa111",
-                        "shasum": "sha1digest"
+                        "shasum": "da39a3ee5e6b4b0d3255bfef95601890afd80709"
                     }
                 }]
             }
@@ -5599,9 +5933,10 @@ mod metadata_db_tests {
             entry["dist"]["url"],
             "https://ak.example.com/composer/php-remote/dist/monolog/monolog/2.0.0/aaa111.zip"
         );
-        // reference, shasum, minified, and unrelated fields preserved.
+        // reference, minified, and unrelated fields preserved, the upstream
+        // shasum served empty (#6767).
         assert_eq!(entry["dist"]["reference"], "aaa111");
-        assert_eq!(entry["dist"]["shasum"], "sha1digest");
+        assert_eq!(entry["dist"]["shasum"], "");
         assert_eq!(entry["dist"]["type"], "zip");
         assert_eq!(entry["require"]["php"], ">=7.2");
         assert_eq!(doc["minified"], "composer/2.0");
@@ -5696,17 +6031,74 @@ mod metadata_db_tests {
             url,
             "https://api.github.com/repos/Seldaek/monolog/zipball/aaa111"
         );
-        assert_eq!(shasum.as_deref(), Some("sha1digest"));
+        assert_eq!(
+            shasum.as_deref(),
+            Some("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+        );
     }
 
+    /// #6767: a dist URL only ever fills the cache key of the entry it was
+    /// served for, so a request naming another reference or version of the
+    /// same package finds nothing.
     #[test]
-    fn test_find_remote_dist_by_version_fallback() {
+    fn test_find_remote_dist_needs_the_served_version_and_reference() {
         let doc = packagist_v2_doc();
-        // reference does not match any entry, but version does.
-        let (url, _) = find_remote_dist(&doc, "monolog/monolog", "2.0.0", "no-such-ref").unwrap();
+        assert!(find_remote_dist(&doc, "monolog/monolog", "2.0.0", "no-such-ref").is_none());
+        assert!(find_remote_dist(&doc, "monolog/monolog", "9.9.9", "aaa111").is_none());
+    }
+
+    /// #6767: an entry without a `reference` is found by the segment its
+    /// rewritten URL carries, the upstream shasum, then the version.
+    #[test]
+    fn test_find_remote_dist_without_reference_matches_the_served_segment() {
+        let doc = serde_json::json!({ "packages": { "v/p": [
+            {"version": "1.0.0", "dist": {"url": "https://h/a.zip", "shasum": "da39a3ee5e6b4b0d3255bfef95601890afd80709"}},
+            {"version": "2.0.0", "dist": {"url": "https://h/b.zip"}},
+        ]}});
+        let mut rewritten = doc.clone();
+        rewrite_remote_dist_urls("https://ak", "k", &mut rewritten);
+        for (n, version) in ["1.0.0", "2.0.0"].iter().enumerate() {
+            let url = rewritten["packages"]["v/p"][n]["dist"]["url"]
+                .as_str()
+                .unwrap();
+            let segment = url.rsplit('/').next().unwrap().trim_end_matches(".zip");
+            assert_eq!(
+                segment, *version,
+                "no reference: the version, not the shasum"
+            );
+            assert!(
+                find_remote_dist(&doc, "v/p", version, segment).is_some(),
+                "{url}"
+            );
+        }
+        // A lockfile written before #6767 ends the URL in the shasum: it
+        // still resolves, to the key of the version segment.
+        let sha = "da39a3ee5e6b4b0d3255bfef95601890afd80709";
+        let target = build_remote_dist_target(&doc, "v/p", "1.0.0", sha).expect("legacy segment");
         assert_eq!(
-            url,
-            "https://api.github.com/repos/Seldaek/monolog/zipball/aaa111"
+            target.cache_path, "dist/v/p/1.0.0/1.0.0.zip",
+            "no reference: never pinned"
+        );
+    }
+
+    /// #6767 N4: an upstream reference outside the route's charset is served
+    /// as a stable hashed segment the route accepts and resolves.
+    #[test]
+    fn test_unroutable_reference_is_served_hashed() {
+        let doc = serde_json::json!({ "packages": { "v/p": [
+            {"version": "1.0.0", "dist": {"url": "https://h/a.zip", "reference": "feature/x y"}},
+        ]}});
+        let mut rewritten = doc.clone();
+        rewrite_remote_dist_urls("https://ak", "k", &mut rewritten);
+        let url = rewritten["packages"]["v/p"][0]["dist"]["url"]
+            .as_str()
+            .unwrap();
+        let segment = url.rsplit('/').next().unwrap().trim_end_matches(".zip");
+        assert!(is_valid_dist_reference(segment), "{segment}");
+        assert!(find_remote_dist(&doc, "v/p", "1.0.0", segment).is_some());
+        assert_eq!(
+            rewritten["packages"]["v/p"][0]["dist"]["reference"],
+            "feature/x y"
         );
     }
 
@@ -5731,6 +6123,10 @@ mod metadata_db_tests {
             split_url_base_and_path("https://api.github.com/repos/x/y/zipball/ref").unwrap();
         assert_eq!(base, "https://api.github.com");
         assert_eq!(path, "repos/x/y/zipball/ref");
+        // #6767: the query names the archive on a gateway or signed URL.
+        let (_, path) =
+            split_url_base_and_path("https://gw.example/dl/a-v1-713841.zip?token=abc&x=1").unwrap();
+        assert_eq!(path, "dl/a-v1-713841.zip?token=abc&x=1");
     }
 
     #[test]
@@ -5740,18 +6136,17 @@ mod metadata_db_tests {
         assert!(split_url_base_and_path("https://api.github.com").is_none());
     }
 
+    /// #6767: by version and reference, never by the upstream shasum, which
+    /// an upstream that builds archives on request changes per document; only
+    /// a checked fill goes under the pinned root.
     #[test]
-    fn test_composer_dist_cache_path_prefers_shasum() {
+    fn test_composer_dist_cache_path_pins_the_reference() {
         assert_eq!(
-            composer_dist_cache_path("monolog/monolog", "2.0.0", "aaa111", Some("sha1digest")),
-            "dist/monolog/monolog/sha1digest.zip"
+            composer_dist_cache_path("monolog/monolog", "2.0.0", "aaa111", true),
+            "dist-pinned/monolog/monolog/2.0.0/aaa111.zip"
         );
-    }
-
-    #[test]
-    fn test_composer_dist_cache_path_falls_back_to_reference() {
         assert_eq!(
-            composer_dist_cache_path("monolog/monolog", "2.0.0", "aaa111", None),
+            composer_dist_cache_path("monolog/monolog", "2.0.0", "aaa111", false),
             "dist/monolog/monolog/2.0.0/aaa111.zip"
         );
     }
@@ -5762,9 +6157,19 @@ mod metadata_db_tests {
         let target = build_remote_dist_target(&doc, "monolog/monolog", "2.0.0", "aaa111")
             .expect("public github dist URL must resolve");
         assert_eq!(target.fetch_base, "https://api.github.com");
-        assert_eq!(target.fetch_path, "repos/Seldaek/monolog/zipball/aaa111");
-        // shasum present -> content-addressed cache key.
-        assert_eq!(target.cache_path, "dist/monolog/monolog/sha1digest.zip");
+        assert_eq!(
+            target.fetch_path,
+            "https://api.github.com/repos/Seldaek/monolog/zipball/aaa111"
+        );
+        // #6767: pinned by reference, the upstream sha1 kept for the fill.
+        assert_eq!(
+            target.cache_path,
+            "dist-pinned/monolog/monolog/2.0.0/aaa111.zip"
+        );
+        assert_eq!(
+            target.expected_sha1.as_deref(),
+            Some("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+        );
     }
 
     #[test]
@@ -5991,6 +6396,1099 @@ mod metadata_db_tests {
     }
 }
 
+/// #6767: a Composer Remote over an upstream that builds dist archives on
+/// request (a new zip, a new `shasum` and a new URL with a query string per
+/// metadata document) and that keeps its metadata under its own
+/// `metadata-url`, through the real router against wiremock upstreams.
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod remote_dist_6767 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use uuid::Uuid;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    const NAME: &str = "acme/widget";
+    const REFERENCE: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn sha1_hex(bytes: &[u8]) -> String {
+        use sha1::Digest as _;
+        hex::encode(sha1::Sha1::digest(bytes))
+    }
+
+    /// A v2 metadata document with one version whose dist lives at `url`.
+    fn doc(url: &str, shasum: &str) -> String {
+        serde_json::json!({
+            "minified": "composer/2.0",
+            "packages": { NAME: [{
+                "name": NAME,
+                "version": "1.0.0",
+                "dist": {
+                    "type": "zip",
+                    "url": url,
+                    "reference": REFERENCE,
+                    "shasum": shasum,
+                },
+            }]},
+        })
+        .to_string()
+    }
+
+    /// Answers `bodies[phase]`, the phase being moved by the test, so an
+    /// upstream can publish a new document between two client requests.
+    #[derive(Clone)]
+    struct Phased {
+        phase: Arc<AtomicUsize>,
+        bodies: Arc<Vec<Vec<u8>>>,
+    }
+
+    impl Respond for Phased {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let at = self.phase.load(Ordering::SeqCst).min(self.bodies.len() - 1);
+            ResponseTemplate::new(200).set_body_bytes(self.bodies[at].clone())
+        }
+    }
+
+    /// A second wiremock on the same allowed address as `first`, so it is
+    /// another origin the outbound policy admits.
+    async fn second_server(first: &MockServer) -> MockServer {
+        let listener =
+            std::net::TcpListener::bind((first.address().ip(), 0)).expect("bind second upstream");
+        MockServer::builder().listener(listener).start().await
+    }
+
+    /// Metadata is revalidated on every request (`cache_ttl_secs` 0), so each
+    /// client request reads the upstream document of the current phase.
+    async fn always_revalidate(pool: &sqlx::PgPool, repo_id: Uuid) {
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'cache_ttl_secs', '0')",
+        )
+        .bind(repo_id)
+        .execute(pool)
+        .await
+        .expect("cache_ttl_secs override");
+    }
+
+    async fn get(app: axum::Router, uri: String) -> (StatusCode, Bytes) {
+        tdh::send(app, tdh::get(uri)).await
+    }
+
+    /// The status and, unless the response was cut short, the whole body.
+    async fn get_whole(app: axum::Router, uri: String) -> (StatusCode, Option<Bytes>) {
+        use tower::ServiceExt as _;
+        let resp = app.oneshot(tdh::get(uri)).await.expect("oneshot");
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024)
+            .await
+            .ok();
+        (status, body)
+    }
+
+    /// Whether `uri` answered 200 with exactly `bytes`, whole.
+    async fn serves_whole(app: axum::Router, uri: String, bytes: &[u8]) -> bool {
+        let (status, body) = get_whole(app, uri).await;
+        status == StatusCode::OK && body.as_deref() == Some(bytes)
+    }
+
+    /// A Virtual over one Remote member on `upstream`, revalidating its
+    /// metadata every request. Returns the fixture, the member id and its
+    /// storage dir, and a router factory.
+    async fn virtual_over(
+        upstream: &str,
+    ) -> Option<(
+        tdh::Fixture,
+        Uuid,
+        std::path::PathBuf,
+        tempfile::TempDir,
+        crate::api::SharedState,
+        crate::api::middleware::auth::AuthExtension,
+    )> {
+        let vf = tdh::Fixture::setup("virtual", "composer").await?;
+        let (member_id, _member_key, member_dir) =
+            tdh::create_repo(&vf.pool, "remote", "composer").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream)
+            .bind(member_id)
+            .execute(&vf.pool)
+            .await
+            .expect("set member upstream");
+        always_revalidate(&vf.pool, member_id).await;
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 0)",
+        )
+        .bind(vf.repo_id)
+        .bind(member_id)
+        .execute(&vf.pool)
+        .await
+        .expect("add virtual member");
+        tdh::grant_repo_access(&vf.pool, member_id, vf.user_id).await;
+        let cache = tempfile::tempdir().expect("proxy cache dir");
+        let state = tdh::build_state_with_proxy(
+            vf.pool.clone(),
+            cache.path().to_str().unwrap(),
+            tdh::build_proxy_service_with_fs(vf.pool.clone(), cache.path().to_str().unwrap()),
+        );
+        let auth = tdh::make_auth(vf.user_id, &vf.username);
+        Some((vf, member_id, member_dir, cache, state, auth))
+    }
+
+    fn served_shasum(body: &[u8]) -> String {
+        let doc: serde_json::Value = serde_json::from_slice(body).expect("metadata is JSON");
+        doc["packages"][NAME][0]["dist"]["shasum"]
+            .as_str()
+            .unwrap_or("<absent>")
+            .to_string()
+    }
+
+    fn dist_uri(key: &str) -> String {
+        format!("/{key}/dist/{NAME}/1.0.0/{REFERENCE}.zip")
+    }
+
+    /// The October gateway names each archive with a query string: the
+    /// archive is fetched from the dist URL as published, query included.
+    #[tokio::test]
+    async fn remote_dist_keeps_the_upstream_query_6767() {
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let archive = b"PK\x03\x04 the archive the token names".to_vec();
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(doc(
+                &format!("{}/dl/widget.zip?token=abc", server.uri()),
+                &sha1_hex(&archive),
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/widget.zip"))
+            .and(query_param("token", "abc"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/widget.zip"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_bytes(b"PK\x03\x04 no token".to_vec()),
+            )
+            .with_priority(2)
+            .mount(&server)
+            .await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+
+        let (status, body) = get(
+            tdh::router_anon(super::router(), state),
+            dist_uri(&fx.repo_key),
+        )
+        .await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            &body[..],
+            &archive[..],
+            "the dist URL's query must reach the upstream"
+        );
+    }
+
+    /// A signed or gateway dist URL can carry an unencoded `/` in its query.
+    /// A Remote fetches it absolute, as the Virtual walk does, so the relative
+    /// path check that refuses a `/` after `?` never sees it.
+    #[tokio::test]
+    async fn remote_dist_query_with_a_slash_is_fetched_6767() {
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let archive = b"PK\x03\x04 the archive the gateway names".to_vec();
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(doc(
+                &format!("{}/dl?file=builds/widget.zip&sig=abc", server.uri()),
+                &sha1_hex(&archive),
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl"))
+            .and(query_param("file", "builds/widget.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
+            .mount(&server)
+            .await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+
+        let (status, body) = get(
+            tdh::router_anon(super::router(), state),
+            dist_uri(&fx.repo_key),
+        )
+        .await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(&body[..], &archive[..]);
+    }
+
+    /// The upstream publishes a new archive (new URL, new `shasum`) with every
+    /// document. What the client downloads must match what the metadata it
+    /// was served says, and a later lockfile install gets the archive the
+    /// first install got.
+    #[tokio::test]
+    async fn remote_dist_matches_served_metadata_and_is_pinned_6767() {
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let archives: Vec<Vec<u8>> = (1..=3)
+            .map(|n| format!("PK\x03\x04 build {n}").into_bytes())
+            .collect();
+        let phase = Arc::new(AtomicUsize::new(0));
+        let docs = archives
+            .iter()
+            .enumerate()
+            .map(|(n, a)| {
+                doc(
+                    &format!("{}/dl/widget-{n}.zip?t={n}", server.uri()),
+                    &sha1_hex(a),
+                )
+                .into_bytes()
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(Phased {
+                phase: phase.clone(),
+                bodies: Arc::new(docs),
+            })
+            .mount(&server)
+            .await;
+        for (n, archive) in archives.iter().enumerate() {
+            Mock::given(method("GET"))
+                .and(path(format!("/dl/widget-{n}.zip")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
+                .mount(&server)
+                .await;
+        }
+        always_revalidate(&fx.pool, fx.repo_id).await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+        let app = || tdh::router_anon(super::router(), state.clone());
+
+        let (meta_status, meta) = get(app(), format!("/{}/p2/{NAME}.json", fx.repo_key)).await;
+        phase.store(1, Ordering::SeqCst);
+        let (first_status, first) = get(app(), dist_uri(&fx.repo_key)).await;
+        phase.store(2, Ordering::SeqCst);
+        let (replay_status, replay) = get(app(), dist_uri(&fx.repo_key)).await;
+        fx.teardown().await;
+
+        assert_eq!(meta_status, StatusCode::OK);
+        assert_eq!(first_status, StatusCode::OK);
+        let shasum = served_shasum(&meta);
+        assert!(
+            shasum.is_empty() || shasum == sha1_hex(&first),
+            "served shasum {shasum} does not describe the served archive"
+        );
+        assert_eq!(replay_status, StatusCode::OK);
+        assert_eq!(
+            replay, first,
+            "a lockfile install after the upstream rebuilt the archive must get the pinned bytes"
+        );
+    }
+
+    /// An archive that does not match the `shasum` its own document publishes
+    /// is refused with 502 and not cached.
+    #[tokio::test]
+    async fn remote_dist_sha1_mismatch_is_502_and_not_cached_6767() {
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let bad = b"PK\x03\x04 not what the shasum says".to_vec();
+        let good = b"PK\x03\x04 the published archive".to_vec();
+        let phase = Arc::new(AtomicUsize::new(0));
+        let url = format!("{}/dl/widget.zip", server.uri());
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(doc(&url, &sha1_hex(&good))))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/widget.zip"))
+            .respond_with(Phased {
+                phase: phase.clone(),
+                bodies: Arc::new(vec![bad.clone(), good.clone()]),
+            })
+            .mount(&server)
+            .await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+        let app = || tdh::router_anon(super::router(), state.clone());
+
+        let (refused, _) = get(app(), dist_uri(&fx.repo_key)).await;
+        phase.store(1, Ordering::SeqCst);
+        let (after, body) = get(app(), dist_uri(&fx.repo_key)).await;
+        fx.teardown().await;
+
+        assert_eq!(refused, StatusCode::BAD_GATEWAY);
+        assert_eq!(after, StatusCode::OK);
+        assert_eq!(
+            &body[..],
+            &good[..],
+            "the refused archive must not have been cached"
+        );
+    }
+
+    /// Scan-on-proxy fills through the buffered gate: a mismatch is refused
+    /// there too, before anything is scanned or cached.
+    #[tokio::test]
+    async fn scanned_remote_dist_sha1_mismatch_is_502_6767() {
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let bad = b"PK\x03\x04 not what the shasum says".to_vec();
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(doc(
+                &format!("{}/dl/widget.zip", server.uri()),
+                &sha1_hex(b"something else"),
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/widget.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bad))
+            .mount(&server)
+            .await;
+        tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_open").await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+
+        let (status, _) = get(
+            tdh::router_anon(super::router(), state),
+            dist_uri(&fx.repo_key),
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    /// The same flows through a Virtual over the Remote: the virtual's
+    /// metadata serves no upstream `shasum`, the archive is pinned, and a
+    /// member whose archive does not match is passed over, nothing cached.
+    #[tokio::test]
+    async fn virtual_dist_matches_served_metadata_and_refuses_mismatch_6767() {
+        let Some(vf) = tdh::Fixture::setup("virtual", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let archives: Vec<Vec<u8>> = (1..=3)
+            .map(|n| format!("PK\x03\x04 build {n}").into_bytes())
+            .collect();
+        let phase = Arc::new(AtomicUsize::new(0));
+        let mut docs: Vec<Vec<u8>> = archives
+            .iter()
+            .enumerate()
+            .map(|(n, a)| {
+                doc(
+                    &format!("{}/dl/widget-{n}.zip?t={n}", server.uri()),
+                    &sha1_hex(a),
+                )
+                .into_bytes()
+            })
+            .collect();
+        // Phase 3: another version whose archive does not match its shasum.
+        docs.push(
+            serde_json::json!({ "packages": { NAME: [{
+                "name": NAME, "version": "2.0.0",
+                "dist": {
+                    "type": "zip",
+                    "url": format!("{}/dl/widget-bad.zip", server.uri()),
+                    "reference": REFERENCE,
+                    "shasum": sha1_hex(b"something else"),
+                },
+            }]}})
+            .to_string()
+            .into_bytes(),
+        );
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(Phased {
+                phase: phase.clone(),
+                bodies: Arc::new(docs),
+            })
+            .mount(&server)
+            .await;
+        for (n, archive) in archives.iter().enumerate() {
+            Mock::given(method("GET"))
+                .and(path(format!("/dl/widget-{n}.zip")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/dl/widget-bad.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK\x03\x04 bad".to_vec()))
+            .mount(&server)
+            .await;
+
+        let (member_id, _member_key, member_dir) =
+            tdh::create_repo(&vf.pool, "remote", "composer").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(server.uri())
+            .bind(member_id)
+            .execute(&vf.pool)
+            .await
+            .expect("set member upstream");
+        always_revalidate(&vf.pool, member_id).await;
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 0)",
+        )
+        .bind(vf.repo_id)
+        .bind(member_id)
+        .execute(&vf.pool)
+        .await
+        .expect("add virtual member");
+        tdh::grant_repo_access(&vf.pool, member_id, vf.user_id).await;
+        let cache = tempfile::tempdir().expect("proxy cache dir");
+        let state = tdh::build_state_with_proxy(
+            vf.pool.clone(),
+            cache.path().to_str().unwrap(),
+            tdh::build_proxy_service_with_fs(vf.pool.clone(), cache.path().to_str().unwrap()),
+        );
+        let auth = tdh::make_auth(vf.user_id, &vf.username);
+        let app = || tdh::router_with_auth(super::router(), state.clone(), auth.clone());
+        let bad_uri = format!("/{}/dist/{NAME}/2.0.0/{REFERENCE}.zip", vf.repo_key);
+
+        let (meta_status, meta) = get(app(), format!("/{}/p2/{NAME}.json", vf.repo_key)).await;
+        phase.store(1, Ordering::SeqCst);
+        let (first_status, first) = get(app(), dist_uri(&vf.repo_key)).await;
+        phase.store(2, Ordering::SeqCst);
+        let (replay_status, replay) = get(app(), dist_uri(&vf.repo_key)).await;
+        phase.store(3, Ordering::SeqCst);
+        let bad = b"PK\x03\x04 bad".as_slice();
+        let bad_served = serves_whole(app(), bad_uri.clone(), bad).await;
+        let bad_again = serves_whole(app(), bad_uri, bad).await;
+
+        tdh::cleanup_member_repo(&vf.pool, member_id, &member_dir).await;
+        vf.teardown().await;
+
+        assert_eq!(meta_status, StatusCode::OK);
+        let shasum = served_shasum(&meta);
+        assert!(
+            shasum.is_empty() || shasum == sha1_hex(&first),
+            "the virtual served shasum {shasum}, which does not describe the archive it serves"
+        );
+        assert_eq!(first_status, StatusCode::OK);
+        assert_eq!(replay_status, StatusCode::OK);
+        assert_eq!(replay, first, "the virtual must serve the pinned archive");
+        assert!(
+            !bad_served,
+            "a mismatched member archive must not be served whole"
+        );
+        assert!(!bad_again, "a mismatched member archive must not be cached");
+    }
+
+    /// B1: a member whose metadata does not name the requested reference is
+    /// a miss in the Virtual walk, never a GET of `<upstream>/dist/...` whose
+    /// answer would be served and cached under the archive's key.
+    #[tokio::test]
+    async fn virtual_member_without_the_reference_is_a_miss_6767() {
+        const OTHER: &str = "fedcba9876543210fedcba9876543210fedcba98";
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let Some((vf, member_id, member_dir, _cache, state, auth)) =
+            virtual_over(&server.uri()).await
+        else {
+            return;
+        };
+        let synthesized = format!("/dist/{NAME}/1.0.0/{OTHER}.zip");
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(doc(&format!("{}/dl/widget.zip", server.uri()), "")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(synthesized.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK\x03\x04 not it".to_vec()))
+            .mount(&server)
+            .await;
+        // The dist URL the metadata names for 1.0.0 under its own reference.
+        Mock::given(method("GET"))
+            .and(path("/dl/widget.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK\x03\x04 1.0.0".to_vec()))
+            .mount(&server)
+            .await;
+        let app = || tdh::router_with_auth(super::router(), state.clone(), auth.clone());
+        let uri = format!("/{}/dist/{NAME}/1.0.0/{OTHER}.zip", vf.repo_key);
+
+        let (first, _) = get_whole(app(), uri.clone()).await;
+        let (second, _) = get_whole(app(), uri).await;
+        let asked = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == synthesized)
+            .count();
+        tdh::cleanup_member_repo(&vf.pool, member_id, &member_dir).await;
+        vf.teardown().await;
+
+        assert_ne!(
+            first,
+            StatusCode::OK,
+            "no archive for a reference the metadata does not name"
+        );
+        assert_ne!(second, StatusCode::OK);
+        assert_eq!(asked, 0, "no synthesized dist path may be fetched");
+    }
+
+    /// S1: an archive that does not match its sha1 is not an outage of the
+    /// member: after more mismatches than the download breaker allows, the
+    /// member still serves once its upstream is right again.
+    #[tokio::test]
+    async fn virtual_sha1_mismatch_does_not_open_the_member_breaker_6767() {
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let Some((vf, member_id, member_dir, _cache, state, auth)) =
+            virtual_over(&server.uri()).await
+        else {
+            return;
+        };
+        let good = b"PK\x03\x04 the published archive".to_vec();
+        let phase = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(doc(
+                &format!("{}/dl/widget.zip", server.uri()),
+                &sha1_hex(&good),
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/widget.zip"))
+            .respond_with(Phased {
+                phase: phase.clone(),
+                bodies: Arc::new(vec![b"PK\x03\x04 rebuilt badly".to_vec(), good.clone()]),
+            })
+            .mount(&server)
+            .await;
+        let app = || tdh::router_with_auth(super::router(), state.clone(), auth.clone());
+
+        let breaker = crate::services::virtual_member_breaker::DEFAULT_BREAKER_FAILURES as usize;
+        let mut mismatches_served = 0;
+        for _ in 0..=breaker {
+            if serves_whole(app(), dist_uri(&vf.repo_key), b"PK\x03\x04 rebuilt badly").await {
+                mismatches_served += 1;
+            }
+        }
+        phase.store(1, Ordering::SeqCst);
+        let (status, body) = get_whole(app(), dist_uri(&vf.repo_key)).await;
+        tdh::cleanup_member_repo(&vf.pool, member_id, &member_dir).await;
+        vf.teardown().await;
+
+        assert_eq!(mismatches_served, 0, "a mismatch is never served whole");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the member's breaker must stay closed"
+        );
+        assert_eq!(body.as_deref(), Some(good.as_slice()));
+    }
+
+    /// Scan-on-proxy serves the pinned archive after the upstream rebuilt it
+    /// and published another sha1 for the same reference.
+    #[tokio::test]
+    async fn scanned_remote_dist_is_pinned_6767() {
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let archives: Vec<Vec<u8>> = (1..=3)
+            .map(|n| format!("PK\x03\x04 scanned build {n} {}", Uuid::new_v4()).into_bytes())
+            .collect();
+        let phase = Arc::new(AtomicUsize::new(0));
+        let docs = archives
+            .iter()
+            .enumerate()
+            .map(|(n, a)| {
+                doc(&format!("{}/dl/widget-{n}.zip", server.uri()), &sha1_hex(a)).into_bytes()
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(Phased {
+                phase: phase.clone(),
+                bodies: Arc::new(docs),
+            })
+            .mount(&server)
+            .await;
+        for (n, archive) in archives.iter().enumerate() {
+            Mock::given(method("GET"))
+                .and(path(format!("/dl/widget-{n}.zip")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
+                .mount(&server)
+                .await;
+        }
+        always_revalidate(&fx.pool, fx.repo_id).await;
+        tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_open").await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+        let app = || tdh::router_anon(super::router(), state.clone());
+
+        phase.store(1, Ordering::SeqCst);
+        let (first_status, first) = get(app(), dist_uri(&fx.repo_key)).await;
+        phase.store(2, Ordering::SeqCst);
+        let (replay_status, replay) = get(app(), dist_uri(&fx.repo_key)).await;
+        let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(first_status, StatusCode::OK);
+        assert_eq!(&first[..], &archives[1][..]);
+        assert_eq!(replay_status, StatusCode::OK);
+        assert_eq!(
+            replay, first,
+            "the scanned Remote must serve the pinned archive"
+        );
+    }
+
+    /// Remove every cached body under `dir`, leaving the sidecars: the
+    /// moment between the cache probe and the fetch in which an entry goes
+    /// away, made deterministic.
+    fn remove_cached_bodies(dir: &std::path::Path) -> usize {
+        let mut removed = 0;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(at) = stack.pop() {
+            for entry in std::fs::read_dir(&at).into_iter().flatten().flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.file_name().is_some_and(|n| n == "__content__")
+                    && p.to_string_lossy().contains("widget")
+                {
+                    std::fs::remove_file(&p).expect("remove cached body");
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
+    /// Item 1 of the #6767 review: an entry whose sidecar still says it is
+    /// cached but whose body went away is refetched, and that refill must
+    /// match the sha1 of the current document, on the streaming Remote and
+    /// through scan-on-proxy alike.
+    #[tokio::test]
+    async fn refill_of_a_vanished_entry_is_checked_6767() {
+        for scan in [false, true] {
+            let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+                return;
+            };
+            let (server, _guard) = tdh::non_loopback_mock_server().await;
+            let first = format!("PK\x03\x04 first {}", Uuid::new_v4()).into_bytes();
+            let phase = Arc::new(AtomicUsize::new(0));
+            let docs = vec![
+                doc(
+                    &format!("{}/dl/widget.zip", server.uri()),
+                    &sha1_hex(&first),
+                )
+                .into_bytes(),
+                doc(
+                    &format!("{}/dl/widget.zip", server.uri()),
+                    &sha1_hex(b"published"),
+                )
+                .into_bytes(),
+            ];
+            Mock::given(method("GET"))
+                .and(path(format!("/p2/{NAME}.json")))
+                .respond_with(Phased {
+                    phase: phase.clone(),
+                    bodies: Arc::new(docs),
+                })
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/dl/widget.zip"))
+                .respond_with(Phased {
+                    phase: phase.clone(),
+                    bodies: Arc::new(vec![first.clone(), b"PK\x03\x04 not published".to_vec()]),
+                })
+                .mount(&server)
+                .await;
+            always_revalidate(&fx.pool, fx.repo_id).await;
+            if scan {
+                tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_open").await;
+            }
+            let (state, cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+            let app = || tdh::router_anon(super::router(), state.clone());
+
+            let filled = serves_whole(app(), dist_uri(&fx.repo_key), &first).await;
+            // The cache commit lands after the response; wait for it.
+            let mut removed = 0;
+            for _ in 0..50 {
+                removed = remove_cached_bodies(cache.path());
+                if removed > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            phase.store(1, Ordering::SeqCst);
+            let refill_served =
+                serves_whole(app(), dist_uri(&fx.repo_key), b"PK\x03\x04 not published").await;
+            let _ = sqlx::query("DELETE FROM scan_configs WHERE repository_id = $1")
+                .bind(fx.repo_id)
+                .execute(&fx.pool)
+                .await;
+            fx.teardown().await;
+
+            assert!(filled, "scan={scan}: the first fill is served");
+            assert!(
+                removed > 0,
+                "scan={scan}: the pinned body was cached on disk"
+            );
+            assert!(
+                !refill_served,
+                "scan={scan}: an unchecked refill must not be served whole"
+            );
+        }
+    }
+
+    /// A HEAD against an upstream that refuses HEAD falls back to a GET; an
+    /// archive that does not match its sha1 is not committed by it.
+    #[tokio::test]
+    async fn head_fallback_commits_no_mismatch_6767() {
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let good = b"PK\x03\x04 the published archive".to_vec();
+        let phase = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(doc(
+                &format!("{}/dl/widget.zip", server.uri()),
+                &sha1_hex(&good),
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path("/dl/widget.zip"))
+            .respond_with(ResponseTemplate::new(405))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/widget.zip"))
+            .respond_with(Phased {
+                phase: phase.clone(),
+                bodies: Arc::new(vec![b"PK\x03\x04 rebuilt badly".to_vec(), good.clone()]),
+            })
+            .mount(&server)
+            .await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+        let app = || tdh::router_anon(super::router(), state.clone());
+
+        let _ = tdh::send(app(), tdh::head(dist_uri(&fx.repo_key))).await;
+        let fell_back = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|r| r.method.as_str() == "GET" && r.url.path() == "/dl/widget.zip");
+        phase.store(1, Ordering::SeqCst);
+        let (status, body) = get_whole(app(), dist_uri(&fx.repo_key)).await;
+        fx.teardown().await;
+
+        assert!(fell_back, "the HEAD fell back to a GET of the archive");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body.as_deref(),
+            Some(good.as_slice()),
+            "the HEAD committed the mismatch"
+        );
+    }
+
+    /// An archive above the 32 MiB buffer is streamed: a mismatch is cut
+    /// short and not cached, a match is served whole.
+    #[tokio::test]
+    async fn large_remote_dist_mismatch_is_cut_short_6767() {
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let good: Vec<u8> = (0..33 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut bad = good.clone();
+        *bad.last_mut().unwrap() ^= 0xff;
+        let phase = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("GET"))
+            .and(path(format!("/p2/{NAME}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(doc(
+                &format!("{}/dl/widget.zip", server.uri()),
+                &sha1_hex(&good),
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/dl/widget.zip"))
+            .respond_with(Phased {
+                phase: phase.clone(),
+                bodies: Arc::new(vec![bad.clone(), good.clone()]),
+            })
+            .mount(&server)
+            .await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+        let app = || tdh::router_anon(super::router(), state.clone());
+
+        let (bad_status, bad_body) = get_whole(app(), dist_uri(&fx.repo_key)).await;
+        phase.store(1, Ordering::SeqCst);
+        let good_served = serves_whole(app(), dist_uri(&fx.repo_key), &good).await;
+        fx.teardown().await;
+
+        assert!(
+            bad_status != StatusCode::OK || bad_body.is_none(),
+            "a large mismatch must not be served whole"
+        );
+        assert!(
+            good_served,
+            "the mismatch was not cached; the right archive is served whole"
+        );
+    }
+
+    /// An upstream at its host root whose `packages.json` keeps the documents
+    /// under `/composer/p2/%package%.json` (the October gateway): metadata and
+    /// dist resolve through its `metadata-url`.
+    #[tokio::test]
+    async fn remote_follows_metadata_url_at_host_root_6767() {
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let archive = b"PK\x03\x04 gateway archive".to_vec();
+        Mock::given(method("GET"))
+            .and(path("/packages.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                serde_json::json!({ "metadata-url": "/composer/p2/%package%.json" }).to_string(),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/composer/p2/{NAME}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(doc(
+                &format!("{}/composer/dl/widget.zip", server.uri()),
+                &sha1_hex(&archive),
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/composer/dl/widget.zip"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive.clone()))
+            .mount(&server)
+            .await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+        let app = || tdh::router_anon(super::router(), state.clone());
+
+        let (meta_status, _) = get(app(), format!("/{}/p2/{NAME}.json", fx.repo_key)).await;
+        let (dist_status, body) = get(app(), dist_uri(&fx.repo_key)).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            meta_status,
+            StatusCode::OK,
+            "p2 through the upstream's metadata-url"
+        );
+        assert_eq!(
+            dist_status,
+            StatusCode::OK,
+            "dist through the upstream's metadata-url"
+        );
+        assert_eq!(&body[..], &archive[..]);
+    }
+
+    /// A `metadata-url` on another origin is fetched without the Remote's
+    /// upstream credentials, and one the outbound address policy refuses is
+    /// never fetched.
+    #[tokio::test]
+    async fn off_origin_metadata_url_gets_no_credentials_and_is_ssrf_checked_6767() {
+        // `save_upstream_auth` encrypts via `encryption_key()`.
+        if std::env::var("JWT_SECRET").is_err() && std::env::var("SSO_ENCRYPTION_KEY").is_err() {
+            return;
+        }
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        let other = second_server(&server).await;
+        let loopback = MockServer::start().await;
+        let phase = Arc::new(AtomicUsize::new(0));
+        let roots = vec![
+            serde_json::json!({ "metadata-url": format!("{}/p2/%package%.json", other.uri()) })
+                .to_string()
+                .into_bytes(),
+            serde_json::json!({ "metadata-url": format!("{}/p2/%package%.json", loopback.uri()) })
+                .to_string()
+                .into_bytes(),
+        ];
+        Mock::given(method("GET"))
+            .and(path("/packages.json"))
+            .respond_with(Phased {
+                phase: phase.clone(),
+                bodies: Arc::new(roots),
+            })
+            .mount(&server)
+            .await;
+        for upstream in [&other, &loopback] {
+            Mock::given(method("GET"))
+                .and(path(format!("/p2/{NAME}.json")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_string(doc(&format!("{}/dl/widget.zip", upstream.uri()), "")),
+                )
+                .mount(upstream)
+                .await;
+        }
+        always_revalidate(&fx.pool, fx.repo_id).await;
+        let creds = crate::services::upstream_auth::build_credentials_json(
+            &crate::services::upstream_auth::UpstreamAuthType::Basic {
+                username: "licensee".to_string(),
+                password: format!("pw-{}", fx.repo_id),
+            },
+        );
+        crate::services::upstream_auth::save_upstream_auth(&fx.pool, fx.repo_id, "basic", &creds)
+            .await
+            .expect("save upstream auth");
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+        let app = || tdh::router_anon(super::router(), state.clone());
+
+        let (off_origin, _) = get(app(), format!("/{}/p2/{NAME}.json", fx.repo_key)).await;
+        phase.store(1, Ordering::SeqCst);
+        let (refused, _) = get(app(), format!("/{}/p2/acme/other.json", fx.repo_key)).await;
+        fx.teardown().await;
+
+        let authorized = |requests: Vec<Request>| {
+            requests
+                .iter()
+                .filter(|r| r.headers.contains_key("authorization"))
+                .count()
+        };
+        let configured = server.received_requests().await.unwrap_or_default();
+        let elsewhere = other.received_requests().await.unwrap_or_default();
+        assert_eq!(
+            off_origin,
+            StatusCode::OK,
+            "an off-origin metadata-url is followed"
+        );
+        assert!(
+            authorized(configured) > 0,
+            "the configured upstream gets its credentials"
+        );
+        assert!(!elsewhere.is_empty(), "the off-origin document was fetched");
+        assert_eq!(
+            authorized(elsewhere),
+            0,
+            "credentials must not leave the configured origin"
+        );
+        assert_eq!(refused, StatusCode::NOT_FOUND);
+        assert!(
+            loopback
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "a metadata-url the outbound policy refuses must never be fetched"
+        );
+    }
+
+    /// The template is filled once: a requested name that itself contains
+    /// `%package%` is not a package name and is never expanded again.
+    #[tokio::test]
+    async fn metadata_url_is_expanded_once_6767() {
+        let Some(fx) = tdh::Fixture::setup("remote", "composer").await else {
+            return;
+        };
+        let (server, _guard) = tdh::non_loopback_mock_server().await;
+        Mock::given(method("GET"))
+            .and(path("/packages.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                serde_json::json!({ "metadata-url": "/composer/p2/%package%.json" }).to_string(),
+            ))
+            .mount(&server)
+            .await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+
+        let (status, _) = get(
+            tdh::router_anon(super::router(), state),
+            format!("/{}/p2/acme/%25package%25.json", fx.repo_key),
+        )
+        .await;
+        fx.teardown().await;
+
+        let paths: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        assert!(status.is_client_error(), "got {status}");
+        assert!(
+            paths.iter().all(|p| !p.contains("acme/acme")),
+            "the requested name was expanded into the template twice: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn composer_dist_paths_are_immutable_only_when_pinned_by_reference_6767() {
+        use crate::services::cache_classifier::classify;
+        let composer = crate::models::repository::RepositoryFormat::Composer;
+        assert!(classify(
+            &composer,
+            &format!("dist-pinned/{NAME}/1.0.0/{REFERENCE}.zip")
+        )
+        .is_immutable());
+        assert!(
+            !classify(&composer, &format!("dist/{NAME}/1.0.0/{REFERENCE}.zip")).is_immutable(),
+            "an unchecked fill revalidates"
+        );
+        assert!(
+            !classify(&composer, &format!("dist-pinned/{NAME}/1.0.0/1.0.0.zip")).is_immutable()
+        );
+        assert!(!classify(&composer, &format!("p2/{NAME}.json")).is_immutable());
+        assert!(!classify(&composer, "packages.json").is_immutable());
+    }
+
+    #[test]
+    fn dist_reference_charset_6767() {
+        for ok in [REFERENCE, "v4.4.15", "1.0.0+build.1", "dev-main"] {
+            assert!(is_valid_dist_reference(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "..",
+            ".hidden",
+            "a/b",
+            "a%2Fb",
+            "a b",
+            "x?y",
+            &"a".repeat(129),
+        ] {
+            assert!(!is_valid_dist_reference(bad), "{bad}");
+        }
+    }
+}
+
 /// #4105: scan-on-proxy on Composer dist archives, Remote and Virtual,
 /// through the shared archive scenarios, plus the dist identity rule.
 #[cfg(ak_test_shard = "handlers-1")]
@@ -6180,12 +7678,12 @@ mod serve_key_4365_tests {
 
     #[test]
     fn composer_dist_serve_key_table() {
-        for (name, version, reference, shasum, key) in [
-            ("a/b", "1.0.0", "ref", None, "dist/a/b/1.0.0/ref.zip"),
-            ("a/b", "1.0.0", "ref", Some("abc"), "dist/a/b/abc.zip"),
+        for (name, version, reference, pinned, key) in [
+            ("a/b", "1.0.0", "ref", false, "dist/a/b/1.0.0/ref.zip"),
+            ("a/b", "2.0.0", "abc", true, "dist-pinned/a/b/2.0.0/abc.zip"),
         ] {
             let got = composer_dist_serve_key(&composer_dist_cache_path(
-                name, version, reference, shasum,
+                name, version, reference, pinned,
             ));
             assert_eq!(got.cache_key, key);
             assert!(got.scannable);
@@ -6217,6 +7715,8 @@ mod duplicate_entry_tests {
         let kind = || ComposerDist {
             full_name: "acme/demo",
             version: "1.0.0",
+            expected_sha1: None,
+            cached_sha256: None,
         };
         let check = |bytes: &[u8]| {
             archive_identities(kind(), DupFormat::Composer, "acme-demo-1.0.0.zip", bytes)

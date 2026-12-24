@@ -2945,6 +2945,11 @@ async fn resolve_unscanned_crate_members(
     coordinate: &CrateCoordinate<'_>,
 ) -> Result<Response, Response> {
     let (name, version) = (coordinate.name, coordinate.version);
+    // #7320: a Remote member's crate is gated on the `cksum` its own index
+    // records, as on a direct pull of the member.
+    let member_digest = |member: &crate::models::repository::Repository| {
+        cargo_member_digest(state, member, name, version)
+    };
     let download = proxy_helpers::resolve_virtual_download_or_redirect(
         state,
         members,
@@ -2952,6 +2957,7 @@ async fn resolve_unscanned_crate_members(
         proxy,
         coordinate.cache_path,
         member_fetch_urls,
+        Some(&member_digest),
         coordinate.ctx,
         |member_id, location| async move {
             proxy_helpers::local_fetch_by_name_version(
@@ -2967,6 +2973,33 @@ async fn resolve_unscanned_crate_members(
             virtual_crate_response(coordinate.filename, result)
         }
     })
+}
+
+/// The `cksum` a Virtual's Remote `member` records for `{name}/{version}` in
+/// its own sparse index (#7320), the gate [`resolve_index_cksum`] gives a
+/// direct pull of that member. Read from the index base (the member's
+/// `index_upstream_url` override, else its upstream), never from the `dl`
+/// host that serves the bytes. Deferred, so a cache hit never reads it.
+fn cargo_member_digest(
+    state: &SharedState,
+    member: &crate::models::repository::Repository,
+    name: &str,
+    version: &str,
+) -> Option<crate::services::proxy_service::ExpectedCommitDigest> {
+    let upstream_url = member.upstream_url.clone()?;
+    let state = std::sync::Arc::clone(state);
+    let (member_id, member_key) = (member.id, member.key.clone());
+    let (name, version) = (name.to_string(), version.to_string());
+    Some(proxy_helpers::deferred_member_digest(
+        crate::services::proxy_service::CommitDigestAlgorithm::Sha256,
+        async move {
+            let overrides = fetch_index_upstream_overrides(&state.db, &[member_id]).await;
+            let index_base = resolve_remote_index_base_url(&overrides, member_id, &upstream_url);
+            index_cksum_at(&state, member_id, &member_key, &index_base, &name, &version)
+                .await
+                .map(crate::services::proxy_service::CacheCommitDigest::Sha256Hex)
+        },
+    ))
 }
 
 /// The Virtual download walk with scan-on-proxy (#4101).
@@ -9694,6 +9727,114 @@ mod age_gate_tests {
         assert_eq!(&served[..], &dl_body[..]);
 
         rig.teardown().await;
+    }
+
+    /// #7320: a Remote member on a split-host registry is gated on the
+    /// `cksum` its own INDEX host records, while the bytes come from its `dl`
+    /// host. A body failing it is served but not cached, so after the
+    /// download host is repaired the Virtual serves the good crate with no
+    /// invalidation.
+    #[tokio::test]
+    async fn test_virtual_download_gates_member_crate_on_its_index_cksum_7320() {
+        let (name, version) = ("vmd-split-host", "1.0.0");
+        let good = b"the published crate bytes".repeat(4);
+        let corrupt = b"a download host's broken copy".repeat(4);
+        let Some(mut rig) = VirtualRig::new(false).await else {
+            return;
+        };
+        let member = rig.add_remote(1, false, true).await;
+        let (dl_server, _ssrf_guard) = tdh::non_loopback_mock_server().await;
+        Mock::given(wm_method("GET"))
+            .and(wm_path("/config.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "dl": format!("{}/crates/{{crate}}/{{version}}/download", dl_server.uri()),
+                "api": rig.remotes[member].server.uri(),
+            })))
+            .mount(&rig.remotes[member].server)
+            .await;
+        rig.mount_index(
+            member,
+            name,
+            ResponseTemplate::new(200).set_body_string(index_line(
+                name,
+                version,
+                &hex::encode(Sha256::digest(&good)),
+                None,
+            )),
+        )
+        .await;
+        for (body, times) in [(&corrupt, 1), (&good, 1)] {
+            Mock::given(wm_method("GET"))
+                .and(wm_path(format!("/crates/{name}/{version}/download")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+                .up_to_n_times(times)
+                .expect(1)
+                .mount(&dl_server)
+                .await;
+        }
+
+        let (first, first_body, _) = rig.get(rig.download_uri(name, version)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let (second, second_body, _) = rig.get(rig.download_uri(name, version)).await;
+        rig.teardown().await;
+
+        assert_eq!(first, StatusCode::OK);
+        assert_eq!(
+            &first_body[..],
+            &corrupt[..],
+            "served as a direct pull serves it"
+        );
+        assert_eq!(second, StatusCode::OK);
+        assert_eq!(
+            &second_body[..],
+            &good[..],
+            "the corrupt crate must not be kept in the member's cache"
+        );
+    }
+
+    /// #7320, single-host registry: the crate comes from the member's own
+    /// upstream and is gated on the `cksum` its index records.
+    #[tokio::test]
+    async fn test_virtual_download_gates_member_crate_on_its_cksum_same_host_7320() {
+        let (name, version) = ("vmd-one-host", "1.0.0");
+        let good = b"the published crate bytes".repeat(4);
+        let corrupt = b"an upstream's broken copy".repeat(4);
+        let Some(mut rig) = VirtualRig::new(false).await else {
+            return;
+        };
+        let member = rig.add_remote(1, false, true).await;
+        rig.mount_index(
+            member,
+            name,
+            ResponseTemplate::new(200).set_body_string(index_line(
+                name,
+                version,
+                &hex::encode(Sha256::digest(&good)),
+                None,
+            )),
+        )
+        .await;
+        for (body, times) in [(&corrupt, 1), (&good, 1)] {
+            Mock::given(wm_method("GET"))
+                .and(wm_path(format!("/api/v1/crates/{name}/{version}/download")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+                .up_to_n_times(times)
+                .expect(1)
+                .mount(&rig.remotes[member].server)
+                .await;
+        }
+
+        let (first, first_body, _) = rig.get(rig.download_uri(name, version)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let (second, second_body, _) = rig.get(rig.download_uri(name, version)).await;
+        rig.teardown().await;
+
+        assert_eq!((first, &first_body[..]), (StatusCode::OK, &corrupt[..]));
+        assert_eq!(
+            (second, &second_body[..]),
+            (StatusCode::OK, &good[..]),
+            "the corrupt crate must not be kept in the member's cache"
+        );
     }
 
     /// #4339: crates.io serves a `.crate` only under the crate's CANONICAL

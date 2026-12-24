@@ -1,0 +1,11 @@
+---
+section: Fixed
+issues: [#6767]
+risk: behavior-change
+migration: none
+affects: [composer, remote, virtual]
+action_required: true
+---
+- **`composer install` through a Composer Remote no longer fails checksum verification when the upstream builds archives on request** (#6767). The remote served the upstream's `dist.shasum`, but downloaded the archive later from a newer metadata document and without the dist URL's query string, so an upstream that builds a new zip per document (the October CMS gateway) handed out bytes the served checksum did not describe. Remote and Virtual metadata now serve `dist.shasum` empty, as hosted Composer repositories always have (#2361), and the dist URL is fetched with its query string. When the upstream publishes a sha1, Artifact Keeper checks it when it fills the cache: an archive that does not match the document it was read from is never cached or handed out whole (a Remote answers `502`; an archive above 32 MiB, one arriving while the verification budget `AK_PROXY_DIST_VERIFY_BUDGET_BYTES`, 128 MiB by default, is in use, and one through a Virtual are streamed and cut short). A checked archive with a git reference is kept for good, so a lockfile install gets the bytes the first install got. An archive the upstream published no sha1 or no git reference for revalidates as before. Two installs racing the first fetch of an archive that the upstream rebuilds on every request can see one `502`, never wrong bytes, and a retry is served from the cache. A Virtual fetches a Remote member's dist only from the URL that member's own metadata names. A Remote whose upstream keeps its metadata elsewhere (`metadata-url` in its `packages.json`, e.g. `/composer/p2/%package%.json` at the host root) now follows it after a 404 at `<upstream>/p2/`, sending the upstream credentials only to the configured origin and refusing addresses the outbound policy blocks.
+
+  Upgrade note: a `composer.lock` written through a Remote before this release holds the upstream `shasum` and can fail verification once more. Run `composer update --lock` once to rewrite it. A checked archive is cached under a new key, so it is fetched once more after the upgrade, and a cache TTL set on the repository no longer applies to it (purge the cache to refresh one)

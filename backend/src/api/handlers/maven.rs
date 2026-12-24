@@ -1342,6 +1342,29 @@ async fn resolve_maven_sha1_sidecar(
     parse_maven_sha1_sidecar(&content)
 }
 
+/// The `.sha1` sidecar a Virtual's Remote `member` publishes for `path`
+/// (#7320), the gate [`maven_remote_stream`] gives a direct pull of that
+/// member: release package files only, never a `-SNAPSHOT`. Deferred, so a
+/// cache hit never reads it and a miss reads it alongside the body.
+fn maven_member_digest(
+    proxy: Option<&Arc<crate::services::proxy_service::ProxyService>>,
+    member: &crate::models::repository::Repository,
+    path: &str,
+) -> Option<crate::services::proxy_service::ExpectedCommitDigest> {
+    if !maven_sha1_sidecar_gate_applies(path) {
+        return None;
+    }
+    let proxy = Arc::clone(proxy?);
+    let upstream_url = member.upstream_url.clone()?;
+    let (member_id, member_key, path) = (member.id, member.key.clone(), path.to_string());
+    Some(proxy_helpers::deferred_member_digest(
+        crate::services::proxy_service::CommitDigestAlgorithm::Sha1,
+        async move {
+            resolve_maven_sha1_sidecar(&proxy, member_id, &member_key, &upstream_url, &path).await
+        },
+    ))
+}
+
 /// Stream one proxied Maven file from a Remote repository's upstream through
 /// the proxy cache (the unscanned serve; the caller records the download).
 ///
@@ -4900,6 +4923,13 @@ async fn serve_artifact(
                     }
                 };
 
+                // #7320: a Remote member's release file is gated on its own
+                // `.sha1` sidecar, as on a direct pull of the member.
+                let member_digest = |member: &crate::models::repository::Repository| {
+                    maven_member_digest(state.proxy_service.as_ref(), member, path)
+                };
+                let member_digest: proxy_helpers::MemberDigestSource<'_> = &member_digest;
+
                 // #4100: a scanning Remote member serves its package archive
                 // through the scan gate (stricter-of-two policy, see
                 // `walk_virtual_members_with_scan`); runs of non-scanning
@@ -4923,6 +4953,7 @@ async fn serve_artifact(
                             fallback,
                             proxy_for_virtual,
                             path,
+                            Some(member_digest),
                             Some(ctx),
                             local_fetch,
                         )
@@ -4983,6 +5014,7 @@ async fn serve_artifact(
                     fallback,
                     proxy_for_virtual,
                     path,
+                    Some(member_digest),
                     Some(ctx),
                     local_fetch,
                 )
@@ -20666,5 +20698,150 @@ mod maven_delete_cache_broadcast_6606_tests {
         let (gas, virtual_ids) = published.expect("no invalidation reached the other replicas");
         assert_eq!(gas, [(group.to_string(), artifact)]);
         assert_eq!(virtual_ids, Some(vec![virtual_id]));
+    }
+}
+
+/// #7320: a Virtual's Remote member file is gated on that member's own
+/// `.sha1` sidecar, as a direct pull of the member is.
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod virtual_member_digest_7320 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const GOOD: &[u8] = b"PK the published jar";
+    const CORRUPT: &[u8] = b"PK a mirror's broken copy";
+
+    struct Rig {
+        pool: PgPool,
+        state: SharedState,
+        _cache: tempfile::TempDir,
+        server: MockServer,
+        member: (Uuid, String, std::path::PathBuf),
+        virtual_repo: (Uuid, String, std::path::PathBuf),
+    }
+
+    impl Rig {
+        async fn new() -> Option<Self> {
+            let pool = tdh::try_pool().await?;
+            let server = MockServer::start().await;
+            let member = tdh::create_repo(&pool, "remote", "maven").await;
+            sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+                .bind(server.uri())
+                .bind(member.0)
+                .execute(&pool)
+                .await
+                .expect("point the member at its upstream");
+            let virtual_repo = tdh::create_repo(&pool, "virtual", "maven").await;
+            tdh::link_virtual_member(&pool, virtual_repo.0, member.0, 1).await;
+            tdh::publish_repo(&pool, member.0).await;
+            tdh::publish_repo(&pool, virtual_repo.0).await;
+            let cache = tempfile::tempdir().expect("tempdir");
+            let root = cache.path().to_str().unwrap().to_string();
+            let proxy = tdh::build_proxy_service_with_fs(pool.clone(), &root);
+            let state = tdh::build_state_with_proxy(pool.clone(), &root, proxy);
+            Some(Self {
+                pool,
+                state,
+                _cache: cache,
+                server,
+                member,
+                virtual_repo,
+            })
+        }
+
+        /// The member publishes `.sha1` of [`GOOD`] for `path` and answers
+        /// `path` with [`CORRUPT`] once, then [`GOOD`].
+        async fn mount(&self, path: &str) {
+            let sha1 = hex::encode(sha1::Sha1::digest(GOOD));
+            Mock::given(method("GET"))
+                .and(wm_path(format!("/{path}.sha1")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(sha1))
+                .mount(&self.server)
+                .await;
+            for (body, times) in [(CORRUPT, 1), (GOOD, 1)] {
+                Mock::given(method("GET"))
+                    .and(wm_path(format!("/{path}")))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+                    .up_to_n_times(times)
+                    .mount(&self.server)
+                    .await;
+            }
+        }
+
+        async fn pull(&self, path: &str) -> (StatusCode, Bytes) {
+            let result = download(
+                axum::extract::State(self.state.clone()),
+                axum::Extension(tdh::admin_auth_ext()),
+                axum::extract::Path((self.virtual_repo.1.clone(), path.to_string())),
+                HeaderMap::new(),
+                Default::default(),
+            )
+            .await;
+            let (status, body, _) = tdh::collect_response(result.unwrap_or_else(|r| r)).await;
+            // The fill's tee writer commits after the body is drained.
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            (status, body)
+        }
+
+        async fn cached(&self, path: &str) -> Option<Bytes> {
+            self.state
+                .proxy_service
+                .as_ref()
+                .expect("proxy")
+                .get_cached_artifact_by_path(&self.member.1, path)
+                .await
+                .expect("cache read")
+                .map(|hit| hit.content)
+        }
+
+        async fn teardown(self) {
+            for (id, _key, dir) in [&self.member, &self.virtual_repo] {
+                tdh::cleanup_member_repo(&self.pool, *id, dir).await;
+            }
+        }
+    }
+
+    /// The issue's reproduction for Maven: a release jar that fails its
+    /// member's `.sha1` is not kept, so after the upstream is repaired the
+    /// Virtual serves the repaired jar with no invalidation.
+    #[tokio::test]
+    async fn virtual_release_failing_member_sha1_is_not_cached_7320_db() {
+        let path = "org/example/vmd/1.0/vmd-1.0.jar";
+        let Some(rig) = Rig::new().await else {
+            return;
+        };
+        rig.mount(path).await;
+
+        let first = rig.pull(path).await;
+        let after_first = rig.cached(path).await;
+        let second = rig.pull(path).await;
+        rig.teardown().await;
+
+        assert_eq!(first, (StatusCode::OK, Bytes::from_static(CORRUPT)));
+        assert_eq!(after_first, None, "the corrupt jar is not cached");
+        assert_eq!(second, (StatusCode::OK, Bytes::from_static(GOOD)));
+    }
+
+    /// A `-SNAPSHOT` is mutable, so its `.sha1` gates nothing, on the Virtual
+    /// as on a direct pull: the body is cached as before.
+    #[tokio::test]
+    async fn virtual_snapshot_is_not_gated_on_its_sidecar_7320_db() {
+        let path = "org/example/vmd/1.1-SNAPSHOT/vmd-1.1-SNAPSHOT.jar";
+        let Some(rig) = Rig::new().await else {
+            return;
+        };
+        rig.mount(path).await;
+
+        let first = rig.pull(path).await;
+        let cached = rig.cached(path).await;
+        rig.teardown().await;
+
+        assert_eq!(first, (StatusCode::OK, Bytes::from_static(CORRUPT)));
+        assert_eq!(cached.as_deref(), Some(CORRUPT));
     }
 }
