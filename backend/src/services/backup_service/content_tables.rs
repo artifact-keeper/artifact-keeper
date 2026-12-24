@@ -1,7 +1,7 @@
 //! The server state a backup captures beyond the core tables (#5654):
 //! Docker/OCI image rows (blobs, manifests, tags and the manifest index),
-//! groups and their members with the role assignments and permissions that
-//! grant access, webhooks and their signing keys, admin and
+//! groups and their members with the role assignments, global role grants
+//! and permissions that grant access, webhooks and their signing keys, admin and
 //! per-repository settings with the SSO/LDAP provider configuration, and
 //! security scan data.
 //!
@@ -80,6 +80,9 @@ pub(super) const CONTENT_TABLES: &[ContentTable] = &[
     // restored repository needs them back to be reachable as before.
     table("groups", Scope::Global),
     table("user_group_members", Scope::Global),
+    // Instance-wide roles (the security reviewer) held by a user or a group
+    table("user_global_roles", Scope::Global),
+    table("group_global_roles", Scope::Global),
     table("role_assignments", Scope::RepositoryOrGlobal),
     table("permissions", Scope::Global),
     table("api_token_repositories", Scope::RepositoryColumn("repo_id")),
@@ -306,6 +309,10 @@ mod tests {
         assert_eq!(unique.len(), names.len(), "a content table is listed twice");
         let at = |n: &str| names.iter().position(|t| *t == n).unwrap();
         assert!(at("groups") < at("user_group_members"));
+        assert!(at("groups") < at("group_global_roles"));
+        assert!(at("user_group_members") < at("user_global_roles"));
+        assert!(is_content_table("user_global_roles"));
+        assert!(is_content_table("group_global_roles"));
         assert!(at("webhook_signing_keys") < at("webhooks"));
         assert!(at("scan_results") < at("scan_findings"));
         assert!(at("scan_results") < at("scan_packages"));
