@@ -346,6 +346,17 @@ names the same commit.
    Publish already built for the commit, pinned by digest. Nothing is
    rebuilt and nothing gets a name.
 
+   Beside all that it starts the five release binaries (#6174): its
+   `start-binaries` job dispatches `release-binaries.yml` on the commit's
+   branch, and `release.yml` picks the result up after the tag instead of
+   compiling for up to 92 min (longer when no macOS runner is free, as on
+   v1.13.4). The certification does not wait for that build or depend on it.
+   Whatever is missing at the tag is compiled there. That is also what happens
+   when the branch has moved past the commit (a dispatch builds a branch's
+   tip) or the line does not carry `release-binaries.yml` yet; the job then
+   warns. To start or retry the build by hand while the commit is the tip:
+   `gh workflow run release-binaries.yml --ref <branch>`.
+
    On green it records a **certification**: a signed attestation
    (`actions/attest`, Sigstore via GitHub OIDC) on each image's digest whose
    predicate names the commit, the version, the run and every digest.
@@ -515,7 +526,8 @@ names the same commit.
    and the certification for the commit, resolves `:X.Y.Z` and asserts it is
    the certified digest, **skips the gate** (it already passed on these exact
    bytes; running it again after the tag exists is the failure mode the
-   candidate removes), builds and signs the binaries, verifies the images on
+   candidate removes), takes the binaries `release-binaries.yml` built for the
+   commit and compiles the missing ones, signs them, verifies the images on
    both registries plus the CHANGELOG entry, creates the GitHub Release, and
    then `promote-floating-tags` dispatches `docker-publish.yml` with
    `promote_version=X.Y.Z -f promote_floating=true`. That run rebuilds
@@ -1021,6 +1033,15 @@ over the API, and the images themselves are pinned by digest. `resolve`'s
 about what the *promote* runs later at the tag, not about this run. A self-test
 (`scripts/ci/test-resolve-certified-ref.sh`) pins all of this structurally, so
 a future checkout of the certified sha fails CI.
+
+The release binaries are built from the commit, so the candidate only
+dispatches them (`start-binaries`). `release-binaries.yml` runs as its own run
+on the commit's branch, with a read-only token, no signing identity and no
+build cache (#6178). `release.yml` accepts its artifacts only from a
+`workflow_dispatch` run of that file, in this repository, whose head sha is
+the tagged commit (`scripts/ci/find-prebuilt-binaries.sh`): the same tree and
+the same workflow copy a build on the tag would have run. The binaries are
+signed and attested by `release.yml`, as before.
 
 **Downstream of the tag is a different story, deliberately.** The promote
 dispatches `release.yml` and `docker-publish.yml` on the tag, which runs the
