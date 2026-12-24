@@ -14723,7 +14723,7 @@ async fn generic_route_remote_decision(
 /// `virtual_member_scan_policies` answers when that configuration cannot be
 /// read. `members` must already be narrowed to the caller, so the answer says
 /// nothing about members the caller cannot see.
-async fn generic_route_virtual_refusal(
+pub(crate) async fn generic_route_virtual_refusal(
     db: &sqlx::PgPool,
     repo: &crate::models::repository::Repository,
     members: &[crate::models::repository::Repository],
