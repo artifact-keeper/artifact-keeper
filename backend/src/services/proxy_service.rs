@@ -10580,6 +10580,17 @@ impl ProxyService {
         repo: &Repository,
         path: &str,
     ) -> Result<(Bytes, Option<String>, String)> {
+        self.fetch_upstream_direct_decoded_capped(repo, path, LARGE_METADATA_MAX_BYTES)
+            .await
+    }
+
+    /// Bound the wire and decoded sizes independently for small mutable indexes.
+    pub(crate) async fn fetch_upstream_direct_decoded_capped(
+        &self,
+        repo: &Repository,
+        path: &str,
+        max: usize,
+    ) -> Result<(Bytes, Option<String>, String)> {
         self.ensure_origin_policy_allows(repo).await?;
         let full_url = self.gated_upstream_url(repo, path).await?;
         let resp = self
@@ -10589,14 +10600,14 @@ impl ProxyService {
                 repo.id,
                 None,
                 Some("gzip"),
-                LARGE_METADATA_MAX_BYTES,
+                max,
                 crate::services::upstream_auth::UpstreamAuthMode::RepoConfigured,
             )
             .await?;
         let content = decode_parsed_upstream_body(
             resp.content,
             resp.content_encoding.as_deref(),
-            LARGE_METADATA_MAX_BYTES as u64,
+            max as u64,
         )?;
         Ok((content, resp.content_type, resp.effective_url))
     }
