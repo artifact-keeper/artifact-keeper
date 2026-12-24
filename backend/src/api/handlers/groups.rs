@@ -180,7 +180,18 @@ pub struct ListGroupsQuery {
     pub search: Option<String>,
     pub page: Option<u32>,
     pub per_page: Option<u32>,
+    /// `name` (default), `member_count` or `created_at` (#5844)
+    pub sort_by: Option<String>,
+    /// `asc` (default) or `desc`
+    pub sort_order: Option<String>,
 }
+
+/// Columns `GET /api/v1/groups` sorts by, the first is the default (#5844)
+const GROUP_SORT_COLUMNS: &[(&str, &str)] = &[
+    ("name", "g.name"),
+    ("member_count", "member_count"),
+    ("created_at", "g.created_at"),
+];
 
 /// Query parameters for the group detail endpoint, controlling member pagination.
 #[derive(Debug, Deserialize, IntoParams)]
@@ -303,6 +314,7 @@ pub struct GroupListResponse {
     params(ListGroupsQuery),
     responses(
         (status = 200, description = "List of groups", body = GroupListResponse),
+        (status = 400, description = "Unknown sort_by or sort_order"),
         (status = 401, description = "Authentication required"),
         (status = 500, description = "Internal server error")
     ),
@@ -318,6 +330,12 @@ pub async fn list_groups(
     let page = query.page.unwrap_or(1).max(1);
     let per_page = query.per_page.unwrap_or(20).min(100);
     let offset = ((page - 1) * per_page) as i64;
+    let order_by = super::list_order_by(
+        GROUP_SORT_COLUMNS,
+        query.sort_by.as_deref(),
+        query.sort_order.as_deref(),
+        "g.id",
+    )?;
 
     // #3557: the free-text term is a literal substring, so `%`/`_`/`\` in it
     // must match themselves; escaped here and matched under `ESCAPE '\'`.
@@ -363,7 +381,7 @@ pub async fn list_groups(
         LEFT JOIN user_group_members ugm ON ugm.group_id = g.id
         WHERE ($1::text IS NULL OR g.name ILIKE $1 ESCAPE '\' OR g.description ILIKE $1 ESCAPE '\'){select_scope}
         GROUP BY g.id
-        ORDER BY g.name
+        {order_by}
         OFFSET $2
         LIMIT $3
         "#
@@ -1970,6 +1988,8 @@ mod tests {
             search: None,
             page: None,
             per_page: None,
+            sort_by: None,
+            sort_order: None,
         };
         let get_q = || GetGroupQuery {
             member_limit: None,
@@ -2177,6 +2197,8 @@ mod tests {
             search: None,
             page: None,
             per_page: None,
+            sort_by: None,
+            sort_order: None,
         };
 
         // Matching IP: the conditioned grant surfaces the group.
@@ -3404,5 +3426,68 @@ mod tests {
                 check("remove_members", cred, outcome, changed);
             }
         }
+    }
+}
+
+/// #5844: the group list sorts in SQL, so a sort covers every page
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod list_sort_tests_5844 {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn page_two_sorted_by_name_desc_is_the_true_second_page_5844() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let tag = Uuid::new_v4().simple().to_string();
+        let names: Vec<String> = (0..5).map(|i| format!("s5844-{tag}-{i}")).collect();
+        for name in &names {
+            sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+                .bind(Uuid::new_v4())
+                .bind(name)
+                .execute(&pool)
+                .await
+                .expect("seed group");
+        }
+        let app = || {
+            tdh::router_with_auth(
+                super::router(),
+                state.clone(),
+                tdh::admin_auth(user_id, &username),
+            )
+        };
+
+        let (status, body) = tdh::send(
+            app(),
+            tdh::get(format!(
+                "/?search=s5844-{tag}&per_page=2&page=2&sort_by=name&sort_order=desc"
+            )),
+        )
+        .await;
+        let (bad, _) = tdh::send(app(), tdh::get("/?sort_by=g.name".to_string())).await;
+        let (bad_order, _) = tdh::send(app(), tdh::get("/?sort_order=sideways".to_string())).await;
+
+        sqlx::query("DELETE FROM groups WHERE name LIKE $1")
+            .bind(format!("s5844-{tag}-%"))
+            .execute(&pool)
+            .await
+            .ok();
+
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let got: Vec<&str> = json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, [names[2].as_str(), names[1].as_str()]);
+        assert_eq!(bad, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_order, StatusCode::BAD_REQUEST);
     }
 }
