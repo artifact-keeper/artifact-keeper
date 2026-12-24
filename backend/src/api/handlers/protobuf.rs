@@ -6951,8 +6951,7 @@ mod tests {
 
             // What the sync worker sends: the stored bytes, their sha256, and
             // the `protobuf` metadata document.
-            let (status, body) = peer
-                .chunked_upload_as(
+            let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload_as(&peer, 
                     tdh::admin_auth(peer.user_id, &peer.username),
                     &label_path,
                     &sent,

@@ -5040,8 +5040,7 @@ mod tests {
             }),
             None => serde_json::json!({}),
         };
-        let (status, resp) = f
-            .chunked_upload_as(auth(), path, payload, extra, replication_metadata.is_some())
+        let (status, resp) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload_as(&f, auth(), path, payload, extra, replication_metadata.is_some())
             .await;
         let key = crate::services::artifact_service::ArtifactService::storage_key_from_checksum(
             &checksum,
@@ -7155,7 +7154,7 @@ mod tests {
             ),
             ("flat/file", serde_json::json!({})),
         ] {
-            let (status, body) = f.chunked_upload(path, b"chunked", fields, false).await;
+            let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, path, b"chunked", fields, false).await;
             assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         }
         let artifacts: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -7194,8 +7193,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let (status, body) = f
-                .chunked_upload_as(
+            let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload_as(&f, 
                     tdh::admin_auth(f.user_id, &f.username),
                     path,
                     b"data",
@@ -7233,7 +7231,7 @@ mod tests {
             ("unknown/v1/file", serde_json::json!({})),
             ("held/v1/file", serde_json::json!({})),
         ] {
-            let (status, body) = f.chunked_upload(path, b"legacy", fields, false).await;
+            let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, path, b"legacy", fields, false).await;
             assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         }
         // Reproduce the pre-fix rows, including one with no surviving session.
@@ -7288,8 +7286,7 @@ mod tests {
         let peer_id = tdh::subscribe_push_peer(&f.pool, f.repo_id, "generic-upload").await;
 
         let client_path = "push/client-4791.bin";
-        let (status, body) = f
-            .chunked_upload(
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, 
                 client_path,
                 b"client-upload-bytes-4791",
                 serde_json::json!({}),
@@ -7304,8 +7301,7 @@ mod tests {
         );
 
         let replicated_path = "push/replicated-4791.bin";
-        let (status, body) = f
-            .chunked_upload(
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, 
                 replicated_path,
                 b"replicated-upload-bytes-4791",
                 serde_json::json!({}),
@@ -8065,8 +8061,7 @@ mod tests {
         };
         tdh::enable_proxy_quarantine(&f.pool, f.repo_id, 60).await;
         let path = "held/thing-1.0.bin";
-        let (status, body) = f
-            .chunked_upload(path, b"bytes to hold", serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, path, b"bytes to hold", serde_json::json!({}), false)
             .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let held: Option<String> = sqlx::query_scalar(
@@ -8139,8 +8134,7 @@ mod tests {
         };
         let peer = tdh::admin_auth(f.user_id, &f.username);
         let path = "servers/com.peer/echo/1.0.0/server.json";
-        let (status, body) = f
-            .chunked_upload_as(
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload_as(&f, 
                 peer,
                 path,
                 &mcp_server_json("com.peer/echo"),
@@ -8237,5 +8231,114 @@ mod tests {
         );
         assert_eq!(artifacts, 0, "the refused commit stored nothing");
         assert_eq!(error.as_deref(), Some(MCP_SESSION_ERROR));
+    }
+}
+
+/// Drives the chunked upload API on a test [`Fixture`]. Lives here, not on
+/// `Fixture`, so that using the shared fixture does not pull in this router.
+#[cfg(test)]
+pub(crate) mod chunked_upload_test_support {
+    use crate::api::handlers::test_db_helpers::*;
+    use crate::api::middleware::auth::AuthExtension;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use axum::Extension;
+    use bytes::Bytes;
+
+    /// Drive the generic chunked upload flow (`/api/v1/uploads`: create a
+    /// session, PATCH `payload` as its one chunk, complete it) for `path` in
+    /// this fixture's repository, as the fixture user. `create_extra` fields
+    /// are merged into the create body (e.g. replication metadata) and
+    /// `replication` sets the replication header on create and complete.
+    /// Returns the completion's status and body; panics if create or the
+    /// chunk fails.
+    pub(crate) async fn chunked_upload(
+        fx: &Fixture,
+        path: &str,
+        payload: &[u8],
+        create_extra: serde_json::Value,
+        replication: bool,
+    ) -> (StatusCode, Bytes) {
+        let auth = make_auth(fx.user_id, &fx.username);
+        chunked_upload_as(fx, auth, path, payload, create_extra, replication)
+            .await
+    }
+
+    /// [`chunked_upload`] as `auth` (e.g. [`admin_auth`] for a trusted
+    /// replication session).
+    pub(crate) async fn chunked_upload_as(
+        fx: &Fixture,
+        auth: AuthExtension,
+        path: &str,
+        payload: &[u8],
+        create_extra: serde_json::Value,
+        replication: bool,
+    ) -> (StatusCode, Bytes) {
+        use sha2::{Digest, Sha256};
+        assert!(
+            !payload.is_empty(),
+            "chunked_upload needs a non-empty payload (one Content-Range chunk)"
+        );
+        let app = || {
+            super::router()
+                .with_state(fx.state.clone())
+                .layer(Extension::<AuthExtension>(auth.clone()))
+        };
+        let mark = |mut req: Request<Body>| {
+            if replication {
+                req.headers_mut().insert(
+                    "x-artifact-keeper-replication",
+                    axum::http::HeaderValue::from_static("true"),
+                );
+            }
+            req
+        };
+        let mut create = serde_json::json!({
+            "repository_key": fx.repo_key,
+            "artifact_path": path,
+            "total_size": payload.len() as i64,
+            "checksum_sha256": hex::encode(Sha256::digest(payload)),
+            "chunk_size": 1024 * 1024_i64,
+        });
+        if let (Some(body), Some(extra)) = (create.as_object_mut(), create_extra.as_object()) {
+            body.extend(extra.clone());
+        }
+        let create = post(
+            "/".to_string(),
+            "application/json",
+            Bytes::from(serde_json::to_vec(&create).unwrap()),
+        );
+        let (status, resp) = send(app(), mark(create)).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&resp)
+        );
+        let session: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+        let session_id = session["session_id"]
+            .as_str()
+            .expect("session_id")
+            .to_string();
+
+        let chunk = Request::builder()
+            .method("PATCH")
+            .uri(format!("/{session_id}"))
+            .header(
+                "content-range",
+                format!("bytes 0-{}/{}", payload.len() - 1, payload.len()),
+            )
+            .header("content-type", "application/octet-stream")
+            .body(Body::from(payload.to_vec()))
+            .unwrap();
+        let (status, resp) = send(app(), chunk).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&resp));
+
+        let complete = Request::builder()
+            .method("PUT")
+            .uri(format!("/{session_id}/complete"))
+            .body(Body::empty())
+            .unwrap();
+        send(app(), mark(complete)).await
     }
 }

@@ -1868,7 +1868,7 @@ mod db_tests {
                 "files": ["usr/", null, format!("usr/share/{pkg}/data")],
             },
         });
-        fx.chunked_upload_as(auth, &format!("any/{file}"), &payload, extra, true)
+        crate::api::handlers::upload::chunked_upload_test_support::chunked_upload_as(&fx, auth, &format!("any/{file}"), &payload, extra, true)
             .await
             .0
     }

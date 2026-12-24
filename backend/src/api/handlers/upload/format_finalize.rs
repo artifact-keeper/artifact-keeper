@@ -1381,8 +1381,7 @@ mod tests {
             ("demo-1.4.2.pom", pom.to_vec()),
         ] {
             let path = format!("{base}/{file}");
-            let (status, body) = f
-                .chunked_upload(&path, &bytes, serde_json::json!({}), false)
+            let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, &path, &bytes, serde_json::json!({}), false)
                 .await;
             assert_eq!(
                 status,
@@ -1434,8 +1433,7 @@ mod tests {
             return;
         };
         let path = "chunked-pkg/2.0.0/chunked-pkg-2.0.0.tgz";
-        let (status, body) = f
-            .chunked_upload(
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, 
                 path,
                 &npm_tgz("chunked-pkg", "2.0.0"),
                 serde_json::json!({}),
@@ -1479,8 +1477,7 @@ mod tests {
             return;
         };
         let path = "chunked-pkg/2.0.0/chunked-pkg-2.0.0.tgz";
-        let (status, body) = f
-            .chunked_upload(
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, 
                 path,
                 &npm_tgz("other-pkg", "2.0.0"),
                 serde_json::json!({}),
@@ -1514,8 +1511,7 @@ mod tests {
         };
         let file = "chunked_dist-0.3.1-py3-none-any.whl";
         let path = format!("chunked-dist/0.3.1/{file}");
-        let (status, body) = f
-            .chunked_upload(
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, 
                 &path,
                 &wheel("chunked_dist", "0.3.1"),
                 serde_json::json!({}),
@@ -1551,8 +1547,7 @@ mod tests {
             return;
         };
         let path = "chunked-dist/0.3.1/chunked_dist-0.3.1-py3-none-any.whl";
-        let (status, body) = f
-            .chunked_upload(
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, 
                 path,
                 &wheel("someone_else", "0.3.1"),
                 serde_json::json!({}),
@@ -1593,8 +1588,7 @@ mod tests {
             &[],
         );
         let path = "packages/chunked-tool-3.1-2.x86_64.rpm";
-        let (status, body) = f
-            .chunked_upload(path, &rpm, serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, path, &rpm, serde_json::json!({}), false)
             .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 
@@ -1810,8 +1804,7 @@ mod tests {
             return;
         };
         let path = "cloud-pkg/1.0.0/cloud-pkg-1.0.0.tgz";
-        let (status, body) = f
-            .chunked_upload(
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, 
                 path,
                 &npm_tgz("cloud-pkg", "1.0.0"),
                 serde_json::json!({}),
@@ -1829,8 +1822,7 @@ mod tests {
 
         let refused_path = "cloud-pkg/2.0.0/cloud-pkg-2.0.0.tgz";
         let refused = npm_tgz("someone-else", "2.0.0");
-        let (status, body) = f
-            .chunked_upload(refused_path, &refused, serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, refused_path, &refused, serde_json::json!({}), false)
             .await;
         assert_eq!(
             status,
@@ -1871,8 +1863,7 @@ mod tests {
         };
         let pom = br#"<project><modelVersion>4.0.0</modelVersion><groupId>com.acme.cloud</groupId><artifactId>lib</artifactId><version>0.9</version><description>parsed from the staged chunks</description></project>"#;
         let pom_path = "com/acme/cloud/lib/0.9/lib-0.9.pom";
-        let (status, body) = f
-            .chunked_upload(pom_path, pom, serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, pom_path, pom, serde_json::json!({}), false)
             .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let (pom_id, name, ..) = row(&f, pom_path).await;
@@ -1978,8 +1969,7 @@ mod tests {
             ("package/package.json", root.as_bytes()),
         ]);
         let path = "bundler-pkg/3.0.0/bundler-pkg-3.0.0.tgz";
-        let (status, body) = f
-            .chunked_upload(path, &tarball, serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, path, &tarball, serde_json::json!({}), false)
             .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let (_, name, version, _) = row(&f, path).await;
@@ -1999,8 +1989,7 @@ mod tests {
         );
 
         let dash = "dash-pkg/-/dash-pkg-1.0.0.tgz";
-        let (status, body) = f
-            .chunked_upload(
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, 
                 dash,
                 &npm_tgz("dash-pkg", "1.0.0"),
                 serde_json::json!({}),
@@ -2199,8 +2188,7 @@ mod tests {
             return;
         };
         let path = "Qa.Chunked.1.2.3.nupkg";
-        let (status, body) = f
-            .chunked_upload(
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, 
                 path,
                 &nupkg("Qa.Chunked", "1.2.3"),
                 serde_json::json!({}),
@@ -2241,8 +2229,7 @@ mod tests {
             return;
         };
         let path = "Qa.ChunkedMismatch.1.2.3.nupkg";
-        let (status, body) = f
-            .chunked_upload(
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, 
                 path,
                 &nupkg("Some.Other.Package", "1.2.3"),
                 serde_json::json!({}),
@@ -2650,8 +2637,7 @@ mod tests {
         };
         let path = "generic-pkg/1.2.0/generic-pkg-1.2.0.tgz";
         let tarball = npm_tgz("generic-pkg", "1.2.0");
-        let (status, body) = chunked
-            .chunked_upload(path, &tarball, serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&chunked, path, &tarball, serde_json::json!({}), false)
             .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_created(generic_put(&generic, path, &tarball).await).await;
@@ -2793,8 +2779,7 @@ mod tests {
         let file = "generic_dist-0.9.0-py3-none-any.whl";
         let path = format!("generic-dist/0.9.0/{file}");
         let wheel = wheel("generic_dist", "0.9.0");
-        let (status, body) = chunked
-            .chunked_upload(&path, &wheel, serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&chunked, &path, &wheel, serde_json::json!({}), false)
             .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_created(generic_put(&generic, &path, &wheel).await).await;
@@ -2844,8 +2829,7 @@ mod tests {
             &[],
         );
         let path = "packages/generic-tool-4.2-1.x86_64.rpm";
-        let (status, body) = chunked
-            .chunked_upload(path, &rpm, serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&chunked, path, &rpm, serde_json::json!({}), false)
             .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_created(generic_put(&generic, path, &rpm).await).await;
@@ -2906,8 +2890,7 @@ mod tests {
         gz.write_all(&tar.into_inner().unwrap()).unwrap();
         let image = gz.finish().unwrap();
         let path = "debian-trixie/20261101/incus.tar.gz";
-        let (status, body) = chunked
-            .chunked_upload(path, &image, serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&chunked, path, &image, serde_json::json!({}), false)
             .await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_created(generic_put(&generic, path, &image).await).await;

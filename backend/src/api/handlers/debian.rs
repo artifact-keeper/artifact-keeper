@@ -7780,8 +7780,7 @@ mod upload_db_tests {
         let deb = minimal_deb(package, version, arch, "chunked Debian package");
         let path = format!("pool/main/a/{package}/{package}_{version}_{arch}.deb");
         let mut events = f.state.event_bus.subscribe();
-        let (status, body) = f
-            .chunked_upload(&path, &deb, serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, &path, &deb, serde_json::json!({}), false)
             .await;
         assert_eq!(
             status,
@@ -7862,8 +7861,7 @@ mod upload_db_tests {
         };
         let deb = minimal_deb("ak-other-name", "1.0", "amd64", "mismatched");
         let path = "pool/main/a/ak-named/ak-named_1.0_amd64.deb";
-        let (status, body) = f
-            .chunked_upload(path, &deb, serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, path, &deb, serde_json::json!({}), false)
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(
@@ -7900,7 +7898,7 @@ mod upload_db_tests {
             "artifact_metadata_format": "debian",
             "artifact_metadata": {"format": "debian", "source": "replica-row"},
         });
-        f.chunked_upload_as(
+        crate::api::handlers::upload::chunked_upload_test_support::chunked_upload_as(&f, 
             auth,
             "pool/main/a/ak-replica/ak-replica_1.0_amd64.deb",
             &deb,

@@ -7720,8 +7720,7 @@ mod streaming_pipeline_regression_tests {
 
         let path = build_artifact_path("debian-trixie", "20261004", "incus.tar.gz");
         let mut events = f.state.event_bus.subscribe();
-        let (status, body) = f
-            .chunked_upload(&path, &image, serde_json::json!({}), false)
+        let (status, body) = crate::api::handlers::upload::chunked_upload_test_support::chunked_upload(&f, &path, &image, serde_json::json!({}), false)
             .await;
         assert_eq!(
             status,
