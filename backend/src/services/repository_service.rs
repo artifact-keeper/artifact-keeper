@@ -67,6 +67,9 @@ impl RepoAccess {
     /// The `read` action — the gate for every path that returns a private
     /// repository's bytes, metadata, or configuration.
     pub const READ: Self = Self::Action("read");
+    /// The `download` action — allows artifact bytes/downloads without
+    /// granting repository discovery/listing visibility.
+    pub const DOWNLOAD: Self = Self::Action("download");
 }
 
 /// Which storage quota rejected an upload (#2474).
@@ -649,6 +652,11 @@ pub(crate) enum IpConditionMode {
 /// `target_type = 'system'` arm so visibility never widens beyond what the data
 /// plane honours for repository access.
 ///
+/// Visibility/listing callers must only treat READ-carrying grants as
+/// discoverable. Download-only grants are intentionally excluded so a
+/// principal can fetch bytes without the repository appearing in listings or
+/// search/catalog surfaces.
+///
 /// Projects (#2472): a grant on the repository's owning project
 /// (`target_type = 'project'`, `target_id = repositories.project_id`) is
 /// honoured alongside the direct repository grant. When the repository has no
@@ -661,6 +669,16 @@ fn permissions_grant_exists(repo_id_expr: &str, user_param: usize) -> String {
     // the user principal is a single bound value `$user_param`. Delegates to the
     // expression-based builder so the generated SQL stays byte-identical.
     permissions_grant_exists_for(
+        repo_id_expr,
+        &format!("${user_param}"),
+        IpConditionMode::Enforce,
+    )
+}
+
+/// Read/list visibility predicate: only `read` (or `admin`) grants make a
+/// repository discoverable. `download` is intentionally excluded.
+fn permissions_read_grant_exists(repo_id_expr: &str, user_param: usize) -> String {
+    permissions_read_grant_exists_for(
         repo_id_expr,
         &format!("${user_param}"),
         IpConditionMode::Enforce,
@@ -705,6 +723,42 @@ pub(crate) fn permissions_grant_exists_for(
                   ))
               )
               AND p.actions <> '{{}}'
+              AND (
+                  (p.principal_type IN ('user', 'service_account') AND p.principal_id = {user_ref})
+                  OR (p.principal_type = 'group' AND p.principal_id IN (
+                      SELECT group_id FROM user_group_members WHERE user_id = {user_ref}
+                  ))
+              )
+              {ip_condition}
+        )"#
+    )
+}
+
+/// Like [`permissions_grant_exists_for`], but restricted to grants that make a
+/// repository discoverable/listable (`read` or `admin`). Download-only grants
+/// intentionally do not satisfy this predicate.
+pub(crate) fn permissions_read_grant_exists_for(
+    repo_id_expr: &str,
+    user_ref: &str,
+    ip_mode: IpConditionMode,
+) -> String {
+    let ip_condition = match ip_mode {
+        IpConditionMode::Enforce => crate::services::permission_service::ip_condition_sql(
+            "p",
+            &crate::services::permission_service::request_ip_sql_ref(),
+        ),
+        IpConditionMode::Ignore => String::new(),
+    };
+    format!(
+        r#"EXISTS (
+            SELECT 1 FROM permissions p
+            WHERE (
+                  (p.target_type = 'repository' AND p.target_id = {repo_id_expr})
+                  OR (p.target_type = 'project' AND p.target_id = (
+                      SELECT rp.project_id FROM repositories rp WHERE rp.id = {repo_id_expr}
+                  ))
+              )
+              AND ('read' = ANY(p.actions) OR 'admin' = ANY(p.actions))
               AND (
                   (p.principal_type IN ('user', 'service_account') AND p.principal_id = {user_ref})
                   OR (p.principal_type = 'group' AND p.principal_id IN (
@@ -820,7 +874,7 @@ pub(crate) fn build_grant_predicate(table_alias: &str, user_param: usize) -> Str
     // grants written by `POST /api/v1/permissions` (including group grants).
     // The shared fragment reuses the same `$user_param` bind, so no extra bind
     // is introduced for any caller.
-    let perms = permissions_grant_exists(&format!("{table_alias}.id"), user_param);
+    let perms = permissions_read_grant_exists(&format!("{table_alias}.id"), user_param);
     format!(
         r#"(
                 EXISTS (
@@ -840,7 +894,8 @@ pub(crate) fn build_grant_predicate(table_alias: &str, user_param: usize) -> Str
 ///
 /// - `PublicOnly` -> only public repos, user_id bound as NULL.
 /// - `All`        -> no visibility restriction (always true), user_id bound as NULL.
-/// - `User(id)`   -> public repos OR repos the user has a role_assignment for.
+/// - `User(id)`   -> non-private repos OR repos the user can read through a
+///   role_assignment or a `read`-carrying permission rule (#7259).
 /// - `Ids(ids)`   -> only repos whose id is in `ids` (repo-scoped token).
 pub(crate) fn build_visibility_clause(visibility: &RepoVisibility) -> (String, VisibilityBind) {
     // Canonical instantiation for repository listing: the `repositories` table
@@ -1250,8 +1305,13 @@ impl RepositoryService {
     /// authenticated callers and fails closed outside a request scope
     /// (conditioned rules match nothing there).
     pub async fn anonymous_can_read_repo(&self, repo_id: Uuid) -> Result<bool> {
+        self.anonymous_can_access_repo(repo_id, "read").await
+    }
+
+    /// Anonymous grant check for a specific action (`read` or `download`).
+    pub async fn anonymous_can_access_repo(&self, repo_id: Uuid, action: &str) -> Result<bool> {
         crate::services::permission_service::PermissionService::new(self.db.clone())
-            .check_anonymous_repository_action(repo_id, "read")
+            .check_anonymous_repository_action(repo_id, action)
             .await
     }
 
@@ -8966,6 +9026,114 @@ mod tests {
                 total == 100 || total == 20,
                 "exactly one writer should own the path; got total {total}"
             );
+
+            cleanup_repo(&pool, repo.id).await;
+        }
+
+        /// #7140: first admission on a pre-ledger repository must not double
+        /// count bytes committed by a raw writer during the no-ledger-row window.
+        ///
+        /// Window: admission takes the advisory lock and observes no ledger row,
+        /// a raw writer commits (its flush creates/applies the ledger row), then
+        /// admission seeds pending deltas from live sums. Seeding must subtract
+        /// bytes already present in the newly-created ledger row.
+        #[tokio::test]
+        async fn test_usage_ledger_first_admission_does_not_double_count_raw_writer_7140() {
+            let _serial = tdh::usage_ledger_serial_lock().await;
+            let Some(pool) = crate::testing::try_pool_with(4).await else {
+                return;
+            };
+            let service = RepositoryService::new(pool.clone());
+            let suffix = format!("{}", uuid::Uuid::new_v4().simple());
+            let repo = service
+                .create(CreateRepositoryRequest {
+                    quota_bytes: Some(10_000),
+                    ..make_create_req(&suffix, RepositoryFormat::Generic)
+                })
+                .await
+                .expect("create repo");
+
+            // Existing bytes, then remove the ledger row to simulate a
+            // pre-ledger repository whose first quota-checked admission has not
+            // seeded it yet.
+            insert_artifact(&pool, repo.id, "preledger/base", "cas/preledger/base", 100).await;
+            sqlx::query("DELETE FROM repository_usage_ledger WHERE repository_id = $1")
+                .bind(repo.id)
+                .execute(&pool)
+                .await
+                .expect("delete ledger row");
+            assert!(
+                ledger_hosted(&pool, repo.id).await.is_none(),
+                "test setup must leave no ledger row"
+            );
+
+            // Admission tx takes the advisory lock first (same lock domain as
+            // check_quota_locked) so it owns the no-row admission window.
+            let mut admission_tx = pool.begin().await.expect("begin admission");
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtext('ak_usage_ledger'), hashtext($1::text))",
+            )
+            .bind(repo.id)
+            .execute(&mut *admission_tx)
+            .await
+            .expect("admission advisory lock");
+            let locked: Option<(i64, i64, i64)> = sqlx::query_as(
+                "SELECT hosted_bytes, proxy_bytes, oci_bytes \
+                   FROM repository_usage_ledger WHERE repository_id = $1",
+            )
+            .bind(repo.id)
+            .fetch_optional(&mut *admission_tx)
+            .await
+            .expect("ledger row check");
+            assert!(
+                locked.is_none(),
+                "admission must observe missing ledger row"
+            );
+
+            // Raw writer commits while admission holds the advisory lock. Its
+            // commit flush creates/applies the ledger row.
+            let mut raw_tx = pool.begin().await.expect("begin raw");
+            insert_artifact_in_tx(&mut raw_tx, repo.id, "preledger/raw", 500)
+                .await
+                .expect("raw insert");
+            raw_tx.commit().await.expect("raw commit");
+            assert_eq!(
+                ledger_row(&pool, repo.id).await.0,
+                500,
+                "raw flush must have created the ledger row"
+            );
+
+            // Admission now seeds pending deltas from live sums. It must not
+            // enqueue the 500 bytes already present in the ledger row.
+            let (hosted, proxy, oci) = RepositoryService::seed_pending_usage_from_live_sums_in_tx(
+                &mut admission_tx,
+                repo.id,
+            )
+            .await
+            .expect("seed pending");
+            assert_eq!(
+                hosted + proxy + oci,
+                600,
+                "live sums include both artifacts"
+            );
+            admission_tx.commit().await.expect("admission commit");
+
+            let (ledger_hosted, _, _) = ledger_row(&pool, repo.id).await;
+            let live: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts \
+                 WHERE repository_id = $1 AND is_deleted = false \
+                   AND storage_key NOT LIKE 'proxy-cache/%' \
+                   AND storage_key NOT LIKE 'oci-manifests/%'",
+            )
+            .bind(repo.id)
+            .fetch_one(&pool)
+            .await
+            .expect("live sum");
+            assert_eq!(
+                ledger_hosted, live,
+                "ledger must equal live sum (no double-counted raw bytes)"
+            );
+            assert_eq!(ledger_hosted, 600);
 
             cleanup_repo(&pool, repo.id).await;
         }

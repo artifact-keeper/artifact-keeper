@@ -740,8 +740,7 @@ impl PermissionService {
     /// other anonymous caller keeps the existence-hiding denial. There is no
     /// role-assignment fallback (an anonymous caller holds no roles) and no
     /// admin bypass. Write-time validation confines anonymous rules to
-    /// `read` on `repository`/`project` targets, and every gate only ever
-    /// asks this resolver about `read`.
+    /// `read` or `download` on `repository`/`project` targets (#7259).
     ///
     /// The client IP is the in-flight request's VERIFIED address, exactly
     /// as in [`Self::check_repository_action`]: `None` — outside a request

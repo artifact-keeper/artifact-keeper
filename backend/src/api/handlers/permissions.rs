@@ -387,9 +387,9 @@ pub struct CreatePermissionRequest {
 }
 
 /// Write-time guard for the anonymous principal (#1849): anonymous rules are
-/// the anonymous-download grant, so they may only carry `read`, only on a
-/// `repository` or `project` target. Anything else would be inert (no gate
-/// evaluates it) or misleading, so reject it instead of persisting a rule
+/// anonymous-download grants, so they may only carry `read` or `download`, only
+/// on a `repository` or `project` target. Anything else would be inert (no
+/// gate evaluates it) or misleading, so reject it instead of persisting a rule
 /// that looks like it does something it does not.
 fn validate_anonymous_rule(payload: &CreatePermissionRequest) -> Result<()> {
     if payload.principal_type != crate::services::permission_service::ANONYMOUS_PRINCIPAL_TYPE {
@@ -402,10 +402,13 @@ fn validate_anonymous_rule(payload: &CreatePermissionRequest) -> Result<()> {
             payload.target_type
         )));
     }
-    if payload.actions.iter().any(|action| action != "read") {
+    if payload
+        .actions
+        .iter()
+        .any(|action| action != "read" && action != "download")
+    {
         return Err(AppError::Validation(
-            "anonymous rules may only grant the 'read' action: anonymous access is a \
-             download grant and never confers write, delete, or admin"
+            "anonymous rules may only grant the 'read' or 'download' action: anonymous access never confers write, delete, or admin"
                 .to_string(),
         ));
     }
