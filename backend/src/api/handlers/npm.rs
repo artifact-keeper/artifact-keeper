@@ -364,6 +364,7 @@ fn cached_packument_response(
             HeaderValue::from_static(NPM_CACHE_CONTROL_UNCACHED),
         );
     }
+    proxy_helpers::mark_stale_response(&mut response, entry.stale_since);
     response
 }
 
@@ -926,6 +927,7 @@ async fn compute_and_store_packument(
     if !is_cacheable_packument_content_type(&content_type) {
         return Err(response);
     }
+    let stale_since = proxy_helpers::stale_since_of(&response);
     // A Remote document is computed by resolving `repo_key` again. If that key
     // stopped naming `scope.repo_id` meanwhile (a rename, or a delete and a
     // new repository under the key), the body is another repository's, and
@@ -954,6 +956,7 @@ async fn compute_and_store_packument(
         content_type: content_type.clone(),
         content_encoding: None,
         etag: etag.clone(),
+        stale_since,
     };
     if storable {
         cache
@@ -974,6 +977,7 @@ async fn compute_and_store_packument(
                 content_type,
                 content_encoding: Some("gzip".to_string()),
                 etag,
+                stale_since,
             };
             if storable {
                 cache
@@ -1693,7 +1697,7 @@ async fn resolve_npm_tarball_upstream(
     // `@scope/name` as the local cache key — identical to the metadata
     // handler, so this rides the same cache entry.
     let encoded_name = encode_package_name_for_upstream(package_name);
-    let Ok((content, _ct, _budget_permit)) =
+    let Ok((body, _budget_permit)) =
         proxy_helpers::proxy_fetch_capped_with_cache_key_and_accept_budgeted(
             proxy,
             repo_id,
@@ -1708,7 +1712,7 @@ async fn resolve_npm_tarball_upstream(
     else {
         return NpmTarballUpstream::default();
     };
-    let Some(packument) = parse_npm_packument_dists(&content) else {
+    let Some(packument) = parse_npm_packument_dists(&body.content) else {
         return NpmTarballUpstream::default();
     };
     NpmTarballUpstream {
@@ -4027,7 +4031,7 @@ async fn get_package_metadata(
                 // cache key (persisted into the `proxy_cache_artifacts`
                 // catalog and shown in the web UI) must use the canonical
                 // decoded `@scope/name`.
-                let (content, content_type, _budget_permit) =
+                let (body, _budget_permit) =
                     proxy_helpers::proxy_fetch_capped_with_cache_key_and_accept_budgeted(
                         proxy,
                         repo.id,
@@ -4040,18 +4044,20 @@ async fn get_package_metadata(
                     )
                     .await?;
 
-                return rewrite_and_respond_with_age_gate(
+                let mut response = rewrite_and_respond_with_age_gate(
                     state,
                     &repo,
                     package_name,
-                    content,
-                    content_type,
+                    body.content,
+                    body.content_type,
                     Some(upstream_url.as_str()),
                     base_url,
                     repo_key,
                     want_abbreviated,
                 )
-                .await;
+                .await?;
+                proxy_helpers::mark_stale_response(&mut response, body.stale_since);
+                return Ok(response);
             }
         }
         return Err(AppError::NotFound("Package not found".to_string()).into_response());
@@ -4064,10 +4070,12 @@ async fn get_package_metadata(
     // member carried that version. Each Remote member's contribution is
     // still filtered with that member's own age-gate params before merging.
     if repo.repo_type == RepositoryType::Virtual {
-        let merged =
+        let (merged, stale_since) =
             collect_virtual_packument(state, auth, &repo, repo_key, package_name, base_url, true)
                 .await?;
-        return Ok(respond_with_packument(merged, want_abbreviated));
+        let mut response = respond_with_packument(merged, want_abbreviated);
+        proxy_helpers::mark_stale_response(&mut response, stale_since);
+        return Ok(response);
     }
 
     // For local/staged repos, build metadata from stored artifacts
@@ -4114,8 +4122,9 @@ async fn get_package_version_metadata(
 ) -> Result<Response, Response> {
     let repo = resolve_npm_repo(&state.db, repo_key).await?;
 
-    // Build or fetch the full packument as a JSON value.
-    let packument: serde_json::Value = if repo.repo_type == RepositoryType::Remote {
+    // Build or fetch the full packument as a JSON value, with the stale
+    // marker of a Remote body it was built from (#7399).
+    let (packument, stale_since) = if repo.repo_type == RepositoryType::Remote {
         fetch_remote_packument(state, &repo, repo_key, package_name, base_url).await?
     } else if repo.repo_type == RepositoryType::Virtual {
         fetch_virtual_packument(state, auth, &repo, repo_key, package_name, base_url).await?
@@ -4143,9 +4152,10 @@ async fn get_package_version_metadata(
             .map_err(|e| {
                 AppError::Internal(format!("Failed to read packument body: {}", e)).into_response()
             })?;
-        serde_json::from_slice(&body_bytes).map_err(|e| {
+        let packument: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|e| {
             AppError::Internal(format!("Failed to parse packument JSON: {}", e)).into_response()
-        })?
+        })?;
+        (packument, None)
     };
 
     // Extract the requested version (or the version a dist-tag names) from
@@ -4205,9 +4215,9 @@ async fn get_package_version_metadata(
         }
     }
 
-    Ok(build_json_metadata_response(
-        serde_json::to_string(&version_obj).unwrap(),
-    ))
+    let mut response = build_json_metadata_response(serde_json::to_string(&version_obj).unwrap());
+    proxy_helpers::mark_stale_response(&mut response, stale_since);
+    Ok(response)
 }
 
 /// The version document a version-route segment names in `packument`: the
@@ -4277,8 +4287,10 @@ async fn npm_age_gated_tag_view(
             return Ok(None);
         }
         Ok(Some(
+            // The caller marks its response from the merge it already built.
             collect_virtual_packument(state, auth, repo, repo_key, package_name, base_url, true)
-                .await?,
+                .await?
+                .0,
         ))
     } else {
         Ok(None)
@@ -4292,7 +4304,7 @@ async fn fetch_remote_packument(
     repo_key: &str,
     package_name: &str,
     base_url: &str,
-) -> Result<serde_json::Value, Response> {
+) -> Result<(serde_json::Value, Option<chrono::DateTime<chrono::Utc>>), Response> {
     // Enforce the repository's own npm scope policy on the direct-remote
     // packument path (#2424); an out-of-scope name returns 404.
     let policy = fetch_npm_scope_policy(&state.db, repo.id)
@@ -4312,7 +4324,7 @@ async fn fetch_remote_packument(
     let encoded_name = encode_package_name_for_upstream(package_name);
     // Fetch/cache split (#3297): encoded name upstream, decoded `@scope/name`
     // as the local cache key.
-    let (content, _ct, _budget_permit) =
+    let (body, _budget_permit) =
         proxy_helpers::proxy_fetch_capped_with_cache_key_and_accept_budgeted(
             proxy,
             repo.id,
@@ -4324,11 +4336,11 @@ async fn fetch_remote_packument(
             proxy_helpers::LARGE_METADATA_MAX_BYTES,
         )
         .await?;
-    let mut json: serde_json::Value = serde_json::from_slice(&content).map_err(|e| {
+    let mut json: serde_json::Value = serde_json::from_slice(&body.content).map_err(|e| {
         AppError::Internal(format!("Invalid JSON from upstream: {}", e)).into_response()
     })?;
     rewrite_npm_tarball_urls(&mut json, base_url, repo_key, Some(upstream_url));
-    Ok(json)
+    Ok((json, body.stale_since))
 }
 
 /// Fetch the full packument JSON by merging virtual repo members (#2844).
@@ -4339,7 +4351,7 @@ async fn fetch_virtual_packument(
     repo_key: &str,
     package_name: &str,
     base_url: &str,
-) -> Result<serde_json::Value, Response> {
+) -> Result<(serde_json::Value, Option<chrono::DateTime<chrono::Utc>>), Response> {
     // This path never applied per-member age-gate filtering (the gate is
     // enforced on the packument endpoint and again at download time), so the
     // merge preserves that convention.
@@ -4524,6 +4536,9 @@ fn npm_virtual_member_miss_insert(
 /// `apply_age_gate` filters each Remote member's contribution with that
 /// member's own age-gate params, matching the packument endpoint's existing
 /// convention; the version-metadata path passes `false` as before.
+///
+/// Also returns the oldest `stale-if-error` marker among the Remote bodies the
+/// merge was built from (#7399), for the caller to put on its response.
 async fn collect_virtual_packument(
     state: &SharedState,
     auth: Option<&AuthExtension>,
@@ -4532,7 +4547,7 @@ async fn collect_virtual_packument(
     package_name: &str,
     base_url: &str,
     apply_age_gate: bool,
-) -> Result<serde_json::Value, Response> {
+) -> Result<(serde_json::Value, Option<chrono::DateTime<chrono::Utc>>), Response> {
     // Caller-authorized member walk (#3323): the merged packument is content,
     // so a member this caller may not read directly must not contribute its
     // versions, dist-tags, tarball URLs or shasums to it.
@@ -4565,7 +4580,7 @@ async fn virtual_packument_response(
     base_url: &str,
     want_abbreviated: bool,
 ) -> Result<Response, Response> {
-    let merged = merge_virtual_member_packuments(
+    let (merged, stale_since) = merge_virtual_member_packuments(
         state,
         virtual_repo,
         members,
@@ -4575,7 +4590,9 @@ async fn virtual_packument_response(
         true,
     )
     .await?;
-    Ok(respond_with_packument(merged, want_abbreviated))
+    let mut response = respond_with_packument(merged, want_abbreviated);
+    proxy_helpers::mark_stale_response(&mut response, stale_since);
+    Ok(response)
 }
 
 /// Merge the contributions of `members` — already authorized for the caller,
@@ -4612,7 +4629,7 @@ async fn merge_virtual_member_packuments(
     package_name: &str,
     base_url: &str,
     apply_age_gate: bool,
-) -> Result<serde_json::Value, Response> {
+) -> Result<(serde_json::Value, Option<chrono::DateTime<chrono::Utc>>), Response> {
     if members.is_empty() {
         return Err(proxy_helpers::no_accessible_members_response());
     }
@@ -4633,6 +4650,9 @@ async fn merge_virtual_member_packuments(
         .map_err(IntoResponse::into_response)?;
 
     let mut merged: Option<serde_json::Value> = None;
+    // #7399: the oldest instant a contributing Remote body stopped being
+    // fresh, when one was served under the `stale-if-error` grace.
+    let mut stale_since: Option<chrono::DateTime<chrono::Utc>> = None;
     // #5620: a member that could not answer (upstream 5xx, transport failure,
     // an open breaker) is passed over like a miss, but when no member
     // contributes the packument is unknowable: 503 + Retry-After, as the
@@ -4656,10 +4676,15 @@ async fn merge_virtual_member_packuments(
         .await;
         for contribution in contributions {
             match contribution {
-                Ok(Some(value)) => match merged.as_mut() {
-                    Some(acc) => merge_packument_into(acc, value),
-                    None => merged = Some(value),
-                },
+                Ok(Some((value, since))) => {
+                    if let Some(since) = since {
+                        stale_since = Some(stale_since.map_or(since, |s| s.min(since)));
+                    }
+                    match merged.as_mut() {
+                        Some(acc) => merge_packument_into(acc, value),
+                        None => merged = Some(value),
+                    }
+                }
                 Ok(None) => {}
                 Err(resp) if limit_refusals.note(&resp) => {
                     unavailable = true;
@@ -4669,7 +4694,9 @@ async fn merge_virtual_member_packuments(
         }
     }
 
-    merged.ok_or_else(|| packument_walk_miss(unavailable, &limit_refusals))
+    merged
+        .map(|merged| (merged, stale_since))
+        .ok_or_else(|| packument_walk_miss(unavailable, &limit_refusals))
 }
 
 /// The answer of a virtual packument walk no member contributed to (#5620):
@@ -4710,7 +4737,8 @@ fn budget_bounded_fanout(budget_bytes: usize, per_fetch_bytes: usize) -> usize {
 
 /// A single member's packument contribution for the virtual merge, or `None`
 /// when the member does not know the package (or is skipped by policy /
-/// upstream failure — a member miss never fails the whole merge).
+/// upstream failure, a member miss never fails the whole merge). A Remote
+/// member's contribution carries its body's `stale-if-error` marker (#7399).
 async fn virtual_member_packument_contribution(
     state: &SharedState,
     member: &crate::models::repository::Repository,
@@ -4719,7 +4747,7 @@ async fn virtual_member_packument_contribution(
     base_url: &str,
     repo_key: &str,
     apply_age_gate: bool,
-) -> Result<Option<serde_json::Value>, Response> {
+) -> Result<Option<(serde_json::Value, Option<chrono::DateTime<chrono::Utc>>)>, Response> {
     // Local/Staging members contribute from stored artifacts.
     if member.repo_type == RepositoryType::Local || member.repo_type == RepositoryType::Staging {
         let meta = fetch_npm_artifacts(&state.db, member.id, package_name).await?;
@@ -4727,12 +4755,9 @@ async fn virtual_member_packument_contribution(
             return Ok(None);
         }
         let dist_tags = fetch_npm_dist_tags(&state.db, member.id, package_name).await;
-        return Ok(Some(build_npm_metadata_value(
-            &meta,
-            package_name,
-            base_url,
-            repo_key,
-            &dist_tags,
+        return Ok(Some((
+            build_npm_metadata_value(&meta, package_name, base_url, repo_key, &dist_tags),
+            None,
         )));
     }
 
@@ -4788,19 +4813,18 @@ async fn virtual_member_packument_contribution(
     .await;
 
     match result {
-        Ok((content, _ct, _budget_permit)) => {
-            remote_member_packument_value(
-                state,
-                member.id,
-                package_name,
-                &content,
-                upstream_url,
-                base_url,
-                repo_key,
-                apply_age_gate,
-            )
-            .await
-        }
+        Ok((body, _budget_permit)) => Ok(remote_member_packument_value(
+            state,
+            member.id,
+            package_name,
+            &body.content,
+            upstream_url,
+            base_url,
+            repo_key,
+            apply_age_gate,
+        )
+        .await?
+        .map(|value| (value, body.stale_since))),
         Err(e) => {
             // Only a definitive 404 is negative evidence: a 429/5xx/timeout
             // says nothing about presence and must not pin a miss for the
@@ -4964,7 +4988,7 @@ async fn npm_version_evidence(
     )
     .await
     {
-        Ok((content, _, _budget_permit)) => npm_packument_version_evidence(&content, version),
+        Ok((body, _budget_permit)) => npm_packument_version_evidence(&body.content, version),
         Err(resp) if resp.status() == StatusCode::NOT_FOUND => UpstreamVersionEvidence::NotHosted,
         Err(_) => UpstreamVersionEvidence::Unknown,
     };
@@ -7179,6 +7203,7 @@ async fn dist_tags_get(
     if !resp.status().is_success() {
         return Ok(resp);
     }
+    let stale_since = proxy_helpers::stale_since_of(&resp);
     #[allow(clippy::disallowed_methods)]
     // STREAMING-EXEMPT: capped-metadata read (upstream index/advisory/packument, not an artifact blob); bounded response buffered; tracked under #1608
     let body_bytes = axum::body::to_bytes(resp.into_body(), 32 * 1024 * 1024)
@@ -7193,9 +7218,9 @@ async fn dist_tags_get(
         .get("dist-tags")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
-    Ok(build_json_metadata_response(
-        serde_json::to_string(&dist_tags).unwrap(),
-    ))
+    let mut response = build_json_metadata_response(serde_json::to_string(&dist_tags).unwrap());
+    proxy_helpers::mark_stale_response(&mut response, stale_since);
+    Ok(response)
 }
 
 /// `PUT /npm/{repo}/-/package/{pkg}/dist-tags/{tag}` — point `tag` at a version
@@ -9515,7 +9540,7 @@ mod tests {
         )
         .await;
         match packument_json {
-            Ok(json) => assert_eq!(json["name"], package),
+            Ok((json, _)) => assert_eq!(json["name"], package),
             Err(r) => panic!(
                 "virtual packument must resolve via member B: HTTP {}",
                 r.status()
@@ -14860,6 +14885,189 @@ mod tests {
         drop(mock_server);
     }
 
+    /// #7399: a packument served under the `stale-if-error` grace (the
+    /// upstream answers 503 after the cached copy's TTL lapsed) carries
+    /// `Warning: 110` and `X-AK-Stale-Since` on every npm read built from it:
+    /// the Remote packument computed into the packument cache and a second
+    /// read of it, the same packument with the packument cache off, the
+    /// version document, the dist-tags listing, and a Virtual's merge and
+    /// version document over that Remote member. Once the upstream answers
+    /// again the packument cache entry is refreshed and the marker clears.
+    #[tokio::test]
+    async fn packument_served_stale_is_marked_7399_db() {
+        use crate::api::handlers::proxy_helpers::{STALE_SINCE_HEADER, STALE_WARNING};
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let package = "stale-7399-pkg";
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{package}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": package,
+                "dist-tags": {"latest": "1.0.0"},
+                "versions": {"1.0.0": {"name": package, "version": "1.0.0", "dist": {
+                    "tarball": format!("{}/{package}/-/{package}-1.0.0.tgz", upstream.uri())
+                }}}
+            })))
+            .mount(&upstream)
+            .await;
+        let (remote_id, remote_key, remote_dir) = tdh::create_repo(&fx.pool, "remote", "npm").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream.uri())
+            .bind(remote_id)
+            .execute(&fx.pool)
+            .await
+            .expect("configure remote");
+        // A one-second TTL, so the cached copy is past it a moment later.
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'cache_ttl_secs', '1')",
+        )
+        .bind(remote_id)
+        .execute(&fx.pool)
+        .await
+        .expect("store cache_ttl_secs");
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, remote_id, 1).await;
+        tdh::publish_repo(&fx.pool, remote_id).await;
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        // A one-second packument cache window, so the recovery below does not
+        // wait out the default.
+        let cached =
+            tdh::build_state_with_proxy_with(fx.pool.clone(), &storage_path, proxy.clone(), |c| {
+                c.npm_packument_cache_fresh_ttl_secs = 1
+            });
+        let uncached =
+            tdh::build_state_with_proxy_with(fx.pool.clone(), &storage_path, proxy, |c| {
+                c.npm_packument_cache_enabled = false
+            });
+        let get = |state: &crate::api::SharedState, uri: String, accept: Option<&str>| {
+            let mut req = axum::http::Request::builder().uri(uri);
+            if let Some(accept) = accept {
+                req = req.header(axum::http::header::ACCEPT, accept);
+            }
+            tdh::send_with_headers(
+                tdh::router_anon(super::router(), state.clone()),
+                req.body(axum::body::Body::empty()).unwrap(),
+            )
+        };
+        let abbreviated = Some(NPM_ABBREVIATED_CONTENT_TYPE);
+
+        let (fresh_status, _, fresh_headers) =
+            get(&cached, format!("/{remote_key}/{package}"), None).await;
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        upstream.reset().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&upstream)
+            .await;
+        let mut stale = Vec::new();
+        for (label, state, uri, accept) in [
+            (
+                "remote packument, computed",
+                &cached,
+                format!("/{remote_key}/{package}"),
+                abbreviated,
+            ),
+            (
+                "remote packument, again",
+                &cached,
+                format!("/{remote_key}/{package}"),
+                abbreviated,
+            ),
+            (
+                "remote packument, uncached",
+                &uncached,
+                format!("/{remote_key}/{package}"),
+                None,
+            ),
+            (
+                "remote version document",
+                &cached,
+                format!("/{remote_key}/{package}/1.0.0"),
+                None,
+            ),
+            (
+                "remote dist-tags",
+                &cached,
+                format!("/{remote_key}/-/package/{package}/dist-tags"),
+                None,
+            ),
+            (
+                "virtual packument",
+                &cached,
+                format!("/{}/{package}", fx.repo_key),
+                None,
+            ),
+            (
+                "virtual version document",
+                &cached,
+                format!("/{}/{package}/1.0.0", fx.repo_key),
+                None,
+            ),
+        ] {
+            stale.push((label, get(state, uri, accept).await));
+        }
+
+        // The upstream answers again: the entry computed from the stale body
+        // is refreshed on its next hit, and a later read is unmarked.
+        upstream.reset().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{package}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": package, "dist-tags": {"latest": "1.0.0"},
+                "versions": {"1.0.0": {"name": package, "version": "1.0.0"}}
+            })))
+            .mount(&upstream)
+            .await;
+        // The member breaker opened on the 503s holds the upstream off for
+        // about 10 s before the refresh can reach it.
+        let mut recovered = None;
+        for _ in 0..300 {
+            let (status, _, headers) =
+                get(&cached, format!("/{remote_key}/{package}"), abbreviated).await;
+            if status == StatusCode::OK && headers.get(STALE_SINCE_HEADER).is_none() {
+                recovered = Some(headers);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(remote_id)
+            .execute(&fx.pool)
+            .await;
+        tdh::cleanup_member_repo(&fx.pool, remote_id, &remote_dir).await;
+        fx.teardown().await;
+
+        let recovered = recovered.expect("the packument is unmarked once the upstream answers");
+        assert!(recovered.get(axum::http::header::WARNING).is_none());
+        assert_eq!(fresh_status, StatusCode::OK);
+        assert!(fresh_headers.get(STALE_SINCE_HEADER).is_none());
+        for (label, (status, body, headers)) in &stale {
+            let body = String::from_utf8_lossy(body);
+            assert_eq!(*status, StatusCode::OK, "{label}: {body}");
+            assert!(
+                headers
+                    .get_all(axum::http::header::WARNING)
+                    .iter()
+                    .any(|v| v.to_str().ok() == Some(STALE_WARNING)),
+                "{label}: Warning: 110 missing: {headers:?}"
+            );
+            assert!(
+                headers.get(STALE_SINCE_HEADER).is_some(),
+                "{label}: X-AK-Stale-Since missing: {headers:?}"
+            );
+        }
+    }
+
     // #2192 / #1608 Phase 4c: an npm tarball larger than the old buffered cap
     // (LARGE_METADATA_MAX_BYTES = 16 MiB) must now STREAM with 200 instead of
     // 502, the outbound Content-Type must still be forced to application/gzip,
@@ -18305,6 +18513,7 @@ mod tests {
             content_type: NPM_ABBREVIATED_CONTENT_TYPE.to_string(),
             content_encoding: Some("gzip".to_string()),
             etag: compute_etag(b"{}"),
+            stale_since: None,
         };
         let response = cached_packument_response(&gz, &HeaderMap::new(), NPM_CACHE_CONTROL_CACHED);
         assert_eq!(response.status(), StatusCode::OK);
@@ -18324,6 +18533,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: compute_etag(b"{}"),
+            stale_since: None,
         };
         let response =
             cached_packument_response(&identity, &HeaderMap::new(), NPM_CACHE_CONTROL_CACHED);
@@ -18395,6 +18605,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: compute_etag(b"{\"name\":\"left-pad\"}"),
+            stale_since: None,
         };
 
         // 200: no conditional header, so this is the cold-client response.
@@ -18437,6 +18648,7 @@ mod tests {
             content_encoding: None,
             // A newline cannot go in a header value, so `from_str` fails.
             etag: "\"bad\netag\"".to_string(),
+            stale_since: None,
         };
         let response =
             cached_packument_response(&entry, &HeaderMap::new(), NPM_CACHE_CONTROL_CACHED);
@@ -18462,6 +18674,7 @@ mod tests {
             content_type: "bad\r\nvalue".to_string(),
             content_encoding: Some("also\nbad".to_string()),
             etag: "bad\retag".to_string(),
+            stale_since: None,
         };
         let response =
             cached_packument_response(&corrupt, &HeaderMap::new(), NPM_CACHE_CONTROL_CACHED);
@@ -18490,6 +18703,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: compute_etag(b"{\"name\":\"left-pad\"}"),
+            stale_since: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -18511,6 +18725,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: compute_etag(b"{\"name\":\"left-pad\"}"),
+            stale_since: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -18545,12 +18760,14 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: canonical.clone(),
+            stale_since: None,
         };
         let gz = CachedPackument {
             bytes: Bytes::from(gzipped),
             content_type: "application/json".to_string(),
             content_encoding: Some("gzip".to_string()),
             etag: canonical.clone(),
+            stale_since: None,
         };
 
         let identity_response =
@@ -18642,6 +18859,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: canonical.clone(),
+            stale_since: None,
         };
         assert_eq!(
             cached_packument_response(&cached, &headers, NPM_CACHE_CONTROL_CACHED).status(),
@@ -18697,6 +18915,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: "bad\retag".to_string(),
+            stale_since: None,
         };
 
         for value in [b"*".as_slice(), b"bad\retag".as_slice()] {
@@ -18746,6 +18965,7 @@ mod tests {
                             content_type: "application/json".to_string(),
                             content_encoding: None,
                             etag: compute_etag(b"{\"name\":\"left-pad\"}"),
+                            stale_since: None,
                         };
                         async move {
                             cached_packument_response(&entry, &headers, NPM_CACHE_CONTROL_CACHED)
@@ -20835,6 +21055,141 @@ mod db_cov_tests {
             upstream_hits, 1,
             "a denied cross-replica lease must skip the background refresh; \
              the miss-compute is the only permitted upstream request"
+        );
+    }
+
+    /// Backend wrapper counting stores, one per variant a compute writes, so a
+    /// test can tell a recompute from a hit (#7399).
+    struct StoreCountingBackend {
+        store: crate::services::npm_packument_cache::InProcessPackumentCache,
+        sets: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::npm_packument_cache::PackumentCacheBackend for StoreCountingBackend {
+        async fn get(&self, key: &str) -> Option<crate::services::npm_packument_cache::CacheHit> {
+            self.store.get(key).await
+        }
+        async fn set(
+            &self,
+            key: &str,
+            prefix: &str,
+            entry: crate::services::npm_packument_cache::CachedPackument,
+        ) {
+            self.sets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.store.set(key, prefix, entry).await
+        }
+        async fn invalidate_prefix(&self, prefix: &str) {
+            self.store.invalidate_prefix(prefix).await
+        }
+    }
+
+    /// #7399: a cache-only Remote serves every expired packument marked
+    /// stale, so the packument it computes from one is stale-built. Hits on
+    /// that entry serve it marked from the packument cache and do not
+    /// recompute it on every request.
+    #[tokio::test]
+    async fn cache_only_stale_packument_is_not_recomputed_on_every_hit_7399_db() {
+        use crate::services::upstream_mode::{save_upstream_mode, UpstreamMode};
+        use axum::http::StatusCode;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/cacheonly7399"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(upstream_packument("cacheonly7399", "1.0.0")),
+            )
+            .mount(&mock_server)
+            .await;
+        repoint_upstream_and_wipe_proxy_cache(&fx, &mock_server.uri()).await;
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'cache_ttl_secs', '1')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("store cache_ttl_secs");
+
+        let backend = std::sync::Arc::new(StoreCountingBackend {
+            store: crate::services::npm_packument_cache::InProcessPackumentCache::new(
+                std::time::Duration::from_secs(3600),
+            ),
+            sets: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cache = std::sync::Arc::new(
+            crate::services::npm_packument_cache::NpmPackumentCache::new(
+                backend.clone(),
+                std::time::Duration::from_secs(300),
+            ),
+        );
+        let mut app_state = build_app_state_with_fresh_ttl(&fx, 300);
+        app_state.npm_packument_cache = Some(cache.clone());
+        let state = std::sync::Arc::new(app_state);
+        let headers = axum::http::HeaderMap::new();
+        let get = || {
+            super::get_package_metadata_cached(
+                &state,
+                None,
+                &fx.repo_key,
+                "cacheonly7399",
+                "http://localhost",
+                &headers,
+            )
+        };
+
+        let primed = get().await.unwrap_or_else(|e| e).status();
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        save_upstream_mode(&fx.pool, fx.repo_id, UpstreamMode::CacheOnly)
+            .await
+            .expect("store cache_only");
+        // Recompute from the expired proxy copy, which cache-only serves stale.
+        cache.invalidate_package(fx.repo_id, "cacheonly7399").await;
+        let mut stale = Vec::new();
+        for _ in 0..6 {
+            let response = get().await.unwrap_or_else(|e| e);
+            stale.push((
+                response.status(),
+                response
+                    .headers()
+                    .contains_key(crate::api::handlers::proxy_helpers::STALE_SINCE_HEADER),
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // A hit that wrongly refreshes stores again in the background: give it
+        // up to 3 s to show up, the fix never gets there.
+        let mut sets = 0;
+        for _ in 0..60 {
+            sets = backend.sets.load(std::sync::atomic::Ordering::SeqCst);
+            if sets > 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        let _ = save_upstream_mode(&fx.pool, fx.repo_id, UpstreamMode::Online).await;
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(primed, StatusCode::OK);
+        assert!(
+            stale.iter().all(|s| *s == (StatusCode::OK, true)),
+            "every cache-only serve is 200 and marked stale: {stale:?}"
+        );
+        // Two computes (prime, then the one after the invalidation), each
+        // storing its identity and gzip variants.
+        assert_eq!(
+            sets, 4,
+            "the stale-built entry must serve its hits without recomputing"
         );
     }
 
@@ -23473,7 +23828,7 @@ mod virtual_packument_member_authz_tests {
         }
         fx.teardown().await;
 
-        let merged = merged.expect("merge over two remote members");
+        let (merged, _) = merged.expect("merge over two remote members");
         assert_eq!(
             merged["versions"]["1.0.0"]["dist"]["shasum"], "first",
             "the priority-1 member must win the shared version even though it \
@@ -23537,7 +23892,8 @@ mod virtual_packument_member_authz_tests {
             false,
         )
         .await
-        .expect("anonymous packument merge");
+        .expect("anonymous packument merge")
+        .0;
         assert!(
             anon["versions"].get("1.0.0").is_some(),
             "positive control: the PUBLIC member's version must still merge, got {anon}"
@@ -23561,7 +23917,8 @@ mod virtual_packument_member_authz_tests {
             false,
         )
         .await
-        .expect("admin packument merge");
+        .expect("admin packument merge")
+        .0;
         assert!(
             privileged["versions"].get("9.9.9-private").is_some()
                 && privileged["versions"].get("1.0.0").is_some(),
