@@ -247,6 +247,21 @@ fn validate_cep26_filename(filename: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A subdir or file name that decodes to a `/` or `\` joins into a
+/// different path than the route matched (`noarch/shards%2F<hex>...` reads
+/// as a shard), so it is a 400 before anything is looked up or fetched
+/// (#7253)
+fn reject_segment_separators(segments: &[&str]) -> Result<(), Response> {
+    if segments.iter().any(|s| s.contains(['/', '\\'])) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Subdir and file name must not contain '/' or '\\'",
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 /// Validate a conda subdir name per CEP-26.
 ///
 /// Must be `noarch` or match `^[a-z0-9]+-[a-z0-9]+$`, max 32 characters.
@@ -7054,6 +7069,7 @@ async fn download_package(
     request_headers: HeaderMap,
     ctx: crate::api::middleware::download_telemetry::DownloadContext,
 ) -> Result<Response, Response> {
+    reject_segment_separators(&[&subdir, &filename])?;
     let artifact_path = build_conda_artifact_path(&subdir, &filename);
     let serve_key = conda_package_serve_key(&subdir, &filename);
     let PackageLookup {
@@ -9451,6 +9467,7 @@ async fn store_attestation(
     }
 
     // Look up the target package
+    reject_segment_separators(&[subdir, filename])?;
     let artifact_path = build_conda_artifact_path(subdir, filename);
     let artifact: (uuid::Uuid, String, i64) = sqlx::query_as(
         "SELECT id, storage_key, size_bytes FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false LIMIT 1",
@@ -10193,6 +10210,7 @@ async fn fetch_attestation(
     subdir: &str,
     filename: &str,
 ) -> Result<Response, Response> {
+    reject_segment_separators(&[subdir, filename])?;
     let artifact_path = build_conda_artifact_path(subdir, filename);
     let row: Option<(serde_json::Value,)> = sqlx::query_as(
         r#"
@@ -16900,6 +16918,59 @@ mod tests {
         assert_eq!(plain_hits, 0, "plain upstream repodata must not be fetched");
     }
 
+    /// #7253: an encoded `/` in the subdir or file name joined into a
+    /// different upstream path (`noarch/shards/<hex>.msgpack.zst` reached the
+    /// package route, past the shard cache check). It is a 400 and the
+    /// upstream sees nothing
+    #[tokio::test]
+    async fn encoded_slash_in_package_segments_is_400_7253() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"upstream".to_vec()))
+            .mount(&server)
+            .await;
+
+        let (state, _cache) = state_with_proxy_cache(&pool);
+        let (repo_id, repo_key, _dir) = insert_public_remote_conda_repo(&pool, &server.uri()).await;
+        let shard = "a".repeat(64);
+        let mut statuses = Vec::new();
+        for path in [
+            format!("/{repo_key}/noarch/shards%2F{shard}.msgpack.zst"),
+            format!("/{repo_key}/noarch%2Fshards/{shard}.msgpack.zst"),
+            format!("/{repo_key}/noarch/shards%2F{shard}.msgpack.zst/attestation"),
+        ] {
+            let app = tdh::router_anon(router(), state.clone());
+            let (status, _) = tdh::send(app, tdh::get(path.clone())).await;
+            statuses.push((path, status));
+        }
+        let upstream_hits = server
+            .received_requests()
+            .await
+            .expect("wiremock records requests")
+            .len();
+
+        cleanup_conda_repo(&pool, repo_id).await;
+
+        for (path, status) in statuses {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+        assert_eq!(upstream_hits, 0, "nothing may be fetched upstream");
+    }
+
+    #[test]
+    fn reject_segment_separators_refuses_slash_and_backslash_7253() {
+        assert!(reject_segment_separators(&["noarch", "pkg-1.0-0.conda"]).is_ok());
+        assert!(reject_segment_separators(&["noarch", "shards/x.msgpack.zst"]).is_err());
+        assert!(reject_segment_separators(&["noarch/shards", "x"]).is_err());
+        assert!(reject_segment_separators(&["noarch", "x\\pkg-1.0-0.conda"]).is_err());
+    }
+
     /// #4180: a cached upstream `.zst` that does not decode must not pin the
     /// plain index to a 502 until the entry expires. The failing request
     /// evicts it, and the next one fetches the upstream document again.
@@ -21615,6 +21686,39 @@ mod attestation_verification_tests {
         assert_eq!(audit["stored"], false, "{audit}");
         assert!(audit["method"].is_null(), "{audit}");
         fx.teardown().await;
+    }
+
+    /// #7253: on a hosted repository an encoded `\` in the file name and an
+    /// encoded `/` in an attestation PUT are a 400 (404 before the guard,
+    /// the Remote's own `\` check does not run here)
+    #[tokio::test]
+    async fn encoded_separator_on_a_hosted_repo_is_400_7253() {
+        let Some(fx) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let shard = "a".repeat(64);
+        let (download, _) = tdh::send(
+            write_router(&fx),
+            get_req(format!("/{}/noarch/x%5Cpkg-1.0-0.conda", fx.repo_key)),
+        )
+        .await;
+        let request = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!(
+                "/{}/noarch/shards%2F{shard}.msgpack.zst/attestation",
+                fx.repo_key
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&bare_statement()).unwrap()))
+            .unwrap();
+        let (attestation, _) = tdh::send(write_router(&fx), request).await;
+        fx.teardown().await;
+        assert_eq!(download, StatusCode::BAD_REQUEST, "download with %5C");
+        assert_eq!(
+            attestation,
+            StatusCode::BAD_REQUEST,
+            "attestation PUT with %2F"
+        );
     }
 
     #[tokio::test]
