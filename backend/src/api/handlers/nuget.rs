@@ -41,6 +41,10 @@ pub fn router() -> Router<SharedState> {
     Router::new()
         // Service index (NuGet discovery document)
         .route("/:repo_key/v3/index.json", get(service_index))
+        .route(
+            "/:repo_key/v3/vulnerabilities/:page",
+            get(vulnerability_info),
+        )
         // Search
         .route("/:repo_key/v3/search", get(search_packages))
         // Package ID and version autocomplete
@@ -231,6 +235,7 @@ struct NugetUpstreamResources {
     package_base: Option<String>,
     search_base: Option<String>,
     autocomplete_base: Option<String>,
+    audit_index: Option<String>,
 }
 
 /// Which protocol an upstream feed speaks (#4122).
@@ -341,6 +346,11 @@ fn parse_upstream_resources(index: &serde_json::Value) -> NugetUpstreamResources
             "SearchAutocompleteService",
         )
         .map(|s| s.trim_end_matches('/').to_string()),
+        audit_index: resources
+            .iter()
+            .find(|r| r["@type"] == AUDIT_TYPE)
+            .and_then(|r| r["@id"].as_str())
+            .map(str::to_owned),
     }
 }
 
@@ -2950,17 +2960,155 @@ async fn proxy_v3_flatcontainer(
 // GET /nuget/{repo_key}/v3/index.json — Service index
 // ---------------------------------------------------------------------------
 
+// NuGet audit uses a mutable index and versioned advisory pages. A page
+// request can only select a URL from this remote's validated index.
+const AUDIT_TYPE: &str = "VulnerabilityInfo/6.7.0";
+
+// Keep a bounded set of recently issued page links across an index
+// rollover. On a miss (including on another replica) rediscover from
+// the current index. A changed remote must never inherit a mapping.
+type AuditLinks = moka::future::Cache<(uuid::Uuid, String, String), String>;
+static AUDIT_LINKS: once_cell::sync::Lazy<AuditLinks> = once_cell::sync::Lazy::new(|| {
+    moka::future::Cache::builder()
+        .max_capacity(4 * 1024 * 1024)
+        .weigher(|key: &(uuid::Uuid, String, String), link: &String| {
+            u32::try_from(128 + key.1.len() + key.2.len() + link.len()).unwrap_or(u32::MAX)
+        })
+        .time_to_live(std::time::Duration::from_secs(600))
+        .build()
+});
+
+fn audit_url(upstream: &str, link: &str) -> bool {
+    let (Ok(base), Ok(url)) = (reqwest::Url::parse(upstream), reqwest::Url::parse(link)) else {
+        return false;
+    };
+    matches!(url.scheme(), "https" | "http")
+        && base.origin() == url.origin()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+fn audit_pages(
+    body: &[u8],
+    upstream: &str,
+    base: &str,
+) -> Option<(serde_json::Value, std::collections::HashMap<String, String>)> {
+    let mut index: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let pages = index.as_array_mut()?;
+    if !(1..=16).contains(&pages.len()) {
+        return None;
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut urls = std::collections::HashMap::new();
+    for page in pages {
+        let name = page["@name"].as_str()?;
+        let url = page["@id"].as_str()?;
+        let updated = page["@updated"].as_str()?;
+        if !(1..=32).contains(&name.len())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || !names.insert(name.to_ascii_lowercase())
+            || !audit_url(upstream, url)
+            || chrono::DateTime::parse_from_rfc3339(updated).is_err()
+        {
+            return None;
+        }
+        let key = format!("{:x}", Sha256::digest(format!("{url}\0{updated}")));
+        urls.insert(key.clone(), url.to_owned());
+        page["@id"] = serde_json::Value::String(format!("{base}/v3/vulnerabilities/{key}"));
+    }
+    Some((index, urls))
+}
+
+async fn vulnerability_info(
+    State(state): State<SharedState>,
+    Path((repo_key, page)): Path<(String, String)>,
+    base_url: RequestBaseUrl,
+) -> Result<Response, Response> {
+    let repo = resolve_nuget_repo(&state.db, &repo_key).await?;
+    let missing = || StatusCode::NOT_FOUND.into_response();
+    let invalid = || {
+        (
+            StatusCode::BAD_GATEWAY,
+            "Invalid upstream NuGet advisory index",
+        )
+            .into_response()
+    };
+    if repo.repo_type != RepositoryType::Remote {
+        return Err(missing());
+    }
+    let upstream = repo.upstream_url.as_deref().ok_or_else(missing)?;
+    let proxy = state.proxy_service.as_ref().ok_or_else(missing)?;
+    let key = |id: &str| (repo.id, upstream.to_owned(), id.to_owned());
+    let is_index = page == "index.json";
+    if !is_index && (page.len() != 64 || !page.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(missing());
+    }
+    let link = if let Some(known) = AUDIT_LINKS.get(&key(&page)).await {
+        known
+    } else {
+        let resources = discover_upstream_resources(proxy, repo.id, &repo_key, upstream).await?;
+        let url = resources
+            .audit_index
+            .filter(|url| audit_url(upstream, url))
+            .ok_or_else(missing)?;
+        // Only 16 records. Read a fresh index, with no stale-on-error fallback.
+        const INDEX_LIMIT: usize = 256 * 1024;
+        let permit = proxy_helpers::proxy_metadata_budget()
+            .reserve(INDEX_LIMIT)
+            .await;
+        let remote = proxy_helpers::build_remote_repo(repo.id, &repo_key, upstream);
+        let (body, _, _) = proxy
+            .fetch_upstream_direct_decoded_capped(&remote, &url, INDEX_LIMIT)
+            .await
+            .map_err(|_| invalid())?;
+        let base = build_nuget_base_url(base_url.as_str(), &repo_key);
+        let (index, mut urls) = audit_pages(&body, upstream, &base).ok_or_else(invalid)?;
+        if is_index {
+            for (id, link) in urls {
+                AUDIT_LINKS.insert(key(&id), link).await;
+            }
+            let data = serde_json::to_vec(&index).map_err(|_| invalid())?;
+            return Ok((
+                [(CONTENT_TYPE, "application/json")],
+                proxy_helpers::budgeted_body(data.into(), permit),
+            )
+                .into_response());
+        }
+        urls.remove(&page).ok_or_else(missing)?
+    };
+    let (bytes, _, permit) = proxy_helpers::proxy_fetch_parsed_budgeted(
+        proxy,
+        repo.id,
+        &repo_key,
+        upstream,
+        &link,
+        &format!("v3/vulnerabilities/{page}"),
+        None,
+        proxy_helpers::LARGE_METADATA_MAX_BYTES,
+        RepositoryFormat::Nuget,
+    )
+    .await?;
+    Ok((
+        [(CONTENT_TYPE, "application/json")],
+        proxy_helpers::budgeted_body(bytes, permit),
+    )
+        .into_response())
+}
+
 async fn service_index(
     State(state): State<SharedState>,
     Path(repo_key): Path<String>,
     base_url: RequestBaseUrl,
 ) -> Result<Response, Response> {
-    let _repo = resolve_nuget_repo(&state.db, &repo_key).await?;
+    let repo = resolve_nuget_repo(&state.db, &repo_key).await?;
 
     // Determine the base URL from reverse-proxy / Host headers.
     let base = build_nuget_base_url(base_url.as_str(), &repo_key);
 
-    let index = serde_json::json!({
+    let mut index = serde_json::json!({
         "version": "3.0.0",
         "resources": [
             {
@@ -3026,7 +3174,38 @@ async fn service_index(
         ]
     });
 
-    Ok(Response::builder()
+    let mut degraded = false;
+    // Preserve discovery for hosted, V2 and unavailable remotes. An
+    // explicit NuGet audit source without this resource reports NU1905.
+    if repo.repo_type == RepositoryType::Remote {
+        if let (Some(upstream), Some(proxy)) =
+            (repo.upstream_url.as_deref(), state.proxy_service.as_ref())
+        {
+            if let Ok(found) =
+                discover_upstream_resources(proxy, repo.id, &repo_key, upstream).await
+            {
+                if found
+                    .audit_index
+                    .as_deref()
+                    .is_some_and(|url| audit_url(upstream, url))
+                {
+                    if let Some(resources) = index["resources"].as_array_mut() {
+                        resources.push(serde_json::json!({
+                            "@type": AUDIT_TYPE,
+                            "@id": format!("{base}/v3/vulnerabilities/index.json")
+                        }));
+                    }
+                }
+            } else {
+                degraded = true;
+            }
+        }
+    }
+    let mut response = Response::builder();
+    if degraded {
+        response = response.header("cache-control", "no-store");
+    }
+    Ok(response
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_string_pretty(&index).unwrap()))
@@ -6485,6 +6664,7 @@ mod tests {
             package_base: Some("https://feed.example.com/v3-flatcontainer".to_string()),
             search_base: Some("https://feed.example.com/query".to_string()),
             autocomplete_base: None,
+            audit_index: None,
         };
         let body = r#"{"totalHits":1,"data":[{
             "@id":"https://feed.example.com/v3/registration/newtonsoft.json/index.json",
@@ -8599,6 +8779,7 @@ mod read_db_tests {
             package_base: Some("https://api.nuget.org/v3-flatcontainer".to_string()),
             search_base: None,
             autocomplete_base: None,
+            audit_index: None,
         };
         let upstream_doc = r#"{
             "@id":"https://api.nuget.org/v3/registration5-gz-semver2/newtonsoft.json/index.json",
@@ -13145,6 +13326,113 @@ mod remote_discovery_tests {
             .iter()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect()
+    }
+
+    async fn mount_gzip_advisory(upstream: &MockServer, at: &str, body: serde_json::Value) {
+        use flate2::{write::GzEncoder, Compression};
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        serde_json::to_writer(&mut encoder, &body).unwrap();
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(encoder.finish().unwrap()),
+            )
+            .mount(upstream)
+            .await;
+    }
+
+    #[test]
+    fn nuget_audit_rejects_bad_indexes_and_binds_pages_to_revision() {
+        let origin = "https://feed.example/v3/index.json";
+        let page = serde_json::json!({"@name":"base","@id":"https://feed.example/page","@updated":"2026-12-01T00:00:00Z"});
+        let parse = |body: serde_json::Value| {
+            super::audit_pages(
+                &serde_json::to_vec(&body).unwrap(),
+                origin,
+                "https://mirror.example",
+            )
+        };
+        let (first, _) = parse(serde_json::json!([page])).unwrap();
+        let mut later = page.clone();
+        later["@updated"] = "2026-12-02T00:00:00Z".into();
+        let (second, _) = parse(serde_json::json!([later])).unwrap();
+        assert_ne!(first[0]["@id"], second[0]["@id"]);
+        assert!(parse(serde_json::json!([])).is_none());
+        assert!(parse(serde_json::json!([page, page])).is_none());
+        for (field, bad) in [
+            ("@id", "https://other.example/page"),
+            ("@id", "http://feed.example:443/page"),
+            ("@id", "/relative"),
+            ("@id", "https://user@feed.example/page"),
+            ("@name", "../base"),
+            ("@updated", "invalid"),
+        ] {
+            let mut invalid = page.clone();
+            invalid[field] = bad.into();
+            assert!(parse(serde_json::json!([invalid])).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn nuget_audit_follows_only_the_mirrored_index_and_pages() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = v3_upstream(&[
+            ("PackageBaseAddress/3.0.0", "/flat/"),
+            ("VulnerabilityInfo/6.7.0", "/advisories"),
+        ])
+        .await;
+        let data = serde_json::json!({"example":[{"url":"https://example.org/notice","severity":2,"versions":"[1.0,2.0)"}]});
+        let entry = serde_json::json!({
+            "@name":"base",
+            "@id":format!("{}/pages/one.json",upstream.uri()),
+            "@updated":"2026-12-01T00:00:00Z"
+        });
+        mount_gzip_advisory(&upstream, "/advisories", serde_json::json!([entry])).await;
+        set_upstream(&fx.pool, fx.repo_id, &upstream).await;
+        let app = app(&fx);
+        let (_, doc) = get_json(&app, format!("/{}/v3/index.json", fx.repo_key)).await;
+        let mirrored = |entry: &serde_json::Value| {
+            let uri = entry["@id"].as_str().unwrap();
+            assert!(!uri.contains(&upstream.uri()));
+            reqwest::Url::parse(uri)
+                .unwrap()
+                .path()
+                .strip_prefix("/nuget")
+                .unwrap()
+                .to_owned()
+        };
+        let resource = doc["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["@type"] == "VulnerabilityInfo/6.7.0")
+            .expect("mirror must advertise the upstream audit resource");
+        let (status, index) = get_json(&app, mirrored(resource)).await;
+        assert_eq!(status, StatusCode::OK, "{index}");
+        assert_eq!(index[0]["@name"], "base");
+        assert_eq!(index[0]["@updated"], "2026-12-01T00:00:00Z");
+        // Retire the index between discovery and download. A gzip bomb
+        // in the replacement must fail discovery without losing the old link.
+        upstream.reset().await;
+        let mut large = entry.clone();
+        large["comment"] = "x".repeat(300 * 1024).into();
+        mount_gzip_advisory(&upstream, "/advisories", serde_json::json!([large])).await;
+        mount_gzip_advisory(&upstream, "/pages/one.json", data.clone()).await;
+        let (status, _) = get_json(&app, mirrored(resource)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let (status, page) = get_json(&app, mirrored(&index[0])).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(page, data);
+        let (status, _) =
+            get_json(&app, format!("/{}/v3/vulnerabilities/unknown", fx.repo_key)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        fx.teardown().await;
     }
 
     #[tokio::test]
