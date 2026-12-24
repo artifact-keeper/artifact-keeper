@@ -7385,8 +7385,8 @@ pub async fn resolve_virtual_deploy_target(
 /// authenticated caller never ends up below an anonymous one.
 ///
 /// Fails CLOSED: a database error yields the empty set rather than the
-/// unfiltered one, and a per-member action lookup that errors drops that
-/// member.
+/// unfiltered one. [`try_authorize_virtual_members`] surfaces the error
+/// instead, including one from a per-member action lookup.
 ///
 /// [`PermissionService::check_repository_action`]: crate::services::permission_service::PermissionService::check_repository_action
 ///
@@ -7516,40 +7516,59 @@ pub async fn try_authorize_virtual_members(
             // read an internal member directly. Refusing its bytes through the
             // virtual parent would not be a ceiling, only a different URL.
             if member.visibility.allows_authenticated_read() {
-                return true;
+                return Ok(true);
             }
-            match permission_service
+            permission_service
                 .check_repository_action(principal.user_id, member.id, "read", false)
                 .await
-            {
-                Ok(allowed) => allowed,
-                // Fail closed for this member: a flaky lookup must not widen
-                // the member set. Dropping one member (rather than all) keeps a
-                // transient error from emptying a walk the caller is entitled
-                // to.
-                Err(e) => {
-                    tracing::warn!(
-                        virtual_repo_id = %virtual_repo_id,
-                        member_repo_id = %member.id,
-                        error = %e,
-                        "virtual member read-action check failed; denying this member"
-                    );
-                    false
-                }
-            }
+                .map_err(|e| (member.id, e))
         }
     }))
     .await;
+    let allowed = fold_member_read_decisions(virtual_repo_id, decisions)?;
     Ok(log_narrowed(
         virtual_repo_id,
         auth,
         member_count,
         tenant_admitted
             .into_iter()
-            .zip(decisions)
+            .zip(allowed)
             .filter_map(|(member, ok)| ok.then_some(member))
             .collect(),
     ))
+}
+
+/// Fold the per-member read-action results of [`try_authorize_virtual_members`]
+/// into one allow flag per member, in member order.
+///
+/// A lookup ERROR fails the whole walk (503 via [`map_db_err`] on a pool
+/// timeout), the same rule as the visibility query and
+/// [`resolve_virtual_deploy_target`]. It still fails closed (nothing is
+/// served). Dropping only the erroring member turned a pool timeout into a
+/// definitive answer instead: with one member, 404 "no accessible members",
+/// which pip and uv do not retry; with several, the artifact from a
+/// lower-priority member the operator did not intend to serve it.
+#[allow(clippy::result_large_err)]
+fn fold_member_read_decisions(
+    virtual_repo_id: Uuid,
+    decisions: Vec<std::result::Result<bool, (Uuid, crate::error::AppError)>>,
+) -> Result<Vec<bool>, Response> {
+    let mut allowed = Vec::with_capacity(decisions.len());
+    for decision in decisions {
+        match decision {
+            Ok(ok) => allowed.push(ok),
+            Err((member_repo_id, e)) => {
+                tracing::warn!(
+                    virtual_repo_id = %virtual_repo_id,
+                    member_repo_id = %member_repo_id,
+                    error = %e,
+                    "virtual member read-action check failed; failing the request"
+                );
+                return Err(map_db_err(e));
+            }
+        }
+    }
+    Ok(allowed)
 }
 
 /// Record, in the SERVER LOG only, that caller authorization removed members
@@ -23184,6 +23203,32 @@ mod tests {
         let response =
             shadowing_guard_db_err(uuid::Uuid::new_v4(), "maven", sqlx::Error::PoolTimedOut);
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn test_fold_member_read_decisions_pool_timeout_fails_the_walk_503() {
+        // A pool timeout in ONE member's read-action check must fail the whole
+        // virtual walk as a retryable 503, not drop that member: with a single
+        // member the empty set became 404 "no accessible members", which pip
+        // and uv treat as final.
+        let decisions = vec![
+            Ok(true),
+            Err((
+                uuid::Uuid::new_v4(),
+                AppError::Database(sqlx::Error::PoolTimedOut.to_string()),
+            )),
+        ];
+        let response = fold_member_read_decisions(uuid::Uuid::new_v4(), decisions)
+            .expect_err("a member lookup error must fail the walk");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn test_fold_member_read_decisions_keeps_member_order() {
+        let allowed =
+            fold_member_read_decisions(uuid::Uuid::new_v4(), vec![Ok(true), Ok(false), Ok(true)])
+                .expect("no lookup error");
+        assert_eq!(allowed, vec![true, false, true]);
     }
 
     #[test]
