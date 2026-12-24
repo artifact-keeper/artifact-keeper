@@ -12780,12 +12780,19 @@ async fn record_oci_manifest_pull(
         proxy_helpers::record_proxy_download(state, repo.id, &repo.key, &path, ctx).await;
         return;
     }
-    record_oci_manifest_download(state, repo.id, manifest_digest, ctx).await;
+    record_oci_manifest_download(state, repo.id, &repo.image, reference, manifest_digest, ctx)
+        .await;
 }
 
+/// Every name holding the same manifest has a row with its storage key, so
+/// the pull lands on the pulled image's row (#7246): the reference's own row
+/// first, then any of the image, and only then another name's, for a pull of
+/// an image whose rows predate per-image paths.
 async fn record_oci_manifest_download(
     state: &SharedState,
     repo_id: Uuid,
+    image: &str,
+    reference: &str,
     manifest_digest: &str,
     ctx: &crate::api::middleware::download_telemetry::DownloadContext,
 ) {
@@ -12793,10 +12800,18 @@ async fn record_oci_manifest_download(
     match sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM artifacts \
          WHERE repository_id = $1 AND storage_key = $2 AND is_deleted = false \
+         ORDER BY CASE \
+             WHEN path = $3 THEN 0 \
+             WHEN starts_with(path, $4) OR starts_with(path, $5) THEN 1 \
+             ELSE 2 END, \
+             created_at \
          LIMIT 1",
     )
     .bind(repo_id)
     .bind(&manifest_key)
+    .bind(upstream_manifest_path(image, reference))
+    .bind(format!("v2/{image}/manifests/"))
+    .bind(format!("v2/-/{image}/manifests/"))
     .fetch_optional(&state.db)
     .await
     {
@@ -29325,6 +29340,87 @@ mod manifest_digest_db_tests {
         assert_eq!(
             after_repush, only_a,
             "and stays out when the other name pushes the same index"
+        );
+    }
+
+    /// `download_count` of every package `GET /api/v1/packages` lists for
+    /// the repository under `search`, by name.
+    async fn listed_package_downloads(
+        rig: &ScopeRig,
+        search: &str,
+    ) -> std::collections::BTreeMap<String, Option<i64>> {
+        let app = tdh::router_with_auth(
+            crate::api::handlers::packages::router(),
+            rig.fx.state.clone(),
+            tdh::admin_auth(rig.fx.user_id, &rig.fx.username),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!(
+                "/?repository_key={}&search={search}",
+                rig.fx.repo_key
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("packages json");
+        v["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|p| {
+                (
+                    p["name"].as_str().unwrap().to_string(),
+                    p["download_count"].as_i64(),
+                )
+            })
+            .collect()
+    }
+
+    /// #7246: with one image under two names, each name counts only its own
+    /// pulls, where a digest match gave each the pulls of both
+    #[tokio::test]
+    async fn an_image_under_two_names_counts_its_own_pulls_7246() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        push_two_platform_image(&rig, "dl-repro/a", "1").await;
+        push_two_platform_image(&rig, "dl-repro/b", "1").await;
+        for image in ["dl-repro/a", "dl-repro/a", "dl-repro/a", "dl-repro/b"] {
+            assert_eq!(
+                rig.status(Method::GET, image, "manifests/1").await,
+                StatusCode::OK
+            );
+        }
+        // The download rows are written off the request path.
+        let mut recorded = 0i64;
+        for _ in 0..100 {
+            recorded = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM download_statistics ds \
+                 JOIN artifacts a ON a.id = ds.artifact_id \
+                 WHERE a.repository_id = $1",
+            )
+            .bind(rig.fx.repo_id)
+            .fetch_one(&rig.fx.pool)
+            .await
+            .expect("count downloads");
+            if recorded >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let listed = listed_package_downloads(&rig, "dl-repro").await;
+        rig.teardown().await;
+
+        assert_eq!(recorded, 4, "four pulls recorded");
+        assert_eq!(
+            listed,
+            [
+                ("dl-repro/a".to_string(), Some(3)),
+                ("dl-repro/b".to_string(), Some(1))
+            ]
+            .into(),
+            "each name counts its own pulls only"
         );
     }
 
@@ -47167,6 +47263,96 @@ mod proxy_scan_block_tests {
             (config.len() + layer.len()) as i64,
             "an image manifest must be sized from its own config+layers, which is \
              available on a proxy before any blob is fetched"
+        );
+    }
+
+    /// #7246: one image pulled through a Remote under two names counts each
+    /// name's own pulls. A serve records the digest, so a digest match alone
+    /// gave each name the pulls of both.
+    #[tokio::test]
+    async fn remote_image_under_two_names_counts_its_own_pulls_7246() {
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let config = unique_fixture_bytes("cfg-7246");
+        let layer = unique_fixture_bytes("layer-7246");
+        let (manifest, _, _) = image_manifest(&config, &layer);
+
+        let upstream = wiremock::MockServer::start().await;
+        for image in ["dl-7246/a", "dl-7246/b"] {
+            mount_upstream_manifest(&upstream, image, "1", &manifest, IMAGE_MANIFEST_MT, None)
+                .await;
+        }
+        wire_public_remote(&fx, &upstream).await;
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+
+        let mut statuses = Vec::new();
+        for image in ["dl-7246/a", "dl-7246/a", "dl-7246/a", "dl-7246/b"] {
+            let req = Request::builder()
+                .uri(format!("/{}/{image}/manifests/1", fx.repo_key))
+                .header(AUTHORIZATION, format!("Bearer {ANONYMOUS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = tdh::router_anon(router(None), state.clone())
+                .oneshot(req)
+                .await
+                .expect("oneshot");
+            statuses.push(resp.status());
+        }
+        let mut recorded = 0i64;
+        for _ in 0..100 {
+            recorded = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM proxy_download_statistics WHERE repository_id = $1",
+            )
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("count proxy downloads");
+            if recorded >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let app = tdh::router_with_auth(
+            crate::api::handlers::packages::router(),
+            state.clone(),
+            tdh::admin_auth(fx.user_id, "admin-7246"),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!("/?repository_key={}&search=dl-7246", fx.repo_key)),
+        )
+        .await;
+        fx.teardown().await;
+
+        assert!(
+            statuses.iter().all(|s| *s == StatusCode::OK),
+            "{statuses:?}"
+        );
+        assert_eq!(recorded, 4, "four pulls recorded");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("packages json");
+        let listed: std::collections::BTreeMap<String, Option<i64>> = json["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|p| {
+                (
+                    p["name"].as_str().unwrap().to_string(),
+                    p["download_count"].as_i64(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("dl-7246/a".to_string(), Some(3)),
+                ("dl-7246/b".to_string(), Some(1))
+            ]
+            .into(),
+            "each name counts its own pulls only"
         );
     }
 
