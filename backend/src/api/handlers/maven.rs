@@ -2418,7 +2418,7 @@ async fn cached_maven_sha1(
         return None;
     }
     let cached = proxy
-        .get_cached_artifact_by_path(repo_key, &format!("{path}.sha1"))
+        .get_auxiliary_cached_artifact_by_path(repo_key, &format!("{path}.sha1"))
         .await
         .ok()
         .flatten()?;
@@ -13576,6 +13576,15 @@ mod tests {
     /// carried no checksum header Resolver reads.
     #[tokio::test]
     async fn test_remote_jar_download_carries_cached_sha1_header_4573() {
+        check_warm_jar_lookup(true).await;
+    }
+
+    #[tokio::test]
+    async fn missing_sha1_does_not_add_a_lookup_to_a_warm_jar_get_7051() {
+        check_warm_jar_lookup(false).await;
+    }
+
+    async fn check_warm_jar_lookup(has_sidecar: bool) {
         use crate::api::handlers::test_db_helpers as tdh;
         use axum::extract::{Path, State};
         use wiremock::matchers::{method, path as wm_path};
@@ -13601,11 +13610,13 @@ mod tests {
         let sha1_hex = hex::encode(sha1::Sha1::digest(JAR_BODY));
         Mock::given(method("GET"))
             .and(wm_path(format!("/{JAR}.sha1")))
-            .respond_with(
+            .respond_with(if has_sidecar {
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/plain")
-                    .set_body_string(sha1_hex.clone()),
-            )
+                    .set_body_string(sha1_hex.clone())
+            } else {
+                ResponseTemplate::new(404)
+            })
             .mount(&mock)
             .await;
 
@@ -13644,20 +13655,31 @@ mod tests {
             sha1
         };
 
-        // Cold GET: commits the jar and, through the digest gate, caches its
-        // `.sha1`.
+        // Prime the JAR and, when available, the checksum sidecar.
         let _ = get_jar().await;
         tdh::await_proxy_sidecar(&dir.join(format!(
             "proxy-cache/{remote_key}/{JAR}/__cache_meta__.json"
         )))
         .await;
-        tdh::await_proxy_sidecar(&dir.join(format!(
-            "proxy-cache/{remote_key}/{JAR}.sha1/__cache_meta__.json"
-        )))
-        .await;
+        if has_sidecar {
+            tdh::await_proxy_sidecar(&dir.join(format!(
+                "proxy-cache/{remote_key}/{JAR}.sha1/__cache_meta__.json"
+            )))
+            .await;
+        }
         let requests_before = mock.received_requests().await.map(|r| r.len()).unwrap_or(0);
 
-        let warm = get_jar().await;
+        // Only record the warm GET, excluding the cold fill above.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let warm = {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            get_jar().await
+        };
+        let metrics = recorder.handle().render();
+        let lookups: Vec<_> = metrics
+            .lines()
+            .filter(|line| line.starts_with("ak_proxy_cache_lookups_total{"))
+            .collect();
         let requests_after = mock.received_requests().await.map(|r| r.len()).unwrap_or(0);
 
         let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
@@ -13667,9 +13689,12 @@ mod tests {
 
         assert_eq!(
             warm.as_deref(),
-            Some(sha1_hex.as_str()),
-            "a warm Remote jar must carry the SHA-1 of its cached `.sha1`"
+            has_sidecar.then_some(sha1_hex.as_str()),
+            "only a cached sidecar should supply the checksum header"
         );
+        assert_eq!(lookups.len(), 1, "unexpected lookup outcomes: {lookups:?}");
+        assert!(lookups[0].contains(r#"result="hit""#), "{lookups:?}");
+        assert_eq!(lookups[0].split_whitespace().last(), Some("1"));
         assert_eq!(
             requests_after, requests_before,
             "the header is read from the cache, never fetched upstream"
