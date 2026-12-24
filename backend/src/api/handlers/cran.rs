@@ -1931,3 +1931,43 @@ License: MIT + file LICENSE
         tdh::drop_mock_server(server).await;
     }
 }
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream re-dates `PACKAGES` on every sync, so on main one young
+    /// package held it. The young source package stays held
+    #[tokio::test]
+    async fn age_policy_serves_the_cran_index_and_holds_the_young_source_7237() {
+        tdh::assert_age_policy_statuses(
+            "cran",
+            super::router,
+            vec![
+                file(
+                    "src/contrib/PACKAGES",
+                    b"Package: Rcpp\nVersion: 1.0.12\n",
+                    true,
+                ),
+                file("src/contrib/PACKAGES.gz", b"\x1f\x8b gz", true),
+                file("src/contrib/Rcpp_1.0.12.tar.gz", b"young source", true),
+            ],
+            &[
+                ("src/contrib/PACKAGES", StatusCode::OK),
+                ("src/contrib/PACKAGES.gz", StatusCode::OK),
+                ("src/contrib/Rcpp_1.0.12.tar.gz", StatusCode::CONFLICT),
+            ],
+        )
+        .await;
+    }
+}

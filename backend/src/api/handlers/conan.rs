@@ -14170,3 +14170,60 @@ mod streaming_5364 {
         assert_eq!(rows, 0);
     }
 }
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream re-dates the revision listings on every upload, so on
+    /// main one young revision held them. The young file stays held
+    #[tokio::test]
+    async fn age_policy_serves_conan_listings_and_holds_the_young_file_7237() {
+        tdh::assert_age_policy_statuses(
+            "conan",
+            super::router,
+            vec![
+                file(
+                    "v2/conans/zlib/1.3/_/_/latest",
+                    br#"{"revision":"abc","time":"2026-12-17T00:00:00Z"}"#,
+                    true,
+                ),
+                file(
+                    "v2/conans/zlib/1.3/_/_/revisions",
+                    br#"{"revisions":[{"revision":"abc","time":"2026-12-17T00:00:00Z"}]}"#,
+                    true,
+                ),
+                file(
+                    "v2/conans/zlib/1.3/_/_/revisions/abc/files",
+                    br#"{"files":{"conanfile.py":{}}}"#,
+                    true,
+                ),
+                file(
+                    "v2/conans/zlib/1.3/_/_/revisions/abc/files/conanfile.py",
+                    b"young recipe",
+                    true,
+                ),
+            ],
+            &[
+                ("v2/conans/zlib/1.3/_/_/latest", StatusCode::OK),
+                ("v2/conans/zlib/1.3/_/_/revisions", StatusCode::OK),
+                ("v2/conans/zlib/1.3/_/_/revisions/abc/files", StatusCode::OK),
+                (
+                    "v2/conans/zlib/1.3/_/_/revisions/abc/files/conanfile.py",
+                    StatusCode::CONFLICT,
+                ),
+            ],
+        )
+        .await;
+    }
+}

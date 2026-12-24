@@ -13287,7 +13287,8 @@ impl ProxyService {
     /// from their first proxy fetch.
     ///
     /// A version listing (npm packument, PyPI simple page, `maven-metadata.xml`,
-    /// Cargo sparse index) is never held (#5933): upstream bumps its
+    /// Cargo sparse index, and the Go, Composer, RubyGems, Hex, Pub, Conan and
+    /// CRAN listings, #7237) is never held (#5933): upstream bumps its
     /// `Last-Modified` on every publish, so one young release used to hold the
     /// whole listing and every older version with it. The young version's
     /// file is still held when it is fetched.

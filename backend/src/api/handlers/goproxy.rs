@@ -6468,3 +6468,43 @@ mod upstream_failure_6214_tests {
         }
     }
 }
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates `@v/list` and `@latest` at the last release, so
+    /// on main one young version held the listing. The young zip stays held
+    #[tokio::test]
+    async fn age_policy_serves_go_listings_and_holds_the_young_zip_7237() {
+        tdh::assert_age_policy_statuses(
+            "go",
+            super::router,
+            vec![
+                file("example.com/m/@v/list", b"v1.0.0\nv1.1.0\n", true),
+                file(
+                    "example.com/m/@latest",
+                    br#"{"Version":"v1.1.0","Time":"2026-12-17T00:00:00Z"}"#,
+                    true,
+                ),
+                file("example.com/m/@v/v1.1.0.zip", b"young zip", true),
+            ],
+            &[
+                ("example.com/m/@v/list", StatusCode::OK),
+                ("example.com/m/@latest", StatusCode::OK),
+                ("example.com/m/@v/v1.1.0.zip", StatusCode::CONFLICT),
+            ],
+        )
+        .await;
+    }
+}

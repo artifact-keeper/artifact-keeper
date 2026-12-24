@@ -4735,3 +4735,41 @@ mod db_cov_tests {
             .expect("/names verifies against /public_key");
     }
 }
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream re-dates the registry resources on every release, so
+    /// on main one young release held them. The young tarball stays held
+    #[tokio::test]
+    async fn age_policy_serves_hex_listings_and_holds_the_young_tarball_7237() {
+        tdh::assert_age_policy_statuses(
+            "hex",
+            super::router,
+            vec![
+                file("names", b"signed names", true),
+                file("versions", b"signed versions", true),
+                file("packages/jason", b"signed package", true),
+                file("tarballs/jason-1.4.0.tar", b"young tarball", true),
+            ],
+            &[
+                ("names", StatusCode::OK),
+                ("versions", StatusCode::OK),
+                ("packages/jason", StatusCode::OK),
+                ("tarballs/jason-1.4.0.tar", StatusCode::CONFLICT),
+            ],
+        )
+        .await;
+    }
+}

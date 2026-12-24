@@ -6239,3 +6239,28 @@ mod duplicate_entry_tests {
         ));
     }
 }
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    /// #7237: upstream dates `p2/<vendor>/<package>.json` at the last
+    /// release, so on main one young version held the whole document
+    #[tokio::test]
+    async fn age_policy_serves_the_young_p2_document_7237() {
+        tdh::assert_age_policy_statuses(
+            "composer",
+            super::router,
+            vec![DatedFile {
+                path: "p2/acme/lib.json",
+                body: br#"{"packages":{"acme/lib":[{"name":"acme/lib","version":"1.1.0"}]}}"#
+                    .to_vec(),
+                young: true,
+            }],
+            &[("p2/acme/lib.json", StatusCode::OK)],
+        )
+        .await;
+    }
+}
