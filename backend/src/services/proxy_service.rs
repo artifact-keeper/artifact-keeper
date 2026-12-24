@@ -1696,7 +1696,7 @@ pub(crate) enum MemberFetchFailure {
 /// Timeout`, `425 Too Early` and `429 Too Many Requests` are the 4xx statuses
 /// that say "ask again later" (rate limiting on Maven Central or Docker Hub
 /// answers 429), so they are transient like a 5xx.
-fn is_permanent_client_error(status: StatusCode) -> bool {
+pub(crate) fn is_permanent_client_error(status: StatusCode) -> bool {
     status.is_client_error()
         && !matches!(
             status,

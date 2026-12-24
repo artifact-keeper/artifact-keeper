@@ -6275,24 +6275,33 @@ async fn try_upstream_fetch_with_accept(
     .await
     {
         Ok((content, content_type)) => UpstreamFetchOutcome::Fetched(content, content_type),
-        Err(error) if upstream_error_is_definitive_miss(&error) => UpstreamFetchOutcome::Missing,
-        Err(error) if proxy_helpers::is_upstream_auth_failure(&error) => {
-            UpstreamFetchOutcome::UpstreamAuthFailed
-        }
-        Err(error) if proxy_helpers::is_member_hold_response(&error) => {
-            UpstreamFetchOutcome::Held(error)
-        }
-        // #4527: a permanent refusal from the token endpoint (an anonymous
-        // 401/403) is a miss, though it carries `MemberUnavailable`.
-        // #6589: a refusal by the Remote's own limits is kept.
-        Err(error) if upstream_error_is_unavailable(&error) => {
-            match proxy_helpers::UpstreamLimitRefusal::of_response(&error) {
-                Some(refusal) => UpstreamFetchOutcome::LimitRefused(refusal),
-                None => UpstreamFetchOutcome::Unavailable,
-            }
-        }
-        Err(_) => UpstreamFetchOutcome::Indeterminate,
+        Err(error) => upstream_fetch_failure(error),
     }
+}
+
+/// What a failed direct Remote fetch says about the object: the error
+/// [`Response`] a `proxy_helpers` fetch returned, read as an
+/// [`UpstreamFetchOutcome`].
+fn upstream_fetch_failure(error: Response) -> UpstreamFetchOutcome {
+    if upstream_error_is_definitive_miss(&error) {
+        return UpstreamFetchOutcome::Missing;
+    }
+    if proxy_helpers::is_upstream_auth_failure(&error) {
+        return UpstreamFetchOutcome::UpstreamAuthFailed;
+    }
+    if proxy_helpers::is_member_hold_response(&error) {
+        return UpstreamFetchOutcome::Held(error);
+    }
+    // #4527: a permanent refusal from the token endpoint (an anonymous
+    // 401/403) is a miss, though it carries `MemberUnavailable`.
+    // #6589: a refusal by the Remote's own limits is kept.
+    if upstream_error_is_unavailable(&error) {
+        return match proxy_helpers::UpstreamLimitRefusal::of_response(&error) {
+            Some(refusal) => UpstreamFetchOutcome::LimitRefused(refusal),
+            None => UpstreamFetchOutcome::Unavailable,
+        };
+    }
+    UpstreamFetchOutcome::Indeterminate
 }
 
 /// The direct Remote manifest fetch shared by GET and HEAD: the bytes, or
@@ -15766,18 +15775,22 @@ pub(crate) fn build_remote_tags_list_path(n: usize, last: Option<&str>) -> Strin
     path
 }
 
-/// Extract the upstream `last` cursor from an OCI pagination `Link` header.
-fn parse_upstream_pagination_last(link: &str) -> Option<String> {
+/// The target of the `rel="next"` link in an upstream pagination `Link`
+/// header.
+fn next_link_target(link: &str) -> Option<&str> {
     let selected = link
         .split(',')
         .map(str::trim)
         .find(|segment| segment.contains("rel=\"next\""))?;
-
-    let target = selected
+    selected
         .split_once('<')
         .and_then(|(_, rest)| rest.split_once('>'))
-        .map(|(uri, _)| uri)?;
-    let query = target.split_once('?')?.1;
+        .map(|(uri, _)| uri)
+}
+
+/// Extract the upstream `last` cursor from an OCI pagination `Link` header.
+fn parse_upstream_pagination_last(link: &str) -> Option<String> {
+    let query = next_link_target(link)?.split_once('?')?.1;
 
     serde_urlencoded::from_str::<Vec<(String, String)>>(query)
         .ok()?
@@ -15987,55 +16000,29 @@ async fn fetch_upstream_tags_page(
         ),
     })?;
 
-    // This arm PARSES the upstream body (it rebuilds the tag page rather than
-    // forwarding bytes), so the upstream coding must come OFF here rather than
-    // be forwarded: `serde_json::from_slice` over a gzipped tags document fails
-    // and the page 502s. Reachable because the shared HTTP client no longer
-    // decodes upstream bodies and object stores return a stored
-    // `Content-Encoding` regardless of `Accept-Encoding` (#3193; same
-    // decode-before-parse class as the PyPI wheel fallback, surfaced by the
-    // `fetch_upstream_direct_with_link` widening that made the coding visible
-    // to callers at all).
-    let content = match crate::util::content_coding::strip_content_coding(
-        &upstream.content,
-        upstream.content_encoding.as_deref(),
-    ) {
-        Ok(crate::util::content_coding::Decoded::Bytes(bytes)) => bytes,
-        Ok(crate::util::content_coding::Decoded::Unsupported) | Err(_) => {
-            warn!(
-                "Upstream tags/list response for {} used a content coding this build \
-                 cannot decode ({:?})",
-                ctx.image, upstream.content_encoding
-            );
-            return Err(oci_error(
-                StatusCode::BAD_GATEWAY,
-                "UNKNOWN",
-                "invalid upstream tags response",
-            ));
-        }
-    };
-    let link = upstream.link;
+    // This arm PARSES the upstream body, so the coding comes off first
+    // (#3193; same decode-before-parse class as the PyPI wheel fallback).
+    let content = decode_upstream_document(
+        &upstream,
+        "tags/list",
+        ctx.image,
+        crate::util::bounded_archive::max_ingest_decompressed_bytes(),
+    )
+    .ok_or_else(|| invalid_upstream_response("tags"))?;
+    let link = upstream.link.clone();
     let parsed = serde_json::from_slice::<serde_json::Value>(&content).map_err(|e| {
         warn!(
             "Invalid upstream tags/list response for {}: {}",
             ctx.image, e
         );
-        oci_error(
-            StatusCode::BAD_GATEWAY,
-            "UNKNOWN",
-            "invalid upstream tags response",
-        )
+        invalid_upstream_response("tags")
     })?;
     let tags = parsed["tags"].as_array().ok_or_else(|| {
         warn!(
             "Upstream tags/list response for {} is missing a tags array",
             ctx.image
         );
-        oci_error(
-            StatusCode::BAD_GATEWAY,
-            "UNKNOWN",
-            "invalid upstream tags response",
-        )
+        invalid_upstream_response("tags")
     })?;
 
     Ok(UpstreamTagsPage {
@@ -16045,6 +16032,48 @@ async fn fetch_upstream_tags_page(
             .collect(),
         next_last: link.as_deref().and_then(parse_upstream_pagination_last),
     })
+}
+
+/// The `502` for an upstream answer to `what` ("tags", "referrers") that this
+/// registry cannot read.
+fn invalid_upstream_response(what: &str) -> Response {
+    oci_error(
+        StatusCode::BAD_GATEWAY,
+        "UNKNOWN",
+        &format!("invalid upstream {what} response"),
+    )
+}
+
+/// The decoded bytes of an upstream document this registry PARSES (it
+/// rebuilds the answer rather than forwarding bytes), so the upstream coding
+/// must come OFF rather than be forwarded: `serde_json::from_slice` over a
+/// gzipped document fails. Reachable because the shared HTTP client no longer
+/// decodes upstream bodies and object stores return a stored
+/// `Content-Encoding` regardless of `Accept-Encoding` (#3193). The decoded
+/// document may be at most `budget` bytes. `None` when the coding is one this
+/// build cannot decode or the document is over `budget`, logged with
+/// `endpoint` and `image`.
+fn decode_upstream_document<'a>(
+    upstream: &'a crate::services::proxy_service::DirectUpstreamBody,
+    endpoint: &str,
+    image: &str,
+    budget: u64,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    match crate::util::content_coding::strip_content_coding_to(
+        &upstream.content,
+        upstream.content_encoding.as_deref(),
+        budget,
+    ) {
+        Ok(crate::util::content_coding::Decoded::Bytes(bytes)) => Some(bytes),
+        Ok(crate::util::content_coding::Decoded::Unsupported) | Err(_) => {
+            warn!(
+                "Upstream {} response for {} used a content coding this build \
+                 cannot decode ({:?})",
+                endpoint, image, upstream.content_encoding
+            );
+            None
+        }
+    }
 }
 
 async fn collect_upstream_tags(
@@ -16417,9 +16446,11 @@ async fn repo_referrer_rows(
 /// and tags walks apply (#3268 review F2), so a member the caller may not read
 /// contributes nothing and its existence is not leaked. The fallible form is
 /// used because the result is aggregated: a failed member query is answered
-/// as a server error, not as an empty index. Each member is read exactly as a
-/// direct `referrers` request on it would be ([`repo_referrer_rows`]); the
-/// expansion already flattens nested Virtual members into their leaves.
+/// as a server error, not as an empty index. Each member is read from its
+/// local rows ([`repo_referrer_rows`]): a hosted member's referrers, and the
+/// referrers a Remote member has cached by proxying them. A Remote member's
+/// upstream is not asked (a direct request on the Remote asks it, #7213).
+/// The expansion already flattens nested Virtual members into their leaves.
 async fn virtual_referrer_rows(
     state: &SharedState,
     repo: &OciRepoInfo,
@@ -16450,20 +16481,252 @@ async fn virtual_referrer_rows(
     Ok(merged)
 }
 
+/// One descriptor of an upstream's referrers index: the fields a referrers
+/// descriptor carries (distribution-spec 1.1, "Listing Referrers").
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpstreamReferrer {
+    media_type: String,
+    digest: String,
+    size: i64,
+    #[serde(default)]
+    artifact_type: Option<String>,
+    #[serde(default)]
+    annotations: Option<serde_json::Value>,
+}
+
+/// The part of an upstream's referrers index this registry lists.
+#[derive(serde::Deserialize)]
+struct UpstreamReferrersIndex {
+    manifests: Vec<UpstreamReferrer>,
+}
+
+impl From<UpstreamReferrer> for ReferrerRow {
+    fn from(d: UpstreamReferrer) -> Self {
+        Self {
+            manifest_digest: d.digest,
+            media_type: d.media_type,
+            artifact_type: d.artifact_type,
+            size_bytes: d.size,
+            annotations: d.annotations,
+        }
+    }
+}
+
+/// The `404` that tells a client the Referrers API is not available for this
+/// Remote, so it falls back to the referrers tag schema (distribution-spec
+/// 1.1, "Unavailable Referrers API").
+fn remote_referrers_unavailable() -> Response {
+    oci_error(
+        StatusCode::NOT_FOUND,
+        "MANIFEST_UNKNOWN",
+        "the upstream registry does not serve the referrers API",
+    )
+}
+
+/// How many pages of an upstream's referrers list a Remote follows (#7213).
+/// Past it the pages read so far are listed and a warning is logged.
+const MAX_UPSTREAM_REFERRERS_PAGES: usize = 16;
+
+/// Why a Remote's upstream listed no referrers (#7213).
+enum UpstreamReferrersFailure {
+    /// The upstream has no Referrers API this Remote can use: it answered
+    /// `404`/`410` or another permanent `4xx`, or its token service refused
+    /// an anonymous Remote (#4527).
+    NoApi,
+    /// The upstream could not answer; the error to return when this Remote
+    /// has no referrers of the subject cached.
+    Failed(Response),
+}
+
+/// Whether a failed upstream referrers request is the upstream refusing the
+/// route rather than failing to answer: a permanent `4xx` other than
+/// `404`/`410` (`400`, `405`: a registry that does not know the route), or a
+/// permanent refusal by its token service, which a manifest pull reads as a
+/// miss (#4527). Refused upstream credentials are not one (#4453).
+fn upstream_refused_referrers_route(error: &Response) -> bool {
+    if proxy_helpers::is_upstream_auth_failure(error) {
+        return false;
+    }
+    let upstream_status = error
+        .headers()
+        .get(proxy_helpers::UPSTREAM_STATUS_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| StatusCode::from_bytes(value.as_bytes()).ok());
+    proxy_helpers::is_token_endpoint_refusal(error)
+        || upstream_status.is_some_and(crate::services::proxy_service::is_permanent_client_error)
+}
+
+/// A failed upstream referrers request, read as an [`UpstreamReferrersFailure`]
+/// with the error a Remote manifest pull answers for the same failure: the
+/// `503` (or the Remote's limit refusal), refused upstream credentials as
+/// `502 DENIED` (#4453), any other failure a `502`.
+fn upstream_referrers_failure(error: Response) -> UpstreamReferrersFailure {
+    if upstream_refused_referrers_route(&error) {
+        return UpstreamReferrersFailure::NoApi;
+    }
+    let outcome = upstream_fetch_failure(error);
+    if let Some(response) = outcome.upstream_auth_error() {
+        return UpstreamReferrersFailure::Failed(response);
+    }
+    if outcome.is_unavailable() {
+        return UpstreamReferrersFailure::Failed(oci_unavailable_answer(outcome.limit_refusal()));
+    }
+    match outcome.into_hold_refusal() {
+        Ok(refusal) => UpstreamReferrersFailure::Failed(refusal),
+        Err(UpstreamFetchOutcome::Missing) => UpstreamReferrersFailure::NoApi,
+        Err(_) => UpstreamReferrersFailure::Failed(oci_error(
+            StatusCode::BAD_GATEWAY,
+            "UNKNOWN",
+            "failed to fetch referrers from upstream",
+        )),
+    }
+}
+
+/// The query of the upstream's next referrers page, from its `Link` header.
+/// Only a `next` link whose path ends in the same referrers `route`
+/// (`v2/<image>/referrers/<digest>`) is followed, never one to another
+/// repository; only its query is used, re-encoded, on a request to this
+/// Remote's own upstream, so a link to another host is never fetched.
+fn upstream_referrers_next_query(link: &str, route: &str) -> Option<String> {
+    let (path, query) = next_link_target(link)?.split_once('?')?;
+    if !path.ends_with(&format!("/{route}")) {
+        return None;
+    }
+    let pairs = serde_urlencoded::from_str::<Vec<(String, String)>>(query).ok()?;
+    let query = serde_urlencoded::to_string(pairs).ok()?;
+    (!query.is_empty()).then_some(query)
+}
+
+/// The referrers of `digest` as the Remote's upstream lists them, following
+/// its pages (#7213). Goes through the same upstream path as `tags/list`
+/// (origin policy, upstream filter, upstream credentials, limits) and is not
+/// cached: referrers are added to a subject over time.
+async fn upstream_referrer_rows(
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo: &OciRepoInfo,
+    upstream_url: &str,
+    digest: &str,
+) -> Result<Vec<ReferrerRow>, UpstreamReferrersFailure> {
+    let image = normalize_docker_image(&repo.image, upstream_url);
+    let route = format!("v2/{image}/referrers/{digest}");
+    let mut rows = Vec::new();
+    let mut query: Option<String> = None;
+    for _ in 0..MAX_UPSTREAM_REFERRERS_PAGES {
+        let path = match &query {
+            Some(query) => format!("{route}?{query}"),
+            None => route.clone(),
+        };
+        let page = proxy_helpers::proxy_fetch_uncached_with_link(
+            proxy,
+            repo.id,
+            &repo.key,
+            upstream_url,
+            &path,
+        )
+        .await
+        .map_err(upstream_referrers_failure)?;
+        let invalid = || UpstreamReferrersFailure::Failed(invalid_upstream_response("referrers"));
+        // The body was read under the metadata cap; decode it under the same.
+        let content = decode_upstream_document(
+            &page,
+            "referrers",
+            &image,
+            proxy_helpers::DEFAULT_METADATA_MAX_BYTES as u64,
+        )
+        .ok_or_else(invalid)?;
+        let index = serde_json::from_slice::<UpstreamReferrersIndex>(&content).map_err(|e| {
+            warn!("Invalid upstream referrers response for {}: {}", image, e);
+            invalid()
+        })?;
+        rows.extend(index.manifests.into_iter().map(ReferrerRow::from));
+        let next = page
+            .link
+            .as_deref()
+            .and_then(|link| upstream_referrers_next_query(link, &route));
+        match next {
+            Some(next) if query.as_deref() != Some(next.as_str()) => query = Some(next),
+            _ => return Ok(rows),
+        }
+    }
+    warn!(
+        "Listing only the first {} pages of the upstream referrers of {}@{}",
+        MAX_UPSTREAM_REFERRERS_PAGES, image, digest
+    );
+    Ok(rows)
+}
+
+/// The referrers of `digest` this Remote has cached ([`repo_referrer_rows`]:
+/// proxying a manifest records its subject edge), or `otherwise` when it has
+/// none.
+async fn cached_referrer_rows_or(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    digest: &str,
+    otherwise: Response,
+) -> Result<Vec<ReferrerRow>, Response> {
+    let rows = repo_referrer_rows(state, repo, digest)
+        .await
+        .map_err(|e| oci_db_error(&e))?;
+    if rows.is_empty() {
+        return Err(otherwise);
+    }
+    Ok(rows)
+}
+
+/// The referrers of `digest` through a Remote repository (#7213): its
+/// upstream's own Referrers API answer, all pages of it.
+///
+/// An upstream without a Referrers API answers `404` (ghcr.io does), and so
+/// does this Remote then, so the client falls back to the referrers tag
+/// schema, whose tags the Remote proxies like any other; a permanent refusal
+/// of the route is read the same way ([`upstream_refused_referrers_route`]).
+///
+/// When the Remote may not ask its upstream (cache-only) or the upstream
+/// could not answer, the Remote lists the referrers it has cached: proxying a
+/// manifest records its subject edge, so a signature pulled through the
+/// Remote is still listed. With none cached, a cache-only Remote answers the
+/// `404`, and an upstream that could not answer the error a manifest pull
+/// answers ([`upstream_referrers_failure`]).
+async fn remote_referrer_rows(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    digest: &str,
+) -> Result<Vec<ReferrerRow>, Response> {
+    let (Some(upstream_url), Some(proxy)) =
+        (repo.upstream_url.as_deref(), state.proxy_service.as_ref())
+    else {
+        return cached_referrer_rows_or(state, repo, digest, remote_referrers_unavailable()).await;
+    };
+    if proxy.upstream_mode(repo.id).await.is_cache_only() {
+        return cached_referrer_rows_or(state, repo, digest, remote_referrers_unavailable()).await;
+    }
+    match upstream_referrer_rows(proxy, repo, upstream_url, digest).await {
+        Ok(rows) => Ok(rows),
+        Err(UpstreamReferrersFailure::NoApi) => Err(remote_referrers_unavailable()),
+        Err(UpstreamReferrersFailure::Failed(error)) => {
+            cached_referrer_rows_or(state, repo, digest, error).await
+        }
+    }
+}
+
 /// `GET /v2/<name>/referrers/<digest>` (distribution-spec 1.1, #3108).
 ///
 /// Returns an image index whose `manifests` are descriptors of every manifest
-/// in this repository whose `subject` points at `<digest>` — an empty index
-/// (200, not 404) when there are none or when the subject itself was never
-/// pushed, per spec. Auth mirrors `handle_tags_list`: pull scope, anonymous
-/// only on public repositories, and the #3261 read gate for authenticated
-/// principals.
+/// in this repository whose `subject` points at `<digest>` — on a hosted or
+/// Virtual repository an empty index (200, not 404) when there are none or
+/// when the subject itself was never pushed, per spec. Auth mirrors
+/// `handle_tags_list`: pull scope, anonymous only on public repositories, and
+/// the #3261 read gate for authenticated principals.
 ///
 /// Subject edges are recorded at manifest-PUT time (hosted repos, the only
-/// ones that accept pushes), so a Remote repository answers from the same
-/// local table — typically the empty index. A Virtual repository owns no
-/// rows: it answers the merged referrers of its members (#5792), see
-/// [`virtual_referrer_rows`].
+/// ones that accept pushes) and when a Remote caches a proxied manifest. A
+/// Remote answers with its upstream's referrers, or the upstream's `404` when
+/// the upstream has no Referrers API, and with the referrers it has cached
+/// when it may not ask its upstream or the upstream cannot answer (#7213),
+/// see [`remote_referrer_rows`]. A Virtual
+/// repository owns no rows: it answers the merged referrers of its members
+/// (#5792), see [`virtual_referrer_rows`].
 async fn handle_referrers(
     state: &SharedState,
     headers: &HeaderMap,
@@ -16490,6 +16753,11 @@ async fn handle_referrers(
         // set is narrowed to what this caller may read (#3268 review F2).
         let auth = virtual_caller_auth(claims.as_ref());
         match virtual_referrer_rows(state, &repo, auth.as_ref(), digest).await {
+            Ok(rows) => rows,
+            Err(resp) => return resp,
+        }
+    } else if repo.repo_type == RepositoryType::Remote {
+        match remote_referrer_rows(state, &repo, digest).await {
             Ok(rows) => rows,
             Err(resp) => return resp,
         }
@@ -54890,6 +55158,613 @@ mod oci_read_authz_tests {
                  the private member's"
             );
         }
+    }
+
+    /// #7213: a PRIVATE Remote docker repository proxying `upstream`, readable
+    /// by the fixture's member, with the fixture's state rewired to a real
+    /// proxy service so a request on the Remote reaches `upstream`. Returns the
+    /// Remote's id, key and storage dir, and the proxy cache dir to keep alive.
+    async fn add_remote(
+        f: &mut ReadFixture,
+        upstream: &str,
+    ) -> (Uuid, String, std::path::PathBuf, tempfile::TempDir) {
+        let (remote_id, remote_key, remote_dir) =
+            tdh::create_repo(&f.pool, "remote", "docker").await;
+        sqlx::query("UPDATE repositories SET upstream_url = $2 WHERE id = $1")
+            .bind(remote_id)
+            .bind(upstream)
+            .execute(&f.pool)
+            .await
+            .expect("point the remote at the upstream");
+        tdh::grant_repo_access(&f.pool, remote_id, f.member_id).await;
+        let cache = tempfile::tempdir().expect("proxy cache dir");
+        let cache_path = cache.path().to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(f.pool.clone(), cache_path);
+        f.state = tdh::build_state_with_proxy(f.pool.clone(), cache_path, proxy);
+        (remote_id, remote_key, remote_dir, cache)
+    }
+
+    async fn remove_remote(f: &ReadFixture, remote_id: Uuid, remote_dir: &std::path::Path) {
+        let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+            .bind(remote_id)
+            .execute(&f.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(remote_id)
+            .execute(&f.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(remote_dir);
+    }
+
+    /// The `errors[0].code` of an OCI error body, or `""`.
+    fn oci_error_code(body: &Bytes) -> String {
+        let error: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        error["errors"][0]["code"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// Answer `GET <path>` on `upstream` with `response`.
+    async fn mount_get(
+        upstream: &wiremock::MockServer,
+        path: String,
+        response: wiremock::ResponseTemplate,
+    ) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(path))
+            .respond_with(response)
+            .mount(upstream)
+            .await;
+    }
+
+    /// An upstream referrers index listing `manifests`.
+    fn upstream_referrers_page(manifests: serde_json::Value) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200)
+            .insert_header("content-type", OCI_INDEX_MEDIA_TYPE)
+            .set_body_json(serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_INDEX_MEDIA_TYPE,
+                "manifests": manifests,
+            }))
+    }
+
+    fn referrer_digests(body: &Bytes) -> Vec<String> {
+        let index: serde_json::Value = serde_json::from_slice(body).expect("index json");
+        index["manifests"]
+            .as_array()
+            .expect("manifests array")
+            .iter()
+            .map(|d| d["digest"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// #7213: `GET /v2/<remote>/<image>/referrers/<digest>` answered `200` with
+    /// an empty index, read from the local `oci_manifest_subjects` table a
+    /// Remote never fills. An upstream without a Referrers API (ghcr.io
+    /// answers `404`) keeps signatures under the referrers tag schema, and a
+    /// client only falls back to it on a `404` (distribution-spec 1.1,
+    /// "Unavailable Referrers API"), so cosign reported "no signatures found"
+    /// for images signed upstream. The Remote now forwards the upstream's
+    /// `404`. Control: a hosted repository, which supports the Referrers API,
+    /// still answers an unknown subject with `200` and an empty index.
+    #[tokio::test]
+    async fn remote_referrers_forward_upstream_404_7213() {
+        let Some(mut f) = ReadFixture::setup().await else {
+            return;
+        };
+        let subject = format!("sha256:{}", "5".repeat(64));
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v2/{IMAGE}/referrers/{subject}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(404)
+                    .set_body_json(serde_json::json!({"errors": [{"code": "MANIFEST_UNKNOWN",
+                                               "message": "manifest unknown"}]})),
+            )
+            .mount(&upstream)
+            .await;
+        let (remote_id, remote_key, remote_dir, _cache) = add_remote(&mut f, &upstream.uri()).await;
+        let member_bearer = f.bearer(f.member_id).await;
+
+        let (remote_status, remote_body, remote_headers) = f
+            .call_with_headers(
+                "GET",
+                format!("/{remote_key}/{IMAGE}/referrers/{subject}"),
+                &member_bearer,
+            )
+            .await;
+        let (hosted_status, hosted_body, _) = f
+            .call_with_headers(
+                "GET",
+                format!("/{}/{IMAGE}/referrers/{subject}", f.repo_key),
+                &member_bearer,
+            )
+            .await;
+        let upstream_requests = upstream.received_requests().await.unwrap_or_default();
+
+        remove_remote(&f, remote_id, &remote_dir).await;
+        f.teardown().await;
+
+        assert_eq!(
+            remote_status,
+            StatusCode::NOT_FOUND,
+            "a Remote whose upstream has no Referrers API must answer 404 so the \
+             client falls back to the referrers tag schema, not an empty 200 index; \
+             got {}",
+            String::from_utf8_lossy(&remote_body)
+        );
+        assert_eq!(
+            oci_error_code(&remote_body),
+            "MANIFEST_UNKNOWN",
+            "the 404 is the referrers answer, not a repository resolution miss"
+        );
+        assert!(
+            remote_headers.get("OCI-Filters-Applied").is_none(),
+            "a 404 applies no filter"
+        );
+        assert_eq!(
+            upstream_requests.len(),
+            1,
+            "the Remote must ask its upstream exactly once"
+        );
+
+        assert_eq!(hosted_status, StatusCode::OK, "control: hosted keeps 200");
+        assert!(
+            referrer_digests(&hosted_body).is_empty(),
+            "control: hosted lists an unknown subject as the empty index"
+        );
+    }
+
+    /// #7213: a Remote whose upstream HAS a Referrers API lists the upstream's
+    /// referrers. The `artifactType` filter is applied here, to the upstream's
+    /// full list, so `OCI-Filters-Applied` is set exactly when this registry
+    /// filtered, as on hosted and Virtual repositories. The read gate runs
+    /// before the upstream is contacted: an anonymous or ungranted caller of
+    /// the private Remote is refused and causes no upstream request.
+    #[tokio::test]
+    async fn remote_referrers_list_upstream_referrers_7213() {
+        const SIG_TYPE: &str = "application/vnd.example.sig";
+        const SBOM_TYPE: &str = "application/vnd.example.sbom";
+        let Some(mut f) = ReadFixture::setup().await else {
+            return;
+        };
+        let subject = format!("sha256:{}", "5".repeat(64));
+        let sig_d = format!("sha256:{}", "a".repeat(64));
+        let sbom_d = format!("sha256:{}", "b".repeat(64));
+        let upstream_index = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX_MEDIA_TYPE,
+            "manifests": [
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                 "digest": sig_d, "size": 512, "artifactType": SIG_TYPE,
+                 "annotations": {"org.example.marker": "sig"}},
+                {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                 "digest": sbom_d, "size": 640, "artifactType": SBOM_TYPE},
+            ],
+        });
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v2/{IMAGE}/referrers/{subject}"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", OCI_INDEX_MEDIA_TYPE)
+                    .set_body_json(upstream_index),
+            )
+            .mount(&upstream)
+            .await;
+        let (remote_id, remote_key, remote_dir, _cache) = add_remote(&mut f, &upstream.uri()).await;
+        let member_bearer = f.bearer(f.member_id).await;
+        let outsider = f.add_user(false).await;
+        let outsider_bearer = f.bearer(outsider).await;
+        let anon = format!("Bearer {ANONYMOUS_TOKEN}");
+        let path = format!("/{remote_key}/{IMAGE}/referrers/{subject}");
+        let filtered_path = format!("{path}?artifactType=application%2Fvnd.example.sbom");
+
+        let (anon_status, _, _) = f.call_with_headers("GET", path.clone(), &anon).await;
+        let (outsider_status, _, _) = f
+            .call_with_headers("GET", path.clone(), &outsider_bearer)
+            .await;
+        let refused_upstream_requests = upstream.received_requests().await.unwrap_or_default();
+        let (status, body, headers) = f
+            .call_with_headers("GET", path.clone(), &member_bearer)
+            .await;
+        let (filtered, filtered_body, filtered_headers) = f
+            .call_with_headers("GET", filtered_path, &member_bearer)
+            .await;
+
+        remove_remote(&f, remote_id, &remote_dir).await;
+        f.teardown().await;
+
+        assert_eq!(
+            anon_status,
+            StatusCode::UNAUTHORIZED,
+            "anonymous is challenged on a private Remote"
+        );
+        assert_ne!(
+            outsider_status,
+            StatusCode::OK,
+            "an ungranted caller is refused the private Remote"
+        );
+        assert!(
+            refused_upstream_requests.is_empty(),
+            "a refused caller must not cause an upstream request"
+        );
+
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(headers.get(CONTENT_TYPE).unwrap(), OCI_INDEX_MEDIA_TYPE);
+        assert!(
+            headers.get("OCI-Filters-Applied").is_none(),
+            "no artifactType param, no OCI-Filters-Applied header"
+        );
+        let index: serde_json::Value = serde_json::from_slice(&body).expect("index json");
+        assert_eq!(index["schemaVersion"], 2);
+        assert_eq!(index["mediaType"], OCI_INDEX_MEDIA_TYPE);
+        assert_eq!(
+            index["manifests"][0],
+            serde_json::json!({"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                               "digest": sig_d, "size": 512, "artifactType": SIG_TYPE,
+                               "annotations": {"org.example.marker": "sig"}}),
+            "the upstream's descriptor is listed as the upstream gave it"
+        );
+        assert_eq!(referrer_digests(&body), vec![sig_d.clone(), sbom_d.clone()]);
+
+        assert_eq!(filtered, StatusCode::OK);
+        assert_eq!(
+            filtered_headers.get("OCI-Filters-Applied").unwrap(),
+            "artifactType"
+        );
+        assert_eq!(referrer_digests(&filtered_body), vec![sbom_d.clone()]);
+    }
+
+    /// #7213: an upstream that cannot answer is not "no Referrers API". A 5xx
+    /// is the retryable `503` a Remote manifest pull answers (#6417), and a
+    /// body that is not an image index is a gateway error; neither may become
+    /// the `404` that sends a client to the tag schema, nor an empty index.
+    #[tokio::test]
+    async fn remote_referrers_upstream_failures_are_not_a_miss_7213() {
+        let Some(mut f) = ReadFixture::setup().await else {
+            return;
+        };
+        let down = format!("sha256:{}", "5".repeat(64));
+        let garbled = format!("sha256:{}", "6".repeat(64));
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v2/{IMAGE}/referrers/{down}"
+            )))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&upstream)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v2/{IMAGE}/referrers/{garbled}"
+            )))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("<html>"))
+            .mount(&upstream)
+            .await;
+        let (remote_id, remote_key, remote_dir, _cache) = add_remote(&mut f, &upstream.uri()).await;
+        let member_bearer = f.bearer(f.member_id).await;
+
+        let (down_status, down_body, _) = f
+            .call_with_headers(
+                "GET",
+                format!("/{remote_key}/{IMAGE}/referrers/{down}"),
+                &member_bearer,
+            )
+            .await;
+        let (garbled_status, garbled_body, _) = f
+            .call_with_headers(
+                "GET",
+                format!("/{remote_key}/{IMAGE}/referrers/{garbled}"),
+                &member_bearer,
+            )
+            .await;
+
+        remove_remote(&f, remote_id, &remote_dir).await;
+        f.teardown().await;
+
+        assert_eq!(
+            down_status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            String::from_utf8_lossy(&down_body)
+        );
+        assert_eq!(
+            garbled_status,
+            StatusCode::BAD_GATEWAY,
+            "{}",
+            String::from_utf8_lossy(&garbled_body)
+        );
+    }
+
+    /// #7213 review: a Remote caches the manifests it proxies, and with them
+    /// the subject edge of a referrer pulled through it. When it may not ask
+    /// its upstream (cache-only) or the upstream cannot answer, it lists those
+    /// cached referrers rather than a `404` or `503` that makes a signed image
+    /// look unsigned. With nothing cached the `503` (upstream down) and the
+    /// `404` (cache-only) stand, and a cache-only Remote never asks upstream.
+    #[tokio::test]
+    async fn remote_referrers_list_cached_referrers_without_upstream_7213() {
+        let Some(mut f) = ReadFixture::setup().await else {
+            return;
+        };
+        let subject = format!("sha256:{}", "7".repeat(64));
+        let uncached = format!("sha256:{}", "8".repeat(64));
+        let signature = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "artifactType": "application/vnd.example.sig",
+            "config": {"mediaType": "application/vnd.oci.empty.v1+json",
+                       "digest": format!("sha256:{}", "e".repeat(64)), "size": 2},
+            "layers": [],
+            "subject": {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                        "digest": subject, "size": 512},
+        }))
+        .unwrap();
+        let sig_d = compute_sha256(&signature);
+        let upstream = wiremock::MockServer::start().await;
+        mount_get(
+            &upstream,
+            format!("/v2/{IMAGE}/manifests/{sig_d}"),
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                .set_body_bytes(signature),
+        )
+        .await;
+        for digest in [&subject, &uncached] {
+            mount_get(
+                &upstream,
+                format!("/v2/{IMAGE}/referrers/{digest}"),
+                wiremock::ResponseTemplate::new(500),
+            )
+            .await;
+        }
+        let (remote_id, remote_key, remote_dir, _cache) = add_remote(&mut f, &upstream.uri()).await;
+        let bearer = f.bearer(f.member_id).await;
+        let referrers = |digest: &str| format!("/{remote_key}/{IMAGE}/referrers/{digest}");
+
+        let (pull, pull_body, _) = f
+            .call_with_headers(
+                "GET",
+                format!("/{remote_key}/{IMAGE}/manifests/{sig_d}"),
+                &bearer,
+            )
+            .await;
+        let (down, down_body, _) = f
+            .call_with_headers("GET", referrers(&subject), &bearer)
+            .await;
+        let (down_uncached, _, _) = f
+            .call_with_headers("GET", referrers(&uncached), &bearer)
+            .await;
+        crate::services::upstream_mode::save_upstream_mode(
+            &f.pool,
+            remote_id,
+            crate::services::upstream_mode::UpstreamMode::CacheOnly,
+        )
+        .await
+        .expect("store cache_only");
+        let asked_online = upstream.received_requests().await.unwrap_or_default().len();
+        let (offline, offline_body, _) = f
+            .call_with_headers("GET", referrers(&subject), &bearer)
+            .await;
+        let (offline_uncached, offline_uncached_body, _) = f
+            .call_with_headers("GET", referrers(&uncached), &bearer)
+            .await;
+        let asked = upstream.received_requests().await.unwrap_or_default().len();
+
+        remove_remote(&f, remote_id, &remote_dir).await;
+        f.teardown().await;
+
+        assert_eq!(
+            pull,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&pull_body)
+        );
+        assert_eq!(
+            down,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&down_body)
+        );
+        assert_eq!(
+            referrer_digests(&down_body),
+            vec![sig_d.clone()],
+            "an upstream that cannot answer: the cached referrer is listed"
+        );
+        assert_eq!(
+            down_uncached,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "nothing cached: the upstream failure stands"
+        );
+        assert_eq!(
+            offline,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&offline_body)
+        );
+        assert_eq!(
+            referrer_digests(&offline_body),
+            vec![sig_d],
+            "cache-only: the cached referrer is listed"
+        );
+        assert_eq!(offline_uncached, StatusCode::NOT_FOUND);
+        assert_eq!(oci_error_code(&offline_uncached_body), "MANIFEST_UNKNOWN");
+        assert_eq!(
+            asked, asked_online,
+            "a cache-only Remote never asks upstream"
+        );
+    }
+
+    /// #7213 review: an upstream that refuses the referrers route with another
+    /// permanent 4xx (`400`, `405`) has no Referrers API this Remote can use,
+    /// nor has one whose token service refuses an anonymous Remote (#4527, a
+    /// miss on a manifest pull): both answer `404 MANIFEST_UNKNOWN`, so the
+    /// client falls back to the tag schema. With upstream credentials
+    /// configured that token refusal is the manifest pull's `502 DENIED`
+    /// (#4453).
+    #[tokio::test]
+    async fn remote_referrers_upstream_refusals_7213() {
+        let Some(mut f) = ReadFixture::setup().await else {
+            return;
+        };
+        // The token realm goes through the SSRF guard, which refuses loopback.
+        let (upstream, _ssrf_guard) = tdh::non_loopback_mock_server().await;
+        let bad_request = format!("sha256:{}", "1".repeat(64));
+        let not_allowed = format!("sha256:{}", "2".repeat(64));
+        let token_refused = format!("sha256:{}", "3".repeat(64));
+        for (digest, status) in [(&bad_request, 400), (&not_allowed, 405)] {
+            mount_get(
+                &upstream,
+                format!("/v2/{IMAGE}/referrers/{digest}"),
+                wiremock::ResponseTemplate::new(status),
+            )
+            .await;
+        }
+        mount_get(
+            &upstream,
+            format!("/v2/{IMAGE}/referrers/{token_refused}"),
+            wiremock::ResponseTemplate::new(401).insert_header(
+                "www-authenticate",
+                format!(
+                    r#"Bearer realm="{}/token",service="reg.test""#,
+                    upstream.uri()
+                )
+                .as_str(),
+            ),
+        )
+        .await;
+        mount_get(
+            &upstream,
+            "/token".to_string(),
+            wiremock::ResponseTemplate::new(401),
+        )
+        .await;
+        let (remote_id, remote_key, remote_dir, _cache) = add_remote(&mut f, &upstream.uri()).await;
+        let bearer = f.bearer(f.member_id).await;
+        let referrers = |digest: &str| format!("/{remote_key}/{IMAGE}/referrers/{digest}");
+
+        let mut answers = Vec::new();
+        for digest in [&bad_request, &not_allowed, &token_refused] {
+            let (status, body, _) = f.call_with_headers("GET", referrers(digest), &bearer).await;
+            answers.push((digest.clone(), status, oci_error_code(&body)));
+        }
+        crate::services::upstream_auth::save_upstream_auth(
+            &f.pool,
+            remote_id,
+            "basic",
+            &crate::services::upstream_auth::build_credentials_json(
+                &crate::services::upstream_auth::UpstreamAuthType::Basic {
+                    username: "svc-7213".to_string(),
+                    password: Uuid::new_v4().simple().to_string(),
+                },
+            ),
+        )
+        .await
+        .expect("save upstream credentials");
+        let (denied, denied_body, _) = f
+            .call_with_headers("GET", referrers(&token_refused), &bearer)
+            .await;
+
+        remove_remote(&f, remote_id, &remote_dir).await;
+        f.teardown().await;
+
+        for (digest, status, code) in answers {
+            assert_eq!(
+                (status, code.as_str()),
+                (StatusCode::NOT_FOUND, "MANIFEST_UNKNOWN"),
+                "{digest}"
+            );
+        }
+        assert_eq!(
+            denied,
+            StatusCode::BAD_GATEWAY,
+            "{}",
+            String::from_utf8_lossy(&denied_body)
+        );
+        assert_eq!(oci_error_code(&denied_body), "DENIED");
+    }
+
+    /// #7213 review: an upstream that pages its referrers (`Link: <...>;
+    /// rel="next"`) is listed in full, because a `200` without `Link` reads as
+    /// the complete list and an `artifactType` match on a later page must not
+    /// be reported absent. Only a `next` link on the same referrers route is
+    /// followed, never one to another repository.
+    #[tokio::test]
+    async fn remote_referrers_follow_upstream_pages_7213() {
+        const SBOM_TYPE: &str = "application/vnd.example.sbom";
+        let Some(mut f) = ReadFixture::setup().await else {
+            return;
+        };
+        let subject = format!("sha256:{}", "9".repeat(64));
+        let sig_d = format!("sha256:{}", "a".repeat(64));
+        let sbom_d = format!("sha256:{}", "b".repeat(64));
+        let route = format!("/v2/{IMAGE}/referrers/{subject}");
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(route.clone()))
+            .and(wiremock::matchers::query_param_is_missing("next_token"))
+            .respond_with(
+                upstream_referrers_page(serde_json::json!([
+                    {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                     "digest": sig_d, "size": 512, "artifactType": "application/vnd.example.sig"},
+                ]))
+                .insert_header(
+                    "link",
+                    format!(r#"<{route}?n=1&next_token=p2>; rel="next""#).as_str(),
+                ),
+            )
+            .mount(&upstream)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(route.clone()))
+            .and(wiremock::matchers::query_param("next_token", "p2"))
+            .respond_with(
+                upstream_referrers_page(serde_json::json!([
+                    {"mediaType": "application/vnd.oci.image.manifest.v1+json",
+                     "digest": sbom_d, "size": 640, "artifactType": SBOM_TYPE},
+                ]))
+                .insert_header(
+                    "link",
+                    format!(
+                        r#"<https://elsewhere.test/v2/other/referrers/{subject}?next_token=p3>; rel="next""#
+                    )
+                    .as_str(),
+                ),
+            )
+            .mount(&upstream)
+            .await;
+        let (remote_id, remote_key, remote_dir, _cache) = add_remote(&mut f, &upstream.uri()).await;
+        let bearer = f.bearer(f.member_id).await;
+        let path = format!("/{remote_key}/{IMAGE}/referrers/{subject}");
+
+        let (status, body, headers) = f.call_with_headers("GET", path.clone(), &bearer).await;
+        let (filtered, filtered_body, _) = f
+            .call_with_headers(
+                "GET",
+                format!("{path}?artifactType=application%2Fvnd.example.sbom"),
+                &bearer,
+            )
+            .await;
+        let asked = upstream.received_requests().await.unwrap_or_default().len();
+
+        remove_remote(&f, remote_id, &remote_dir).await;
+        f.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(headers.get("link").is_none(), "the list is complete");
+        assert_eq!(referrer_digests(&body), vec![sig_d, sbom_d.clone()]);
+        assert_eq!(filtered, StatusCode::OK);
+        assert_eq!(referrer_digests(&filtered_body), vec![sbom_d]);
+        assert_eq!(
+            asked, 4,
+            "two pages per request, the foreign link not followed"
+        );
     }
 
     /// #3325, driven end-to-end through the real `tags/list` route: a grant
