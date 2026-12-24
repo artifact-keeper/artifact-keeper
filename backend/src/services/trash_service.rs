@@ -1001,6 +1001,8 @@ pub(crate) mod tests {
                     fixed_version: None,
                     source: Some("grype".to_string()),
                     source_url: None,
+                    fix_state: "unknown".to_string(),
+                    match_type: "unknown".to_string(),
                     finding_class: FindingClass::Vulnerability,
                 }],
             )

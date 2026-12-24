@@ -331,9 +331,14 @@ pub(crate) struct ProxyBlockCandidate {
     /// whose proxy path runs the gate can block (#4582).
     pub format: String,
     pub max_severity: Option<String>,
+    pub max_fixable_severity: Option<String>,
     pub proxy_scan_action: String,
     pub block_on_policy_violation: bool,
+    pub block_only_if_fix_available: bool,
     pub severity_threshold: String,
+    /// NULL for a verdict recorded before fix evidence existed (#5233): the
+    /// gate treats it as unknown and keeps blocking under the opt-in.
+    pub has_fix_available: Option<bool>,
 }
 
 /// Count the distinct digests that at least one repository's proxy scan gate
@@ -351,9 +356,12 @@ pub(crate) fn count_blocked_proxy_digests(rows: &[ProxyBlockCandidate]) -> i64 {
             proxy_gate_refuses(
                 &r.format,
                 r.block_on_policy_violation,
+                r.block_only_if_fix_available,
                 &r.severity_threshold,
                 &r.proxy_scan_action,
                 r.max_severity.as_deref(),
+                r.has_fix_available,
+                r.max_fixable_severity.as_deref(),
             )
         })
         .map(|r| r.checksum_sha256.as_str())
@@ -368,20 +376,29 @@ pub(crate) fn count_blocked_proxy_digests(rows: &[ProxyBlockCandidate]) -> i64 {
 /// The one predicate the dashboard count and the blocked listings share
 /// (#4380, #4510, #4777), so they cannot disagree with each other or with the
 /// gate.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn proxy_gate_refuses(
     format: &str,
     block_on_policy_violation: bool,
+    block_only_if_fix_available: bool,
     severity_threshold: &str,
     proxy_scan_action: &str,
     max_severity: Option<&str>,
+    has_fix_available: Option<bool>,
+    max_fixable_severity: Option<&str>,
 ) -> bool {
     crate::formats::format_key_enforces_scan_on_proxy(format)
         && crate::services::scan_config_service::proxy_severity_gate_for_row(
             block_on_policy_violation,
             severity_threshold,
             proxy_scan_action,
+            block_only_if_fix_available,
         )
-        .blocks(max_severity.and_then(Severity::from_str_loose))
+        .blocks_with_fix(
+            max_severity.and_then(Severity::from_str_loose),
+            has_fix_available,
+            max_fixable_severity.and_then(Severity::from_str_loose),
+        )
 }
 
 /// Whether a repository's proxy scan gate would refuse a stored `vulnerable`
@@ -393,15 +410,21 @@ pub(crate) fn proxy_gate_refuses(
 pub(crate) fn proxy_gate_would_refuse(
     format: &str,
     block_on_policy_violation: bool,
+    block_only_if_fix_available: bool,
     severity_threshold: &str,
     max_severity: Option<&str>,
+    has_fix_available: Option<bool>,
+    max_fixable_severity: Option<&str>,
 ) -> bool {
     proxy_gate_refuses(
         format,
         block_on_policy_violation,
+        block_only_if_fix_available,
         severity_threshold,
         crate::services::proxy_scan_service::ProxyScanAction::FailClosed.as_db_str(),
         max_severity,
+        has_fix_available,
+        max_fixable_severity,
     )
 }
 
@@ -415,8 +438,11 @@ pub(crate) fn count_would_block_proxy_digests(rows: &[ProxyBlockCandidate]) -> i
             proxy_gate_would_refuse(
                 &r.format,
                 r.block_on_policy_violation,
+                r.block_only_if_fix_available,
                 &r.severity_threshold,
                 r.max_severity.as_deref(),
+                r.has_fix_available,
+                r.max_fixable_severity.as_deref(),
             )
         })
         .map(|r| r.checksum_sha256.as_str())
@@ -468,6 +494,7 @@ pub struct ProxyBlockedEntry {
     pub path: String,
     pub checksum_sha256: String,
     pub max_severity: Option<String>,
+    pub max_fixable_severity: Option<String>,
     pub findings_count: i32,
     pub critical_count: i32,
     pub high_count: i32,
@@ -476,8 +503,10 @@ pub struct ProxyBlockedEntry {
     pub scanned_at: chrono::DateTime<chrono::Utc>,
     /// The serving repository's gate settings the row was judged under.
     pub block_on_policy_violation: bool,
+    pub block_only_if_fix_available: bool,
     pub severity_threshold: String,
     pub proxy_scan_action: String,
+    pub has_fix_available: Option<bool>,
 }
 
 /// Where a keyset-paged blocked-proxy listing resumes (#4987): the
@@ -1094,7 +1123,8 @@ const SCAN_FINDING_COLUMNS: &str =
     "id, scan_result_id, artifact_id, severity, title, description, \
      cve_id, affected_component, affected_version, fixed_version, source, source_url, \
      is_acknowledged, acknowledged_by, acknowledged_reason, acknowledged_at, \
-     acknowledgement_id, acknowledgement_expires_at, created_at, finding_class";
+     acknowledgement_id, acknowledgement_expires_at, created_at, finding_class, \
+     fix_state, match_type";
 
 impl ScanResultService {
     pub fn new(db: PgPool) -> Self {
@@ -2036,11 +2066,11 @@ impl ScanResultService {
             INSERT INTO scan_findings (
                 scan_result_id, artifact_id, severity, title, description,
                 cve_id, affected_component, affected_version, fixed_version,
-                source, source_url, finding_class
+                source, source_url, finding_class, fix_state, match_type
             )
             SELECT $1, $2, severity, title, description,
                    cve_id, affected_component, affected_version, fixed_version,
-                   source, source_url, finding_class
+                   source, source_url, finding_class, fix_state, match_type
             FROM scan_findings
             WHERE scan_result_id = $3
             "#,
@@ -2272,11 +2302,11 @@ impl ScanResultService {
             INSERT INTO scan_findings (
                 scan_result_id, artifact_id, severity, title, description,
                 cve_id, affected_component, affected_version, fixed_version,
-                source, source_url, finding_class
+                source, source_url, finding_class, fix_state, match_type
             )
             SELECT $1, $2, severity, title, description,
                    cve_id, affected_component, affected_version, fixed_version,
-                   source, source_url, finding_class
+                   source, source_url, finding_class, fix_state, match_type
             FROM scan_findings
             WHERE scan_result_id = $3
             "#,
@@ -3866,9 +3896,9 @@ impl ScanResultService {
         sqlx::query_as(
             r#"
             SELECT DISTINCT psr.checksum_sha256, r.format::text AS format,
-                   psr.max_severity,
+                   psr.max_severity, psr.max_fixable_severity, psr.has_fix_available,
                    sc.proxy_scan_action, sc.block_on_policy_violation,
-                   sc.severity_threshold
+                   sc.block_only_if_fix_available, sc.severity_threshold
             FROM scan_configs sc
             JOIN repositories r ON r.id = sc.repository_id
             JOIN LATERAL (
@@ -3946,9 +3976,12 @@ impl ScanResultService {
             proxy_gate_refuses(
                 &r.repository_format,
                 r.block_on_policy_violation,
+                r.block_only_if_fix_available,
                 &r.severity_threshold,
                 &r.proxy_scan_action,
                 r.max_severity.as_deref(),
+                r.has_fix_available,
+                r.max_fixable_severity.as_deref(),
             )
         });
         Ok(rows)
@@ -3986,9 +4019,12 @@ impl ScanResultService {
                 if proxy_gate_refuses(
                     &entry.repository_format,
                     entry.block_on_policy_violation,
+                    entry.block_only_if_fix_available,
                     &entry.severity_threshold,
                     &entry.proxy_scan_action,
                     entry.max_severity.as_deref(),
+                    entry.has_fix_available,
+                    entry.max_fixable_severity.as_deref(),
                 ) {
                     page.entries.push(entry);
                     if page.entries.len() >= limit {
@@ -4021,8 +4057,11 @@ impl ScanResultService {
             proxy_gate_would_refuse(
                 &r.repository_format,
                 r.block_on_policy_violation,
+                r.block_only_if_fix_available,
                 &r.severity_threshold,
                 r.max_severity.as_deref(),
+                r.has_fix_available,
+                r.max_fixable_severity.as_deref(),
             )
         });
         Ok(rows)
@@ -4108,10 +4147,12 @@ impl ScanResultService {
             SELECT r.id AS repository_id, r.key AS repository_key,
                    r.format::text AS repository_format,
                    cached.path, psr.checksum_sha256, psr.max_severity,
+                   psr.max_fixable_severity,
                    psr.findings_count, psr.critical_count, psr.high_count,
                    psr.medium_count, psr.low_count, psr.scanned_at,
-                   sc.block_on_policy_violation, sc.severity_threshold,
-                   sc.proxy_scan_action
+                   psr.has_fix_available,
+                   sc.block_on_policy_violation, sc.block_only_if_fix_available,
+                   sc.severity_threshold, sc.proxy_scan_action
             FROM scan_configs sc
             JOIN repositories r ON r.id = sc.repository_id
             JOIN LATERAL (
@@ -4199,6 +4240,8 @@ fn unstorable_finding(findings: &[RawFinding]) -> Option<String> {
             ("fixed_version", f.fixed_version.as_deref()),
             ("source", f.source.as_deref()),
             ("source_url", f.source_url.as_deref()),
+            ("fix_state", Some(f.fix_state.as_str())),
+            ("match_type", Some(f.match_type.as_str())),
         ];
         let problem = text_columns.iter().find_map(|(column, value)| {
             let value = (*value)?;
@@ -4273,16 +4316,18 @@ where
         .collect();
     let sources: Vec<Option<&str>> = findings.iter().map(|f| f.source.as_deref()).collect();
     let source_urls: Vec<Option<&str>> = findings.iter().map(|f| f.source_url.as_deref()).collect();
+    let fix_states: Vec<&str> = findings.iter().map(|f| f.fix_state.as_str()).collect();
+    let match_types: Vec<&str> = findings.iter().map(|f| f.match_type.as_str()).collect();
     let finding_classes: Vec<&str> = findings.iter().map(|f| f.finding_class.as_str()).collect();
 
     sqlx::query!(
         r#"
             INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title,
                 description, cve_id, affected_component, affected_version, fixed_version,
-                source, source_url, finding_class)
+                source, source_url, fix_state, match_type, finding_class)
             SELECT $1, $2, severity, title, description,
                    cve_id, affected_component, affected_version, fixed_version,
-                   source, source_url, finding_class
+                   source, source_url, fix_state, match_type, finding_class
             FROM UNNEST(
                 $3::text[],
                 $4::text[],
@@ -4293,9 +4338,12 @@ where
                 $9::text[],
                 $10::text[],
                 $11::text[],
-                $12::text[]
+                $12::text[],
+                $13::text[],
+                $14::text[]
             ) AS t(severity, title, description, cve_id, affected_component,
-                   affected_version, fixed_version, source, source_url, finding_class)
+                   affected_version, fixed_version, source, source_url,
+                   fix_state, match_type, finding_class)
             "#,
         scan_result_id,
         artifact_id,
@@ -4308,6 +4356,8 @@ where
         &fixed_versions as &[Option<&str>],
         &sources as &[Option<&str>],
         &source_urls as &[Option<&str>],
+        &fix_states as &[&str],
+        &match_types as &[&str],
         &finding_classes as &[&str],
     )
     .execute(executor)
@@ -4520,9 +4570,12 @@ mod tests {
             format: format.to_string(),
             checksum_sha256: digest.to_string(),
             max_severity: max_severity.map(str::to_string),
+            max_fixable_severity: max_severity.map(str::to_string),
             proxy_scan_action: action.to_string(),
             block_on_policy_violation,
+            block_only_if_fix_available: false,
             severity_threshold: threshold.to_string(),
+            has_fix_available: None,
         }
     }
 
@@ -4546,6 +4599,39 @@ mod tests {
         ];
         assert_eq!(count_blocked_proxy_digests(&rows), 3);
         assert_eq!(count_blocked_proxy_digests(&[]), 0);
+    }
+
+    /// #5233: the dashboard counts agree with the gate on fix evidence: only
+    /// an explicit "no fix" is released under the opt-in, including in the
+    /// `would_block` preview of a record-only repository.
+    #[test]
+    fn test_blocked_digest_counts_follow_fix_evidence() {
+        let mut no_fix = block_candidate("a", Some("high"), "fail_open", true, "high");
+        no_fix.block_only_if_fix_available = true;
+        no_fix.has_fix_available = Some(false);
+        assert_eq!(count_blocked_proxy_digests(&[no_fix.clone()]), 0);
+        assert_eq!(count_would_block_proxy_digests(&[no_fix.clone()]), 0);
+        assert!(!proxy_gate_would_refuse(
+            "pypi",
+            true,
+            true,
+            "high",
+            Some("high"),
+            Some(false),
+            Some("high")
+        ));
+
+        for fix in [None, Some(true)] {
+            let mut row = no_fix.clone();
+            row.has_fix_available = fix;
+            assert_eq!(count_blocked_proxy_digests(&[row.clone()]), 1);
+            assert_eq!(count_would_block_proxy_digests(&[row]), 1);
+        }
+
+        let mut record_only = no_fix;
+        record_only.proxy_scan_action = "record_only".to_string();
+        assert_eq!(count_blocked_proxy_digests(&[record_only.clone()]), 0);
+        assert_eq!(count_would_block_proxy_digests(&[record_only]), 0);
     }
 
     /// #5232: the preview is the gate's own predicate asked with an enforcing
@@ -4575,16 +4661,30 @@ mod tests {
                         None,
                     ] {
                         let ctx = format!("{format} {block} {threshold} {severity:?}");
-                        let would = proxy_gate_would_refuse(format, block, threshold, severity);
+                        let would = proxy_gate_would_refuse(
+                            format, block, false, threshold, severity, None, severity,
+                        );
                         for action in ["fail_open", "fail_closed"] {
                             assert_eq!(
                                 would,
-                                proxy_gate_refuses(format, block, threshold, action, severity),
+                                proxy_gate_refuses(
+                                    format, block, false, threshold, action, severity, None,
+                                    severity
+                                ),
                                 "{ctx}: an enforcing repository lists exactly the preview"
                             );
                         }
                         assert!(
-                            !proxy_gate_refuses(format, block, threshold, "record_only", severity),
+                            !proxy_gate_refuses(
+                                format,
+                                block,
+                                false,
+                                threshold,
+                                "record_only",
+                                severity,
+                                None,
+                                severity
+                            ),
                             "{ctx}: record-only itself keeps refusing nothing"
                         );
 
@@ -4599,10 +4699,13 @@ mod tests {
                             medium_count: 0,
                             low_count: 0,
                             max_severity: severity.map(str::to_string),
+                            has_fix_available: None,
+                            max_fixable_severity: severity.map(str::to_string),
                             scanner_version: Some("v".to_string()),
                             scanned_at: now,
                         };
-                        let gate = proxy_severity_gate_for_row(block, threshold, "fail_closed");
+                        let gate =
+                            proxy_severity_gate_for_row(block, threshold, "fail_closed", false);
                         let enforced = crate::formats::format_key_enforces_scan_on_proxy(format);
                         for action in [ProxyScanAction::FailOpen, ProxyScanAction::FailClosed] {
                             assert_eq!(
@@ -4904,6 +5007,8 @@ mod tests {
             affected_component: Some("webapp".to_string()),
             affected_version: Some("2.0".to_string()),
             fixed_version: Some("2.1".to_string()),
+            fix_state: crate::models::security::UNKNOWN_EVIDENCE.to_string(),
+            match_type: crate::models::security::UNKNOWN_EVIDENCE.to_string(),
             source: Some("scanner".to_string()),
             source_url: None,
             is_acknowledged: false,
@@ -4934,6 +5039,8 @@ mod tests {
             affected_component: None,
             affected_version: None,
             fixed_version: None,
+            fix_state: crate::models::security::UNKNOWN_EVIDENCE.to_string(),
+            match_type: crate::models::security::UNKNOWN_EVIDENCE.to_string(),
             source: None,
             source_url: None,
             is_acknowledged: true,
@@ -4967,6 +5074,7 @@ mod tests {
             source: Some("trivy".to_string()),
             source_url: Some("https://nvd.nist.gov/vuln/detail/CVE-2024-1234".to_string()),
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         };
         assert_eq!(finding.severity, Severity::Critical);
         assert_eq!(finding.title, "CVE-2024-1234");
@@ -4985,6 +5093,7 @@ mod tests {
             source: None,
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         };
         assert_eq!(finding.severity, Severity::Info);
         assert!(finding.description.is_none());
@@ -5006,6 +5115,7 @@ mod tests {
             source: Some("trivy".to_string()),
             source_url: None,
             finding_class: crate::models::security::FindingClass::Vulnerability,
+            ..Default::default()
         }
     }
 
@@ -5789,6 +5899,7 @@ mod tests {
                     source: Some(scan_type.to_string()),
                     source_url: None,
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    ..Default::default()
                 })
                 .collect();
             svc.create_findings(scan.id, artifact_id, &raw)
@@ -6002,6 +6113,83 @@ mod tests {
             assert_agree("after the rescan", &views().await, 0, 1, 1, 1);
         }
 
+        /// #5233 regression: a vulnerable scan-on-proxy verdict must decode
+        /// into `ProxyBlockCandidate`, which carries `max_fixable_severity`.
+        /// When the candidate SELECT left the column out, every vulnerable
+        /// proxy row failed to decode and the security dashboard (and
+        /// `count_proxy_blocked`) returned 500.
+        ///
+        /// Own database: the dashboard counts every repository.
+        #[tokio::test]
+        async fn dashboard_summary_counts_a_vulnerable_proxy_verdict_5233() {
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return;
+            };
+            let pool = iso.pool.clone();
+            let svc = ScanResultService::new(pool.clone());
+
+            let repo_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url) \
+                 VALUES ($1, $2, $2, $3, 'remote', 'docker', 'https://registry.example.test')",
+            )
+            .bind(repo_id)
+            .bind(format!("scan-svc-5233-{}", repo_id.as_simple()))
+            .bind(format!("/tmp/test-artifacts/{repo_id}"))
+            .execute(&pool)
+            .await
+            .expect("insert remote repo");
+            sqlx::query(
+                "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, scan_on_proxy, \
+                     block_on_policy_violation, severity_threshold, proxy_scan_action) \
+                 VALUES ($1, true, false, true, true, 'high', 'fail_open')",
+            )
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("insert scan config");
+
+            let digest = format!("{:0>64}", Uuid::new_v4().as_simple());
+            sqlx::query(
+                "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
+                 VALUES ($1, $2, $3, 'layer')",
+            )
+            .bind(format!("sha256:{digest}"))
+            .bind(format!("sha256:{}", "e".repeat(64)))
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("insert blob ref");
+            sqlx::query(
+                "INSERT INTO proxy_scan_results (checksum_sha256, scan_type, verdict, \
+                     findings_count, critical_count, max_severity, has_fix_available, \
+                     max_fixable_severity, scanner_version, repository_id) \
+                 VALUES ($1, $2, 'vulnerable', 1, 1, 'critical', true, 'critical', 'grype-test', $3)",
+            )
+            .bind(&digest)
+            .bind(crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("insert vulnerable proxy verdict");
+
+            let dash = svc
+                .get_dashboard_summary()
+                .await
+                .expect("dashboard summary must decode a vulnerable proxy verdict");
+            assert_eq!(
+                dash.proxy_blocked, 1,
+                "the critical proxied image is blocked"
+            );
+            assert_eq!(dash.policy_violations_blocked, 1);
+            assert_eq!(
+                svc.count_proxy_blocked()
+                    .await
+                    .expect("count_proxy_blocked"),
+                1
+            );
+        }
+
         /// Build a completed source scan with one High finding.
         async fn seed_completed_source_scan(
             svc: &ScanResultService,
@@ -6026,6 +6214,7 @@ mod tests {
                     source: Some("test".to_string()),
                     source_url: None,
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    ..Default::default()
                 }],
             )
             .await
@@ -6258,6 +6447,7 @@ mod tests {
                 source: Some("osv".to_string()),
                 source_url: None,
                 finding_class: class,
+                ..Default::default()
             }
         }
 
@@ -8964,6 +9154,7 @@ mod tests {
                     source: Some("trivy".into()),
                     source_url: None,
                     finding_class: crate::models::security::FindingClass::Vulnerability,
+                    ..Default::default()
                 })
                 .collect();
 
