@@ -11659,27 +11659,44 @@ pub fn age_gate_params(info: &RepoInfo) -> crate::services::age_gate_service::Ag
 }
 
 /// HTTP 451 JSON body when a package version is blocked by the age gate with no LKG.
+///
+/// `status` is the review's state (`pending` or `rejected`) and the message
+/// matches it (#7393). A `null` `requested_age_days` means the version's age
+/// is unknown.
 pub fn age_gate_blocked_body(
     review_id: uuid::Uuid,
+    status: crate::services::age_gate_service::AgeGateReviewStatus,
     package: &str,
     version: &str,
     min_age_days: i32,
     requested_age_days: Option<i64>,
 ) -> serde_json::Value {
+    use crate::services::age_gate_service::AgeGateReviewStatus;
+
+    debug_assert_ne!(status, AgeGateReviewStatus::Approved);
+    let message = match (status, requested_age_days) {
+        (AgeGateReviewStatus::Rejected, _) => "Package version was rejected by a reviewer",
+        (_, None) => "Package version has no known age and is pending review",
+        (_, Some(_)) => {
+            "Package version is younger than the configured age threshold and is pending review"
+        }
+    };
     serde_json::json!({
         "error": "age_gate_blocked",
         "review_id": review_id,
+        "status": status.as_str(),
         "package": package,
         "version": version,
         "min_age_days": min_age_days,
         "requested_age_days": requested_age_days,
-        "message": "Package version is younger than the configured age threshold and is pending review"
+        "message": message
     })
 }
 
 /// HTTP 451 response when a package version is blocked by the age gate with no LKG.
 pub fn age_gate_blocked_response(
     review_id: uuid::Uuid,
+    status: crate::services::age_gate_service::AgeGateReviewStatus,
     package: &str,
     version: &str,
     min_age_days: i32,
@@ -11687,6 +11704,7 @@ pub fn age_gate_blocked_response(
 ) -> Response {
     let body = age_gate_blocked_body(
         review_id,
+        status,
         package,
         version,
         min_age_days,
@@ -12258,7 +12276,24 @@ pub fn age_gate_unavailable_response(repo_key: &str, package: &str) -> Response 
 #[derive(Debug)]
 pub struct AgeGateSubstitution {
     pub review_id: Uuid,
+    pub status: crate::services::age_gate_service::AgeGateReviewStatus,
+    pub requested_age_days: Option<i64>,
     pub last_known_good: crate::services::age_gate_service::LastKnownGood,
+}
+
+impl AgeGateSubstitution {
+    /// The 451 for a protocol that cannot serve the last-known-good version,
+    /// the same body as a block without one.
+    pub fn blocked_response(&self, package: &str, version: &str, min_age_days: i32) -> Response {
+        age_gate_blocked_response(
+            self.review_id,
+            self.status,
+            package,
+            version,
+            min_age_days,
+            self.requested_age_days,
+        )
+    }
 }
 
 #[allow(clippy::result_large_err)]
@@ -12279,6 +12314,8 @@ pub async fn enforce_age_gate(
     let Some(svc) = svc else {
         return Err(age_gate_unavailable_response(&params.key, package));
     };
+    let requested_age_days =
+        || published_at.map(|p| AgeGateService::package_age_days(p, chrono::Utc::now()));
     match svc
         .check(params, package, version, published_at)
         .await
@@ -12287,25 +12324,26 @@ pub async fn enforce_age_gate(
         AgeGateDecision::Allow => Ok(None),
         AgeGateDecision::Block {
             review_id,
+            status,
             last_known_good: Some(lkg),
         } => Ok(Some(AgeGateSubstitution {
             review_id,
+            status,
+            requested_age_days: requested_age_days(),
             last_known_good: lkg,
         })),
         AgeGateDecision::Block {
             review_id,
+            status,
             last_known_good: None,
-        } => {
-            let requested_age_days =
-                published_at.map(|p| AgeGateService::package_age_days(p, chrono::Utc::now()));
-            Err(age_gate_blocked_response(
-                review_id,
-                package,
-                version,
-                params.age_gate_min_age_days,
-                requested_age_days,
-            ))
-        }
+        } => Err(age_gate_blocked_response(
+            review_id,
+            status,
+            package,
+            version,
+            params.age_gate_min_age_days,
+            requested_age_days(),
+        )),
     }
 }
 
@@ -31210,8 +31248,9 @@ mod tests {
 
     #[test]
     fn age_gate_blocked_body_fields() {
+        use crate::services::age_gate_service::AgeGateReviewStatus::Pending;
         let id = uuid::Uuid::new_v4();
-        let body = age_gate_blocked_body(id, "lodash", "4.0.0", 7, Some(2));
+        let body = age_gate_blocked_body(id, Pending, "lodash", "4.0.0", 7, Some(2));
         assert_eq!(body["error"], "age_gate_blocked");
         assert_eq!(body["review_id"], id.to_string());
         assert_eq!(body["package"], "lodash");
@@ -31219,11 +31258,56 @@ mod tests {
         assert_eq!(body["requested_age_days"], 2);
     }
 
+    /// #7393: the body names the review's state and its message matches it,
+    /// the other fields stay as they were.
+    #[test]
+    fn age_gate_blocked_body_names_the_review_state_7393() {
+        use crate::services::age_gate_service::AgeGateReviewStatus::{Pending, Rejected};
+        let id = uuid::Uuid::new_v4();
+        let cases = [
+            (
+                Pending,
+                Some(2),
+                "Package version is younger than the configured age threshold and is pending review",
+            ),
+            (
+                Pending,
+                None,
+                "Package version has no known age and is pending review",
+            ),
+            (
+                Rejected,
+                Some(2),
+                "Package version was rejected by a reviewer",
+            ),
+            (
+                Rejected,
+                None,
+                "Package version was rejected by a reviewer",
+            ),
+        ];
+        for (status, age, message) in cases {
+            let body = age_gate_blocked_body(id, status, "lodash", "4.0.0", 7, age);
+            assert_eq!(body["status"], status.as_str(), "{body}");
+            assert_eq!(body["message"], message, "{body}");
+            assert_eq!(body["error"], "age_gate_blocked");
+            assert_eq!(body["review_id"], id.to_string());
+            assert_eq!(body["requested_age_days"].as_i64(), age);
+        }
+    }
+
     /// RFC 7725 makes a 451 cacheable by default; the age-gate hold is
     /// temporary, so the answer must never be stored by a cache (#5253).
     #[test]
     fn age_gate_blocked_response_is_not_cacheable() {
-        let resp = age_gate_blocked_response(uuid::Uuid::new_v4(), "lodash", "4.0.0", 7, Some(2));
+        let resp = age_gate_blocked_response(
+            uuid::Uuid::new_v4(),
+            crate::services::age_gate_service::AgeGateReviewStatus::Pending,
+            "lodash",
+            "4.0.0",
+            7,
+            Some(2),
+        );
         assert_eq!(resp.status(), StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
         assert_eq!(
             resp.headers()
@@ -32407,6 +32491,7 @@ mod tests {
         assert_eq!(body["error"], "age_gate_blocked");
         assert_eq!(body["package"], "seam-pkg");
         assert_eq!(body["min_age_days"], 30);
+        assert_eq!(body["status"], "pending");
         let (count,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM age_gate_reviews \
              WHERE repository_id = $1 AND package_name = 'seam-pkg' AND status = 'pending'",

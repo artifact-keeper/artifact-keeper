@@ -300,6 +300,7 @@ mod tests {
         use GateOutcome::*;
         let age = AgeGate {
             review_id: None,
+            review_status: crate::services::age_gate_service::AgeGateReviewStatus::Pending,
             min_age_days: 7,
             requested_age_days: None,
         };

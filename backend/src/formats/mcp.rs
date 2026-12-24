@@ -28,6 +28,7 @@ use uuid::Uuid;
 use crate::error::{AppError, Result};
 use crate::formats::FormatHandler;
 use crate::models::repository::RepositoryFormat;
+use crate::services::age_gate_service::AgeGateReviewStatus;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -2715,6 +2716,7 @@ pub enum HoldKind {
     /// allows (`FirstSeen` basis for server versions).
     AgeGate {
         review_id: Option<Uuid>,
+        review_status: AgeGateReviewStatus,
         min_age_days: i64,
         requested_age_days: Option<i64>,
     },
@@ -2741,6 +2743,7 @@ pub enum GateOutcome {
     ScanPolicy,
     AgeGate {
         review_id: Option<Uuid>,
+        review_status: AgeGateReviewStatus,
         min_age_days: i64,
         requested_age_days: Option<i64>,
     },
@@ -2893,16 +2896,22 @@ pub fn decide_mcp_serve(
         }
         Some(HoldKind::AgeGate {
             review_id,
+            review_status,
             min_age_days,
             requested_age_days,
         }) => {
             return refuse(
                 "age_gate",
                 "mcp_age_gate_blocked",
-                "This server version is newer than the age policy allows",
+                if review_status == AgeGateReviewStatus::Rejected {
+                    "This server version was rejected by a reviewer"
+                } else {
+                    "This server version is newer than the age policy allows"
+                },
                 serde_json::json!({
                     "gate": "age_gate",
                     "review_id": review_id,
+                    "review_status": review_status.as_str(),
                     "min_age_days": min_age_days,
                     "requested_age_days": requested_age_days,
                 }),
@@ -2931,17 +2940,23 @@ pub fn decide_mcp_serve(
             }
             GateOutcome::AgeGate {
                 review_id,
+                review_status,
                 min_age_days,
                 requested_age_days,
             } => {
                 return refuse(
                     "age_gate",
                     "mcp_age_gate_blocked",
-                    "A package this server version runs is newer than the age policy allows",
+                    if *review_status == AgeGateReviewStatus::Rejected {
+                        "A package this server version runs was rejected by a reviewer"
+                    } else {
+                        "A package this server version runs is newer than the age policy allows"
+                    },
                     serde_json::json!({
                         "package": gate.package,
                         "gate": "age_gate",
                         "review_id": review_id,
+                        "review_status": review_status.as_str(),
                         "min_age_days": min_age_days,
                         "requested_age_days": requested_age_days,
                     }),
@@ -4410,6 +4425,7 @@ mod tests {
         use ServerStatus::*;
         let age = GateOutcome::AgeGate {
             review_id: Some(Uuid::nil()),
+            review_status: AgeGateReviewStatus::Pending,
             min_age_days: 7,
             requested_age_days: Some(2),
         };
@@ -4464,6 +4480,7 @@ mod tests {
                     Active,
                     Some(HoldKind::AgeGate {
                         review_id: None,
+                        review_status: AgeGateReviewStatus::Pending,
                         min_age_days: 3,
                         requested_age_days: Some(1),
                     }),
@@ -4586,6 +4603,35 @@ mod tests {
             ),
             (Some(7), Some(2))
         );
+        // #7393: the server version's own age hold names the review state,
+        // `status` stays the HTTP status.
+        for (review_status, detail) in [
+            (
+                AgeGateReviewStatus::Pending,
+                "This server version is newer than the age policy allows",
+            ),
+            (
+                AgeGateReviewStatus::Rejected,
+                "This server version was rejected by a reviewer",
+            ),
+        ] {
+            let hold = HoldKind::AgeGate {
+                review_id: Some(Uuid::from_u128(9)),
+                review_status,
+                min_age_days: 3,
+                requested_age_days: Some(1),
+            };
+            let ServeDecision::Refuse { status, body, .. } =
+                decide_mcp_serve(&state(Active, Some(hold), false), &[], ReasonGated)
+            else {
+                panic!()
+            };
+            assert_eq!(status, 404);
+            assert_eq!(body["status"], 404, "{body}");
+            assert_eq!(body["error"], "mcp_age_gate_blocked");
+            assert_eq!(body["review_status"], review_status.as_str(), "{body}");
+            assert_eq!(body["detail"], detail, "{body}");
+        }
         let ServeDecision::Refuse { body: a, .. } = decide_mcp_serve(
             &state(Active, None, false),
             &[gate(GateOutcome::Unavailable)],

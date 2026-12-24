@@ -24874,6 +24874,121 @@ mod age_gate_member_miss_5150_tests {
         );
     }
 
+    /// The anonymous tarball answer of a direct gated npm Remote over
+    /// `upstream`, through the router.
+    async fn direct_remote_download(
+        fx: &tdh::Fixture,
+        upstream: &MockServer,
+    ) -> (
+        SharedState,
+        impl Fn() -> futures::future::BoxFuture<'static, (StatusCode, Bytes)>,
+    ) {
+        sqlx::query(
+            "UPDATE repositories SET upstream_url = $1, is_public = true, \
+             age_gate_enabled = true, age_gate_min_age_days = 7 WHERE id = $2",
+        )
+        .bind(upstream.uri())
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("gate the remote");
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        let state = tdh::build_state_with_proxy_and_age_gate(fx.pool.clone(), &storage, proxy);
+        let repo_key = fx.repo_key.clone();
+        let download_state = state.clone();
+        let download = move || -> futures::future::BoxFuture<'static, (StatusCode, Bytes)> {
+            let state = download_state.clone();
+            let repo_key = repo_key.clone();
+            Box::pin(async move {
+                let uri = format!("/{repo_key}/@example-org/example-package/-/{TARBALL}");
+                tdh::send(tdh::router_anon(super::router(), state), tdh::get(uri)).await
+            })
+        };
+        (state, download)
+    }
+
+    fn json_451(status: StatusCode, body: &Bytes) -> serde_json::Value {
+        assert_eq!(status.as_u16(), 451, "{}", String::from_utf8_lossy(body));
+        serde_json::from_slice(body).expect("451 body")
+    }
+
+    /// #7393: the 451 of a direct Remote says what state the review is in,
+    /// with a message to match, while it is pending, after a reviewer rejects
+    /// it, and after an approval is turned back into a rejection.
+    #[tokio::test]
+    async fn direct_remote_451_follows_the_review_state_7393() {
+        let young = hosting_young(b"young-bytes").await;
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let (state, download) = direct_remote_download(&fx, &young).await;
+        let svc = state.age_gate_service.clone().expect("service");
+
+        let (status, body) = download().await;
+        let pending = json_451(status, &body);
+        let review_id: uuid::Uuid =
+            serde_json::from_value(pending["review_id"].clone()).expect("review id");
+        svc.reject(review_id, fx.user_id, Some("refused"))
+            .await
+            .expect("reject");
+        let (status, body) = download().await;
+        let rejected = json_451(status, &body);
+        svc.approve(review_id, fx.user_id, Some("fine"))
+            .await
+            .expect("approve");
+        let (approved_status, _) = download().await;
+        svc.reject(review_id, fx.user_id, Some("refused again"))
+            .await
+            .expect("reject again");
+        let (status, body) = download().await;
+        let rejected_again = json_451(status, &body);
+        fx.teardown().await;
+
+        assert_eq!(pending["status"], "pending", "{pending}");
+        assert_eq!(
+            pending["message"],
+            "Package version is younger than the configured age threshold and is pending review"
+        );
+        assert_eq!(pending["requested_age_days"], 0, "{pending}");
+        assert_eq!(approved_status, StatusCode::OK);
+        for body in [&rejected, &rejected_again] {
+            assert_eq!(body["status"], "rejected", "{body}");
+            assert_eq!(
+                body["message"],
+                "Package version was rejected by a reviewer"
+            );
+            assert_eq!(body["review_id"], pending["review_id"], "{body}");
+            assert_eq!(body["error"], "age_gate_blocked");
+            assert_eq!(body["package"], PKG);
+            assert_eq!(body["version"], VERSION);
+            assert_eq!(body["min_age_days"], 7);
+        }
+    }
+
+    /// #7393: a version the upstream lists without a publish time is pending
+    /// review of unknown age, and the message says so.
+    #[tokio::test]
+    async fn direct_remote_451_of_an_undated_version_says_the_age_is_unknown_7393() {
+        let undated = MockServer::start().await;
+        mount_packument(&undated, packument(VERSION, None)).await;
+        mount_tarball(&undated, b"undated-bytes").await;
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let (_state, download) = direct_remote_download(&fx, &undated).await;
+        let (status, body) = download().await;
+        fx.teardown().await;
+
+        let body = json_451(status, &body);
+        assert_eq!(body["status"], "pending", "{body}");
+        assert_eq!(body["requested_age_days"], serde_json::Value::Null);
+        assert_eq!(
+            body["message"],
+            "Package version has no known age and is pending review"
+        );
+    }
+
     /// A direct Remote has no sibling to defer to: its answer is unchanged.
     #[tokio::test]
     async fn direct_remote_without_the_package_is_unchanged_5150() {

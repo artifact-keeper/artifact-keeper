@@ -6581,6 +6581,12 @@ mod tests {
                 assert_eq!(body["min_age_days"], 7);
                 assert_eq!(body["requested_age_days"], 0);
                 assert!(body["review_id"].is_null(), "{body}");
+                assert_eq!(body["status"], 404, "{body}");
+                assert_eq!(body["review_status"], "pending", "{body}");
+                assert_eq!(
+                    body["detail"],
+                    "A package this server version runs is newer than the age policy allows"
+                );
             }
             ServeDecision::Serve => panic!("a package younger than the age gate must hold"),
         }
@@ -6648,10 +6654,20 @@ mod tests {
             .execute(&env.fx.pool)
             .await
             .unwrap();
-        assert!(matches!(
-            decide(ctx(false), GateAudience::ReasonGated).await,
-            ServeDecision::Refuse { body, .. } if body["error"] == "mcp_age_gate_blocked"
-        ));
+        match decide(ctx(false), GateAudience::ReasonGated).await {
+            ServeDecision::Refuse { status, body, .. } => {
+                assert_eq!(status, 404);
+                assert_eq!(body["error"], "mcp_age_gate_blocked");
+                assert_eq!(body["status"], 404, "{body}");
+                assert_eq!(body["review_status"], "rejected", "{body}");
+                assert_eq!(
+                    body["detail"],
+                    "A package this server version runs was rejected by a reviewer"
+                );
+                assert_eq!(body["review_id"], review_id, "{body}");
+            }
+            ServeDecision::Serve => panic!("a rejection holds"),
+        }
         // No review, cached 30 days ago: old enough.
         sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
             .bind(remote.id)

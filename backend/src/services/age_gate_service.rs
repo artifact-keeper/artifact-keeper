@@ -278,7 +278,7 @@ pub(crate) fn normalize_upstream_url(raw: &str) -> String {
 }
 
 /// Review queue status.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgeGateReviewStatus {
     Pending,
     Approved,
@@ -286,7 +286,7 @@ pub enum AgeGateReviewStatus {
 }
 
 impl AgeGateReviewStatus {
-    fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Approved => "approved",
@@ -568,6 +568,9 @@ pub enum AgeGateDecision {
     Allow,
     Block {
         review_id: Uuid,
+        /// The review's state after the check: `Rejected` when a reviewer
+        /// refused the version, otherwise `Pending`.
+        status: AgeGateReviewStatus,
         last_known_good: Option<LastKnownGood>,
     },
 }
@@ -966,10 +969,11 @@ impl AgeGateService {
         let meets_threshold =
             Self::meets_age_threshold(published_at, repo.age_gate_min_age_days, now);
 
-        let block = |review_id: Uuid, lkg: Option<LastKnownGood>| {
+        let block = |review_id: Uuid, status: AgeGateReviewStatus, lkg: Option<LastKnownGood>| {
             metrics_service::record_age_gate_blocked_request(&repo.key, format_label(&repo.format));
             Ok(AgeGateDecision::Block {
                 review_id,
+                status,
                 last_known_good: lkg,
             })
         };
@@ -988,7 +992,7 @@ impl AgeGateService {
                 let lkg = self
                     .find_last_known_good(repo.id, package_name, version)
                     .await?;
-                block(review.id, lkg)
+                block(review.id, AgeGateReviewStatus::Rejected, lkg)
             }
             AgeGateCheckAction::BlockAndResetReview => {
                 let review = existing.as_ref().expect("reset implies existing review");
@@ -1004,10 +1008,10 @@ impl AgeGateService {
                 let lkg = self
                     .find_last_known_good(repo.id, package_name, version)
                     .await?;
-                block(review_id, lkg)
+                block(review_id, AgeGateReviewStatus::Pending, lkg)
             }
             AgeGateCheckAction::BlockAndRequestReview => {
-                let review_id = self
+                let (review_id, status) = self
                     .request_review(
                         repo,
                         package_name,
@@ -1020,7 +1024,7 @@ impl AgeGateService {
                 let lkg = self
                     .find_last_known_good(repo.id, package_name, version)
                     .await?;
-                block(review_id, lkg)
+                block(review_id, status, lkg)
             }
         }
     }
@@ -1942,8 +1946,8 @@ impl AgeGateService {
         published_at: Option<DateTime<Utc>>,
         is_new: bool,
         fingerprint: &str,
-    ) -> Result<Uuid> {
-        let id: Uuid = sqlx::query_scalar(
+    ) -> Result<(Uuid, AgeGateReviewStatus)> {
+        let (id, status): (Uuid, String) = sqlx::query_as(
             r#"
             INSERT INTO age_gate_reviews (
                 repository_id, package_name, package_version,
@@ -1978,7 +1982,7 @@ impl AgeGateService {
                 END,
                 basis_mode = EXCLUDED.basis_mode,
                 basis_upstream_fingerprint = EXCLUDED.basis_upstream_fingerprint
-            RETURNING id
+            RETURNING id, status
             "#,
         )
         .bind(repo.id)
@@ -1996,7 +2000,13 @@ impl AgeGateService {
                 .emit_for_repo("age_gate.queued", id, repo.id, None);
         }
 
-        Ok(id)
+        // A rejection that lands between the read and this upsert is kept.
+        let status = if status == AgeGateReviewStatus::Rejected.as_str() {
+            AgeGateReviewStatus::Rejected
+        } else {
+            AgeGateReviewStatus::Pending
+        };
+        Ok((id, status))
     }
 
     /// Void a review decision the current policy must not honor (an automatic
@@ -3450,6 +3460,46 @@ mod tests {
         assert!(packument["versions"].get("1.0.0").is_some());
     }
 
+    /// #7393: a rejection that lands between `check`'s read and the upsert
+    /// is kept by the upsert, and the block reports it as rejected.
+    #[tokio::test]
+    async fn request_review_reports_a_rejection_it_keeps_7393() {
+        let Some(pool) = try_db_pool().await else {
+            return;
+        };
+        let svc = AgeGateService::new(pool.clone(), Arc::new(EventBus::new(4)));
+        let (repo_id, repo_key) = create_age_gate_repo(&pool, RepositoryFormat::Npm, 7).await;
+        let params = npm_params(repo_id, repo_key, 7);
+        let fingerprint = upstream_fingerprint(params.upstream_url.as_deref());
+        let young = Some(Utc::now() - Duration::days(1));
+
+        let (fresh, fresh_status) = svc
+            .request_review(&params, "pkg", "1.0.0", young, true, &fingerprint)
+            .await
+            .expect("request");
+        let rejected = insert_review_row(&pool, repo_id, "pkg", "2.0.0", "rejected", young).await;
+        let (kept, kept_status) = svc
+            .request_review(&params, "pkg", "2.0.0", young, false, &fingerprint)
+            .await
+            .expect("request over a rejection");
+        let row_status: String =
+            sqlx::query_scalar("SELECT status FROM age_gate_reviews WHERE id = $1")
+                .bind(kept)
+                .fetch_one(&pool)
+                .await
+                .expect("row");
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+
+        assert_ne!(fresh, uuid::Uuid::nil());
+        assert_eq!(fresh_status, AgeGateReviewStatus::Pending);
+        assert_eq!(kept, rejected);
+        assert_eq!(row_status, "rejected");
+        assert_eq!(kept_status, AgeGateReviewStatus::Rejected);
+    }
+
     #[tokio::test]
     async fn db_check_review_crud_lkg_and_config_paths() {
         let Some(pool) = try_db_pool().await else {
@@ -3471,8 +3521,10 @@ mod tests {
         let pending_id = match decision {
             AgeGateDecision::Block {
                 review_id,
+                status,
                 last_known_good,
             } => {
+                assert_eq!(status, AgeGateReviewStatus::Pending);
                 let lkg = last_known_good.expect("old cached artifact is last-known-good");
                 assert_eq!(lkg.version, "1.0.0");
                 assert_eq!(lkg.artifact_path, "pkg/-/pkg-1.0.0.tgz");
@@ -3525,7 +3577,10 @@ mod tests {
             )
             .await
             .expect("rejected review stays blocked"),
-            AgeGateDecision::Block { .. }
+            AgeGateDecision::Block {
+                status: AgeGateReviewStatus::Rejected,
+                ..
+            }
         ));
 
         insert_review_row(

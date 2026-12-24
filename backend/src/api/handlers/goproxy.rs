@@ -1098,13 +1098,7 @@ async fn enforce_go_zip_age_gate(
     )
     .await?;
     if let Some(blocked) = lkg_opt {
-        return Err(proxy_helpers::age_gate_blocked_response(
-            blocked.review_id,
-            module,
-            version,
-            params.age_gate_min_age_days,
-            None,
-        ));
+        return Err(blocked.blocked_response(module, version, params.age_gate_min_age_days));
     }
     Ok(())
 }
@@ -2945,6 +2939,14 @@ mod tests {
             .and_then(|value| uuid::Uuid::parse_str(value).ok())
             .expect("real review id");
         assert_ne!(review_id, uuid::Uuid::nil());
+        // #7393: the substitution-less 451 names the review state and the age
+        // the gate decided on, like a block with no last-known-good.
+        assert_eq!(blocked["status"], "pending", "{blocked}");
+        assert_eq!(blocked["requested_age_days"], 0, "{blocked}");
+        assert_eq!(
+            blocked["message"],
+            "Package version is younger than the configured age threshold and is pending review"
+        );
         sqlx::query("DELETE FROM artifacts WHERE id = $1")
             .bind(lkg_id)
             .execute(&fx.pool)
