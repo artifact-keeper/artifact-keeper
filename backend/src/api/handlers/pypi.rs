@@ -1033,107 +1033,64 @@ async fn simple_project(
         .await?
         .served;
 
-    if simple_artifacts.is_empty() {
-        // For remote repos, proxy the simple index from upstream
-        if repo.repo_type == RepositoryType::Remote {
-            if let (Some(ref upstream_url), Some(ref proxy)) =
-                (&repo.upstream_url, &state.proxy_service)
-            {
-                let index_path = fetch_pypi_upstream_index_path(&state.db, repo.id).await;
-                let (effective_upstream, upstream_path) = pypi_upstream_url_and_path(
-                    upstream_url,
-                    &format!("{}/", normalized),
-                    &index_path,
-                );
+    if repo.repo_type == RepositoryType::Remote {
+        // #7413: a Remote repo must reflect the full upstream simple index even
+        // when this repo has locally cached artifacts (e.g. wheels fetched
+        // on-demand by direct URL). The previous empty-only branch served a
+        // local-only index whenever any cached artifact existed, hiding upstream
+        // versions/platforms not yet cached. Always proxy upstream, then merge in
+        // locally cached artifacts so cached-only files remain visible when
+        // upstream omits them. If the upstream fetch fails, fall back to the
+        // locally cached index (when present) instead of turning a transient
+        // upstream error into a hard miss.
+        if let (Some(ref upstream_url), Some(ref proxy)) =
+            (&repo.upstream_url, &state.proxy_service)
+        {
+            let index_path = fetch_pypi_upstream_index_path(&state.db, repo.id).await;
+            let (effective_upstream, upstream_path) =
+                pypi_upstream_url_and_path(upstream_url, &format!("{}/", normalized), &index_path);
 
-                // The index is rewritten, never served as fetched, so it is
-                // asked for gzip and cached decoded (#5983).
-                let (content, content_type, _budget_permit) = fetch_pypi_project_index(
-                    proxy,
-                    repo.id,
-                    &repo_key,
-                    &effective_upstream,
-                    &upstream_path,
-                    wants_json,
-                )
-                .await?;
+            let upstream = fetch_pypi_project_index(
+                proxy,
+                repo.id,
+                &repo_key,
+                &effective_upstream,
+                &upstream_path,
+                wants_json,
+            )
+            .await;
 
-                let ct = content_type.unwrap_or_else(|| "text/html; charset=utf-8".to_string());
+            match upstream {
+                Ok((content, content_type, _budget_permit)) => {
+                    let ct = content_type.unwrap_or_else(|| "text/html; charset=utf-8".to_string());
+                    let tracks =
+                        pypi_project_tracks_for(&state.db, &[repo.id], normalized.as_str()).await;
 
-                // When the client asked for JSON and upstream honoured it, rewrite
-                // the JSON download URLs and serve PEP 691 — preserving PEP 700
-                // `upload-time`. Upstreams that ignore the Accept header return
-                // HTML and fall through to the HTML rewrite below.
-                if wants_json && ct.contains("json") {
-                    if let Some(json) =
-                        rewrite_upstream_simple_json(&content, &repo_key, normalized.as_str())
-                    {
-                        let json = filter_pypi_simple_json_response(
-                            &state,
-                            &repo,
-                            &effective_upstream,
+                    if wants_json && ct.contains("json") {
+                        if let Some(json) = merge_local_into_remote_simple_json(
+                            &content,
+                            &repo_key,
                             normalized.as_str(),
-                            json,
-                        )
-                        .await;
-                        // HTTP caching (#2773): ETag + Cache-Control + 304.
-                        return Ok(negotiated_cacheable_response(
-                            json.into_bytes(),
-                            PEP691_JSON_CONTENT_TYPE,
-                            &headers,
-                        ));
-                    }
-                }
-
-                // Rewrite absolute download URLs to route through our proxy.
-                if ct.contains("text/html") {
-                    let html = String::from_utf8_lossy(&content);
-                    let rewritten = rewrite_upstream_urls(&html, &repo_key, normalized.as_str());
-                    let rewritten = filter_pypi_simple_html_response(
-                        &state,
-                        &repo,
-                        &effective_upstream,
-                        normalized.as_str(),
-                        rewritten,
-                    )
-                    .await;
-                    // HTTP caching (#2773): ETag + Cache-Control + 304.
-                    return Ok(negotiated_cacheable_response(
-                        rewritten.into_bytes(),
-                        &ct,
-                        &headers,
-                    ));
-                }
-
-                // #2801: the upstream Content-Type is neither JSON (handled
-                // above) nor `text/html` — a corporate proxy / quirky mirror
-                // may have mislabeled the body (e.g. `application/octet-stream`).
-                // Sniff the body instead of trusting the label and run it
-                // through the SAME rewrite path; never serve the raw upstream
-                // bytes, which carry un-rewritten offsite download URLs.
-                return match sniff_simple_index(&content) {
-                    SniffedSimpleIndex::Json => {
-                        match rewrite_upstream_simple_json(&content, &repo_key, normalized.as_str())
-                        {
-                            Some(json) => {
-                                let json = filter_pypi_simple_json_response(
-                                    &state,
-                                    &repo,
-                                    &effective_upstream,
-                                    normalized.as_str(),
-                                    json,
-                                )
-                                .await;
-                                Ok(negotiated_cacheable_response(
-                                    json.into_bytes(),
-                                    PEP691_JSON_CONTENT_TYPE,
-                                    &headers,
-                                ))
-                            }
-                            None => Ok(bad_upstream_simple_index()),
+                            &simple_artifacts,
+                            &tracks,
+                        ) {
+                            let json = filter_pypi_simple_json_response(
+                                &state,
+                                &repo,
+                                &effective_upstream,
+                                normalized.as_str(),
+                                json,
+                            )
+                            .await;
+                            return Ok(negotiated_cacheable_response(
+                                json.into_bytes(),
+                                PEP691_JSON_CONTENT_TYPE,
+                                &headers,
+                            ));
                         }
                     }
-                    SniffedSimpleIndex::Html => {
+
+                    if ct.contains("text/html") {
                         let html = String::from_utf8_lossy(&content);
                         let rewritten =
                             rewrite_upstream_urls(&html, &repo_key, normalized.as_str());
@@ -1145,16 +1102,93 @@ async fn simple_project(
                             rewritten,
                         )
                         .await;
-                        Ok(negotiated_cacheable_response(
-                            rewritten.into_bytes(),
-                            "text/html; charset=utf-8",
+                        let merged = merge_local_into_remote_simple_html(
+                            &rewritten,
+                            &repo_key,
+                            normalized.as_str(),
+                            &simple_artifacts,
+                            &tracks,
+                        );
+                        return Ok(negotiated_cacheable_response(
+                            merged.into_bytes(),
+                            &ct,
                             &headers,
-                        ))
+                        ));
                     }
-                    SniffedSimpleIndex::Binary => Ok(bad_upstream_simple_index()),
-                };
+
+                    return match sniff_simple_index(&content) {
+                        SniffedSimpleIndex::Json => {
+                            match merge_local_into_remote_simple_json(
+                                &content,
+                                &repo_key,
+                                normalized.as_str(),
+                                &simple_artifacts,
+                                &tracks,
+                            ) {
+                                Some(json) => {
+                                    let json = filter_pypi_simple_json_response(
+                                        &state,
+                                        &repo,
+                                        &effective_upstream,
+                                        normalized.as_str(),
+                                        json,
+                                    )
+                                    .await;
+                                    Ok(negotiated_cacheable_response(
+                                        json.into_bytes(),
+                                        PEP691_JSON_CONTENT_TYPE,
+                                        &headers,
+                                    ))
+                                }
+                                None => Ok(bad_upstream_simple_index()),
+                            }
+                        }
+                        SniffedSimpleIndex::Html => {
+                            let html = String::from_utf8_lossy(&content);
+                            let rewritten =
+                                rewrite_upstream_urls(&html, &repo_key, normalized.as_str());
+                            let rewritten = filter_pypi_simple_html_response(
+                                &state,
+                                &repo,
+                                &effective_upstream,
+                                normalized.as_str(),
+                                rewritten,
+                            )
+                            .await;
+                            let merged = merge_local_into_remote_simple_html(
+                                &rewritten,
+                                &repo_key,
+                                normalized.as_str(),
+                                &simple_artifacts,
+                                &tracks,
+                            );
+                            Ok(negotiated_cacheable_response(
+                                merged.into_bytes(),
+                                "text/html; charset=utf-8",
+                                &headers,
+                            ))
+                        }
+                        SniffedSimpleIndex::Binary => Ok(bad_upstream_simple_index()),
+                    };
+                }
+                Err(e) => {
+                    if simple_artifacts.is_empty() {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        repo_key = %repo_key,
+                        project = %normalized,
+                        "PyPI upstream simple index unavailable; serving cached local artifacts"
+                    );
+                    // fall through to local-only rendering
+                }
             }
+        } else if simple_artifacts.is_empty() {
+            return Err(AppError::NotFound("Package not found".to_string()).into_response());
         }
+    }
+
+    if simple_artifacts.is_empty() {
         // For virtual repos, iterate through ALL members and union their
         // entries — both local DB rows and remote proxy responses — so a
         // package that exists partially in a local member doesn't shadow
