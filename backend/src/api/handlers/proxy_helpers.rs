@@ -3625,6 +3625,323 @@ pub async fn proxy_fetch_streaming_with_cache_key_verified(
     fetched.map_err(|e| map_proxy_error(repo_key, fetch_path, e))
 }
 
+/// Largest fresh fill [`verify_sha1_before_serve`] holds in memory so a
+/// checksum mismatch can still be answered as a `502` (#6767). A larger body
+/// is streamed with its last chunk withheld until the digest is known.
+pub(crate) const SHA1_VERIFY_BUFFER_MAX: usize = 32 * 1024 * 1024;
+
+/// Env var sizing [`dist_verify_budget`] in bytes.
+pub const DIST_VERIFY_BUDGET_BYTES_ENV: &str = "AK_PROXY_DIST_VERIFY_BUDGET_BYTES";
+
+/// Default [`dist_verify_budget`]: four bodies at [`SHA1_VERIFY_BUFFER_MAX`].
+pub const DEFAULT_DIST_VERIFY_BUDGET_BYTES: usize = 4 * SHA1_VERIFY_BUFFER_MAX;
+
+/// Process-wide byte budget for package files [`verify_sha1_before_serve`]
+/// holds while it checks them (#6767). Separate from the buffered-metadata
+/// budget, so archive fills never take a share the index documents of every
+/// format rely on, and the #5973 family shares keep their sizing.
+pub fn dist_verify_budget() -> &'static ProxyMetadataBudget {
+    static BUDGET: OnceLock<ProxyMetadataBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| {
+        crate::util::byte_budget::budget_from_env(
+            DIST_VERIFY_BUDGET_BYTES_ENV,
+            DEFAULT_DIST_VERIFY_BUDGET_BYTES,
+        )
+    })
+}
+
+/// Reservation step while a body of unknown length grows.
+const DIST_VERIFY_RESERVE_STEP: usize = 1024 * 1024;
+
+/// The digests [`verify_sha1_before_serve`] accepts a body under: the
+/// upstream's SHA-1, or the SHA-256 of the entry the proxy cache held when the
+/// request began (#6767).
+struct DistDigests {
+    repo_id: Uuid,
+    sha1: sha1::Sha1,
+    sha256: Option<sha2::Sha256>,
+    expected_sha1: String,
+    cached_sha256: Option<String>,
+}
+
+impl DistDigests {
+    fn new(repo_id: Uuid, expected_sha1: &str, cached_sha256: Option<&str>) -> Self {
+        use sha2::Digest as _;
+        Self {
+            repo_id,
+            sha1: sha1::Digest::new(),
+            sha256: cached_sha256.map(|_| sha2::Sha256::new()),
+            expected_sha1: expected_sha1.to_string(),
+            cached_sha256: cached_sha256.map(str::to_string),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        sha1::Digest::update(&mut self.sha1, bytes);
+        if let Some(h) = self.sha256.as_mut() {
+            sha2::Digest::update(h, bytes);
+        }
+    }
+
+    /// `Ok` when the body matches, else the SHA-1 it hashed to.
+    fn check(self) -> std::result::Result<(), String> {
+        let sha256 = self.sha256.map(|h| hex::encode(sha2::Digest::finalize(h)));
+        if sha256.is_some() && sha256 == self.cached_sha256 {
+            return Ok(());
+        }
+        let actual = hex::encode(sha1::Digest::finalize(self.sha1));
+        if actual == self.expected_sha1 {
+            Ok(())
+        } else {
+            Err(actual)
+        }
+    }
+
+    /// The `security` WARN is sampled per Remote: a refused body is never
+    /// cached, so every pull of it fetches and refuses it again.
+    fn refuse(repo_id: Uuid, expected: &str, actual: &str, label: &str) -> AppError {
+        use crate::services::proxy_service::{security_warn_admitted, SampledSecurityWarn};
+        if let Some(suppressed) =
+            security_warn_admitted(SampledSecurityWarn::DistChecksumMismatch, Some(repo_id))
+        {
+            tracing::warn!(
+                target: "security",
+                object = %label,
+                expected_sha1 = %expected,
+                actual_sha1 = %actual,
+                suppressed,
+                "upstream body does not match its published sha1; refusing it, nothing cached"
+            );
+        }
+        AppError::BadGateway(format!(
+            "upstream {label} does not match its published checksum"
+        ))
+    }
+}
+
+/// Hold a freshly fetched body until it is known to hash to `expected_sha1`
+/// (lowercase SHA-1 hex) (#6767).
+///
+/// For a format whose client no longer checks the upstream checksum itself
+/// (Composer: Artifact Keeper serves `dist.shasum` empty, so the client
+/// cannot compare), the check has to happen here, before the client holds a
+/// complete body. A body up to `buffer_max` bytes is read whole and served
+/// from memory once it matches, or refused with `502`. Every byte held is
+/// reserved from [`dist_verify_budget`] first (the advertised length up front,
+/// otherwise in steps as the body grows) and released once it is served. A
+/// body larger than `buffer_max`, one the budget cannot take, or any body when
+/// `buffer_max` is `0`, is streamed holding back its last chunk until the end:
+/// on a mismatch the stream ends in an error in place of that chunk, so the
+/// response is cut short and no client mistakes it for a complete archive. The
+/// proxy cache commit is gated on the same digest by the caller.
+///
+/// `cached_sha256` is the SHA-256 of the entry the proxy cache held when the
+/// request began, a body the cache serves as it is: those exact bytes pass
+/// even when the upstream has since published another SHA-1.
+pub(crate) async fn verify_sha1_before_serve(
+    result: StreamingFetchResult,
+    repo_id: Uuid,
+    expected_sha1: &str,
+    cached_sha256: Option<&str>,
+    label: &str,
+    buffer_max: usize,
+) -> Result<StreamingFetchResult, AppError> {
+    verify_sha1_before_serve_in(
+        result,
+        repo_id,
+        expected_sha1,
+        cached_sha256,
+        label,
+        buffer_max,
+        dist_verify_budget(),
+    )
+    .await
+}
+
+/// [`verify_sha1_before_serve`] against `budget`.
+pub(crate) async fn verify_sha1_before_serve_in(
+    mut result: StreamingFetchResult,
+    repo_id: Uuid,
+    expected_sha1: &str,
+    cached_sha256: Option<&str>,
+    label: &str,
+    buffer_max: usize,
+    budget: &ProxyMetadataBudget,
+) -> Result<StreamingFetchResult, AppError> {
+    let limit = buffer_max.min(budget.total_bytes());
+    let mut permits: Vec<OwnedSemaphorePermit> = Vec::new();
+    let mut reserved = 0usize;
+    let mut buffering = match result.content_length {
+        Some(len) if len > limit as u64 => false,
+        Some(len) => match budget.try_reserve(len as usize) {
+            Some(permit) => {
+                permits.push(permit);
+                reserved = len as usize;
+                true
+            }
+            None => false,
+        },
+        None => limit > 0,
+    };
+    let mut digests = DistDigests::new(repo_id, expected_sha1, cached_sha256);
+    let mut held: Vec<Bytes> = Vec::new();
+    let mut held_len = 0usize;
+    while let Some(chunk) = result.body.next().await {
+        let chunk = chunk?;
+        if chunk.is_empty() {
+            continue;
+        }
+        digests.update(&chunk);
+        let needed = held_len + chunk.len();
+        if buffering && needed > reserved {
+            let step = (needed - reserved)
+                .max(DIST_VERIFY_RESERVE_STEP)
+                .min(limit.saturating_sub(reserved));
+            match (needed <= limit)
+                .then(|| budget.try_reserve(step))
+                .flatten()
+            {
+                Some(permit) => {
+                    permits.push(permit);
+                    reserved += step;
+                }
+                None => buffering = false,
+            }
+        }
+        held_len = needed;
+        held.push(chunk);
+        if !buffering {
+            // The held prefix keeps its reservation until it has been sent.
+            let last = held.pop();
+            let prefix = futures::stream::iter(held.into_iter().map(move |chunk| {
+                let _budget = &permits;
+                Ok(chunk)
+            }));
+            let tail = sha1_verified_tail(result.body, digests, last, label.to_string());
+            result.body = Box::pin(prefix.chain(tail));
+            return Ok(result);
+        }
+    }
+    if let Err(actual) = digests.check() {
+        return Err(DistDigests::refuse(repo_id, expected_sha1, &actual, label));
+    }
+    result.body = Box::pin(futures::stream::iter(held.into_iter().map(move |chunk| {
+        let _budget = &permits;
+        Ok(chunk)
+    })));
+    result.content_length = Some(held_len as u64);
+    Ok(result)
+}
+
+/// The streamed half of [`verify_sha1_before_serve`]: `inner` continues a
+/// body whose earlier bytes `digests` has seen, `pending` is the chunk held
+/// back so far. The last chunk is released only once the whole body matches,
+/// otherwise an error takes its place.
+fn sha1_verified_tail(
+    inner: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
+    digests: DistDigests,
+    pending: Option<Bytes>,
+    label: String,
+) -> impl futures::Stream<Item = crate::error::Result<Bytes>> + Send + 'static {
+    futures::stream::unfold(
+        (inner, Some(digests), pending),
+        move |(mut inner, mut digests, mut pending)| {
+            let label = label.clone();
+            async move {
+                let running = digests.as_mut()?;
+                loop {
+                    match inner.next().await {
+                        Some(Ok(chunk)) if chunk.is_empty() => continue,
+                        Some(Ok(chunk)) => {
+                            running.update(&chunk);
+                            if let Some(prev) = pending.replace(chunk) {
+                                return Some((Ok(prev), (inner, digests, pending)));
+                            }
+                        }
+                        Some(Err(e)) => return Some((Err(e), (inner, None, None))),
+                        None => {
+                            let done = digests.take()?;
+                            let (repo_id, expected) = (done.repo_id, done.expected_sha1.clone());
+                            return match done.check() {
+                                Ok(()) => {
+                                    pending.take().map(|last| (Ok(last), (inner, None, None)))
+                                }
+                                Err(actual) => Some((
+                                    Err(DistDigests::refuse(repo_id, &expected, &actual, &label)),
+                                    (inner, None, None),
+                                )),
+                            };
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
+/// [`proxy_fetch_streaming_with_cache_key`] for a file that must match the
+/// upstream's published SHA-1 (#6767): the cache commit is gated on it and the
+/// body goes through [`verify_sha1_before_serve`], so a mismatch is neither
+/// cached nor served. A `HEAD` passes the same digest to the fall-back GET a
+/// `HEAD`-refusing upstream gets, so it can never commit what the GET would
+/// refuse.
+///
+/// `cached_sha256` is the SHA-256 of the entry the cache held when the request
+/// began ([`ProxyService::fresh_cache_validator`]): that hit is served as it
+/// is, checked while streaming rather than buffered, while bytes refetched
+/// because the entry went away in between still have to match the SHA-1.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn proxy_fetch_streaming_with_cache_key_sha1(
+    proxy_service: &ProxyService,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    fetch_path: &str,
+    cache_path: &str,
+    expected_sha1: &str,
+    cached_sha256: Option<&str>,
+    format: RepositoryFormat,
+    is_head: bool,
+) -> Result<StreamingFetchResult, Response> {
+    use crate::services::proxy_service::{CacheCommitDigest, ExpectedCommitDigest};
+    let repo = build_remote_repo_with_format(repo_id, repo_key, upstream_url, format);
+    let digest = CacheCommitDigest::Sha1Hex(expected_sha1.to_string());
+    if is_head {
+        return proxy_service
+            .head_artifact_streaming_with_cache_path(
+                &repo,
+                fetch_path,
+                cache_path,
+                Some(ExpectedCommitDigest::Resolved(digest)),
+            )
+            .await
+            .map_err(|e| map_proxy_error(repo_key, fetch_path, e));
+    }
+    let fetched = proxy_service
+        .fetch_artifact_streaming_with_cache_path_gated_digest(
+            &repo,
+            fetch_path,
+            cache_path,
+            Some(digest),
+        )
+        .await
+        .map_err(|e| map_proxy_error(repo_key, fetch_path, e))?;
+    let buffer_max = match cached_sha256 {
+        Some(_) => 0,
+        None => SHA1_VERIFY_BUFFER_MAX,
+    };
+    verify_sha1_before_serve(
+        fetched,
+        repo_id,
+        expected_sha1,
+        cached_sha256,
+        cache_path,
+        buffer_max,
+    )
+    .await
+    .map_err(IntoResponse::into_response)
+}
+
 /// Response-producing sibling of [`proxy_fetch_streaming_with_cache_key`]:
 /// fetches with split fetch/cache paths and builds the outbound streaming
 /// [`Response`] via [`stream_fetch_result`], the same way [`proxy_fetch_streaming`]
@@ -4919,6 +5236,7 @@ where
         proxy_service,
         path,
         &std::collections::HashMap::new(),
+        None,
         ctx,
         local_fetch,
         refusals.then_some(db),
@@ -5037,6 +5355,59 @@ where
         proxy_service,
         path,
         member_fetch_urls,
+        None,
+        ctx,
+        local_fetch,
+        None,
+        None,
+    )
+    .await
+    .and_then(|(download, _origin)| download.into_stream())
+}
+
+/// How a verified Virtual walk (#6767) treats its Remote members: each one
+/// fetches only the dist URL its own metadata named (`member_fetch_urls`),
+/// and one whose metadata also published a SHA-1 must serve bytes matching
+/// it.
+pub(crate) struct VerifiedMemberFetch<'a> {
+    /// The SHA-1 each member's metadata published, by member id.
+    pub sha1: &'a std::collections::HashMap<Uuid, String>,
+    /// Members with no dist URL because their metadata could not be read
+    /// (an upstream outage): unavailable rather than a miss.
+    pub unavailable: &'a std::collections::HashSet<Uuid>,
+}
+
+/// [`resolve_virtual_download_from_members_with_fetch_urls`] under
+/// [`VerifiedMemberFetch`] (#6767). A Remote member without a dist URL is a
+/// miss (or unavailable), never a path synthesized against its upstream. Only
+/// a member the walk fetches from its upstream is checked, while streaming
+/// (the member deadline covers starting the answer, not buffering it), with
+/// the cache commit gated on the same digest: a mismatch is cut short and not
+/// cached, and does not count against the member's download breaker. A member
+/// answering from its proxy cache serves what was checked when that entry was
+/// committed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_virtual_download_from_members_with_verified_fetch_urls<F, Fut>(
+    members: Vec<Repository>,
+    fallback: VirtualMemberFallback,
+    proxy_service: Option<&ProxyService>,
+    path: &str,
+    member_fetch_urls: &std::collections::HashMap<Uuid, String>,
+    verified: &VerifiedMemberFetch<'_>,
+    ctx: Option<&crate::api::middleware::download_telemetry::DownloadContext>,
+    local_fetch: F,
+) -> Result<StreamingFetchResult, Response>
+where
+    F: Fn(Uuid, StorageLocation) -> Fut,
+    Fut: Future<Output = Result<StreamingFetchResult, Response>>,
+{
+    resolve_virtual_download_winner(
+        members,
+        fallback,
+        proxy_service,
+        path,
+        member_fetch_urls,
+        Some(verified),
         ctx,
         local_fetch,
         None,
@@ -5111,6 +5482,7 @@ where
         proxy_service,
         path,
         member_fetch_urls,
+        None,
         Some(ctx),
         local_fetch,
         None,
@@ -5146,6 +5518,7 @@ where
         proxy_service,
         path,
         member_fetch_urls,
+        None,
         ctx,
         local_fetch,
         Some(db),
@@ -5176,6 +5549,7 @@ where
         proxy_service,
         path,
         &std::collections::HashMap::new(),
+        None,
         ctx,
         local_fetch,
         None,
@@ -5200,6 +5574,7 @@ async fn resolve_virtual_download_winner<F, Fut>(
     proxy_service: Option<&ProxyService>,
     path: &str,
     member_fetch_urls: &std::collections::HashMap<Uuid, String>,
+    verified: Option<&VerifiedMemberFetch<'_>>,
     ctx: Option<&crate::api::middleware::download_telemetry::DownloadContext>,
     local_fetch: F,
     refusals_db: Option<&PgPool>,
@@ -5329,8 +5704,33 @@ where
                         // member's `dl`-template download host) fetches upstream bytes
                         // from that absolute URL while the cache stays keyed on `path`.
                         Some(proxy) => {
-                            let fetch = match member_fetch_urls.get(&member.id) {
-                                Some(absolute_url) => {
+                            // #6767: in a verified walk a Remote member only
+                            // fetches the dist URL its own metadata names, never
+                            // a path synthesized against its upstream.
+                            if let Some(verified) = verified {
+                                if !member_fetch_urls.contains_key(&member.id) {
+                                    return if verified.unavailable.contains(&member.id) {
+                                        MemberResolveOutcome::Unavailable
+                                    } else {
+                                        MemberResolveOutcome::Miss
+                                    };
+                                }
+                            }
+                            let sha1 = verified.and_then(|v| v.sha1.get(&member.id));
+                            let fetch = match (member_fetch_urls.get(&member.id), sha1) {
+                                (Some(absolute_url), Some(sha1)) => {
+                                    proxy
+                                        .fetch_artifact_streaming_with_cache_path_gated_digest(
+                                            member,
+                                            absolute_url,
+                                            path,
+                                            Some(crate::services::proxy_service::CacheCommitDigest::Sha1Hex(
+                                                sha1.clone(),
+                                            )),
+                                        )
+                                        .await
+                                }
+                                (Some(absolute_url), None) => {
                                     proxy
                                         .fetch_artifact_streaming_with_cache_path(
                                             member,
@@ -5339,7 +5739,7 @@ where
                                         )
                                         .await
                                 }
-                                None => proxy.fetch_artifact_streaming(member, path).await,
+                                (None, _) => proxy.fetch_artifact_streaming(member, path).await,
                             };
                             // #5810: the member's answer, for its download breaker.
                             proxy
@@ -5357,6 +5757,16 @@ where
                                     .as_ref()
                                     .err()
                                     .is_some_and(is_upstream_auth_refusal_error);
+                            // #6767: checked while streaming, never buffered
+                            // inside the member deadline: a mismatch cuts the
+                            // response short and is not cached, and the breaker
+                            // above saw the upstream answer, not the check.
+                            let fetch = match (fetch, sha1) {
+                                (Ok(fetched), Some(sha1)) => {
+                                    verify_sha1_before_serve(fetched, member.id, sha1, None, path, 0).await
+                                }
+                                (fetch, _) => fetch,
+                            };
                             let mut outcome = classify_stream_upstream(fetch, &member.key, path);
                             if refused && matches!(outcome, MemberResolveOutcome::Miss) {
                                 if let (Some(db), Some(url)) =
@@ -35472,5 +35882,186 @@ mod virtual_limit_refusal_walk_tests_6589 {
                 .expect_err("no member serves");
             assert_eq!(resp.status(), want, "{kinds:?}");
         }
+    }
+}
+
+/// #6767: [`verify_sha1_before_serve`], buffered and streamed.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod verify_sha1_before_serve_6767 {
+    use super::*;
+
+    const REPO: Uuid = Uuid::nil();
+
+    fn fetched(chunks: &[&'static [u8]]) -> StreamingFetchResult {
+        StreamingFetchResult {
+            body: Box::pin(futures::stream::iter(
+                chunks
+                    .iter()
+                    .map(|c| Ok(Bytes::from_static(c)))
+                    .collect::<Vec<_>>(),
+            )),
+            content_type: None,
+            content_length: None,
+            artifact_id: None,
+            etag: None,
+            last_modified: None,
+            content_encoding: None,
+            commit_sha: None,
+            stale_since: None,
+        }
+    }
+
+    fn sha1_of(bytes: &[u8]) -> String {
+        use sha1::Digest as _;
+        hex::encode(sha1::Sha1::digest(bytes))
+    }
+
+    async fn drain(result: StreamingFetchResult) -> (Vec<u8>, bool) {
+        let mut body = result.body;
+        let (mut out, mut failed) = (Vec::new(), false);
+        while let Some(chunk) = body.next().await {
+            match chunk {
+                Ok(c) => out.extend_from_slice(&c),
+                Err(_) => failed = true,
+            }
+        }
+        (out, failed)
+    }
+
+    #[tokio::test]
+    async fn a_small_body_is_served_whole_or_refused() {
+        let sha = sha1_of(b"abcdef");
+        let ok = verify_sha1_before_serve(fetched(&[b"abc", b"def"]), REPO, &sha, None, "x", 1024)
+            .await
+            .expect("matching body");
+        assert_eq!(ok.content_length, Some(6));
+        assert_eq!(drain(ok).await, (b"abcdef".to_vec(), false));
+        let refused =
+            verify_sha1_before_serve(fetched(&[b"abc", b"xyz"]), REPO, &sha, None, "x", 1024).await;
+        assert!(matches!(refused, Err(AppError::BadGateway(_))));
+    }
+
+    #[tokio::test]
+    async fn a_large_body_streams_and_withholds_its_last_chunk_on_mismatch() {
+        let sha = sha1_of(b"abcdefghi");
+        let ok =
+            verify_sha1_before_serve(fetched(&[b"abc", b"def", b"ghi"]), REPO, &sha, None, "x", 2)
+                .await
+                .expect("streamed");
+        assert_eq!(drain(ok).await, (b"abcdefghi".to_vec(), false));
+        let bad =
+            verify_sha1_before_serve(fetched(&[b"abc", b"def", b"xyz"]), REPO, &sha, None, "x", 2)
+                .await
+                .expect("streamed");
+        let (served, failed) = drain(bad).await;
+        assert!(failed, "a mismatch ends the stream in an error");
+        assert_eq!(
+            served,
+            b"abcdef".to_vec(),
+            "the last chunk is never released"
+        );
+    }
+
+    /// A refused dist is fetched again on every pull, so its `security` WARN
+    /// is sampled per Remote while every pull is still refused.
+    #[tokio::test]
+    async fn the_mismatch_warning_is_sampled_per_remote() {
+        let logs = crate::api::handlers::test_db_helpers::LogCapture::default();
+        let _logs = logs.install(tracing::Level::WARN);
+        let sha = sha1_of(b"abcdef");
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+
+        for repo in [first, first, first, second, second] {
+            let refused =
+                verify_sha1_before_serve(fetched(&[b"abc", b"xyz"]), repo, &sha, None, "x", 1024)
+                    .await;
+            assert!(matches!(refused, Err(AppError::BadGateway(_))));
+        }
+        let streamed =
+            verify_sha1_before_serve(fetched(&[b"abc", b"xyz"]), first, &sha, None, "x", 0)
+                .await
+                .expect("streamed");
+        assert!(drain(streamed).await.1, "a streamed mismatch is cut short");
+
+        let warned = logs
+            .text()
+            .matches("does not match its published sha1")
+            .count();
+        assert_eq!(warned, 2, "one WARN per Remote, got:\n{}", logs.text());
+    }
+
+    /// The held bytes are reserved from the budget until they are served, and
+    /// a body the budget cannot take is streamed instead of buffered.
+    #[tokio::test]
+    async fn held_bytes_are_budgeted_and_overflow_streams() {
+        static CHUNK: [u8; 4096] = [7u8; 4096];
+        let budget = ProxyMetadataBudget::new(8 * 1024);
+        let total = budget.available_bytes();
+
+        let mut sized = fetched(&[&CHUNK]);
+        sized.content_length = Some(4096);
+        let held =
+            verify_sha1_before_serve_in(sized, REPO, &sha1_of(&CHUNK), None, "x", 1 << 20, &budget)
+                .await
+                .expect("matching body");
+        assert!(
+            budget.available_bytes() < total,
+            "the held body is reserved"
+        );
+        assert_eq!(drain(held).await.0.len(), 4096);
+        assert_eq!(budget.available_bytes(), total, "released once served");
+
+        // Unknown length, larger than the budget: streamed, never buffered.
+        let body: Vec<u8> = CHUNK.iter().chain(&CHUNK).chain(&CHUNK).copied().collect();
+        let streamed = verify_sha1_before_serve_in(
+            fetched(&[&CHUNK, &CHUNK, &CHUNK]),
+            REPO,
+            &sha1_of(&body),
+            None,
+            "x",
+            1 << 20,
+            &budget,
+        )
+        .await
+        .expect("streamed");
+        assert_eq!(streamed.content_length, None, "not buffered");
+        assert_eq!(drain(streamed).await, (body, false));
+        assert_eq!(budget.available_bytes(), total);
+    }
+
+    /// A cache hit passes by the SHA-256 the cache recorded for it, even
+    /// when the upstream has since published another SHA-1; other bytes still
+    /// need the SHA-1.
+    #[tokio::test]
+    async fn a_cached_body_passes_by_its_recorded_sha256() {
+        use sha2::Digest as _;
+        let cached = hex::encode(sha2::Sha256::digest(b"pinned"));
+        let other_sha1 = sha1_of(b"rebuilt");
+        let hit = verify_sha1_before_serve(
+            fetched(&[b"pin", b"ned"]),
+            REPO,
+            &other_sha1,
+            Some(&cached),
+            "x",
+            0,
+        )
+        .await
+        .expect("streamed");
+        assert_eq!(drain(hit).await, (b"pinned".to_vec(), false));
+        let refill = verify_sha1_before_serve(
+            fetched(&[b"some", b"thing"]),
+            REPO,
+            &other_sha1,
+            Some(&cached),
+            "x",
+            0,
+        )
+        .await
+        .expect("streamed");
+        assert!(
+            drain(refill).await.1,
+            "bytes that are neither are cut short"
+        );
     }
 }

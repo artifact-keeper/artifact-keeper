@@ -1867,6 +1867,10 @@ const SECURITY_WARN_KEYS: usize = 4096;
 /// The upstream-auth `security` WARNs sampled per Remote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SampledSecurityWarn {
+    /// A Composer dist did not match its published sha1 and was refused
+    /// (#6767). It is fetched again on every request, so it would repeat per
+    /// pull.
+    DistChecksumMismatch,
     /// The OCI token service refused the proxy (#4453).
     TokenServiceRejected,
     /// The OCI registry refused the manifest request itself (#4518).
