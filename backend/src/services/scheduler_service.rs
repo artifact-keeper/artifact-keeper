@@ -2979,16 +2979,95 @@ async fn update_gauge_metrics(db: &PgPool) -> crate::error::Result<()> {
     metrics_service::set_user_gauge(stats.users);
     metrics_service::set_db_pool_gauges(db);
 
-    // #6565: the signal behind "this peer keeps failing" is already stored;
-    // publish it per peer without adding a status value or a migration.
-    let peers: Vec<(uuid::Uuid, i32)> =
-        sqlx::query_as("SELECT id, consecutive_failures FROM peer_instances")
-            .fetch_all(db)
-            .await
-            .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
-    metrics_service::sync_peer_consecutive_failures_gauges(&peers);
-
+    read_replication_gauges(db).await?.publish();
     Ok(())
+}
+
+/// Per-peer and per-subscription replication gauges (#6565, #6550), read from
+/// the rows the sync worker already keeps, so every replica reports the same
+/// values.
+struct ReplicationGauges {
+    peers: Vec<metrics_service::PeerGaugeRow>,
+    tasks: Vec<metrics_service::ReplicationTaskGaugeRow>,
+    subscriptions: Vec<metrics_service::ReplicationSubscriptionGaugeRow>,
+    last_success: Vec<metrics_service::ReplicationSuccessGaugeRow>,
+}
+
+impl ReplicationGauges {
+    fn publish(&self) {
+        metrics_service::sync_peer_gauges(&self.peers);
+        metrics_service::sync_replication_task_gauges(&self.tasks);
+        metrics_service::sync_replication_last_success_gauges(
+            &self.subscriptions,
+            &self.last_success,
+        );
+    }
+}
+
+/// The task query reads only unfinished tasks, through
+/// `idx_sync_tasks_priority` (leads on `status`).
+async fn read_replication_gauges(db: &PgPool) -> crate::error::Result<ReplicationGauges> {
+    let db_err = |e: sqlx::Error| crate::error::AppError::Database(e.to_string());
+    let peers: Vec<metrics_service::PeerGaugeRow> = sqlx::query_as(
+        r#"
+        SELECT id, name, consecutive_failures,
+               status::text IN ('online', 'syncing') AS up,
+               EXTRACT(EPOCH FROM last_heartbeat_at)::FLOAT8 AS last_heartbeat_seconds
+        FROM peer_instances
+        "#,
+    )
+    .fetch_all(db)
+    .await
+    .map_err(db_err)?;
+
+    let tasks: Vec<metrics_service::ReplicationTaskGaugeRow> = sqlx::query_as(
+        r#"
+        SELECT peer_instance_id AS peer_id, status::text AS status,
+               COUNT(*)::BIGINT AS tasks,
+               EXTRACT(EPOCH FROM NOW() - MIN(created_at))::FLOAT8 AS oldest_age_seconds
+        FROM sync_tasks
+        WHERE status IN ('pending', 'in_progress', 'failed')
+        GROUP BY peer_instance_id, status
+        "#,
+    )
+    .fetch_all(db)
+    .await
+    .map_err(db_err)?;
+
+    let subscriptions: Vec<metrics_service::ReplicationSubscriptionGaugeRow> = sqlx::query_as(
+        r#"
+        SELECT s.peer_instance_id AS peer_id, r.key AS repository
+        FROM peer_repo_subscriptions s
+        JOIN repositories r ON r.id = s.repository_id
+        WHERE r.key NOT LIKE '~deleting~%'
+        "#,
+    )
+    .fetch_all(db)
+    .await
+    .map_err(db_err)?;
+
+    // `last_replicated_at` moves on a delivered transfer, a run-now pass and
+    // a scheduled mirror pass.
+    let last_success: Vec<metrics_service::ReplicationSuccessGaugeRow> = sqlx::query_as(
+        r#"
+        SELECT s.peer_instance_id AS peer_id, r.key AS repository,
+               EXTRACT(EPOCH FROM s.last_replicated_at)::FLOAT8 AS last_success_seconds
+        FROM peer_repo_subscriptions s
+        JOIN repositories r ON r.id = s.repository_id
+        WHERE s.last_replicated_at IS NOT NULL
+          AND r.key NOT LIKE '~deleting~%'
+        "#,
+    )
+    .fetch_all(db)
+    .await
+    .map_err(db_err)?;
+
+    Ok(ReplicationGauges {
+        peers,
+        tasks,
+        subscriptions,
+        last_success,
+    })
 }
 
 /// One row of the curation-sync work query: `(staging_id, format,
@@ -8167,6 +8246,140 @@ mod tests {
         let mut build = BuildRetentionJob { db: pool.clone() };
         build.log_startup().await;
         build.tick().await;
+    }
+
+    /// #6550: the gauge refresh publishes each peer's state, its unfinished
+    /// tasks by status, the age of its oldest pending task and each
+    /// subscription's last completed replication.
+    #[tokio::test]
+    async fn replication_gauges_read_peers_tasks_and_subscriptions_6550() {
+        use crate::api::handlers::proxy_helpers::{insert_artifact, NewArtifact};
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, repo_key, _path) = tdh::create_repo(&pool, "local", "generic").await;
+        let up = tdh::register_test_peer(&pool, "gauge-up", "6550").await;
+        let down = tdh::register_test_peer(&pool, "gauge-down", "6550").await;
+        sqlx::query(
+            "UPDATE peer_instances SET status = 'online', last_heartbeat_at = to_timestamp(1767225600) \
+             WHERE id = $1",
+        )
+        .bind(up)
+        .execute(&pool)
+        .await
+        .expect("peer online");
+        sqlx::query("UPDATE peer_instances SET status = 'offline' WHERE id = $1")
+            .bind(down)
+            .execute(&pool)
+            .await
+            .expect("peer offline");
+        for (i, (status, age)) in [("pending", "10 minutes"), ("failed", "1 minute")]
+            .into_iter()
+            .enumerate()
+        {
+            let tag = uuid::Uuid::new_v4();
+            let artifact = insert_artifact(
+                &pool,
+                NewArtifact {
+                    repository_id: repo_id,
+                    path: &format!("gauge-6550/{tag}/{i}.bin"),
+                    name: &format!("gauge-6550-{tag}-{i}"),
+                    version: "1.0.0",
+                    size_bytes: 3,
+                    checksum_sha256: "gauge-6550",
+                    content_type: "application/octet-stream",
+                    storage_key: &format!("gauge-6550/{tag}/{i}"),
+                    uploaded_by: user_id,
+                },
+            )
+            .await
+            .expect("insert artifact");
+            sqlx::query(
+                "INSERT INTO sync_tasks (peer_instance_id, artifact_id, status, priority, created_at) \
+                 VALUES ($1, $2, $3::sync_status, 0, NOW() - $4::interval)",
+            )
+            .bind(up)
+            .bind(artifact)
+            .bind(status)
+            .bind(age)
+            .execute(&pool)
+            .await
+            .expect("insert sync task");
+        }
+        sqlx::query(
+            "INSERT INTO peer_repo_subscriptions \
+                 (peer_instance_id, repository_id, sync_enabled, replication_mode, last_replicated_at) \
+             VALUES ($1, $2, true, 'mirror', to_timestamp(1767225600))",
+        )
+        .bind(up)
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("subscribe");
+
+        let recorder = metrics_service::prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+        let refreshed = {
+            let _local = metrics::set_default_local_recorder(&recorder);
+            update_gauge_metrics(&pool).await
+        };
+        let out = handle.render();
+        for id in [up, down] {
+            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+        }
+        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        refreshed.expect("gauge refresh");
+
+        for line in [
+            format!("ak_peer_up{{peer_id=\"{up}\"}} 1"),
+            format!("ak_peer_up{{peer_id=\"{down}\"}} 0"),
+            format!("ak_peer_last_heartbeat_timestamp_seconds{{peer_id=\"{up}\"}} 1767225600"),
+            format!("ak_replication_tasks{{peer_id=\"{up}\",status=\"pending\"}} 1"),
+            format!("ak_replication_tasks{{peer_id=\"{up}\",status=\"failed\"}} 1"),
+            format!(
+                "ak_replication_last_success_timestamp_seconds{{peer_id=\"{up}\",repository=\"{repo_key}\"}} 1767225600"
+            ),
+            format!(
+                "ak_replication_subscription_info{{peer_id=\"{up}\",repository=\"{repo_key}\"}} 1"
+            ),
+        ] {
+            assert!(out.contains(&line), "missing {line} in: {out}");
+        }
+        assert!(
+            out.contains(&format!(
+                "ak_peer_info{{peer_id=\"{up}\",peer=\"gauge-up-6550-"
+            )),
+            "missing ak_peer_info in: {out}"
+        );
+        let oldest = format!("ak_replication_oldest_pending_task_age_seconds{{peer_id=\"{up}\"}} ");
+        let age: f64 = out
+            .lines()
+            .find_map(|l| l.strip_prefix(oldest.as_str()))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("missing {oldest} in: {out}"));
+        assert!((600.0..900.0).contains(&age), "oldest pending age {age}");
+        assert!(
+            !out.contains(&format!(
+                "ak_replication_oldest_pending_task_age_seconds{{peer_id=\"{down}\"}}"
+            )),
+            "a peer without pending tasks has no oldest-pending series: {out}"
+        );
     }
 
     /// Set the JSON `value` of system setting `key`, returning what was there.
