@@ -1,0 +1,13 @@
+name: Linux build trial (throwaway)
+on:
+  push:
+    branches: [fix/7476-linux-build-trial]
+permissions: {}
+jobs:
+  build-binaries:
+    name: Build
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-binaries.yml
+    with:
+      names: '["artifact-keeper-linux-amd64","artifact-keeper-linux-arm64","artifact-keeper-windows-amd64"]'
