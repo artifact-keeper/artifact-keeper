@@ -3,7 +3,7 @@
 //! Provides key generation, storage (encrypted), and signing operations
 //! for Debian/APT, RPM/YUM, Alpine/APK, and Conda repositories.
 
-use crate::error::{AppError, Result};
+use crate::error::{is_fk_violation, AppError, Result};
 use crate::models::signing_key::{
     RepositorySigningConfig, SigningKey, SigningKeyPublic, SigningKeyTrustAttestation,
 };
@@ -964,6 +964,31 @@ where
         .map_err(|e| AppError::Internal(format!("{label} task panicked: {e}")))?
 }
 
+/// Foreign key from a repository's signing config to the key it signs with.
+const SIGNING_CONFIG_KEY_FK: &str = "repository_signing_config_signing_key_id_fkey";
+/// Foreign key from a rotation successor to the key it replaced.
+const ROTATED_FROM_FK: &str = "signing_keys_rotated_from_fkey";
+
+/// Turn the foreign-key violation of a refused key delete into a conflict that
+/// names what still references the key (#7428). Any other error is passed on.
+fn map_delete_key_error(err: sqlx::Error) -> AppError {
+    if !is_fk_violation(&err) {
+        return err.into();
+    }
+    let message = match err.as_database_error().and_then(|db| db.constraint()) {
+        Some(SIGNING_CONFIG_KEY_FK) => {
+            "Signing key is in use by a repository signing config; \
+             point that config at another key first"
+        }
+        Some(ROTATED_FROM_FK) => {
+            "Signing key was rotated and its successor still references it; \
+             revoke it instead if it must stop signing"
+        }
+        _ => "Signing key is still in use",
+    };
+    AppError::Conflict(message.to_string())
+}
+
 /// Service for managing signing keys and signing operations.
 pub struct SigningService {
     db: PgPool,
@@ -1568,10 +1593,19 @@ created_at:{created_at}\n",
     }
 
     /// Delete a signing key permanently.
+    ///
+    /// A key that is still referenced is refused with a conflict (#7428). The
+    /// foreign keys decide that, not a lookup before the delete, which a
+    /// concurrent bind or rotation could get past.
     pub async fn delete_key(&self, key_id: Uuid) -> Result<()> {
-        sqlx::query!("DELETE FROM signing_keys WHERE id = $1", key_id)
+        let result = sqlx::query!("DELETE FROM signing_keys WHERE id = $1", key_id)
             .execute(&self.db)
-            .await?;
+            .await
+            .map_err(map_delete_key_error)?;
+
+        if result.rows_affected() == 0 {
+            return Err(AppError::NotFound("Signing key not found".to_string()));
+        }
         Ok(())
     }
 
