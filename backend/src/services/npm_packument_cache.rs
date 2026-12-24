@@ -695,6 +695,9 @@ fn burst_reset(flag: &AtomicBool) {
 /// operation after the window retries, so recovery needs no restart.
 pub struct RedisPackumentCache {
     client: redis::Client,
+    /// `host:port` of the Redis server, for logs. Never the URL, which can
+    /// carry a password.
+    peer: String,
     manager: tokio::sync::OnceCell<redis::aio::ConnectionManager>,
     /// While set to a future instant, every operation degrades to the
     /// fallback layer without touching Redis. Armed on any Redis failure
@@ -708,8 +711,10 @@ impl RedisPackumentCache {
     /// Validate the URL and build the backend. Connection establishment is
     /// deferred to first use so a Redis outage cannot block startup.
     pub fn new(url: &str, stale_max: Duration) -> Result<Self, redis::RedisError> {
+        let client = redis::Client::open(url)?;
         Ok(Self {
-            client: redis::Client::open(url)?,
+            peer: client.get_connection_info().addr().to_string(),
+            client,
             manager: tokio::sync::OnceCell::new(),
             unavailable_until: Mutex::new(None),
             stale_max,
@@ -794,16 +799,29 @@ impl RedisPackumentCache {
     }
 
     fn note_error(&self, op: &str, err: &dyn Display) {
+        self.note_error_under(op, err, crate::tls_provider::installed());
+    }
+
+    fn note_error_under(
+        &self,
+        op: &str,
+        err: &dyn Display,
+        tls_selection: Option<&crate::tls_provider::TlsSelection>,
+    ) {
         self.arm_gate();
+        let tls =
+            tls_selection.and_then(|s| crate::tls_provider::handshake_hint(s, &err.to_string()));
         if burst_should_warn(&self.error_active) {
             tracing::warn!(
                 op,
+                redis = %self.peer,
                 error = %err,
+                tls = tls.as_deref(),
                 "npm packument cache: Redis unavailable, serving from the in-process \
                  layer until it recovers"
             );
         } else {
-            tracing::debug!(op, error = %err, "npm packument cache: Redis error");
+            tracing::debug!(op, redis = %self.peer, error = %err, "npm packument cache: Redis error");
         }
     }
 
@@ -1460,6 +1478,45 @@ mod tests {
     const REPO: uuid::Uuid = uuid::Uuid::from_u128(0x1004);
     const R: uuid::Uuid = uuid::Uuid::from_u128(0x1005);
     const NPM_ALL: uuid::Uuid = uuid::Uuid::from_u128(0x1006);
+
+    /// The Redis warning names the server without the URL's credentials
+    /// (#6806).
+    #[test]
+    fn redis_peer_is_host_and_port_only() {
+        let cache = RedisPackumentCache::new(
+            "rediss://user:hunter2@cache.example:6380/0",
+            Duration::from_secs(60),
+        )
+        .expect("valid URL");
+        assert_eq!(cache.peer, "cache.example:6380");
+    }
+
+    /// The burst warning carries the Redis peer and, under
+    /// `AK_TLS_PQ=required`, the TLS hint (#6806).
+    #[test]
+    fn redis_warning_names_the_peer_and_the_tls_hint() {
+        use crate::api::handlers::test_db_helpers::LogCapture;
+        let required = crate::tls_provider::select(None, Some("required")).selection;
+        let cache =
+            RedisPackumentCache::new("rediss://cache.example:6380/0", Duration::from_secs(60))
+                .expect("valid URL");
+        let capture = LogCapture::default();
+        {
+            let _guard = capture.install(tracing::Level::WARN);
+            cache.note_error_under(
+                "get",
+                &"received fatal alert: HandshakeFailure",
+                Some(&required),
+            );
+        }
+        let text = capture.text();
+        assert!(text.contains("Redis unavailable"), "{text}");
+        assert!(text.contains("redis=cache.example:6380"), "{text}");
+        assert!(
+            text.contains("tls=\"possible cause: AK_TLS_PQ=required offers only X25519MLKEM768"),
+            "{text}"
+        );
+    }
 
     fn entry(body: &'static [u8]) -> CachedPackument {
         CachedPackument {

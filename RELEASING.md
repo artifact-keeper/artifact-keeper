@@ -687,7 +687,7 @@ names the same commit.
    ```bash
    ADMIN_USER=admin ADMIN_PASS="$(cat /path/to/canary-admin-password)" \
      scripts/ci/assert-tls-crypto-provider.sh https://<canary-host> aws-lc-rs on \
-     X25519MLKEM768,X25519,secp256r1,secp384r1
+     X25519MLKEM768,secp384r1,X25519,secp256r1
    ```
 
    Exit 0 is a match, 1 a mismatch or a missing metric, 2 a usage or fetch
