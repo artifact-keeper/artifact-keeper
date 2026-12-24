@@ -1538,8 +1538,9 @@ impl ScheduledJob for RecatalogJob {
 }
 
 /// Proxy-cache placeholder sweep (#6648): deletes the catalog placeholders
-/// older than the fill timeout, left by fills that never committed. One
-/// replica at a time; the lease is renewed for the whole pass and a lost lease
+/// older than the fill timeout, left by fills that never committed, then the
+/// negative-cache renewals whose window has passed (#7443). One replica at a
+/// time; the lease is renewed for the whole pass and a lost lease
 /// stops it between batches.
 struct PlaceholderSweepJob {
     db: PgPool,
@@ -1557,7 +1558,7 @@ impl ScheduledJob for PlaceholderSweepJob {
             db,
             PLACEHOLDER_SWEEP_LEASE_NAME,
             300.0,
-            "Another replica owns the proxy-cache placeholder sweep lease",
+            "Another replica owns the proxy-cache placeholder and negative renewal sweep lease",
             |lost| async move {
                 match proxy_catalog::sweep_unfilled_placeholders(
                     db,
@@ -1573,6 +1574,22 @@ impl ScheduledJob for PlaceholderSweepJob {
                         "Removed proxy-cache placeholders of fills that never committed"
                     ),
                     Err(e) => tracing::warn!("Proxy-cache placeholder sweep failed: {}", e),
+                }
+                // #7443: expired negative-cache renewals are inert, drop them
+                while !lost.is_cancelled() {
+                    match proxy_catalog::sweep_expired_negative_renewals(
+                        db,
+                        proxy_catalog::PLACEHOLDER_SWEEP_BATCH_SIZE,
+                    )
+                    .await
+                    {
+                        Ok(n) if n == proxy_catalog::PLACEHOLDER_SWEEP_BATCH_SIZE as u64 => {}
+                        Ok(_) => break,
+                        Err(e) => {
+                            tracing::warn!("Proxy-cache negative renewal sweep failed: {}", e);
+                            break;
+                        }
+                    }
                 }
             },
         )

@@ -214,6 +214,207 @@ async fn invalidate_proxy_metadata_lru(metadata_key: &str) {
     proxy_metadata_lru().await.invalidate(metadata_key).await;
 }
 
+/// The body key of the entry whose sidecar is `metadata_key`, the key its
+/// catalog row is found by (#7443).
+fn entry_storage_key(metadata_key: &str) -> Option<String> {
+    metadata_key
+        .strip_suffix("/__cache_meta__.json")
+        .map(|entry| format!("{entry}/__content__"))
+}
+
+/// Record on the catalog row that upstream confirmed `metadata`'s bytes now,
+/// fresh for `ttl_secs`, in place of rewriting the sidecar (#7443): on a
+/// versioned bucket each rewrite keeps one more noncurrent version of the
+/// key. Returns whether it was recorded. It is not when the entry is not
+/// expired as stored, since a read only consults the row for an expired
+/// sidecar, when the entry has no catalog row for these bytes, or when the
+/// database is unreachable. The caller then writes the sidecar as before.
+async fn record_revalidation(
+    db: &PgPool,
+    metadata_key: &str,
+    metadata: &CacheMetadata,
+    ttl_secs: i64,
+    refilled: bool,
+) -> bool {
+    let now = Utc::now();
+    if metadata.negative_cached_until.is_some() || metadata.expires_at > now {
+        return false;
+    }
+    let Some(storage_key) = entry_storage_key(metadata_key) else {
+        return false;
+    };
+    match proxy_catalog::record_revalidation(
+        db,
+        &storage_key,
+        metadata_key,
+        &metadata.checksum_sha256,
+        now,
+        now + chrono::Duration::seconds(ttl_secs),
+        refilled,
+    )
+    .await
+    {
+        Ok(0) => false,
+        Ok(_) => {
+            invalidate_proxy_metadata_lru(metadata_key).await;
+            true
+        }
+        Err(e) => {
+            tracing::debug!(
+                metadata_key = %metadata_key,
+                error = %e,
+                "could not record a proxy-cache revalidation; rewriting the sidecar"
+            );
+            false
+        }
+    }
+}
+
+/// Apply the freshness [`record_revalidation`] or [`record_negative_renewal`]
+/// recorded for an expired sidecar (#7443): its `cached_at` and expiry become
+/// the ones the rewrite it replaced would have stored. A sidecar that has not
+/// expired is newer than any such record and is left as read, without a
+/// query.
+async fn apply_recorded_revalidation(
+    db: &PgPool,
+    metadata_key: &str,
+    metadata: &mut CacheMetadata,
+) {
+    let now = Utc::now();
+    if let Some(negative_until) = metadata.negative_cached_until {
+        if negative_until > now {
+            return;
+        }
+        match proxy_catalog::find_negative_renewal(db, metadata_key).await {
+            Ok(Some((renewed_at, until))) if renewed_at > metadata.cached_at => {
+                metadata.cached_at = renewed_at;
+                metadata.negative_cached_until = Some(until);
+                metadata.expires_at = until;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::debug!(
+                metadata_key = %metadata_key,
+                error = %e,
+                "could not read a negative-cache renewal; the marker's expiry stands"
+            ),
+        }
+        return;
+    }
+    if metadata.expires_at > now {
+        return;
+    }
+    let Some(storage_key) = entry_storage_key(metadata_key) else {
+        return;
+    };
+    match proxy_catalog::find_revalidation(
+        db,
+        &storage_key,
+        metadata_key,
+        &metadata.checksum_sha256,
+    )
+    .await
+    {
+        Ok(Some((revalidated_at, revalidated_until))) if revalidated_at > metadata.cached_at => {
+            metadata.cached_at = revalidated_at;
+            metadata.expires_at = revalidated_until;
+        }
+        Ok(_) => {}
+        Err(e) => tracing::debug!(
+            metadata_key = %metadata_key,
+            error = %e,
+            "could not read a proxy-cache revalidation; the sidecar's expiry stands"
+        ),
+    }
+}
+
+/// Record that upstream answered another 404 for the expired negative-cache
+/// marker `existing` (#7443), in place of rewriting it: the renewal of a path
+/// that keeps answering 404 rewrote the marker every window. Returns whether
+/// it was recorded, else the caller writes the marker as before.
+async fn record_negative_renewal(
+    db: &PgPool,
+    metadata_key: &str,
+    repository_id: Uuid,
+    existing: Option<&CacheMetadata>,
+) -> bool {
+    let now = Utc::now();
+    if !existing
+        .and_then(|m| m.negative_cached_until)
+        .is_some_and(|until| until <= now)
+    {
+        return false;
+    }
+    let until = now + chrono::Duration::seconds(cache_classifier::NEGATIVE_CACHE_TTL_SECS);
+    match proxy_catalog::record_negative_renewal(db, metadata_key, repository_id, now, until).await
+    {
+        Ok(()) => {
+            invalidate_proxy_metadata_lru(metadata_key).await;
+            true
+        }
+        Err(e) => {
+            tracing::debug!(
+                metadata_key = %metadata_key,
+                error = %e,
+                "could not record a negative-cache renewal; rewriting the marker"
+            );
+            false
+        }
+    }
+}
+
+/// Whether a refill that fetched `fetched` can leave the entry at `cache_key`
+/// as stored and only record the revalidation (#7443): the catalog row and
+/// the expired sidecar describe the same bytes and validators, and the body
+/// still has the ETag the sidecar pinned. On a versioned bucket rewriting the
+/// same bytes keeps one more noncurrent version of both keys per refresh.
+/// `fetched` carries what the refill would have written, with its own
+/// `checksum_sha256` and `size_bytes`. Records the revalidation when it
+/// returns true.
+async fn refill_matches_cache(
+    db: &PgPool,
+    storage: &StorageService,
+    cache_key: &str,
+    metadata_key: &str,
+    fetched: &CacheMetadata,
+    ttl_secs: i64,
+) -> bool {
+    if fetched.quarantine_until.is_some()
+        || entry_storage_key(metadata_key).as_deref() != Some(cache_key)
+    {
+        return false;
+    }
+    match proxy_catalog::committed_checksum(db, cache_key, metadata_key).await {
+        Ok(Some(checksum)) if checksum == fetched.checksum_sha256 => {}
+        _ => return false,
+    }
+    let Ok(raw) = storage.get(metadata_key).await else {
+        return false;
+    };
+    let Ok(stored) = serde_json::from_slice::<CacheMetadata>(&raw) else {
+        return false;
+    };
+    let same = stored.negative_cached_until.is_none()
+        && stored.quarantine_until.is_none()
+        && stored.checksum_sha256 == fetched.checksum_sha256
+        && stored.size_bytes == fetched.size_bytes
+        && stored.upstream_etag == fetched.upstream_etag
+        && stored.last_modified == fetched.last_modified
+        && stored.content_type == fetched.content_type
+        && stored.content_encoding == fetched.content_encoding
+        && stored.upstream_commit_sha == fetched.upstream_commit_sha;
+    if !same {
+        return false;
+    }
+    // Only a pinned ETag vouches for the stored body: a body that rotted under
+    // its sidecar misses on read without being evicted, so skipping the write
+    // would leave it unhealed. A backend without ETags keeps no versions.
+    let Some(pinned) = stored.storage_etag.as_deref() else {
+        return false;
+    };
+    pin_storage_etag(storage, cache_key).await.as_deref() == Some(pinned)
+        && record_revalidation(db, metadata_key, &stored, ttl_secs, true).await
+}
+
 /// Single-flight lease of a buffered fill of `cache_key` for repository
 /// `repo_id`. The repository id is part of the lease: the cache key names the
 /// repository by its key, which a rename or a delete frees for another
@@ -3651,6 +3852,9 @@ pub struct UpstreamModuleLocation {
 #[derive(Clone)]
 pub(crate) struct CacheStore {
     storage: Arc<StorageService>,
+    /// The catalog a sidecar read takes a recorded revalidation from (#7443).
+    /// `None` in the unit tests that build a store on its own.
+    db: Option<PgPool>,
     /// This deployment's proxy-cache scope (#3454). Only needed to recover the
     /// `repository` metric label from a cache key; the keys themselves arrive
     /// already derived.
@@ -3660,7 +3864,17 @@ pub(crate) struct CacheStore {
 impl CacheStore {
     /// Construct a `CacheStore` over the given storage handle.
     pub(crate) fn new(storage: Arc<StorageService>, scope: ProxyCacheScope) -> Self {
-        Self { storage, scope }
+        Self {
+            storage,
+            db: None,
+            scope,
+        }
+    }
+
+    /// Read recorded revalidations from `db` ([`apply_recorded_revalidation`]).
+    pub(crate) fn with_db(mut self, db: PgPool) -> Self {
+        self.db = Some(db);
+        self
     }
 
     /// Load cache metadata from storage.
@@ -3670,7 +3884,10 @@ impl CacheStore {
     async fn load_metadata(&self, metadata_key: &str) -> Result<Option<CacheMetadata>> {
         match self.storage.get(metadata_key).await {
             Ok(data) => {
-                let metadata: CacheMetadata = serde_json::from_slice(&data)?;
+                let mut metadata: CacheMetadata = serde_json::from_slice(&data)?;
+                if let Some(db) = &self.db {
+                    apply_recorded_revalidation(db, metadata_key, &mut metadata).await;
+                }
                 Ok(Some(metadata))
             }
             Err(AppError::NotFound(_)) => Ok(None),
@@ -4239,6 +4456,47 @@ impl CachePersister {
             return Ok(());
         }
 
+        // Create metadata
+        let mut metadata = CacheMetadata {
+            cached_at: fill_started,
+            upstream_etag: etag,
+            storage_etag: None,
+            last_modified,
+            content_encoding,
+            upstream_commit_sha: commit_sha,
+            negative_cached_until: None,
+            // Package Age Policy hold resolved by the caller (#1770): recorded
+            // on the sidecar (NOT the `artifacts` table, per #1278) so every
+            // read path can gate on it.
+            quarantine_until,
+            expires_at: fill_started,
+            content_type,
+            size_bytes: content.len() as i64,
+            checksum_sha256: checksum,
+        };
+
+        // #7443: upstream sent the bytes already cached, nothing to rewrite.
+        if refill_matches_cache(
+            &self.db,
+            &self.storage,
+            cache_key,
+            metadata_key,
+            &metadata,
+            ttl_secs,
+        )
+        .await
+        {
+            attribute_fill_downloads(
+                &self.db,
+                repository_id,
+                artifact_path,
+                &metadata.checksum_sha256,
+                fill_started,
+            )
+            .await;
+            return Ok(());
+        }
+
         // #1618 S9: body → sidecar write ordering. Store content first so we
         // can read the backend's ETag back for the integrity-revalidation
         // pin (#1051).
@@ -4252,27 +4510,10 @@ impl CachePersister {
         // tampered or replaced objects. See [`pin_storage_etag`] for the
         // failure semantics; a failure here only disables revalidation for
         // this entry, the cache write itself still succeeds.
-        let storage_etag = pin_storage_etag(&self.storage, cache_key).await;
-
-        // Create metadata
+        metadata.storage_etag = pin_storage_etag(&self.storage, cache_key).await;
         let now = Utc::now();
-        let metadata = CacheMetadata {
-            cached_at: now,
-            upstream_etag: etag,
-            storage_etag,
-            last_modified,
-            content_encoding,
-            upstream_commit_sha: commit_sha,
-            negative_cached_until: None,
-            // Package Age Policy hold resolved by the caller (#1770): recorded
-            // on the sidecar (NOT the `artifacts` table, per #1278) so every
-            // read path can gate on it.
-            quarantine_until,
-            expires_at: now + chrono::Duration::seconds(ttl_secs),
-            content_type,
-            size_bytes: content.len() as i64,
-            checksum_sha256: checksum,
-        };
+        metadata.cached_at = now;
+        metadata.expires_at = now + chrono::Duration::seconds(ttl_secs);
 
         // #1618 S9: sidecar written second, after the content object above.
         let metadata_json = serde_json::to_vec(&metadata)?;
@@ -4597,6 +4838,43 @@ impl CachePersister {
                         .await
                         {
                             discard_staging(&storage_clone, &staging_key).await;
+                            return;
+                        }
+                        // #7443: upstream sent the bytes already cached, so the
+                        // live key and its sidecar stay as stored.
+                        let fetched = CacheMetadata {
+                            cached_at: fill_started,
+                            upstream_etag: template.etag.clone(),
+                            storage_etag: None,
+                            last_modified: template.last_modified.clone(),
+                            content_encoding: template.content_encoding.clone(),
+                            upstream_commit_sha: template.commit_sha.clone(),
+                            negative_cached_until: None,
+                            quarantine_until: template.quarantine_until,
+                            expires_at: fill_started,
+                            content_type: template.content_type.clone(),
+                            size_bytes: result.bytes_written as i64,
+                            checksum_sha256: result.checksum_sha256.clone(),
+                        };
+                        if refill_matches_cache(
+                            &catalog_db,
+                            &storage_clone,
+                            &cache_key_for_writer,
+                            &metadata_key,
+                            &fetched,
+                            template.ttl_secs,
+                        )
+                        .await
+                        {
+                            discard_staging(&storage_clone, &staging_key).await;
+                            attribute_fill_downloads(
+                                &catalog_db,
+                                template.repository_id,
+                                &template.path,
+                                &fetched.checksum_sha256,
+                                fill_started,
+                            )
+                            .await;
                             return;
                         }
                         // Publish: copy the validated staging object onto the
@@ -7214,7 +7492,8 @@ impl ProxyService {
         let upstream_timeouts = crate::config::ProxyUpstreamSettings::default();
         let http_client = build_upstream_http_client(&upstream_timeouts);
 
-        let cache_store = CacheStore::new(Arc::clone(&storage), cache_scope.clone());
+        let cache_store =
+            CacheStore::new(Arc::clone(&storage), cache_scope.clone()).with_db(db.clone());
         let cache_cap = ProxyCacheCap::new(db.clone(), Arc::clone(&storage), cache_scope.clone());
         let cache_persister = CachePersister::new(db.clone(), Arc::clone(&storage))
             .with_cap(Arc::clone(&cache_cap))
@@ -8917,7 +9196,7 @@ impl ProxyService {
                             return Ok(body);
                         }
                     }
-                    self.write_negative_cache(cache_key, metadata_key, cache_path)
+                    self.write_negative_cache(repo.id, cache_key, metadata_key, cache_path)
                         .await;
                     return Err(upstream_err);
                 }
@@ -10256,7 +10535,7 @@ impl ProxyService {
                     return Ok(handle);
                 }
             }
-            self.write_negative_cache(cache_key, metadata_key, path)
+            self.write_negative_cache(repo.id, cache_key, metadata_key, path)
                 .await;
             return Err(upstream_err);
         }
@@ -11310,6 +11589,9 @@ impl ProxyService {
     ) -> Result<()> {
         let metadata_key = Self::cache_metadata_key(&self.cache_scope, repo_key, path)?;
         if let Some(mut metadata) = self.load_cache_metadata(&metadata_key).await? {
+            if record_revalidation(&self.db, &metadata_key, &metadata, ttl_secs, false).await {
+                return Ok(());
+            }
             let now = Utc::now();
             metadata.cached_at = now;
             metadata.expires_at = now + chrono::Duration::seconds(ttl_secs);
@@ -12819,6 +13101,9 @@ impl ProxyService {
         metadata: &CacheMetadata,
         ttl_secs: i64,
     ) {
+        if record_revalidation(&self.db, metadata_key, metadata, ttl_secs, false).await {
+            return;
+        }
         let mut extended = metadata.clone();
         // A 304 confirms the body is current as of now, so the read-time TTL
         // clamp (#3832) is re-anchored here too; without it a lowered TTL
@@ -12890,7 +13175,13 @@ impl ProxyService {
     /// `NegativeHit` until `negative_cached_until` passes, after which it is a
     /// `Miss`. Best-effort: a write failure simply means the next request
     /// re-asks upstream.
-    async fn write_negative_cache(&self, cache_key: &str, metadata_key: &str, cache_path: &str) {
+    async fn write_negative_cache(
+        &self,
+        repository_id: Uuid,
+        cache_key: &str,
+        metadata_key: &str,
+        cache_path: &str,
+    ) {
         // Drop any stale positive body so a future read can never serve it
         // alongside the negative marker. Probe first (#1611 follow-up):
         // every negative-cache *renewal* on an already-, or never-, cached
@@ -12904,6 +13195,11 @@ impl ProxyService {
         // a path that never had content) don't write a redundant marker.
         if matches!(self.storage.exists(cache_key).await, Ok(true)) {
             let _ = self.storage.delete(cache_key).await;
+        }
+
+        let existing = self.load_cache_metadata(metadata_key).await.ok().flatten();
+        if record_negative_renewal(&self.db, metadata_key, repository_id, existing.as_ref()).await {
+            return;
         }
 
         let now = Utc::now();
@@ -17868,10 +18164,10 @@ mod tests {
         // content -- exactly the "checksum-file probe for a dep that never
         // publishes a .sha1" case from the #1611 investigation.
         proxy
-            .write_negative_cache("cache-key", "meta-key", "some/path")
+            .write_negative_cache(Uuid::nil(), "cache-key", "meta-key", "some/path")
             .await;
         proxy
-            .write_negative_cache("cache-key", "meta-key", "some/path")
+            .write_negative_cache(Uuid::nil(), "cache-key", "meta-key", "some/path")
             .await;
 
         assert!(
@@ -17906,7 +18202,7 @@ mod tests {
         let proxy = ProxyService::new(test_catalog_pool(), storage, ProxyCacheScope::unscoped());
 
         proxy
-            .write_negative_cache("cache-key", "meta-key", "some/path")
+            .write_negative_cache(Uuid::nil(), "cache-key", "meta-key", "some/path")
             .await;
 
         assert_eq!(
@@ -29603,6 +29899,637 @@ mod tests {
         assert_eq!(&revalidated.content[..], body);
         assert!(fresh_after_304, "the 304 must re-anchor the entry");
         assert_eq!(&again.content[..], body);
+    }
+
+    /// Filesystem storage that counts the writes each key takes, the object
+    /// versions a versioned bucket keeps for it (#7443), and the staging
+    /// objects dropped, one per streaming fill that reached its commit. With
+    /// `etags` it answers `head_etag` with a digest of the object, as an
+    /// object store would.
+    struct WriteCountingStorage {
+        inner: crate::services::storage_service::FilesystemBackend,
+        etags: bool,
+        writes: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+        staging_drops: std::sync::atomic::AtomicUsize,
+    }
+
+    impl WriteCountingStorage {
+        fn note(&self, key: &str) {
+            *self
+                .writes
+                .lock()
+                .unwrap()
+                .entry(key.to_string())
+                .or_default() += 1;
+        }
+
+        fn writes(&self, key: &str) -> usize {
+            self.writes.lock().unwrap().get(key).copied().unwrap_or(0)
+        }
+
+        fn staging_drops(&self) -> usize {
+            self.staging_drops.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Wait for the streaming writer to drop `n` staging objects.
+        async fn await_staging_drops(&self, n: usize) {
+            for _ in 0..200 {
+                if self.staging_drops() >= n {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!(
+                "the streaming fill never finished ({} of {n})",
+                self.staging_drops()
+            );
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::services::storage_service::StorageBackend for WriteCountingStorage {
+        async fn put(&self, key: &str, content: Bytes) -> Result<()> {
+            self.note(key);
+            self.inner.put(key, content).await
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            self.inner.get(key).await
+        }
+        async fn exists(&self, key: &str) -> Result<bool> {
+            self.inner.exists(key).await
+        }
+        async fn head_etag(&self, key: &str) -> Result<Option<String>> {
+            if !self.etags {
+                return Ok(None);
+            }
+            let body = self.inner.get(key).await?;
+            Ok(Some(format!(
+                "\"{}\"",
+                StorageService::calculate_hash(&body)
+            )))
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            if key.starts_with(TEE_STAGING_KEY_PREFIX) {
+                self.staging_drops
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.delete(key).await
+        }
+        async fn list(&self, prefix: Option<&str>) -> Result<Vec<String>> {
+            self.inner.list(prefix).await
+        }
+        async fn copy(&self, source: &str, dest: &str) -> Result<()> {
+            self.note(dest);
+            self.inner.copy(source, dest).await
+        }
+        async fn size(&self, key: &str) -> Result<u64> {
+            self.inner.size(key).await
+        }
+        async fn get_stream(&self, key: &str) -> Result<BoxStream<'static, Result<Bytes>>> {
+            self.inner.get_stream(key).await
+        }
+        async fn put_stream(
+            &self,
+            key: &str,
+            stream: BoxStream<'static, Result<Bytes>>,
+        ) -> Result<crate::services::storage_service::PutStreamResult> {
+            self.note(key);
+            self.inner.put_stream(key, stream).await
+        }
+    }
+
+    /// Wait for the streaming fill of `metadata_key` to deregister, after its
+    /// sidecar is written or skipped.
+    async fn await_fill_end(metadata_key: &str) {
+        for _ in 0..200 {
+            if tee_publish_done(metadata_key).is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("the streaming fill of {metadata_key} never ended");
+    }
+
+    /// A proxy over a [`WriteCountingStorage`] rooted at `root` that answers
+    /// ETags, with the database catalog of `pool`.
+    fn write_counting_proxy(
+        pool: &PgPool,
+        root: &std::path::Path,
+    ) -> (ProxyService, Arc<WriteCountingStorage>) {
+        write_counting_proxy_with(pool, root, true)
+    }
+
+    fn write_counting_proxy_with(
+        pool: &PgPool,
+        root: &std::path::Path,
+        etags: bool,
+    ) -> (ProxyService, Arc<WriteCountingStorage>) {
+        let storage = Arc::new(WriteCountingStorage {
+            inner: crate::services::storage_service::FilesystemBackend::new(root.to_path_buf()),
+            etags,
+            writes: Default::default(),
+            staging_drops: Default::default(),
+        });
+        let proxy = ProxyService::new(
+            pool.clone(),
+            Arc::new(StorageService::new(storage.clone())),
+            ProxyCacheScope::unscoped(),
+        );
+        (proxy, storage)
+    }
+
+    /// #7443: a 304 revalidation records the new freshness in the catalog
+    /// instead of rewriting the sidecar. On a versioned bucket each rewrite
+    /// kept one more version of `__cache_meta__.json` until the store refused
+    /// the key. The entry is filled once and revalidated three times; it must
+    /// be fresh after each 304 (the record is read back) and its sidecar and
+    /// body written once. On main the sidecar takes 4 writes.
+    #[tokio::test]
+    async fn revalidating_an_unchanged_entry_does_not_rewrite_its_sidecar_7443() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const INDEX: &str = "simple/pkg7443/index.json";
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{INDEX}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_bytes(b"index-v1".as_ref()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path(format!("/{INDEX}")))
+            .respond_with(ResponseTemplate::new(304))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (proxy, storage) = write_counting_proxy(&fx.pool, tmp.path());
+        let mut repo = wiremock_remote_repo_fmt(
+            &fx.repo_key,
+            &server.uri(),
+            tmp.path().to_str().unwrap(),
+            RepositoryFormat::Generic,
+        );
+        repo.id = fx.repo_id;
+        set_ttl_override(&proxy, &fx.pool, fx.repo_id, 2).await;
+
+        let filled = proxy
+            .fetch_artifact_with_cache_path(&repo, INDEX, INDEX)
+            .await
+            .expect("fill");
+        let mut served = Vec::new();
+        let mut fresh_after_304 = Vec::new();
+        for _ in 0..3 {
+            tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+            let body = proxy
+                .fetch_artifact_with_cache_path(&repo, INDEX, INDEX)
+                .await
+                .expect("a 304 serves the cached body");
+            served.push(body.content);
+            fresh_after_304.push(proxy.is_cache_fresh(&fx.repo_key, INDEX).await);
+        }
+        let keys = CacheKeys::derive(&ProxyCacheScope::unscoped(), &fx.repo_key, INDEX).unwrap();
+        let (body_writes, sidecar_writes) = (
+            storage.writes(&keys.content),
+            storage.writes(&keys.metadata),
+        );
+
+        fx.teardown().await;
+        server.verify().await;
+        assert_eq!(&filled.content[..], b"index-v1");
+        assert!(served.iter().all(|b| &b[..] == b"index-v1"));
+        assert_eq!(
+            fresh_after_304, [true; 3],
+            "each 304 must make the entry fresh"
+        );
+        assert_eq!(sidecar_writes, 1, "a 304 must not rewrite the sidecar");
+        assert_eq!(body_writes, 1);
+    }
+
+    /// #7443: an upstream without validators answers a refill with the bytes
+    /// the cache already holds, and the refill rewrote body and sidecar each
+    /// time (the Terraform registry's version list took 5305 refused writes a
+    /// day). Three refills of unchanged bytes write nothing and leave the
+    /// entry fresh, the fourth brings new bytes and writes both once. On main
+    /// the body and the sidecar take 5 writes each.
+    #[tokio::test]
+    async fn refilling_unchanged_bytes_does_not_rewrite_the_entry_7443() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const INDEX: &str = "v1/providers/acme/thing/versions";
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{INDEX}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"versions-v1".as_ref()))
+            .up_to_n_times(4)
+            .expect(4)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{INDEX}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"versions-v2".as_ref()))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (proxy, storage) = write_counting_proxy(&fx.pool, tmp.path());
+        let mut repo = wiremock_remote_repo_fmt(
+            &fx.repo_key,
+            &server.uri(),
+            tmp.path().to_str().unwrap(),
+            RepositoryFormat::Generic,
+        );
+        repo.id = fx.repo_id;
+        set_ttl_override(&proxy, &fx.pool, fx.repo_id, 2).await;
+
+        let mut served = vec![
+            proxy
+                .fetch_artifact_with_cache_path(&repo, INDEX, INDEX)
+                .await
+                .expect("fill")
+                .content,
+        ];
+        let mut fresh_after_refill = Vec::new();
+        for _ in 0..4 {
+            tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+            served.push(
+                proxy
+                    .fetch_artifact_with_cache_path(&repo, INDEX, INDEX)
+                    .await
+                    .expect("refill")
+                    .content,
+            );
+            fresh_after_refill.push(proxy.is_cache_fresh(&fx.repo_key, INDEX).await);
+        }
+        let cached_now = proxy
+            .get_cached_artifact_by_path(&fx.repo_key, INDEX)
+            .await
+            .expect("cache read")
+            .map(|body| body.content);
+        let keys = CacheKeys::derive(&ProxyCacheScope::unscoped(), &fx.repo_key, INDEX).unwrap();
+        let (body_writes, sidecar_writes) = (
+            storage.writes(&keys.content),
+            storage.writes(&keys.metadata),
+        );
+
+        fx.teardown().await;
+        server.verify().await;
+        let served: Vec<&[u8]> = served.iter().map(|b| &b[..]).collect();
+        assert_eq!(
+            served,
+            [
+                &b"versions-v1"[..],
+                &b"versions-v1"[..],
+                &b"versions-v1"[..],
+                &b"versions-v1"[..],
+                &b"versions-v2"[..]
+            ]
+        );
+        assert_eq!(fresh_after_refill, [true; 4]);
+        assert_eq!(cached_now.as_deref(), Some(&b"versions-v2"[..]));
+        assert_eq!(
+            body_writes, 2,
+            "only the fill and the changed bytes write the body"
+        );
+        assert_eq!(
+            sidecar_writes, 2,
+            "only the fill and the changed bytes write the sidecar"
+        );
+    }
+
+    /// #7443: [`refilling_unchanged_bytes_does_not_rewrite_the_entry_7443`]
+    /// through the streaming fill, which publishes the staged body onto the
+    /// live key with a copy. On main the body and the sidecar take 3 writes
+    /// each.
+    #[tokio::test]
+    async fn streaming_refill_of_unchanged_bytes_does_not_rewrite_the_entry_7443() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const INDEX: &str = "org/acme/thing/maven-metadata.xml";
+        let Some(fx) = tdh::Fixture::setup("remote", "maven").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{INDEX}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"<metadata/>".as_ref()))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (proxy, storage) = write_counting_proxy(&fx.pool, tmp.path());
+        let mut repo = wiremock_remote_repo_fmt(
+            &fx.repo_key,
+            &server.uri(),
+            tmp.path().to_str().unwrap(),
+            RepositoryFormat::Maven,
+        );
+        repo.id = fx.repo_id;
+        set_ttl_override(&proxy, &fx.pool, fx.repo_id, 2).await;
+
+        let keys = CacheKeys::derive(&ProxyCacheScope::unscoped(), &fx.repo_key, INDEX).unwrap();
+        let mut served = Vec::new();
+        let mut fresh_after_refill = Vec::new();
+        for round in 0..3 {
+            if round > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+            }
+            let fetched = proxy
+                .fetch_artifact_streaming(&repo, INDEX)
+                .await
+                .expect("streaming fetch");
+            served.push(drain_stream(fetched.body).await);
+            storage.await_staging_drops(round + 1).await;
+            await_fill_end(&keys.metadata).await;
+            fresh_after_refill.push(proxy.is_cache_fresh(&fx.repo_key, INDEX).await);
+        }
+        let (body_writes, sidecar_writes) = (
+            storage.writes(&keys.content),
+            storage.writes(&keys.metadata),
+        );
+
+        fx.teardown().await;
+        server.verify().await;
+        assert!(served.iter().all(|b| &b[..] == b"<metadata/>"));
+        assert_eq!(fresh_after_refill, [true; 3]);
+        assert_eq!(
+            body_writes, 1,
+            "an unchanged refill must not publish the body again"
+        );
+        assert_eq!(
+            sidecar_writes, 1,
+            "an unchanged refill must not rewrite the sidecar"
+        );
+    }
+
+    /// #7443: the APT `dists` revalidation, which records a 304 through
+    /// [`ProxyService::revalidate_cache_metadata`], writes the Release
+    /// sidecar once over three 304s. On main it takes 4 writes.
+    #[tokio::test]
+    async fn dists_revalidation_does_not_rewrite_the_release_sidecar_7443() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const RELEASE: &str = "dists/bookworm/Release";
+        let Some(fx) = tdh::Fixture::setup("remote", "debian").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{RELEASE}")))
+            .and(header("if-none-match", "\"v1\""))
+            .respond_with(ResponseTemplate::new(304))
+            .expect(3)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{RELEASE}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", "\"v1\"")
+                    .set_body_bytes(b"release-v1".as_ref()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (proxy, storage) = write_counting_proxy(&fx.pool, tmp.path());
+        let repo = crate::api::handlers::proxy_helpers::build_remote_repo(
+            fx.repo_id,
+            &fx.repo_key,
+            &server.uri(),
+        );
+
+        let mut served = Vec::new();
+        for round in 0..4 {
+            if round > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            }
+            let (body, _, _) = proxy
+                .fetch_dists_with_revalidation(&repo, RELEASE, "bookworm", 1)
+                .await
+                .expect("dists fetch");
+            served.push(body);
+        }
+        let keys = CacheKeys::derive(&ProxyCacheScope::unscoped(), &fx.repo_key, RELEASE).unwrap();
+        let sidecar_writes = storage.writes(&keys.metadata);
+
+        fx.teardown().await;
+        server.verify().await;
+        assert!(served.iter().all(|b| &b[..] == b"release-v1"));
+        assert_eq!(
+            sidecar_writes, 1,
+            "a 304 must not rewrite the Release sidecar"
+        );
+    }
+
+    /// #7443: a path that keeps answering 404 renewed its negative-cache
+    /// marker by rewriting the sidecar every 45 s window. Each round ages the
+    /// marker (and any recorded renewal) past its window instead of waiting it
+    /// out, then asks twice: the first request reaches upstream and renews,
+    /// the second is answered from the renewed marker. Only the first marker
+    /// is written. On main the sidecar takes 3 writes.
+    #[tokio::test]
+    async fn renewing_a_negative_cache_marker_does_not_rewrite_it_7443() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const MISSING: &str = "releases/thing-7443.tar.gz.sha256";
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{MISSING}")))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (proxy, storage) = write_counting_proxy(&fx.pool, tmp.path());
+        let mut repo = wiremock_remote_repo_fmt(
+            &fx.repo_key,
+            &server.uri(),
+            tmp.path().to_str().unwrap(),
+            RepositoryFormat::Generic,
+        );
+        repo.id = fx.repo_id;
+        let keys = CacheKeys::derive(&ProxyCacheScope::unscoped(), &fx.repo_key, MISSING).unwrap();
+        let marker = tmp.path().join(&keys.metadata);
+
+        let mut not_found = Vec::new();
+        for round in 0..3 {
+            if round > 0 {
+                let mut aged: CacheMetadata =
+                    serde_json::from_slice(&std::fs::read(&marker).expect("marker")).unwrap();
+                let past = Utc::now() - chrono::Duration::seconds(15);
+                aged.cached_at = past - chrono::Duration::seconds(45);
+                aged.negative_cached_until = Some(past);
+                aged.expires_at = past;
+                std::fs::write(&marker, serde_json::to_vec(&aged).unwrap()).unwrap();
+                sqlx::query(
+                    "UPDATE proxy_cache_negative_renewals \
+                     SET negative_until = now() - INTERVAL '15 seconds' WHERE metadata_key = $1",
+                )
+                .bind(&keys.metadata)
+                .execute(&fx.pool)
+                .await
+                .expect("age the renewal");
+                invalidate_proxy_metadata_lru(&keys.metadata).await;
+            }
+            for _ in 0..2 {
+                let answer = proxy
+                    .fetch_artifact_with_cache_path(&repo, MISSING, MISSING)
+                    .await;
+                not_found.push(matches!(answer, Err(AppError::NotFound(_))));
+            }
+        }
+        let marker_writes = storage.writes(&keys.metadata);
+
+        fx.teardown().await;
+        server.verify().await;
+        assert_eq!(not_found, [true; 6]);
+        assert_eq!(marker_writes, 1, "a renewal must not rewrite the marker");
+    }
+
+    /// #7443: an unchanged refill skips its write only when the body still
+    /// has the ETag its sidecar pinned. On a backend without ETags a body that
+    /// rotted under an expired sidecar misses on every read without being
+    /// evicted, so the refill must rewrite it or the entry never heals and
+    /// every request goes to upstream. Fill, expire, corrupt the body, refill
+    /// once: the refill rewrites the body and the next read is a cache hit.
+    #[tokio::test]
+    async fn unchanged_refill_over_a_corrupt_body_rewrites_it_7443() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const INDEX: &str = "v1/providers/acme/rot/versions";
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{INDEX}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"versions-ok".as_ref()))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (proxy, storage) = write_counting_proxy_with(&fx.pool, tmp.path(), false);
+        let mut repo = wiremock_remote_repo_fmt(
+            &fx.repo_key,
+            &server.uri(),
+            tmp.path().to_str().unwrap(),
+            RepositoryFormat::Generic,
+        );
+        repo.id = fx.repo_id;
+        set_ttl_override(&proxy, &fx.pool, fx.repo_id, 2).await;
+        let keys = CacheKeys::derive(&ProxyCacheScope::unscoped(), &fx.repo_key, INDEX).unwrap();
+
+        proxy
+            .fetch_artifact_with_cache_path(&repo, INDEX, INDEX)
+            .await
+            .expect("fill");
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        std::fs::write(tmp.path().join(&keys.content), b"versions-no").unwrap();
+        let refilled = proxy
+            .fetch_artifact_with_cache_path(&repo, INDEX, INDEX)
+            .await
+            .expect("refill");
+        let hit = proxy
+            .fetch_artifact_with_cache_path(&repo, INDEX, INDEX)
+            .await
+            .expect("cache hit");
+        let stored = std::fs::read(tmp.path().join(&keys.content)).unwrap();
+        let body_writes = storage.writes(&keys.content);
+
+        fx.teardown().await;
+        server.verify().await;
+        assert_eq!(&refilled.content[..], b"versions-ok");
+        assert_eq!(&hit.content[..], b"versions-ok");
+        assert_eq!(stored, b"versions-ok", "the refill must heal the body");
+        assert_eq!(body_writes, 2);
+    }
+
+    /// #7443 fallback: an entry with no catalog row (cached before the
+    /// catalog existed, or whose row failed to commit) has nowhere to record
+    /// a 304, so the sidecar is rewritten as before and the entry is fresh.
+    #[tokio::test]
+    async fn revalidating_an_entry_without_a_catalog_row_rewrites_its_sidecar_7443() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const INDEX: &str = "simple/norow7443/index.json";
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .and(path(format!("/{INDEX}")))
+            .respond_with(ResponseTemplate::new(304))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (proxy, storage) = write_counting_proxy(&fx.pool, tmp.path());
+        let mut repo = wiremock_remote_repo_fmt(
+            &fx.repo_key,
+            &server.uri(),
+            tmp.path().to_str().unwrap(),
+            RepositoryFormat::Generic,
+        );
+        repo.id = fx.repo_id;
+        prime_stale_cache_entry(
+            tmp.path().to_str().unwrap(),
+            &fx.repo_key,
+            INDEX,
+            b"index-norow",
+            Some("\"v1\""),
+        );
+
+        let body = proxy
+            .fetch_artifact_with_cache_path(&repo, INDEX, INDEX)
+            .await
+            .expect("a 304 serves the cached body");
+        let fresh = proxy.is_cache_fresh(&fx.repo_key, INDEX).await;
+        let keys = CacheKeys::derive(&ProxyCacheScope::unscoped(), &fx.repo_key, INDEX).unwrap();
+        let sidecar_writes = storage.writes(&keys.metadata);
+
+        fx.teardown().await;
+        server.verify().await;
+        assert_eq!(&body.content[..], b"index-norow");
+        assert!(fresh, "the rewritten sidecar makes the entry fresh");
+        assert_eq!(
+            sidecar_writes, 1,
+            "no catalog row: the sidecar is rewritten"
+        );
     }
 
     #[tokio::test]
