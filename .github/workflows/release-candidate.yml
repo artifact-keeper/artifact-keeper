@@ -425,6 +425,38 @@ jobs:
           grep -v '^original_record=' "$RUNNER_TEMP/rerun.txt" || true
           exit "$rc"
 
+  # ── start the release binaries now (#6174) ─────────────────────────────────
+  # They take up to 92 min (macOS) and used to start only after the tag, when
+  # everything else was done. This starts release-binaries.yml on the commit's
+  # own branch while the images and the gate run, and release.yml picks the
+  # result up. Dispatch only: the build executes the commit's code, which this
+  # workflow never does. Nothing needs this job, and nothing here waits for
+  # the build: a binary that is missing at the tag is built there, as before.
+  # `continue-on-error` keeps the run's conclusion, which
+  # create-release-line.sh and resolve-candidate-rerun.sh read.
+  start-binaries:
+    name: Start the release binaries
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: read
+      actions: write   # gh workflow run
+    steps:
+      - name: Checkout main's tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          sparse-checkout: scripts/ci
+
+      - name: Dispatch release-binaries.yml on the commit's branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          BRANCH: ${{ needs.resolve.outputs.certified_branch }}
+        run: bash scripts/ci/find-prebuilt-binaries.sh dispatch
+
   # ── Docker Publish must be green before anything reads its result ──────────
   # Its own job, ahead of BOTH consumers (#4372). `preflight` used to start
   # beside the wait, which lived inside `images`, and preflight check 3

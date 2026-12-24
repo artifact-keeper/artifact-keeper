@@ -4489,65 +4489,70 @@ mod tests {
     /// #5130: the published container is not the only way the backend is
     /// deployed. The Linux binaries attached to a release are built from the
     /// same tree and used to keep glibc's malloc, so a tarball deployment
-    /// still had the retaining allocator. Pin `release.yml` too, it builds
-    /// the assets.
+    /// still had the retaining allocator. Pin `release-binaries.yml` too, it
+    /// builds the assets.
     #[test]
     fn release_binaries_build_with_jemalloc_5130() {
-        let workflow = include_str!("../../.github/workflows/release.yml");
+        let workflow = include_str!("../../.github/workflows/release-binaries.yml");
         let features: Vec<&str> = workflow
             .lines()
             .map(str::trim)
-            .filter(|line| line.starts_with("features:"))
+            .filter(|line| line.starts_with("{\"name\": \"artifact-keeper-"))
             .collect();
         assert_eq!(
             features
                 .iter()
-                .filter(|line| **line == "features: vendored-openssl,jemalloc")
+                .filter(|line| {
+                    line.contains("-unknown-linux-gnu\"")
+                        && line.contains("\"features\": \"vendored-openssl,jemalloc\"}")
+                })
                 .count(),
             2,
-            "release.yml must build both Linux release targets with jemalloc \
+            "release-binaries.yml must build both Linux release targets with jemalloc \
              (#5130); found {features:?}"
         );
         assert_eq!(
             features
                 .iter()
-                .filter(|line| **line == "features: vendored-openssl")
+                .filter(|line| {
+                    !line.contains("linux") && line.contains("\"features\": \"vendored-openssl\"}")
+                })
                 .count(),
             3,
-            "release.yml must leave the macOS and Windows release targets on \
+            "release-binaries.yml must leave the macOS and Windows release targets on \
              their platform allocator (#5130); found {features:?}"
         );
         assert!(
             workflow.contains("--features ${{ matrix.features }}"),
-            "release.yml declares per-target features but no longer passes them \
+            "release-binaries.yml declares per-target features but no longer passes them \
              to cargo, so the Linux tarball would ship glibc malloc again \
              (#5130)"
         );
         assert!(
             workflow.contains("JEMALLOC_SYS_WITH_LG_PAGE=16"),
-            "release.yml must build the aarch64 Linux jemalloc for 64 KiB pages, \
+            "release-binaries.yml must build the aarch64 Linux jemalloc for 64 KiB pages, \
              or the tarball aborts on a 64 KiB-page kernel (#5130)"
         );
         assert!(
             workflow.contains("CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"),
-            "release.yml must set the aarch64 C compiler for the cross-built \
+            "release-binaries.yml must set the aarch64 C compiler for the cross-built \
              jemalloc (#5130)"
         );
     }
 
     /// #6218: with `codegen-units = 1` the 1.12 backend does not fit the
     /// 7 GiB macos-latest runner, which pages for most of the build and took
-    /// 145-167 min per macOS leg. release.yml must raise the unit count on
+    /// 145-167 min per macOS leg. release-binaries.yml must raise the unit count on
     /// macOS only. Linux and Windows keep the profile's 1.
     #[test]
     fn release_macos_legs_raise_codegen_units_6218() {
         let step = "      - name: Use 16 codegen units on the 7 GiB macOS runners\n        \
                     if: runner.os == 'macOS'\n        \
                     run: echo \"CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16\" >> \"$GITHUB_ENV\"\n";
-        let workflow = include_str!("../../.github/workflows/release.yml");
+        let workflow = include_str!("../../.github/workflows/release-binaries.yml");
         assert!(
             workflow.contains(step),
-            "release.yml must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 on \
+            "release-binaries.yml must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 on \
              macOS only, in the step named \"Use 16 codegen units on the 7 GiB \
              macOS runners\" (#6218)"
         );
@@ -4556,7 +4561,7 @@ mod tests {
                 .matches("CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
                 .count(),
             1,
-            "release.yml must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS exactly \
+            "release-binaries.yml must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS exactly \
              once, in the macOS-only step (#6218)"
         );
     }
@@ -4597,18 +4602,29 @@ mod tests {
     /// binaries it signs, but any job on main, and any build script it
     /// compiles, can write any key in that scope, and keys are
     /// first-writer-wins. Every release build compiles from source. The ban
-    /// covers every job in release.yml on purpose, not only
-    /// `build-binaries`, so a cache can't come back through another job.
+    /// covers every job of release.yml and of release-binaries.yml, which
+    /// compiles for it, so a cache can't come back through another job.
     #[test]
     fn release_restores_no_build_cache_6178() {
-        let found = build_cache_lines(include_str!("../../.github/workflows/release.yml"));
-        assert!(
-            found.is_empty(),
-            "release.yml must not restore a build cache or use a compiler \
-             cache: a cache in main's scope can be written by any job on main \
-             and would be linked into the signed binaries (#6178). Found: \
-             {found:?}"
-        );
+        for (name, workflow) in [
+            (
+                "release.yml",
+                include_str!("../../.github/workflows/release.yml"),
+            ),
+            (
+                "release-binaries.yml",
+                include_str!("../../.github/workflows/release-binaries.yml"),
+            ),
+        ] {
+            let found = build_cache_lines(workflow);
+            assert!(
+                found.is_empty(),
+                "{name} must not restore a build cache or use a compiler \
+                 cache: a cache in main's scope can be written by any job on \
+                 main and would be linked into the signed binaries (#6178). \
+                 Found: {found:?}"
+            );
+        }
     }
 
     /// #6763: the #6178 check also catches a compiler cache (sccache through

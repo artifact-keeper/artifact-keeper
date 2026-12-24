@@ -2155,7 +2155,7 @@ jobs:
   #   - `ci_test_surface::` (backend/src/ci_test_surface.rs) reads every
   #     workflow and pins how ci.yml invokes nextest;
   #   - `config::` (backend/src/config.rs) pins docker-publish.yml,
-  #     release.yml and the cancel-in-progress setting of every
+  #     release.yml, release-binaries.yml and the cancel-in-progress setting of every
   #     image-publishing workflow;
   #   - `workflow_scan_gate_tests` (backend/tests/) reads docker-publish.yml;
   #   - `test-shards.py check` (Check Rust) compares ci.yml's unit-test matrix
@@ -2573,6 +2573,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/check-gate-workflow-pins.sh reachable "origin/${GITHUB_BASE_REF}"
+
+      # Which release binaries of a commit already exist (#6174): only a run
+      # of that exact commit counts, and any doubt means "build it on the
+      # tag". Stubs `gh`; offline, ~1s.
+      - name: Check the early release binaries are only reused for their commit
+        run: bash scripts/ci/test-find-prebuilt-binaries.sh
 
       # The nightly release gate (#6073): which lines and images it tests,
       # how it gives way to a release candidate on the shared pool, and the
