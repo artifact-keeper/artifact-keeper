@@ -33,6 +33,7 @@ use tracing::{error, info, warn};
 use crate::api::handlers::error_helpers::{require_openpgp_capable_key, require_signing_key};
 use crate::api::handlers::metadata_epoch::metadata_epoch;
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{LockedPublish, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::rpm::RpmHandler;
@@ -3567,13 +3568,8 @@ async fn store_rpm(
         )
     };
 
-    proxy_helpers::ensure_unique_artifact_path(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        "Package already exists",
-    )
-    .await?;
+    let taken = "Package already exists";
+    proxy_helpers::reject_if_path_taken(&state.db, repo.id, &artifact_path, taken).await?;
 
     let size_bytes = content.len() as i64;
 
@@ -3590,6 +3586,7 @@ async fn store_rpm(
         .unwrap_or_else(|| build_rpm_metadata(&pkg_name, &pkg_version, &release, &arch, filename));
 
     let artifact_id = if depth > 0 {
+        super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
         let storage = state
             .storage_for_repo(&repo.storage_location())
             .map_err(IntoResponse::into_response)?;
@@ -3617,39 +3614,31 @@ async fn store_rpm(
             .id
     } else {
         let storage_key = build_rpm_storage_key(&repo.id, filename);
-        proxy_helpers::put_artifact_bytes(state, repo, &storage_key, content.clone()).await?;
-        let mut tx = super::publish_quota::begin_admitted_publish(
-            &state.db,
-            repo.id,
-            &artifact_path,
+        let artifact = proxy_helpers::NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: &pkg_name,
+            version: &full_version,
             size_bytes,
-        )
-        .await?;
-        let id = proxy_helpers::insert_artifact_row(
-            &mut tx,
-            proxy_helpers::NewArtifact {
-                repository_id: repo.id,
-                path: &artifact_path,
-                name: &pkg_name,
-                version: &full_version,
-                size_bytes,
-                checksum_sha256: &computed_sha256,
-                content_type: "application/x-rpm",
-                storage_key: &storage_key,
-                uploaded_by: user_id,
-            },
-        )
-        .await?;
-        write_rpm_metadata_in_tx(&mut tx, id, &rpm_metadata)
-            .await
-            .map_err(|e| proxy_helpers::internal_error("Database", e))?;
-        // As `proxy_helpers::insert_artifact` does: the hold commits with the row.
-        crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, id)
-            .await
-            .map_err(IntoResponse::into_response)?;
-        tx.commit()
-            .await
-            .map_err(|e| proxy_helpers::internal_error("Database", e))?;
+            checksum_sha256: &computed_sha256,
+            content_type: "application/x-rpm",
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        };
+        let rules = PublishRules::new(TrashedRow::AnyBytes, || {
+            (StatusCode::CONFLICT, taken).into_response()
+        });
+        let mut publish = LockedPublish::begin(state, repo, rules, &[(&artifact).into()]).await?;
+        let outcome = async {
+            publish.put_bytes(&storage_key, content).await?;
+            let id = publish.insert_published(artifact).await?;
+            write_rpm_metadata_in_tx(publish.tx()?, id, &rpm_metadata)
+                .await
+                .map_err(|e| proxy_helpers::internal_error("Database", e))?;
+            Ok(id)
+        }
+        .await;
+        let id = publish.finish(outcome).await?;
         // #4166: the ArtifactService branch above scans via finalize_upload;
         // this direct insert has to trigger scan-on-upload itself.
         crate::services::scanner_service::trigger_scan_on_upload(
@@ -5790,6 +5779,18 @@ mod tests {
             vec!["packages/repl-rpm-1.0-1.noarch.rpm".to_string()],
             "only the client upload queues a push task; the replicated one must not"
         );
+    }
+
+    /// #6972: two racing uploads of one package must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_package_6972() {
+        tdh::assert_publish_race("rpm", super::router, |key, publisher| {
+            let rpm = bytes::Bytes::from(format!("{publisher} rpm"));
+            let uri = format!("/{key}/packages/racepkg-1.0-1.noarch.rpm");
+            (tdh::put(uri, rpm.clone()), vec![rpm])
+        })
+        .await;
     }
 
     /// #4792: the nested-layout (`repodata_depth > 0`) branch of `store_rpm`

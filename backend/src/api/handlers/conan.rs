@@ -35,13 +35,14 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::error_helpers::{map_db_err, map_storage_err};
-use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::proxy_helpers::{self, NewArtifact, RepoInfo};
+use crate::api::handlers::publish_lock::{LockedPublish, PublishRules, PublishTarget, TrashedRow};
 use crate::api::middleware::auth::{
     require_auth_basic, require_auth_basic_scope, AuthExtension, DownloadTicketAuth,
     PresentedCredential,
 };
 use crate::api::SharedState;
-use crate::models::repository::RepositoryType;
+use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::auth_service::AuthService;
 
 // ---------------------------------------------------------------------------
@@ -2260,7 +2261,7 @@ async fn serve_stored_conan_file(
 /// A Conan file upload spooled off the heap (#5364): to local scratch, or to
 /// a staging object on the repository's own backend, with its SHA-256
 /// computed over exactly the bytes staged. Those bytes are what
-/// [`proxy_helpers::put_staged_body`] later writes to the file's key, so the
+/// [`insert_conan_artifact`] later writes to the file's key, so the
 /// checksum recorded on the row always describes the stored object, and
 /// nothing reaches the final key before the upload's checks pass.
 struct StagedConanFile {
@@ -2338,27 +2339,6 @@ async fn stage_conan_file(
         digests,
         manifest,
     })
-}
-
-/// Write a staged Conan file to `storage_key` (#5364), with the quota
-/// preflight and cross-repository write guard the buffered write ran.
-async fn put_staged_conan_file(
-    state: &SharedState,
-    repo: &RepoInfo,
-    artifact_path: &str,
-    storage_key: &str,
-    file: StagedConanFile,
-) -> Result<(), Response> {
-    proxy_helpers::put_staged_body(
-        state,
-        repo,
-        super::publish_quota::PublishAt::Path(artifact_path),
-        storage_key,
-        file.staged,
-        &file.digests,
-    )
-    .await
-    .map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -2444,68 +2424,25 @@ async fn recipe_file_upload(
     )
     .await?;
 
-    // Refuse an over-quota upload before the previous file at this path is
-    // retired or any bytes are written (#4422).
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        size_bytes,
-    )
-    .await?;
-
-    // Check for duplicate — allow overwrite for the same revision
-    let existing = sqlx::query_scalar!(
-        "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
-        repo.id,
-        artifact_path,
-    )
-    .fetch_optional(&state.db)
-    .await
-    .map_err(map_db_err)?;
-
-    if let Some(existing_id) = existing {
-        // Soft-delete the old version to allow re-upload within same revision
-        let _ = sqlx::query!(
-            "UPDATE artifacts SET is_deleted = true WHERE id = $1",
-            existing_id,
-        )
-        .execute(&state.db)
-        .await;
-    }
-
-    // Clean up soft-deleted rows (including the one just soft-deleted above)
-    // so the UNIQUE(repository_id, path) constraint won't block the INSERT.
-    // The checked variant additionally rejects a release-immutability swap on
-    // any coordinate the classifier marks immutable (Conan paths are mutable
-    // today, so this is a no-op for them and preserves same-revision overwrite).
-    super::cleanup_soft_deleted_artifact_checked(
-        &state.db,
-        &crate::models::repository::RepositoryFormat::Conan,
-        repo.id,
-        &artifact_path,
-        &checksum_sha256,
-    )
-    .await
-    .map_err(|e| e.into_response())?;
-
-    // Store the file: the staged bytes, streamed or copied server-side, behind
-    // the cross-repository write guard (#5364).
-    put_staged_conan_file(&state, &repo, &artifact_path, &storage_key, staged).await?;
-
-    // Insert the artifact record and its metadata together; the manifest
-    // publishes the revision (#4329).
+    // Store the file, its artifact record and its metadata together; the
+    // manifest publishes the revision (#4329).
     let metadata = build_recipe_metadata(&name, &version, &user, &channel, &revision, &file_path);
     let artifact_id = insert_conan_artifact(
         &state,
-        repo.id,
+        &repo,
         &rev,
-        &artifact_path,
-        size_bytes,
-        &checksum_sha256,
-        ct,
-        &storage_key,
-        user_id,
+        NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: &name,
+            version: &version,
+            size_bytes,
+            checksum_sha256: &checksum_sha256,
+            content_type: ct,
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        staged,
         metadata,
         pending,
         is_manifest,
@@ -2911,20 +2848,17 @@ async fn queue_revision_push_sync_tasks(
     }
 }
 
-/// Store an uploaded Conan file's artifact row and metadata in one
-/// transaction, publishing the revision when the file is its manifest
-/// (#4329). Returns the artifact id.
+/// Publish an uploaded Conan file under the lock of its object (#6972): the
+/// object, its artifact row and its metadata, and the whole revision when the
+/// file is its manifest (#4329). An earlier upload of the same file gives way.
+/// Returns the artifact id.
 #[allow(clippy::too_many_arguments)]
 async fn insert_conan_artifact(
     state: &SharedState,
-    repository_id: uuid::Uuid,
+    repo: &RepoInfo,
     rev: &ConanRevisionRef<'_>,
-    artifact_path: &str,
-    size_bytes: i64,
-    checksum_sha256: &str,
-    content_type: &str,
-    storage_key: &str,
-    user_id: uuid::Uuid,
+    art: NewArtifact<'_>,
+    file: StagedConanFile,
     mut metadata: serde_json::Value,
     pending: bool,
     is_manifest: bool,
@@ -2932,65 +2866,44 @@ async fn insert_conan_artifact(
     if pending {
         metadata["pending"] = serde_json::Value::Bool(true);
     }
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repository_id,
-        artifact_path,
-        size_bytes,
-    )
-    .await?;
-    let artifact_id: uuid::Uuid = sqlx::query_scalar(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
+    let write = file.staged.prepare_write().await?;
+    let rules = PublishRules::new(TrashedRow::Released(&RepositoryFormat::Conan), || {
+        let message = "Another request stored this file at the same time; retry the upload";
+        (StatusCode::CONFLICT, message).into_response()
+    })
+    .replacing_live();
+    let mut publish =
+        LockedPublish::begin(state, repo, rules, &[PublishTarget::from(&art)]).await?;
+    let outcome = async {
+        publish.put(art.storage_key, write).await?;
+        let artifact_id = publish.insert_published(art).await?;
+        let tx = publish.tx()?;
+        // The metadata is what every Conan listing reads, so it is written with
+        // the row rather than after it: a request dropped in between used to
+        // leave a row no listing could see but that still occupied its path.
+        sqlx::query(
+            r#"
+            INSERT INTO artifact_metadata (artifact_id, format, metadata)
+            VALUES ($1, 'conan', $2)
+            ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2
+            "#,
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-    )
-    .bind(repository_id)
-    .bind(artifact_path)
-    .bind(rev.name)
-    .bind(rev.version)
-    .bind(size_bytes)
-    .bind(checksum_sha256)
-    .bind(content_type)
-    .bind(storage_key)
-    .bind(user_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(map_db_err)?;
-    // The metadata is what every Conan listing reads, so it is written with
-    // the row rather than after it: a request dropped in between used to leave
-    // a row no listing could see but that still occupied its path.
-    sqlx::query(
-        r#"
-        INSERT INTO artifact_metadata (artifact_id, format, metadata)
-        VALUES ($1, 'conan', $2)
-        ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2
-        "#,
-    )
-    .bind(artifact_id)
-    .bind(&metadata)
-    .execute(&mut *tx)
-    .await
-    .map_err(map_db_err)?;
-    if is_manifest {
-        publish_conan_revision(&mut tx, repository_id, rev)
-            .await
-            .map_err(map_db_err)?;
+        .bind(artifact_id)
+        .bind(&metadata)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_db_err)?;
+        if is_manifest {
+            publish_conan_revision(tx, repo.id, rev)
+                .await
+                .map_err(map_db_err)?;
+        }
+        Ok(artifact_id)
     }
-    // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
-    crate::services::quarantine_service::apply_upload_hold_hosted(
-        &mut tx,
-        repository_id,
-        artifact_id,
-    )
-    .await
-    .map_err(IntoResponse::into_response)?;
-    tx.commit().await.map_err(map_db_err)?;
-    Ok(artifact_id)
+    .await;
+    let published = publish.finish(outcome).await;
+    file.staged.discard().await;
+    published
 }
 
 // ---------------------------------------------------------------------------
@@ -3798,54 +3711,6 @@ async fn package_file_upload(
     )
     .await?;
 
-    // Refuse an over-quota upload before the previous file at this path is
-    // retired or any bytes are written (#4422).
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        size_bytes,
-    )
-    .await?;
-
-    // Check for duplicate — allow overwrite within same revision
-    let existing = sqlx::query_scalar!(
-        "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
-        repo.id,
-        artifact_path,
-    )
-    .fetch_optional(&state.db)
-    .await
-    .map_err(map_db_err)?;
-
-    if let Some(existing_id) = existing {
-        let _ = sqlx::query!(
-            "UPDATE artifacts SET is_deleted = true WHERE id = $1",
-            existing_id,
-        )
-        .execute(&state.db)
-        .await;
-    }
-
-    // Clean up soft-deleted rows (including the one just soft-deleted above)
-    // so the UNIQUE(repository_id, path) constraint won't block the INSERT.
-    // The checked variant additionally rejects a release-immutability swap on
-    // any coordinate the classifier marks immutable (Conan paths are mutable
-    // today, so this is a no-op for them and preserves same-revision overwrite).
-    super::cleanup_soft_deleted_artifact_checked(
-        &state.db,
-        &crate::models::repository::RepositoryFormat::Conan,
-        repo.id,
-        &artifact_path,
-        &checksum_sha256,
-    )
-    .await
-    .map_err(|e| e.into_response())?;
-
-    // Store the file: the staged bytes, streamed or copied server-side, behind
-    // the cross-repository write guard (#5364).
-    put_staged_conan_file(&state, &repo, &artifact_path, &storage_key, staged).await?;
-
     let metadata = build_package_metadata(
         &name,
         &version,
@@ -3857,18 +3722,24 @@ async fn package_file_upload(
         &file_path,
     );
 
-    // Insert the artifact record and its metadata together; the manifest
-    // publishes the revision (#4329).
+    // Store the file, its artifact record and its metadata together; the
+    // manifest publishes the revision (#4329).
     let artifact_id = insert_conan_artifact(
         &state,
-        repo.id,
+        &repo,
         &rev,
-        &artifact_path,
-        size_bytes,
-        &checksum_sha256,
-        ct,
-        &storage_key,
-        user_id,
+        NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: &name,
+            version: &version,
+            size_bytes,
+            checksum_sha256: &checksum_sha256,
+            content_type: ct,
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        staged,
         metadata,
         pending,
         is_manifest,
@@ -14168,5 +14039,49 @@ mod streaming_5364 {
         f.teardown().await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(rows, 0);
+    }
+}
+
+/// #6972: uploading a file of a revision again replaces it, so of two racing
+/// uploads the last one's row and bytes stay.
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod publish_race_6972 {
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    fn recipe_file(key: &str, publisher: &str) -> tdh::RacingPublish {
+        upload(key, publisher, "files/conanfile.py")
+    }
+
+    fn package_file(key: &str, publisher: &str) -> tdh::RacingPublish {
+        let file = "packages/pid1/revisions/prev1/files/conaninfo.txt";
+        upload(key, publisher, file)
+    }
+
+    fn upload(key: &str, publisher: &str, file: &str) -> tdh::RacingPublish {
+        let body = bytes::Bytes::from(format!("{publisher} file"));
+        let uri = format!("/{key}/v2/conans/race/1.0/_/_/revisions/rrev1/{file}");
+        (tdh::put(uri, body.clone()), vec![body])
+    }
+
+    #[tokio::test]
+    async fn racing_uploads_of_one_recipe_file_6972() {
+        tdh::assert_republish_race("conan", super::router, recipe_file).await;
+    }
+
+    #[tokio::test]
+    async fn racing_uploads_of_one_package_file_6972() {
+        tdh::assert_republish_race("conan", super::router, package_file).await;
+    }
+
+    /// The replaced row comes back only with its bytes.
+    #[tokio::test]
+    async fn a_failed_overwrite_leaves_no_row_without_its_bytes_6972() {
+        tdh::assert_failed_republish_leaves_no_row_without_bytes(
+            "conan",
+            super::router,
+            recipe_file,
+        )
+        .await;
     }
 }

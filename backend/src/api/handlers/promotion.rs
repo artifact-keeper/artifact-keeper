@@ -1226,18 +1226,6 @@ pub(crate) enum TargetReservation {
     Taken(TargetTaken),
 }
 
-/// How long a promotion waits for the target's publish lock on the object
-/// before it answers 503: the holder keeps the lock, and a pooled
-/// connection, for its whole copy, so an unbounded wait let concurrent
-/// promotions of one object park the pool (the hosted publishes bound theirs
-/// the same way).
-const PROMOTION_LOCK_WAIT: &str = "10s";
-
-/// The message of the 503 a promotion answers when [`PROMOTION_LOCK_WAIT`]
-/// runs out.
-pub(crate) const PROMOTION_BUSY_MESSAGE: &str =
-    "Another promotion or publish of this artifact is in progress, retry shortly";
-
 /// The `(path taken, deleted row at the path must survive, key taken)`
 /// decision of [`reserve_promotion_target`], read through `conn`.
 async fn target_taken<'e>(
@@ -1300,8 +1288,8 @@ async fn target_taken<'e>(
 /// own row at that path: a copy written first, and refused afterwards by the
 /// insert, replaced that row's bytes. So the check runs before any write, and
 /// the caller holds the lock until the copy's row commits: a concurrent
-/// promotion of the same object, or a hosted publish of it where the format
-/// takes a publish lock (Maven, npm), waits and then sees the committed row.
+/// promotion or hosted publish of the same object waits and then sees the
+/// committed row.
 ///
 /// The target cannot take the copy when ([`TargetTaken`]):
 /// * a live row holds the path;
@@ -1312,16 +1300,17 @@ async fn target_taken<'e>(
 ///   refused or failed later restores it;
 /// * another row, live or deleted, names the object with other bytes: in the
 ///   target on a repo-isolated backend, anywhere on a shared namespace (as
-///   [`super::publish_lock::object_still_published`] counts, deleted rows
-///   included). The same bytes at the key (content-addressed keys share one
-///   object, and the source's own row on a shared backend) do not count:
-///   writing them again changes nothing.
+///   [`super::publish_lock::object_referenced`] counts). The same bytes at the
+///   key (content-addressed keys share one object, and the source's own row on
+///   a shared backend) do not count: writing them again changes nothing.
 ///
 /// An unlocked read decides the obvious refusals first, so they take no
-/// lock. The lock wait is bounded by [`PROMOTION_LOCK_WAIT`]; past it the
-/// promotion answers 503 ([`PROMOTION_BUSY_MESSAGE`]). A promotion holds this
-/// transaction's connection for the whole copy and may check out a second
-/// one meanwhile, so it uses up to two pooled connections.
+/// lock. The lock wait is bounded by [`PUBLISH_LOCK_WAIT`]; past it the
+/// promotion answers 503. A promotion holds this transaction's connection for
+/// the whole copy and may check out a second one meanwhile, so it uses up to
+/// two pooled connections.
+///
+/// [`PUBLISH_LOCK_WAIT`]: super::publish_lock::PUBLISH_LOCK_WAIT
 pub(crate) async fn reserve_promotion_target(
     db: &sqlx::PgPool,
     target_repo: &crate::models::repository::Repository,
@@ -1333,7 +1322,7 @@ pub(crate) async fn reserve_promotion_target(
         db,
         target_repo,
         (path, storage_key, checksum_sha256),
-        PROMOTION_LOCK_WAIT,
+        super::publish_lock::PUBLISH_LOCK_WAIT,
     )
     .await
 }
@@ -1352,28 +1341,8 @@ async fn reserve_promotion_target_waiting(
         return Ok(TargetReservation::Taken(taken));
     }
     let mut tx = db.begin().await.map_err(AppError::from)?;
-    let previous_wait: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(AppError::from)?;
-    set_lock_wait(&mut tx, lock_wait).await?;
-    super::publish_lock::lock_publish_key(
-        &mut tx,
-        super::publish_lock::publish_lock_namespace(&target_repo.format),
-        target_repo.id,
-        &target_repo.storage_backend,
-        storage_key,
-    )
-    .await
-    .map_err(|e| {
-        // 55P03 lock_not_available: the wait ran past `lock_timeout`.
-        if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03") {
-            AppError::ServiceUnavailable(PROMOTION_BUSY_MESSAGE.to_string())
-        } else {
-            AppError::from(e)
-        }
-    })?;
-    set_lock_wait(&mut tx, &previous_wait).await?;
+    let target = super::publish_lock::PublishRepo::from(target_repo);
+    super::publish_lock::lock_publish(&mut tx, &target, None, [storage_key], lock_wait).await?;
     if let Some(taken) = target_taken(&mut *tx, target_repo, path, storage_key, checksum_sha256)
         .await
         .map_err(AppError::from)?
@@ -1387,16 +1356,6 @@ async fn reserve_promotion_target_waiting(
         .await
         .map_err(AppError::from)?;
     Ok(TargetReservation::Free(tx))
-}
-
-/// Set the transaction's `lock_timeout`.
-async fn set_lock_wait(conn: &mut sqlx::PgConnection, wait: &str) -> Result<()> {
-    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
-        .bind(wait)
-        .execute(conn)
-        .await
-        .map(|_| ())
-        .map_err(AppError::from)
 }
 
 /// Audit context of one promotion request (#4710): who promoted, between
@@ -11329,7 +11288,7 @@ mod promote_target_overwrite_tests {
             .await;
             match busy {
                 Err(AppError::ServiceUnavailable(msg)) => {
-                    assert_eq!(msg, super::PROMOTION_BUSY_MESSAGE)
+                    assert_eq!(msg, super::super::publish_lock::PUBLISH_BUSY_MESSAGE)
                 }
                 Err(e) => panic!("expected 503, got {e:?}"),
                 Ok(_) => panic!("expected 503, got a reservation"),
@@ -11517,15 +11476,16 @@ mod promote_target_overwrite_tests {
     #[test]
     fn promotion_copies_share_the_hosted_publish_lock() {
         use crate::api::handlers::publish_lock::{
-            publish_lock_namespace, MAVEN_PUBLISH_LOCK_NAMESPACE, NPM_PUBLISH_LOCK_NAMESPACE,
-            PROMOTION_COPY_LOCK_NAMESPACE,
+            publish_lock_namespace, CARGO_PUBLISH_LOCK_NAMESPACE, MAVEN_PUBLISH_LOCK_NAMESPACE,
+            NPM_PUBLISH_LOCK_NAMESPACE, SHARED_PUBLISH_LOCK_NAMESPACE,
         };
         use crate::models::repository::RepositoryFormat as F;
         for f in F::ALL {
             let expected = match f {
                 F::Maven | F::Gradle => MAVEN_PUBLISH_LOCK_NAMESPACE,
                 F::Npm | F::Yarn | F::Pnpm | F::Bower => NPM_PUBLISH_LOCK_NAMESPACE,
-                _ => PROMOTION_COPY_LOCK_NAMESPACE,
+                F::Cargo => CARGO_PUBLISH_LOCK_NAMESPACE,
+                _ => SHARED_PUBLISH_LOCK_NAMESPACE,
             };
             assert_eq!(publish_lock_namespace(f), expected, "{f:?}");
         }

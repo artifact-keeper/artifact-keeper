@@ -269,6 +269,10 @@ pub struct AppState {
     /// extra concurrent login starves the blocking-thread pool and the rest
     /// of the API degrades along with it (#991, #1088).
     pub auth_semaphore: Option<Arc<Semaphore>>,
+    /// The hosted publishes that may have a pooled connection at once
+    /// ([`build_publish_slots`]). A publish waits for a slot without a
+    /// connection, and keeps it until its transaction has ended.
+    pub publish_slots: Arc<Semaphore>,
     /// Runtime guest-access setting (#867): env pin, else the
     /// `system_settings` row, else the default; cached with a short TTL,
     /// refreshed with the written value on write, closed when unreadable. Every consumer of "is anonymous access allowed"
@@ -297,6 +301,14 @@ fn build_auth_semaphore(max: usize) -> Option<Arc<Semaphore>> {
     } else {
         Some(Arc::new(Semaphore::new(max)))
     }
+}
+
+/// Half as many slots as the pool has connections, at least one (#6972). A
+/// publish keeps its connection while its file is stored, so without a cap a
+/// few large uploads would leave none for other requests.
+fn build_publish_slots(db: &PgPool) -> Arc<Semaphore> {
+    let half = db.options().get_max_connections() as usize / 2;
+    Arc::new(Semaphore::new(half.max(1)))
 }
 
 /// The runtime guest-access handle every `AppState` constructor installs
@@ -338,6 +350,7 @@ impl AppState {
         let npm_attestation_cache = NpmAttestationCache::from_config(&config);
         let guest_access_policy = build_guest_access_policy(&db, &config);
         let transfer_meter = build_quota_state(&db, &config);
+        let publish_slots = build_publish_slots(&db);
         Self {
             config,
             db,
@@ -367,6 +380,7 @@ impl AppState {
             signed_release_cache_index: Arc::new(RwLock::new(HashMap::new())),
             rpm_repodata_cache: Arc::new(RpmRepodataCache::new()),
             auth_semaphore,
+            publish_slots,
             guest_access_policy,
             transfer_meter,
             shutdown_token: tokio_util::sync::CancellationToken::new(),
@@ -1249,6 +1263,17 @@ mod tests {
         }
         // Permit returned to the pool after drop, the next acquire must succeed.
         assert!(sem.clone().try_acquire_owned().is_ok());
+    }
+
+    #[tokio::test]
+    async fn publish_slots_are_half_of_the_pool_6972() {
+        for (connections, slots) in [(1, 1), (2, 1), (5, 2), (50, 25)] {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(connections)
+                .connect_lazy("postgres://fake:fake@127.0.0.1:1/fake")
+                .expect("connect_lazy does not connect");
+            assert_eq!(build_publish_slots(&pool).available_permits(), slots);
+        }
     }
 
     /// #4530: `storage_for_repo_or_500` keeps the 503 of a backend skipped at

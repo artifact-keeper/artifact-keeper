@@ -12413,9 +12413,10 @@ pub(crate) enum GenericStagedBody {
     Backend(proxy_helpers::BackendStagedUpload),
 }
 
-/// How a staged body reaches its final key: re-read from local scratch and
-/// streamed, or copied server-side from the staging object.
+/// How an upload body reaches its final key: written from memory, re-read from
+/// local scratch and streamed, or copied server-side from the staging object.
 pub(crate) enum StagedWrite {
+    Bytes(bytes::Bytes),
     Stream(futures::stream::BoxStream<'static, crate::error::Result<bytes::Bytes>>),
     Copy(String),
 }
@@ -12429,6 +12430,7 @@ impl StagedWrite {
         key: &str,
     ) -> Result<()> {
         match self {
+            Self::Bytes(bytes) => storage.put(key, bytes).await,
             Self::Stream(stream) => storage.put_stream(key, stream).await.map(|_| ()),
             Self::Copy(staged_key) => storage.copy(&staged_key, key).await,
         }

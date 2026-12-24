@@ -897,6 +897,8 @@ async fn upsert_artifact(p: UpsertArtifactParams<'_>) -> Result<Uuid, String> {
     .fetch_optional(&mut *tx)
     .await
     .map_err(db_error)?;
+    // NO-PUBLISH-LOCK: the key contains this upload's finalize token, so no
+    // other upload writes the object (#6972).
     let artifact = sqlx::query(concat!(
         r#"
         INSERT INTO artifacts (repository_id, path, name, version, size_bytes,
@@ -3083,18 +3085,17 @@ async fn run_finalize(
     // GHSA-vmpq-vgc9-hwh4: the object is this upload's own (the key names
     // its finalize token), so an upload that was refused or failed removes
     // it; it is kept when a committed row names it (a step after the commit
-    // failed). The served image's object was never touched.
+    // failed), also one trashed since. The served image's object was never
+    // touched.
     if published.is_err() {
         if let Ok(storage) = state.storage_for_repo(&storage_location) {
-            super::publish_lock::discard_unreferenced_publish_object(
-                &state.db,
-                &storage,
-                INCUS_PUBLISH_LOCK_NAMESPACE,
-                p.repo_id,
-                &repo.storage_backend,
-                &p.storage_key,
-            )
-            .await;
+            let repo = super::publish_lock::PublishRepo {
+                id: p.repo_id,
+                location: storage_location.clone(),
+                namespace: INCUS_PUBLISH_LOCK_NAMESPACE,
+            };
+            super::publish_lock::discard_publish_object(&state.db, &storage, repo, &p.storage_key)
+                .await;
         }
     }
     let artifact_id = match published {
@@ -6025,6 +6026,76 @@ mod streaming_pipeline_regression_tests {
         assert_eq!(rows, 0);
 
         f.teardown().await;
+    }
+
+    /// #6972: a finalize that fails after its commit keeps the image's object
+    /// when an administrator has moved the row to the trash by then: a restore
+    /// serves it.
+    #[tokio::test]
+    async fn a_failed_finalize_keeps_the_object_of_a_trashed_image_6972() {
+        let Some(f) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let image = bytes::Bytes::from(format!("image {}", f.repo_id));
+        let checksum = proxy_helpers::sha256_hex(&image);
+        let staged = f.storage_dir.join("staged-image");
+        std::fs::write(&staged, &image).expect("stage image");
+        let repo = RepoInfo {
+            storage_path: f.storage_dir.to_string_lossy().into_owned(),
+            ..fixture_repo_info(&f)
+        };
+        let artifact_path = build_artifact_path("ubuntu", "1", "incus.tar.xz");
+        let finalize_token = Uuid::new_v4();
+        let storage_key = build_storage_key(&f.repo_id, &finalize_token, &artifact_path);
+        // The row is in the trash once it is committed, and the next write,
+        // its metadata, fails.
+        let suffix = f.repo_id.simple().to_string();
+        let trash = "NEW.is_deleted := true;";
+        let trashed =
+            tdh::install_artifact_row_fault(&f.pool, &suffix, &checksum, "BEFORE", trash).await;
+        let fault =
+            tdh::install_write_fault(&f.pool, "artifact_metadata", "metadata", &suffix).await;
+        let finalized = run_finalize(
+            &f.state,
+            &repo,
+            &FinalizeParams {
+                session_id: Uuid::new_v4(),
+                repo_id: f.repo_id,
+                artifact_path,
+                product: "ubuntu".to_string(),
+                version: "1".to_string(),
+                size_bytes: image.len() as i64,
+                checksum,
+                storage_key: storage_key.clone(),
+                user_id: f.user_id,
+                metadata: serde_json::json!({ "file_type": suffix }),
+                sealed_path: staged,
+                committed_offset: image.len() as i64,
+                final_path: None,
+                finalize_token,
+                staged_part_keys: Vec::new(),
+                enqueue_sync_tasks: false,
+            },
+        )
+        .await;
+        fault.remove().await;
+        tdh::drop_test_trigger(&f.pool, "artifacts", &trashed, &trashed).await;
+        let rows: Vec<(bool, String)> = sqlx::query_as(
+            "SELECT is_deleted, storage_key FROM artifacts WHERE repository_id = $1",
+        )
+        .bind(f.repo_id)
+        .fetch_all(&f.pool)
+        .await
+        .expect("read rows");
+        let storage = f
+            .state
+            .storage_for_repo(&repo.storage_location())
+            .expect("storage");
+        let stored = storage.get(&storage_key).await.ok();
+        f.teardown().await;
+        assert!(finalized.is_err(), "{finalized:?}");
+        assert_eq!(rows, vec![(true, storage_key)]);
+        assert_eq!(stored, Some(image), "the trashed image lost its object");
     }
 
     /// A finalize whose backend push fails must flip the session to `failed`

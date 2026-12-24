@@ -644,6 +644,7 @@ async fn put_file(
     );
     proxy_helpers::put_artifact_bytes(&state, &repo, &storage_key, body.clone()).await?;
 
+    // NO-PUBLISH-LOCK: the key contains the SHA-256 of the bytes (#6972).
     let inserted = proxy_helpers::insert_artifact(
         &state.db,
         proxy_helpers::NewArtifact {

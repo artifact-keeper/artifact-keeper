@@ -24,7 +24,7 @@
 //! whole-file test scaffolds carrying a file-level
 //! `#![allow(clippy::disallowed_methods)]` are skipped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Per-file count of legitimate, annotated full-body-buffering sites in the
@@ -521,6 +521,8 @@ fn streaming_invariant_exempt_sites_match_allowlist() {
 /// calls a blob storage write (`storage.put(`, `put_stream(`,
 /// `put_artifact_stream(`, `upload[_stream]_with_sync_options(`) must be listed
 /// here with a justification, and the list must trend to zero as routes stream.
+/// So must any function that calls one of [`BUFFERED_WRITE_TOKENS`], whatever
+/// its parameters are called: those calls take the whole body from memory.
 ///
 /// Control-plane / JSON routes that take `body: Bytes` for auth-before-parse
 /// (post-#1438, e.g. `create_repository`) are NOT matched: they perform no blob
@@ -530,9 +532,14 @@ fn streaming_invariant_exempt_sites_match_allowlist() {
 /// (`repositories::upload_artifact` generic PUT, `maven::upload`, and
 /// `terraform::upload_module` + `upload_provider`), removing them from this
 /// list. The remainder are the long-tail format handlers (tracked for later
-/// PF-005 phases) plus one intentional small-body sink that stays:
-///   * `proxy_helpers::put_artifact_bytes` — the shared buffered helper the
-///     long-tail light-format handlers still call; it goes away when they do.
+/// PF-005 phases).
+///
+/// #6972: the handlers that publish through `publish_lock` write their body in
+/// a shared helper, as the callers of `proxy_helpers::put_artifact_bytes`
+/// always did, so the write is no longer in the function that takes the body.
+/// `BUFFERED_WRITE_TOKENS` finds the calls instead, and every buffered writer
+/// has a row of its own, also the ones that one `proxy_helpers.rs` row stood
+/// for before.
 ///
 /// #4568: `oci_v2::handle_put_manifest` now takes `body: Body` and reads the
 /// (small, bounded) manifest only after authentication and authorization, so
@@ -585,13 +592,50 @@ fn streaming_invariant_exempt_sites_match_allowlist() {
 ///     extraction permit and byte budget (`with_ingest_extraction`,
 ///     `bounded_archive`).
 const RAW_BODY_BLOB_ALLOWLIST: &[(&str, usize)] = &[
+    // `store_apk`: the package is parsed before it is stored.
+    ("src/api/handlers/alpine.rs", 1),
+    // `put_file`: one small file of a module's registry entry.
+    ("src/api/handlers/bazel.rs", 1),
+    // `store_crate_artifact`: the crate follows its JSON metadata in one body.
+    ("src/api/handlers/cargo.rs", 1),
+    // `push_pod`: the podspec is read out of the archive.
     ("src/api/handlers/cocoapods.rs", 1),
+    // `upload`: `composer.json` is read out of the archive.
     ("src/api/handlers/composer.rs", 1),
+    // `store_conda_package`: the package is parsed before it is stored.
+    ("src/api/handlers/conda.rs", 1),
+    // `upload_package`: not converted yet; it only needs the digest.
+    ("src/api/handlers/cran.rs", 1),
+    // `upload_zip` and `upload_mod`: not converted yet; they only need the digest.
     ("src/api/handlers/goproxy.rs", 2),
+    // `publish_package`: the registry facts are read out of the tarball.
+    ("src/api/handlers/hex.rs", 1),
+    // `publish_plugin_prefix_metadata`: one small metadata document.
+    ("src/api/handlers/maven.rs", 1),
+    // `publish_server`: one `server.json` document.
+    ("src/api/handlers/mcp.rs", 1),
+    // `edit_impl`: one `server.json` document.
+    ("src/api/handlers/mcp_write.rs", 1),
+    // `store_npm_version`: the tarball is base64 inside the publish document.
+    ("src/api/handlers/npm.rs", 1),
+    // `store_package`: the package is parsed before it is stored.
+    ("src/api/handlers/pacman.rs", 1),
+    // `upload`: one Connect message (#5074, above).
     ("src/api/handlers/protobuf.rs", 1),
-    ("src/api/handlers/proxy_helpers.rs", 1),
+    // `put_artifact_bytes` and `publish_artifact`, which the others call.
+    ("src/api/handlers/proxy_helpers.rs", 2),
+    // `publish_module`: the multipart parser it uses returns the tarball whole.
+    ("src/api/handlers/puppet.rs", 1),
+    // `store_rpm`: the headers are parsed before the package is stored.
+    ("src/api/handlers/rpm.rs", 1),
+    // `push_gem`: the gemspec is read out of the gem.
+    ("src/api/handlers/rubygems.rs", 1),
+    // `upload_artifact`: not converted yet; it only needs the digest.
     ("src/api/handlers/sbt.rs", 1),
+    // `publish_extension`: the manifest is read out of the archive.
     ("src/api/handlers/vscode.rs", 1),
+    // `store_version_bytes`: one `server.json` document.
+    ("src/services/mcp_remote.rs", 1),
 ];
 
 /// Blob storage-write call fragments (matched after collapsing all whitespace,
@@ -603,6 +647,12 @@ const BLOB_WRITE_TOKENS: &[&str] = &[
     "upload_with_sync_options(",
     "upload_stream_with_sync_options(",
 ];
+
+/// Calls that store a body held in memory: a publish under the publish lock
+/// (one-shot, and by hand), and the shared helper of the writers that take
+/// none.
+const BUFFERED_WRITE_TOKENS: &[&str] =
+    &["PublishBody::Bytes(", ".put_bytes(", "put_artifact_bytes("];
 
 /// `{ .. }` span of the function whose signature contains byte offset
 /// `sig_pos` (a `body: Bytes` match): the first `{` at/after `sig_pos` opens the
@@ -626,6 +676,18 @@ fn fn_body_span(masked: &str, sig_pos: usize) -> Option<(usize, usize)> {
             _ => {}
         }
         j += 1;
+    }
+    None
+}
+
+/// The function around byte offset `pos`, as the offset where its body opens.
+fn enclosing_fn(masked: &str, pos: usize) -> Option<usize> {
+    let mut before = pos;
+    while let Some(at) = masked[..before].rfind("fn ") {
+        match fn_body_span(masked, at) {
+            Some((open, close)) if open < pos && pos < close => return Some(open),
+            _ => before = at,
+        }
     }
     None
 }
@@ -674,6 +736,62 @@ fn raw_body_bytes_positions(masked: &str) -> Vec<usize> {
     out
 }
 
+/// How many production functions of the source `raw` give blob storage a body
+/// they hold in memory.
+fn buffering_fns(raw: &str) -> usize {
+    let masked = code_mask(raw);
+    let test = test_lines(&masked);
+    let in_test = |pos: usize| {
+        let line = masked[..pos].bytes().filter(|&c| c == b'\n').count() + 1;
+        test.contains(&line)
+    };
+    // Each function by the offset where its body opens, so that one with two
+    // writes counts once.
+    let mut found = BTreeSet::new();
+    for pos in raw_body_bytes_positions(&masked) {
+        if in_test(pos) {
+            continue;
+        }
+        let Some((open, close)) = fn_body_span(&masked, pos) else {
+            continue;
+        };
+        let body: String = masked[open..close].split_whitespace().collect();
+        if BLOB_WRITE_TOKENS.iter().any(|t| body.contains(t)) {
+            found.insert(open);
+        }
+    }
+    for token in BUFFERED_WRITE_TOKENS {
+        for (pos, _) in masked.match_indices(token) {
+            if !in_test(pos) {
+                found.extend(enclosing_fn(&masked, pos));
+            }
+        }
+    }
+    found.len()
+}
+
+#[test]
+fn streaming_invariant_finds_buffered_writes() {
+    let takes_the_body = "async fn f(body: Bytes) {\n    storage\n        .put(&key, body);\n}\n";
+    let one_shot = "async fn f(content: Bytes) {\n    g(PublishBody::Bytes(content));\n}\n";
+    let two_writes = "async fn f(tarball: Bytes) {\n    publish\n        .put_bytes(&a, x);\n    \
+                      publish.put_bytes(&b, y);\n}\n";
+    let streamed = "async fn f(body: Body) {\n    publish.put(&key, write);\n}\n";
+    let stores_nothing = "async fn f(body: Bytes) {\n    parse(&body);\n}\n";
+    let in_a_test = format!("#[cfg(test)]\nmod tests {{\n{two_writes}}}\n");
+    for (src, count) in [
+        (takes_the_body, 1),
+        (one_shot, 1),
+        (two_writes, 1),
+        (streamed, 0),
+        (stores_nothing, 0),
+        (in_a_test.as_str(), 0),
+        (&[takes_the_body, one_shot, two_writes].concat(), 3),
+    ] {
+        assert_eq!(buffering_fns(src), count, "{src}");
+    }
+}
+
 #[test]
 fn streaming_invariant_no_new_buffered_blob_upload_routes() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -698,23 +816,7 @@ fn streaming_invariant_no_new_buffered_blob_upload_routes() {
             continue;
         }
 
-        let masked = code_mask(&raw);
-        let test = test_lines(&masked);
-
-        let mut count = 0usize;
-        for pos in raw_body_bytes_positions(&masked) {
-            let line = masked[..pos].bytes().filter(|&c| c == b'\n').count() + 1;
-            if test.contains(&line) {
-                continue;
-            }
-            let Some((open, close)) = fn_body_span(&masked, pos) else {
-                continue;
-            };
-            let body: String = masked[open..close].split_whitespace().collect();
-            if BLOB_WRITE_TOKENS.iter().any(|t| body.contains(t)) {
-                count += 1;
-            }
-        }
+        let count = buffering_fns(&raw);
         if count > 0 {
             actual.insert(rel, count);
         }
@@ -743,8 +845,9 @@ fn streaming_invariant_no_new_buffered_blob_upload_routes() {
         }
         panic!(
             "`body: Bytes` blob-upload routes no longer match the allowlist (PF-005, #2517).\n\
-             A handler that takes `body: Bytes` AND writes that body to storage in the same fn \
-             buffers the whole artifact in memory. Convert it to the streaming staging primitives \
+             A handler that takes `body: Bytes` AND writes that body to storage in the same fn, or \
+             hands a body to one of BUFFERED_WRITE_TOKENS, buffers the whole artifact in memory. \
+             Convert it to the streaming staging primitives \
              (`stage_stream_content_addressed` + `upload_stream_with_sync_options` / \
              `put_artifact_stream`) and shrink the list; or — if the body is genuinely small and \
              bounded — add it with a justification.\n{diff}"

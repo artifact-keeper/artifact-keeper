@@ -53,6 +53,7 @@ use tracing::info;
 
 use crate::api::handlers::cache_headers::{check_conditional_request, compute_etag};
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{LockedPublish, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic, require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::conda_native::CondaNativeHandler;
@@ -10746,44 +10747,12 @@ async fn store_conda_package(
         (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
     })?;
 
+    let taken = || (StatusCode::CONFLICT, "Package already exists").into_response();
     if existing.is_some() {
-        return Err((StatusCode::CONFLICT, "Package already exists").into_response());
+        return Err(taken());
     }
 
-    super::cleanup_soft_deleted_artifact_checked(
-        &state.db,
-        &crate::models::repository::RepositoryFormat::Conda,
-        repo.id,
-        &artifact_path,
-        &computed_sha256,
-    )
-    .await
-    .map_err(|e| e.into_response())?;
-
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        content.len() as i64,
-    )
-    .await?;
-    // Store the file
     let storage_key = build_conda_storage_key(&repo.id, subdir, filename);
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, content.clone())
-        .await
-        .map_err(|e| {
-            // #4609: a full disk is the server's capacity, not a bad request
-            // and not an opaque 500: 507 + Retry-After, logged with the cause.
-            super::upload_body::storage_failure_response(&e).unwrap_or_else(|| {
-                tracing::error!("Storage error writing conda package: {}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
-            })
-        })?;
-
     let size_bytes = content.len() as i64;
     let content_type = if filename.ends_with(".conda") {
         "application/octet-stream"
@@ -10791,58 +10760,48 @@ async fn store_conda_package(
         "application/x-tar"
     };
 
-    // The upload hold the repository asks for, applied in the insert's
-    // transaction below (#6525).
-    let hold_until =
-        crate::services::quarantine_service::upload_hold_until(&state.db, repo.id).await;
-
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
+    // Store the file and its artifact record
+    let artifact = proxy_helpers::NewArtifact {
+        repository_id: repo.id,
+        path: &artifact_path,
+        name: &pkg_name,
+        version: &pkg_version,
         size_bytes,
-    )
-    .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        pkg_name,
-        pkg_version,
-        size_bytes,
-        computed_sha256,
+        checksum_sha256: &computed_sha256,
         content_type,
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        tracing::error!("Database error inserting artifact: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
-    })?;
-    // #6525: the upload hold and the indexing time are decided in the row's
-    // own transaction, so no build can list (and date) the package in the
-    // instant between the commit and the hold: held or under a scan policy it
-    // waits for its first listing, otherwise it is indexed at its creation.
-    crate::services::index_time::settle_written_row(&mut tx, artifact_id, hold_until)
-        .await
-        .map_err(|e| {
-            tracing::error!("Database error inserting artifact: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
-        })?;
-    tx.commit().await.map_err(|e| {
-        tracing::error!("Database error committing artifact: {}", e);
-        (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
-    })?;
+        storage_key: &storage_key,
+        uploaded_by: user_id,
+    };
+    let trashed = TrashedRow::Released(&crate::models::repository::RepositoryFormat::Conda);
+    let rules = PublishRules::new(trashed, taken)
+        .own_keys()
+        .storage_errors(|e| {
+            // #4609: a full disk is the server's capacity, not a bad request
+            // and not an opaque 500: 507 + Retry-After, logged with the cause.
+            super::upload_body::storage_failure_response(&e).unwrap_or_else(|| {
+                tracing::error!("Storage error writing conda package: {}", e);
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
+            })
+        });
+    let mut publish = LockedPublish::begin(state, repo, rules, &[(&artifact).into()]).await?;
+    let outcome = async {
+        publish.put_bytes(&storage_key, content).await?;
+        let artifact_id = publish.insert_published_unheld(artifact).await?;
+        // #6525: the upload hold and the indexing time are decided in the row's
+        // own transaction, so no build can list (and date) the package in the
+        // instant between the commit and the hold: held or under a scan policy
+        // it waits for its first listing, otherwise it is indexed at its
+        // creation.
+        let tx = publish.tx()?;
+        let hold_until =
+            crate::services::quarantine_service::upload_hold_until(&mut **tx, repo.id).await;
+        crate::services::index_time::settle_written_row(tx, artifact_id, hold_until)
+            .await
+            .map_err(crate::api::handlers::db_err)?;
+        Ok(artifact_id)
+    }
+    .await;
+    let artifact_id = publish.finish(outcome).await?;
 
     // #4041/#4042: the identity the advisory path queries with. `pkg:conda/<name>`
     // on its own matches nothing — OSV and the GitHub Advisory Database have no
@@ -19622,6 +19581,61 @@ mod tests {
             vec!["linux-64/numpy-1.26.4-py312h02b7e37_0.conda".to_string()],
             "only the client upload queues a push task; the replicated one must not"
         );
+    }
+
+    /// An upload of one package file whose payload names the publisher.
+    fn race_package(
+        key: &str,
+        publisher: &str,
+    ) -> crate::api::handlers::test_db_helpers::RacingPublish {
+        let payload = [("lib/race.txt", publisher.as_bytes().to_vec())];
+        let package = build_test_conda_v2_package_with_payload(&minimal_info_files(), &payload);
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/{key}/upload"))
+            .header("X-Conda-Subdir", "linux-64")
+            .header("X-Package-Filename", "numpy-1.26.4-py312h02b7e37_0.conda")
+            .body(axum::body::Body::from(package.clone()))
+            .unwrap();
+        (request, vec![package.into()])
+    }
+
+    /// #6972: two racing uploads of one package must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_package_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        tdh::assert_publish_race("conda", super::router, race_package).await;
+    }
+
+    /// #6972: a promoted copy of a deleted package does not refuse its upload.
+    #[tokio::test]
+    async fn a_promoted_package_can_be_published_again_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        tdh::assert_republish_after_promotion("conda", super::router, race_package).await;
+    }
+
+    /// #6972: the locked upload answers a refused storage write as before.
+    #[tokio::test]
+    async fn a_refused_write_keeps_its_answer_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let want = [
+            (
+                StatusCode::INSUFFICIENT_STORAGE,
+                true,
+                "insufficient_storage",
+            ),
+            (StatusCode::SERVICE_UNAVAILABLE, true, "STORAGE_UNAVAILABLE"),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                false,
+                "Internal server error",
+            ),
+        ];
+        tdh::assert_refused_write_answers("conda", super::router, race_package, want).await;
     }
 }
 

@@ -31,6 +31,9 @@ use uuid::Uuid;
 use crate::api::handlers::cache_headers;
 use crate::api::handlers::error_helpers::{map_db_err, map_storage_err};
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{
+    self, LockedPublish, PublishRepo, PublishRules, PublishTarget, TrashedRow,
+};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::error::AppError;
@@ -5032,7 +5035,7 @@ async fn serve_artifact(
             // inserts its `artifacts` row in the same request. A REAL artifact
             // coordinate reaching this point with no live row therefore has no
             // publish behind it — it is the object of an upload whose ledger
-            // transaction failed (see `discard_failed_maven_publish`), and the
+            // transaction failed and whose cleanup did not run, and the
             // scoped prefix must not turn that rejected deploy into a 200. Only
             // the two path classes the scoped read exists for are served here;
             // published artifacts resolve through their row above.
@@ -5404,137 +5407,90 @@ fn should_enqueue_maven_sync_tasks(headers: &HeaderMap) -> bool {
     !super::is_replication_request(headers)
 }
 
-// Lock-name namespace of [`lock_maven_publish_key`], shared with promotion.
-use super::publish_lock::MAVEN_PUBLISH_LOCK_NAMESPACE;
-
-/// Take the transaction-scoped lock that serialises every decision about the
-/// object at one hosted Maven storage key (#4837).
-///
-/// Two holders exist: the publishing transaction of `upload` (which holds it
-/// across the storage write, so a competing first upload cannot overwrite the
-/// winner's object, #4892) and the cleanup in
-/// [`discard_failed_maven_publish`]. The lock name is the physical object:
-/// backend plus key, plus the repository id on repo-isolated backends
-/// (filesystem), where the same key string in two repositories names two
-/// different objects. A hash collision between two names only serialises two
-/// unrelated publishes; it never lets two holders of one name overlap.
-async fn lock_maven_publish_key(
-    conn: &mut sqlx::PgConnection,
+/// Whether a row of the repository, live or deleted, names `storage_key`.
+async fn row_names_key(
+    db: impl sqlx::PgExecutor<'_>,
     repository_id: Uuid,
-    storage_backend: &str,
     storage_key: &str,
-) -> Result<(), sqlx::Error> {
-    super::publish_lock::lock_publish_key(
-        conn,
-        MAVEN_PUBLISH_LOCK_NAMESPACE,
-        repository_id,
-        storage_backend,
-        storage_key,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM artifacts WHERE repository_id = $1 AND storage_key = $2)",
     )
+    .bind(repository_id)
+    .bind(storage_key)
+    .fetch_one(db)
     .await
 }
 
-/// Discard the object a hosted Maven upload wrote when the publish it was
-/// written for never commits (#4837).
+/// `rules` for the publish that holds `claim`: with [`PublishRules::own_keys`]
+/// when the key was this repository's before the request. Either the claim is
+/// older, or a row of the repository names the key (migration 163 left a key
+/// with two live owners, or with deleted rows only, without a claim).
 ///
-/// `upload` now stores the bytes INSIDE the transaction that inserts the
-/// `artifacts` and `artifact_metadata` rows (#4892), while holding
-/// [`lock_maven_publish_key`]. If that transaction fails after the write, or
-/// its commit fails, the client gets an error while the object may stay at
-/// `storage_key`, and the download path's row-less storage fallbacks would
-/// keep serving the rejected deploy, outside the catalog's quarantine, scan,
-/// lifecycle and download accounting.
-///
-/// # Concurrent publishes of the same key
-///
-/// Every upload of one coordinate writes the same key. This cleanup and a
-/// publishing transaction both hold [`lock_maven_publish_key`] for the key:
-///
-/// * The publishing transaction holds the lock across its storage write and
-///   its commit. A competing first upload therefore waits before it can
-///   write, then sees the winner's committed row for an immutable coordinate
-///   and answers 409 without touching the winner's object. There is no
-///   post-write restore window left for a cleanup to race into.
-/// * The cleanup decides under the same lock: a live `artifacts` row naming
-///   the key means a publish has committed, and the object is left alone.
-///   While a publish transaction holds the lock the cleanup waits, and it then
-///   sees that transaction's committed row (or its rollback, in which case the
-///   failed upload runs its own cleanup).
-///
-/// The guarantee: an `artifacts` row that commits always names an object
-/// that was present when it committed, and an object left with no row is
-/// one no publish is still going to claim.
-///
-/// The lock is held across the storage delete, which only happens on this
-/// failure path. A republishable `-SNAPSHOT` overwrite writes its new bytes
-/// to an already-published artifact's key, so the live-row rule also keeps a
-/// failed republish from deleting a published artifact's object.
-///
-/// Best-effort by design: the caller is already returning the failure that
-/// triggered this, and a cleanup error must never replace that response. Any
-/// error before the delete keeps the object (fail closed). The flat-key claim
-/// is released only after the object is gone, in the same locked
-/// transaction: releasing it on a failed delete would let another repository
-/// claim, and then be served, bytes this repository could not reclaim
-/// (#2584). A delete that fails leaves an object with no catalog row, which
-/// the row-driven orphan sweep cannot see, so the warning names the key.
-async fn discard_failed_maven_publish(
+/// A key that was claimed just now may hold bytes that only the deleted row of
+/// another repository speaks for, so there the ownership guard stays.
+async fn rules_for_key<'a>(
     db: &PgPool,
-    storage: &Arc<dyn crate::storage::StorageBackend>,
-    repository_id: Uuid,
-    storage_backend: &str,
+    repo: &RepoInfo,
     storage_key: &str,
     claim: crate::services::maven_flat_attribution::FlatKeyWriteClaim,
-) {
-    let result: Result<(), String> = async {
-        let mut tx = db.begin().await.map_err(|e| e.to_string())?;
-        lock_maven_publish_key(&mut tx, repository_id, storage_backend, storage_key)
+    rules: PublishRules<'a>,
+) -> Result<PublishRules<'a>, Response> {
+    let own = !claim.needs_release_on_failure()
+        || row_names_key(db, repo.id, storage_key)
             .await
-            .map_err(|e| e.to_string())?;
-        let still_published = super::publish_lock::object_still_published(
-            &mut tx,
-            repository_id,
-            storage_backend,
-            storage_key,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        if still_published {
+            .map_err(map_db_err)?;
+    Ok(if own { rules.own_keys() } else { rules })
+}
+
+/// Release the flat-key claim of a hosted publish that did not commit (#4837),
+/// once [`LockedPublish`] has settled its object. Kept, the claim would hold
+/// the key against every other repository for bytes that were never published
+/// (V3b, #2584).
+///
+/// Decides under the key's publish lock. The claim stays when a row of this
+/// repository names the key, and when the object this publish `stored` is still
+/// there because its delete failed: released then, another repository could
+/// claim, and be served, bytes this one left behind (#2584). An object that was
+/// there before is not this repository's to claim. Best-effort: the caller
+/// already has the failure to answer.
+async fn release_claim_of_failed_publish(
+    db: &PgPool,
+    storage: &Arc<dyn crate::storage::StorageBackend>,
+    repo: &RepoInfo,
+    storage_key: &str,
+    claim: crate::services::maven_flat_attribution::FlatKeyWriteClaim,
+    stored: bool,
+) {
+    if !claim.needs_release_on_failure() {
+        return;
+    }
+    let repo = PublishRepo::from(repo);
+    let released: crate::error::Result<()> = async {
+        let mut tx = db.begin().await?;
+        let wait = publish_lock::PUBLISH_LOCK_WAIT;
+        publish_lock::lock_publish(&mut tx, &repo, None, [storage_key], wait).await?;
+        let named = row_names_key(&mut *tx, repo.id, storage_key).await?;
+        if named || (stored && storage.exists(storage_key).await?) {
             return Ok(());
         }
-        if let Err(e) = storage.delete(storage_key).await {
-            warn!(
-                error = %e,
-                storage_key = %storage_key,
-                "failed to remove the object of an uncommitted Maven publish; it stays \
-                 unreferenced in storage and needs manual cleanup"
-            );
-            return Ok(());
-        }
-        if let Err(e) = crate::services::maven_flat_attribution::release_flat_key_claim(
+        crate::services::maven_flat_attribution::release_flat_key_claim(
             &mut *tx,
             claim,
-            repository_id,
-            storage_backend,
+            repo.id,
+            &repo.location.backend,
             storage_key,
         )
-        .await
-        {
-            warn!(
-                error = %e,
-                storage_key = %storage_key,
-                "failed to release flat-key write claim after a failed Maven publish; \
-                 a later write or the migration-163 backfill will reconcile it"
-            );
-        }
-        tx.commit().await.map_err(|e| e.to_string())
+        .await?;
+        Ok(tx.commit().await?)
     }
     .await;
-    if let Err(e) = result {
+    if let Err(e) = released {
         warn!(
             error = %e,
             storage_key = %storage_key,
-            "could not settle the object of a failed Maven publish; keeping it"
+            "failed to release flat-key write claim after a failed Maven publish; \
+             a later write or the migration-163 backfill will reconcile it"
         );
     }
 }
@@ -5780,30 +5736,21 @@ async fn upload(
     // (#4476).
     let republishable = crate::services::cache_classifier::maven_coordinate_is_republishable(&path);
 
-    if existing.is_some() {
-        if !republishable {
-            return Err(AppError::Conflict("Artifact already exists".to_string()).into_response());
-        }
-        // A republishable coordinate (a SNAPSHOT file, maven-metadata) is
-        // rewritten in place by the `ON CONFLICT` upsert below (#3587) — no
-        // preflight DELETE, which was itself the race: two concurrent PUTs of
-        // the same path both saw no row, both INSERTed, and the loser surfaced
-        // the `artifacts_repository_id_path_key` violation as a 500.
+    // A live row at a republishable coordinate (a SNAPSHOT file,
+    // maven-metadata) is rewritten in place by the `ON CONFLICT` upsert below
+    // (#3587). A deleted row that gives way is purged under the publish lock,
+    // unless this is a release-immutability swap (delete + re-upload of
+    // DIFFERENT bytes to an immutable coordinate), which is rejected.
+    let taken = || AppError::Conflict("Artifact already exists".to_string()).into_response();
+    let rules = PublishRules::new(TrashedRow::Released(&RepositoryFormat::Maven), taken)
+        .storage_errors(map_storage_err);
+    let rules = if republishable {
+        rules.rewriting_live()
+    } else if existing.is_some() {
+        return Err(taken());
     } else {
-        // Clean up any soft-deleted artifact at the same path so the
-        // UNIQUE(repository_id, path) constraint doesn't block re-upload —
-        // unless this is a release-immutability swap (delete + re-upload of
-        // DIFFERENT bytes to an immutable coordinate), which is rejected.
-        super::cleanup_soft_deleted_artifact_checked(
-            &state.db,
-            &crate::models::repository::RepositoryFormat::Maven,
-            repo.id,
-            &path,
-            &checksum_sha256,
-        )
-        .await
-        .map_err(|e| e.into_response())?;
-    }
+        rules
+    };
 
     // Refuse an over-quota upload before claiming the key or writing its
     // bytes (#4422).
@@ -5869,6 +5816,9 @@ async fn upload(
     // repository first publish cannot race us (#2586). The claim is re-asserted
     // inside the publishing transaction below, under the per-key lock, because
     // a concurrent failed publish's cleanup may have released it in between.
+    // The staged stream is opened first so a local scratch-file failure never
+    // claims.
+    let write = staged.prepare_write().await?;
     let flat_key_claim = crate::services::maven_flat_attribution::claim_flat_key_for_write(
         &state.db,
         repo.id,
@@ -5884,75 +5834,43 @@ async fn upload(
     // would otherwise leave a live artifact with no Maven metadata, and a
     // concurrent republish must never observe the row without it.
     //
-    // #4837/#4892: the storage write runs INSIDE this transaction, after
-    // `lock_maven_publish_key`. Two first uploads of one immutable coordinate
-    // therefore serialise here, and the second one sees the first one's
-    // committed row under the lock BEFORE its write, so it answers 409
-    // without ever touching the winner's object. The winner writes under the
-    // same lock, so no overlapping upload or failed-publish cleanup can
-    // replace the bytes the row names. Every failure after the write rolls the
-    // row back and runs `discard_failed_maven_publish`, which takes the same
-    // lock and removes the now-unreferenced object.
+    // #4837/#4892: the file is stored inside that transaction, under the key's
+    // publish lock, so the loser of two first uploads of one immutable
+    // coordinate answers 409 without touching the winner's object.
+    let target = PublishTarget {
+        path: Some(&path),
+        storage_key: &storage_key,
+        checksum_sha256: &checksum_sha256,
+        size_bytes,
+    };
+    let mut stored = false;
     let published: Result<(uuid::Uuid, chrono::DateTime<chrono::Utc>), Response> = async {
-        let mut tx = state.db.begin().await.map_err(map_db_err)?;
-        lock_maven_publish_key(&mut tx, repo.id, &repo.storage_backend, &storage_key)
-            .await
-            .map_err(map_db_err)?;
-        // Decide the race for an immutable coordinate under the lock, BEFORE
-        // the write: every hosted publish of this key holds the lock across
-        // its write and its commit, so a row committed by a competing first
-        // upload is visible here, and the loser answers 409 without touching
-        // the winner's object (#4892). The upsert below keeps its
-        // `WHERE false` guard as the backstop for writers that do not take
-        // this lock.
-        if !republishable {
-            let taken: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM artifacts \
-                 WHERE repository_id = $1 AND path = $2 AND is_deleted = false)",
+        let rules = rules_for_key(&state.db, &repo, &storage_key, flat_key_claim, rules).await?;
+        let mut publish = LockedPublish::begin(&state, &repo, rules, &[target]).await?;
+        let outcome = async {
+            // Re-assert the attribution claim under the lock: a cleanup that ran
+            // between the pre-write claim above and this transaction may have
+            // released it. The row and this claim commit or roll back together.
+            crate::services::maven_flat_attribution::claim_flat_key_for_write_on(
+                publish.tx()?,
+                repo.id,
+                &repo.storage_backend,
+                &storage_key,
             )
-            .bind(repo.id)
-            .bind(&path)
-            .fetch_one(&mut *tx)
             .await
-            .map_err(map_db_err)?;
-            if taken {
-                return Err(
-                    AppError::Conflict("Artifact already exists".to_string()).into_response()
-                );
-            }
-        }
-        // Re-assert the attribution claim under the lock: a cleanup that ran
-        // between the pre-write claim above and this transaction may have
-        // released it. The row and this claim commit or roll back together.
-        crate::services::maven_flat_attribution::claim_flat_key_for_write_on(
-            &mut tx,
-            repo.id,
-            &repo.storage_backend,
-            &storage_key,
-        )
-        .await
-        .map_err(|e| e.into_response())?;
+            .map_err(|e| e.into_response())?;
 
-        // Store the file while holding only this key's publish lock. The
-        // repository-wide locks this transaction takes next (the quota
-        // admission's ledger and project rows, and the usage-ledger rows the
-        // commit-time apply updates since #5084) are acquired after the write,
-        // so a slow object write never stalls other uploads into the same
-        // repository or project. The bytes are streamed from the staged
-        // scratch file, not a heap buffer (#2517), or copied server-side from
-        // the staging object on the backend (#3916).
-        staged
-            .prepare_write()
-            .await?
-            .write(storage.as_ref(), &storage_key)
-            .await
-            .map_err(map_storage_err)?;
+            // The bytes are streamed from the staged scratch file, not a heap
+            // buffer (#2517), or copied server-side from the staging object on the
+            // backend (#3916).
+            stored = true;
+            publish.put(&storage_key, write).await?;
 
-        super::publish_quota::admit_publish_in_tx(&mut tx, &state.db, repo.id, &path, size_bytes)
-            .await?;
-        let (artifact_id, artifact_created): (uuid::Uuid, chrono::DateTime<chrono::Utc>) =
-            sqlx::query_as(concat!(
-                r#"
+            publish.admit_row(&path, size_bytes).await?;
+            let tx = publish.tx()?;
+            let (artifact_id, artifact_created): (uuid::Uuid, chrono::DateTime<chrono::Utc>) =
+                sqlx::query_as(concat!(
+                    r#"
                 INSERT INTO artifacts (
                     repository_id, path, name, version, size_bytes,
                     checksum_sha256, checksum_sha1, checksum_md5,
@@ -5960,8 +5878,8 @@ async fn upload(
                 )
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 ON CONFLICT (repository_id, path) DO UPDATE SET "#,
-                crate::services::quarantine_service::upsert_hold_reset_sql!(),
-                r#"
+                    crate::services::quarantine_service::upsert_hold_reset_sql!(),
+                    r#"
                     name = EXCLUDED.name,
                     version = EXCLUDED.version,
                     size_bytes = EXCLUDED.size_bytes,
@@ -5976,79 +5894,71 @@ async fn upload(
                 WHERE $12::boolean
                 RETURNING id, created_at
                 "#,
-            ))
-            .bind(repo.id)
-            .bind(&path)
-            .bind(&name)
-            .bind(&coords.version)
-            .bind(size_bytes)
-            .bind(&checksum_sha256)
-            .bind(&checksum_sha1)
-            .bind(&checksum_md5)
-            .bind(ct)
-            .bind(&storage_key)
-            .bind(user_id)
-            .bind(republishable)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_db_err)?
-            // `DO UPDATE ... WHERE false` for an immutable coordinate returns no
-            // row: a concurrent PUT won the race between the duplicate check above
-            // and this statement. Answer it the same 409 the check itself would
-            // have, rather than the 500 the bare INSERT raised (#3587). Hosted
-            // publishes of this key are already decided by the locked check
-            // above (#4892); this guards writers that do not take the lock.
-            .ok_or_else(|| {
-                AppError::Conflict("Artifact already exists".to_string()).into_response()
-            })?;
+                ))
+                .bind(repo.id)
+                .bind(&path)
+                .bind(&name)
+                .bind(&coords.version)
+                .bind(size_bytes)
+                .bind(&checksum_sha256)
+                .bind(&checksum_sha1)
+                .bind(&checksum_md5)
+                .bind(ct)
+                .bind(&storage_key)
+                .bind(user_id)
+                .bind(republishable)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(map_db_err)?
+                // `DO UPDATE ... WHERE false` for an immutable coordinate returns no
+                // row: a writer that does not take the publish lock got there first.
+                // Answer it the same 409 the duplicate check above would have, rather
+                // than the 500 the bare INSERT raised (#3587).
+                .ok_or_else(taken)?;
 
-        // The durable attribution claim for this key was already committed by
-        // the atomic `claim_flat_key_for_write` gate above (before the write),
-        // so it is not re-inserted here. The live `artifacts` row also
-        // attributes the key (resolution layer (a)); the durable claim
-        // additionally keeps ownership after a later soft-delete of the row,
-        // matching the #2504 write guard's soft-delete awareness.
+            // The durable attribution claim for this key was already committed by
+            // the atomic `claim_flat_key_for_write` gate above (before the write),
+            // so it is not re-inserted here. The live `artifacts` row also
+            // attributes the key (resolution layer (a)); the durable claim
+            // additionally keeps ownership after a later soft-delete of the row,
+            // matching the #2504 write guard's soft-delete awareness.
 
-        sqlx::query(
-            r#"
+            sqlx::query(
+                r#"
             INSERT INTO artifact_metadata (artifact_id, format, metadata)
             VALUES ($1, 'maven', $2)
             ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2
             "#,
-        )
-        .bind(artifact_id)
-        .bind(&file_metadata)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
+            )
+            .bind(artifact_id)
+            .bind(&file_metadata)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_db_err)?;
 
-        // The upload hold commits with the row (GHSA-7jgx-44vm-93pr), after
-        // the upsert above cleared the hold state of any earlier bytes.
-        crate::services::quarantine_service::apply_upload_hold_hosted(
-            &mut tx,
-            repo.id,
-            artifact_id,
-        )
-        .await
-        .map_err(IntoResponse::into_response)?;
-        tx.commit().await.map_err(map_db_err)?;
-        Ok((artifact_id, artifact_created))
+            // The upload hold commits with the row (GHSA-7jgx-44vm-93pr), after
+            // the upsert above cleared the hold state of any earlier bytes.
+            crate::services::quarantine_service::apply_upload_hold_hosted(tx, repo.id, artifact_id)
+                .await
+                .map_err(IntoResponse::into_response)?;
+            Ok((artifact_id, artifact_created))
+        }
+        .await;
+        publish.finish(outcome).await
     }
     .await;
-    // The staged body is no longer needed once the publish has settled; the
-    // write above consumed it inside the locked transaction.
     staged.discard().await;
 
     let (artifact_id, artifact_created) = match published {
         Ok(published) => published,
         Err(response) => {
-            discard_failed_maven_publish(
+            release_claim_of_failed_publish(
                 &state.db,
                 &storage,
-                repo.id,
-                &repo.storage_backend,
+                &repo,
                 &storage_key,
                 flat_key_claim,
+                stored,
             )
             .await;
             return Err(response);
@@ -6346,25 +6256,19 @@ async fn staged_plugin_prefix_document(
     )
 }
 
-/// The plugin-prefix document this hosted repository already stores at
-/// `path`, read the way the download handler reads it: the repo-scoped key
-/// first, then the attribution-gated legacy flat key.
-async fn read_hosted_stored_metadata(
-    state: &SharedState,
-    repo: &RepoInfo,
-    storage: &dyn crate::storage::StorageBackend,
-    path: &str,
-) -> Option<Bytes> {
-    if let Some(scoped_key) = crate::storage::StorageKeyScheme::from_env().scoped_read_key(
-        &repo.storage_backend,
-        "maven",
-        repo.id,
-        path,
-    ) {
-        if let Ok(content) = storage.get(&scoped_key).await {
-            return Some(content);
-        }
-    }
+/// The keys under which this hosted repository may store `path`, in the order
+/// the download handler reads them: the repo-scoped key first, then the
+/// attribution-gated legacy flat key.
+async fn hosted_read_keys(state: &SharedState, repo: &RepoInfo, path: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    keys.extend(
+        crate::storage::StorageKeyScheme::from_env().scoped_read_key(
+            &repo.storage_backend,
+            "maven",
+            repo.id,
+            path,
+        ),
+    );
     let flat_key = format!("maven/{}", path);
     if crate::services::maven_flat_attribution::flat_key_readable(
         &state.db,
@@ -6374,11 +6278,9 @@ async fn read_hosted_stored_metadata(
     )
     .await
     {
-        if let Ok(content) = storage.get(&flat_key).await {
-            return Some(content);
-        }
+        keys.push(flat_key);
     }
-    None
+    keys
 }
 
 /// Publish a group-level Maven plugin-prefix `maven-metadata.xml` as a normal
@@ -6428,63 +6330,80 @@ async fn publish_plugin_prefix_metadata(
     .await
     .map_err(|e| e.into_response())?;
 
+    // The keys the stored document may be under, for the merge of a replicated
+    // one. Decided before the publish opens its transaction: the ownership check
+    // of the flat key takes a pooled connection of its own.
+    let stored_at = if replication {
+        hosted_read_keys(state, repo, path).await
+    } else {
+        Vec::new()
+    };
+    let target = PublishTarget {
+        path: Some(path),
+        storage_key,
+        // Known only after the merge under the lock, and not needed: a row at
+        // the path stays.
+        checksum_sha256: "",
+        size_bytes: document.len() as i64,
+    };
+    let rules = PublishRules::new(TrashedRow::Stays, || {
+        AppError::Conflict("Artifact already exists".to_string()).into_response()
+    })
+    .rewriting_live()
+    .storage_errors(map_storage_err);
+    let mut stored = false;
     let published: Result<(Uuid, i64), Response> = async {
-        let mut tx = state.db.begin().await.map_err(map_db_err)?;
-        lock_maven_publish_key(&mut tx, repo.id, &repo.storage_backend, storage_key)
+        let rules = rules_for_key(&state.db, repo, storage_key, flat_key_claim, rules).await?;
+        let mut publish = LockedPublish::begin(state, repo, rules, &[target]).await?;
+        let outcome = async {
+            crate::services::maven_flat_attribution::claim_flat_key_for_write_on(
+                publish.tx()?,
+                repo.id,
+                &repo.storage_backend,
+                storage_key,
+            )
             .await
-            .map_err(map_db_err)?;
-        crate::services::maven_flat_attribution::claim_flat_key_for_write_on(
-            &mut tx,
-            repo.id,
-            &repo.storage_backend,
-            storage_key,
-        )
-        .await
-        .map_err(|e| e.into_response())?;
+            .map_err(|e| e.into_response())?;
 
-        // A replicated mapping is merged into the one this peer already
-        // holds instead of replacing it: the peer may carry prefixes the
-        // source does not (a plugin deployed here, or by another peer). The
-        // incoming entries win a prefix collision. When the incoming document
-        // already covers every stored prefix it is stored byte for byte.
-        // A client deploy is authoritative as before: Maven itself merges the
-        // group document before uploading it.
-        let body = if replication {
-            match read_hosted_stored_metadata(state, repo, storage.as_ref(), path).await {
-                Some(existing) => crate::formats::maven::merge_replicated_plugin_prefix_metadata(
-                    &String::from_utf8_lossy(&document),
-                    &String::from_utf8_lossy(&existing),
-                )
-                .map(Bytes::from)
-                .unwrap_or_else(|| document.clone()),
-                None => document.clone(),
+            // A replicated mapping is merged into the one this peer already
+            // holds instead of replacing it: the peer may carry prefixes the
+            // source does not (a plugin deployed here, or by another peer). The
+            // incoming entries win a prefix collision. When the incoming document
+            // already covers every stored prefix it is stored byte for byte.
+            // A client deploy is authoritative as before: Maven itself merges the
+            // group document before uploading it.
+            let mut body = document.clone();
+            for key in &stored_at {
+                if let Ok(existing) = storage.get(key).await {
+                    let merged = crate::formats::maven::merge_replicated_plugin_prefix_metadata(
+                        &String::from_utf8_lossy(&document),
+                        &String::from_utf8_lossy(&existing),
+                    );
+                    body = merged.map_or(body, Bytes::from);
+                    break;
+                }
             }
-        } else {
-            document.clone()
-        };
-        let size_bytes = body.len() as i64;
-        let digests = {
-            let mut hasher = crate::services::artifact_service::MultiHasher::new();
-            hasher.update(&body);
-            hasher.finalize()
-        };
-        storage
-            .put(storage_key, body)
-            .await
-            .map_err(map_storage_err)?;
+            let size_bytes = body.len() as i64;
+            let digests = {
+                let mut hasher = crate::services::artifact_service::MultiHasher::new();
+                hasher.update(&body);
+                hasher.finalize()
+            };
+            stored = true;
+            publish.put_bytes(storage_key, body).await?;
 
-        super::publish_quota::admit_publish_in_tx(&mut tx, &state.db, repo.id, path, size_bytes)
-            .await?;
+            publish.admit_row(path, size_bytes).await?;
+            let tx = publish.tx()?;
 
-        // NO-UPLOAD-HOLD: what this writer stores, the group's validated
-        // plugin-prefix document, is never held, even on a first write.
-        // Admin and scan-policy holds carry no expiry, so the reset keeps
-        // them. For other bytes the reset clears a release or a timed hold
-        // that had run out, and lapses a running timed hold in place;
-        // nothing is applied after it, as for a first write of this row
-        // (GHSA-7jgx-44vm-93pr).
-        let artifact_id: Uuid = sqlx::query_scalar(concat!(
-            r#"
+            // NO-UPLOAD-HOLD: what this writer stores, the group's validated
+            // plugin-prefix document, is never held, even on a first write.
+            // Admin and scan-policy holds carry no expiry, so the reset keeps
+            // them. For other bytes the reset clears a release or a timed hold
+            // that had run out, and lapses a running timed hold in place;
+            // nothing is applied after it, as for a first write of this row
+            // (GHSA-7jgx-44vm-93pr).
+            let artifact_id: Uuid = sqlx::query_scalar(concat!(
+                r#"
             INSERT INTO artifacts (
                 repository_id, path, name, version, size_bytes,
                 checksum_sha256, checksum_sha1, checksum_md5,
@@ -6492,8 +6411,8 @@ async fn publish_plugin_prefix_metadata(
             )
             VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (repository_id, path) DO UPDATE SET "#,
-            crate::services::quarantine_service::upsert_hold_reset_sql!(),
-            r#"
+                crate::services::quarantine_service::upsert_hold_reset_sql!(),
+                r#"
                 name = EXCLUDED.name,
                 version = EXCLUDED.version,
                 size_bytes = EXCLUDED.size_bytes,
@@ -6507,52 +6426,53 @@ async fn publish_plugin_prefix_metadata(
                 updated_at = NOW()
             RETURNING id
             "#,
-        ))
-        .bind(repo.id)
-        .bind(path)
-        .bind(&name)
-        .bind(size_bytes)
-        .bind(&digests.sha256)
-        .bind(&digests.sha1)
-        .bind(&digests.md5)
-        .bind(content_type_for_path(path))
-        .bind(storage_key)
-        .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
+            ))
+            .bind(repo.id)
+            .bind(path)
+            .bind(&name)
+            .bind(size_bytes)
+            .bind(&digests.sha256)
+            .bind(&digests.sha1)
+            .bind(&digests.md5)
+            .bind(content_type_for_path(path))
+            .bind(storage_key)
+            .bind(user_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(map_db_err)?;
 
-        let metadata = serde_json::json!({
-            "groupId": group_id,
-            "pluginPrefixMetadata": true,
-        });
-        sqlx::query(
-            "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+            let metadata = serde_json::json!({
+                "groupId": group_id,
+                "pluginPrefixMetadata": true,
+            });
+            sqlx::query(
+                "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
              VALUES ($1, 'maven', $2) \
              ON CONFLICT (artifact_id) DO UPDATE SET \
                  format = EXCLUDED.format, metadata = EXCLUDED.metadata",
-        )
-        .bind(artifact_id)
-        .bind(&metadata)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
-
-        tx.commit().await.map_err(map_db_err)?;
-        Ok((artifact_id, size_bytes))
+            )
+            .bind(artifact_id)
+            .bind(&metadata)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_db_err)?;
+            Ok((artifact_id, size_bytes))
+        }
+        .await;
+        publish.finish(outcome).await
     }
     .await;
 
     let (artifact_id, size_bytes) = match published {
         Ok(published) => published,
         Err(response) => {
-            discard_failed_maven_publish(
+            release_claim_of_failed_publish(
                 &state.db,
                 storage,
-                repo.id,
-                &repo.storage_backend,
+                repo,
                 storage_key,
                 flat_key_claim,
+                stored,
             )
             .await;
             return Err(response);
@@ -9875,9 +9795,15 @@ mod tests {
         .await;
 
         let mut holder = pool.begin().await.expect("lock holder tx");
-        super::lock_maven_publish_key(&mut holder, repo_id, "s3", &scoped_key)
-            .await
-            .expect("take publish lock");
+        super::publish_lock::lock_publish_key(
+            &mut holder,
+            super::publish_lock::MAVEN_PUBLISH_LOCK_NAMESPACE,
+            repo_id,
+            "s3",
+            &scoped_key,
+        )
+        .await
+        .expect("take publish lock");
         let put = tokio::spawn(
             router
                 .clone()
@@ -10182,6 +10108,324 @@ mod tests {
         );
         assert_eq!(get_status, StatusCode::OK, "the published jar is served");
         assert_eq!(get_body, first);
+    }
+
+    /// An upload of one release whose jar names the publisher.
+    fn race_jar(
+        key: &str,
+        publisher: &str,
+    ) -> crate::api::handlers::test_db_helpers::RacingPublish {
+        let jar = Bytes::from(format!("{publisher} jar"));
+        let uri = format!("/{key}/com/example/race/1.0.0/race-1.0.0.jar");
+        let request = crate::api::handlers::test_db_helpers::put(uri, jar.clone());
+        (request, vec![jar])
+    }
+
+    /// #6972: a release trashed while another upload of it waits for the lock
+    /// keeps its object.
+    #[tokio::test]
+    async fn a_release_trashed_during_an_upload_keeps_its_object_6972() {
+        crate::api::handlers::test_db_helpers::assert_trash_during_publish_keeps_object(
+            "maven",
+            super::router,
+            super::publish_lock::MAVEN_PUBLISH_LOCK_NAMESPACE,
+            race_jar,
+        )
+        .await;
+    }
+
+    /// #6972: the upload answers a refused storage write as before. The store
+    /// takes the staged jar, so it is the write under the lock that fails.
+    #[tokio::test]
+    async fn a_refused_write_keeps_its_answer_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let want = tdh::APP_STORAGE_ERRORS;
+        tdh::assert_refused_write_answers("maven", super::router, race_jar, want).await;
+    }
+
+    /// The number of flat-key claims on `storage_key`.
+    async fn flat_key_claims(pool: &PgPool, storage_key: &str) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM maven_flat_object_owner WHERE storage_key = $1")
+            .bind(storage_key)
+            .fetch_one(pool)
+            .await
+            .expect("count claims")
+    }
+
+    /// A trashed row of `repo` at `path` that names `maven/{path}`, and its
+    /// object.
+    async fn seed_trashed_flat_jar(
+        state: &SharedState,
+        repo: &RepoInfo,
+        path: &str,
+        jar: Bytes,
+        user_id: Uuid,
+    ) {
+        let id = crate::api::handlers::test_db_helpers::seed_artifact(
+            state,
+            &state.db,
+            repo,
+            &format!("maven/{path}"),
+            path,
+            "claim",
+            "1.0.0",
+            "application/java-archive",
+            jar,
+            user_id,
+        )
+        .await;
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .expect("trash the row");
+    }
+
+    /// #6972: under the legacy flat keys, a key that only a trashed row of
+    /// another repository names looks unowned, so an upload claims it before it
+    /// is refused. Left behind, that claim would serve the other repository's
+    /// object to this one (V3b, #2584).
+    #[tokio::test]
+    async fn a_refused_upload_leaves_no_claim_on_a_foreign_object_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (owner, owner_key, owner_dir) = tdh::create_cloud_repo(&pool, "maven", user_id).await;
+        let (repo_id, repo_key, _dir) = tdh::create_cloud_repo(&pool, "maven", user_id).await;
+        let (state, mem) = tdh::build_state_with_cloud(pool.clone(), "s3");
+        let path = format!("com/example/{owner}/1.0.0/{owner}-1.0.0.jar");
+        let theirs = Bytes::from_static(b"the jar of the other repository");
+        let owner_repo = resolve_maven_repo(&pool, &owner_key, &state.repo_cache)
+            .await
+            .expect("the owner's repository");
+        seed_trashed_flat_jar(&state, &owner_repo, &path, theirs.clone(), user_id).await;
+        let auth = tdh::make_auth(user_id, &username);
+        let router = tdh::router_with_auth(super::router(), state, auth);
+
+        // Process-wide, like every test that sets a variable: nextest gives
+        // each test a process of its own.
+        std::env::set_var("STORAGE_KEY_SCHEME", "flat");
+        let uri = format!("/{repo_key}/{path}");
+        let jar = Bytes::from_static(b"some other jar");
+        let (put_status, put_body) = tdh::send(router.clone(), tdh::put(uri.clone(), jar)).await;
+        let (get_status, get_body) = tdh::send(router, tdh::get(uri)).await;
+        std::env::remove_var("STORAGE_KEY_SCHEME");
+        let flat_key = format!("maven/{path}");
+        let claims = flat_key_claims(&pool, &flat_key).await;
+        let stored = mem.objects.lock().unwrap().get(&flat_key).cloned();
+        tdh::cleanup_member_repo(&pool, owner, &owner_dir).await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+
+        let put_body = String::from_utf8_lossy(&put_body);
+        assert_eq!(put_status, StatusCode::CONFLICT, "{put_body}");
+        assert!(put_body.contains("another repository"), "{put_body}");
+        assert_eq!(stored, Some(theirs), "the other repository's object");
+        assert_eq!(claims, 0, "the refused upload kept its claim");
+        assert_eq!(get_status, StatusCode::NOT_FOUND, "served {get_body:?}");
+    }
+
+    /// #6972: a failed upload keeps the claim it made on a flat key only where
+    /// the object at the key is, or may be, this repository's own.
+    #[tokio::test]
+    async fn a_failed_upload_keeps_its_claim_on_its_own_object_only_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::maven_flat_attribution::claim_flat_key_for_write;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, repo_key, _dir) = tdh::create_cloud_repo(&pool, "maven", user_id).await;
+        let (state, _mem) = tdh::build_state_with_cloud(pool.clone(), "s3");
+        let repo = resolve_maven_repo(&pool, &repo_key, &state.repo_cache)
+            .await
+            .expect("repository");
+        let storage = state
+            .storage_for_repo(&repo.storage_location())
+            .expect("storage");
+        let jar = Bytes::from_static(b"a jar");
+        let mut kept = Vec::new();
+        for (case, stored, object, row) in [
+            ("refused before its write", false, true, false),
+            ("its object is gone", true, false, false),
+            ("its object could not be deleted", true, true, false),
+            ("a trashed row of its own names the key", false, true, true),
+        ] {
+            let path = format!("com/example/{repo_id}/{}.jar", kept.len());
+            let key = format!("maven/{path}");
+            if row {
+                seed_trashed_flat_jar(&state, &repo, &path, jar.clone(), user_id).await;
+            } else if object {
+                storage.put(&key, jar.clone()).await.expect("put");
+            }
+            let claim = claim_flat_key_for_write(&pool, repo_id, "s3", &key)
+                .await
+                .expect("claim");
+            release_claim_of_failed_publish(&pool, &storage, &repo, &key, claim, stored).await;
+            kept.push((case, flat_key_claims(&pool, &key).await == 1));
+        }
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        assert_eq!(
+            kept,
+            [
+                ("refused before its write", false),
+                ("its object is gone", false),
+                ("its object could not be deleted", true),
+                ("a trashed row of its own names the key", true),
+            ]
+        );
+    }
+
+    /// A group's plugin-prefix document that maps one prefix to `artifact_id`.
+    fn plugin_prefixes(artifact_id: &str) -> Bytes {
+        Bytes::from(format!(
+            "<metadata><plugins><plugin><prefix>race</prefix>\
+             <artifactId>{artifact_id}</artifactId></plugin></plugins></metadata>"
+        ))
+    }
+
+    /// Deploy a file on shared cloud storage, promote it, with `trashed` delete
+    /// it and the promoted copy, and deploy it again: the copy names the object
+    /// too, but the key is still the source's own (#6972). Under both key
+    /// schemes, and for a flat key without a claim, as one that had a promoted
+    /// copy already when the claims were introduced. Returns what a GET serves
+    /// afterwards, per case.
+    async fn deploy_again_after_promotion(
+        file: &str,
+        bodies: [Bytes; 2],
+        trashed: bool,
+    ) -> Vec<Bytes> {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let mut answers = Vec::new();
+        let mut served = Vec::new();
+        for (scheme, claimed) in [("repo-scoped", true), ("flat", true), ("flat", false)] {
+            let Some(pair) = tdh::PromotionPair::start("maven", super::router).await else {
+                return Vec::new();
+            };
+            // Process-wide, like every test that sets a variable: nextest gives
+            // each test a process of its own.
+            std::env::set_var("STORAGE_KEY_SCHEME", scheme);
+            let group = format!("com/example/g{}", pair.source_id.simple());
+            let uri = format!("/{}/{group}/{file}", pair.source_key);
+            let deploy = |body: &Bytes| pair.send(tdh::put(uri.clone(), body.clone()));
+            let (first, _) = deploy(&bodies[0]).await;
+            pair.promote().await;
+            if trashed {
+                pair.trash(true).await;
+            }
+            if !claimed {
+                sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
+                    .bind(pair.source_id)
+                    .execute(&pair.pool)
+                    .await
+                    .expect("drop the claim");
+            }
+            let (again, answer) = deploy(&bodies[1]).await;
+            served.push(pair.send(tdh::get(uri.clone())).await.1);
+            std::env::remove_var("STORAGE_KEY_SCHEME");
+            let live = pair.live().await;
+            pair.stop().await;
+            let answer = String::from_utf8_lossy(&answer).into_owned();
+            answers.push((scheme, claimed, first, again, answer, live));
+        }
+        for (scheme, claimed, first, again, answer, live) in &answers {
+            let case = format!("{scheme} keys, claimed: {claimed}");
+            assert_eq!(*first, StatusCode::CREATED, "{case}");
+            assert_eq!(
+                *again,
+                StatusCode::CREATED,
+                "{case}: {answer}\n{answers:#?}"
+            );
+            let new = &bodies[1];
+            let want = (proxy_helpers::sha256_hex(new), Some(new.clone()));
+            assert_eq!(live[..], [want], "{case}");
+        }
+        served
+    }
+
+    #[tokio::test]
+    async fn a_promoted_snapshot_can_be_deployed_again_6972() {
+        let bodies = ["a snapshot", "the next snapshot"].map(Bytes::from);
+        let new = bodies[1].clone();
+        let file = "lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT.jar";
+        let served = deploy_again_after_promotion(file, bodies, false).await;
+        assert!(served.iter().all(|jar| *jar == new), "{served:?}");
+    }
+
+    #[tokio::test]
+    async fn a_promoted_release_can_be_deployed_again_6972() {
+        let bodies = ["a release"; 2].map(Bytes::from);
+        deploy_again_after_promotion("lib/1.0/lib-1.0.jar", bodies, true).await;
+    }
+
+    #[tokio::test]
+    async fn a_promoted_plugin_prefix_document_can_be_deployed_again_6972() {
+        let bodies = ["one-maven-plugin", "two-maven-plugin"].map(plugin_prefixes);
+        deploy_again_after_promotion("maven-metadata.xml", bodies, false).await;
+    }
+
+    /// #6972: the next deploy of a deleted plugin-prefix document revives its
+    /// row. A new one would come without the hold an administrator placed.
+    #[tokio::test]
+    async fn a_held_plugin_prefix_document_comes_back_held_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        type Row = (
+            Uuid,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        );
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let router = fx.router_with_auth(super::router());
+        let uri = format!("/{}/org/example/plugins/maven-metadata.xml", fx.repo_key);
+        let deploy = |artifact_id| {
+            let request = tdh::put(uri.clone(), plugin_prefixes(artifact_id));
+            tdh::send(router.clone(), request)
+        };
+        let row = || async {
+            sqlx::query_as::<_, Row>(
+                "SELECT id, is_deleted, quarantine_status, quarantine_source, \
+                 quarantine_reason, quarantine_until FROM artifacts WHERE repository_id = $1",
+            )
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("the document's row")
+        };
+        let (first, _) = deploy("one-maven-plugin").await;
+        let (id, ..) = row().await;
+        crate::services::quarantine_service::quarantine_now(&fx.pool, id, None)
+            .await
+            .expect("hold the document");
+        let held = row().await;
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .expect("trash the document");
+        let (again, answer) = deploy("two-maven-plugin").await;
+        let revived = row().await;
+        fx.teardown().await;
+
+        let answer = String::from_utf8_lossy(&answer);
+        assert_eq!(first, StatusCode::CREATED);
+        assert_eq!(again, StatusCode::CREATED, "{answer}");
+        let status = (held.2.as_deref(), held.3.as_deref(), held.5);
+        assert_eq!(status, (Some("quarantined"), Some("admin"), None));
+        assert_eq!(revived, held, "the row after the second deploy");
     }
 
     /// #3181: `HEAD` on a Maven artifact served from a presigned-redirect

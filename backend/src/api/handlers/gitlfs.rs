@@ -666,6 +666,7 @@ async fn upload_object(
         size_bytes,
     )
     .await?;
+    // NO-PUBLISH-LOCK: the key contains the SHA-256 of the bytes, the OID (#6972).
     let artifact_id = sqlx::query_scalar!(
         r#"
         INSERT INTO artifacts (

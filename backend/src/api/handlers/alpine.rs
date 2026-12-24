@@ -28,6 +28,7 @@ use std::io::Read;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::models::repository::RepositoryType;
@@ -2110,68 +2111,35 @@ async fn store_apk(
     .await
     .map_err(crate::api::handlers::db_err)?;
 
+    let taken = || (StatusCode::CONFLICT, "Package already exists").into_response();
     if existing.is_some() {
-        return Err((StatusCode::CONFLICT, "Package already exists").into_response());
+        return Err(taken());
     }
 
-    // Refuse an over-quota upload before a soft-deleted row at this path is
-    // purged (#4422).
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        content.len() as i64,
-    )
-    .await?;
-
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
-
-    // Store the file
     let storage_key = build_alpine_storage_key(repo.id, &artifact_path);
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, content.clone())
-        .await
-        .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
-
     let size_bytes = content.len() as i64;
 
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
+    // Store the file and its artifact record
+    let artifact_id = proxy_helpers::publish_artifact(
+        state,
+        repo,
+        PublishRules::new(TrashedRow::AnyBytes, taken)
+            .own_keys()
+            .storage_errors(|e| crate::api::handlers::storage_err_plain(&e)),
+        proxy_helpers::NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: &pkg_name,
+            version: &pkg_version,
+            size_bytes,
+            checksum_sha256: &computed_sha256,
+            content_type: "application/vnd.alpine.package",
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        proxy_helpers::PublishBody::Bytes(content),
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        pkg_name,
-        pkg_version,
-        size_bytes,
-        computed_sha256,
-        "application/vnd.alpine.package",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
-        .await
-        .map_err(axum::response::IntoResponse::into_response)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -4621,6 +4589,34 @@ mod tests {
             vec!["v3.21/main/aarch64/repl-apk-1.0-r0.apk".to_string()],
             "only the client upload queues a push task; the replicated one must not"
         );
+    }
+
+    /// An upload of one package that names the publisher.
+    fn race_apk(
+        key: &str,
+        publisher: &str,
+    ) -> crate::api::handlers::test_db_helpers::RacingPublish {
+        let apk = bytes::Bytes::from(format!("{publisher} apk"));
+        let uri = format!("/{key}/v3.21/main/aarch64/racepkg-1.0-r0.apk");
+        let request = crate::api::handlers::test_db_helpers::put(uri, apk.clone());
+        (request, vec![apk])
+    }
+
+    /// #6972: two racing uploads of one package must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_apk_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        tdh::assert_publish_race("alpine", super::router, race_apk).await;
+    }
+
+    /// #6972: a promoted copy of a deleted package does not refuse its upload.
+    #[tokio::test]
+    async fn a_promoted_apk_can_be_published_again_6972() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        tdh::assert_republish_after_promotion("alpine", super::router, race_apk).await;
     }
 
     /// #5685: `store_apk`'s `storage.put` and `download_package`'s

@@ -451,6 +451,13 @@ than the burst needs, the admission gate above sheds the excess as
 to raise the pool (and the server limit with it), not something to tune the
 gate for.
 
+A publish into a hosted repository holds its connection for longer: in most
+formats, from before its file is stored until the version is recorded, so a
+large upload to slow storage keeps one for as long as the write takes. At
+most half of the request pool is used that way (25 connections with the
+default of 50). Further publishes wait for one of those to finish and hold no
+connection meanwhile, so uploads alone cannot starve the other requests.
+
 Every pool connection arms
 server-side TCP keepalives (15 s idle, 5 s interval, 3 probes) with a query
 right after connect, so sessions left behind by a force-killed pod are

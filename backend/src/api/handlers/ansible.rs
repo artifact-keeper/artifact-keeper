@@ -94,6 +94,7 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::ansible::AnsibleHandler;
@@ -1782,13 +1783,26 @@ async fn upload_collection(
     crate::services::upload_service::validate_artifact_path(&artifact_path)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
-    proxy_helpers::ensure_unique_artifact_path(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        "Collection version already exists",
-    )
-    .await?;
+    let taken = "Collection version already exists";
+    proxy_helpers::reject_if_path_taken(&state.db, repo.id, &artifact_path, taken).await?;
+
+    // If the client supplied a digest, verify the upload was not corrupted in
+    // transit. ansible-galaxy CLI always sends one. The staging pass computed
+    // the real one, so a corrupt upload is refused before anything is stored.
+    let computed_sha256 = digests.sha256;
+    if let Some(declared) = declared_sha256.as_deref() {
+        let declared = declared.trim();
+        if !declared.is_empty() && !declared.eq_ignore_ascii_case(&computed_sha256) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Collection sha256 mismatch: declared {} but computed {}",
+                    declared, computed_sha256
+                ),
+            )
+                .into_response());
+        }
+    }
 
     // `ansible-galaxy collection publish` sends no metadata part, so the
     // collection's own declaration -- above all `dependencies`, which
@@ -1812,8 +1826,6 @@ async fn upload_collection(
         }
     };
 
-    // Stream the staged tarball into the repo's StorageBackend, from local
-    // scratch or by copying the object the backend already staged (#4990).
     // The key is repo-scoped on a shared cloud namespace (#5662), so two
     // repositories holding the same version do not collide on one key; reads
     // go through the row's storage_key, so legacy flat-key rows keep serving.
@@ -1823,37 +1835,6 @@ async fn upload_collection(
         repo.id,
         &format!("{}/{}/{}", full_name, collection_version, filename),
     );
-    let put = proxy_helpers::put_staged_body(
-        &state,
-        &repo,
-        super::publish_quota::PublishAt::StorageKey(&storage_key),
-        &storage_key,
-        staged,
-        &digests,
-    )
-    .await?;
-    let computed_sha256 = put.checksum_sha256;
-
-    // If the client supplied a digest, verify the upload was not corrupted in
-    // transit. ansible-galaxy CLI always sends one. On mismatch, remove the
-    // just-written object so a corrupt upload leaves nothing behind.
-    if let Some(declared) = declared_sha256.as_deref() {
-        let declared = declared.trim();
-        if !declared.is_empty() && !declared.eq_ignore_ascii_case(&computed_sha256) {
-            if let Ok(storage) = state.storage_for_repo(&repo.storage_location()) {
-                let _ = storage.delete(&storage_key).await;
-            }
-            return Err((
-                StatusCode::BAD_REQUEST,
-                format!(
-                    "Collection sha256 mismatch: declared {} but computed {}",
-                    declared, computed_sha256
-                ),
-            )
-                .into_response());
-        }
-    }
-
     let ansible_metadata = serde_json::json!({
         "namespace": namespace,
         "collection_name": collection_name,
@@ -1862,10 +1843,16 @@ async fn upload_collection(
         "collection_json": collection_json,
     });
 
-    let size_bytes = put.bytes_written as i64;
+    let size_bytes = staged.size_bytes();
 
-    let artifact_id = proxy_helpers::insert_artifact(
-        &state.db,
+    // Store the tarball, from local scratch or by copying the object the
+    // backend already staged (#4990), and its artifact record.
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::AnyBytes, || {
+            (StatusCode::CONFLICT, taken).into_response()
+        }),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,
@@ -1877,6 +1864,7 @@ async fn upload_collection(
             storage_key: &storage_key,
             uploaded_by: user_id,
         },
+        proxy_helpers::PublishBody::Staged(staged),
     )
     .await?;
 
@@ -1897,7 +1885,7 @@ async fn upload_collection(
     .await;
 
     // Catalog row + the one artifact.uploaded webhook event this publish fires
-    // (#3659, #3939). Not inside `insert_artifact`: its other callers already
+    // (#3659, #3939). Not inside `publish_artifact`: its other callers already
     // register, so emitting there would double-deliver.
     crate::services::package_service::register_published_package(
         &state.db,
@@ -2888,6 +2876,70 @@ mod tests {
             expected: TARBALL,
         })
         .await;
+    }
+
+    fn race_collection(key: &str, publisher: &str) -> tdh::RacingPublish {
+        let tarball = Bytes::from(format!("{publisher} collection"));
+        let sha = format!("{:x}", Sha256::digest(&tarball));
+        (collection_upload(key, &tarball, &sha), vec![tarball])
+    }
+
+    fn collection_upload(
+        key: &str,
+        tarball: &[u8],
+        declared_sha: &str,
+    ) -> axum::http::Request<Body> {
+        tdh::post(
+            format!("/{key}/api/v3/artifacts/collections/"),
+            "multipart/form-data; boundary=BOUNDARY",
+            galaxy_cli_multipart("BOUNDARY", "race-coll-1.0.0.tar.gz", tarball, declared_sha),
+        )
+    }
+
+    /// #6972: two racing uploads of one collection must leave the winner's
+    /// bytes under the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_collection_6972() {
+        tdh::assert_publish_race("ansible", super::router, race_collection).await;
+    }
+
+    /// #6972: an upload whose bytes do not have the SHA-256 it declares is
+    /// refused before it touches what is stored for the collection.
+    #[tokio::test]
+    async fn a_wrong_declared_sha256_leaves_the_stored_collection_alone_6972() {
+        let Some(f) = tdh::Fixture::setup("local", "ansible").await else {
+            return;
+        };
+        let send = |request| tdh::send(f.router_with_auth(super::router()), request);
+        let (first, bodies) = race_collection(&f.repo_key, "first");
+        let (published, _) = send(first).await;
+        let (id, storage_key): (uuid::Uuid, String) = sqlx::query_as(
+            "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 \
+             RETURNING id, storage_key",
+        )
+        .bind(f.repo_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("trash the collection");
+        let wrong = collection_upload(&f.repo_key, b"other bytes", &"0".repeat(64));
+        let (refused, _) = send(wrong).await;
+        let trashed: Vec<uuid::Uuid> =
+            sqlx::query_scalar("SELECT id FROM artifacts WHERE repository_id = $1")
+                .bind(f.repo_id)
+                .fetch_all(&f.pool)
+                .await
+                .expect("read rows");
+        let stored = crate::storage::StorageBackend::get(
+            &crate::storage::filesystem::FilesystemStorage::new(&f.storage_dir),
+            &storage_key,
+        )
+        .await
+        .ok();
+        f.teardown().await;
+        assert!(published.is_success(), "{published}");
+        assert_eq!(refused, StatusCode::BAD_REQUEST);
+        assert_eq!(trashed, vec![id], "the trashed collection can be restored");
+        assert_eq!(stored.as_ref(), bodies.first());
     }
 
     async fn publish_fixture_collection(

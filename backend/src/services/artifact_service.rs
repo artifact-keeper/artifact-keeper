@@ -3855,19 +3855,21 @@ impl ArtifactService {
 ///   own `repository_id`, so re-publishing (or reclaiming your own soft-deleted)
 ///   coordinate passes.
 /// - Repository-scoped keys (rpm/alpine/conda/incus embed the repo id) and
-///   content-addressed keys never collide across repositories, so the query
-///   simply never matches and the write proceeds unchanged.
+///   content-addressed keys never collide across repositories. The query can
+///   still match a promoted copy, which names the key of its source on a shared
+///   backend (`publish_lock::PublishRules::own_keys`).
 ///
-/// KNOWN RESIDUAL (TOCTOU): this is a check-then-write guard, not atomic with the
-/// caller's subsequent `put` + row insert. Two repositories racing the very first
-/// publish of the same colliding key can both pass the check and create dual
-/// rows. Closing it fully requires holding a lock across guard→put→insert (or the
-/// structural repo-scoped-key scheme), which is out of scope for this surgical
-/// hotfix; a global UNIQUE index on `storage_key` is intentionally NOT used
+/// KNOWN RESIDUAL (TOCTOU): on a pool this is a check-then-write guard, not atomic
+/// with the caller's subsequent `put` + row insert. Two repositories racing the very
+/// first publish of the same colliding key can both pass the check and create dual
+/// rows. A publish through `publish_lock::LockedPublish` closes it: it asks again on
+/// its publishing transaction, which holds the key's lock across guard→put→insert
+/// (#6972). For the writers that take no such lock the repo-scoped-key scheme is the
+/// remediation; a global UNIQUE index on `storage_key` is intentionally NOT used
 /// because content-addressed formats legitimately share sha-based keys across
-/// repositories. The 1.6.0 repo-scoped-key migration is the real remediation.
+/// repositories.
 pub async fn guard_foreign_storage_key(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     repository_id: Uuid,
     storage_key: &str,
 ) -> Result<()> {
@@ -3917,7 +3919,7 @@ pub fn foreign_owner_blocks_write(owner: Option<Uuid>, allowed_owners: &[Uuid]) 
 /// the source repository — the legitimate owner of the content-addressed key
 /// being copied — is not mistaken for a third-party collision (#3266).
 pub async fn guard_foreign_storage_key_excluding(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     allowed_owners: &[Uuid],
     storage_key: &str,
 ) -> Result<()> {
@@ -3928,7 +3930,7 @@ pub async fn guard_foreign_storage_key_excluding(
 /// whose row at the key records `same_sha256`: rewriting an object with the
 /// bytes it already holds overwrites nothing.
 async fn guard_foreign_storage_key_unless_same_bytes(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     allowed_owners: &[Uuid],
     storage_key: &str,
     same_sha256: Option<&str>,
@@ -3975,7 +3977,7 @@ async fn guard_foreign_storage_key_unless_same_bytes(
 /// the second repository's write. `storage_backend` is therefore checked first and
 /// the guard is skipped for filesystem.
 pub async fn guard_foreign_storage_key_for_backend(
-    db: &PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     repository_id: Uuid,
     storage_backend: &str,
     storage_key: &str,

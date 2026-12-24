@@ -838,8 +838,11 @@ pub async fn set_quarantine<'e>(
 /// The expiry of the upload hold `repository_id` asks for now, or `None` when
 /// its quarantine is off. For a writer that applies the hold in its own
 /// transaction (`index_time::settle_written_row`, #6525).
-pub async fn upload_hold_until(db: &PgPool, repository_id: Uuid) -> Option<DateTime<Utc>> {
-    let config = resolve_config(db, repository_id).await;
+pub async fn upload_hold_until<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    repository_id: Uuid,
+) -> Option<DateTime<Utc>> {
+    let config = resolve_config_on(db, repository_id).await;
     should_quarantine(&config).then(|| quarantine_until(&config, Utc::now()))
 }
 

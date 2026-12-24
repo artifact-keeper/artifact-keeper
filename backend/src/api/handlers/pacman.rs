@@ -40,6 +40,7 @@ use std::collections::HashMap;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{LockedPublish, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::pacman::{self as fmt, PkgInfo, RepoFile};
@@ -662,61 +663,34 @@ fn check_upload_filename(filename: &str, info: &PkgInfo) -> Result<(), Response>
 }
 
 /// Insert the artifact row, its `pacman` metadata and its file list (when the
-/// walk produced one) in one transaction. The metadata row is what the
+/// walk produced one) in the publishing transaction. The metadata row is what the
 /// databases are rendered from, so a package whose
 /// metadata could not be written must not be published at all (it would be
 /// invisible to pacman yet block re-upload with a 409).
 async fn insert_package_rows(
-    db: &PgPool,
+    publish: &mut LockedPublish<'_>,
     artifact: proxy_helpers::NewArtifact<'_>,
-    metadata: &PacmanMetadata,
+    metadata: &serde_json::Value,
     files: Option<&[String]>,
 ) -> Result<uuid::Uuid, Response> {
-    let repository_id = artifact.repository_id;
-    let metadata = serde_json::to_value(metadata).map_err(|e| {
-        error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            super::internal_err_message("Failed to encode package metadata", &e),
-        )
-    })?;
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        db,
-        repository_id,
-        artifact.path,
-        artifact.size_bytes,
-    )
-    .await?;
-    let artifact_id = proxy_helpers::insert_artifact_row(&mut tx, artifact).await?;
+    let artifact_id = publish.insert_published(artifact).await?;
+    let tx = publish.tx()?;
     sqlx::query(
         "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'pacman', $2)",
     )
     .bind(artifact_id)
-    .bind(&metadata)
-    .execute(&mut *tx)
+    .bind(metadata)
+    .execute(&mut **tx)
     .await
     .map_err(super::db_err)?;
     if let Some(files) = files {
         sqlx::query("INSERT INTO pacman_file_lists (artifact_id, files) VALUES ($1, $2)")
             .bind(artifact_id)
             .bind(files)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(super::db_err)?;
     }
-    // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
-    crate::services::quarantine_service::apply_upload_hold_hosted(
-        &mut tx,
-        repository_id,
-        artifact_id,
-    )
-    .await
-    .map_err(IntoResponse::into_response)?;
-    tx.commit().await.map_err(super::db_err)?;
-
-    let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
-        .bind(repository_id)
-        .execute(db)
-        .await;
     Ok(artifact_id)
 }
 
@@ -757,43 +731,51 @@ async fn store_package(
     }
 
     let artifact_path = package_artifact_path(&info.arch, filename);
-    proxy_helpers::ensure_unique_artifact_path(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        "Package already exists",
-    )
-    .await?;
+    let taken = "Package already exists";
+    proxy_helpers::reject_if_path_taken(&state.db, repo.id, &artifact_path, taken).await?;
 
     let sha256 = format!("{:x}", Sha256::digest(&body));
     let size_bytes = body.len() as i64;
     let key = storage_key(repo.id, &artifact_path);
-    proxy_helpers::put_artifact_bytes(state, repo, &key, body).await?;
 
     let files_indexed = contents.files.is_some();
-    let metadata = PacmanMetadata {
+    let metadata = serde_json::to_value(PacmanMetadata {
         filename: filename.to_string(),
         arch: info.arch.clone(),
         pkginfo: info.clone(),
         pgpsig: None,
+    })
+    .map_err(|e| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            super::internal_err_message("Failed to encode package metadata", &e),
+        )
+    })?;
+    let artifact = proxy_helpers::NewArtifact {
+        repository_id: repo.id,
+        path: &artifact_path,
+        name: &info.pkgname,
+        version: &info.pkgver,
+        size_bytes,
+        checksum_sha256: &sha256,
+        content_type: PACKAGE_CONTENT_TYPE,
+        storage_key: &key,
+        uploaded_by: user_id,
     };
-    let artifact_id = insert_package_rows(
-        &state.db,
-        proxy_helpers::NewArtifact {
-            repository_id: repo.id,
-            path: &artifact_path,
-            name: &info.pkgname,
-            version: &info.pkgver,
-            size_bytes,
-            checksum_sha256: &sha256,
-            content_type: PACKAGE_CONTENT_TYPE,
-            storage_key: &key,
-            uploaded_by: user_id,
-        },
-        &metadata,
-        contents.files.as_deref(),
-    )
-    .await?;
+    let rules = PublishRules::new(TrashedRow::AnyBytes, || {
+        (StatusCode::CONFLICT, taken).into_response()
+    });
+    let mut publish = LockedPublish::begin(state, repo, rules, &[(&artifact).into()]).await?;
+    let outcome = async {
+        publish.put_bytes(&key, body).await?;
+        insert_package_rows(&mut publish, artifact, &metadata, contents.files.as_deref()).await
+    }
+    .await;
+    let artifact_id = publish.finish(outcome).await?;
+    let _ = sqlx::query("UPDATE repositories SET updated_at = NOW() WHERE id = $1")
+        .bind(repo.id)
+        .execute(&state.db)
+        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -1443,6 +1425,20 @@ mod db_tests {
             vec![queued_path],
             "only the client upload queues a push task; the replicated one must not"
         );
+    }
+
+    /// #6972: two racing uploads of one package must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_package_6972() {
+        tdh::assert_publish_race("pacman", super::router, |key, publisher| {
+            let file = format!("usr/bin/{publisher}");
+            let (filename, package) = build_package_with("racepkg", "1.0-1", "any", &file);
+            let package = Bytes::from(package);
+            let request = tdh::put(format!("/{key}/{filename}"), package.clone());
+            (request, vec![package])
+        })
+        .await;
     }
 
     /// Status of the push task queued for `path` to `peer_id`.

@@ -2258,6 +2258,7 @@ pub(super) async fn insert_server_rows(
     // A hosted publish never adds a case-only twin of a recorded name
     // (#5434); `insert_server_rows` is the hosted publish's insert only.
     refuse_case_only_twin_in(&mut tx, repository_id, &name).await?;
+    // NO-PUBLISH-LOCK: the key contains the SHA-256 of the document (#6972).
     let artifact_id = match proxy_helpers::insert_artifact_row(&mut tx, artifact).await {
         Ok(id) => id,
         Err(resp) => {

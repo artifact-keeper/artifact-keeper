@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{LockedPublish, PublishRules, TrashedRow};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
@@ -2335,6 +2336,28 @@ async fn latest_version(
         .unwrap())
 }
 
+/// Record the metadata of a new artifact row, in the transaction that inserted
+/// it.
+async fn insert_go_metadata(
+    conn: &mut sqlx::PgConnection,
+    artifact_id: uuid::Uuid,
+    metadata: &serde_json::Value,
+) -> Result<(), Response> {
+    sqlx::query!(
+        r#"
+        INSERT INTO artifact_metadata (artifact_id, format, metadata)
+        VALUES ($1, 'go', $2)
+        ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2
+        "#,
+        artifact_id,
+        metadata,
+    )
+    .execute(conn)
+    .await
+    .map_err(crate::api::handlers::db_err)?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // PUT /@v/{version}.zip — Upload module zip
 // ---------------------------------------------------------------------------
@@ -2363,12 +2386,12 @@ async fn upload_zip(
         crate::api::handlers::db_err(e)
     })?;
 
+    let taken = || {
+        let message = format!("Module zip {}@{} already exists", module, version);
+        (StatusCode::CONFLICT, message).into_response()
+    };
     if existing.is_some() {
-        return Err((
-            StatusCode::CONFLICT,
-            format!("Module zip {}@{} already exists", module, version),
-        )
-            .into_response());
+        return Err(taken());
     }
 
     // Compute SHA256
@@ -2376,93 +2399,39 @@ async fn upload_zip(
     hasher.update(&body);
     let checksum = format!("{:x}", hasher.finalize());
 
-    // A deleted release comes back with the same bytes only (#4812)
-    super::cleanup_soft_deleted_artifact_checked(
-        &state.db,
-        &RepositoryFormat::Go,
-        repo.id,
-        &artifact_path,
-        &checksum,
-    )
-    .await
-    .map_err(IntoResponse::into_response)?;
-
     let size_bytes = body.len() as i64;
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        size_bytes,
-    )
-    .await?;
     let storage_key = go_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
         &repo.storage_backend,
         repo.id,
         &artifact_path,
     );
-    proxy_helpers::guard_cross_repo_write(state, repo.id, &repo.storage_backend, &storage_key)
-        .await?;
 
-    // Store the file
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, body)
-        .await
-        .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
-
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
-    )
-    .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        module,
+    // Store the file, its artifact record and the record's metadata. A deleted
+    // release comes back with the same bytes only (#4812).
+    let artifact = proxy_helpers::NewArtifact {
+        repository_id: repo.id,
+        path: &artifact_path,
+        name: module,
         version,
         size_bytes,
-        checksum,
-        "application/zip",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-
-    // Store metadata
-    let metadata = build_go_artifact_metadata(module, version, "zip");
-
-    sqlx::query!(
-        r#"
-        INSERT INTO artifact_metadata (artifact_id, format, metadata)
-        VALUES ($1, 'go', $2)
-        ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2
-        "#,
-        artifact_id,
-        metadata,
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
-        .await
-        .map_err(axum::response::IntoResponse::into_response)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
+        checksum_sha256: &checksum,
+        content_type: "application/zip",
+        storage_key: &storage_key,
+        uploaded_by: user_id,
+    };
+    let rules = PublishRules::new(TrashedRow::Released(&RepositoryFormat::Go), taken)
+        .storage_errors(|e| crate::api::handlers::storage_err_plain(&e));
+    let mut publish = LockedPublish::begin(state, repo, rules, &[(&artifact).into()]).await?;
+    let outcome = async {
+        publish.put_bytes(&storage_key, body).await?;
+        let artifact_id = publish.insert_published(artifact).await?;
+        let metadata = build_go_artifact_metadata(module, version, "zip");
+        insert_go_metadata(publish.tx()?, artifact_id, &metadata).await?;
+        Ok(artifact_id)
+    }
+    .await;
+    let artifact_id = publish.finish(outcome).await?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -2545,12 +2514,12 @@ async fn upload_mod(
         crate::api::handlers::db_err(e)
     })?;
 
+    let taken = || {
+        let message = format!("go.mod for {}@{} already exists", module, version);
+        (StatusCode::CONFLICT, message).into_response()
+    };
     if existing.is_some() {
-        return Err((
-            StatusCode::CONFLICT,
-            format!("go.mod for {}@{} already exists", module, version),
-        )
-            .into_response());
+        return Err(taken());
     }
 
     // Compute SHA256
@@ -2558,93 +2527,39 @@ async fn upload_mod(
     hasher.update(&body);
     let checksum = format!("{:x}", hasher.finalize());
 
-    // A deleted release comes back with the same bytes only (#4812)
-    super::cleanup_soft_deleted_artifact_checked(
-        &state.db,
-        &RepositoryFormat::Go,
-        repo.id,
-        &artifact_path,
-        &checksum,
-    )
-    .await
-    .map_err(IntoResponse::into_response)?;
-
     let size_bytes = body.len() as i64;
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        size_bytes,
-    )
-    .await?;
     let storage_key = go_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
         &repo.storage_backend,
         repo.id,
         &artifact_path,
     );
-    proxy_helpers::guard_cross_repo_write(state, repo.id, &repo.storage_backend, &storage_key)
-        .await?;
 
-    // Store the file
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, body)
-        .await
-        .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
-
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
-    )
-    .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        module,
+    // Store the file, its artifact record and the record's metadata. A deleted
+    // release comes back with the same bytes only (#4812).
+    let artifact = proxy_helpers::NewArtifact {
+        repository_id: repo.id,
+        path: &artifact_path,
+        name: module,
         version,
         size_bytes,
-        checksum,
-        "text/plain",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-
-    // Store metadata
-    let metadata = build_go_artifact_metadata(module, version, "mod");
-
-    sqlx::query!(
-        r#"
-        INSERT INTO artifact_metadata (artifact_id, format, metadata)
-        VALUES ($1, 'go', $2)
-        ON CONFLICT (artifact_id) DO UPDATE SET metadata = $2
-        "#,
-        artifact_id,
-        metadata,
-    )
-    .execute(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
-        .await
-        .map_err(axum::response::IntoResponse::into_response)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
+        checksum_sha256: &checksum,
+        content_type: "text/plain",
+        storage_key: &storage_key,
+        uploaded_by: user_id,
+    };
+    let rules = PublishRules::new(TrashedRow::Released(&RepositoryFormat::Go), taken)
+        .storage_errors(|e| crate::api::handlers::storage_err_plain(&e));
+    let mut publish = LockedPublish::begin(state, repo, rules, &[(&artifact).into()]).await?;
+    let outcome = async {
+        publish.put_bytes(&storage_key, body).await?;
+        let artifact_id = publish.insert_published(artifact).await?;
+        let metadata = build_go_artifact_metadata(module, version, "mod");
+        insert_go_metadata(publish.tx()?, artifact_id, &metadata).await?;
+        Ok(artifact_id)
+    }
+    .await;
+    let artifact_id = publish.finish(outcome).await?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -4964,6 +4879,31 @@ mod catalog_registration_tests {
             },
             download: &|key| tdh::get(format!("/{key}/example.com/shared/@v/v1.0.0.zip")),
             expected: ZIP,
+        })
+        .await;
+    }
+
+    fn race_module_file(key: &str, publisher: &str, extension: &str) -> tdh::RacingPublish {
+        let file = bytes::Bytes::from(format!("module example.com/race\n// {publisher}\n"));
+        let uri = format!("/{key}/example.com/race/@v/v1.0.0.{extension}");
+        (tdh::put(uri, file.clone()), vec![file])
+    }
+
+    /// #6972: two racing uploads of one module zip must leave the winner's
+    /// bytes under the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_module_zip_6972() {
+        tdh::assert_publish_race("go", super::router, |key, publisher| {
+            race_module_file(key, publisher, "zip")
+        })
+        .await;
+    }
+
+    /// #6972: the same for a `go.mod`.
+    #[tokio::test]
+    async fn racing_uploads_of_one_go_mod_6972() {
+        tdh::assert_publish_race("go", super::router, |key, publisher| {
+            race_module_file(key, publisher, "mod")
         })
         .await;
     }

@@ -17,7 +17,9 @@
 //!    serialize on the ledger / project row, so they cannot jointly
 //!    over-admit. A denial here is only reachable when a concurrent upload
 //!    consumed the headroom after the preflight; the object already written
-//!    is left for storage GC, exactly as the npm and chunked paths do.
+//!    is removed by a publish that holds the publish lock
+//!    ([`super::publish_lock::LockedPublish`]), and left for storage GC by the
+//!    others, exactly as the chunked path does.
 //!
 //! Both halves also apply the instance-wide storage quota
 //! (`STORAGE_QUOTA_BYTES`, [`crate::services::quota::storage`]), so every

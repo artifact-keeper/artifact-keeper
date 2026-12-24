@@ -28,6 +28,7 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::cran::CranHandler;
@@ -387,13 +388,8 @@ async fn upload_package(
     crate::services::upload_service::validate_artifact_path(&artifact_path)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
-    proxy_helpers::ensure_unique_artifact_path(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        "Package version already exists",
-    )
-    .await?;
+    let taken = "Package version already exists";
+    proxy_helpers::reject_if_path_taken(&state.db, repo.id, &artifact_path, taken).await?;
 
     // Repo-scoped on a shared cloud namespace (#5662), so two repositories
     // holding the same version do not collide on one key; reads go through
@@ -404,7 +400,6 @@ async fn upload_package(
         repo.id,
         &format!("{}/{}/{}", pkg_name, pkg_version, filename),
     );
-    proxy_helpers::put_artifact_bytes(&state, &repo, &storage_key, body.clone()).await?;
 
     let pkg_metadata = serde_json::json!({
         "name": pkg_name,
@@ -415,8 +410,12 @@ async fn upload_package(
 
     let size_bytes = body.len() as i64;
 
-    let artifact_id = proxy_helpers::insert_artifact(
-        &state.db,
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::AnyBytes, || {
+            (StatusCode::CONFLICT, taken).into_response()
+        }),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,
@@ -428,6 +427,7 @@ async fn upload_package(
             storage_key: &storage_key,
             uploaded_by: user_id,
         },
+        proxy_helpers::PublishBody::Bytes(body),
     )
     .await?;
 
@@ -442,7 +442,7 @@ async fn upload_package(
     .await;
 
     // Catalog row + the one artifact.uploaded webhook event this publish fires
-    // (#3659, #3939). Not inside `insert_artifact`: its other callers already
+    // (#3659, #3939). Not inside `publish_artifact`: its other callers already
     // register, so emitting there would double-deliver.
     crate::services::package_service::register_published_package(
         &state.db,
@@ -1432,6 +1432,18 @@ mod tests {
             },
             download: &|key| tdh::get(format!("/{key}/src/contrib/sharedpkg_1.0.0.tar.gz")),
             expected: TARBALL,
+        })
+        .await;
+    }
+
+    /// #6972: two racing uploads of one source package must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_package_6972() {
+        tdh::assert_publish_race("cran", super::router, |key, publisher| {
+            let tarball = Bytes::from(format!("{publisher} source package"));
+            let uri = format!("/{key}/src/contrib/racepkg_1.0.0.tar.gz");
+            (tdh::put(uri, tarball.clone()), vec![tarball])
         })
         .await;
     }

@@ -5728,6 +5728,7 @@ async fn cache_manifest_reference_locally(
             .unwrap_or(cached_reference.as_str());
         let artifact_name = format!("{}:{}", repo.image, row_key);
 
+        // NO-PUBLISH-LOCK: the key contains the manifest's digest (#6972).
         // NO-SCAN-ON-UPLOAD: a pull-side listing row for a proxied manifest,
         // not an upload; proxied content is gated by the digest-keyed proxy scan.
         // NO-QUOTA-ADMISSION: a proxy-cache fill, not a publish (#4422).
@@ -15249,6 +15250,7 @@ where
     // an image whose blobs 404 — worse than having nothing. Replicating an
     // image needs a blob-aware transfer (manifest + its blob closure), which
     // is a separate design from this artifact-row fan-out.
+    // NO-PUBLISH-LOCK: the key contains the manifest's digest (#6972).
     // NO-QUOTA-ADMISSION: a manifest row records the image size, whose bytes
     // are admitted blob by blob; the usage ledger excludes `oci-manifests/%`
     // rows (#4545, migration 288), so the row adds 0 (a push, a migration

@@ -25,6 +25,7 @@ use tracing::info;
 
 use crate::api::handlers::maven;
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::sbt::SbtHandler;
@@ -554,11 +555,10 @@ async fn upload_artifact(
     .await
     .map_err(crate::api::handlers::db_err)?;
 
+    let taken = || (StatusCode::CONFLICT, "Artifact already exists at this path").into_response();
     if existing.is_some() {
-        return Err((StatusCode::CONFLICT, "Artifact already exists at this path").into_response());
+        return Err(taken());
     }
-
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
 
     // Determine content type
     let content_type = if path_info.is_ivy_descriptor {
@@ -567,15 +567,7 @@ async fn upload_artifact(
         "application/java-archive"
     };
 
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        body.len() as i64,
-    )
-    .await?;
-
-    // Store the file. #2624: on shared cloud namespaces new objects embed the
+    // #2624: on shared cloud namespaces new objects embed the
     // repository id (`sbt/{repository_id}/{path}`) so keys can never collide
     // across repositories; filesystem backends and STORAGE_KEY_SCHEME=flat
     // keep the legacy `sbt/{path}` shape. Downloads read the row-recorded
@@ -586,15 +578,6 @@ async fn upload_artifact(
         repo.id,
         &artifact_path,
     );
-    proxy_helpers::guard_cross_repo_write(&state, repo.id, &repo.storage_backend, &storage_key)
-        .await?;
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, body.clone())
-        .await
-        .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
 
     // The Ivy module coordinate, captured before `path_info`'s fields move
     // into the metadata JSON below (#3659).
@@ -611,39 +594,25 @@ async fn upload_artifact(
 
     let size_bytes = body.len() as i64;
 
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::AnyBytes, taken)
+            .storage_errors(|e| crate::api::handlers::storage_err_plain(&e)),
+        proxy_helpers::NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: &artifact_name,
+            version: &artifact_version,
+            size_bytes,
+            checksum_sha256: &computed_sha256,
+            content_type,
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        proxy_helpers::PublishBody::Bytes(body),
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        artifact_name,
-        artifact_version,
-        size_bytes,
-        computed_sha256,
-        content_type,
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
-        .await
-        .map_err(axum::response::IntoResponse::into_response)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -1304,6 +1273,18 @@ mod catalog_registration_tests {
             filename_keyed.is_none(),
             "the catalog must not be keyed on the filename stem"
         );
+    }
+
+    /// #6972: two racing uploads of one jar must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_jar_6972() {
+        tdh::assert_publish_race("sbt", super::router, |key, publisher| {
+            let jar = bytes::Bytes::from(format!("{publisher} jar"));
+            let uri = format!("/{key}/com.example/race/1.0.0/jars/race-1.0.0.jar");
+            (tdh::put(uri, jar.clone()), vec![jar])
+        })
+        .await;
     }
 
     /// #4725: a hosted Ivy upload must queue a push sync task for a

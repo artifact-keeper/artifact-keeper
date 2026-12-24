@@ -1249,12 +1249,10 @@ arm api/handlers/cocoapods.rs::get_podspec metadata-leading-to-bytes `if cdn_lay
 arm api/handlers/cocoapods.rs::get_podspec metadata-leading-to-bytes `if let Some(podspec_json) = podspec_from_meta`
 arm api/handlers/conan.rs::package_file_download serves-bytes probe=/conan/{repo}/v2/conans/demo/1.0.0/_/_/revisions/main/packages/pkgid/revisions/prev/files/conan_package.tgz `match artifact => Ok(a)`
 arm api/handlers/conan.rs::package_file_download serves-bytes probe=/conan/{repo}/v2/conans/demo/1.0.0/_/_/revisions/main/packages/pkgid/revisions/prev/files/conan_package.tgz `match artifact => Err(not_found)`
-arm api/handlers/conan.rs::package_file_upload write `if let Some(existing_id) = existing`
 arm api/handlers/conan.rs::package_file_upload write `if is_manifest`
 arm api/handlers/conan.rs::package_file_upload write `if !pending`
 arm api/handlers/conan.rs::recipe_file_download serves-bytes probe=/conan/{repo}/v2/conans/demo/1.0.0/_/_/revisions/main/files/conan_sources.tgz `match artifact => Ok(a)`
 arm api/handlers/conan.rs::recipe_file_download serves-bytes probe=/conan/{repo}/v2/conans/demo/1.0.0/_/_/revisions/main/files/conan_sources.tgz `match artifact => Err(not_found)`
-arm api/handlers/conan.rs::recipe_file_upload write `if let Some(existing_id) = existing`
 arm api/handlers/conan.rs::recipe_file_upload write `if !pending`
 arm api/handlers/conan.rs::recipe_file_upload write `if !pending #2`
 arm api/handlers/conan.rs::recipe_file_upload write `if is_manifest`
@@ -1301,6 +1299,7 @@ arm api/handlers/maven.rs::download metadata-leading-to-bytes `if MavenHandler::
 arm api/handlers/maven.rs::download metadata-only `if MavenHandler::is_prefixes_file(&path)`
 arm api/handlers/maven.rs::upload write `if let Some((base_path, checksum_type)) = parse_checksum_path(&path)`
 arm api/handlers/maven.rs::upload write `if MavenHandler::is_metadata(&path)`
+arm api/handlers/maven.rs::upload write `if republishable`
 arm api/handlers/maven.rs::upload write `if existing.is_some()`
 arm api/handlers/maven.rs::upload write `if MavenHandler::is_pom(&path)`
 arm api/handlers/maven.rs::upload write `if MavenHandler::is_pom(&path) #2`
