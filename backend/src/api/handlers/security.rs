@@ -7842,6 +7842,110 @@ mod tests {
         assert_eq!(stored_b, PROXY_STATE_CLEAN);
     }
 
+    /// #7242: a `vulnerable` verdict with no recorded catalog (a row from
+    /// before component counts were recorded, or from an engine that reported
+    /// no catalog) has an unknown count, not zero. A `clean` rescan that
+    /// cataloged nothing is inconclusive and leaves the verdict standing; one
+    /// that reports a non-empty catalog replaces it and sets the new bar.
+    #[tokio::test]
+    async fn rescan_cannot_clear_a_vulnerable_verdict_with_no_recorded_catalog_7242() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scanner_service::test_helpers::{MockCveRescan, VersionedCveScanner};
+
+        let pool = match tdh::try_pool().await {
+            Some(pool) => pool,
+            None if std::env::var_os("CI").is_some() => {
+                panic!("this CI regression requires Postgres; refusing to skip it")
+            }
+            None => return,
+        };
+        let fx = ProxyScanFixture::new(pool.clone()).await;
+        let path = "packages/pkg/pkg-1.0-py3-none-any.whl";
+        let content = bytes::Bytes::from(format!("wheel {}", Uuid::new_v4()));
+        let digest = seed_cached_verdict_3396(
+            &fx,
+            path,
+            &content,
+            None,
+            PROXY_STATE_VULNERABLE,
+            None,
+            None,
+        )
+        .await;
+        // Pre-migration rows have no high-water mark either.
+        sqlx::query(
+            "UPDATE proxy_scan_results SET components_cataloged_max = NULL \
+             WHERE checksum_sha256 = $1",
+        )
+        .bind(&digest)
+        .execute(&pool)
+        .await
+        .expect("simulate a pre-migration row");
+        let bar = || async {
+            sqlx::query_scalar::<_, Option<i32>>(
+                "SELECT GREATEST(components_cataloged_max, components_cataloged) \
+                 FROM proxy_scan_results WHERE checksum_sha256 = $1",
+            )
+            .bind(&digest)
+            .fetch_one(&pool)
+            .await
+            .expect("read the high-water mark")
+        };
+        assert_eq!(bar().await, None);
+
+        async fn rescan_with(
+            fx: &ProxyScanFixture,
+            path: &str,
+            content: &bytes::Bytes,
+            outcome: MockCveRescan,
+        ) -> (axum::http::StatusCode, serde_json::Value) {
+            let state = scanner_state_with(
+                fx,
+                vec![
+                    std::sync::Arc::new(VersionedCveScanner::new(Some("grype-test"), outcome))
+                        as std::sync::Arc<dyn crate::services::scanner_service::Scanner>,
+                ],
+                path,
+                content.clone(),
+                |_| {},
+            )
+            .await;
+            let resp = call_rescan(state, fx, path)
+                .await
+                .expect("a rescan answers with a built response");
+            let status = resp.status();
+            let body = json_body(resp).await;
+            release_rescan_slot(fx.repo_id);
+            (status, body)
+        }
+
+        // An empty catalog (`Some(0)`) and no catalog reported at all (`None`)
+        // cannot prove the rescan covered the unknown original catalog.
+        for outcome in [MockCveRescan::CatalogedNothing, MockCveRescan::Clean] {
+            let (status, body) = rescan_with(&fx, path, &content, outcome).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{body}"
+            );
+            assert_eq!(body["code"], serde_json::json!("RESCAN_SCAN_FAILED"));
+            assert_eq!(
+                stored_verdict_3396(&pool, &digest).await,
+                PROXY_STATE_VULNERABLE
+            );
+            assert_eq!(bar().await, None);
+        }
+
+        // A non-empty catalog replaces the verdict and raises the bar.
+        let (status, body) =
+            rescan_with(&fx, path, &content, MockCveRescan::Cataloged("pkg", "1.0")).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(stored_verdict_3396(&pool, &digest).await, PROXY_STATE_CLEAN);
+        assert_eq!(bar().await, Some(1));
+
+        fx.cleanup(&[digest]).await;
+    }
+
     /// #5628: a Debian or RPM Remote holds a `vulnerable` verdict graded as
     /// the package of a release (`rpm|…|rhel:9`, `debian|…|debian:12`). A
     /// rescan that cannot pin the package on that release (here the cached
