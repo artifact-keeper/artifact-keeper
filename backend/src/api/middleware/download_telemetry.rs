@@ -51,6 +51,16 @@ pub struct DownloadContext {
 }
 
 impl DownloadContext {
+    /// This context with the principal a handler authenticated itself, for a
+    /// surface outside the auth middlewares (`/v2`). `None` keeps the
+    /// extracted user.
+    pub(crate) fn attributed_to(&self, user_id: Option<Uuid>) -> Self {
+        Self {
+            user_id: user_id.or(self.user_id),
+            ..self.clone()
+        }
+    }
+
     /// Build a context from bare request parts. Pure and synchronous so the
     /// resolution rules are unit-testable without an Axum runtime.
     pub(crate) fn from_parts_inner(
