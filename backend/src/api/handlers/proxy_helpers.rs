@@ -12778,10 +12778,20 @@ pub(crate) async fn proxy_scan_and_record(
     expected: Option<&crate::services::scanner_service::ExpectedComponent>,
     mode: &ProxyScanMode,
     budget: std::time::Duration,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     scan_and_record(
-        state, repo_id, digest, synthetic, bytes, expected, mode, budget, false,
+        state,
+        repo_id,
+        digest,
+        synthetic,
+        bytes,
+        expected,
+        mode,
+        budget,
+        false,
+        severity_gate,
     )
     .await
 }
@@ -12818,6 +12828,7 @@ fn scan_file_in_flight(
     bytes: &Bytes,
     expected: Option<crate::services::scanner_service::ExpectedComponent>,
     intent: crate::api::handlers::proxy_scan_inflight::ScanIntent,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> std::result::Result<
     Option<crate::api::handlers::proxy_scan_inflight::ScanWaiter>,
     crate::api::handlers::proxy_scan_inflight::TableFull,
@@ -12956,6 +12967,7 @@ fn scan_file_in_flight(
                 expected.as_ref(),
                 &ProxyScanMode::File,
                 &synthetic.name,
+                severity_gate,
             )
             .await;
         }
@@ -12996,6 +13008,7 @@ async fn wait_for_file_scan(
     synthetic: crate::models::artifact::Artifact,
     bytes: &Bytes,
     expected: Option<&crate::services::scanner_service::ExpectedComponent>,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     use crate::api::handlers::proxy_scan_inflight::{wait_for_verdict, ScanIntent};
@@ -13011,6 +13024,7 @@ async fn wait_for_file_scan(
         bytes,
         expected.cloned(),
         ScanIntent::Wait,
+        severity_gate,
     )
     .map_err(|_| ProxyScanInconclusive::BudgetExceeded)?
     .expect("a caller that waits gets a waiter");
@@ -13084,10 +13098,20 @@ pub(crate) async fn proxy_rescan_and_record(
     expected: Option<&crate::services::scanner_service::ExpectedComponent>,
     mode: &ProxyScanMode,
     budget: std::time::Duration,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     scan_and_record(
-        state, repo_id, digest, synthetic, bytes, expected, mode, budget, true,
+        state,
+        repo_id,
+        digest,
+        synthetic,
+        bytes,
+        expected,
+        mode,
+        budget,
+        true,
+        severity_gate,
     )
     .await
 }
@@ -13199,6 +13223,7 @@ async fn scan_and_record(
     mode: &ProxyScanMode,
     budget: std::time::Duration,
     rescan: bool,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     let filename = synthetic.name.clone();
@@ -13288,8 +13313,17 @@ async fn scan_and_record(
         )
         .await
     {
-        emit_proxy_scan_vulnerable(state, repo_id, digest, &verdict, expected, mode, &filename)
-            .await;
+        emit_proxy_scan_vulnerable(
+            state,
+            repo_id,
+            digest,
+            &verdict,
+            expected,
+            mode,
+            &filename,
+            severity_gate,
+        )
+        .await;
     }
     Ok(verdict)
 }
@@ -13408,9 +13442,10 @@ fn proxy_scan_notification_action(
 /// Publish `proxy_scan.vulnerable` after a successful verdict write (#5160).
 ///
 /// Best-effort: a failed metadata read must never turn a recorded verdict into
-/// a failed pull. The repository key/format and the effective action are read
-/// from the DB so the payload describes the policy that actually applies to
-/// this repo. Repository scoping rides on `emit_for_repo_with_data`, so only
+/// a failed pull. `severity_gate` is the effective gate that decided this pull
+/// (the stricter-of-two combined policy on a virtual pull), so the reported
+/// `action` matches the serve path. The repository key/format are read from
+/// the DB. Repository scoping rides on `emit_for_repo_with_data`, so only
 /// webhooks for this repository (or global ones) receive it.
 #[allow(clippy::too_many_arguments)]
 async fn emit_proxy_scan_vulnerable(
@@ -13421,23 +13456,17 @@ async fn emit_proxy_scan_vulnerable(
     expected: Option<&crate::services::scanner_service::ExpectedComponent>,
     mode: &ProxyScanMode,
     filename: &str,
+    gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) {
     #[derive(sqlx::FromRow)]
     struct ScanContextRow {
         repository_key: String,
         repository_format: String,
-        proxy_scan_action: String,
-        block_on_policy_violation: bool,
-        severity_threshold: String,
     }
 
     let row: Option<ScanContextRow> = sqlx::query_as(
-        r#"SELECT r.key AS repository_key, r.format::text AS repository_format,
-                  COALESCE(sc.proxy_scan_action, 'fail_open') AS proxy_scan_action,
-                  COALESCE(sc.block_on_policy_violation, false) AS block_on_policy_violation,
-                  COALESCE(sc.severity_threshold, 'high') AS severity_threshold
+        r#"SELECT r.key AS repository_key, r.format::text AS repository_format
            FROM repositories r
-           LEFT JOIN scan_configs sc ON sc.repository_id = r.id
            WHERE r.id = $1"#,
     )
     .bind(repo_id)
@@ -13453,12 +13482,6 @@ async fn emit_proxy_scan_vulnerable(
         );
         return;
     };
-
-    let gate = crate::services::scan_config_service::proxy_severity_gate_for_row(
-        row.block_on_policy_violation,
-        &row.severity_threshold,
-        &row.proxy_scan_action,
-    );
     let subject = scanned_subject(expected, mode, filename);
     // The stored counts exclude info findings; `findings_count` includes
     // them, so the difference is the info count (floored against inconsistent
@@ -14266,6 +14289,7 @@ fn in_memory_proxy_file_job(
     digest: &str,
     size_bytes: i64,
     expected: Option<&crate::services::scanner_service::ExpectedComponent>,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> crate::services::scan_queue::ScanJob {
     crate::services::scan_queue::ScanJob {
         id: Uuid::new_v4(),
@@ -14281,6 +14305,7 @@ fn in_memory_proxy_file_job(
         expected_ecosystem: expected.map(|e| e.ecosystem.as_db_str().to_string()),
         expected_name: expected.map(|e| e.name.clone()),
         expected_version: expected.map(|e| e.version.clone()),
+        severity_gate: Some(severity_gate.as_db_str()),
         artifact_id: None,
         prepared: None,
         bypass_dedup: false,
@@ -14319,6 +14344,7 @@ async fn start_proxy_regrade(
     bytes: &Bytes,
     identity: &ProxyScanIdentity,
     mode: &ProxyScanMode,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) {
     use crate::services::metrics_service::record_proxy_scan_regrade;
     let expected = match identity {
@@ -14346,6 +14372,7 @@ async fn start_proxy_regrade(
             bytes.len() as i64,
             expected.as_ref(),
             crate::services::scan_queue::PRIORITY_REGRADE,
+            severity_gate,
         )
         .await
         {
@@ -14367,6 +14394,7 @@ async fn start_proxy_regrade(
                 digest,
                 bytes.len() as i64,
                 expected.as_ref(),
+                severity_gate,
             );
             let state = state.clone();
             tokio::spawn(async move {
@@ -14424,6 +14452,7 @@ async fn start_proxy_regrade(
             expected.as_ref(),
             &mode,
             budget,
+            severity_gate,
         ))
         .await;
     });
@@ -14457,11 +14486,19 @@ async fn enqueue_proxy_file_scan(
     size_bytes: i64,
     expected: Option<&crate::services::scanner_service::ExpectedComponent>,
     priority: i16,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> bool {
     let queue = crate::services::scan_queue::ScanQueue::new(state.db.clone());
     match queue
-        .enqueue_proxy_file(
-            repo_id, cache_path, digest, None, size_bytes, expected, priority,
+        .enqueue_proxy_file_with_gate(
+            repo_id,
+            cache_path,
+            digest,
+            None,
+            size_bytes,
+            expected,
+            priority,
+            Some(severity_gate.as_db_str().as_str()),
         )
         .await
     {
@@ -14680,7 +14717,15 @@ async fn decide_proxy_scan_serve(
         current_version.as_deref(),
     ) {
         start_proxy_regrade(
-            state, repo_id, digest, cache_path, &synthetic, bytes, &identity, &mode,
+            state,
+            repo_id,
+            digest,
+            cache_path,
+            &synthetic,
+            bytes,
+            &identity,
+            &mode,
+            severity_gate,
         )
         .await;
     }
@@ -14745,6 +14790,7 @@ async fn decide_proxy_scan_serve(
                             bytes.len() as i64,
                             expected,
                             crate::services::scan_queue::PRIORITY_CLIENT_WAITING,
+                            severity_gate,
                         )
                         .await
                 }
@@ -14763,11 +14809,28 @@ async fn decide_proxy_scan_serve(
                 )
                 .await
             } else if matches!(mode, ProxyScanMode::File) {
-                wait_for_file_scan(state, repo_id, digest, synthetic, bytes, expected).await
+                wait_for_file_scan(
+                    state,
+                    repo_id,
+                    digest,
+                    synthetic,
+                    bytes,
+                    expected,
+                    severity_gate,
+                )
+                .await
             } else {
                 let budget = proxy_scan_mode_budget(&mode);
                 proxy_scan_and_record(
-                    state, repo_id, digest, &synthetic, bytes, expected, &mode, budget,
+                    state,
+                    repo_id,
+                    digest,
+                    &synthetic,
+                    bytes,
+                    expected,
+                    &mode,
+                    budget,
+                    severity_gate,
                 )
                 .await
             };
@@ -14834,6 +14897,7 @@ async fn decide_proxy_scan_serve(
                         bytes.len() as i64,
                         expected.as_ref(),
                         crate::services::scan_queue::PRIORITY_BACKFILL,
+                        severity_gate,
                     )
                     .await
                 {
@@ -14852,6 +14916,7 @@ async fn decide_proxy_scan_serve(
                     bytes,
                     expected,
                     crate::api::handlers::proxy_scan_inflight::ScanIntent::Background,
+                    severity_gate,
                 );
                 return ProxyScanServeOutcome::Serve(ProxyScanServed::Pending);
             }
@@ -14866,6 +14931,7 @@ async fn decide_proxy_scan_serve(
                     expected.as_ref(),
                     &mode,
                     budget,
+                    severity_gate,
                 )
                 .await;
             });
@@ -17355,7 +17421,7 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
 
-    use crate::services::proxy_scan_service::ProxyScanRow;
+    use crate::services::proxy_scan_service::{ProxyScanRow, ProxySeverityGate};
 
     #[tokio::test]
     async fn backfill_enqueue_is_claimed_once_per_repo_and_digest() {
@@ -18366,6 +18432,7 @@ mod tests {
             None,
             &ProxyScanMode::File,
             std::time::Duration::from_millis(5),
+            ProxySeverityGate::BlockOnAny,
         )
         .await;
         assert!(matches!(result, Err(ProxyScanInconclusive::NoScanner)));
@@ -18453,6 +18520,7 @@ mod tests {
                     None,
                     &ProxyScanMode::File,
                     std::time::Duration::from_secs(30),
+                    ProxySeverityGate::BlockOnAny,
                 )
                 .await
                 .is_ok()

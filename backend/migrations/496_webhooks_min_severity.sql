@@ -35,3 +35,8 @@ CREATE TABLE IF NOT EXISTS proxy_scan_notifications (
 
 COMMENT ON TABLE proxy_scan_notifications IS
     'Last proxy_scan.vulnerable notification emitted per (digest, repository); used to dedup repo-scoped alerts (#5160)';
+
+-- Carry the effective combined virtual/member severity gate on queued
+-- proxy_file jobs so the worker reports the policy that decided the pull.
+ALTER TABLE scan_queue
+    ADD COLUMN IF NOT EXISTS severity_gate TEXT;
