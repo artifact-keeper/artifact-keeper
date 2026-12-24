@@ -484,13 +484,13 @@ pub(crate) async fn versions_of<'e>(
 }
 
 /// The server.json artifact's own hold, from the download gate.
-async fn own_hold(db: &PgPool, artifact_id: Uuid) -> Result<Option<HoldKind>, ()> {
+async fn own_hold(db: &PgPool, artifact_id: Uuid) -> Result<Option<HoldKind>, GateOutcome> {
     match crate::services::quarantine_service::enforce_download_gate(db, artifact_id).await {
         Ok(()) => Ok(None),
         Err(e) => match mcp_packages::outcome_for_gate_error(&e) {
             GateOutcome::Quarantine => Ok(Some(HoldKind::Quarantine)),
             GateOutcome::ScanPolicy => Ok(Some(HoldKind::ScanPolicy)),
-            _ => Err(()),
+            outcome => Err(outcome),
         },
     }
 }
@@ -533,10 +533,10 @@ pub(crate) async fn decide_row(
     let mut gates: Vec<BackingGate> = Vec::new();
     let own = match own_hold(ctx.db, row.artifact_id).await {
         Ok(h) => h,
-        Err(()) => {
+        Err(outcome) => {
             gates.push(BackingGate {
                 package: "server.json".into(),
-                outcome: GateOutcome::Unavailable,
+                outcome,
             });
             None
         }
@@ -1819,10 +1819,11 @@ async fn get_version_impl(
             Ok(json_ok(StatusCode::OK, &entry))
         }
         CandidateWalk::Refused(resp) => {
-            // `latest` with nothing servable is the plain unknown-name answer
-            // for a reader; a repository holder learns why the newest
-            // version is held.
-            if is_latest && audience == GateAudience::ReaderOnly {
+            // Preserve the endpoint's public refusal for latest reads too.
+            if is_latest
+                && audience == GateAudience::ReaderOnly
+                && resp.status() != StatusCode::FORBIDDEN
+            {
                 return Err(not_found());
             }
             Err(resp)

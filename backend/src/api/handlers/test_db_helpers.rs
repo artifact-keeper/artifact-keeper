@@ -796,6 +796,7 @@ pub fn with_scan_worker(state: SharedState) -> (SharedState, tokio_util::sync::D
 
 fn cfg(storage_path: &str) -> Config {
     Config {
+        download_decision: Default::default(),
         scan_worker_enabled: true,
         scan_queue_enabled: false,
         scan_worker_concurrency: None,
@@ -3866,6 +3867,21 @@ pub(crate) async fn proxy_downloads_recorded(pool: &PgPool, repo_id: Uuid, path:
         .get(path)
         .copied()
         .unwrap_or(0)
+}
+
+/// Poll [`proxy_downloads_recorded`] until it reaches `expected`, for records
+/// written by a spawned task after the response is decided.
+pub(crate) async fn proxy_downloads_recorded_eventually(
+    pool: &PgPool,
+    repo_id: Uuid,
+    path: &str,
+    expected: i64,
+) -> i64 {
+    poll_until(
+        || proxy_downloads_recorded(pool, repo_id, path),
+        |n| *n >= expected,
+    )
+    .await
 }
 
 /// Attach a new public Remote repository of `format`, proxying `upstream`, to

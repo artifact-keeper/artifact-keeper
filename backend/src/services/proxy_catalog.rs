@@ -23,6 +23,18 @@ use uuid::Uuid;
 use crate::error::{AppError, Result};
 use crate::models::repository::RepositoryFormat;
 
+/// Ceiling shared by inline and post-decision download recording.
+pub(crate) const MAX_CONCURRENT_PROXY_DOWNLOAD_RECORDS: usize = 8;
+
+/// Bound inline statistics writes without parking a download behind telemetry.
+pub(crate) fn download_record_permit() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    use std::sync::{Arc, LazyLock};
+    use tokio::sync::Semaphore;
+    static LIMITER: LazyLock<Arc<Semaphore>> =
+        LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_DOWNLOAD_RECORDS)));
+    Arc::clone(&LIMITER).try_acquire_owned().ok()
+}
+
 /// One catalog row's browsable fields (visibility seam for #2270 / PF-002).
 #[derive(Debug, Clone)]
 pub struct ProxyCacheEntry {

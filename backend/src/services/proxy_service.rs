@@ -2843,6 +2843,39 @@ fn repo_key_from_cache_key<'k>(scope: &ProxyCacheScope, cache_key: &'k str) -> &
         .unwrap_or("unknown")
 }
 
+/// Preserve a caller-pinned SHA-256 when deciding a potential upstream fill.
+fn note_external_proxy_fill(
+    repo: &Repository,
+    path: &str,
+    expected: Option<&ExpectedCommitDigest>,
+) {
+    let pinned = match expected {
+        Some(ExpectedCommitDigest::Resolved(CacheCommitDigest::Sha256Hex(digest))) => {
+            Some(digest.as_str())
+        }
+        _ => None,
+    };
+    crate::services::download_decision_service::note_proxy_fill(&repo.key, path, pinned);
+}
+
+/// Record the logical object behind a physical cache key for the response gate.
+fn note_external_cache_download(scope: &ProxyCacheScope, cache_key: &str, sha256: &str) {
+    if !crate::services::download_decision_service::enabled() {
+        return;
+    }
+    if let Some((repository, path)) = cache_key
+        .strip_prefix(scope.root())
+        .and_then(|key| key.strip_suffix("/__content__"))
+        .and_then(|key| key.split_once('/'))
+    {
+        crate::services::download_decision_service::note_proxy_download_with_checksum(
+            repository,
+            path,
+            Some(sha256),
+        );
+    }
+}
+
 /// A cached body measured and opened alongside its sidecar read (#4331).
 struct PrefetchedBody {
     size: Result<u64>,
@@ -3845,6 +3878,7 @@ impl CacheStore {
                 } else {
                     None
                 };
+                note_external_cache_download(&self.scope, cache_key, &metadata.checksum_sha256);
                 Ok(Some(CachedBody {
                     content,
                     content_type: metadata.content_type,
@@ -7767,7 +7801,14 @@ impl ProxyService {
         self.cache_store
             .fresh_metadata(&keys, mutability)
             .await
-            .map(|metadata| FreshCacheEntry { metadata })
+            .map(|metadata| {
+                crate::services::download_decision_service::note_proxy_download_with_checksum(
+                    repo_key,
+                    path,
+                    Some(&metadata.checksum_sha256),
+                );
+                FreshCacheEntry { metadata }
+            })
     }
 
     /// Gate a presigned-redirect fast path on the Remote's origin policy
@@ -7872,6 +7913,13 @@ impl ProxyService {
         );
         if gate == CacheScanGate::Block && record_block {
             self.note_fast_path_block(policy.repository_id, cache_path, &digest);
+        }
+        if gate == CacheScanGate::Serve {
+            crate::services::download_decision_service::note_proxy_download_with_checksum(
+                repo_key,
+                cache_path,
+                Some(&entry.metadata.checksum_sha256),
+            );
         }
         Ok(gate)
     }
@@ -8355,6 +8403,35 @@ impl ProxyService {
         check: Option<&CachedBodyCheck>,
         deferred: Option<&DeferredCommitSlot>,
     ) -> Result<CachedBody> {
+        // Boxed: this wrapper's extra frame would otherwise push the deepest
+        // callers' futures past the layout query depth.
+        let result = Box::pin(self.fetch_buffered_with_cache_path_inner(
+            repo,
+            fetch_path,
+            cache_path,
+            accept,
+            accept_encoding,
+            max,
+            check,
+            deferred,
+        ))
+        .await?;
+        crate::services::download_decision_service::note_proxy_download(&repo.key, cache_path);
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_buffered_with_cache_path_inner(
+        &self,
+        repo: &Repository,
+        fetch_path: &str,
+        cache_path: &str,
+        accept: Option<&str>,
+        accept_encoding: Option<&str>,
+        max: usize,
+        check: Option<&CachedBodyCheck>,
+        deferred: Option<&DeferredCommitSlot>,
+    ) -> Result<CachedBody> {
         // Type check only (keeps the non-remote error ahead of any other
         // work); the URL itself is built by `gated_upstream_url`.
         Self::remote_target(repo)?;
@@ -8430,6 +8507,8 @@ impl ProxyService {
             }
             CacheReadOutcome::Miss => { /* fall through to single-flight upstream fetch */ }
         }
+
+        crate::services::download_decision_service::note_proxy_fill(&repo.key, cache_path, None);
 
         // #840: a miss on a path the upstream filter refuses ends here, before
         // the single-flight lease, without contacting upstream.
@@ -9106,6 +9185,7 @@ impl ProxyService {
                 ));
             }
 
+            note_external_proxy_fill(repo, cache_path, expected_checksum.as_ref());
             Ok(head_only_result(headers))
         })
     }
@@ -9249,6 +9329,27 @@ impl ProxyService {
         expected_checksum: Option<ExpectedCommitDigest>,
         mode: StreamingFillMode,
     ) -> Result<StreamingFetchResult> {
+        // Boxed for the same layout-depth reason as `fetch_buffered_with_cache_path`.
+        let result = Box::pin(self.streaming_gated_fetch_inner(
+            repo,
+            fetch_path,
+            cache_path,
+            expected_checksum,
+            mode,
+        ))
+        .await?;
+        crate::services::download_decision_service::note_proxy_download(&repo.key, cache_path);
+        Ok(result)
+    }
+
+    async fn streaming_gated_fetch_inner(
+        &self,
+        repo: &Repository,
+        fetch_path: &str,
+        cache_path: &str,
+        expected_checksum: Option<ExpectedCommitDigest>,
+        mode: StreamingFillMode,
+    ) -> Result<StreamingFetchResult> {
         // #4506: the Remote's origin policy, before any cache read or upstream contact.
         self.ensure_origin_policy_allows(repo).await?;
         // #1631 layer 2 (#1694): single-flight the cold-cache streaming path so
@@ -9377,6 +9478,8 @@ impl ProxyService {
         {
             return Ok(Some(result));
         }
+
+        note_external_proxy_fill(repo, cache_path, expected_checksum.as_ref());
 
         // Cache miss: elect a single streaming leader. The leader opens
         // upstream once and tees to client + cache; followers subscribe to its
@@ -9826,22 +9929,29 @@ impl ProxyService {
             None => self.storage.get_stream(cache_key).await,
         };
         match stream {
-            Ok(body) => Ok(Some(StreamingFetchResult {
-                // #4323: hashed while it streams, against the sidecar's digest.
-                body: self.verify_cached_body(cache_key, metadata_key, metadata, body),
-                content_type: metadata.content_type.clone(),
-                content_length: Some(metadata.size_bytes as u64),
-                // Proxy-cache stream: not our artifact row (#1278), unrecorded.
-                artifact_id: None,
-                etag: metadata.upstream_etag.clone(),
-                last_modified: metadata.last_modified.clone(),
-                // Replay the coding the bytes were stored under, or a hit serves
-                // compressed data labelled as identity.
-                content_encoding: metadata.content_encoding.clone(),
-                commit_sha: metadata.upstream_commit_sha.clone(),
-                // Fresh by default; the stale-if-error caller sets this (#4581).
-                stale_since: None,
-            })),
+            Ok(body) => {
+                note_external_cache_download(
+                    &self.cache_scope,
+                    cache_key,
+                    &metadata.checksum_sha256,
+                );
+                Ok(Some(StreamingFetchResult {
+                    // #4323: hashed while it streams, against the sidecar's digest.
+                    body: self.verify_cached_body(cache_key, metadata_key, metadata, body),
+                    content_type: metadata.content_type.clone(),
+                    content_length: Some(metadata.size_bytes as u64),
+                    // Proxy-cache stream: not our artifact row (#1278), unrecorded.
+                    artifact_id: None,
+                    etag: metadata.upstream_etag.clone(),
+                    last_modified: metadata.last_modified.clone(),
+                    // Replay the coding the bytes were stored under, or a hit serves
+                    // compressed data labelled as identity.
+                    content_encoding: metadata.content_encoding.clone(),
+                    commit_sha: metadata.upstream_commit_sha.clone(),
+                    // Fresh by default; the stale-if-error caller sets this (#4581).
+                    stale_since: None,
+                }))
+            }
             Err(AppError::NotFound(_)) => {
                 tracing::debug!(
                     cache_key = %cache_key,
@@ -10488,6 +10598,8 @@ impl ProxyService {
             return Ok(result);
         }
 
+        note_external_proxy_fill(repo, cache_path, expected_checksum.as_ref());
+
         let handle = self
             .open_streaming_leader(
                 repo,
@@ -10876,6 +10988,7 @@ impl ProxyService {
                     Ok(content) => {
                         let actual_checksum = StorageService::calculate_hash(&content);
                         if actual_checksum == meta.checksum_sha256 {
+                            crate::services::download_decision_service::note_proxy_download_with_checksum(&repo.key, path, Some(&meta.checksum_sha256));
                             return Ok((content, meta.content_type.clone(), false));
                         }
                     }
@@ -10936,6 +11049,7 @@ impl ProxyService {
                         if !epoch_exists {
                             self.write_release_epoch(&repo.key, distribution, now).await;
                         }
+                        crate::services::download_decision_service::note_proxy_download_with_checksum(&repo.key, path, metadata.as_ref().map(|m| m.checksum_sha256.as_str()));
                         let ct = metadata.and_then(|m| m.content_type);
                         return Ok((content, ct, false));
                     }
@@ -10961,6 +11075,7 @@ impl ProxyService {
                             redact_url_for_diagnostics(&full_url),
                             upstream_err
                         );
+                        crate::services::download_decision_service::note_proxy_download_with_checksum(&repo.key, path, Some(&meta.checksum_sha256));
                         let ct = meta.content_type.clone();
                         return Ok((content, ct, false));
                     }
@@ -11021,6 +11136,11 @@ impl ProxyService {
             self.write_release_epoch(&repo.key, distribution, now).await;
         }
 
+        crate::services::download_decision_service::note_proxy_download_with_checksum(
+            &repo.key,
+            path,
+            Some(&new_sha),
+        );
         Ok((resp.content, resp.content_type, changed))
     }
 
@@ -11359,7 +11479,14 @@ impl ProxyService {
             return Ok(None);
         }
         match self.storage.get_stream(&keys.content).await {
-            Ok(stream) => Ok(Some((stream, meta.size_bytes))),
+            Ok(stream) => {
+                crate::services::download_decision_service::note_proxy_download_with_checksum(
+                    repo_key,
+                    cache_path,
+                    Some(&meta.checksum_sha256),
+                );
+                Ok(Some((stream, meta.size_bytes)))
+            }
             Err(AppError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }

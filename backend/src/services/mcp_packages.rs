@@ -1438,7 +1438,12 @@ pub fn outcome_for_gate_error(e: &crate::error::AppError) -> GateOutcome {
     use crate::error::AppError;
     match e {
         AppError::Conflict(_) => GateOutcome::Quarantine,
-        AppError::Authorization(_) => GateOutcome::ScanPolicy,
+        AppError::Authorization(message) => {
+            match message.strip_prefix(crate::services::download_decision_service::REFUSAL_PREFIX) {
+                Some(reason) => GateOutcome::ExternalDecision(reason.into()),
+                None => GateOutcome::ScanPolicy,
+            }
+        }
         _ => GateOutcome::Unavailable,
     }
 }
@@ -2961,6 +2966,12 @@ mod tests {
         assert_eq!(
             outcome_for_gate_error(&AppError::Database("d".into())),
             GateOutcome::Unavailable
+        );
+        assert_eq!(
+            outcome_for_gate_error(&AppError::Authorization(
+                "Artifact download blocked by external decision: request an exception".into()
+            )),
+            GateOutcome::ExternalDecision("request an exception".into())
         );
         assert!(name_predicate("pypi").contains("regexp_replace"));
         assert!(name_predicate("nuget").contains("lower(a.name)"));

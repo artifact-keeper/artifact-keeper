@@ -1744,6 +1744,14 @@ async fn download_bundle(
     .await
     {
         fmt::ServeDecision::Serve => {}
+        fmt::ServeDecision::Refuse {
+            status: 403, body, ..
+        } => {
+            return Err(super::mcp::refusal_bytes(
+                403,
+                serde_json::to_vec(&body).unwrap_or_default(),
+            ));
+        }
         fmt::ServeDecision::Refuse { status: 503, .. } => {
             return Err(problem(
                 503,
@@ -1771,6 +1779,14 @@ async fn download_bundle(
         Ok(()) => {}
         Err(e) => {
             return Err(match mcp_packages::outcome_for_gate_error(&e) {
+                fmt::GateOutcome::ExternalDecision(reason) => {
+                    let fmt::ServeDecision::Refuse { body, .. } =
+                        fmt::external_decision_refusal(&reason)
+                    else {
+                        unreachable!()
+                    };
+                    super::mcp::refusal_bytes(403, serde_json::to_vec(&body).unwrap_or_default())
+                }
                 fmt::GateOutcome::Unavailable => problem(
                     503,
                     "mcp_gate_unavailable",
@@ -2953,6 +2969,70 @@ mod tests {
             (StatusCode::CONFLICT, Some("mcp_version_resolving")),
             "{b}"
         );
+        env.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn external_denial_of_owner_or_bundle_returns_forbidden_with_reason() {
+        let Some(mut env) = Env::new().await else {
+            return;
+        };
+        let up = "/servers/org.example/echo/versions/1.0.0/bundles/echo.mcpb";
+        let req = Request::builder()
+            .method("PUT")
+            .uri(env.url(up))
+            .body(Body::from(SIGNED))
+            .unwrap();
+        assert_eq!(tdh::send(env.member(), req).await.0, StatusCode::CREATED);
+        let d = doc("org.example/echo", "1.0.0", serde_json::json!([]));
+        let (status, body) = env.json(env.member(), "POST", "/publish", Some(&d)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (virtual_id, virtual_key) = env.repo("virtual", "mcp").await;
+        tdh::link_virtual_member(&env.fx.pool, virtual_id, env.fx.repo_id, 0).await;
+        tdh::publish_repo(&env.fx.pool, env.fx.repo_id).await;
+        tdh::publish_repo(&env.fx.pool, virtual_id).await;
+        let mut uris = vec![env.url(up)];
+        for key in [&env.fx.repo_key, &virtual_key] {
+            for version in ["1.0.0", "latest"] {
+                uris.push(format!(
+                    "/{key}/v0.1/servers/org.example/echo/versions/{version}"
+                ));
+            }
+        }
+        let endpoint = wiremock::MockServer::start().await;
+        crate::services::download_decision_service::initialize(
+            &crate::config::DownloadDecisionConfig {
+                url: Some(url::Url::parse(&endpoint.uri()).unwrap()),
+                cache_ttl_seconds: 0,
+                ..crate::config::DownloadDecisionConfig::default()
+            },
+        )
+        .unwrap();
+        for deny_owner in [true, false] {
+            endpoint.reset().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(move |request: &wiremock::Request| {
+                    let payload: serde_json::Value = request.body_json().unwrap();
+                    let owner = payload["path"].as_str().unwrap().ends_with("server.json");
+                    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "decision": if owner == deny_owner { "deny" } else { "allow" }, "reason": "request an exception"
+                    }))
+                }).mount(&endpoint).await;
+            for uri in &uris {
+                let (status, body) = tdh::send(env.anon(), tdh::get(uri.clone())).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{uri}: {}",
+                    String::from_utf8_lossy(&body)
+                );
+                let text = String::from_utf8_lossy(&body);
+                assert!(
+                    text.contains("request an exception") && !text.contains("scan_policy"),
+                    "deny_owner={deny_owner} {uri}: {text}"
+                );
+            }
+        }
         env.teardown().await;
     }
 
