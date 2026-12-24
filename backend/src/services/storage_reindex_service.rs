@@ -343,11 +343,26 @@ impl StorageReindexService {
         }
         let digests = hasher.finalize();
 
-        let mut tx = self
-            .db
-            .begin()
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        // #6969 RX2: GC may delete the object after we read it but before the
+        // row commits. Hold the upload commit guard across the insert so GC's
+        // re-check sees the new row and keeps the object.
+        let repo = sqlx::query_as::<_, crate::models::repository::Repository>(
+            "SELECT * FROM repositories WHERE id = $1",
+        )
+        .bind(repo_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .ok_or_else(|| AppError::NotFound(format!("Repository {repo_id} not found")))?;
+        let location = repo.storage_location();
+        let mut tx = match crate::services::artifact_service::begin_guarded_cas_commit(
+            &self.db, storage, &location, key,
+        )
+        .await?
+        {
+            crate::services::artifact_service::GuardedCasCommit::Ready(tx) => tx,
+            crate::services::artifact_service::GuardedCasCommit::Missing => return Ok(false),
+        };
         let id: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, checksum_sha1, checksum_md5, content_type, storage_key, \
@@ -370,6 +385,9 @@ impl StorageReindexService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
         let Some(id) = id else {
+            tx.rollback()
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
             return Ok(false);
         };
         let mut metadata = serde_json::json!({
