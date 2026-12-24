@@ -880,7 +880,12 @@ impl TrivyFsScanner {
                 .map(|(report, stderr)| (report, stderr, None)),
             TrivyFsBackend::Adapter(client) => self
                 .engine
-                .scan_dir_via_adapter(client, &workspace, fs_upload_cap_bytes())
+                .scan_dir_via_adapter(
+                    client,
+                    &workspace,
+                    Path::new(&self.scan_workspace),
+                    fs_upload_cap_bytes(),
+                )
                 .await
                 .map(|scan| (scan.report, scan.stderr, scan.vuln_db)),
         };
