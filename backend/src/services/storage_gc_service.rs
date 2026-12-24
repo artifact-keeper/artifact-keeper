@@ -2261,10 +2261,11 @@ impl StorageGcService {
         }
     }
 
-    /// Export the GC journal backlog (#2524): `ak_storage_gc_journal_rows` (the
+    /// Export the GC journal backlogs (#2524, #7434): `ak_storage_gc_journal_rows` (the
     /// `oci_gc_candidates` rows waiting for a sweep, including deletes that
     /// failed and are waiting to be retried) and
-    /// `ak_storage_gc_journal_oldest_age_seconds`. Best-effort.
+    /// `ak_storage_gc_journal_oldest_age_seconds`, plus the eligible upload cleanup
+    /// count and age. Both measurements are independent and best-effort.
     async fn publish_journal_backlog(&self) {
         let row = sqlx::query(
             "SELECT COUNT(*)::BIGINT AS rows, \
@@ -2279,6 +2280,51 @@ impl StorageGcService {
             let oldest: f64 = row.try_get("oldest").unwrap_or(0.0);
             metrics::gauge!("ak_storage_gc_journal_rows").set(rows as f64);
             metrics::gauge!("ak_storage_gc_journal_oldest_age_seconds").set(oldest.max(0.0));
+        }
+
+        // Count both families in one snapshot, including work leased by another
+        // worker. Split the pending session guard into two anti-joins so each
+        // lookup can use its own index even with many open sessions.
+        let sql = format!(
+            r#"
+            SELECT COUNT(*),
+                   COALESCE(EXTRACT(EPOCH FROM NOW() - MIN(c.created_at)), 0)::DOUBLE PRECISION
+            FROM (
+                SELECT c.repository_id, c.storage_key, c.created_at
+                FROM oci_upload_cleanup_keys c
+                WHERE {completed}
+                UNION ALL
+                SELECT c.repository_id, c.storage_key, c.created_at
+                FROM oci_upload_cleanup_keys c
+                WHERE {pending}
+                  AND NOT EXISTS (
+                      SELECT 1 FROM oci_upload_sessions s WHERE s.id = c.upload_session_id
+                  )
+            ) c
+            JOIN repositories r ON r.id = c.repository_id
+            WHERE NOT EXISTS (
+                SELECT 1 FROM oci_upload_sessions s WHERE s.storage_temp_key = c.storage_key
+            )
+              AND NOT EXISTS (
+                SELECT 1 FROM oci_upload_parts p WHERE p.storage_key = c.storage_key
+            )
+              AND NOT EXISTS (
+                SELECT 1 FROM oci_blobs b WHERE b.storage_key = c.storage_key
+            )
+            "#,
+            completed = OciCleanupKeyFamily::Unreferenced.age_predicate_sql(),
+            pending = OciCleanupKeyFamily::Pending.age_predicate_sql(),
+        );
+        match sqlx::query_as::<_, (i64, f64)>(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&self.db)
+            .await
+        {
+            Ok((rows, oldest)) => {
+                metrics::gauge!("ak_storage_gc_upload_cleanup_rows").set(rows as f64);
+                metrics::gauge!("ak_storage_gc_upload_cleanup_oldest_age_seconds")
+                    .set(oldest.max(0.0));
+            }
+            Err(error) => tracing::warn!(%error, "Failed to measure OCI upload cleanup backlog"),
         }
     }
 
@@ -3435,6 +3481,8 @@ impl StorageGcService {
             match storage.delete(&cleanup_key.storage_key).await {
                 Ok(()) | Err(AppError::NotFound(_)) => {}
                 Err(e) => {
+                    metrics::counter!("ak_storage_gc_delete_failures_total", "sweep" => "upload_cleanup_keys")
+                        .increment(1);
                     let msg = format_gc_error(
                         "delete OCI upload cleanup-key storage",
                         &cleanup_key.storage_key,
@@ -3882,6 +3930,8 @@ impl StorageGcService {
             match storage.delete(&cleanup_key.storage_key).await {
                 Ok(()) | Err(AppError::NotFound(_)) => {}
                 Err(e) => {
+                    metrics::counter!("ak_storage_gc_delete_failures_total", "sweep" => "upload_cleanup_keys")
+                        .increment(1);
                     let msg = format_gc_error(
                         "delete pending OCI upload cleanup-key storage",
                         &cleanup_key.storage_key,
@@ -13853,7 +13903,11 @@ mod tests {
             if fail {
                 return Err(AppError::Storage("injected delete failure".into()));
             }
-            self.objects.lock().unwrap().remove(key);
+            self.objects
+                .lock()
+                .unwrap()
+                .remove(key)
+                .ok_or_else(|| AppError::NotFound(key.to_string()))?;
             self.deleted.lock().unwrap().push(key.to_string());
             Ok(())
         }
@@ -13891,7 +13945,7 @@ mod tests {
                 .max_connections(4)
                 .connect_with(options)
                 .await
-                .ok()?;
+                .expect("connect GC probe to the fixture database");
             sqlx::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
                 .bind(&backend)
                 .bind(fx.repo_id)
@@ -13962,6 +14016,281 @@ mod tests {
         }
     }
 
+    fn gc_sample(body: &str, name: &str) -> f64 {
+        body.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("missing {name} in {body}"))
+            .parse()
+            .unwrap()
+    }
+
+    const UPLOAD_ROWS: &str = "ak_storage_gc_upload_cleanup_rows";
+    const UPLOAD_AGE: &str = "ak_storage_gc_upload_cleanup_oldest_age_seconds";
+    const UPLOAD_FAILURES: &str =
+        r#"ak_storage_gc_delete_failures_total{sweep="upload_cleanup_keys"}"#;
+
+    #[tokio::test]
+    async fn upload_cleanup_backlog_counts_due_rows_across_batches_7434() {
+        let _guard = storage_gc_test_guard().await;
+        let _blob_guard = crate::api::handlers::test_db_helpers::blob_gc_serial_lock().await;
+        let Some(rig) = ProbeRig::setup("docker").await else {
+            return;
+        };
+        let recorder = crate::services::metrics_service::prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let gc = rig.service();
+        let repo = rig.fx.repo_id;
+        let pool = &rig.fx.pool;
+        let session = Uuid::new_v4();
+        let prefix = format!("oci-uploads/{session}/");
+
+        // A session remains protective until removed, even after its own TTL.
+        sqlx::query(
+            "INSERT INTO oci_upload_sessions
+                (id, repository_id, user_id, storage_temp_key, updated_at)
+             VALUES ($1, $2, $3, $4, NOW() - INTERVAL '3 days')",
+        )
+        .bind(session)
+        .bind(repo)
+        .bind(rig.fx.user_id)
+        .bind(format!("{prefix}temp"))
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO oci_upload_parts
+                (upload_session_id, part_index, storage_key, size_bytes, digest_sha256)
+             VALUES ($1, 0, $2, 1, 'test')",
+        )
+        .bind(session)
+        .bind(format!("{prefix}part"))
+        .execute(pool)
+        .await
+        .unwrap();
+        insert_old_blob(
+            pool,
+            repo,
+            &format!("sha256:{:0>64}", session.simple()),
+            &format!("{prefix}blob"),
+            1,
+        )
+        .await;
+
+        sqlx::query(r#"
+            INSERT INTO oci_upload_cleanup_keys
+                (repository_id, storage_key, upload_session_id, created_at, storage_write_completed_at)
+            SELECT $1, $2 || suffix, owner_id, NOW() - age, NOW() - completed
+            FROM (VALUES
+                ('temp', NULL::uuid, INTERVAL '6 days', NULL::interval),
+                ('part', NULL, INTERVAL '6 days', NULL),
+                ('blob', NULL, INTERVAL '6 days', NULL),
+                ('session', $3, INTERVAL '6 days', NULL),
+                ('young', NULL, INTERVAL '23 hours', NULL),
+                ('recent-write', NULL, INTERVAL '6 days', INTERVAL '23 hours'),
+                ('done', $3, INTERVAL '4 days', INTERVAL '25 hours')
+            ) AS keys(suffix, owner_id, age, completed)
+        "#)
+        .bind(repo)
+        .bind(&prefix)
+        .bind(session)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // Only the completed write linked by session ID alone is eligible.
+        for completed in [false, true] {
+            sqlx::query(
+                "UPDATE oci_upload_cleanup_keys SET storage_write_completed_at =
+                     CASE WHEN $3 THEN NOW() - INTERVAL '5 days' END
+                 WHERE repository_id = $1 AND storage_key = ANY($2)",
+            )
+            .bind(repo)
+            .bind(
+                ["temp", "part", "blob"]
+                    .map(|k| format!("{prefix}{k}"))
+                    .to_vec(),
+            )
+            .bind(completed)
+            .execute(pool)
+            .await
+            .unwrap();
+            gc.publish_journal_backlog().await;
+            let body = handle.render();
+            assert_eq!(gc_sample(&body, UPLOAD_ROWS), 1.0, "completed={completed}");
+            assert!((345_600.0..345_660.0).contains(&gc_sample(&body, UPLOAD_AGE)));
+        }
+
+        sqlx::query(
+            "INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key, created_at)
+             SELECT $1, $2 || i, NOW() - INTERVAL '2 days' FROM generate_series(1, 1001) i",
+        )
+        .bind(repo)
+        .bind(&prefix)
+        .execute(pool)
+        .await
+        .unwrap();
+        let claimed = gc
+            .claim_unreferenced_oci_upload_cleanup_keys(Some(repo))
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        gc.run_gc_for_repository(Uuid::new_v4(), true)
+            .await
+            .unwrap();
+        let body = handle.render();
+        assert_eq!(gc_sample(&body, UPLOAD_ROWS), 1002.0);
+        let journal_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM oci_gc_candidates")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            gc_sample(&body, "ak_storage_gc_journal_rows"),
+            journal_rows as f64
+        );
+        assert!(gc_sample(&body, "ak_storage_gc_journal_oldest_age_seconds") >= 0.0);
+        let age = gc_sample(&body, UPLOAD_AGE);
+        assert!((345_600.0..345_660.0).contains(&age));
+        assert!(!body.contains(UPLOAD_FAILURES));
+
+        // Leave the active claim in place and drain one full pending batch.
+        let mut result = empty_gc_result(false);
+        gc.reap_pending_oci_upload_cleanup_keys(Some(repo), false, &mut result)
+            .await
+            .unwrap();
+        assert!(result.errors.is_empty());
+        gc.publish_journal_backlog().await;
+        let remaining = handle.render();
+        assert_eq!(gc_sample(&remaining, UPLOAD_ROWS), 2.0);
+        let age = gc_sample(&remaining, UPLOAD_AGE);
+        assert!((345_600.0..345_660.0).contains(&age));
+        assert!(!remaining.contains(UPLOAD_FAILURES));
+
+        // A failed refresh must preserve both values.
+        rig.gc_pool.close().await;
+        gc.publish_journal_backlog().await;
+        let stale = handle.render();
+        assert_eq!(gc_sample(&stale, UPLOAD_ROWS), 2.0);
+        assert_eq!(gc_sample(&stale, UPLOAD_AGE), age);
+        rig.teardown().await;
+    }
+
+    async fn scrape_gc_metrics(state: crate::api::SharedState) -> String {
+        use axum::{
+            body::{to_bytes, Body},
+            http::Request,
+            routing::get,
+            Router,
+        };
+        use tower::ServiceExt;
+        let response = Router::new()
+            .route("/metrics", get(crate::api::handlers::health::metrics))
+            .with_state(state)
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        String::from_utf8(
+            to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn upload_cleanup_retry_metrics_7434() {
+        use std::sync::atomic::Ordering;
+        let _guard = storage_gc_test_guard().await;
+        let _blob_guard = crate::api::handlers::test_db_helpers::blob_gc_serial_lock().await;
+        let Some(rig) = ProbeRig::setup("docker").await else {
+            return;
+        };
+        let recorder = crate::services::metrics_service::prometheus_builder().build_recorder();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        let mut state = rig.fx.state.clone();
+        Arc::make_mut(&mut state).set_metrics_handle(recorder.handle());
+        let gc = rig.service();
+        let repo = rig.fx.repo_id;
+        let digest = format!("sha256:{:0>64}", Uuid::new_v4().simple());
+        let key = format!("oci-blobs/{digest}");
+        rig.storage
+            .put(&key, Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        insert_old_blob(&rig.fx.pool, repo, &digest, &key, 1).await;
+        sqlx::query(
+            "UPDATE oci_blobs SET pending_delete_at = NOW() - INTERVAL '2 hours'
+             WHERE storage_key = $1",
+        )
+        .bind(&key)
+        .execute(&rig.fx.pool)
+        .await
+        .unwrap();
+        rig.storage.fail_deletes.store(3, Ordering::SeqCst);
+        gc.run_blob_gc_sweep(false, 3600).await.unwrap();
+        gc.publish_journal_backlog().await;
+        let initial = scrape_gc_metrics(state.clone()).await;
+        let blobs = r#"ak_storage_gc_delete_failures_total{sweep="blobs"}"#;
+        assert_eq!(gc_sample(&initial, blobs), 1.0);
+        assert_eq!(gc_sample(&initial, UPLOAD_ROWS), 0.0);
+        assert_eq!(gc_sample(&initial, UPLOAD_AGE), 0.0);
+
+        sqlx::query("UPDATE oci_upload_cleanup_keys SET created_at = NOW() - INTERVAL '2 days',
+                     storage_write_completed_at = NOW() - INTERVAL '25 hours' WHERE storage_key = $1")
+            .bind(&key).execute(&rig.fx.pool).await.unwrap();
+        gc.run_gc_for_repository(repo, true).await.unwrap();
+        assert!(!recorder.handle().render().contains(UPLOAD_FAILURES));
+        for n in 1..=2 {
+            gc.run_gc_for_repository(repo, false).await.unwrap();
+            let body = scrape_gc_metrics(state.clone()).await;
+            assert_eq!(gc_sample(&body, blobs), 1.0);
+            assert_eq!(gc_sample(&body, UPLOAD_FAILURES), n as f64);
+            assert_eq!(gc_sample(&body, UPLOAD_ROWS), 1.0);
+            assert!((172_800.0..172_860.0).contains(&gc_sample(&body, UPLOAD_AGE)));
+        }
+        gc.run_gc_for_repository(repo, false).await.unwrap();
+        assert!(!rig.storage.holds(&key));
+        let recovered = scrape_gc_metrics(state.clone()).await;
+        assert_eq!(gc_sample(&recovered, UPLOAD_FAILURES), 2.0);
+        assert_eq!(gc_sample(&recovered, UPLOAD_ROWS), 0.0);
+        assert_eq!(gc_sample(&recovered, UPLOAD_AGE), 0.0);
+
+        // A released claim can be retried by the second worker. Count actual
+        // failed calls, regardless of which worker wins the race.
+        sqlx::query(
+            "INSERT INTO oci_upload_cleanup_keys (repository_id, storage_key, created_at)
+             VALUES ($1, $2, NOW() - INTERVAL '2 days')",
+        )
+        .bind(repo)
+        .bind(format!("oci-uploads/{repo}"))
+        .execute(&rig.fx.pool)
+        .await
+        .unwrap();
+        rig.storage.fail_deletes.store(2, Ordering::SeqCst);
+        let other = rig.service();
+        let (a, b) = tokio::join!(
+            gc.run_gc_for_repository(repo, false),
+            other.run_gc_for_repository(repo, false)
+        );
+        let attempts = 2 - rig.storage.fail_deletes.swap(0, Ordering::SeqCst);
+        assert!(attempts > 0);
+        assert_eq!(a.unwrap().errors.len() + b.unwrap().errors.len(), attempts);
+        let failures = (2 + attempts) as f64;
+        assert_eq!(
+            gc_sample(&recorder.handle().render(), UPLOAD_FAILURES),
+            failures
+        );
+        // Missing object: the probe returns NotFound and the row drains.
+        gc.run_gc_for_repository(repo, false).await.unwrap();
+        let body = scrape_gc_metrics(state).await;
+        assert_eq!(gc_sample(&body, UPLOAD_FAILURES), failures);
+        assert_eq!(gc_sample(&body, UPLOAD_ROWS), 0.0);
+        assert_eq!(gc_sample(&body, UPLOAD_AGE), 0.0);
+        rig.teardown().await;
+    }
+
     /// #2524: the orphan-key sweep must not hold a transaction (and the row
     /// locks in it) across the object-store delete.
     ///
@@ -13976,8 +14305,12 @@ mod tests {
         };
         let keys = rig.seed_orphans(2).await;
 
+        // The probe observes every connection in this GC pool. Serialize
+        // deletes so the other key's reference check cannot be mistaken
+        // for a transaction held across this key's storage call.
         let result = rig
             .service()
+            .with_delete_concurrency(1)
             .run_gc_for_repository(rig.fx.repo_id, false)
             .await
             .expect("gc");
