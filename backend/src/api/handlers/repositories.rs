@@ -1432,6 +1432,15 @@ pub struct CreateRepositoryRequest {
     /// this Remote. Stored in `repository_config` under
     /// `composer_upstream_search`. Refused (400) on any other repository.
     pub composer_upstream_search: Option<bool>,
+    /// PyPI Virtual repositories only (#6748): list the files of every
+    /// Remote member on `/simple/<project>/`, one entry per filename with the
+    /// higher-priority member winning, instead of only the first Remote member
+    /// that has the project. Off by default, since a name one Remote serves can
+    /// then also resolve to a higher version on another: narrow a Remote that
+    /// only supplements another one with its upstream filter. A locally owned
+    /// name stays isolated as before. Stored in `repository_config` under
+    /// `pypi_union_remotes`. Refused (400) on any other repository.
+    pub pypi_union_remotes: Option<bool>,
     /// Generic Remote repositories only (#6563): the query parameter names
     /// forwarded to the upstream on a download, e.g. `["mode", "include"]` so
     /// `dl/?mode=json` reaches `https://go.dev/dl/?mode=json`. Each forwarded
@@ -1734,6 +1743,15 @@ pub struct UpdateRepositoryRequest {
     /// this Remote. Stored in `repository_config` under
     /// `composer_upstream_search`. Refused (400) on any other repository.
     pub composer_upstream_search: Option<bool>,
+    /// PyPI Virtual repositories only (#6748): list the files of every
+    /// Remote member on `/simple/<project>/`, one entry per filename with the
+    /// higher-priority member winning, instead of only the first Remote member
+    /// that has the project. Off by default, since a name one Remote serves can
+    /// then also resolve to a higher version on another: narrow a Remote that
+    /// only supplements another one with its upstream filter. A locally owned
+    /// name stays isolated as before. Stored in `repository_config` under
+    /// `pypi_union_remotes`. Refused (400) on any other repository.
+    pub pypi_union_remotes: Option<bool>,
     /// Generic Remote repositories only (#6563): the query parameter names
     /// forwarded to the upstream on a download, e.g. `["mode", "include"]` so
     /// `dl/?mode=json` reaches `https://go.dev/dl/?mode=json`. Each forwarded
@@ -2014,6 +2032,12 @@ pub struct RepositoryResponse {
     /// repository.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub composer_upstream_search: Option<bool>,
+    /// PyPI Virtual repositories only (#6748): whether `/simple/<project>/`
+    /// lists the files of every Remote member; see
+    /// `UpdateRepositoryRequest.pypi_union_remotes`. Always present on a PyPI
+    /// Virtual (`false` when never set), omitted on every other repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pypi_union_remotes: Option<bool>,
     /// Generic Remote repositories only (#6563): the query parameter names
     /// forwarded to the upstream; see
     /// `UpdateRepositoryRequest.generic_forwarded_query_params`. Always present
@@ -2554,6 +2578,7 @@ fn repo_to_response(
         virtual_metadata_partial: None,
         virtual_member_fallback: None,
         composer_upstream_search: None,
+        pypi_union_remotes: None,
         generic_forwarded_query_params: None,
         custom_user_agent: None,
         apt_origin: None,
@@ -2650,6 +2675,10 @@ async fn with_virtual_settings(
     if super::generic_query_forwarding::applies_to(&response.repo_type, &response.format) {
         response.generic_forwarded_query_params =
             Some(super::generic_query_forwarding::load(db, repo_id).await);
+    }
+    // #6748: a PyPI Virtual's Remote union, read as the index reads it.
+    if super::pypi::remote_union::applies_to(&response.repo_type, &response.format) {
+        response.pypi_union_remotes = Some(super::pypi::remote_union::enabled(db, repo_id).await);
     }
     response
 }
@@ -5098,16 +5127,19 @@ pub async fn list_repositories(
     // #6563: the Generic Remotes' forwarded query parameters.
     let mut forwarded_query_params: std::collections::HashMap<Uuid, Vec<String>> =
         std::collections::HashMap::new();
+    // #6748: the PyPI Virtuals that list every Remote member's files.
+    let mut pypi_union: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
     if !repo_ids.is_empty() {
         for (id, key, value) in sqlx::query_as::<_, (Uuid, String, Option<String>)>(
             "SELECT repository_id, key, value FROM repository_config \
-             WHERE repository_id = ANY($1) AND key IN ($2, $3, $4, $5)",
+             WHERE repository_id = ANY($1) AND key IN ($2, $3, $4, $5, $6)",
         )
         .bind(&repo_ids)
         .bind(proxy_helpers::VIRTUAL_METADATA_PARTIAL_CONFIG_KEY)
         .bind(proxy_helpers::VIRTUAL_MEMBER_FALLBACK_CONFIG_KEY)
         .bind(super::composer_upstream_search::CONFIG_KEY)
         .bind(super::generic_query_forwarding::CONFIG_KEY)
+        .bind(super::pypi::remote_union::CONFIG_KEY)
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
@@ -5120,6 +5152,10 @@ pub async fn list_repositories(
             } else if key == super::composer_upstream_search::CONFIG_KEY {
                 if super::composer_upstream_search::opted_in(value.as_deref()) {
                     upstream_search.insert(id);
+                }
+            } else if key == super::pypi::remote_union::CONFIG_KEY {
+                if super::pypi::remote_union::opted_in(value.as_deref()) {
+                    pypi_union.insert(id);
                 }
             } else if key == proxy_helpers::VIRTUAL_MEMBER_FALLBACK_CONFIG_KEY {
                 member_fallback.insert(
@@ -5161,6 +5197,9 @@ pub async fn list_repositories(
             }
             if super::composer_upstream_search::applies_to(&resp.repo_type, &resp.format) {
                 resp.composer_upstream_search = Some(upstream_search.contains(&resp.id));
+            }
+            if super::pypi::remote_union::applies_to(&resp.repo_type, &resp.format) {
+                resp.pypi_union_remotes = Some(pypi_union.contains(&resp.id));
             }
             if super::generic_query_forwarding::applies_to(&resp.repo_type, &resp.format) {
                 resp.generic_forwarded_query_params =
@@ -6614,6 +6653,7 @@ struct SharedRepoConfigSettings {
     virtual_metadata_partial: Option<bool>,
     virtual_member_fallback: Option<proxy_helpers::VirtualMemberFallback>,
     composer_upstream_search: Option<bool>,
+    pypi_union_remotes: Option<bool>,
     generic_forwarded_query_params: Option<Vec<String>>,
 }
 
@@ -6631,6 +6671,13 @@ impl SharedRepoConfigSettings {
             return Err(AppError::Validation(
                 "composer_upstream_search is only valid for Composer remote repositories"
                     .to_string(),
+            ));
+        }
+        if self.pypi_union_remotes.is_some()
+            && (*repo_type != RepositoryType::Virtual || *format != RepositoryFormat::Pypi)
+        {
+            return Err(AppError::Validation(
+                "pypi_union_remotes is only valid for PyPI virtual repositories".to_string(),
             ));
         }
         if let Some(names) = &self.generic_forwarded_query_params {
@@ -6690,6 +6737,15 @@ impl SharedRepoConfigSettings {
             )
             .await?;
         }
+        if let Some(union) = self.pypi_union_remotes {
+            upsert_repo_config(
+                db,
+                repo_id,
+                super::pypi::remote_union::CONFIG_KEY,
+                bool_str(union),
+            )
+            .await?;
+        }
         if let Some(names) = &self.generic_forwarded_query_params {
             let names = super::generic_query_forwarding::normalize(names)?;
             upsert_repo_config(
@@ -6735,6 +6791,7 @@ impl From<&UpdateRepositoryRequest> for SharedRepoConfigSettings {
             virtual_metadata_partial: payload.virtual_metadata_partial,
             virtual_member_fallback: payload.virtual_member_fallback,
             composer_upstream_search: payload.composer_upstream_search,
+            pypi_union_remotes: payload.pypi_union_remotes,
             generic_forwarded_query_params: payload.generic_forwarded_query_params.clone(),
         }
     }
@@ -6748,6 +6805,7 @@ impl From<&CreateRepositoryRequest> for SharedRepoConfigSettings {
             virtual_metadata_partial: payload.virtual_metadata_partial,
             virtual_member_fallback: payload.virtual_member_fallback,
             composer_upstream_search: payload.composer_upstream_search,
+            pypi_union_remotes: payload.pypi_union_remotes,
             generic_forwarded_query_params: payload.generic_forwarded_query_params.clone(),
         }
     }
@@ -21617,6 +21675,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            pypi_union_remotes: None,
             generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
@@ -21684,6 +21743,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            pypi_union_remotes: None,
             generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
@@ -23138,6 +23198,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            pypi_union_remotes: None,
             generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
@@ -39101,6 +39162,146 @@ mod tests {
         );
     }
 
+    /// #6748: `pypi_union_remotes` is set on create and on PATCH of a PyPI
+    /// Virtual, read back by GET and the listing (`false` when never set),
+    /// omitted on other repositories, and refused (400, nothing stored) on a
+    /// PyPI Remote and on a Virtual of another format.
+    #[tokio::test]
+    async fn test_pypi_union_remotes_set_and_read_back_6748_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::extract::{Extension, Path, Query, State};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (remote_id, remote_key, storage_dir) = tdh::create_repo(&pool, "remote", "pypi").await;
+        let (npm_id, npm_key, _ndir) = tdh::create_repo(&pool, "virtual", "npm").await;
+        let (unset_id, unset_key, _udir) = tdh::create_repo(&pool, "virtual", "pypi").await;
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+        let admin = || Extension(Some(admin_auth(user_id, &username)));
+        // Read through the wire form, so this compiles before the field exists.
+        let union_of = |r: &RepositoryResponse| {
+            serde_json::to_value(r).expect("serialize")["pypi_union_remotes"].as_bool()
+        };
+        let read = |key: String| {
+            let state = state.clone();
+            let auth = admin();
+            async move {
+                let got = get_repository(State(state), auth, Path(key))
+                    .await
+                    .expect("GET repository")
+                    .0;
+                union_of(&got)
+            }
+        };
+        let listed = |key: String| {
+            let state = state.clone();
+            let auth = admin();
+            async move {
+                let query = ListRepositoriesQuery {
+                    page: Some(1),
+                    per_page: Some(100),
+                    format: None,
+                    repo_type: None,
+                    q: Some(key.clone()),
+                    project: None,
+                };
+                list_repositories(State(state), auth, Query(query))
+                    .await
+                    .expect("list repositories")
+                    .0
+                    .items
+                    .into_iter()
+                    .find(|r| r.key == key)
+                    .map(|r| union_of(&r))
+                    .expect("the repository is listed")
+            }
+        };
+        let put = |key: String, json: &'static str| {
+            let state = state.clone();
+            let auth = admin();
+            async move {
+                update_repository(
+                    State(state),
+                    auth,
+                    Path(key),
+                    Json(serde_json::from_str::<UpdateRepositoryRequest>(json).expect("payload")),
+                )
+                .await
+            }
+        };
+        let stored = |id: Uuid| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
+                )
+                .bind(id)
+                .bind(crate::api::handlers::pypi::remote_union::CONFIG_KEY)
+                .fetch_optional(&pool)
+                .await
+                .expect("query repository_config")
+            }
+        };
+
+        let union_key = format!("v6748-{}", Uuid::new_v4().simple());
+        let (_, _, Json(created)) = create_repository(
+            State(state.clone()),
+            admin(),
+            make_create_request(
+                &union_key,
+                "union virtual",
+                "pypi",
+                serde_json::json!({"repo_type": "virtual", "pypi_union_remotes": true}),
+            ),
+        )
+        .await
+        .expect("a PyPI virtual is created with the union on");
+        let created_get = read(union_key.clone()).await;
+        let created_listed = listed(union_key.clone()).await;
+        let Json(echo_off) = put(union_key.clone(), r#"{"pypi_union_remotes":false}"#)
+            .await
+            .expect("a PyPI virtual accepts pypi_union_remotes");
+        let off_get = read(union_key.clone()).await;
+        let off_listed = listed(union_key.clone()).await;
+        let unset_get = read(unset_key.clone()).await;
+        let unset_listed = listed(unset_key.clone()).await;
+        let remote_get = read(remote_key.clone()).await;
+        let remote_put = put(remote_key.clone(), r#"{"pypi_union_remotes":true}"#).await;
+        let npm_put = put(npm_key.clone(), r#"{"pypi_union_remotes":true}"#).await;
+        let remote_stored = stored(remote_id).await;
+        let npm_stored = stored(npm_id).await;
+
+        for id in [created.id, unset_id, remote_id, npm_id] {
+            tdh::cleanup(&pool, id, user_id).await;
+        }
+
+        assert_eq!(union_of(&created), Some(true), "create echoes it");
+        assert_eq!(created_get, Some(true), "GET reads what create stored");
+        assert_eq!(created_listed, Some(true), "the listing reports it");
+        assert_eq!(union_of(&echo_off), Some(false), "PATCH echoes it");
+        assert_eq!(off_get, Some(false));
+        assert_eq!(off_listed, Some(false));
+        assert_eq!(unset_get, Some(false), "never set reads false");
+        assert_eq!(unset_listed, Some(false));
+        assert_eq!(remote_get, None, "omitted on a Remote");
+        for (what, refused, stored) in [
+            ("a PyPI remote", remote_put, remote_stored),
+            ("an npm virtual", npm_put, npm_stored),
+        ] {
+            assert_eq!(
+                refused
+                    .expect_err("pypi_union_remotes is refused")
+                    .into_response()
+                    .status(),
+                StatusCode::BAD_REQUEST,
+                "{what}"
+            );
+            assert_eq!(stored, None, "nothing stored for {what}");
+        }
+    }
+
     /// #5810: an unknown `virtual_member_fallback` on PATCH is refused by the
     /// JSON extractor (400 `VALIDATION_ERROR`, #1368) before the handler
     /// runs, and the two known values parse.
@@ -39887,6 +40088,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            pypi_union_remotes: None,
             generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
