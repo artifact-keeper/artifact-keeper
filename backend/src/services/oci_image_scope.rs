@@ -326,44 +326,64 @@ pub(crate) struct BlobLinkState {
     /// mount under it, or an earlier read that derived it).
     pub linked: bool,
     /// A manifest the image holds directly (a link or a tag) references the
-    /// blob.
+    /// blob. Only checked when the blob exists and is not linked; `false`
+    /// otherwise (the caller returns on `!blob_exists || linked`).
     pub referenced: bool,
 }
 
-/// One query: whether the blob exists in the repository, whether `image` has
-/// a blob link to it, and whether a manifest the image holds directly
-/// references it. A blob reachable only through an index ancestor or a
-/// legacy marker is left to the caller's manifest resolution
-/// ([`blob_candidate_manifests`]).
+/// Whether the blob exists in the repository and whether `image` has a blob
+/// link to it. Kept separate from [`BLOB_REFERENCED_SQL`] so a linked blob —
+/// the common case on a read — never runs the `manifest_blob_refs` lookup.
 const BLOB_LINK_STATE_SQL: &str = r#"
     SELECT
         EXISTS (SELECT 1 FROM oci_blobs b WHERE b.repository_id = $1 AND b.digest = $3)
             AS blob_exists,
         EXISTS (SELECT 1 FROM oci_image_blobs l
                 WHERE l.repository_id = $1 AND l.image = $2 AND l.digest = $3)
-            AS linked,
-        EXISTS (
-            SELECT 1 FROM manifest_blob_refs mbr
-            WHERE mbr.blob_digest = $3 AND mbr.repository_id = $1
-              AND (
-                    EXISTS (SELECT 1 FROM oci_image_manifests ml
-                            WHERE ml.repository_id = $1 AND ml.image = $2
-                              AND ml.digest = mbr.manifest_digest)
-                 OR EXISTS (SELECT 1 FROM oci_tags t
-                            WHERE t.repository_id = $1 AND t.name = $2
-                              AND t.manifest_digest = mbr.manifest_digest)
-              )
-        ) AS referenced
+            AS linked
 "#;
 
-/// [`BLOB_LINK_STATE_SQL`] for one blob read.
+/// Whether a manifest the image holds directly (a link or a tag) references
+/// the blob. A blob reachable only through an index ancestor or a legacy
+/// marker is left to the caller's manifest resolution
+/// ([`blob_candidate_manifests`]).
+const BLOB_REFERENCED_SQL: &str = r#"
+    SELECT EXISTS (
+        SELECT 1 FROM manifest_blob_refs mbr
+        WHERE mbr.blob_digest = $3 AND mbr.repository_id = $1
+          AND (
+                EXISTS (SELECT 1 FROM oci_image_manifests ml
+                        WHERE ml.repository_id = $1 AND ml.image = $2
+                          AND ml.digest = mbr.manifest_digest)
+             OR EXISTS (SELECT 1 FROM oci_tags t
+                        WHERE t.repository_id = $1 AND t.name = $2
+                          AND t.manifest_digest = mbr.manifest_digest)
+          )
+    )
+"#;
+
+/// [`BLOB_LINK_STATE_SQL`] (plus [`BLOB_REFERENCED_SQL`] when needed) for one
+/// blob read.
 pub(crate) async fn blob_link_state(
     db: &PgPool,
     repo_id: Uuid,
     image: &str,
     digest: &str,
 ) -> sqlx::Result<BlobLinkState> {
-    let (blob_exists, linked, referenced): (bool, bool, bool) = sqlx::query_as(BLOB_LINK_STATE_SQL)
+    let (blob_exists, linked): (bool, bool) = sqlx::query_as(BLOB_LINK_STATE_SQL)
+        .bind(repo_id)
+        .bind(image)
+        .bind(digest)
+        .fetch_one(db)
+        .await?;
+    if !blob_exists || linked {
+        return Ok(BlobLinkState {
+            blob_exists,
+            linked,
+            referenced: false,
+        });
+    }
+    let referenced: bool = sqlx::query_scalar(BLOB_REFERENCED_SQL)
         .bind(repo_id)
         .bind(image)
         .bind(digest)
@@ -740,6 +760,84 @@ mod tests {
         assert_eq!(
             parse_blob_scope_mode(Some(" Report ")),
             BlobScopeMode::Report
+        );
+    }
+
+    /// The linked and missing cases answer from the cheap query alone: the
+    /// `manifest_blob_refs` lookup is not run for them, so `referenced` is
+    /// `false` even when a tag of the image names a manifest that references
+    /// the blob.
+    #[tokio::test]
+    async fn blob_link_state_skips_referenced_when_linked_or_missing() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let manifest = format!("sha256:{}", "b".repeat(64));
+
+        let missing = blob_link_state(&fx.pool, fx.repo_id, "app", &digest).await;
+        sqlx::query(
+            "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
+             VALUES ($1, $2, 1, $3)",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .bind(format!("oci-blobs/{digest}"))
+        .execute(&fx.pool)
+        .await
+        .expect("seed blob");
+        sqlx::query(
+            "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
+             VALUES ($1, 'app', 'v1', $2, '')",
+        )
+        .bind(fx.repo_id)
+        .bind(&manifest)
+        .execute(&fx.pool)
+        .await
+        .expect("seed tag");
+        sqlx::query(
+            "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
+             VALUES ($1, $2, $3, 'config')",
+        )
+        .bind(&manifest)
+        .bind(&digest)
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed blob ref");
+
+        let referenced = blob_link_state(&fx.pool, fx.repo_id, "app", &digest).await;
+        sqlx::query(
+            "INSERT INTO oci_image_blobs (repository_id, image, digest) VALUES ($1, 'app', $2)",
+        )
+        .bind(fx.repo_id)
+        .bind(&digest)
+        .execute(&fx.pool)
+        .await
+        .expect("seed image blob link");
+        let linked = blob_link_state(&fx.pool, fx.repo_id, "app", &digest).await;
+        fx.teardown().await;
+
+        let missing = missing.expect("missing blob link state");
+        assert_eq!(
+            (missing.blob_exists, missing.linked, missing.referenced),
+            (false, false, false)
+        );
+        let referenced = referenced.expect("referenced blob link state");
+        assert_eq!(
+            (
+                referenced.blob_exists,
+                referenced.linked,
+                referenced.referenced
+            ),
+            (true, false, true)
+        );
+        let linked = linked.expect("linked blob link state");
+        assert_eq!(
+            (linked.blob_exists, linked.linked, linked.referenced),
+            (true, true, false),
+            "a linked blob returns before the manifest_blob_refs lookup"
         );
     }
 }
