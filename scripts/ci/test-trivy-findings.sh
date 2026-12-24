@@ -84,6 +84,20 @@ eq(c.staleFindings, []);
 c = r.classify(report('CVE-A'), null, report(), newerDev);
 eq([c.actionableFindings, c.staleFindings.length], [1, 0]);
 
+// The -scanner variant (#5971): a :dev-scanner finding is live, a
+// :latest-scanner one absent from a newer :dev-scanner is stale, and a
+// :latest-scanner finding without a :dev-scanner report stays actionable.
+const builtScanner = { ...newerDev,
+  'Backend (latest-scanner)': { created: '2026-10-18T04:25:12Z' },
+  'Backend (dev-scanner)': { created: '2026-10-19T11:36:49Z' } };
+c = r.classify(report(), report(), report(), builtScanner, { latest: report('CVE-G', 'CVE-H'), dev: report('CVE-G') });
+eq([c.totalFindings, c.actionableFindings], [3, 2]);
+eq(c.staleFindings.map((f) => [f.name, f.ruleId]), [['Backend (latest-scanner)', 'CVE-H']]);
+c = r.classify(report(), report(), report(), builtScanner, { latest: report('CVE-G'), dev: null });
+eq([c.actionableFindings, c.staleFindings.length], [1, 0]);
+c = r.classify(report(), report(), report(), newerDev, { latest: null, dev: report('CVE-G') });
+eq([c.totalFindings, c.actionableFindings], [1, 1]);
+
 // Issue body lines keep their existing shape.
 const p = { 'Backend (latest)': { ref: 'x:latest', version: 'main', created: '2026-10-18T04:25:12Z' } };
 eq(r.summaryLine('Backend (latest)', p, s, true),
@@ -165,8 +179,9 @@ const assert = require('assert');
 const d = r.collect(process.argv[3]);
 assert.strictEqual(d.actionableFindings, 0);
 assert.strictEqual(d.staleFindings.length, 3);
-assert.strictEqual(d.summaries.length, 3);
+assert.strictEqual(d.summaries.length, 5);
 assert.ok(d.summaries[2].includes('0 findings'));
+assert.ok(d.summaries[3].includes('Backend (latest-scanner)'));
 NODE
 then pass "collect() used by the workflow classifies the #4799 reports"; else fail "collect() used by the workflow classifies the #4799 reports"; fi
 

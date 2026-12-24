@@ -13,6 +13,7 @@
 #     service that never starts);
 #   - AK_ADMIN_PASSWORD given to `bash` lands in ADMIN_PASSWORD;
 #   - a docker CLI whose daemon is unreachable falls back to Podman.
+#   - a pinned AK_VERSION downloads that release's compose file (#5971)
 #
 # Usage: check-installer-quickstart.sh
 
@@ -32,7 +33,9 @@ url=""; out=""
 while [ \$# -gt 0 ]; do
   case "\$1" in -o) out="\$2"; shift 2 ;; -*) shift ;; *) url="\$1"; shift ;; esac
 done
-src="$ROOT/\${url#*/artifact-keeper/main/}"
+echo "\$url" >> "$WORK/curl-\$(basename "\$PWD").log"
+rel="\${url#*/artifact-keeper/artifact-keeper/}"
+src="$ROOT/\${rel#*/}"
 [ -n "\$out" ] && cp "\$src" "\$out" || cat "\$src"
 STUB
 # docker: compose plugin present, daemon unreachable (`docker info` fails).
@@ -76,6 +79,15 @@ done
 
 run preset AK_ADMIN_PASSWORD='Preset-4313-Passw0rd'
 [ "$(envval preset ADMIN_PASSWORD)" = "Preset-4313-Passw0rd" ] || fail "AK_ADMIN_PASSWORD was not written to ADMIN_PASSWORD"
+
+# #5971: a pinned version reads that release's compose file, whose backend
+# tag exists for it, and the default reads main's
+run pinned AK_VERSION=1.13.3
+grep -v '/artifact-keeper/artifact-keeper/v1\.13\.3/' "$WORK/curl-pinned.log" | grep -q . \
+  && fail "AK_VERSION=1.13.3 downloaded from another ref: $(grep -v '/v1\.13\.3/' "$WORK/curl-pinned.log" | head -1)"
+grep -q '/artifact-keeper/artifact-keeper/v1\.13\.3/docker-compose\.yml$' "$WORK/curl-pinned.log" || fail "AK_VERSION=1.13.3 did not download the v1.13.3 compose file"
+[ "$(envval pinned ARTIFACT_KEEPER_VERSION)" = "1.13.3" ] || fail "AK_VERSION=1.13.3 wrote ARTIFACT_KEEPER_VERSION=$(envval pinned ARTIFACT_KEEPER_VERSION)"
+grep -v '/artifact-keeper/artifact-keeper/main/' "$WORK/curl-default.log" | grep -q . && fail "the default install downloaded from a ref other than main"
 
 [ "$FAILED" = 0 ] && echo "OK: the quickstart installer matches the compose defaults and docs"
 exit "$FAILED"

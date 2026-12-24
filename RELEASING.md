@@ -690,6 +690,17 @@ names the same commit.
    `SECURITY.md` carries the same commands written out for a user who does
    not have the repository checked out; keep the two in step.
 
+   **Compose backend on `-scanner` (first release with the image split,
+   #5971).** `docker-compose.yml` on `main` names the plain backend tag until
+   `latest-scanner` exists, because `scripts/install.sh` installs from `main`.
+   Once the first release that publishes `-scanner` tags is promoted and
+   `ghcr.io/artifact-keeper/artifact-keeper-backend:latest-scanner` resolves,
+   switch the backend image to `${ARTIFACT_KEEPER_VERSION:-latest}-scanner`
+   (both the image and the Docker Hub comment) and `EXPECTED_TAG` in
+   `scripts/ci/check-compose-version-pins.sh` in one PR. The plain tag of
+   that release has no grype, so a compose install on `latest` runs without
+   it until the switch lands.
+
    **TLS provider canary (1.13.0 and later, #6728).** Before and after the
    canary soak on Rocky (a full release gate plus 48 hours on the rc), assert
    that the canary instance runs the provider and group list the release

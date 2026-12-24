@@ -359,6 +359,8 @@ jobs:
     with:
       backend_tag: sha-${{ matrix.short }}
       backend_digest: ${{ matrix.digest }}
+      # Empty for a line from before the -scanner split (#5971).
+      backend_scanner_digest: ${{ matrix.scanner_digest }}
       iac_ref: main
       web_tag: latest
       test_suite: ${{ inputs.test_suite || 'all' }}

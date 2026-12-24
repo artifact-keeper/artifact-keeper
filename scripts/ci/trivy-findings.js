@@ -8,10 +8,12 @@
 // nothing until it was built at least as recently as `:latest` (#4799). Such
 // findings must never be suppressed in .trivyignore -- that would record an
 // exception for a build we no longer produce. OpenSCAP has no :dev scan, so
-// its findings stay actionable.
+// its findings stay actionable. The backend's `-scanner` variant (grype and its
+// database, #5971) is paired the same way, `:latest-scanner` with `:dev-scanner`.
 //
 // INPUT (--dir, default '.'): scanned-images.txt (name|ref|version|created),
-// backend-trivy.sarif, backend-dev-trivy.sarif, openscap-trivy.sarif. A
+// backend-trivy.sarif, backend-dev-trivy.sarif, openscap-trivy.sarif,
+// backend-scanner-trivy.sarif, backend-dev-scanner-trivy.sarif. A
 // missing SARIF file means the scan was skipped or failed: when the dev file
 // is missing, or either image's build time is unknown, the classification is
 // unknown and every latest finding stays actionable rather than being silently
@@ -32,6 +34,8 @@ const TARGETS = [
   ['Backend (latest)', 'backend-trivy.sarif'],
   ['Backend (dev)', 'backend-dev-trivy.sarif'],
   ['OpenSCAP', 'openscap-trivy.sarif'],
+  ['Backend (latest-scanner)', 'backend-scanner-trivy.sarif'],
+  ['Backend (dev-scanner)', 'backend-dev-scanner-trivy.sarif'],
 ];
 
 function readSarif(dir, file) {
@@ -82,9 +86,9 @@ function imageBuiltAt(provenance, name) {
 
 // A clean `:dev` report only rules out a `:latest` finding when it comes from
 // an image that is not older than the release image (#4799).
-function devIsAtLeastAsNewAsLatest(provenance) {
-  const dev = imageBuiltAt(provenance, 'Backend (dev)');
-  const latest = imageBuiltAt(provenance, 'Backend (latest)');
+function devIsAtLeastAsNewAsLatest(provenance, latestName = 'Backend (latest)', devName = 'Backend (dev)') {
+  const dev = imageBuiltAt(provenance, devName);
+  const latest = imageBuiltAt(provenance, latestName);
   return dev !== null && latest !== null && dev >= latest;
 }
 
@@ -116,27 +120,39 @@ function staleIssueComment(data) {
   ].join('\n');
 }
 
-// The decision the workflow acts on. A latest finding whose rule id also
-// appears on dev is live on main; one that does not is already fixed only
-// when the dev report comes from an image built at least as recently.
-function classify(latestSarif, devSarif, openscapSarif, provenance = {}) {
+// A latest finding whose rule id also appears on dev is live on main, one
+// that does not is already fixed only when the dev report comes from an image
+// built at least as recently.
+function classifyPair(latestSarif, devSarif, provenance, latestName, devName) {
   const latest = summarizeSarif(latestSarif);
   const dev = summarizeSarif(devSarif);
-  const openscap = summarizeSarif(openscapSarif);
   const devRuleIds = new Set(dev.entries.map((e) => e.ruleId));
-  const devCanRuleOutLatest = devSarif !== null && devIsAtLeastAsNewAsLatest(provenance);
+  const devCanRuleOutLatest = devSarif != null && devIsAtLeastAsNewAsLatest(provenance, latestName, devName);
   const liveLatest = devCanRuleOutLatest ? latest.entries.filter((e) => devRuleIds.has(e.ruleId)) : latest.entries;
   const staleFindings = devCanRuleOutLatest
-    ? latest.entries.filter((e) => !devRuleIds.has(e.ruleId)).map((e) => ({ name: 'Backend (latest)', ...e }))
+    ? latest.entries.filter((e) => !devRuleIds.has(e.ruleId)).map((e) => ({ name: latestName, ...e }))
     : [];
+  return { latest, dev, liveLatest, staleFindings };
+}
+
+// The decision the workflow acts on. `scanner` holds the -scanner variant's
+// reports, `{ latest, dev }`, each null when that tag was not scanned.
+function classify(latestSarif, devSarif, openscapSarif, provenance = {}, scanner = {}) {
+  const plain = classifyPair(latestSarif, devSarif, provenance, 'Backend (latest)', 'Backend (dev)');
+  const variant = classifyPair(scanner.latest || null, scanner.dev || null, provenance,
+    'Backend (latest-scanner)', 'Backend (dev-scanner)');
+  const openscap = summarizeSarif(openscapSarif);
   return {
-    totalFindings: latest.count + dev.count + openscap.count,
-    actionableFindings: dev.count + openscap.count + liveLatest.length,
-    staleFindings,
+    totalFindings: plain.latest.count + plain.dev.count + openscap.count + variant.latest.count + variant.dev.count,
+    actionableFindings: plain.dev.count + openscap.count + plain.liveLatest.length
+      + variant.dev.count + variant.liveLatest.length,
+    staleFindings: plain.staleFindings.concat(variant.staleFindings),
     summaries: {
-      'Backend (latest)': latest,
-      'Backend (dev)': dev,
+      'Backend (latest)': plain.latest,
+      'Backend (dev)': plain.dev,
       OpenSCAP: openscap,
+      'Backend (latest-scanner)': variant.latest,
+      'Backend (dev-scanner)': variant.dev,
     },
   };
 }
@@ -151,6 +167,7 @@ function collect(dir) {
     reports['Backend (dev)'],
     reports.OpenSCAP,
     provenance,
+    { latest: reports['Backend (latest-scanner)'], dev: reports['Backend (dev-scanner)'] },
   );
   return {
     totalFindings: result.totalFindings,

@@ -52,13 +52,16 @@ jobs:
       # CRITICAL/HIGH on the backend" when both findings were already fixed on
       # main and present only in the frozen v1.6.3 `:latest` artifact.
       - name: Record scanned image provenance
+        id: provenance
         run: |
           set -euo pipefail
           : > scanned-images.txt
           for entry in \
             "Backend (latest):${REGISTRY}/${BACKEND_IMAGE}:latest" \
             "Backend (dev):${REGISTRY}/${BACKEND_IMAGE}:dev" \
-            "OpenSCAP:${REGISTRY}/${OPENSCAP_IMAGE}:latest"; do
+            "OpenSCAP:${REGISTRY}/${OPENSCAP_IMAGE}:latest" \
+            "Backend (latest-scanner):${REGISTRY}/${BACKEND_IMAGE}:latest-scanner" \
+            "Backend (dev-scanner):${REGISTRY}/${BACKEND_IMAGE}:dev-scanner"; do
             name="${entry%%:*}"
             ref="${entry#*:}"
             if docker pull -q "$ref" >/dev/null 2>&1; then
@@ -71,6 +74,15 @@ jobs:
             fi
           done
           cat scanned-images.txt
+          # The -scanner tags (grype and its database, #5971) are scanned only
+          # once they exist, latest-scanner from the first release with the split
+          for tag in latest-scanner dev-scanner; do
+            if grep -q "^Backend (${tag})|[^|]*|pull-failed|" scanned-images.txt; then
+              echo "${tag//-/_}=false"
+            else
+              echo "${tag//-/_}=true"
+            fi >> "$GITHUB_OUTPUT"
+          done
 
       - name: Trivy scan - Backend (latest)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
@@ -98,6 +110,30 @@ jobs:
           image-ref: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}:dev
           format: 'sarif'
           output: 'backend-dev-trivy.sarif'
+          ignore-unfixed: true
+          trivyignores: '.trivyignore'
+          exit-code: '0'
+          skip-setup-trivy: true
+
+      - name: Trivy scan - Backend (latest-scanner)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
+        if: always() && steps.provenance.outputs.latest_scanner == 'true'
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}:latest-scanner
+          format: 'sarif'
+          output: 'backend-scanner-trivy.sarif'
+          ignore-unfixed: true
+          trivyignores: '.trivyignore'
+          exit-code: '0'
+          skip-setup-trivy: true
+
+      - name: Trivy scan - Backend (dev-scanner)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # 0.36.0
+        if: always() && steps.provenance.outputs.dev_scanner == 'true'
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}:dev-scanner
+          format: 'sarif'
+          output: 'backend-dev-scanner-trivy.sarif'
           ignore-unfixed: true
           trivyignores: '.trivyignore'
           exit-code: '0'
@@ -139,6 +175,20 @@ jobs:
           sarif_file: 'backend-dev-trivy.sarif'
           category: 'trivy-backend-dev-scheduled'
 
+      - name: Upload Backend (latest-scanner) Trivy SARIF
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        if: always() && hashFiles('backend-scanner-trivy.sarif') != ''
+        with:
+          sarif_file: 'backend-scanner-trivy.sarif'
+          category: 'trivy-backend-scanner-scheduled'
+
+      - name: Upload Backend (dev-scanner) Trivy SARIF
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        if: always() && hashFiles('backend-dev-scanner-trivy.sarif') != ''
+        with:
+          sarif_file: 'backend-dev-scanner-trivy.sarif'
+          category: 'trivy-backend-dev-scanner-scheduled'
+
       - name: Upload OpenSCAP Trivy SARIF
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         if: always()
@@ -155,6 +205,8 @@ jobs:
             backend-trivy.sarif
             backend-dev-trivy.sarif
             openscap-trivy.sarif
+            backend-scanner-trivy.sarif
+            backend-dev-scanner-trivy.sarif
             scanned-images.txt
           retention-days: 90
 
@@ -204,6 +256,8 @@ jobs:
                     '',
                     '- **Backend (dev)** tracks `main`. A finding here is actionable by a PR.',
                     '- **Backend (latest)** is the last *stable release*, which can lag `main` by weeks.',
+                    '- **Backend (dev-scanner)** and **Backend (latest-scanner)** are the same pair for the',
+                    '  `-scanner` variant, the one that ships grype and its database (#5971).',
                     '  A finding that appears only against `:latest` is already fixed on `main` only when',
                     '  the `:dev` image above was built at least as recently and the finding is absent',
                     '  there. It then clears on the next stable publish and must **not** be given a',
@@ -250,6 +304,8 @@ jobs:
           echo "- **Backend (latest)**: $([ -f backend-trivy.sarif ] && echo 'Scanned' || echo 'Skipped')" >> $GITHUB_STEP_SUMMARY
           echo "- **Backend (dev)**: $([ -f backend-dev-trivy.sarif ] && echo 'Scanned' || echo 'Skipped')" >> $GITHUB_STEP_SUMMARY
           echo "- **OpenSCAP**: $([ -f openscap-trivy.sarif ] && echo 'Scanned' || echo 'Skipped')" >> $GITHUB_STEP_SUMMARY
+          echo "- **Backend (latest-scanner)**: $([ -f backend-scanner-trivy.sarif ] && echo 'Scanned' || echo 'Skipped')" >> $GITHUB_STEP_SUMMARY
+          echo "- **Backend (dev-scanner)**: $([ -f backend-dev-scanner-trivy.sarif ] && echo 'Scanned' || echo 'Skipped')" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           if [ -f scanned-images.txt ]; then
             echo "| Image | Ref | Version | Built |" >> $GITHUB_STEP_SUMMARY
