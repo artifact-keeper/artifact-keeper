@@ -335,6 +335,7 @@ async fn get_key(
         (status = 200, description = "Key deleted", body = Object),
         (status = 401, description = "Unauthorized", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Key not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "Key is still in use", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -2171,6 +2172,72 @@ mod config_route_key_capability_tests {
         };
         let (status, body) =
             post_config(&f, serde_json::json!({"signing_key_id": Uuid::new_v4()})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        f.teardown().await;
+    }
+
+    async fn send_delete_key(f: &tdh::Fixture, key_id: Uuid) -> (StatusCode, serde_json::Value) {
+        let app = tdh::router_with_auth_ext(
+            super::router(),
+            f.state.clone(),
+            tdh::admin_auth(f.user_id, &f.username),
+        );
+        let request = axum::http::Request::builder()
+            .method("DELETE")
+            .uri(format!("/keys/{key_id}"))
+            .body(axum::body::Body::empty())
+            .expect("build request");
+        let (status, body) = tdh::send(app, request).await;
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn key_exists(f: &tdh::Fixture, key_id: Uuid) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM signing_keys WHERE id = $1)")
+            .bind(key_id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("look up signing key")
+    }
+
+    /// The refusal names what still uses the key, and the key can be deleted
+    /// once nothing does.
+    #[tokio::test]
+    async fn deleting_a_key_bound_to_a_repository_is_a_conflict_7428() {
+        let Some(f) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let key = new_key(&f, "rsa").await;
+        let (status, body) = post_config(&f, serde_json::json!({"signing_key_id": key})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = send_delete_key(&f, key).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.to_string().contains("repository signing config"),
+            "the refusal must name what uses the key: {body}"
+        );
+        assert!(key_exists(&f, key).await, "a refused delete keeps the key");
+
+        sqlx::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
+            .bind(f.repo_id)
+            .execute(&f.pool)
+            .await
+            .expect("delete signing config");
+        let (status, body) = send_delete_key(&f, key).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!key_exists(&f, key).await, "an unused key is deleted");
+        f.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unknown_key_is_not_found_7428() {
+        let Some(f) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let (status, body) = send_delete_key(&f, Uuid::new_v4()).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         f.teardown().await;
     }
