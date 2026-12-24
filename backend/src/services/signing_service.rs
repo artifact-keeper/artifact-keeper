@@ -966,6 +966,8 @@ where
 
 /// Foreign key from a repository's signing config to the key it signs with.
 const SIGNING_CONFIG_KEY_FK: &str = "repository_signing_config_signing_key_id_fkey";
+/// Foreign key from a rotation successor to the key it replaced.
+const ROTATED_FROM_FK: &str = "signing_keys_rotated_from_fkey";
 
 /// Turn the foreign-key violation of a refused key delete into a conflict that
 /// names what still references the key (#7428). Any other error is passed on.
@@ -977,6 +979,10 @@ fn map_delete_key_error(err: sqlx::Error) -> AppError {
         Some(SIGNING_CONFIG_KEY_FK) => {
             "Signing key is in use by a repository signing config; \
              point that config at another key first"
+        }
+        Some(ROTATED_FROM_FK) => {
+            "Signing key was rotated and its successor still references it; \
+             revoke it instead if it must stop signing"
         }
         _ => "Signing key is still in use",
     };

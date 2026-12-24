@@ -2232,6 +2232,31 @@ mod config_route_key_capability_tests {
         f.teardown().await;
     }
 
+    /// A rotated key is still referenced by its successor's `rotated_from`.
+    #[tokio::test]
+    async fn deleting_a_rotated_key_is_a_conflict_7428() {
+        let Some(f) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let old = new_key(&f, "rsa").await;
+        let successor = SigningService::new(f.pool.clone(), &f.state.config.jwt_secret)
+            .rotate_key(old, None)
+            .await
+            .expect("rotate signing key")
+            .id;
+
+        let (status, body) = send_delete_key(&f, old).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.to_string().contains("rotated"),
+            "the refusal must name the rotation: {body}"
+        );
+        assert!(key_exists(&f, old).await, "a refused delete keeps the key");
+
+        delete_keys(&f, &[old, successor]).await;
+        f.teardown().await;
+    }
+
     #[tokio::test]
     async fn deleting_an_unknown_key_is_not_found_7428() {
         let Some(f) = tdh::Fixture::setup("local", "conda").await else {
