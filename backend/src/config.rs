@@ -491,6 +491,19 @@ fn parse_cidr_list_env(key: &str) -> Vec<crate::api::middleware::rate_limit::Cid
         .unwrap_or_default()
 }
 
+/// Default of [`Config::terraform_module_codeload_url`]
+pub const DEFAULT_TERRAFORM_MODULE_CODELOAD_URL: &str = "https://codeload.github.com";
+
+/// [`Config::terraform_module_codeload_url`] from its env value: unset is the
+/// default, empty or `off` turns the codeload mapping off (`""`).
+fn parse_codeload_url(value: Option<&str>) -> String {
+    match value.map(str::trim) {
+        None => DEFAULT_TERRAFORM_MODULE_CODELOAD_URL.to_string(),
+        Some(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => String::new(),
+        Some(v) => v.to_string(),
+    }
+}
+
 /// Trimmed, non-empty value of an optional repository-key setting; blank
 /// means "not configured".
 fn parse_optional_repo_key(value: Option<&str>) -> Option<String> {
@@ -1272,6 +1285,15 @@ pub struct Config {
     /// discovery under `/terraform/{repo}/.well-known/terraform.json` is
     /// unaffected either way. Env: `TERRAFORM_DEFAULT_REPO`.
     pub terraform_default_repo: Option<String>,
+
+    /// Base URL a Terraform Remote fetches a GitHub-hosted module source from
+    /// (#7310): an upstream location `git::https://github.com/<o>/<r>?ref=<ref>`
+    /// is served from `<base>/<o>/<r>/tar.gz/<ref>` through the proxy cache, so
+    /// `terraform init` keeps working when the registry or GitHub is down.
+    /// Env `TERRAFORM_MODULE_CODELOAD_URL`, default
+    /// `https://codeload.github.com`. Empty here (env set to an empty value or
+    /// `off`) turns it off: GitHub sources are handed to the client.
+    pub terraform_module_codeload_url: String,
 
     /// When true (the default), a WASM plugin may only be installed (via ZIP,
     /// Git, or reload) if it ships a detached Ed25519 signature
@@ -2236,6 +2258,7 @@ redacted_debug!(Config {
     show swagger_enabled,
     show plugins_enabled,
     show terraform_default_repo,
+    show terraform_module_codeload_url,
     show plugins_require_signed,
     redact_option plugins_trusted_pubkey,
     show conda_attestation_require_verified,
@@ -2412,6 +2435,7 @@ impl Default for Config {
             swagger_enabled: false,
             plugins_enabled: true,
             terraform_default_repo: None,
+            terraform_module_codeload_url: DEFAULT_TERRAFORM_MODULE_CODELOAD_URL.into(),
             plugins_require_signed: true,
             plugins_trusted_pubkey: None,
             conda_attestation_require_verified: true,
@@ -2725,6 +2749,9 @@ impl Config {
             plugins_enabled: parse_opt_out_flag(env::var("PLUGINS_ENABLED").ok().as_deref()),
             terraform_default_repo: parse_optional_repo_key(
                 env::var("TERRAFORM_DEFAULT_REPO").ok().as_deref(),
+            ),
+            terraform_module_codeload_url: parse_codeload_url(
+                env::var("TERRAFORM_MODULE_CODELOAD_URL").ok().as_deref(),
             ),
             // Fail-closed supply-chain control: defaults to true so an
             // unsigned WASM plugin cannot be installed out of the box. Only an
@@ -5390,6 +5417,22 @@ mod tests {
         assert_eq!(
             parse_optional_repo_key(Some("  tf-hosted ")),
             Some("tf-hosted".to_string())
+        );
+    }
+
+    /// #7310: unset keeps codeload on, empty or `off` turns it off
+    #[test]
+    fn terraform_module_codeload_url_off_switch_7310() {
+        assert_eq!(
+            parse_codeload_url(None),
+            DEFAULT_TERRAFORM_MODULE_CODELOAD_URL
+        );
+        for off in ["", "  ", "off", "OFF", " Off "] {
+            assert_eq!(parse_codeload_url(Some(off)), "", "{off:?}");
+        }
+        assert_eq!(
+            parse_codeload_url(Some(" https://ghe.example/codeload ")),
+            "https://ghe.example/codeload"
         );
     }
 

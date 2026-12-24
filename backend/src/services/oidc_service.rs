@@ -945,6 +945,8 @@ mod tests {
             swagger_enabled: false,
             plugins_enabled: true,
             terraform_default_repo: None,
+            terraform_module_codeload_url: crate::config::DEFAULT_TERRAFORM_MODULE_CODELOAD_URL
+                .into(),
             plugins_require_signed: true,
             plugins_trusted_pubkey: None,
             conda_attestation_require_verified: true,
@@ -1140,6 +1142,8 @@ mod tests {
             swagger_enabled: false,
             plugins_enabled: true,
             terraform_default_repo: None,
+            terraform_module_codeload_url: crate::config::DEFAULT_TERRAFORM_MODULE_CODELOAD_URL
+                .into(),
             plugins_require_signed: true,
             plugins_trusted_pubkey: None,
             conda_attestation_require_verified: true,
