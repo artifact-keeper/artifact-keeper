@@ -353,6 +353,8 @@ services:
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       ALL_PROXY: ${ALL_PROXY:-}
+      # true when the proxy resolves names the backend has no DNS for (#7226)
+      AK_ENV_PROXY_RESOLVES_DESTINATIONS: ${AK_ENV_PROXY_RESOLVES_DESTINATIONS:-false}
       # Prevent host proxy settings (HTTP_PROXY/HTTPS_PROXY) from intercepting
       # container-to-container traffic. Docker and Podman propagate proxy vars
       # from the host, which causes health checks and API calls to route through

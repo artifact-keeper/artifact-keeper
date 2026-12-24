@@ -74,6 +74,7 @@ of `.env.example`.
 | Metric | Type | Labels | Moves when |
 |---|---|---|---|
 | `ak_ssrf_blocks_total` | counter | `surface` | an outbound URL, redirect hop or resolved address is refused by the SSRF guard |
+| `ak_env_proxy_delegated_total` | counter | `surface` | a proxied host name that does not resolve here goes to the environment proxy without an address check, under `AK_ENV_PROXY_RESOLVES_DESTINATIONS=true` |
 | `ak_outbound_url_blocked_total` | counter | `reason`, `label` | the same refusals at URL validation and redirect time, by `reason` (`hostname` or `ip`) and the caller's field name (`label`, for example `Webhook URL`) |
 
 `surface` is one of `upstream` (remote and proxy repositories, migration and

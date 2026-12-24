@@ -363,7 +363,8 @@ would go through that proxy is first resolved by the backend and refused when
 it does not resolve or the outbound address policy refuses any of its
 addresses, exactly as a direct request would be. This applies to each new
 connection, each redirect hop and each plain-HTTP Remote request. The backend
-therefore needs its own DNS for proxied hosts. The proxy resolves the name
+therefore needs its own DNS for proxied hosts, unless
+`AK_ENV_PROXY_RESOLVES_DESTINATIONS=true` (below). The proxy resolves the name
 again itself, so a DNS answer that changes between the two lookups is only
 caught by the proxy: give it a destination policy that refuses loopback,
 link-local, metadata and internal ranges as well. Set
@@ -374,6 +375,8 @@ still use it). Per repository you can set `direct` (never proxy) or
 replaces the environment, it does not merge with it. The proxy URL may carry
 credentials; it is encrypted at rest and redacted in responses and logs. Read
 it back with `GET /api/v1/repositories/{key}/egress-proxy`.
+
+If the backend has no DNS for external names and the forward proxy resolves them (a Squid in a restricted network), set `AK_ENV_PROXY_RESOLVES_DESTINATIONS=true`. A proxied host name the backend's resolver answers without an address (NXDOMAIN, SERVFAIL) is then sent to the proxy instead of being refused. Still refused: IP literals in refused ranges, the blocked names (`localhost`, cloud metadata names), a lookup that runs past the backend's 6 second budget, and, when they do not resolve here, single-label names and names under `.internal`, `.local`, `.localdomain`, `.home.arpa`, `.svc`, `.consul`, `.lan`, `.corp`, `.home`, `.intranet`, `.private` or `.test`. A name that resolves here is still checked against its addresses, and `NO_PROXY` destinations still connect directly and are checked at connect time. The setting applies to every client that uses the environment proxy, webhook, SSO and internal-service requests included. Only a lookup that runs past the 6 second budget is refused as a timeout: when the system resolver gives up sooner on its own (for example `options timeout:1 attempts:2` in `resolv.conf`), the name counts as not resolving and goes to the proxy, even an internal name that normally resolves here to a refused address. The proxy then decides alone where such a name goes, and a name whose DNS an attacker controls can be made to fail here, so the proxy's destination policy must refuse loopback, link-local, cloud metadata and internal ranges, and must also cover internal names that normally resolve locally. A default Squid does not: add a `dst` ACL that denies `0.0.0.0`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `192.0.0.192`, `::`, `::1`, `fc00::/7`, `fe80::/10`, `64:ff9b::/96` and `64:ff9b:1::/48`, the addresses the backend itself refuses. Leave out the two NAT64 prefixes when the proxy itself reaches IPv4 hosts through NAT64. The backend counts each name it leaves to the proxy in `ak_env_proxy_delegated_total{surface}`.
 
 On a seeding or low-side instance, pointing every Remote at a logging forward
 proxy gives you a ledger of every upstream request, which the checklist below

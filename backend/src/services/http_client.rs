@@ -53,7 +53,8 @@ fn log_proxy_env() {
         let no = std::env::var("NO_PROXY")
             .or_else(|_| std::env::var("no_proxy"))
             .ok();
-        if https.is_some() || http.is_some() || all.is_some() {
+        let resolves = crate::services::env_proxy_guard::env_proxy_resolves_destinations();
+        if crate::services::env_proxy_guard::env_proxy_configured() {
             // A proxy env value may embed `user:pass@` userinfo, which this
             // line previously printed verbatim at INFO. Redact it — the same
             // rule the per-repository egress proxy applies to its stored URL
@@ -73,11 +74,33 @@ fn log_proxy_env() {
             warn_on_env_proxy_posture(
                 crate::services::env_proxy_guard::upstream_env_proxy_mode(),
                 crate::api::validation::upstream_allow_private_ips_enabled(),
+                resolves,
             );
+            warn_on_delegated_resolution(resolves, true);
         } else {
             tracing::debug!("No HTTP proxy environment variables set");
+            warn_on_delegated_resolution(resolves, false);
         }
     });
+}
+
+/// Startup note for `AK_ENV_PROXY_RESOLVES_DESTINATIONS` (#6747, #7226).
+/// Returns the message for tests.
+fn warn_on_delegated_resolution(enabled: bool, proxy_configured: bool) -> Option<&'static str> {
+    if !enabled {
+        return None;
+    }
+    if !proxy_configured {
+        const MSG: &str = "AK_ENV_PROXY_RESOLVES_DESTINATIONS=true has no effect: no HTTP_PROXY, \
+             HTTPS_PROXY or ALL_PROXY is set";
+        tracing::warn!("{MSG}");
+        return Some(MSG);
+    }
+    const MSG: &str = "AK_ENV_PROXY_RESOLVES_DESTINATIONS=true: a proxied host name that does not \
+         resolve here goes to the environment proxy without an address check. The proxy's \
+         destination policy must refuse loopback, link-local, metadata and internal ranges";
+    tracing::warn!(target: "security", "{MSG}");
+    Some(MSG)
 }
 
 /// Startup note on how the guarded clients use a detected environment proxy
@@ -85,6 +108,7 @@ fn log_proxy_env() {
 fn warn_on_env_proxy_posture(
     mode: crate::services::env_proxy_guard::UpstreamEnvProxyMode,
     upstream_allow_private_ips: bool,
+    resolves_destinations: bool,
 ) -> Option<&'static str> {
     use crate::services::env_proxy_guard::UpstreamEnvProxyMode;
     match mode {
@@ -94,6 +118,15 @@ fn warn_on_env_proxy_posture(
                  directly; webhook, SSO and internal-service requests still use the proxy"
             );
             None
+        }
+        UpstreamEnvProxyMode::Check if !upstream_allow_private_ips && resolves_destinations => {
+            const MSG: &str = "Outbound requests go through the environment proxy. Each \
+                 destination that resolves here is checked here first, but the proxy resolves \
+                 it again on its own: give the proxy a destination policy that refuses \
+                 loopback, link-local, metadata and internal ranges, or set \
+                 AK_UPSTREAM_ENV_PROXY=ignore to keep upstream fetches off the proxy";
+            tracing::warn!(target: "security", "{MSG}");
+            Some(MSG)
         }
         UpstreamEnvProxyMode::Check if !upstream_allow_private_ips => {
             const MSG: &str = "Outbound requests go through the environment proxy. Each \
@@ -720,9 +753,7 @@ fn ssrf_redirect_policy_with(
 ) -> Policy {
     Policy::custom(move |attempt| {
         let blocked = match &guard {
-            Some(g) if g.proxies(attempt.url()) => {
-                crate::api::validation::is_blocked_url_fail_closed(attempt.url(), g.ctx())
-            }
+            Some(g) if g.proxies(attempt.url()) => g.check_redirect(attempt.url()),
             _ => is_blocked(attempt.url()),
         };
         if let Some(reason) = blocked {
@@ -1351,10 +1382,12 @@ mod tests {
         // sets a process-wide `HTTP_PROXY` while building its own client: a
         // lock only helps while every call site remembers to take it, and this
         // round-trip must reach the test's own listener (#3377).
-        let client = large_object_client_builder(true)
-            .no_proxy()
-            .build()
-            .expect("build large-object client");
+        let client = build_client_outside_proxy_env_window(|| {
+            large_object_client_builder(true)
+                .no_proxy()
+                .build()
+                .expect("build large-object client")
+        });
         let (headers_received_tx, headers_received_rx) = tokio::sync::oneshot::channel::<()>();
         let request = tokio::spawn(async move {
             let response = client
@@ -1533,7 +1566,7 @@ mod tests {
 
     /// Every variable the environment proxy matcher and the upstream mode
     /// read, plus a mixed-case spelling the matcher must ignore.
-    const ENV_PROXY_VARS_5459: [&str; 11] = [
+    const ENV_PROXY_VARS_5459: [&str; 12] = [
         "HTTP_PROXY",
         "http_proxy",
         "HTTPS_PROXY",
@@ -1545,6 +1578,7 @@ mod tests {
         "REQUEST_METHOD",
         "Http_Proxy",
         "AK_UPSTREAM_ENV_PROXY",
+        "AK_ENV_PROXY_RESOLVES_DESTINATIONS",
     ];
 
     /// Run `build` with only `vars` set among [`ENV_PROXY_VARS_5459`], under
@@ -1952,18 +1986,21 @@ mod tests {
     #[test]
     fn test_env_proxy_startup_warning_5459() {
         use crate::services::env_proxy_guard::UpstreamEnvProxyMode;
-        let msg =
-            super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Check, false).expect("warning");
+        let msg = super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Check, false, false)
+            .expect("warning");
         assert!(msg.contains("destination policy"), "{msg}");
         assert!(msg.contains("AK_UPSTREAM_ENV_PROXY=ignore"), "{msg}");
-        assert_eq!(
-            super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Check, true),
-            None
-        );
-        assert_eq!(
-            super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Ignore, false),
-            None
-        );
+        assert!(msg.contains("Each destination is resolved"), "{msg}");
+        for resolves in [false, true] {
+            assert_eq!(
+                super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Check, true, resolves),
+                None
+            );
+            assert_eq!(
+                super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Ignore, false, resolves),
+                None
+            );
+        }
     }
 
     /// A local stand-in for the operator's proxy. The URL is an IP literal,
@@ -2375,6 +2412,370 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
+    // #6747, #7226: a proxy that resolves destinations itself
+    // -------------------------------------------------------------------
+
+    const RESOLVES_7226: (&str, &str) = ("AK_ENV_PROXY_RESOLVES_DESTINATIONS", "true");
+
+    /// A host with no external DNS: `rebound.example` answers loopback,
+    /// `mirror.example` a private address (an internal zone the host does
+    /// resolve), `slow.example` never answers, every other name fails.
+    fn no_external_dns_7226() -> Lookup {
+        std::sync::Arc::new(|host: String| {
+            Box::pin(async move {
+                match host.as_str() {
+                    "rebound.example" => Ok(vec!["127.0.0.1".parse().unwrap()]),
+                    "mirror.example" => Ok(vec!["10.0.0.7".parse().unwrap()]),
+                    "slow.example" => std::future::pending().await,
+                    _ => Err(std::io::Error::other("SERVFAIL")),
+                }
+            })
+        })
+    }
+
+    /// The 502 a test proxy answers with.
+    const PROXY_502_7226: &[u8] =
+        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    /// With the mode on, every guarded client hands a name the resolver here
+    /// answers without an address to the proxy: an absolute-form `GET` for
+    /// `http://`, a `CONNECT` for `https://`. Refused before the proxy on
+    /// main.
+    #[tokio::test]
+    async fn test_resolving_proxy_carries_names_that_do_not_resolve_here_7226() {
+        for (name, builder) in [
+            (
+                "upstream",
+                base_client_builder as fn() -> reqwest::ClientBuilder,
+            ),
+            ("webhook", webhook_client_builder),
+            ("sso", sso_client_builder),
+            ("internal", internal_service_client_builder),
+        ] {
+            for (var, scheme) in [("HTTP_PROXY", "http"), ("HTTPS_PROXY", "https")] {
+                let (listener, proxy_url) = proxy_listener_5459().await;
+                let client =
+                    with_env_proxy_5459(&[(var, proxy_url.as_str()), RESOLVES_7226], || {
+                        crate::services::env_proxy_guard::TEST_LOOKUP
+                            .with(|l| *l.borrow_mut() = Some(no_external_dns_7226()));
+                        let client = build_5459(builder());
+                        crate::services::env_proxy_guard::TEST_LOOKUP
+                            .with(|l| *l.borrow_mut() = None);
+                        client
+                    });
+                let request = tokio::spawn(async move {
+                    client
+                        .get(format!("{scheme}://repo1.maven.org/maven2/"))
+                        .send()
+                        .await
+                });
+                let line =
+                    next_proxy_request_5459(&listener, Duration::from_secs(10), PROXY_502_7226)
+                        .await
+                        .unwrap_or_else(|| panic!("{name}: {scheme}: never reached the proxy"));
+                let expected = match scheme {
+                    "http" => "GET http://repo1.maven.org/maven2/ HTTP/1.1",
+                    _ => "CONNECT repo1.maven.org:443 HTTP/1.1",
+                };
+                assert_eq!(line, expected, "{name}");
+                let _ = tokio::time::timeout(Duration::from_secs(5), request).await;
+            }
+        }
+    }
+
+    /// The upstream send path's per-request check leaves such a name to the
+    /// proxy too, also on a reused plain-HTTP proxy connection.
+    #[tokio::test]
+    async fn test_upstream_send_path_leaves_unresolved_names_to_the_proxy_7226() {
+        let (listener, proxy_url) = proxy_listener_5459().await;
+        let vars = [("HTTP_PROXY", proxy_url.as_str()), RESOLVES_7226];
+        let guard = guard_5459(&vars, no_external_dns_7226());
+        let _override = UpstreamGuardOverride5459::install(guard.clone());
+        let client = with_env_proxy_5459(&vars, || {
+            build_5459(super::upstream_client_builder(Some(guard)))
+        });
+        let (seen, proxy) = keep_alive_proxy_5459(listener);
+        for path in ["first", "second"] {
+            let resp = crate::services::upstream_tracing::send_upstream(
+                client.get(format!("http://repo1.maven.example/{path}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{path}: {e:?}"));
+            assert_eq!(resp.text().await.unwrap(), "ok", "{path}");
+        }
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![
+                (
+                    1,
+                    "GET http://repo1.maven.example/first HTTP/1.1".to_string()
+                ),
+                (
+                    1,
+                    "GET http://repo1.maven.example/second HTTP/1.1".to_string()
+                ),
+            ]
+        );
+        proxy.abort();
+    }
+
+    /// With the mode on, only a name the resolver here answers without an
+    /// address is left to the proxy. Literals, the blocked names, a name
+    /// resolving to a refused address, a lookup that times out, a
+    /// single-label name, a private suffix and an IP-like last label are
+    /// refused as before. With the mode off, or set to anything but `true`/`1`, a name
+    /// that does not resolve is refused.
+    #[tokio::test(start_paused = true)]
+    async fn test_resolving_proxy_keeps_every_check_that_needs_no_dns_7226() {
+        let proxy = ("HTTP_PROXY", "http://proxy.example:3128");
+        let on = guard_5459(&[proxy, RESOLVES_7226], no_external_dns_7226());
+        for (host, refused) in [
+            ("repo1.maven.org", None),
+            ("Repo1.Maven.Org.", None),
+            ("slow.example", Some("unresolved")),
+            ("rebound.example", Some("ip")),
+            ("mirror.example", Some("ip")),
+            ("127.0.0.1", Some("ip")),
+            ("10.0.0.1", Some("ip")),
+            ("169.254.169.254", Some("ip")),
+            ("100.100.100.200", Some("ip")),
+            ("[::1]", Some("ip")),
+            ("[::ffff:127.0.0.1]", Some("ip")),
+            ("[::ffff:169.254.169.254]", Some("ip")),
+            ("[::127.0.0.1]", Some("ip")),
+            ("[fd00::1]", Some("ip")),
+            ("[fe80::1]", Some("ip")),
+            ("localhost", Some("hostname")),
+            ("api.localhost", Some("hostname")),
+            ("metadata.google.internal", Some("hostname")),
+            ("postgres", Some("hostname")),
+            ("intranet", Some("unresolved")),
+            ("intranet.", Some("unresolved")),
+            ("nexus.internal", Some("unresolved")),
+            ("printer.local", Some("unresolved")),
+            ("nas.home.arpa", Some("unresolved")),
+            ("box.localdomain", Some("unresolved")),
+            ("NEXUS.INTERNAL.", Some("unresolved")),
+            ("kubernetes.default.svc", Some("unresolved")),
+            ("vault.service.consul", Some("unresolved")),
+            ("git.corp", Some("unresolved")),
+            ("x.home", Some("unresolved")),
+            ("x.intranet", Some("unresolved")),
+            ("x.private", Some("unresolved")),
+            ("nas.lan", Some("unresolved")),
+            ("ci.test", Some("unresolved")),
+            ("0x7f.1", Some("unresolved")),
+            ("10.0.0.1.2", Some("unresolved")),
+        ] {
+            let got = on.check(host).await.err();
+            assert_eq!(
+                got.as_ref().map(BlockReason::metric_label),
+                refused,
+                "{host}: {got:?}"
+            );
+        }
+        for vars in [
+            &[proxy][..],
+            &[proxy, ("AK_ENV_PROXY_RESOLVES_DESTINATIONS", "false")][..],
+            &[proxy, ("AK_ENV_PROXY_RESOLVES_DESTINATIONS", "yes")][..],
+        ] {
+            let off = guard_5459(vars, no_external_dns_7226());
+            let got = off.check("repo1.maven.org").await.err();
+            assert_eq!(
+                got.as_ref().map(BlockReason::metric_label),
+                Some("unresolved"),
+                "{vars:?}"
+            );
+        }
+    }
+
+    /// Through the production client with the mode on: literal loopback and
+    /// metadata destinations and `localhost` are refused before the proxy.
+    #[tokio::test]
+    async fn test_resolving_proxy_still_refuses_literals_before_the_proxy_7226() {
+        let (listener, proxy_url) = proxy_listener_5459().await;
+        let client = with_env_proxy_5459(
+            &[
+                ("HTTP_PROXY", proxy_url.as_str()),
+                ("HTTPS_PROXY", proxy_url.as_str()),
+                RESOLVES_7226,
+            ],
+            || build_5459(base_client_builder()),
+        );
+        for dest in [
+            "http://127.0.0.1:9/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://[::1]:9/",
+            "http://localhost:9/",
+            "https://metadata.google.internal/",
+            "http://[::127.0.0.1]:9/",
+        ] {
+            assert_ssrf_refusal_5459(client.get(dest).send().await, dest);
+            let reached = next_proxy_request_5459(&listener, Duration::from_millis(200), b"").await;
+            assert_eq!(reached, None, "{dest} reached the proxy");
+        }
+    }
+
+    /// With the mode on, a `NO_PROXY` destination still connects directly:
+    /// `localhost` is refused by the connect-time resolver and a name that
+    /// does not resolve fails, neither reaches the proxy.
+    #[tokio::test]
+    async fn test_resolving_proxy_leaves_no_proxy_destinations_direct_7226() {
+        let (listener, proxy_url) = proxy_listener_5459().await;
+        let client = with_env_proxy_5459(
+            &[
+                ("HTTP_PROXY", proxy_url.as_str()),
+                ("NO_PROXY", "localhost,.ak-7226.invalid"),
+                RESOLVES_7226,
+            ],
+            || build_5459(base_client_builder()),
+        );
+        assert_ssrf_refusal_5459(client.get("http://localhost:9/").send().await, "localhost");
+        let reached = next_proxy_request_5459(&listener, Duration::from_millis(200), b"").await;
+        assert_eq!(reached, None, "localhost reached the proxy");
+        let direct = client.get("http://repo1.ak-7226.invalid/").send().await;
+        assert!(direct.is_err(), "{direct:?}");
+        let reached = next_proxy_request_5459(&listener, Duration::from_millis(200), b"").await;
+        assert_eq!(reached, None, "a NO_PROXY name reached the proxy");
+    }
+
+    /// With the mode on, a redirect hop the proxy would carry follows to a
+    /// name that does not resolve here, and a hop to loopback is still
+    /// refused before the proxy.
+    #[tokio::test]
+    async fn test_resolving_proxy_redirect_hops_7226() {
+        for (location, followed) in [
+            ("http://cdn.ak-7226.invalid/blob", true),
+            ("http://127.0.0.1:9/latest/meta-data/", false),
+            ("http://registry.svc/", false),
+        ] {
+            let (listener, proxy_url) = proxy_listener_5459().await;
+            let client =
+                with_env_proxy_5459(&[("HTTP_PROXY", proxy_url.as_str()), RESOLVES_7226], || {
+                    // The system resolver looks the hop up twice (`.invalid`
+                    // never resolves), so allow more than one lookup budget.
+                    base_client_builder()
+                        .timeout(Duration::from_secs(15))
+                        .build()
+                        .expect("build client")
+                });
+            let request =
+                tokio::spawn(async move { client.get("http://93.184.216.34/pkg").send().await });
+            let respond = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            let line =
+                next_proxy_request_5459(&listener, Duration::from_secs(5), respond.as_bytes())
+                    .await
+                    .expect("the public destination reaches the proxy");
+            assert_eq!(line, "GET http://93.184.216.34/pkg HTTP/1.1");
+            if followed {
+                let hop =
+                    next_proxy_request_5459(&listener, Duration::from_secs(10), PROXY_502_7226)
+                        .await;
+                assert_eq!(hop, Some(format!("GET {location} HTTP/1.1")), "{location}");
+                let _ = tokio::time::timeout(Duration::from_secs(5), request).await;
+                continue;
+            }
+            let result = tokio::time::timeout(Duration::from_secs(10), request)
+                .await
+                .expect("request finishes")
+                .expect("request task");
+            assert_ssrf_refusal_5459(result, location);
+            let hop = next_proxy_request_5459(&listener, Duration::from_millis(200), b"").await;
+            assert_eq!(hop, None, "{location}: the refused hop reached the proxy");
+        }
+    }
+
+    /// `AK_ENV_PROXY_RESOLVES_DESTINATIONS`: on for `true` or `1` in any
+    /// case, off when unset and for anything else.
+    #[test]
+    fn test_env_proxy_resolves_destinations_parsing_7226() {
+        use crate::services::env_proxy_guard::env_proxy_resolves_destinations;
+        for (value, on) in [
+            (None, false),
+            (Some(""), false),
+            (Some("false"), false),
+            (Some("0"), false),
+            (Some("yes"), false),
+            (Some("on"), false),
+            (Some("true"), true),
+            (Some(" TRUE "), true),
+            (Some("1"), true),
+        ] {
+            let vars: Vec<(&str, &str)> = value
+                .map(|v| ("AK_ENV_PROXY_RESOLVES_DESTINATIONS", v))
+                .into_iter()
+                .collect();
+            assert_eq!(
+                with_env_proxy_5459(&vars, env_proxy_resolves_destinations),
+                on,
+                "{value:?}"
+            );
+        }
+    }
+
+    /// The startup note names the proxy's duty when the mode is on, and says
+    /// it does nothing without a proxy.
+    #[test]
+    fn test_resolving_proxy_startup_warning_7226() {
+        let msg = super::warn_on_delegated_resolution(true, true).expect("warning");
+        assert!(msg.contains("destination policy"), "{msg}");
+        let msg = super::warn_on_delegated_resolution(true, false).expect("warning");
+        assert!(msg.contains("no effect"), "{msg}");
+        assert_eq!(super::warn_on_delegated_resolution(false, true), None);
+        assert_eq!(super::warn_on_delegated_resolution(false, false), None);
+    }
+
+    /// With delegation on, the posture warning no longer says every
+    /// destination is resolved here, only those that resolve
+    #[test]
+    fn test_env_proxy_posture_warning_with_delegation_7226() {
+        use crate::services::env_proxy_guard::UpstreamEnvProxyMode;
+        let msg = super::warn_on_env_proxy_posture(UpstreamEnvProxyMode::Check, false, true)
+            .expect("warning");
+        assert!(msg.contains("destination that resolves here"), "{msg}");
+        assert!(!msg.contains("Each destination is resolved"), "{msg}");
+        assert!(msg.contains("destination policy"), "{msg}");
+    }
+
+    /// Proxy variables set to the empty string, as docker-compose.yml sets
+    /// them by default, are no proxy, so the startup log takes the "no
+    /// effect" branch
+    #[test]
+    fn test_empty_proxy_vars_are_not_a_configured_proxy_7226() {
+        use crate::services::env_proxy_guard::env_proxy_configured;
+        let empty = [("HTTP_PROXY", ""), ("HTTPS_PROXY", " "), ("ALL_PROXY", "")];
+        assert!(!with_env_proxy_5459(&empty, env_proxy_configured));
+        assert!(!with_env_proxy_5459(&[], env_proxy_configured));
+        for var in ["HTTP_PROXY", "https_proxy", "ALL_PROXY"] {
+            assert!(
+                with_env_proxy_5459(&[(var, "http://proxy.example:3128")], env_proxy_configured),
+                "{var}"
+            );
+        }
+    }
+
+    /// A delegated destination is counted by surface, a refused one is not
+    #[test]
+    fn test_delegated_destinations_are_counted_7226() {
+        use crate::services::metrics_service::capture_counters_async;
+        let proxy = ("HTTP_PROXY", "http://proxy.example:3128");
+        let on = guard_5459(&[proxy, RESOLVES_7226], no_external_dns_7226());
+        let ((), counted) = capture_counters_async(|| async {
+            assert!(on.check("repo1.maven.org").await.is_ok());
+            assert!(on.check("nexus.internal").await.is_err());
+        });
+        assert_eq!(
+            counted.get("ak_env_proxy_delegated_total", &[("surface", "upstream")]),
+            1
+        );
+        assert_eq!(counted.get("ak_env_proxy_delegated_total", &[]), 1);
+    }
+
+    // -------------------------------------------------------------------
     // read_json_capped (#2834): OIDC outbound response-size cap
     // -------------------------------------------------------------------
 
@@ -2745,6 +3146,11 @@ mod tests {
         let expected = format!("artifact-keeper/{}", env!("CARGO_PKG_VERSION"));
         assert_eq!(super::DEFAULT_USER_AGENT, expected);
 
+        // Built under the lock: a guard built while a sibling test has the
+        // proxy variables set keeps its connector check after `no_proxy()`.
+        let proxy_env_guard = PROXY_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let builders = [
             ("base", base_client_builder()),
             ("internal", internal_service_client_builder()),
@@ -2757,6 +3163,7 @@ mod tests {
                 super::server_side_copy_client_builder(true),
             ),
         ];
+        drop(proxy_env_guard);
 
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(method("GET"))

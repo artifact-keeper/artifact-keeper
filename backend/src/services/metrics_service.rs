@@ -204,6 +204,14 @@ pub fn record_ssrf_block(surface: &'static str) {
     counter!("ak_ssrf_blocks_total", "surface" => surface).increment(1);
 }
 
+/// Count one destination that did not resolve here and went to the
+/// environment proxy without an address check, under
+/// `AK_ENV_PROXY_RESOLVES_DESTINATIONS` (#7226), by the same surfaces as
+/// [`record_ssrf_block`].
+pub fn record_env_proxy_delegated(surface: &'static str) {
+    counter!("ak_env_proxy_delegated_total", "surface" => surface).increment(1);
+}
+
 /// Where a rejected credential was presented, for `ak_auth_failures_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthFailureSurface {
