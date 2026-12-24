@@ -473,8 +473,10 @@ fn sumdb_cache_check(
 /// any fetch off the configured upstream (#4399). The Remote's upstream
 /// credentials are never sent: they follow only its configured upstream.
 ///
-/// A Hosted repository, or a Virtual without a Remote member, has no proxy
-/// cache to use and keeps the uncached pass-through ([`proxy_sumdb`]).
+/// A Hosted repository, or a Virtual without a Remote member the caller may
+/// read, has no proxy cache to use and keeps the uncached pass-through
+/// ([`proxy_sumdb`]). An anonymous caller of a public Virtual over private
+/// members gets that pass-through too, not the #6494 challenge
 async fn serve_sumdb(
     state: &SharedState,
     auth: Option<&AuthExtension>,
@@ -494,7 +496,10 @@ async fn serve_sumdb(
             .map(|upstream| (repo.id, repo.key.clone(), upstream.clone()))
             .collect()
     } else if repo.repo_type == RepositoryType::Virtual {
-        proxy_helpers::authorized_virtual_members(&state.db, auth, repo.id)
+        // Plain form, not the #6494 challenge: no readable member only means
+        // no cache to go through, the checksum database is public
+        let members = proxy_helpers::fetch_virtual_members(&state.db, repo.id).await?;
+        proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo.id, members)
             .await?
             .into_iter()
             .filter(|member| member.repo_type == RepositoryType::Remote)
@@ -1863,9 +1868,10 @@ async fn download_zip(
                 // #3178: authorize the member set against the CALLER before any
                 // format-specific filtering, so a member this caller could not
                 // read directly can never reach the byte resolver.
-                let members =
-                    proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo.id, members)
-                        .await?;
+                let members = proxy_helpers::try_authorize_virtual_members_or_challenge(
+                    &state.db, auth, repo.id, members,
+                )
+                .await?;
                 let mut allowed = Vec::with_capacity(members.len());
                 let mut blocked_response = None;
                 for member in members {
@@ -5873,6 +5879,44 @@ mod sumdb_cache_5344_tests {
             StatusCode::OK,
             "served with the sumdb unreachable"
         );
+    }
+
+    /// #6494 review: an anonymous checksum lookup on a public Go virtual whose
+    /// members are all private keeps the pass-through to the checksum
+    /// database. The `go` command uses the first `GOPROXY` entry that answers
+    /// `supported`, so a 401 here failed verification of public modules
+    #[tokio::test]
+    async fn sumdb_on_a_public_virtual_over_private_members_passes_through_for_anonymous_6494() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (virtual_id, virtual_key, virtual_dir) = tdh::create_repo(&pool, "virtual", "go").await;
+        let (member_id, _member_key, member_dir) = tdh::create_repo(&pool, "remote", "go").await;
+        tdh::link_virtual_member(&pool, virtual_id, member_id, 1).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        let cache = tempfile::tempdir().expect("tempdir");
+        let cache_path = cache.path().to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), cache_path);
+        let state = tdh::build_state_with_proxy(pool.clone(), cache_path, proxy);
+        let app = tdh::router_anon(super::router(), state);
+        let server = MockServer::start().await;
+        mount_sumdb(&server, 100).await;
+        let sumdb = server.uri();
+
+        let mut answers = Vec::new();
+        for path in [LOOKUP, LATEST, TILE] {
+            let (status, body, _) = get_sumdb(&app, &sumdb, &virtual_key, path).await;
+            answers.push((path, status, body));
+        }
+        let lookup_hits = hits(&server, LOOKUP).await;
+
+        tdh::cleanup_member_repo(&pool, member_id, &member_dir).await;
+        tdh::cleanup_member_repo(&pool, virtual_id, &virtual_dir).await;
+        for (path, status, _) in &answers {
+            assert_eq!(*status, StatusCode::OK, "{path}: not the 401 challenge");
+        }
+        assert_eq!(&answers[0].2[..], LOOKUP_BODY.as_bytes());
+        assert_eq!(lookup_hits, 1, "answered by the checksum database");
     }
 
     #[test]

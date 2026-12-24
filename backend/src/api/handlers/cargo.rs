@@ -2520,7 +2520,7 @@ async fn download(
                 // it.
                 let members = proxy_helpers::fetch_virtual_members(&state.db, repo.id).await?;
                 let had_members = !members.is_empty();
-                let members = proxy_helpers::try_authorize_virtual_members(
+                let members = proxy_helpers::try_authorize_virtual_members_or_challenge(
                     &state.db,
                     auth.as_ref(),
                     repo.id,
@@ -9223,62 +9223,79 @@ mod age_gate_tests {
     /// collapse, and reproduce it EXACTLY: a bespoke `(NOT_FOUND, "Artifact not
     /// found in any member repository")` tuple would differ from the empty-list
     /// arm both in body text and in content type (`text/plain` against the JSON
-    /// error envelope), so an anonymous caller could distinguish "this virtual
-    /// is empty" from "this virtual has members you may not see" — which is the
-    /// oracle #3452 closed. Both arms must answer
-    /// [`proxy_helpers::NO_ACCESSIBLE_MEMBERS_MSG`] through
-    /// `no_accessible_members_response`.
+    /// error envelope), so a signed-in caller could distinguish "this virtual
+    /// is empty" from "this virtual has members you may not see", which is the
+    /// oracle #3452 closed. An anonymous caller of a virtual whose members it
+    /// may not read gets the 401 challenge instead (#6494)
     #[tokio::test]
-    async fn test_virtual_download_hides_unreadable_members_behind_the_shared_404_3480() {
-        let expected_body = format!(
-            "{{\"code\":\"NOT_FOUND\",\"message\":\"{}\"}}",
-            proxy_helpers::NO_ACCESSIBLE_MEMBERS_MSG
-        );
-
-        // A virtual whose only member is private and gated. The anonymous
-        // caller may read none of it.
+    async fn test_virtual_download_filtered_and_empty_share_the_404_3480() {
+        // A virtual whose only member is private and gated
         let Some(mut private_rig) = VirtualRig::new(true).await else {
             return;
         };
         let _private = private_rig.add_remote(1, true, false).await;
-        let (private_status, private_bytes, private_headers) = private_rig
+        let (outsider_id, outsider_name) = tdh::create_user(&private_rig.virt.pool).await;
+        let outsider = tdh::make_auth(outsider_id, &outsider_name);
+        let get_as_outsider = |rig: &VirtualRig| {
+            tdh::send_with_headers(
+                tdh::router_with_auth(mounted_router(), rig.state.clone(), outsider.clone()),
+                tdh::get(rig.download_uri("hidden-crate", "1.0.0")),
+            )
+        };
+        let (anon_status, _, anon_headers) = private_rig
             .get(private_rig.download_uri("hidden-crate", "1.0.0"))
             .await;
+        let filtered = get_as_outsider(&private_rig).await;
 
         // A virtual with no members at all, which lands in the empty-list arm
-        // of `resolve_virtual_download_from_members`.
+        // of `resolve_virtual_download_from_members`
         let Some(empty_rig) = VirtualRig::new(true).await else {
+            tdh::cleanup_user(&private_rig.virt.pool, outsider_id).await;
             private_rig.teardown().await;
             return;
         };
-        let (empty_status, empty_bytes, empty_headers) = empty_rig
-            .get(empty_rig.download_uri("hidden-crate", "1.0.0"))
-            .await;
+        let empty = get_as_outsider(&empty_rig).await;
 
+        tdh::cleanup_user(&private_rig.virt.pool, outsider_id).await;
         private_rig.teardown().await;
         empty_rig.teardown().await;
 
-        let content_type = |headers: &HeaderMap| {
-            headers
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.to_string())
+        let shape = |(status, body, headers): &(StatusCode, Bytes, HeaderMap)| {
+            (
+                *status,
+                String::from_utf8_lossy(body).to_string(),
+                headers
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string),
+            )
         };
-        assert_eq!(empty_status, StatusCode::NOT_FOUND);
-        assert_eq!(String::from_utf8_lossy(&empty_bytes), expected_body);
+        assert_eq!(empty.0, StatusCode::NOT_FOUND);
         assert_eq!(
-            (
-                private_status,
-                String::from_utf8_lossy(&private_bytes).to_string(),
-                content_type(&private_headers)
-            ),
-            (
-                empty_status,
-                String::from_utf8_lossy(&empty_bytes).to_string(),
-                content_type(&empty_headers)
-            ),
-            "a caller who may read no member must not be able to tell that \
-             the virtual has members at all"
+            String::from_utf8_lossy(&empty.1),
+            format!(
+                "{{\"code\":\"NOT_FOUND\",\"message\":\"{}\"}}",
+                proxy_helpers::NO_ACCESSIBLE_MEMBERS_MSG
+            )
+        );
+        assert_eq!(
+            shape(&filtered),
+            shape(&empty),
+            "a signed-in caller who may read no member must not be able to \
+             tell that the virtual has members at all"
+        );
+        assert_eq!(
+            anon_status,
+            StatusCode::UNAUTHORIZED,
+            "#6494: an anonymous caller of a virtual whose members are all \
+             private is challenged"
+        );
+        assert!(
+            anon_headers
+                .get_all("www-authenticate")
+                .iter()
+                .any(|v| v == "Basic realm=\"artifact-keeper\""),
+            "the challenge carries Basic: {anon_headers:?}"
         );
     }
 

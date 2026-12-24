@@ -4901,11 +4901,14 @@ where
     // Fallible (#4308): a DB failure while authorizing is a retryable 503, not
     // the empty set, which would answer the definitive 404 below and let a
     // client cache a miss for an artifact that exists.
-    let members = try_authorize_virtual_members(db, auth, virtual_repo_id, members).await?;
+    let members =
+        try_authorize_virtual_members_or_challenge(db, auth, virtual_repo_id, members).await?;
     if had_members && members.is_empty() {
-        // Do NOT fall through to a DIFFERENT message: that would distinguish
-        // "this virtual is empty" from "this virtual has members you may not
-        // see", an existence oracle over private repositories. Both arms now
+        // Reached only by a signed-in caller, anonymous got the challenge
+        // above (#6494). Do NOT fall through to a DIFFERENT message: that
+        // would distinguish "this virtual is empty" from "this virtual has
+        // members you may not see", an existence oracle over private
+        // repositories. Both arms now
         // answer `no_accessible_members_response`, which is what makes that
         // property hold — this arm used to say "Artifact not found in any
         // member repository" while the empty arm below said "Virtual repository
@@ -5565,7 +5568,9 @@ where
     // probed. The collapsed message is deliberate — see `resolve_virtual_
     // download` for why it must not be distinguishable from a genuine miss.
     // Fallible (#4308): an authorization query failure answers 503, not 404.
-    let members = try_authorize_virtual_members(&state.db, auth, virtual_repo_id, members).await?;
+    let members =
+        try_authorize_virtual_members_or_challenge(&state.db, auth, virtual_repo_id, members)
+            .await?;
     if members.is_empty() {
         return Err(no_accessible_members_response());
     }
@@ -7555,10 +7560,11 @@ pub async fn try_authorize_virtual_members(
 /// Record, in the SERVER LOG only, that caller authorization removed members
 /// from a virtual walk — the operator-facing half of #3452.
 ///
-/// Every caller collapses a fully-filtered member set into the same not-found
-/// the genuinely-empty set produces, deliberately, so the response is not an
-/// existence oracle over private repositories (see
-/// [`NO_ACCESSIBLE_MEMBERS_MSG`]). The cost of that collapse was that an
+/// For a signed-in caller every walk collapses a fully-filtered member set into
+/// the same not-found the genuinely-empty set produces, deliberately, so the
+/// response is not an existence oracle over private repositories (see
+/// [`NO_ACCESSIBLE_MEMBERS_MSG`]). An anonymous caller gets the 401 of
+/// [`try_authorize_virtual_members_or_challenge`] instead (#6494). The cost of that collapse was that an
 /// operator had no way to tell the two apart EITHER: one reporter re-checked
 /// the members through the admin API, found them configured exactly as
 /// expected, and filed a member-resolution bug against a working resolver.
@@ -7637,18 +7643,47 @@ pub async fn authorized_virtual_members(
     virtual_repo_id: Uuid,
 ) -> Result<Vec<Repository>, Response> {
     let members = fetch_virtual_members(db, virtual_repo_id).await?;
-    try_authorize_virtual_members(db, auth, virtual_repo_id, members).await
+    try_authorize_virtual_members_or_challenge(db, auth, virtual_repo_id, members).await
+}
+
+/// [`try_authorize_virtual_members`] for a path that answers a package client:
+/// an anonymous caller who may read none of the members gets the 401
+/// challenge a private repository answers, not the empty set (#6494). Maven
+/// and Gradle send configured credentials only after a challenge, so the 404
+/// the empty set led to made a public virtual over private members unusable
+/// for them. It tells an anonymous caller that the virtual has members it may
+/// not read, which the shared 404 of #3452 hid. A virtual with no members
+/// keeps that 404. Aggregating callers that read any `Err` as a database
+/// failure keep the plain form
+pub async fn try_authorize_virtual_members_or_challenge(
+    db: &PgPool,
+    auth: Option<&crate::api::middleware::auth::AuthExtension>,
+    virtual_repo_id: Uuid,
+    members: Vec<Repository>,
+) -> Result<Vec<Repository>, Response> {
+    let had_members = !members.is_empty();
+    let readable = try_authorize_virtual_members(db, auth, virtual_repo_id, members).await?;
+    if auth.is_none() && had_members && readable.is_empty() {
+        return Err(crate::api::middleware::auth::negotiable_unauthorized_response());
+    }
+    Ok(readable)
 }
 
 /// The ONE 404 body every virtual-repository member walk answers with when it
 /// resolves to zero usable members (#3452).
 ///
-/// Two conditions reach this, and they MUST stay indistinguishable on the wire:
+/// Two conditions reach this, and for a signed-in caller they MUST stay
+/// indistinguishable on the wire:
 ///
 /// 1. the virtual genuinely has no `virtual_repo_members` rows; and
 /// 2. it has members, but [`try_authorize_virtual_members`] dropped every one
 ///    of them — the caller holds no read grant on any member, or a
 ///    repository-scoped token's ceiling does not carry them.
+///
+/// An anonymous caller on a path that uses
+/// [`try_authorize_virtual_members_or_challenge`] gets the 401 challenge for
+/// (2) instead (#6494), so for anonymous the pair is distinguishable there by
+/// design.
 ///
 /// Emitting different bodies for (1) and (2) is an existence oracle over
 /// private repositories: it tells an unprivileged caller "this virtual
@@ -30915,7 +30950,11 @@ mod tests {
             ids(authorized_virtual_members(&pool, Some(&member_auth), root_id).await);
         let virtual_only_visible =
             ids(authorized_virtual_members(&pool, Some(&virtual_only_auth), root_id).await);
-        let anonymous_visible = ids(authorized_virtual_members(&pool, None, root_id).await);
+        // #6494: no member readable, so anonymous gets the challenge, not a list
+        let anonymous_status = authorized_virtual_members(&pool, None, root_id)
+            .await
+            .err()
+            .map(|r| r.status());
         let member_target = resolve_virtual_deploy_target(&pool, &svc, &member_auth, root_id)
             .await
             .map(|r| r.id);
@@ -30950,8 +30989,9 @@ mod tests {
             virtual_only_visible.is_empty(),
             "a grant on the virtual's project must not leak other projects' members"
         );
-        assert!(
-            anonymous_visible.is_empty(),
+        assert_eq!(
+            anonymous_status,
+            Some(StatusCode::UNAUTHORIZED),
             "private members never reach anonymous"
         );
         assert_eq!(
@@ -32640,7 +32680,11 @@ mod virtual_read_authz_tests {
     /// see this repository exists" — where content resolution additionally
     /// requires the `read` ACTION (#3326). Both are caller-narrowing; only the
     /// second half differs.
-    const AUTHZ_CALLS: &[&str] = &["authorize_virtual_members(", "filter_visible_repo_ids("];
+    const AUTHZ_CALLS: &[&str] = &[
+        "authorize_virtual_members(",
+        "authorize_virtual_members_or_challenge(",
+        "filter_visible_repo_ids(",
+    ];
 
     /// Byte window BEFORE the call in which an explicit opt-out marker must
     /// appear for a site that is deliberately unfiltered.
@@ -33563,7 +33607,8 @@ mod proxy_download_recording_tests {
                 .find(|(n, _)| *n == file)
                 .unwrap_or_else(|| panic!("{file} is scanned"));
             assert!(
-                src.contains("try_authorize_virtual_members("),
+                src.contains("try_authorize_virtual_members(")
+                    || src.contains("try_authorize_virtual_members_or_challenge("),
                 "#4308: {file} has a virtual download path and must authorize its \
                  members through the fallible helper"
             );

@@ -2115,9 +2115,13 @@ async fn serve_virtual_metadata(
         return Err(proxy_helpers::no_accessible_members_response());
     }
 
-    let members =
-        proxy_helpers::try_authorize_virtual_members(&state.db, auth, virtual_repo.id, members)
-            .await?;
+    let members = proxy_helpers::try_authorize_virtual_members_or_challenge(
+        &state.db,
+        auth,
+        virtual_repo.id,
+        members,
+    )
+    .await?;
     // #3452: a fully-filtered member set must answer the SAME body the
     // genuinely-empty set above answers, or the pair is an existence oracle
     // over the private members this virtual aggregates.
@@ -3912,9 +3916,10 @@ async fn serve_file(
                 // as if it did not contain the artifact (404) and its existence
                 // is never leaked. Routes through the SAME helper the Maven
                 // download path uses.
-                let members =
-                    proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo.id, members)
-                        .await?;
+                let members = proxy_helpers::try_authorize_virtual_members_or_challenge(
+                    &state.db, auth, repo.id, members,
+                )
+                .await?;
                 // #3452: a fully-filtered member set must answer the SAME body
                 // the genuinely-empty set above answers, or the pair is an
                 // existence oracle over the private members this virtual
@@ -6980,6 +6985,7 @@ fn legacy_json_walk_miss(
     responses(
         (status = 200, description = "Legacy PyPI JSON document: `info` for the latest release, `releases` keyed by version, `urls` for the latest release. Download URLs point at this repository.", body = Object, content_type = "application/json"),
         (status = 403, description = "Project blocked by a curation rule"),
+        (status = 401, description = "Anonymous caller on a virtual repository none of whose members it may read"),
         (status = 404, description = "Repository or project not found"),
     )
 )]
@@ -7015,6 +7021,7 @@ async fn legacy_project_json(
     responses(
         (status = 200, description = "Legacy PyPI JSON document for one release: `info` and `urls`. Download URLs point at this repository.", body = Object, content_type = "application/json"),
         (status = 403, description = "Project or version blocked by a curation rule"),
+        (status = 401, description = "Anonymous caller on a virtual repository none of whose members it may read"),
         (status = 404, description = "Repository, project or release not found"),
     )
 )]
@@ -7675,6 +7682,7 @@ async fn pypi_xmlrpc_repo_ids(
     ),
     responses(
         (status = 200, description = "XML-RPC `methodResponse` (opaque). `browse` answers `[[name, version], ...]` from stored metadata (hosted repositories, and the hosted members of a virtual); an unknown method, a malformed request, or either method on a remote repository or a virtual without hosted members (fault -32001: the call is never forwarded upstream; JupyterLab surfaces it as a generic error, the reason is in the response) answers an XML-RPC fault, not an HTTP error.", body = String, content_type = "text/xml"),
+        (status = 401, description = "Anonymous caller on a virtual repository none of whose members it may read"),
         (status = 404, description = "Repository not found"),
         (status = 413, description = "Request body larger than 64 KiB"),
     )
@@ -20392,8 +20400,9 @@ mod tests {
         // helpers and wired them into the Maven download path, but the PyPI
         // handler was never updated, so the confused-deputy leak persisted for
         // PyPI. The fix routes serve_file's virtual branch through the SAME
-        // `authorize_virtual_members` filter Maven uses, dropping members the
-        // caller could not read directly BEFORE any of their bytes are fetched.
+        // per-member filter Maven uses (`try_authorize_virtual_members_or_challenge`),
+        // dropping members the caller could not read directly BEFORE any of
+        // their bytes are fetched.
         //
         // This guards the wiring structurally (DB-free, runs in the offline lib
         // suite): the virtual branch of serve_file MUST authorize the member
@@ -20413,10 +20422,12 @@ mod tests {
         let fetch_pos = body
             .find("fetch_virtual_members(")
             .expect("serve_file virtual branch must fetch members");
-        let authz_pos = body.find("authorize_virtual_members(").expect(
-            "serve_file MUST authorize virtual members per-caller before serving \
+        let authz_pos = body
+            .find("try_authorize_virtual_members_or_challenge(")
+            .expect(
+                "serve_file MUST authorize virtual members per-caller before serving \
              any member's bytes (#2073)",
-        );
+            );
         let loop_pos = body
             .find("for member in &members")
             .expect("serve_file must iterate virtual members");
@@ -22414,6 +22425,39 @@ mod tests {
         )
         .await;
 
+        // #6494: anonymous gets the challenge on both routes, as on the
+        // simple index, and a virtual with no members keeps the 404
+        let anon_file = describe(
+            super::serve_file(
+                &state,
+                &parent,
+                &parent_key,
+                &project,
+                sdist,
+                None,
+                &Default::default(),
+            )
+            .await,
+        )
+        .await;
+        let anon_meta = describe(
+            super::serve_virtual_metadata(&state, None, &parent, &project, None, sdist).await,
+        )
+        .await;
+        let anon_empty_file = describe(
+            super::serve_file(
+                &state,
+                &empty,
+                &empty_key,
+                &project,
+                sdist,
+                None,
+                &Default::default(),
+            )
+            .await,
+        )
+        .await;
+
         // POSITIVE CONTROL, before cleanup: a caller who MAY read the member
         // must get PAST the member gate on both routes, so an implementation
         // that refused everyone cannot satisfy the equalities below.
@@ -22486,6 +22530,9 @@ mod tests {
             "#3452: `serve_virtual_metadata` is the sibling hand-rolled walk; fixing one route \
              and not the other leaves the oracle open on `.metadata` URLs"
         );
+        assert_eq!(anon_file.0, StatusCode::UNAUTHORIZED, "#6494 download");
+        assert_eq!(anon_meta.0, StatusCode::UNAUTHORIZED, "#6494 metadata");
+        assert_eq!(anon_empty_file, expected, "#6494: no members keeps the 404");
         assert_ne!(
             walked_file.2, empty_file.2,
             "POSITIVE CONTROL (download): a caller who MAY read the member must get PAST the \
@@ -27582,7 +27629,8 @@ mod legacy_json_xmlrpc_route_tests {
             "union, deduped, sorted: {browsed}"
         );
         assert!(!browsed.contains("ak-hidden"), "{browsed}");
-        assert_eq!(status6, StatusCode::NOT_FOUND);
+        // #6494: anonymous with no readable member is challenged
+        assert_eq!(status6, StatusCode::UNAUTHORIZED);
     }
 
     /// P1: a Remote repository answers `browse` / `list_packages` with a

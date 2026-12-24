@@ -939,7 +939,8 @@ async fn resolve_manifest_owner(
     if repo.repo_type == RepositoryType::Virtual {
         let members = proxy_helpers::fetch_virtual_members(db, repo.id).await?;
         let members =
-            proxy_helpers::try_authorize_virtual_members(db, auth, repo.id, members).await?;
+            proxy_helpers::try_authorize_virtual_members_or_challenge(db, auth, repo.id, members)
+                .await?;
         for member in &members {
             if member.repo_type != RepositoryType::Local
                 && member.repo_type != RepositoryType::Staging
@@ -2441,6 +2442,36 @@ mod virtual_member_authz_tests {
             "the private member's granted principal must still read its \
              manifest through the virtual"
         );
+    }
+
+    /// #6494: a public virtual whose only member is private challenges an
+    /// anonymous manifest request, as the archive download does
+    #[tokio::test]
+    async fn virtual_manifest_challenges_anon_when_no_member_is_readable_6494() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "swift").await else {
+            return;
+        };
+        let (private_id, _private_key, private_dir) =
+            tdh::create_repo(&fx.pool, "local", "swift").await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, private_id, 1).await;
+        seed_member_release(
+            &fx.pool,
+            private_id,
+            "privscope.privpkg",
+            "1.0.0",
+            "// swift-tools-version:5.9",
+            fx.user_id,
+        )
+        .await;
+        let uri = format!("/{}/privscope/privpkg/1.0.0/Package.swift", fx.repo_key);
+        let (status, _, headers) =
+            tdh::send_with_headers(fx.router_anon(super::router()), tdh::get(uri)).await;
+
+        tdh::cleanup_member_repo(&fx.pool, private_id, &private_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(headers.contains_key("www-authenticate"));
     }
 }
 

@@ -3974,20 +3974,43 @@ fn is_anonymous_readable_format_post(path: &str) -> bool {
 /// * any Fetch Metadata header (`Sec-Fetch-Mode` / `Sec-Fetch-Site`) — these
 ///   are forbidden request headers that every modern browser attaches to
 ///   every request (navigations *and* `fetch()`/XHR) in secure contexts, and
-///   that no package-manager client sends;
+///   that the common package-manager clients do not send (Node's built-in
+///   `fetch` does, so this is a heuristic);
 /// * an `Accept` header explicitly listing `text/html` — the classic HTML
 ///   navigation signal, covering older browsers and plain-HTTP deployments
 ///   where Fetch Metadata is not sent.
 ///
 /// Pure and header-only so the negotiation is unit-testable.
 pub(crate) fn is_browser_request(headers: &HeaderMap) -> bool {
-    if headers.contains_key("sec-fetch-mode") || headers.contains_key("sec-fetch-site") {
+    if has_fetch_metadata(headers) {
         return true;
     }
     headers
         .get(axum::http::header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"))
+}
+
+/// A Fetch Metadata header (`Sec-Fetch-Mode` / `Sec-Fetch-Site`). A heuristic
+/// for a browser: browsers always send it and the common package clients do
+/// not, but Node's built-in `fetch` sets `Sec-Fetch-Mode` too, so a Node-based
+/// tool also gets the browser form
+fn has_fetch_metadata(headers: &HeaderMap) -> bool {
+    headers.contains_key("sec-fetch-mode") || headers.contains_key("sec-fetch-site")
+}
+
+/// Marks a handler's [`unauthorized_response`] that `repo_visibility_middleware`
+/// may answer in its browser form (#6494)
+#[derive(Clone, Copy)]
+pub(crate) struct NegotiableChallenge;
+
+/// [`unauthorized_response`] for a handler that cannot see the request
+/// headers. `repo_visibility_middleware` drops the Basic challenge when the
+/// request carries Fetch Metadata
+pub(crate) fn negotiable_unauthorized_response() -> Response {
+    let mut response = unauthorized_response();
+    response.extensions_mut().insert(NegotiableChallenge);
+    response
 }
 
 /// Build a 401 response with `WWW-Authenticate` challenges for both Basic
@@ -4009,6 +4032,8 @@ pub(crate) fn unauthorized_response_for(headers: &HeaderMap) -> Response {
     challenge_unauthorized_response(!is_browser_request(headers))
 }
 
+const BEARER_CHALLENGE: &str = "Bearer realm=\"artifact-keeper\", charset=\"UTF-8\"";
+
 /// Shared 401 builder. `challenge_basic = false` omits the `Basic` (and the
 /// cargo-only `Cargo`) challenge for browser requests, keeping the `Bearer`
 /// challenge so the response stays RFC 7235-compliant without triggering the
@@ -4018,10 +4043,7 @@ fn challenge_unauthorized_response(challenge_basic: bool) -> Response {
     if challenge_basic {
         builder = builder.header("WWW-Authenticate", "Basic realm=\"artifact-keeper\"");
     }
-    builder = builder.header(
-        "WWW-Authenticate",
-        "Bearer realm=\"artifact-keeper\", charset=\"UTF-8\"",
-    );
+    builder = builder.header("WWW-Authenticate", BEARER_CHALLENGE);
     if challenge_basic {
         // Signals cargo 1.67+ to use the Cargo token protocol (sends the token
         // as the raw Authorization header value) rather than aborting on the
@@ -5127,11 +5149,44 @@ pub async fn repo_visibility_middleware(
     // single seam that resolves the repo id for all format routes, so scoping
     // here gives every extractor call site per-tenant fairness without any
     // per-handler plumbing.
-    crate::util::bounded_archive::run_with_tenant_scope(
+    let fetch_metadata = has_fetch_metadata(request.headers());
+    let mut response = crate::util::bounded_archive::run_with_tenant_scope(
         crate::util::bounded_archive::TenantKey::Repo(repo.id),
         next.run(request),
     )
-    .await
+    .await;
+    // The virtual-members challenge (#6494) cannot see the request headers, so
+    // its browser form is chosen here
+    negotiate_challenge(fetch_metadata, &mut response);
+    response
+}
+
+/// The browser form of a [`negotiable_unauthorized_response`]: Bearer only
+/// when the request carried Fetch Metadata, so a browser shows no native login
+/// dialog. Fetch Metadata only: the JDK default Accept lists `text/html`, and
+/// Maven wagon, Ivy and sbt need the Basic challenge before they send
+/// credentials. Every other 401 passes through untouched
+pub(crate) fn negotiate_challenge(fetch_metadata: bool, response: &mut Response) {
+    if fetch_metadata
+        && response.status() == StatusCode::UNAUTHORIZED
+        && response.extensions().get::<NegotiableChallenge>().is_some()
+    {
+        let headers = response.headers_mut();
+        headers.remove(axum::http::header::WWW_AUTHENTICATE);
+        headers.insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static(BEARER_CHALLENGE),
+        );
+    }
+}
+
+/// [`negotiate_challenge`] for a handler outside `repo_visibility_middleware`
+pub(crate) fn negotiate_challenge_for(
+    request_headers: &HeaderMap,
+    mut response: Response,
+) -> Response {
+    negotiate_challenge(has_fetch_metadata(request_headers), &mut response);
+    response
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -11309,6 +11364,47 @@ mod tests {
             )
             .await;
             assert!(!csrf_refusal(resp).await, "{uri} with X-Requested-With");
+        }
+    }
+
+    /// #6494: a handler's own Basic-only 401 (`require_auth_basic`, npm,
+    /// conda, conan) reaches a browser with its challenge intact, only the
+    /// virtual-members challenge is negotiated
+    #[tokio::test]
+    async fn basic_only_handler_401_keeps_its_challenge_for_a_browser_6494() {
+        use axum::{middleware, routing::any, Router};
+        use tower::ServiceExt;
+
+        let state = make_vis_state(Some(("pub-repo".to_string(), make_cached_repo(true)))).await;
+        let app: Router = Router::new()
+            .fallback(any(|| async {
+                require_auth_basic(None, "npm").map(|_| StatusCode::OK)
+            }))
+            .layer(middleware::from_fn_with_state(
+                state,
+                repo_visibility_middleware,
+            ));
+        for fetch_metadata in [
+            vec![("sec-fetch-mode", "navigate"), ("accept", "text/html")],
+            vec![("sec-fetch-site", "same-origin")],
+        ] {
+            let mut req = axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/npm/pub-repo/left-pad");
+            for (name, value) in &fetch_metadata {
+                req = req.header(*name, *value);
+            }
+            let resp = app
+                .clone()
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                challenges_of(&resp),
+                vec!["Basic realm=\"npm\"".to_string()],
+                "{fetch_metadata:?}"
+            );
         }
     }
 
