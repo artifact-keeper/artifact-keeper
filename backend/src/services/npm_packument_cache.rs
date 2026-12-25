@@ -55,22 +55,11 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
+pub use crate::config::defaults::{
+    NPM_PACKUMENT_FRESH_TTL_DEFAULT_SECS, NPM_PACKUMENT_STALE_MAX_DEFAULT_SECS,
+};
 use crate::config::Config;
 use crate::services::proxy_hydration::coordinate_proxy_hydration;
-
-/// Default fresh window. Aligned with the packument mutability policy in
-/// [`crate::services::cache_classifier`]: a packument is a mutable pointer,
-/// so 5 minutes bounds how long a warm hit can serve slightly-stale metadata
-/// without any revalidation at all.
-pub const NPM_PACKUMENT_FRESH_TTL_DEFAULT_SECS: u64 =
-    crate::services::cache_classifier::MUTABLE_DEFAULT_TTL_SECS as u64;
-
-/// Default stale window. Past the fresh TTL an entry is still served (a
-/// background refresh brings it up to date); past this bound it is dropped
-/// and the next request recomputes inline. For proxied packages there is no
-/// upstream invalidation signal, so this is the worst-case metadata staleness
-/// when the background refresh keeps failing.
-pub const NPM_PACKUMENT_STALE_MAX_DEFAULT_SECS: u64 = 86_400;
 
 /// Soft cap on in-process cache entries, mirroring
 /// [`crate::api::SIGNED_RELEASE_CACHE_MAX_ENTRIES`]. A large install

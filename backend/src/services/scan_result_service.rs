@@ -7,52 +7,16 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+pub use crate::config::defaults::{
+    clamp_stuck_scan_reap_limit, STUCK_SCAN_REAP_LIMIT_DEFAULT, STUCK_SCAN_REAP_LIMIT_MAX,
+    STUCK_SCAN_REAP_LIMIT_MIN,
+};
 use crate::error::{AppError, Result};
 use crate::models::security::{
     DashboardSummary, Grade, GradeStatus, RawFinding, RawPackage, RepoSecurityScore, ScanFinding,
     ScanResult, ScoreCoverage, Severity, UncatalogedPolicy, VulnDbProvenance,
 };
 use crate::services::audit_service::{AuditAction, AuditEntry, ResourceType};
-
-/// Default cap on rows the stuck-scan janitor reaps in a single tick.
-/// Bounds memory for the `UPDATE ... RETURNING` payload and the audit-
-/// emission batch so a post-upgrade backlog drains across successive
-/// ticks rather than in one large batch. A long-stuck backlog on a
-/// normally-healthy install is small; this only matters for pathological
-/// cases (deploy after a long outage). Operators with very large backlogs
-/// can tune via the `STUCK_SCAN_REAP_LIMIT` env var
-/// (see [`crate::config::Config::stuck_scan_reap_limit`]).
-pub const STUCK_SCAN_REAP_LIMIT_DEFAULT: i64 = 1000;
-
-/// Clamp bounds for `STUCK_SCAN_REAP_LIMIT`. Lower bound 1 keeps the
-/// janitor functional (zero would always reap nothing and silently
-/// disable it); upper bound 10_000 caps single-tick memory and audit
-/// fan-out so a misconfigured value cannot lock the pool for minutes.
-pub const STUCK_SCAN_REAP_LIMIT_MIN: i64 = 1;
-pub const STUCK_SCAN_REAP_LIMIT_MAX: i64 = 10_000;
-
-/// Clamp `STUCK_SCAN_REAP_LIMIT` to `[1, 10_000]`. Out-of-range values
-/// log a warning and saturate at the nearest bound rather than being
-/// rejected, so a typo in operator config does not crash startup.
-pub fn clamp_stuck_scan_reap_limit(value: i64) -> i64 {
-    if value < STUCK_SCAN_REAP_LIMIT_MIN {
-        tracing::warn!(
-            value,
-            floor = STUCK_SCAN_REAP_LIMIT_MIN,
-            "STUCK_SCAN_REAP_LIMIT below floor; clamping to floor"
-        );
-        STUCK_SCAN_REAP_LIMIT_MIN
-    } else if value > STUCK_SCAN_REAP_LIMIT_MAX {
-        tracing::warn!(
-            value,
-            ceiling = STUCK_SCAN_REAP_LIMIT_MAX,
-            "STUCK_SCAN_REAP_LIMIT above ceiling; clamping to ceiling"
-        );
-        STUCK_SCAN_REAP_LIMIT_MAX
-    } else {
-        value
-    }
-}
 
 /// System-actor label written to `audit_log.details.actor` for janitor-
 /// initiated reap entries. Static so it goes through
