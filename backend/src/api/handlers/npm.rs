@@ -12,10 +12,10 @@
 //!   PUT  /npm/{repo_key}/{package}                    - Publish package
 //!   PUT  /npm/{repo_key}/{@scope}/{package}           - Publish scoped package
 
+use crate::api::handlers::upload_body::UploadBody;
 pub(crate) use crate::formats::npm::{
     is_npm_family_format_key, npm_package_name_from_artifact_path, NPM_FAMILY_FORMATS,
 };
-use crate::api::handlers::upload_body::UploadBody;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{

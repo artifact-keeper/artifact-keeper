@@ -1641,7 +1641,8 @@ impl ScheduledJob for UploadCleanupJob {
         }
 
         let swept =
-            crate::storage::upload_staging::sweep_orphan_staging_files(&self.storage_path, 24).await;
+            crate::storage::upload_staging::sweep_orphan_staging_files(&self.storage_path, 24)
+                .await;
         if swept > 0 {
             tracing::info!("Swept {} orphaned incus staging file(s)", swept);
         }

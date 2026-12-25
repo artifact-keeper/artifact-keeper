@@ -7199,6 +7199,8 @@ pub async fn fetch_virtual_member_leaf_ids(
     db: &PgPool,
     virtual_repo_id: Uuid,
 ) -> Result<Vec<Uuid>, Response> {
+    // UNFILTERED-ENFORCEMENT: the id form of the same raw walk; its callers
+    // narrow or use it for ownership checks.
     Ok(fetch_virtual_members(db, virtual_repo_id)
         .await?
         .into_iter()
@@ -7256,6 +7258,8 @@ pub async fn resolve_virtual_deploy_target(
     auth: &crate::api::middleware::auth::AuthExtension,
     virtual_repo_id: Uuid,
 ) -> Result<Repository, Response> {
+    // UNFILTERED-ENFORCEMENT: each member is checked below against the token
+    // scope and the write action before it can be chosen.
     let members = fetch_virtual_members(db, virtual_repo_id).await?;
     for member in members {
         if member.repo_type != RepositoryType::Local && member.repo_type != RepositoryType::Staging
@@ -9342,6 +9346,8 @@ pub async fn virtual_non_remote_owns_path(
     virtual_repo_id: Uuid,
     path: &str,
 ) -> Result<bool, Response> {
+    // UNFILTERED-ENFORCEMENT: an ownership guard; a member the caller cannot
+    // see must still shadow the upstream copy.
     let members = fetch_virtual_members(db, virtual_repo_id).await?;
     let non_remote_ids: Vec<Uuid> = members
         .iter()
@@ -9389,6 +9395,8 @@ pub async fn virtual_local_winner_artifact_id(
     virtual_repo_id: Uuid,
     path: &str,
 ) -> Option<Uuid> {
+    // UNFILTERED-ENFORCEMENT: attributes a download already served; the id
+    // goes to statistics, not to the caller.
     let candidates: Vec<Uuid> = match fetch_virtual_members(db, virtual_repo_id).await {
         Ok(members) => members
             .iter()
@@ -9497,6 +9505,8 @@ pub async fn virtual_non_remote_owns_maven_gav(
     artifact_id: &str,
     version: &str,
 ) -> Result<bool, Response> {
+    // UNFILTERED-ENFORCEMENT: an ownership guard; a member the caller cannot
+    // see must still shadow the upstream copy.
     let members = fetch_virtual_members(db, virtual_repo_id).await?;
     virtual_non_remote_owns_maven_gav_in(
         db,
@@ -32566,32 +32576,19 @@ mod tests {
 mod virtual_read_authz_tests {
     use super::*;
 
-    /// Every format handler that can resolve a virtual repository. The
-    /// structural gate below reads these at COMPILE time (`include_str!`), so
-    /// it is database-free and runs in the offline lib suite.
-    const HANDLER_SOURCES: &[(&str, &str)] = &[
-        ("alpine.rs", include_str!("alpine.rs")),
-        ("cargo.rs", include_str!("cargo.rs")),
-        ("composer.rs", include_str!("composer.rs")),
-        ("conan.rs", include_str!("conan.rs")),
-        ("conda.rs", include_str!("conda.rs")),
-        ("cran.rs", include_str!("cran.rs")),
-        ("debian.rs", include_str!("debian.rs")),
-        ("goproxy.rs", include_str!("goproxy.rs")),
-        ("helm.rs", include_str!("helm.rs")),
-        ("hex.rs", include_str!("hex.rs")),
-        ("huggingface.rs", include_str!("huggingface.rs")),
-        ("maven.rs", include_str!("maven.rs")),
-        ("npm.rs", include_str!("npm.rs")),
-        ("nuget.rs", include_str!("nuget.rs")),
-        ("oci_v2.rs", include_str!("oci_v2.rs")),
-        ("pub_registry.rs", include_str!("pub_registry.rs")),
-        ("pypi.rs", include_str!("pypi.rs")),
-        ("repositories.rs", include_str!("repositories.rs")),
-        ("rpm.rs", include_str!("rpm.rs")),
-        ("rubygems.rs", include_str!("rubygems.rs")),
-        ("swift.rs", include_str!("swift.rs")),
-    ];
+    /// Every source file under `backend/src`, read from disk so that a new
+    /// file, or a walk moved out of the handlers, is scanned without anyone
+    /// listing it (#6741).
+    fn sources() -> Vec<(String, String)> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out = Vec::new();
+        super::scan_on_upload_coverage_tests::collect_handler_sources(&dir, "", &mut out);
+        out
+    }
+
+    /// Fewest production member walks the gate must find. A matcher or file
+    /// walk that stops seeing them fails instead of passing on nothing.
+    const MIN_WALKS: usize = 25;
 
     /// Byte window after a `fetch_virtual_members(` call in which the paired
     /// authorization call must appear. Generous enough to span the explanatory
@@ -32618,7 +32615,7 @@ mod virtual_read_authz_tests {
     /// The bug was never one missed walker: `fetch_virtual_members` was called
     /// from ~50 places and only 13 of them filtered. A test pinned to the
     /// handful of sites fixed in one PR would go green while the next new
-    /// format re-opened the hole, so this scans EVERY format handler and
+    /// format re-opened the hole, so this scans EVERY source file and
     /// requires each raw member walk to be one of exactly two things:
     ///
     /// * paired with `authorize_virtual_members` / `try_authorize_virtual_members`
@@ -32652,7 +32649,9 @@ mod virtual_read_authz_tests {
         const NEEDLE: &str = "fetch_virtual_members(";
         let mut unguarded: Vec<String> = Vec::new();
 
-        for (name, src) in HANDLER_SOURCES {
+        let mut walks = 0usize;
+        for (name, src) in &sources() {
+            let spans = super::proxy_download_recording_tests::test_spans(src);
             let mut from = 0usize;
             while let Some(rel) = src[from..].find(NEEDLE) {
                 let at = from + rel;
@@ -32663,9 +32662,14 @@ mod virtual_read_authz_tests {
                 // preceded by `::` or whitespace, never by `"` or by a `///` line.
                 let line_start = src[..at].rfind('\n').map(|p| p + 1).unwrap_or(0);
                 let line_prefix = &src[line_start..at];
-                if line_prefix.trim_start().starts_with("//") || line_prefix.contains('"') {
+                if line_prefix.trim_start().starts_with("//")
+                    || line_prefix.contains('"')
+                    || line_prefix.ends_with("fn ")
+                    || spans.iter().any(|(a, b)| (*a..*b).contains(&at))
+                {
                     continue;
                 }
+                walks += 1;
 
                 // Windows are clamped to char boundaries: the source carries
                 // multi-byte characters (em dashes in the comments), and slicing
@@ -32687,6 +32691,10 @@ mod virtual_read_authz_tests {
         }
 
         assert!(
+            walks >= MIN_WALKS,
+            "the gate found only {walks} member walks; its file walk or matcher is broken"
+        );
+        assert!(
             unguarded.is_empty(),
             "#3323: these virtual-repo member walks neither authorize the member set \
              against the caller nor carry an UNFILTERED-ENFORCEMENT marker \
@@ -32702,10 +32710,10 @@ mod virtual_read_authz_tests {
     /// deferral marker would reopen the class, so the count is pinned at zero.
     #[test]
     fn no_virtual_member_walk_is_deferred_4346() {
-        let deferred: Vec<&str> = HANDLER_SOURCES
-            .iter()
+        let deferred: Vec<String> = sources()
+            .into_iter()
             .filter(|(_, src)| src.contains(concat!("UNFILTERED", "-DEFERRED")))
-            .map(|(name, _)| *name)
+            .map(|(name, _)| name)
             .collect();
         assert!(
             deferred.is_empty(),
@@ -32931,11 +32939,11 @@ mod scan_on_upload_coverage_tests {
     }
 
     /// Every `.rs` file under `dir`, recursively, keyed by its path relative
-    /// to `src/api/handlers` (`rpm/depth_tests.rs`), so a handler written as a
+    /// to the starting directory (`rpm/depth_tests.rs`), so a handler written as a
     /// directory module is scanned too (#4422 review). Files of a
     /// subdirectory named `tests.rs` / `*_tests.rs` are test modules declared
     /// from their parent under `#[cfg(test)]`, and are skipped.
-    fn collect_handler_sources(
+    pub(super) fn collect_handler_sources(
         dir: &std::path::Path,
         prefix: &str,
         out: &mut Vec<(String, String)>,

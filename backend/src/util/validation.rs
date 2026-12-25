@@ -65,7 +65,6 @@ pub(crate) fn validate_repository_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-
 /// IPv6 link-local prefix `fe80::/10`. The mask covers the top 10 bits.
 const IPV6_LINK_LOCAL_MASK: u16 = 0xffc0;
 const IPV6_LINK_LOCAL_PREFIX: u16 = 0xfe80;

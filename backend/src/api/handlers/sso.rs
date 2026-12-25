@@ -3197,10 +3197,13 @@ mod tests {
     /// instead of poisoning the surrounding transaction.
     #[test]
     fn group_sync_wraps_each_group_in_a_savepoint() {
-        const SSO_RS_SRC: &str = include_str!("sso.rs");
-        assert!(SSO_RS_SRC.contains("SAVEPOINT {GROUP_SYNC_SAVEPOINT}"));
-        assert!(SSO_RS_SRC.contains("ROLLBACK TO SAVEPOINT {GROUP_SYNC_SAVEPOINT}"));
-        assert!(SSO_RS_SRC.contains("RELEASE SAVEPOINT {GROUP_SYNC_SAVEPOINT}"));
+        // Production text only: this test names the same strings.
+        let (src, _) = include_str!("sso.rs")
+            .split_once("\nmod tests {")
+            .expect("the test module follows the production code");
+        assert!(src.contains("SAVEPOINT {GROUP_SYNC_SAVEPOINT}"));
+        assert!(src.contains("ROLLBACK TO SAVEPOINT {GROUP_SYNC_SAVEPOINT}"));
+        assert!(src.contains("RELEASE SAVEPOINT {GROUP_SYNC_SAVEPOINT}"));
     }
 
     /// Helper: build a fake JWT token with the given payload JSON.
