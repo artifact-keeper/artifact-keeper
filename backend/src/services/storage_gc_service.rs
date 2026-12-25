@@ -11,6 +11,11 @@ use std::sync::Arc;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub use crate::config::defaults::{
+    clamp_min_blob_age_secs, clamp_trash_retention_days, MAX_TRASH_RETENTION_DAYS,
+    MIN_BLOB_AGE_CEILING_SECS, MIN_BLOB_AGE_FLOOR_SECS, MIN_BLOB_AGE_RECOMMENDED_SECS,
+    MIN_BLOB_AGE_SECS,
+};
 use crate::error::{AppError, Result};
 use crate::storage::keys::prefix_matches;
 use crate::storage::{StorageBackend, StorageLocation, StorageRegistry};
@@ -143,47 +148,6 @@ AND NOT EXISTS (
 /// reference the Rust constant directly, so this keeps the SQL literal and
 /// the write-path constant from drifting (#1413).
 const _: () = assert!(prefix_matches("oci-manifests/"));
-
-/// Minimum age (seconds) a blob must reach before [`StorageGcService::run_blob_gc`]
-/// will consider it for deletion (#1408).
-///
-/// Pushes do not commit `oci_blobs` and `manifest_blob_refs` in a single
-/// transaction: blobs are uploaded one by one through their own PUT
-/// requests, then the manifest is pushed at the end. Between the blob
-/// upload and the manifest push, the row exists with no live reference —
-/// it is technically orphan but only because the client is mid-push. A
-/// grace period absorbs the normal push window so blob GC can stay cheap
-/// (no global advisory lock) while still being safe in practice.
-/// Twenty-four hours is far above the longest realistic
-/// upload-then-manifest gap and short enough that abandoned uploads do
-/// not waste storage indefinitely. The bound is pinned by compile-time
-/// `assert!`s in the test module to keep accidental drift out of band.
-///
-/// This is the DEFAULT. Operators can override it with
-/// `BLOB_GC_MIN_AGE_SECS` (#2906, `Config::blob_gc_min_age_secs`), clamped by
-/// [`clamp_min_blob_age_secs`]; a service built without
-/// [`StorageGcService::with_min_blob_age_secs`] uses this value.
-pub const MIN_BLOB_AGE_SECS: u64 = 24 * 60 * 60;
-
-/// Lowest configurable minimum blob age (#2906). Short enough that a test
-/// deployment can observe a pushed blob being reclaimed, long enough that a
-/// push's own blob-then-manifest gap is never zero.
-pub const MIN_BLOB_AGE_FLOOR_SECS: u64 = 60;
-
-/// Highest configurable minimum blob age (#2906): the same seven-day ceiling
-/// the default is pinned under, so a fat-fingered value cannot switch blob GC
-/// off in practice.
-pub const MIN_BLOB_AGE_CEILING_SECS: u64 = 7 * 24 * 60 * 60;
-
-/// Below this the minimum blob age is shorter than a slow real-world push can
-/// take, so `Config` logs a warning when an operator configures less (#2906).
-pub const MIN_BLOB_AGE_RECOMMENDED_SECS: u64 = 60 * 60;
-
-/// Clamp an operator-supplied minimum blob age into
-/// [`MIN_BLOB_AGE_FLOOR_SECS`, `MIN_BLOB_AGE_CEILING_SECS`] (#2906).
-pub fn clamp_min_blob_age_secs(secs: u64) -> u64 {
-    secs.clamp(MIN_BLOB_AGE_FLOOR_SECS, MIN_BLOB_AGE_CEILING_SECS)
-}
 
 /// SQL fragment: `EXISTS (...)` — true when some `manifest_blob_refs` row
 /// still protects the outer blob row aliased `ob` (joined to its
@@ -538,17 +502,6 @@ pub(crate) async fn candidate_lease_time_left(
     .fetch_optional(db)
     .await?;
     Ok(left.map(|secs| std::time::Duration::from_secs_f64(secs.max(0.0))))
-}
-
-/// Ceiling for `GC_TRASH_RETENTION_DAYS` (#2072): ten years. Anything larger is
-/// a typo, and an unbounded value would overflow `make_interval`.
-pub const MAX_TRASH_RETENTION_DAYS: u32 = 3650;
-
-/// Clamp an operator-supplied trash retention window into
-/// `[0, MAX_TRASH_RETENTION_DAYS]` (#2072). `0` keeps today's behaviour:
-/// soft-deleted artifacts are reclaimable by the next GC pass.
-pub fn clamp_trash_retention_days(days: u32) -> u32 {
-    days.min(MAX_TRASH_RETENTION_DAYS)
 }
 
 /// Extra `AND` clause appended to [`ORPHAN_PREDICATE_SQL`] for a trash

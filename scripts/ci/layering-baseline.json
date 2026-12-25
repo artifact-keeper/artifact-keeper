@@ -1,9 +1,8 @@
 {
- "_comment": "Upward references per file in backend/src production code; scripts/ci/layering.py check fails when one grows (#6740). pending: open pull requests' exact increases, allowed until they expire.",
+ "_comment": "Upward references per file in backend/src production code; scripts/ci/layering.py check fails when one grows (#6740). `pending`: open pull requests' exact increases, allowed until they expire.",
  "files": {
   "config.rs": {
-   "api": 4,
-   "services": 32
+   "services": 8
   },
   "db.rs": {
    "services": 1

@@ -46,6 +46,7 @@ use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+pub use crate::config::defaults::NPM_REPLICATION_FEED_DEFAULT_URL;
 use crate::config::Config;
 use crate::error::{AppError, Result};
 use crate::services::cluster_lock::{lease_object_id, ClusterLock, PgAdvisoryLock};
@@ -59,9 +60,6 @@ use crate::services::upstream_tracing::send_upstream;
 /// (9001-9099), so feed leadership can never collide with other
 /// application locks.
 pub const UPSTREAM_FEED_LOCK_CLASS: i32 = 0x2249;
-
-/// Default endpoint of npm's public replication feed.
-pub const NPM_REPLICATION_FEED_DEFAULT_URL: &str = "https://replicate.npmjs.com/_changes";
 
 /// Hosts whose packages the public npm replication feed describes. Remote
 /// repositories with any other upstream (private registries, mirrors with

@@ -26,6 +26,7 @@ use std::path::Path;
 use std::time::Duration;
 use tracing::{info, warn};
 
+pub use crate::config::defaults::DEFAULT_OPENSCAP_PROFILE;
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata};
 use crate::models::security::{RawFinding, Severity};
@@ -34,14 +35,6 @@ use crate::services::scanner_service::{
     cached_cli_version, fail_scan, is_oci_image_artifact, oci_target_is_scannable_image,
     ScanOutput, ScanTarget, ScanWorkspace, Scanner, VersionCache,
 };
-
-/// The profile evaluated when `OPENSCAP_PROFILE` is unset: CIS Level 1 -
-/// Server, a generic baseline present in every datastream the openscap image
-/// ships (`ssg-rhel9-ds.xml`, `ssg-cs9-ds.xml`). The previous default,
-/// `content_profile_standard`, is in neither, and the wrapper silently ran
-/// `profiles[0]` (`anssi_bp28_enhanced`) instead (#6000). Kept in step with
-/// `DEFAULT_PROFILE` in `scripts/openscap-wrapper.py`.
-pub const DEFAULT_OPENSCAP_PROFILE: &str = "xccdf_org.ssgproject.content_profile_cis_server_l1";
 
 /// Response shape from the OpenSCAP wrapper sidecar's `/health` endpoint.
 /// Used by `Scanner::version()` to capture the running `oscap` binary

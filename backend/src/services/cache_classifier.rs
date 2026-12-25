@@ -31,31 +31,11 @@
 
 use chrono::{DateTime, Utc};
 
+pub use crate::config::defaults::{
+    MUTABLE_DEFAULT_TTL_SECS, NEGATIVE_CACHE_TTL_SECS, STALE_IF_ERROR_GRACE_MAX_SECS,
+    STALE_IF_ERROR_GRACE_SECS,
+};
 use crate::models::repository::RepositoryFormat;
-
-/// Conservative TTL for mutable / unknown paths (5 minutes). Short enough that a
-/// stale index is corrected quickly, long enough to coalesce bursts of index
-/// reads behind one revalidation.
-pub const MUTABLE_DEFAULT_TTL_SECS: i64 = 300;
-
-/// TTL applied to a negative-cached upstream 404 (45 seconds). Long enough to
-/// shield upstream from a hot-loop of misses on a not-yet-published artifact,
-/// short enough that a freshly published artifact appears promptly.
-pub const NEGATIVE_CACHE_TTL_SECS: i64 = 45;
-
-/// Grace window during which a *stale* mutable entry is served when upstream is
-/// unreachable (5xx / timeout) — RFC 5861 `stale-if-error` semantics. One hour
-/// keeps clients working through a transient upstream outage rather than
-/// returning a hard error for a body we already hold.
-pub const STALE_IF_ERROR_GRACE_SECS: i64 = 3600;
-
-/// Upper bound for a configurable `stale-if-error` grace window (#4581):
-/// 30 days. The instance default is [`STALE_IF_ERROR_GRACE_SECS`]; a
-/// repository may override it down to `0` (which disables serving stale
-/// bodies entirely — an unreachable upstream then surfaces as a hard error).
-/// The ceiling bounds `now + grace` well inside chrono's representable range
-/// and keeps a fat-fingered override from pinning content forever.
-pub const STALE_IF_ERROR_GRACE_MAX_SECS: i64 = 2_592_000;
 
 /// The longest cache lifetime anything in the proxy cache is ever stamped with
 /// (~10 years). It is the "effectively forever" TTL written for

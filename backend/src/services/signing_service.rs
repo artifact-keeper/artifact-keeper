@@ -3,6 +3,9 @@
 //! Provides key generation, storage (encrypted), and signing operations
 //! for Debian/APT, RPM/YUM, Alpine/APK, and Conda repositories.
 
+pub use crate::config::defaults::{
+    DEFAULT_ROTATION_OVERLAP_SECONDS, DEFAULT_SIGNATURE_EXPIRY_SECONDS,
+};
 use crate::error::{AppError, Result};
 use crate::models::signing_key::{
     RepositorySigningConfig, SigningKey, SigningKeyPublic, SigningKeyTrustAttestation,
@@ -494,13 +497,6 @@ pub fn verify_detached(trusted_armored_key: &str, data: &[u8], armored_sig: &str
 // database, a keyring, or a running clock.
 // ---------------------------------------------------------------------------
 
-/// Default signature validity window: 7 days.
-///
-/// Chosen to match the cadence at which Debian archives themselves re-sign
-/// (`Valid-Until` on an official `InRelease` is typically 7 days), so a mirror
-/// that is healthy by Debian's own standard is also healthy by ours.
-pub const DEFAULT_SIGNATURE_EXPIRY_SECONDS: u64 = 7 * 24 * 60 * 60;
-
 /// Safety margin subtracted from the signature expiry to derive the maximum
 /// age of a cached signed-Release entry.
 ///
@@ -720,9 +716,6 @@ fn sign_openpgp_cleartext_blocking(
 // rotated out (the key really does retire then), and `revoke_key` pulls it in
 // to "now", so revoking a predecessor ends its overlap immediately.
 // ---------------------------------------------------------------------------
-
-/// Default rotation overlap window: 14 days.
-pub const DEFAULT_ROTATION_OVERLAP_SECONDS: u64 = 14 * 24 * 60 * 60;
 
 /// Ceiling on a configured overlap window (1 year), which also keeps the
 /// timestamp arithmetic far from overflow.

@@ -1,5 +1,7 @@
 //! Application configuration loaded from environment variables.
 
+pub mod defaults;
+
 use crate::error::{AppError, Result};
 #[cfg(not(test))]
 use std::env;
@@ -18,7 +20,7 @@ pub const DEFAULT_OCI_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES: usize = 4096;
 
 /// Ceiling for [`Config::oci_virtual_negative_cache_ttl_ms`], tied to the
 /// proxy layer's own negative-cache window
-/// ([`crate::services::cache_classifier::NEGATIVE_CACHE_TTL_SECS`], 45 s).
+/// ([`defaults::NEGATIVE_CACHE_TTL_SECS`], 45 s).
 ///
 /// The proxy records a negative only for a *definitive* upstream 404. The
 /// virtual resolver's cache is weaker: it records "no member resolved this
@@ -27,7 +29,7 @@ pub const DEFAULT_OCI_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES: usize = 4096;
 /// operator knob is clamped to that window rather than to a free-standing
 /// number.
 pub const MAX_OCI_VIRTUAL_NEGATIVE_CACHE_TTL_MS: u64 =
-    crate::services::cache_classifier::NEGATIVE_CACHE_TTL_SECS as u64 * 1_000;
+    defaults::NEGATIVE_CACHE_TTL_SECS as u64 * 1_000;
 
 /// Ceiling for [`Config::oci_virtual_negative_cache_max_entries`]. The cap is
 /// the cache's memory bound, and the key holds caller-supplied
@@ -52,13 +54,13 @@ pub const DEFAULT_NPM_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES: usize = 4096;
 
 /// Ceiling for [`Config::npm_virtual_negative_cache_ttl_ms`], tied to the
 /// proxy layer's own negative-cache window
-/// ([`crate::services::cache_classifier::NEGATIVE_CACHE_TTL_SECS`], 45 s) —
+/// ([`defaults::NEGATIVE_CACHE_TTL_SECS`], 45 s) —
 /// the same reasoning as [`MAX_OCI_VIRTUAL_NEGATIVE_CACHE_TTL_MS`]: the
 /// virtual member walk's entry records "this member did not have the
 /// package", which is weaker than the proxy layer's status-gated upstream
 /// 404, so it must not outlive that window.
 pub const MAX_NPM_VIRTUAL_NEGATIVE_CACHE_TTL_MS: u64 =
-    crate::services::cache_classifier::NEGATIVE_CACHE_TTL_SECS as u64 * 1_000;
+    defaults::NEGATIVE_CACHE_TTL_SECS as u64 * 1_000;
 
 /// Ceiling for [`Config::npm_virtual_negative_cache_max_entries`]. The cap
 /// is the cache's memory bound, and the key holds a caller-supplied package
@@ -422,18 +424,17 @@ fn parse_bind_ip(key: &str, raw: Option<&str>) -> Result<std::net::IpAddr> {
 /// deleting a blob seconds after upload (floor) or disabling blob GC in
 /// practice (ceiling).
 fn resolve_blob_gc_min_age_secs(raw: u64) -> u64 {
-    use crate::services::storage_gc_service as gc;
-    let secs = gc::clamp_min_blob_age_secs(raw);
+    let secs = defaults::clamp_min_blob_age_secs(raw);
     if secs != raw {
         tracing::warn!(
             requested = raw,
             effective = secs,
             "BLOB_GC_MIN_AGE_SECS is outside [{}, {}] seconds and was clamped",
-            gc::MIN_BLOB_AGE_FLOOR_SECS,
-            gc::MIN_BLOB_AGE_CEILING_SECS,
+            defaults::MIN_BLOB_AGE_FLOOR_SECS,
+            defaults::MIN_BLOB_AGE_CEILING_SECS,
         );
     }
-    if secs < gc::MIN_BLOB_AGE_RECOMMENDED_SECS {
+    if secs < defaults::MIN_BLOB_AGE_RECOMMENDED_SECS {
         tracing::warn!(
             min_age_secs = secs,
             "BLOB_GC_MIN_AGE_SECS is under one hour: a push whose manifest lands \
@@ -470,22 +471,20 @@ fn parse_comma_list(raw: Option<&str>) -> Vec<String> {
 /// list. An unset or empty var yields an empty list. Shared by the
 /// rate-limit exemption (`RATE_LIMIT_TRUSTED_CIDRS`) and trusted-proxy
 /// (`RATE_LIMIT_TRUSTED_PROXY_CIDRS`) lists so both honor the same syntax.
-fn parse_cidr_list_env(key: &str) -> Vec<crate::api::middleware::rate_limit::CidrRange> {
+fn parse_cidr_list_env(key: &str) -> Vec<crate::util::cidr::CidrRange> {
     env::var(key)
         .ok()
         .map(|s| {
             s.split(',')
                 .map(str::trim)
                 .filter(|c| !c.is_empty())
-                .filter_map(
-                    |c| match crate::api::middleware::rate_limit::CidrRange::parse(c) {
-                        Ok(cidr) => Some(cidr),
-                        Err(e) => {
-                            tracing::warn!("Ignoring invalid CIDR in {}: {}", key, e);
-                            None
-                        }
-                    },
-                )
+                .filter_map(|c| match crate::util::cidr::CidrRange::parse(c) {
+                    Ok(cidr) => Some(cidr),
+                    Err(e) => {
+                        tracing::warn!("Ignoring invalid CIDR in {}: {}", key, e);
+                        None
+                    }
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -1156,7 +1155,7 @@ pub struct Config {
 
     /// OpenSCAP XCCDF profile to evaluate (`OPENSCAP_PROFILE`). Default: CIS
     /// Level 1 - Server
-    /// ([`crate::services::openscap_scanner::DEFAULT_OPENSCAP_PROFILE`]), which
+    /// ([`defaults::DEFAULT_OPENSCAP_PROFILE`]), which
     /// every shipped datastream defines. The old default,
     /// `content_profile_standard`, is in none of them (#6000). A profile no
     /// shipped datastream defines fails the scan with the list of profiles
@@ -1426,7 +1425,7 @@ pub struct Config {
     /// Operators with a large post-outage backlog can tune this up so the
     /// queue drains faster; environments with a small workload can tune
     /// it down so a single tick costs less. Clamped to `[1, 10_000]` at
-    /// startup (see [`crate::services::scan_result_service::clamp_stuck_scan_reap_limit`]).
+    /// startup (see [`defaults::clamp_stuck_scan_reap_limit`]).
     /// Env var: `STUCK_SCAN_REAP_LIMIT`. Default: 1000. PR #1212 audit M1.
     pub stuck_scan_reap_limit: i64,
 
@@ -1858,7 +1857,7 @@ pub struct Config {
     /// unauthed requests alike. See #969.
     /// Env var: `RATE_LIMIT_TRUSTED_CIDRS`. Default: empty.
     /// Example: `10.0.0.0/8,fc00::/7,127.0.0.1/32`.
-    pub rate_limit_trusted_cidrs: Vec<crate::api::middleware::rate_limit::CidrRange>,
+    pub rate_limit_trusted_cidrs: Vec<crate::util::cidr::CidrRange>,
 
     /// Comma-separated list of CIDR ranges identifying *trusted reverse
     /// proxies*. The `X-Forwarded-For` header is consulted to resolve the
@@ -1874,7 +1873,7 @@ pub struct Config {
     ///
     /// Env var: `RATE_LIMIT_TRUSTED_PROXY_CIDRS`. Default: empty.
     /// Example (single reverse proxy on loopback): `127.0.0.0/8`.
-    pub rate_limit_trusted_proxy_cidrs: Vec<crate::api::middleware::rate_limit::CidrRange>,
+    pub rate_limit_trusted_proxy_cidrs: Vec<crate::util::cidr::CidrRange>,
 
     /// When true, `X-Forwarded-For`-derived client IPs (resolved under the
     /// `rate_limit_trusted_proxy_cidrs` policy) may feed authorization —
@@ -2376,10 +2375,8 @@ impl Default for Config {
             s3_region: None,
             s3_endpoint: None,
             jwt_secret: "test-secret-key-that-is-at-least-32-bytes".into(),
-            signature_expiry_seconds:
-                crate::services::signing_service::DEFAULT_SIGNATURE_EXPIRY_SECONDS,
-            signing_key_rotation_overlap_secs:
-                crate::services::signing_service::DEFAULT_ROTATION_OVERLAP_SECONDS,
+            signature_expiry_seconds: defaults::DEFAULT_SIGNATURE_EXPIRY_SECONDS,
+            signing_key_rotation_overlap_secs: defaults::DEFAULT_ROTATION_OVERLAP_SECONDS,
             signing_auto_migrate_legacy_keys: false,
             jwt_expiration_secs: 86400,
             jwt_access_token_expiry_minutes: 30,
@@ -2395,7 +2392,7 @@ impl Default for Config {
             trivy_ignore_embedded_pom_declarations: false,
             scan_token_ttl_seconds: 300,
             openscap_url: None,
-            openscap_profile: crate::services::openscap_scanner::DEFAULT_OPENSCAP_PROFILE.into(),
+            openscap_profile: defaults::DEFAULT_OPENSCAP_PROFILE.into(),
             opensearch_url: None,
             opensearch_username: None,
             opensearch_password: None,
@@ -2432,7 +2429,7 @@ impl Default for Config {
             blob_gc_enabled: false,
             maven_flat_gc_enabled: false,
             blob_gc_sweep_grace_secs: 3600,
-            blob_gc_min_age_secs: crate::services::storage_gc_service::MIN_BLOB_AGE_SECS,
+            blob_gc_min_age_secs: defaults::MIN_BLOB_AGE_SECS,
             lifecycle_check_interval_secs: 60,
             stuck_scan_threshold_secs: 1800,
             stuck_scan_check_interval_secs: 600,
@@ -2520,8 +2517,7 @@ impl Default for Config {
             proxy_singleflight_advisory_locks_enabled: false,
             proxy_singleflight_lock_poll_interval_ms: 200,
             proxy_singleflight_lock_wait_timeout_secs: 65,
-            proxy_stale_if_error_grace_secs:
-                crate::services::cache_classifier::STALE_IF_ERROR_GRACE_SECS,
+            proxy_stale_if_error_grace_secs: defaults::STALE_IF_ERROR_GRACE_SECS,
             audit_upstream_fetches: UpstreamFetchAuditMode::Off,
             oci_virtual_negative_cache_ttl_ms: DEFAULT_OCI_VIRTUAL_NEGATIVE_CACHE_TTL_MS,
             oci_virtual_negative_cache_max_entries: DEFAULT_OCI_VIRTUAL_NEGATIVE_CACHE_MAX_ENTRIES,
@@ -2537,17 +2533,14 @@ impl Default for Config {
             smtp_tls_ca_cert_source: None,
             smtp_tls_skip_verify: false,
             npm_packument_cache_enabled: true,
-            npm_packument_cache_fresh_ttl_secs:
-                crate::services::npm_packument_cache::NPM_PACKUMENT_FRESH_TTL_DEFAULT_SECS,
-            npm_packument_cache_stale_max_secs:
-                crate::services::npm_packument_cache::NPM_PACKUMENT_STALE_MAX_DEFAULT_SECS,
+            npm_packument_cache_fresh_ttl_secs: defaults::NPM_PACKUMENT_FRESH_TTL_DEFAULT_SECS,
+            npm_packument_cache_stale_max_secs: defaults::NPM_PACKUMENT_STALE_MAX_DEFAULT_SECS,
             npm_packument_cache_redis_url: None,
             npm_attestation_negative_cache_enabled: true,
             npm_attestation_negative_cache_ttl_secs:
-                crate::services::npm_attestation_cache::NPM_ATTESTATION_NEGATIVE_TTL_DEFAULT_SECS,
+                defaults::NPM_ATTESTATION_NEGATIVE_TTL_DEFAULT_SECS,
             npm_upstream_feed_enabled: false,
-            npm_upstream_feed_url: crate::services::upstream_feed::NPM_REPLICATION_FEED_DEFAULT_URL
-                .into(),
+            npm_upstream_feed_url: defaults::NPM_REPLICATION_FEED_DEFAULT_URL.into(),
             upstream_jobs_paused: false,
         }
     }
@@ -2624,11 +2617,11 @@ impl Config {
                 .ok_or_else(|| AppError::Config("JWT_SECRET not set".into()))?,
             signature_expiry_seconds: env_parse(
                 "SIGNATURE_EXPIRY_SECONDS",
-                crate::services::signing_service::DEFAULT_SIGNATURE_EXPIRY_SECONDS,
+                defaults::DEFAULT_SIGNATURE_EXPIRY_SECONDS,
             ),
             signing_key_rotation_overlap_secs: env_parse(
                 "SIGNING_KEY_ROTATION_OVERLAP_SECS",
-                crate::services::signing_service::DEFAULT_ROTATION_OVERLAP_SECONDS,
+                defaults::DEFAULT_ROTATION_OVERLAP_SECONDS,
             ),
             signing_auto_migrate_legacy_keys: parse_opt_in_flag(
                 env::var("SIGNING_AUTO_MIGRATE_LEGACY_KEYS").ok().as_deref(),
@@ -2661,9 +2654,7 @@ impl Config {
             openscap_profile: env::var("OPENSCAP_PROFILE")
                 .ok()
                 .filter(|p| !p.trim().is_empty())
-                .unwrap_or_else(|| {
-                    crate::services::openscap_scanner::DEFAULT_OPENSCAP_PROFILE.into()
-                }),
+                .unwrap_or_else(|| defaults::DEFAULT_OPENSCAP_PROFILE.into()),
             opensearch_url: env::var("OPENSEARCH_URL").ok(),
             opensearch_username: env::var("OPENSEARCH_USERNAME").ok(),
             opensearch_password: secret_or_env("OPENSEARCH_PASSWORD").map_err(AppError::Config)?,
@@ -2780,11 +2771,10 @@ impl Config {
                 .filter(|v| !v.trim().is_empty()),
             otel_service_name: env::var("OTEL_SERVICE_NAME")
                 .unwrap_or_else(|_| "artifact-keeper".into()),
-            gc_trash_retention_days:
-                crate::services::storage_gc_service::clamp_trash_retention_days(env_parse(
-                    "GC_TRASH_RETENTION_DAYS",
-                    0u32,
-                )),
+            gc_trash_retention_days: defaults::clamp_trash_retention_days(env_parse(
+                "GC_TRASH_RETENTION_DAYS",
+                0u32,
+            )),
             gc_schedule: env::var("GC_SCHEDULE").unwrap_or_else(|_| "0 0 * * * *".into()),
             storage_stats_schedule: env::var("STORAGE_STATS_SCHEDULE")
                 .unwrap_or_else(|_| "0 0 */4 * * *".into()),
@@ -2807,7 +2797,7 @@ impl Config {
                 .min(7 * 24 * 60 * 60),
             blob_gc_min_age_secs: resolve_blob_gc_min_age_secs(env_parse(
                 "BLOB_GC_MIN_AGE_SECS",
-                crate::services::storage_gc_service::MIN_BLOB_AGE_SECS,
+                defaults::MIN_BLOB_AGE_SECS,
             )),
             lifecycle_check_interval_secs: env_parse("LIFECYCLE_CHECK_INTERVAL_SECS", 60),
             stuck_scan_threshold_secs: clamp_stuck_scan_threshold(env_parse(
@@ -2818,11 +2808,10 @@ impl Config {
                 "STUCK_SCAN_CHECK_INTERVAL_SECS",
                 600,
             )),
-            stuck_scan_reap_limit:
-                crate::services::scan_result_service::clamp_stuck_scan_reap_limit(env_parse(
-                    "STUCK_SCAN_REAP_LIMIT",
-                    1000,
-                )),
+            stuck_scan_reap_limit: defaults::clamp_stuck_scan_reap_limit(env_parse(
+                "STUCK_SCAN_REAP_LIMIT",
+                1000,
+            )),
             scan_queue_enabled: parse_opt_in_flag(env::var("SCAN_QUEUE_ENABLED").ok().as_deref()),
             scan_worker_enabled: parse_opt_out_flag(
                 env::var("SCAN_WORKER_ENABLED").ok().as_deref(),
@@ -3062,12 +3051,9 @@ impl Config {
             // downward (including to 0) with the per-repository endpoint.
             proxy_stale_if_error_grace_secs: env_parse(
                 "PROXY_STALE_IF_ERROR_GRACE_SECS",
-                crate::services::cache_classifier::STALE_IF_ERROR_GRACE_SECS,
+                defaults::STALE_IF_ERROR_GRACE_SECS,
             )
-            .clamp(
-                0,
-                crate::services::cache_classifier::STALE_IF_ERROR_GRACE_MAX_SECS,
-            ),
+            .clamp(0, defaults::STALE_IF_ERROR_GRACE_MAX_SECS),
             audit_upstream_fetches: env_parse(
                 "AUDIT_UPSTREAM_FETCHES",
                 UpstreamFetchAuditMode::Off,
@@ -3142,11 +3128,11 @@ impl Config {
             ),
             npm_packument_cache_fresh_ttl_secs: env_parse(
                 "NPM_PACKUMENT_CACHE_FRESH_TTL_SECS",
-                crate::services::npm_packument_cache::NPM_PACKUMENT_FRESH_TTL_DEFAULT_SECS,
+                defaults::NPM_PACKUMENT_FRESH_TTL_DEFAULT_SECS,
             ),
             npm_packument_cache_stale_max_secs: env_parse(
                 "NPM_PACKUMENT_CACHE_STALE_MAX_SECS",
-                crate::services::npm_packument_cache::NPM_PACKUMENT_STALE_MAX_DEFAULT_SECS,
+                defaults::NPM_PACKUMENT_STALE_MAX_DEFAULT_SECS,
             ),
             // Treat an empty value as unset, mirroring TRIVY_ADAPTER_URL:
             // deployment templates commonly render the var present-but-empty
@@ -3163,7 +3149,7 @@ impl Config {
             ),
             npm_attestation_negative_cache_ttl_secs: env_parse(
                 "NPM_ATTESTATION_NEGATIVE_CACHE_TTL_SECS",
-                crate::services::npm_attestation_cache::NPM_ATTESTATION_NEGATIVE_TTL_DEFAULT_SECS,
+                defaults::NPM_ATTESTATION_NEGATIVE_TTL_DEFAULT_SECS,
             ),
             // Off by default; only an explicit, recognized positive enables
             // the npm replication-feed consumer (#2249).
@@ -3173,9 +3159,7 @@ impl Config {
             npm_upstream_feed_url: env::var("NPM_UPSTREAM_FEED_URL")
                 .ok()
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    crate::services::upstream_feed::NPM_REPLICATION_FEED_DEFAULT_URL.into()
-                }),
+                .unwrap_or_else(|| defaults::NPM_REPLICATION_FEED_DEFAULT_URL.into()),
             // Off by default; only an explicit `true`/`1` pauses (#5288).
             upstream_jobs_paused: parse_opt_in_flag(
                 env::var("UPSTREAM_JOBS_PAUSED").ok().as_deref(),
@@ -6252,7 +6236,7 @@ mod tests {
 
     #[test]
     fn test_config_blob_gc_min_age_from_env() {
-        use crate::services::storage_gc_service::MIN_BLOB_AGE_SECS;
+        use super::defaults::MIN_BLOB_AGE_SECS;
         let _lock = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
         env::set_var("JWT_SECRET", STRONG_SECRET);
@@ -6720,7 +6704,7 @@ mod tests {
         // `NEGATIVE_CACHE_TTL_SECS` moves, this moves with it on purpose.
         assert_eq!(
             MAX_OCI_VIRTUAL_NEGATIVE_CACHE_TTL_MS,
-            crate::services::cache_classifier::NEGATIVE_CACHE_TTL_SECS as u64 * 1_000
+            defaults::NEGATIVE_CACHE_TTL_SECS as u64 * 1_000
         );
     }
 
@@ -6778,7 +6762,7 @@ mod tests {
         // its ceiling must stay tied to that window (#3951).
         assert_eq!(
             MAX_NPM_VIRTUAL_NEGATIVE_CACHE_TTL_MS,
-            crate::services::cache_classifier::NEGATIVE_CACHE_TTL_SECS as u64 * 1_000
+            defaults::NEGATIVE_CACHE_TTL_SECS as u64 * 1_000
         );
     }
 
