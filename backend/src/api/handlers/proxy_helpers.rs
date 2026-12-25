@@ -13462,8 +13462,7 @@ fn proxy_scan_notification_action(
 fn proxy_scan_notification_cve_ids(
     findings: &[crate::models::security::ProxyFinding],
 ) -> Vec<&str> {
-    let mut sorted: Vec<&crate::models::security::ProxyFinding> =
-        findings.iter().collect();
+    let mut sorted: Vec<&crate::models::security::ProxyFinding> = findings.iter().collect();
     sorted.sort_by(|a, b| {
         crate::services::sbom_service::severity_rank(&b.severity)
             .cmp(&crate::services::sbom_service::severity_rank(&a.severity))
