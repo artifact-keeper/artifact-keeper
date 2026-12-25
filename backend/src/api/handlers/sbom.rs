@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
+use crate::api::dto::Pagination;
 use crate::api::handlers::artifacts::check_artifact_visibility;
 use crate::api::handlers::repositories::require_repo_action;
 use crate::api::handlers::repositories::{
@@ -615,6 +616,14 @@ pub struct ListSbomsQuery {
     pub format: Option<String>,
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct ComponentsQuery {
+    /// Page number (1-indexed). Sending this or `per_page` selects the paginated response.
+    pub page: Option<u32>,
+    /// Items per page (default 20, max 100).
+    pub per_page: Option<u32>,
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ConvertSbomRequest {
     pub target_format: String,
@@ -712,6 +721,20 @@ pub struct ComponentResponse {
     pub md5: Option<String>,
     pub supplier: Option<String>,
     pub author: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PaginatedComponentsResponse {
+    pub items: Vec<ComponentResponse>,
+    pub pagination: Pagination,
+}
+
+/// Bare array when unpaged, envelope when `page` or `per_page` is present.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum ComponentsListResponse {
+    All(Vec<ComponentResponse>),
+    Page(PaginatedComponentsResponse),
 }
 
 impl From<SbomComponent> for ComponentResponse {
@@ -1113,16 +1136,21 @@ async fn delete_sbom(
 }
 
 /// Get components of an SBOM
+///
+/// Without `page` and `per_page` the response is the bare array of every
+/// component (the original shape). With either, it is a
+/// [`PaginatedComponentsResponse`] ordered by name then id.
 #[utoipa::path(
     get,
     path = "/{id}/components",
     context_path = "/api/v1/sbom",
     tag = "sbom",
     params(
-        ("id" = Uuid, Path, description = "SBOM ID")
+        ("id" = Uuid, Path, description = "SBOM ID"),
+        ComponentsQuery
     ),
     responses(
-        (status = 200, description = "List of SBOM components", body = Vec<ComponentResponse>),
+        (status = 200, description = "Bare array of all components, or a paginated envelope when `page` or `per_page` is given", body = ComponentsListResponse),
         (status = 404, description = "SBOM not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -1131,15 +1159,50 @@ async fn get_sbom_components(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
-) -> Result<Json<Vec<ComponentResponse>>> {
+    Query(query): Query<ComponentsQuery>,
+) -> Result<Json<ComponentsListResponse>> {
     ensure_sbom_repo_access(&state.db, &auth, id).await?;
     let service = SbomService::new(state.db.clone());
-    let components = service.get_sbom_components(id).await?;
-    let responses: Vec<ComponentResponse> = components
-        .into_iter()
-        .map(ComponentResponse::from)
-        .collect();
-    Ok(Json(responses))
+    let Some((page, per_page, offset)) = components_page_window(&query) else {
+        let components = service.get_sbom_components(id).await?;
+        return Ok(Json(ComponentsListResponse::All(
+            components
+                .into_iter()
+                .map(ComponentResponse::from)
+                .collect(),
+        )));
+    };
+    let total = service.count_sbom_components(id).await?;
+    let components = service
+        .list_sbom_components_page(id, i64::from(per_page), offset)
+        .await?;
+    Ok(Json(ComponentsListResponse::Page(paginated_components(
+        components, page, per_page, total,
+    ))))
+}
+
+/// Pagination window for the components listing: `None` when the caller sent
+/// neither `page` nor `per_page` (unpaged, backward-compatible response).
+fn components_page_window(query: &ComponentsQuery) -> Option<(u32, u32, i64)> {
+    if query.page.is_none() && query.per_page.is_none() {
+        return None;
+    }
+    Some(Pagination::clamp_offset(query.page, query.per_page))
+}
+
+fn paginated_components(
+    components: Vec<SbomComponent>,
+    page: u32,
+    per_page: u32,
+    total: i64,
+) -> PaginatedComponentsResponse {
+    PaginatedComponentsResponse {
+        items: components
+            .into_iter()
+            .map(ComponentResponse::from)
+            .collect(),
+        pagination: Pagination::for_page(page, per_page, total),
+    }
 }
 
 /// Convert an SBOM to a different format
@@ -2627,6 +2690,8 @@ async fn ensure_sbom_repo_action(
         SbomResponse,
         SbomContentResponse,
         ComponentResponse,
+        PaginatedComponentsResponse,
+        ComponentsListResponse,
         LicensePolicyResponse,
         UpsertLicensePolicyRequest,
     ))
@@ -5355,6 +5420,229 @@ package:
         assert!(
             res.is_ok(),
             "public repo must be accessible to any authed user"
+        );
+    }
+
+    // --- get_sbom_components pagination ------------------------------------
+
+    fn components_query(page: Option<u32>, per_page: Option<u32>) -> ComponentsQuery {
+        ComponentsQuery { page, per_page }
+    }
+
+    #[test]
+    fn test_components_page_window_unpaged_without_params() {
+        assert_eq!(components_page_window(&components_query(None, None)), None);
+    }
+
+    #[test]
+    fn test_components_page_window_defaults_when_one_param_given() {
+        assert_eq!(
+            components_page_window(&components_query(Some(2), None)),
+            Some((2, 20, 20))
+        );
+        assert_eq!(
+            components_page_window(&components_query(None, Some(10))),
+            Some((1, 10, 0))
+        );
+    }
+
+    #[test]
+    fn test_components_page_window_clamps() {
+        assert_eq!(
+            components_page_window(&components_query(None, Some(0))),
+            Some((1, 1, 0))
+        );
+        assert_eq!(
+            components_page_window(&components_query(Some(2), Some(500))),
+            Some((2, 100, 100))
+        );
+        assert_eq!(
+            components_page_window(&components_query(Some(0), Some(20))),
+            Some((1, 20, 0))
+        );
+    }
+
+    #[test]
+    fn test_paginated_components_total_pages() {
+        let p = paginated_components(vec![], 3, 20, 55).pagination;
+        assert_eq!((p.page, p.per_page, p.total, p.total_pages), (3, 20, 55, 3));
+        let p = paginated_components(vec![], 1, 20, 0).pagination;
+        assert_eq!((p.total, p.total_pages), (0, 0));
+    }
+
+    #[test]
+    fn test_paginated_components_beyond_last_page_is_empty_with_total() {
+        let r = paginated_components(vec![], 9, 20, 55);
+        assert!(r.items.is_empty());
+        assert_eq!((r.pagination.total, r.pagination.total_pages), (55, 3));
+    }
+
+    #[test]
+    fn test_components_list_response_serializes_both_shapes() {
+        let all = serde_json::to_value(ComponentsListResponse::All(vec![])).unwrap();
+        assert_eq!(all, serde_json::json!([]));
+        let page = serde_json::to_value(ComponentsListResponse::Page(paginated_components(
+            vec![],
+            1,
+            20,
+            0,
+        )))
+        .unwrap();
+        assert_eq!(page["items"], serde_json::json!([]));
+        assert_eq!(page["pagination"]["total_pages"], 0);
+    }
+
+    async fn seed_components_for_handler(pool: &sqlx::PgPool, sbom_id: Uuid, count: i32) {
+        // 40 distinct names across `count` rows, so names repeat with
+        // different versions.
+        sqlx::query(
+            "INSERT INTO sbom_components (sbom_id, name, version) \
+             SELECT $1, 'pkg-' || lpad((g % 40)::text, 2, '0'), '1.0.' || g \
+             FROM generate_series(1, $2) g",
+        )
+        .bind(sbom_id)
+        .bind(count)
+        .execute(pool)
+        .await
+        .expect("seed sbom_components");
+    }
+
+    async fn components_pages_for(
+        fx: &crate::api::handlers::test_db_helpers::Fixture,
+        sbom_id: Uuid,
+        per_page: u32,
+    ) -> (Vec<Vec<(String, Uuid)>>, Vec<Uuid>, Pagination) {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let call = |page: Option<u32>, per_page: Option<u32>| {
+            super::get_sbom_components(
+                axum::extract::State(fx.state.clone()),
+                axum::Extension(tdh::admin_auth(fx.user_id, &fx.username)),
+                axum::extract::Path(sbom_id),
+                axum::extract::Query(components_query(page, per_page)),
+            )
+        };
+        let mut pages = Vec::new();
+        let mut last = None;
+        for page in 1..=3 {
+            match call(Some(page), Some(per_page)).await.expect("page").0 {
+                ComponentsListResponse::Page(p) => {
+                    pages.push(p.items.iter().map(|c| (c.name.clone(), c.id)).collect());
+                    last = Some(p.pagination);
+                }
+                ComponentsListResponse::All(_) => panic!("expected paginated envelope"),
+            }
+        }
+        let all = match call(None, None).await.expect("unpaged").0 {
+            ComponentsListResponse::All(v) => v.iter().map(|c| c.id).collect(),
+            ComponentsListResponse::Page(_) => panic!("expected bare array"),
+        };
+        (pages, all, last.unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_get_sbom_components_pagination_cyclonedx_and_spdx_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let mut artifacts = Vec::new();
+        for format in ["cyclonedx", "spdx"] {
+            let artifact_id = seed_artifact_for_handler(&fx.pool, fx.repo_id).await;
+            artifacts.push(artifact_id);
+            let sbom_id = seed_sbom_for_handler(&fx.pool, artifact_id, fx.repo_id, format).await;
+            seed_components_for_handler(&fx.pool, sbom_id, 55).await;
+
+            let (pages, all, last) = components_pages_for(&fx, sbom_id, 20).await;
+            assert_eq!(
+                pages.iter().map(Vec::len).collect::<Vec<_>>(),
+                vec![20, 20, 15],
+                "{format}"
+            );
+            assert_eq!((last.total, last.total_pages), (55, 3), "{format}");
+            assert_eq!(all.len(), 55, "{format}");
+            let joined: Vec<(String, Uuid)> = pages.concat();
+            let mut sorted = joined.clone();
+            sorted.sort();
+            assert_eq!(
+                joined, sorted,
+                "{format}: pages must be ordered by name, id"
+            );
+            let mut paged_ids: Vec<Uuid> = joined.iter().map(|(_, id)| *id).collect();
+            let unique: std::collections::HashSet<_> = paged_ids.iter().collect();
+            assert_eq!(unique.len(), 55, "{format}: no duplicates");
+            let mut all_ids = all.clone();
+            paged_ids.sort();
+            all_ids.sort();
+            assert_eq!(
+                paged_ids, all_ids,
+                "{format}: pages must cover the unpaged list"
+            );
+        }
+        for artifact_id in artifacts {
+            let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+                .bind(artifact_id)
+                .execute(&fx.pool)
+                .await;
+        }
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_sbom_components_page_beyond_end_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let artifact_id = seed_artifact_for_handler(&fx.pool, fx.repo_id).await;
+        let sbom_id = seed_sbom_for_handler(&fx.pool, artifact_id, fx.repo_id, "cyclonedx").await;
+        seed_components_for_handler(&fx.pool, sbom_id, 55).await;
+        let res = super::get_sbom_components(
+            axum::extract::State(fx.state.clone()),
+            axum::Extension(tdh::admin_auth(fx.user_id, &fx.username)),
+            axum::extract::Path(sbom_id),
+            axum::extract::Query(components_query(Some(9), Some(20))),
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+            .bind(artifact_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+        match res.expect("beyond-end page").0 {
+            ComponentsListResponse::Page(p) => {
+                assert!(p.items.is_empty());
+                assert_eq!((p.pagination.total, p.pagination.total_pages), (55, 3));
+            }
+            ComponentsListResponse::All(_) => panic!("expected paginated envelope"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_sbom_components_non_member_denied_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let artifact_id = seed_artifact_for_handler(&fx.pool, fx.repo_id).await;
+        let sbom_id = seed_sbom_for_handler(&fx.pool, artifact_id, fx.repo_id, "cyclonedx").await;
+        seed_components_for_handler(&fx.pool, sbom_id, 5).await;
+        let (outsider, outname) = tdh::create_user(&fx.pool).await;
+        let res = super::get_sbom_components(
+            axum::extract::State(fx.state.clone()),
+            axum::Extension(tdh::make_auth(outsider, &outname)),
+            axum::extract::Path(sbom_id),
+            axum::extract::Query(components_query(Some(1), Some(20))),
+        )
+        .await;
+        let _ = sqlx::query("DELETE FROM sbom_documents WHERE artifact_id = $1")
+            .bind(artifact_id)
+            .execute(&fx.pool)
+            .await;
+        tdh::cleanup_user(&fx.pool, outsider).await;
+        fx.teardown().await;
+        assert!(
+            res.is_err(),
+            "a caller without repo access must be rejected"
         );
     }
 
