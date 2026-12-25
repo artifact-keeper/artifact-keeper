@@ -77,7 +77,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::api::IndexCache;
+use crate::services::app_state::IndexCache;
 use crate::services::event_bus::{DomainEvent, EventBus, Pacing};
 use crate::services::opensearch_service::OpenSearchService;
 use crate::storage::StorageRegistry;
@@ -123,7 +123,7 @@ impl SweepDerivedState {
     }
 
     /// Everything from the application state, as the request path has it.
-    pub fn from_state(state: &crate::api::AppState) -> Self {
+    pub fn from_state(state: &crate::services::app_state::AppState) -> Self {
         Self::new(
             Some(state.storage_registry.clone()),
             state.search_service.clone(),

@@ -65,8 +65,8 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::api::handlers::rpm;
-use crate::api::SharedState;
 use crate::error::{AppError, Result};
+use crate::services::app_state::SharedState;
 use crate::services::cluster_lock::{lease_object_id, ClusterLease, ClusterLock, PgAdvisoryLock};
 use crate::services::rpm_repodata_cache::{revision_prefix, StoredRepodata};
 use crate::storage::StorageLocation;

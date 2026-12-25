@@ -414,7 +414,7 @@ async fn history_observations(db: &PgPool) -> Vec<Observation> {
 }
 
 /// Compute a fresh report for `state`.
-async fn compute(state: &crate::api::AppState) -> VulnDbStatusReport {
+async fn compute(state: &crate::services::app_state::AppState) -> VulnDbStatusReport {
     let mut observations = history_observations(&state.db).await;
     let mut engines: Vec<&str> = Vec::new();
     if let Some(scanner) = state.scanner_service.as_ref() {
@@ -477,7 +477,7 @@ fn cached(max_age: Duration) -> Option<Arc<VulnDbStatusReport>> {
 }
 
 /// The current report, reused for [`STATUS_TTL`].
-pub async fn status(state: &crate::api::AppState) -> Arc<VulnDbStatusReport> {
+pub async fn status(state: &crate::services::app_state::AppState) -> Arc<VulnDbStatusReport> {
     if let Some(r) = cached(STATUS_TTL) {
         return r;
     }
@@ -581,7 +581,7 @@ pub fn describe_metrics() {
 /// gauges and the warning do not depend on anyone calling the API. Does
 /// nothing on an instance with no scanner.
 pub fn spawn_refresher(
-    state: crate::api::SharedState,
+    state: crate::services::app_state::SharedState,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     if state.scanner_service.is_none() {

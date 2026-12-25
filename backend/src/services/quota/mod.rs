@@ -73,7 +73,9 @@ pub struct QuotaOverview {
 
 impl QuotaOverview {
     /// Current figures for this instance.
-    pub async fn collect(state: &crate::api::AppState) -> crate::error::Result<Self> {
+    pub async fn collect(
+        state: &crate::services::app_state::AppState,
+    ) -> crate::error::Result<Self> {
         Ok(Self {
             storage_quota: storage::status(&state.db).await?,
             transfer_quota: state.transfer_meter.status().await,

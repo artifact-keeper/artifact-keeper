@@ -38,8 +38,8 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::api::middleware::auth::AuthExtension;
-use crate::api::SharedState;
 use crate::formats::mcp::{self as fmt, McpError, PackagePin, ResolvedPin, SubmittedRef};
+use crate::services::app_state::SharedState;
 use crate::services::mcp_packages::{self, BackingRepo, McpSettings};
 
 /// Attempts before a version whose fill keeps failing transiently fails.

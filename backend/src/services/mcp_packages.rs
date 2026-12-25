@@ -1117,7 +1117,7 @@ fn hex_of(digest: &str) -> &str {
 }
 
 async fn resolve_oci_package(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     index: usize,
     pkg: &mcp::Package,
     repo: &BackingRepo,
@@ -1266,7 +1266,7 @@ pub const FLOATING_TAG_WARNING: &str = "oci_floating_tag";
 /// `open` resolves and pins exactly as `own-repos` does; it only accepts
 /// foreign coordinates (#5452).
 pub async fn resolve_packages(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     settings: &McpSettings,
     server: &ServerJson,
     base_url: &str,
@@ -1303,7 +1303,7 @@ pub fn unmapped(settings: &McpSettings, index: usize, registry_type: &str) -> Mc
 /// backing repository's `latest` tag and pinned with the
 /// [`FLOATING_TAG_WARNING`] warning instead of refused (Remote ingest).
 pub async fn resolve_package(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     settings: &McpSettings,
     index: usize,
     pkg: &mcp::Package,
@@ -1336,7 +1336,7 @@ pub async fn resolve_package(
 /// [`resolve_package`] for a hosted publish or the resolver: floating OCI
 /// references are refused.
 pub async fn resolve_one(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     settings: &McpSettings,
     index: usize,
     pkg: &mcp::Package,
@@ -1458,7 +1458,7 @@ pub struct GateCtx<'a> {
 
 impl<'a> GateCtx<'a> {
     /// The context of a request served from `state`.
-    pub fn of(state: &'a crate::api::AppState, record_reviews: bool) -> Self {
+    pub fn of(state: &'a crate::services::app_state::AppState, record_reviews: bool) -> Self {
         Self {
             db: &state.db,
             age_gate: state.age_gate_service.as_deref(),

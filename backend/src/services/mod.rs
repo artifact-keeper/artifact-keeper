@@ -1,6 +1,7 @@
 //! Business logic services.
 
 pub mod advisory_exclusions;
+pub mod app_state;
 pub mod archive_entry_paths;
 pub mod artifact_label_service;
 pub mod artifact_metadata;
