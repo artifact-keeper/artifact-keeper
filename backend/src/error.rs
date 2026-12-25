@@ -391,9 +391,7 @@ impl AppError {
     /// connection are capacity or query problems that an immediate retry
     /// only makes worse, and a closed pool means this process is stopping.
     pub(crate) fn is_transient_connection_error(&self) -> bool {
-        use crate::util::db_connection::{
-            is_transient_connection_message, is_transient_sqlstate,
-        };
+        use crate::util::db_connection::{is_transient_connection_message, is_transient_sqlstate};
         match self {
             Self::Sqlx(sqlx::Error::Io(_)) => true,
             Self::Sqlx(e) => {
@@ -673,7 +671,7 @@ impl IntoResponse for AppError {
         // on the response path, so every handler error conversion is covered
         // exactly once.
         if self.is_pool_timeout() {
-            crate::services::metrics_service::record_db_pool_connection_failure("request");
+            crate::util::db_connection::record_db_pool_connection_failure("request");
         }
         let layout_error = match &self {
             Self::Database(message) => crate::services::rpm_layout::database_error(message),

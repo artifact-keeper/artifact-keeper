@@ -2,13 +2,10 @@
  "_comment": "Upward references per file in backend/src production code; scripts/ci/layering.py check fails when one grows (#6740). `pending`: open pull requests' exact increases, allowed until they expire.",
  "files": {
   "config.rs": {
-   "services": 8
-  },
-  "db.rs": {
-   "services": 1
+   "services": 4
   },
   "error.rs": {
-   "services": 5,
+   "services": 4,
    "storage": 7
   },
   "formats/alpine.rs": {
@@ -152,9 +149,6 @@
   "telemetry.rs": {
    "api": 5,
    "services": 1
-  },
-  "telemetry/otel_metrics.rs": {
-   "services": 2
   }
  },
  "pending": {

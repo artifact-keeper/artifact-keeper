@@ -1,6 +1,8 @@
 //! Application configuration loaded from environment variables.
 
 pub mod defaults;
+pub mod guest_access_policy;
+pub mod token_expiry_policy;
 
 use crate::error::{AppError, Result};
 #[cfg(not(test))]
@@ -1527,7 +1529,7 @@ pub struct Config {
     /// inconsistent pin is ignored (with a warning) so a typo can neither
     /// reject every token mint nor silently disable enforcement that is
     /// already stored in the database.
-    pub api_token_expiry_policy: Option<crate::services::token_expiry_policy::ApiTokenExpiryPolicy>,
+    pub api_token_expiry_policy: Option<crate::config::token_expiry_policy::ApiTokenExpiryPolicy>,
 
     /// Port for the unauthenticated Prometheus metrics-only listener.
     ///
@@ -2587,8 +2589,8 @@ impl Config {
 
     /// Load configuration from environment variables
     pub fn from_env() -> Result<Self> {
-        let guest_access_pin = crate::services::guest_access_policy::parse_env_pin(
-            env::var(crate::services::guest_access_policy::GUEST_ACCESS_ENV_VAR)
+        let guest_access_pin = crate::config::guest_access_policy::parse_env_pin(
+            env::var(crate::config::guest_access_policy::GUEST_ACCESS_ENV_VAR)
                 .ok()
                 .as_deref(),
         );
@@ -2850,7 +2852,7 @@ impl Config {
                     .as_deref(),
             ),
             api_token_expiry_policy: {
-                use crate::services::token_expiry_policy as tep;
+                use crate::config::token_expiry_policy as tep;
                 tep::ApiTokenExpiryPolicy::from_env_values(
                     env::var(tep::ENV_REQUIRED).ok().as_deref(),
                     env::var(tep::ENV_DAYS_MIN).ok().as_deref(),

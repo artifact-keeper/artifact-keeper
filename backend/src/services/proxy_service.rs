@@ -25,7 +25,6 @@ use sqlx::PgPool;
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
-use crate::util::request_span::record_cache_outcome;
 use crate::error::{AppError, Result};
 use crate::models::repository::{Repository, RepositoryFormat, RepositoryType};
 use crate::services::cache_classifier;
@@ -51,6 +50,7 @@ use crate::services::upstream_fetch_audit::{
 use crate::services::upstream_mode::UpstreamMode;
 use crate::services::upstream_not_found_policy::OnUpstreamNotFound;
 use crate::services::upstream_tracing::send_upstream_audited;
+use crate::util::request_span::record_cache_outcome;
 
 /// Default byte ceiling for a buffered upstream *metadata* read (#1608 Phase 4b
 /// / #2181). Every buffered metadata proxy fetch is bounded so a hostile or
@@ -997,9 +997,7 @@ impl Drop for FinishFillOnDrop {
         runtime.spawn(async move {
             let _permit = permit;
             match correlation {
-                Some(id) => {
-                    crate::util::request_context::with_correlation_scope(id, drain).await
-                }
+                Some(id) => crate::util::request_context::with_correlation_scope(id, drain).await,
                 None => drain.await,
             }
         });
@@ -29108,8 +29106,8 @@ mod tests {
     #[tokio::test]
     async fn test_buffered_fetch_traces_phase_span_and_cache_outcome() {
         use crate::api::handlers::test_db_helpers as tdh;
-        use crate::util::request_span::{with_request_span, CACHE_OUTCOME_FIELD};
         use crate::testing::otel::{attr, otel_subscriber, ExportedSpans};
+        use crate::util::request_span::{with_request_span, CACHE_OUTCOME_FIELD};
         use tracing::Instrument;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};

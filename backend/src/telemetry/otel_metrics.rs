@@ -327,21 +327,20 @@ pub(crate) fn build_otel_metrics_recorder(
 
 /// Keep the HTTP request latency histogram's explicit buckets when it is
 /// exported over OTLP, matching the Prometheus side's
-/// [`crate::services::metrics_service::HTTP_REQUEST_DURATION_BUCKETS`].
+/// [`crate::util::http_metrics::HTTP_REQUEST_DURATION_BUCKETS`].
 ///
 /// The `metrics` facade does not pass bucket boundaries through
 /// `Recorder::register_histogram`, so without this view the SDK would use its
 /// default boundaries (0, 5, 10, 25, 50, 75, 100, 250, ... in *seconds*),
 /// which are useless for a request that finishes in milliseconds.
 fn http_duration_view(instrument: &opentelemetry_sdk::metrics::Instrument) -> Option<Stream> {
-    if instrument.name() != crate::services::metrics_service::HTTP_REQUEST_DURATION_METRIC {
+    if instrument.name() != crate::util::http_metrics::HTTP_REQUEST_DURATION_METRIC {
         return None;
     }
     Stream::builder()
         .with_aggregation(
             opentelemetry_sdk::metrics::Aggregation::ExplicitBucketHistogram {
-                boundaries: crate::services::metrics_service::HTTP_REQUEST_DURATION_BUCKETS
-                    .to_vec(),
+                boundaries: crate::util::http_metrics::HTTP_REQUEST_DURATION_BUCKETS.to_vec(),
                 record_min_max: true,
             },
         )
@@ -676,7 +675,7 @@ mod tests {
             provider: _provider,
             reader,
         } = recording_recorder();
-        let key = Key::from_name(crate::services::metrics_service::HTTP_REQUEST_DURATION_METRIC);
+        let key = Key::from_name(crate::util::http_metrics::HTTP_REQUEST_DURATION_METRIC);
         recorder
             .register_histogram(&key, &Metadata::new("", metrics::Level::INFO, None))
             .record(0.03);
@@ -684,13 +683,13 @@ mod tests {
         let data = collect(&reader);
         let histogram = expect_f64_histogram(named_metric(
             &data,
-            crate::services::metrics_service::HTTP_REQUEST_DURATION_METRIC,
+            crate::util::http_metrics::HTTP_REQUEST_DURATION_METRIC,
         ));
         let point = histogram.data_points().next().unwrap();
         let bounds: Vec<f64> = point.bounds().collect();
         assert_eq!(
             bounds,
-            crate::services::metrics_service::HTTP_REQUEST_DURATION_BUCKETS.to_vec()
+            crate::util::http_metrics::HTTP_REQUEST_DURATION_BUCKETS.to_vec()
         );
         // 0.03s belongs to the 0.05 bucket and nothing below it.
         let counts: Vec<u64> = point.bucket_counts().collect();
@@ -750,7 +749,7 @@ mod tests {
             metrics::counter!("ak_uploads_total", "format" => "npm").increment(2);
             metrics::gauge!("ak_http_connections_open").increment(1.0);
             metrics::histogram!(
-                crate::services::metrics_service::HTTP_REQUEST_DURATION_METRIC,
+                crate::util::http_metrics::HTTP_REQUEST_DURATION_METRIC,
                 "method" => "GET"
             )
             .record(0.03);

@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::util::sql_like::escape_like_literal;
 use crate::api::middleware::download_telemetry::DownloadContext;
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata, ArtifactVersion};
@@ -21,6 +20,7 @@ use crate::services::quality_check_service::QualityCheckService;
 use crate::services::repository_service::RepositoryService;
 use crate::services::scanner_service::ScannerService;
 use crate::storage::StorageBackend;
+use crate::util::sql_like::escape_like_literal;
 
 /// Cancel any in-flight push retries for an artifact that is being deleted, so
 /// a delete supersedes pending/failed uploads instead of racing with them.

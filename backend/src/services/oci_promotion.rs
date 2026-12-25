@@ -22,7 +22,6 @@ use bytes::Bytes;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::util::oci_digest::compute_sha256;
 use crate::api::handlers::oci_v2::{
     classify_manifest, extract_blob_refs, extract_child_digests, manifest_storage_key,
     manifest_total_size, persist_tag_and_refs_in_tx, resolve_manifest_content_type,
@@ -30,6 +29,7 @@ use crate::api::handlers::oci_v2::{
 };
 use crate::error::{AppError, Result};
 use crate::storage::StorageBackend;
+use crate::util::oci_digest::compute_sha256;
 
 /// Upper bound on the manifests walked for one promoted reference. A real
 /// multi-platform index has a handful of children; the cap only stops a

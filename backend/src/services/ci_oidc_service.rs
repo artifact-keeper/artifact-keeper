@@ -44,12 +44,12 @@ use tokio::sync::RwLock;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::util::sql_like::escape_like_literal;
 use crate::error::{AppError, Result};
 use crate::models::user::AuthProvider;
 use crate::services::auth_service::{
     invalidate_user_token_cache_entries, invalidate_user_tokens, FederatedCredentials,
 };
+use crate::util::sql_like::escape_like_literal;
 
 // ---------------------------------------------------------------------------
 // DB models

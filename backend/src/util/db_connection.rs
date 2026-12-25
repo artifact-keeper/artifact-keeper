@@ -1,4 +1,7 @@
-//! Which database failures mean the connection is gone, not the statement wrong.
+//! Which database failures mean the connection is gone, not the statement wrong,
+//! and the count of failed pool connections.
+
+use metrics::counter;
 
 /// SQLSTATEs that mean the session itself is gone or unusable, not that the
 /// statement was wrong: class 08 (connection exception), 57P01
@@ -31,4 +34,24 @@ pub(crate) fn is_transient_connection_message(msg: &str) -> bool {
     ];
     let lower = msg.to_ascii_lowercase();
     MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Count one database pool connection failure (#4549), labelled by `stage`:
+///
+///   * `startup` — an initial pool-connect attempt failed at boot: Postgres
+///     refusing sessions (`FATAL: sorry, too many clients already` seen from
+///     this side as a connect error) or the attempt hitting
+///     `DATABASE_ACQUIRE_TIMEOUT_SECS`. Each of the bounded startup retries
+///     increments once, so a refusal storm shows its shape before the process
+///     exits or recovers.
+///   * `request` — a pool acquire timed out while serving a request and the
+///     caller was answered `503 POOL_EXHAUSTED`.
+///
+/// The server-side `FATAL` lines themselves are only visible in the Postgres
+/// log: a pool growth attempt that fails is absorbed by sqlx's internal
+/// retry-until-acquire-timeout loop and leaves no other client-side trace.
+/// Together the two stages cover the two places #4549's saturation became
+/// visible — a replacement pod dying at startup and requests shedding load.
+pub fn record_db_pool_connection_failure(stage: &'static str) {
+    counter!("ak_db_pool_connection_failures_total", "stage" => stage.to_string()).increment(1);
 }

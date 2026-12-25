@@ -6,6 +6,7 @@ pub mod cidr;
 pub mod content_coding;
 pub mod db_connection;
 pub mod glob;
+pub mod http_metrics;
 pub mod oci_digest;
 pub mod request_context;
 pub mod request_span;
