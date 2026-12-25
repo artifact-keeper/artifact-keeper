@@ -197,14 +197,106 @@ pub fn build_email_subject(event: &DomainEvent) -> String {
     )
 }
 
+fn proxy_scan_data_str(event: &DomainEvent, key: &str) -> Option<&str> {
+    event
+        .data
+        .as_ref()
+        .and_then(|d| d.get(key))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn proxy_scan_data_i64(event: &DomainEvent, key: &str) -> Option<i64> {
+    event.data.as_ref().and_then(|d| d.get(key)).and_then(|v| v.as_i64())
+}
+
+/// Render the structured detail of a `proxy_scan.vulnerable` event as plain
+/// text lines (#5160 review). Returns an empty string for other events or
+/// missing data so existing subjects/bodies keep their v1 shape.
+fn proxy_scan_detail_text(event: &DomainEvent) -> String {
+    if event.event_type != "proxy_scan.vulnerable" {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    if let Some(v) = proxy_scan_data_str(event, "repository_key") {
+        lines.push(format!("Repository: {v}"));
+    }
+    if let Some(v) = proxy_scan_data_str(event, "package_name") {
+        let ver = proxy_scan_data_str(event, "package_version").unwrap_or("unknown");
+        lines.push(format!("Package: {v}@{ver}"));
+    } else if let Some(v) = proxy_scan_data_str(event, "image") {
+        let tag = proxy_scan_data_str(event, "tag").unwrap_or("unknown");
+        lines.push(format!("Image: {v}:{tag}"));
+    }
+    if let Some(v) = proxy_scan_data_str(event, "max_severity") {
+        lines.push(format!("Max severity: {v}"));
+    }
+    if let Some(v) = proxy_scan_data_str(event, "action") {
+        lines.push(format!("Action: {v}"));
+    }
+    if let Some(v) = proxy_scan_data_i64(event, "findings_count") {
+        lines.push(format!("Findings: {v}"));
+    }
+    if let Some(ids) = event.data.as_ref().and_then(|d| d.get("cve_ids")).and_then(|v| v.as_array()) {
+        let ids: Vec<&str> = ids.iter().filter_map(|v| v.as_str()).collect();
+        if !ids.is_empty() {
+            lines.push(format!("CVEs: {}", ids.join(", ")));
+        }
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", lines.join("\n"))
+    }
+}
+
+fn push_proxy_scan_detail_html(out: &mut String, event: &DomainEvent) {
+    if event.event_type != "proxy_scan.vulnerable" {
+        return;
+    }
+    let mut push = |label: &str, value: String| {
+        out.push_str("<p><strong>");
+        out.push_str(label);
+        out.push_str(":</strong> ");
+        out.push_str(&html_escape(&value));
+        out.push_str("</p>");
+    };
+    if let Some(v) = proxy_scan_data_str(event, "repository_key") {
+        push("Repository", v.to_string());
+    }
+    if let Some(v) = proxy_scan_data_str(event, "package_name") {
+        let ver = proxy_scan_data_str(event, "package_version").unwrap_or("unknown");
+        push("Package", format!("{v}@{ver}"));
+    } else if let Some(v) = proxy_scan_data_str(event, "image") {
+        let tag = proxy_scan_data_str(event, "tag").unwrap_or("unknown");
+        push("Image", format!("{v}:{tag}"));
+    }
+    if let Some(v) = proxy_scan_data_str(event, "max_severity") {
+        push("Max severity", v.to_string());
+    }
+    if let Some(v) = proxy_scan_data_str(event, "action") {
+        push("Action", v.to_string());
+    }
+    if let Some(v) = proxy_scan_data_i64(event, "findings_count") {
+        push("Findings", v.to_string());
+    }
+    if let Some(ids) = event.data.as_ref().and_then(|d| d.get("cve_ids")).and_then(|v| v.as_array()) {
+        let ids: Vec<&str> = ids.iter().filter_map(|v| v.as_str()).collect();
+        if !ids.is_empty() {
+            push("CVEs", ids.join(", "));
+        }
+    }
+}
+
 /// Build the plain-text body for an event notification email.
 pub fn build_email_body_text(event: &DomainEvent) -> String {
     format!(
-        "Event: {}\nEntity: {}\nActor: {}\nTime: {}",
+        "Event: {}\nEntity: {}\nActor: {}\nTime: {}{}",
         event.event_type,
         event.entity_id,
         event.actor.as_deref().unwrap_or("system"),
         event.timestamp,
+        proxy_scan_detail_text(event),
     )
 }
 
@@ -237,7 +329,7 @@ fn html_escape(s: &str) -> String {
 
 /// Build the HTML body for an event notification email.
 pub fn build_email_body_html(event: &DomainEvent) -> String {
-    format!(
+    let mut out = format!(
         "<h2>Artifact Keeper Notification</h2>\
          <p><strong>Event:</strong> {}</p>\
          <p><strong>Entity:</strong> {}</p>\
@@ -247,7 +339,9 @@ pub fn build_email_body_html(event: &DomainEvent) -> String {
         html_escape(&event.entity_id),
         html_escape(event.actor.as_deref().unwrap_or("system")),
         html_escape(&event.timestamp.to_string()),
-    )
+    );
+    push_proxy_scan_detail_html(&mut out, event);
+    out
 }
 
 /// Send the notification email to every recipient on the subscription.

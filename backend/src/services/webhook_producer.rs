@@ -61,8 +61,9 @@ pub const BUS_TO_WEBHOOK_EVENT: &[(&str, &str)] = &[
     // subscribers that saw the approval/rejection never learn it was
     // reopened — the gap #2264's review-identity work rides along with.
     ("age_gate.reopened", "age_gate_reopened"),
-    // #5160: a scan-on-proxy verdict that is new or changed for a digest. The
-    // producer emits only from the verdict-write path, never from cached pulls.
+    // #5160: a scan-on-proxy verdict that is new for a (digest, repository)
+    // pair or escalates in max severity on a rescan. Emitted from the
+    // verdict-write path and from cached pulls that first notify a repo.
     ("proxy_scan.vulnerable", "proxy_scan_vulnerable"),
 ];
 

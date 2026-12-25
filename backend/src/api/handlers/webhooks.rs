@@ -344,9 +344,10 @@ pub enum WebhookEvent {
     /// decision being voided (#2264 rides this along).
     AgeGateReopened,
     /// A scan-on-proxy verdict recording a vulnerable digest, published only
-    /// when the verdict is new or changes on a rescan (#5160). The payload
-    /// carries the repository, package/image identity, digest, severities,
-    /// action and CVE ids; `min_severity` filters it per webhook.
+    /// when the verdict is new for a (digest, repository) pair or when max
+    /// severity escalates on a rescan (#5160). The payload carries the
+    /// repository, package/image identity, digest, severities, action and CVE
+    /// ids; `min_severity` filters it per webhook.
     ProxyScanVulnerable,
 }
 
@@ -412,7 +413,7 @@ fn validate_webhook_events(events: &[String]) -> Result<()> {
 ///
 /// `None` and an empty string mean "no filter". A configured value is
 /// canonicalized through [`Severity::from_str_loose`] so aliases such as
-/// `moderate` are stored as `medium`, matching the database CHECK constraint.
+/// `moderate` are stored as `medium`.
 fn normalize_min_severity(raw: Option<&str>) -> Result<Option<String>> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);

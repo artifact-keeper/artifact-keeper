@@ -32,11 +32,13 @@ came due and for rows enqueued on other replicas.
 The producer maps the dotted EventBus names to the underscore-form names used
 in `webhooks.events`. Alongside the artifact, repository, user, build and
 age-gate events, `proxy_scan.vulnerable` maps to `proxy_scan_vulnerable`
-(#5160). This event is published by scan-on-proxy only when a `vulnerable`
-verdict is new for a digest or changes on a rescan, not on every pull served
-from a cached verdict. Its flattened payload contains the repository key and
-format, the package name/version or image/tag, the digest, `max_severity`, the
-per-severity counts, the effective `action`, and the first 20 CVE ids; see
+(#5160). This event is published by scan-on-proxy when a `vulnerable`
+verdict is new for a (digest, repository) pair or when max severity
+escalates on a rescan. A repeat pull at the same severity publishes nothing,
+so a busy package cannot flood receivers. Its flattened payload contains the
+repository key and format, the package name/version or image/tag, the digest,
+`max_severity`, the per-severity counts, the effective `action`, and the
+first 20 CVE ids; see
 [scan-on-proxy notifications](../security/scan-on-proxy.md#notifying-on-verdicts).
 
 A webhook can set `min_severity` to `critical`, `high`, `medium`, `low` or

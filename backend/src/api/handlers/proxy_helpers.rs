@@ -13348,6 +13348,21 @@ async fn claim_proxy_scan_notification(
     verdict: &str,
     max_severity: Option<&str>,
 ) -> bool {
+    claim_proxy_scan_notification_result(db, repo_id, digest, verdict, max_severity)
+        .await
+        .unwrap_or(false)
+}
+
+/// `Some(true)` when this repository should be notified, `Some(false)` when
+/// the dedup row already covers this verdict/severity, and `None` on a DB
+/// failure (so the caller can retry on a later pull).
+async fn claim_proxy_scan_notification_result(
+    db: &sqlx::PgPool,
+    repo_id: Uuid,
+    digest: &str,
+    verdict: &str,
+    max_severity: Option<&str>,
+) -> Option<bool> {
     let row = sqlx::query_scalar::<_, i32>(
         r#"INSERT INTO proxy_scan_notifications (checksum_sha256, repository_id, verdict, max_severity, notified_at)
            VALUES ($1, $2, $3, $4, now())
@@ -13371,14 +13386,14 @@ async fn claim_proxy_scan_notification(
     .fetch_optional(db)
     .await;
     match row {
-        Ok(Some(_)) => true,
-        Ok(None) => false,
+        Ok(Some(_)) => Some(true),
+        Ok(None) => Some(false),
         Err(e) => {
             tracing::warn!(
                 repo_id = %repo_id, digest = %digest, error = %e,
                 "could not claim proxy_scan.vulnerable notification dedup row; skipping notification"
             );
-            false
+            None
         }
     }
 }
@@ -13439,6 +13454,28 @@ fn proxy_scan_notification_action(
     }
 }
 
+/// At most `PROXY_SCAN_NOTIFY_MAX_CVES` distinct CVE ids for the notification
+/// payload, most severe first (#5160 review). Findings arrive in scanner order
+/// and can repeat a CVE across (component, version) rows, so sort descending
+/// by severity stably (preserving scanner order within a severity) and dedupe
+/// on the CVE id before truncating.
+fn proxy_scan_notification_cve_ids(
+    findings: &[crate::services::scanner_service::ProxyFinding],
+) -> Vec<&str> {
+    let mut sorted: Vec<&crate::services::scanner_service::ProxyFinding> = findings.iter().collect();
+    sorted.sort_by(|a, b| {
+        crate::services::sbom_service::severity_rank(&b.severity)
+            .cmp(&crate::services::sbom_service::severity_rank(&a.severity))
+    });
+    let mut seen = std::collections::HashSet::new();
+    sorted
+        .into_iter()
+        .filter(|f| seen.insert(f.cve_id.as_str()))
+        .take(PROXY_SCAN_NOTIFY_MAX_CVES)
+        .map(|f| f.cve_id.as_str())
+        .collect()
+}
+
 /// Publish `proxy_scan.vulnerable` after a successful verdict write (#5160).
 ///
 /// Best-effort: a failed metadata read must never turn a recorded verdict into
@@ -13492,12 +13529,7 @@ async fn emit_proxy_scan_vulnerable(
         - verdict.medium_count
         - verdict.low_count)
         .max(0);
-    let cve_ids: Vec<&str> = verdict
-        .findings
-        .iter()
-        .take(PROXY_SCAN_NOTIFY_MAX_CVES)
-        .map(|f| f.cve_id.as_str())
-        .collect();
+    let cve_ids = proxy_scan_notification_cve_ids(&verdict.findings);
 
     let data = serde_json::json!({
         "repository_key": row.repository_key,
@@ -13522,6 +13554,109 @@ async fn emit_proxy_scan_vulnerable(
     state
         .event_bus
         .emit_for_repo_with_data("proxy_scan.vulnerable", digest, repo_id, None, data);
+}
+
+/// Short in-process dedup for the cached `BlockCached` notification path: a
+/// burst of pulls of the same vulnerable digest in one repository must not
+/// write a claim row per pull (#5160). The DB claim is authoritative across
+/// replicas; this only keeps the hot path off the database.
+static RECENT_CACHED_PROXY_SCAN_NOTIFICATIONS: once_cell::sync::Lazy<
+    moka::future::Cache<(Uuid, String), ()>,
+> = once_cell::sync::Lazy::new(|| {
+    moka::future::Cache::builder()
+        .max_capacity(100_000)
+        .time_to_live(std::time::Duration::from_secs(60))
+        .build()
+});
+
+/// Notify a repository that pulls a digest whose vulnerable verdict was
+/// recorded by another repository (#5160).
+///
+/// Verdicts are digest-keyed and shared, but webhook receivers are
+/// repo-scoped, so pulling an already-scanned vulnerable digest through a
+/// second repository must still notify that repository's receivers once. The
+/// in-process guard collapses a burst, and the claim/emit run on a spawned
+/// task so the request path does not wait on them.
+#[allow(clippy::too_many_arguments)]
+async fn notify_cached_proxy_scan_vulnerable(
+    state: &crate::api::SharedState,
+    repo_id: Uuid,
+    filename: &str,
+    digest: &str,
+    row: &crate::services::proxy_scan_service::ProxyScanRow,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
+    identity: &ProxyScanIdentity,
+    mode: &ProxyScanMode,
+) {
+    use crate::services::scanner_service::ProxyScanVerdict;
+
+    let key = (repo_id, digest.to_string());
+    if !RECENT_CACHED_PROXY_SCAN_NOTIFICATIONS
+        .entry(key.clone())
+        .or_insert(())
+        .await
+        .is_fresh()
+    {
+        return;
+    }
+
+    let state = state.clone();
+    let row = row.clone();
+    let filename = filename.to_string();
+    let digest = digest.to_string();
+    let mode = mode.clone();
+    let expected = match identity {
+        ProxyScanIdentity::Established(e) => Some(e.clone()),
+        ProxyScanIdentity::Unestablished | ProxyScanIdentity::NotApplicable => None,
+    };
+    tokio::spawn(async move {
+        let claimed = claim_proxy_scan_notification_result(
+            &state.db,
+            repo_id,
+            &digest,
+            crate::services::proxy_scan_service::VERDICT_VULNERABLE,
+            row.max_severity.as_deref(),
+        )
+        .await;
+        match claimed {
+            Some(true) => {}
+            // A DB fault should not suppress the next pull's retry.
+            None => {
+                RECENT_CACHED_PROXY_SCAN_NOTIFICATIONS
+                    .invalidate(&key)
+                    .await;
+                return;
+            }
+            Some(false) => return,
+        }
+        let verdict = ProxyScanVerdict {
+            findings_count: row.findings_count,
+            critical_count: row.critical_count,
+            high_count: row.high_count,
+            medium_count: row.medium_count,
+            low_count: row.low_count,
+            max_severity: row
+                .max_severity
+                .as_deref()
+                .and_then(crate::models::security::Severity::from_str_loose),
+            scanner_version: row.scanner_version.clone(),
+            packages: Vec::new(),
+            scan_completeness: None,
+            findings: Vec::new(),
+            components_cataloged: None,
+        };
+        emit_proxy_scan_vulnerable(
+            &state,
+            repo_id,
+            &digest,
+            &verdict,
+            expected.as_ref(),
+            &mode,
+            &filename,
+            severity_gate,
+        )
+        .await;
+    });
 }
 
 /// Run the scanners over `bytes` within `budget`, under `slot` when the caller
@@ -14731,6 +14866,23 @@ async fn decide_proxy_scan_serve(
     }
     match decision {
         ServeDecision::BlockCached => {
+            // #5160: a second repository pulling an already-scanned vulnerable
+            // digest never reaches the verdict-write notification path, so
+            // claim/emit its own repo-scoped alert here before the serve
+            // decision returns.
+            if let Some(row) = row.as_ref() {
+                notify_cached_proxy_scan_vulnerable(
+                    state,
+                    repo_id,
+                    filename,
+                    digest,
+                    row,
+                    severity_gate,
+                    &identity,
+                    &mode,
+                )
+                .await;
+            }
             // #3243 stage 3 / #3246: a repo that explicitly opted in via
             // `block_on_policy_violation` applies its `severity_threshold` to
             // the stored verdict — see [`stored_verdict_blocks_under_gate`].
@@ -17482,8 +17634,9 @@ mod tests {
                 tag: Some("3.19"),
             }
         );
+        // A pull by digest builds `image:sha256:...`, which is not a tag.
         assert_eq!(
-            scanned_subject(None, &oci, "library/alpine@sha256:abcdef0123456789"),
+            scanned_subject(None, &oci, "library/alpine:sha256:abcdef0123456789"),
             ScannedSubject {
                 package_name: None,
                 package_version: None,
@@ -17519,6 +17672,30 @@ mod tests {
                 Some(Severity::Medium)
             ),
             "served_below_threshold"
+        );
+    }
+
+    #[test]
+    fn notification_cve_ids_are_severity_sorted_and_deduplicated() {
+        use crate::models::security::ProxyFinding;
+        let finding = |cve: &str, severity: &str| ProxyFinding {
+            cve_id: cve.to_string(),
+            severity: severity.to_string(),
+            package_name: Some("pkg".to_string()),
+            package_version: Some("1.0".to_string()),
+            fixed_version: None,
+            title: None,
+        };
+        let findings = vec![
+            finding("CVE-1", "low"),
+            finding("CVE-2", "critical"),
+            finding("CVE-1", "critical"),
+            finding("CVE-3", "high"),
+            finding("CVE-2", "low"),
+        ];
+        assert_eq!(
+            proxy_scan_notification_cve_ids(&findings),
+            vec!["CVE-2", "CVE-1", "CVE-3"]
         );
     }
 
