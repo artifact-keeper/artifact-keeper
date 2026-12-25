@@ -10,12 +10,12 @@ use sqlx::{FromRow, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::util::validation::validate_outbound_sso_url;
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
 use crate::services::auth_service::is_token_invalidated_replica_safe;
 use crate::services::encryption::{decrypt_credentials, encrypt_credentials};
 use crate::services::oidc_env_bootstrap::ENV_OWNED_KEYS_MARKER;
+use crate::util::validation::validate_outbound_sso_url;
 
 /// A consumed download ticket: who minted it, what for, the path it is bound
 /// to, and the repository restriction of the minting credential.

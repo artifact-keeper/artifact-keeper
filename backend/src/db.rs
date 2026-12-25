@@ -262,7 +262,7 @@ where
             Err(err) => {
                 // Connection refusals and pool acquire timeouts at startup
                 // were invisible outside the logs (#4549); count them.
-                crate::services::metrics_service::record_db_pool_connection_failure("startup");
+                crate::util::db_connection::record_db_pool_connection_failure("startup");
                 let backoff = startup_connect_backoff(attempt);
                 if attempt >= attempts || started.elapsed() + backoff >= deadline {
                     tracing::error!(

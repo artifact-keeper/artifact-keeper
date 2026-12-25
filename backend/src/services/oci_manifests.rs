@@ -40,13 +40,13 @@ use std::sync::Arc;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::util::oci_digest::compute_sha256;
 use crate::api::handlers::oci_v2::{
     classify_manifest, extract_manifest_subject, manifest_storage_key, stored_media_type_for,
 };
 use crate::services::cluster_lock::{ClusterLock, PgAdvisoryLock};
 use crate::services::manifest_blob_refs_backfill::check_manifest_size;
 use crate::storage::{StorageLocation, StorageRegistry};
+use crate::util::oci_digest::compute_sha256;
 
 /// Media type recorded when neither the recorded value nor the body says
 /// what a manifest is. Matches the push handler's default for an absent

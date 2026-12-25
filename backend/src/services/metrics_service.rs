@@ -13,6 +13,8 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
+pub use crate::util::db_connection::record_db_pool_connection_failure;
+pub use crate::util::http_metrics::{HTTP_REQUEST_DURATION_BUCKETS, HTTP_REQUEST_DURATION_METRIC};
 pub use crate::util::validation::{record_outbound_url_blocked, record_ssrf_block};
 use metrics::{counter, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
@@ -21,25 +23,6 @@ use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 /// for [`init_metrics`] to install it beside the Prometheus recorder.
 static PENDING_OTEL_RECORDER: Mutex<Option<Box<dyn metrics::Recorder + Send + Sync>>> =
     Mutex::new(None);
-
-/// Name of the HTTP request latency histogram recorded by
-/// `crate::api::middleware::metrics`.
-pub const HTTP_REQUEST_DURATION_METRIC: &str = "ak_http_request_duration_seconds";
-
-/// Bucket upper bounds (seconds) for [`HTTP_REQUEST_DURATION_METRIC`] (#3954).
-///
-/// Without explicit buckets `metrics-exporter-prometheus` renders a histogram
-/// as a Prometheus *summary*: per-series quantiles pre-computed over the
-/// exporter's own window, which cannot be aggregated across replicas, paths or
-/// a chosen time range, so `histogram_quantile()` is unusable. Exporting
-/// `_bucket{le=...}` series instead makes fleet-wide percentiles computable.
-///
-/// The range is sized for a registry: 5 ms covers a cached metadata hit, the
-/// sub-second buckets cover database- and storage-bound requests, and the tail
-/// out to 60 s covers upstream proxy fetches and large blob transfers.
-pub const HTTP_REQUEST_DURATION_BUCKETS: &[f64] = &[
-    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
-];
 
 /// Bucket upper bounds (seconds) for the scan queue wait and scan job duration
 /// histograms. Bucketed for the same reason as the HTTP histogram: every
@@ -141,26 +124,6 @@ pub fn install_otel_recorder(otel: impl metrics::Recorder + Send + Sync + 'stati
 /// closed by the same timer are not counted.
 pub fn record_http_header_read_timeout() {
     counter!("ak_http_header_read_timeouts_total").increment(1);
-}
-
-/// Count one database pool connection failure (#4549), labelled by `stage`:
-///
-///   * `startup` — an initial pool-connect attempt failed at boot: Postgres
-///     refusing sessions (`FATAL: sorry, too many clients already` seen from
-///     this side as a connect error) or the attempt hitting
-///     `DATABASE_ACQUIRE_TIMEOUT_SECS`. Each of the bounded startup retries
-///     increments once, so a refusal storm shows its shape before the process
-///     exits or recovers.
-///   * `request` — a pool acquire timed out while serving a request and the
-///     caller was answered `503 POOL_EXHAUSTED`.
-///
-/// The server-side `FATAL` lines themselves are only visible in the Postgres
-/// log: a pool growth attempt that fails is absorbed by sqlx's internal
-/// retry-until-acquire-timeout loop and leaves no other client-side trace.
-/// Together the two stages cover the two places #4549's saturation became
-/// visible — a replacement pod dying at startup and requests shedding load.
-pub fn record_db_pool_connection_failure(stage: &'static str) {
-    counter!("ak_db_pool_connection_failures_total", "stage" => stage.to_string()).increment(1);
 }
 
 /// Connections currently held open by the HTTP accept loop (#4676): every
