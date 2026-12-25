@@ -513,6 +513,15 @@ diff <(grep -E '^(SF|DA|LF|LH):' "$tmp/lcov/a.info") \
      <(grep -E '^(SF|DA|LF|LH):' "$tmp/lcov/one.info") >/dev/null \
   && ok "a single report round-trips unchanged" || bad "single-report round trip"
 
+# A crate whose root file sits in backend/src (#6762) is reported through its
+# manifest directory. The gates match on backend/src/, so the path is resolved
+# and its lines join the ones the backend crate reported.
+printf '%s\n' 'SF:/w/backend/crates/core/../../src/only_a.rs' 'DA:5,1' end_of_record \
+  'SF:/w/backend/crates/core/../../src/moved.rs' 'DA:1,1' end_of_record >"$tmp/lcov/c.info"
+python3 "$MERGE_PY" --output "$tmp/lcov/m.info" "$tmp/lcov/a.info" "$tmp/lcov/c.info" >/dev/null
+expect_lcov "a path-anchored crate reports backend/src paths" "SF:/w/backend/src/moved.rs"
+expect_lcov "its hits join the same file's from the backend crate" "DA:5,3"
+
 echo
 echo "test-shards/merge-lcov self-test: ${pass} passed, ${fail} failed"
 [ "$fail" -eq 0 ]
