@@ -35,6 +35,7 @@
 //! for the proxy's destination policy to refuse.
 
 use crate::error::{AppError, Result};
+use metrics::counter;
 
 /// IPv6 link-local prefix `fe80::/10`. The mask covers the top 10 bits.
 const IPV6_LINK_LOCAL_MASK: u16 = 0xffc0;
@@ -1014,6 +1015,29 @@ fn ssrf_surface(ctx: OutboundUrlContext, label: &str) -> &'static str {
     }
 }
 
+/// Record an outbound URL that was rejected by SSRF validation, either
+/// at handler entry (`validate_outbound_url`) or on a redirect hop
+/// inside the shared HTTP client. `reason` is `"hostname"` or `"ip"`,
+/// `label` identifies the calling site (e.g. `"Webhook URL"`,
+/// `"Cargo upstream download URL"`, `"http-client redirect"`).
+pub fn record_outbound_url_blocked(reason: &str, label: &str) {
+    counter!(
+        "ak_outbound_url_blocked_total",
+        "reason" => reason.to_string(),
+        "label" => label.to_string()
+    )
+    .increment(1);
+}
+
+/// Count one outbound URL refused by the SSRF guard (#4676), by the bounded
+/// surface that asked: `upstream`, `webhook`, `sso`, `ldap`, `plugin`,
+/// `peer`, `internal`. Recorded beside [`record_outbound_url_blocked`], whose
+/// `label` is the caller's free-text field name; this one is the series to
+/// alert on.
+pub fn record_ssrf_block(surface: &'static str) {
+    counter!("ak_ssrf_blocks_total", "surface" => surface).increment(1);
+}
+
 fn record_block(label: &str, reason: &BlockReason, surface: &'static str) {
     let detail = match reason {
         BlockReason::Hostname(host) | BlockReason::Unresolved(host, _) => host.clone(),
@@ -1026,8 +1050,8 @@ fn record_block(label: &str, reason: &BlockReason, surface: &'static str) {
         target_address = %detail,
         "outbound URL blocked"
     );
-    crate::services::metrics_service::record_outbound_url_blocked(reason.metric_label(), label);
-    crate::services::metrics_service::record_ssrf_block(surface);
+    record_outbound_url_blocked(reason.metric_label(), label);
+    record_ssrf_block(surface);
 }
 
 /// Tests that mutate the process-wide private-address settings

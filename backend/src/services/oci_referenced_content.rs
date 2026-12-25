@@ -256,7 +256,7 @@ pub(crate) async fn walk_and_register_referenced_content(
     }
 
     let mut locked: Vec<String> = children.iter().map(|(d, ..)| d.clone()).collect();
-    locked.push(crate::api::handlers::oci_digest::compute_sha256(root_body));
+    locked.push(crate::util::oci_digest::compute_sha256(root_body));
     crate::services::oci_manifests::lock_digests_in_tx(tx, repo_id, &locked).await?;
 
     for (digest, class, content_type, body) in &children {

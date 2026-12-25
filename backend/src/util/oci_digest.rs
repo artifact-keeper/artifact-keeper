@@ -1,7 +1,7 @@
 //! OCI content-addressable digest helpers (#1425).
 //!
 //! Pure functions shared by the OCI Distribution handlers in
-//! [`super::oci_v2`] and the OCI migration reindex service: computing the
+//! [`crate::api::handlers::oci_v2`] and the OCI migration reindex service: computing the
 //! canonical `sha256:<hex>` digest of a byte slice, recognising a digest
 //! reference (as opposed to a tag), and the virtual-repo resolver's
 //! "verify the served bytes or fall through to the next member" decision.
@@ -74,7 +74,7 @@ pub(crate) fn verify_digest_or_fall_through(content: &[u8], reference: &str) -> 
     !upstream_content_violates_digest(reference, content)
 }
 
-#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;

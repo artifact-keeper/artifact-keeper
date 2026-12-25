@@ -72,7 +72,7 @@ fn log_proxy_env() {
             );
             warn_on_env_proxy_posture(
                 crate::services::env_proxy_guard::upstream_env_proxy_mode(),
-                crate::api::validation::upstream_allow_private_ips_enabled(),
+                crate::util::validation::upstream_allow_private_ips_enabled(),
             );
         } else {
             tracing::debug!("No HTTP proxy environment variables set");
@@ -150,7 +150,7 @@ fn upstream_env_guard() -> Option<EnvProxyGuard> {
     use crate::services::env_proxy_guard::{upstream_env_proxy_mode, UpstreamEnvProxyMode};
     match upstream_env_proxy_mode() {
         UpstreamEnvProxyMode::Check => Some(EnvProxyGuard::from_env(
-            crate::api::validation::OutboundUrlContext::Upstream,
+            crate::util::validation::OutboundUrlContext::Upstream,
         )),
         UpstreamEnvProxyMode::Ignore => None,
     }
@@ -268,7 +268,7 @@ fn scoped_internal_service_client_builder(scope: RedirectScope) -> ClientBuilder
     log_proxy_env();
 
     let guard =
-        EnvProxyGuard::from_env(crate::api::validation::OutboundUrlContext::TrustedInternal);
+        EnvProxyGuard::from_env(crate::util::validation::OutboundUrlContext::TrustedInternal);
     let builder =
         plain_client_builder().redirect(ssrf_internal_redirect_policy(Some(guard.clone()), scope));
     let builder = with_guarded_env_proxy(
@@ -297,7 +297,7 @@ fn scoped_internal_service_client_builder(scope: RedirectScope) -> ClientBuilder
 pub fn webhook_client_builder() -> ClientBuilder {
     log_proxy_env();
 
-    let guard = EnvProxyGuard::from_env(crate::api::validation::OutboundUrlContext::Webhook);
+    let guard = EnvProxyGuard::from_env(crate::util::validation::OutboundUrlContext::Webhook);
     let builder =
         plain_client_builder().redirect(ssrf_webhook_redirect_policy(Some(guard.clone())));
     let builder = without_idle_plain_http_proxy_connections(
@@ -352,7 +352,7 @@ pub fn sso_client_builder() -> ClientBuilder {
 fn scoped_sso_client_builder(scope: RedirectScope) -> ClientBuilder {
     log_proxy_env();
 
-    let guard = EnvProxyGuard::from_env(crate::api::validation::OutboundUrlContext::SsoDiscovery);
+    let guard = EnvProxyGuard::from_env(crate::util::validation::OutboundUrlContext::SsoDiscovery);
     let builder =
         plain_client_builder().redirect(ssrf_sso_redirect_policy(Some(guard.clone()), scope));
     let builder = without_idle_plain_http_proxy_connections(
@@ -718,7 +718,7 @@ fn ssrf_redirect_policy(guard: Option<EnvProxyGuard>) -> Policy {
 /// [`ssrf_redirect_policy`], following redirects only within `scope`.
 fn upstream_redirect_policy(guard: Option<EnvProxyGuard>, scope: RedirectScope) -> Policy {
     scoped_ssrf_redirect_policy(
-        crate::api::validation::is_blocked_url,
+        crate::util::validation::is_blocked_url,
         guard,
         "http-client redirect",
         "upstream",
@@ -733,7 +733,7 @@ fn upstream_redirect_policy(guard: Option<EnvProxyGuard>, scope: RedirectScope) 
 /// target is still refused. Follows redirects only within `scope`.
 fn ssrf_internal_redirect_policy(guard: Option<EnvProxyGuard>, scope: RedirectScope) -> Policy {
     scoped_ssrf_redirect_policy(
-        crate::api::validation::is_blocked_url_internal,
+        crate::util::validation::is_blocked_url_internal,
         guard,
         "internal-service redirect",
         "internal",
@@ -748,7 +748,7 @@ fn ssrf_internal_redirect_policy(guard: Option<EnvProxyGuard>, scope: RedirectSc
 /// pivots are still refused.
 fn ssrf_webhook_redirect_policy(guard: Option<EnvProxyGuard>) -> Policy {
     scoped_ssrf_redirect_policy(
-        crate::api::validation::is_blocked_url_webhook,
+        crate::util::validation::is_blocked_url_webhook,
         guard,
         "webhook redirect",
         "webhook",
@@ -763,7 +763,7 @@ fn ssrf_webhook_redirect_policy(guard: Option<EnvProxyGuard>) -> Policy {
 /// pivots are still refused. Follows redirects only within `scope`.
 fn ssrf_sso_redirect_policy(guard: Option<EnvProxyGuard>, scope: RedirectScope) -> Policy {
     scoped_ssrf_redirect_policy(
-        crate::api::validation::is_blocked_url_sso,
+        crate::util::validation::is_blocked_url_sso,
         guard,
         "sso redirect",
         "sso",
@@ -773,7 +773,7 @@ fn ssrf_sso_redirect_policy(guard: Option<EnvProxyGuard>, scope: RedirectScope) 
 
 /// The address check a redirect policy runs on each hop. The function selects
 /// the trust class.
-type BlockCheck = fn(&reqwest::Url) -> Option<crate::api::validation::BlockReason>;
+type BlockCheck = fn(&reqwest::Url) -> Option<crate::util::validation::BlockReason>;
 
 /// Which redirects a client follows, once the address policy admits them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -831,7 +831,7 @@ fn scoped_ssrf_redirect_policy(
     Policy::custom(move |attempt| {
         let blocked = match &guard {
             Some(g) if g.proxies(attempt.url()) => {
-                crate::api::validation::is_blocked_url_fail_closed(attempt.url(), g.ctx())
+                crate::util::validation::is_blocked_url_fail_closed(attempt.url(), g.ctx())
             }
             _ => is_blocked(attempt.url()),
         };
@@ -1656,7 +1656,7 @@ mod tests {
     // #5459: a proxied destination gets the same address check as a direct one
     // -------------------------------------------------------------------
 
-    use crate::api::validation::{BlockReason, OutboundUrlContext};
+    use crate::util::validation::{BlockReason, OutboundUrlContext};
     use crate::services::env_proxy_guard::{EnvProxyGuard, Lookup};
 
     /// The six case variants of the proxy variables, each with the schemes
@@ -1887,7 +1887,7 @@ mod tests {
     /// or an answer without an address (#6578).
     #[tokio::test(start_paused = true)]
     async fn test_unresolved_refusal_carries_its_cause_6578() {
-        use crate::api::validation::UnresolvedCause;
+        use crate::util::validation::UnresolvedCause;
         let guard = guard_5459(
             &[("HTTP_PROXY", "http://proxy.example:3128")],
             pinned_lookup_5459(),
@@ -1993,7 +1993,7 @@ mod tests {
                 .await
                 .unwrap_err()
                 .unresolved_cause(),
-            Some(&crate::api::validation::UnresolvedCause::TimedOut)
+            Some(&crate::util::validation::UnresolvedCause::TimedOut)
         );
         // The check and the proxy connect share the connect timeout.
         assert!(

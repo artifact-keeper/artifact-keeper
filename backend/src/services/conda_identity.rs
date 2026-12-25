@@ -2017,7 +2017,7 @@ pub fn status() -> AliasMapStatus {
 }
 
 async fn fetch_alias_map_url(url: &str) -> Result<AliasMap, String> {
-    crate::api::validation::validate_outbound_internal_url(url, ALIAS_MAP_URL_ENV)
+    crate::util::validation::validate_outbound_internal_url(url, ALIAS_MAP_URL_ENV)
         .map_err(|e| e.to_string())?;
     let safe_url = redact_configured_url(url);
     let client = crate::services::http_client::internal_service_client_builder()

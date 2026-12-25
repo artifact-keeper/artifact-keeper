@@ -42,7 +42,7 @@ use std::collections::BTreeSet;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::validation::validate_outbound_url;
+use crate::util::validation::validate_outbound_url;
 use crate::error::{AppError, Result};
 
 /// `repository_config` key holding the JSON array of trusted realm origins.

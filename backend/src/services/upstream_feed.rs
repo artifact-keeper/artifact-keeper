@@ -372,7 +372,7 @@ impl NpmReplicationFeedAdapter {
         // address (169.254.169.254, internal service names, RFC1918, …)
         // would be fetched directly. Rejecting here means such a URL simply
         // never starts a consumer rather than reaching an internal target.
-        crate::api::validation::validate_outbound_url(url, "npm upstream feed URL")?;
+        crate::util::validation::validate_outbound_url(url, "npm upstream feed URL")?;
         Self::from_url_unchecked(url)
     }
 
