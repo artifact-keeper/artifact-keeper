@@ -10981,8 +10981,9 @@ pub struct NewArtifact<'a> {
 
 /// Insert a hosted publish's row into `artifacts` and return the new id.
 ///
-/// Replaces the duplicated nine-column INSERT macro that every multipart
-/// upload handler otherwise repeats verbatim. The INSERT runs in the
+/// Only for an object whose key contains the hash of its bytes: two publishes
+/// of any other key must not overlap, so they go through [`publish_artifact`],
+/// which holds the key's publish lock (#6972). The INSERT runs in the
 /// transaction that decides the repository / project storage-quota admission
 /// for the row (#4422), so a publish that would exceed a quota answers the
 /// generic route's `507` and leaves no row. Other database errors map to a
@@ -10996,9 +10997,8 @@ pub async fn insert_artifact(db: &PgPool, art: NewArtifact<'_>) -> Result<Uuid, 
             .await?;
     let id = insert_artifact_row(&mut tx, art).await?;
 
-    // Apply the upload-time quarantine hold at the shared chokepoint used by the
-    // helper-based format handlers (helm, hex, cran, ansible, puppet, rubygems,
-    // rpm, huggingface). Scoped to hosted repositories so proxy/remote cache
+    // Apply the upload-time quarantine hold here, as the locked publish does
+    // for its rows. Scoped to hosted repositories so proxy/remote cache
     // inserts, which carry their own sidecar quarantine state, are not
     // double-held. In the row's own transaction (GHSA-7jgx-44vm-93pr): the
     // row never commits without its hold, and a hold that cannot be written
@@ -11032,25 +11032,89 @@ pub async fn insert_artifact_row(
     conn: &mut sqlx::PgConnection,
     art: NewArtifact<'_>,
 ) -> Result<Uuid, Response> {
-    sqlx::query_scalar(
-        "INSERT INTO artifacts ( \
+    let sql = "INSERT INTO artifacts ( \
              repository_id, path, name, version, size_bytes, \
              checksum_sha256, content_type, storage_key, uploaded_by \
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-         RETURNING id",
-    )
-    .bind(art.repository_id)
-    .bind(art.path)
-    .bind(art.name)
-    .bind(art.version)
-    .bind(art.size_bytes)
-    .bind(art.checksum_sha256)
-    .bind(art.content_type)
-    .bind(art.storage_key)
-    .bind(art.uploaded_by)
-    .fetch_one(conn)
-    .await
-    .map_err(|e| internal_error("Database", e))
+         RETURNING id";
+    bind_new_artifact(sql, &art)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| internal_error("Database", e))
+}
+
+/// The row insert of a publish that holds the publish lock
+/// ([`LockedPublish`](super::publish_lock::LockedPublish)), `None` when a row
+/// sits at the path already: a writer that takes no lock got there first.
+pub(crate) async fn insert_artifact_row_unless_taken(
+    conn: &mut sqlx::PgConnection,
+    art: &NewArtifact<'_>,
+) -> sqlx::Result<Option<Uuid>> {
+    let sql = "INSERT INTO artifacts ( \
+             repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, uploaded_by \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+         ON CONFLICT (repository_id, path) DO NOTHING \
+         RETURNING id";
+    bind_new_artifact(sql, art).fetch_optional(conn).await
+}
+
+/// `sql` with the nine columns of `art` bound in the order they are declared.
+fn bind_new_artifact<'q>(
+    sql: &'static str,
+    art: &NewArtifact<'q>,
+) -> sqlx::query::QueryScalar<'q, sqlx::Postgres, Uuid, sqlx::postgres::PgArguments> {
+    sqlx::query_scalar(sql)
+        .bind(art.repository_id)
+        .bind(art.path)
+        .bind(art.name)
+        .bind(art.version)
+        .bind(art.size_bytes)
+        .bind(art.checksum_sha256)
+        .bind(art.content_type)
+        .bind(art.storage_key)
+        .bind(art.uploaded_by)
+}
+
+/// The bytes of a [`publish_artifact`]: in memory, or staged as they arrived.
+pub(crate) enum PublishBody {
+    Bytes(Bytes),
+    Staged(super::repositories::GenericStagedBody),
+}
+
+/// Publish one object and the row that names it, under the object's publish
+/// lock (#6972): quota and ownership checks, the write, the row with its
+/// upload hold, the commit, and the cleanup when any of it fails.
+///
+/// The decision about a row already at the path is `rules`'. A handler that
+/// looks for a duplicate before it stages the body does so only to refuse
+/// cheaply ([`reject_if_path_taken`]). What follows a committed publish (scan,
+/// metadata, catalog, peers) stays with the handler.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn publish_artifact(
+    state: &crate::api::SharedState,
+    repo: impl Into<super::publish_lock::PublishRepo>,
+    rules: super::publish_lock::PublishRules<'_>,
+    art: NewArtifact<'_>,
+    body: PublishBody,
+) -> Result<Uuid, Response> {
+    use super::publish_lock::{LockedPublish, PublishTarget};
+    let write = match &body {
+        PublishBody::Bytes(bytes) => super::repositories::StagedWrite::Bytes(bytes.clone()),
+        PublishBody::Staged(staged) => staged.prepare_write().await?,
+    };
+    let mut publish =
+        LockedPublish::begin(state, repo, rules, &[PublishTarget::from(&art)]).await?;
+    let outcome = async {
+        publish.put(art.storage_key, write).await?;
+        publish.insert_published(art).await
+    }
+    .await;
+    let published = publish.finish(outcome).await;
+    if let PublishBody::Staged(staged) = body {
+        staged.discard().await;
+    }
+    published
 }
 
 /// Reject if `(repository_id, path)` already exists, otherwise sweep any
@@ -11060,6 +11124,21 @@ pub async fn insert_artifact_row(
 /// (e.g. "Module version already exists").
 #[allow(clippy::result_large_err)]
 pub async fn ensure_unique_artifact_path(
+    db: &PgPool,
+    repo_id: Uuid,
+    artifact_path: &str,
+    conflict_message: &str,
+) -> Result<(), Response> {
+    reject_if_path_taken(db, repo_id, artifact_path, conflict_message).await?;
+    super::cleanup_soft_deleted_artifact(db, repo_id, artifact_path).await;
+    Ok(())
+}
+
+/// Reject if a live row sits at `(repository_id, path)`. Read-only and
+/// unlocked, so it decides nothing: it spares a duplicate upload the staging
+/// and the write, and the publish asks again under its lock (#6972).
+#[allow(clippy::result_large_err)]
+pub(crate) async fn reject_if_path_taken(
     db: &PgPool,
     repo_id: Uuid,
     artifact_path: &str,
@@ -11077,8 +11156,6 @@ pub async fn ensure_unique_artifact_path(
     if existing.is_some() {
         return Err((StatusCode::CONFLICT, conflict_message.to_string()).into_response());
     }
-
-    super::cleanup_soft_deleted_artifact(db, repo_id, artifact_path).await;
     Ok(())
 }
 
@@ -32906,11 +32983,22 @@ mod scan_on_upload_coverage_tests {
     /// Raw SQL inserts, tolerant of case, line breaks and a schema prefix.
     const INSERT_SQL: &str = r"(?i)INSERT\s+INTO\s+(public\.)?artifacts\b";
     /// Calls of the shared insert primitives.
-    const INSERT_CALLS: &[&str] = &["insert_artifact(", "insert_artifact_row("];
+    const INSERT_CALLS: &[&str] = &[
+        "insert_artifact(",
+        "insert_artifact_row(",
+        "publish_artifact(",
+        "insert_published(",
+        "insert_published_unheld(",
+    ];
     const TRIGGER: &str = "trigger_scan_on_upload(";
     const MARKER: &str = "NO-SCAN-ON-UPLOAD:";
     /// The shared insert primitives in this file: their callers are checked.
-    const PRIMITIVES: &[&str] = &["insert_artifact", "insert_artifact_row"];
+    const PRIMITIVES: &[&str] = &[
+        "insert_artifact",
+        "insert_artifact_row",
+        "insert_artifact_row_unless_taken",
+        "publish_artifact",
+    ];
     /// Test-fixture-only sources.
     const EXEMPT_FILES: &[&str] = &["test_db_helpers.rs"];
 
@@ -33024,7 +33112,7 @@ mod scan_on_upload_coverage_tests {
     fn marker_above(src: &str, at: usize, marker: &str) -> bool {
         let line_start = src[..at].rfind('\n').map(|p| p + 1).unwrap_or(0);
         let mut in_comment = false;
-        for line in src[..line_start].lines().rev().take(12) {
+        for line in src[..line_start].lines().rev().take(16) {
             let t = line.trim();
             if t.starts_with("//") {
                 in_comment = true;
@@ -33065,15 +33153,17 @@ mod scan_on_upload_coverage_tests {
     }
 
     /// One structural gate over the production `artifacts` insert sites: the
-    /// calls that cover a site (each covers ONE), the marker that exempts a
-    /// site, and the insert-primitive calls that satisfy the gate by
-    /// themselves because the primitive runs the check inside.
+    /// calls that cover a site (each covers ONE, or with `covers_function`
+    /// every site of its function), the marker that exempts a site, and the
+    /// insert-primitive calls that satisfy the gate by themselves because the
+    /// primitive runs the check inside.
     struct InsertGate {
         insert_sql: &'static str,
         insert_calls: &'static [&'static str],
         triggers: &'static [&'static str],
         marker: &'static str,
         self_covering: &'static [&'static str],
+        covers_function: bool,
     }
 
     /// The #4166 scan-on-upload gate.
@@ -33083,6 +33173,7 @@ mod scan_on_upload_coverage_tests {
         triggers: &[TRIGGER],
         marker: MARKER,
         self_covering: &[],
+        covers_function: false,
     };
 
     /// Classify every production insert site in one source file.
@@ -33112,6 +33203,12 @@ mod scan_on_upload_coverage_tests {
             if file == "proxy_helpers.rs" && PRIMITIVES.contains(&func.as_str()) {
                 continue;
             }
+            // `LockedPublish` has its primitives as methods, which `fns` does not
+            // list. Raw SQL in that file is still a site.
+            let calls_primitive = gate.insert_calls.iter().any(|c| src[at..].starts_with(c));
+            if file == "publish_lock.rs" && calls_primitive {
+                continue;
+            }
             let exempt = marker_above(src, at, gate.marker);
             if exempt || gate.self_covering.iter().any(|c| src[at..].starts_with(c)) {
                 out.push(Site {
@@ -33132,7 +33229,7 @@ mod scan_on_upload_coverage_tests {
             *used += 1;
             out.push(Site {
                 func,
-                covered: *used <= budget,
+                covered: *used <= budget || (gate.covers_function && budget > 0),
                 exempt: false,
             });
         }
@@ -33194,6 +33291,9 @@ mod scan_on_upload_coverage_tests {
                    q(\"INSERT INTO artifacts\");\n}\n\
                    async fn two() {\n    insert_artifact_row(a);\n    insert_artifact_row(b);\n    \
                    trigger_scan_on_upload(a);\n}\n\
+                   async fn locked() {\n    publish.insert_published(a).await?;\n    \
+                   publish.insert_published_unheld(b).await?;\n    trigger_scan_on_upload(a);\n}\n\
+                   async fn one_shot() {\n    publish_artifact(s, r, a).await?;\n}\n\
                    fn prim() {\n    q(\"INSERT INTO public.artifacts\");\n}\n\
                    async fn caller() {\n    let id = prim();\n    trigger_scan_on_upload(id);\n}\n\
                    #[cfg(test)]\nmod tests {\n    fn t() { q(\"INSERT INTO artifacts\"); }\n}\n";
@@ -33210,6 +33310,9 @@ mod scan_on_upload_coverage_tests {
                 ("far".to_string(), false),
                 ("two".to_string(), true),
                 ("two".to_string(), false),
+                ("locked".to_string(), true),
+                ("locked".to_string(), false),
+                ("one_shot".to_string(), false),
                 ("prim".to_string(), true),
             ]
         );
@@ -33217,7 +33320,7 @@ mod scan_on_upload_coverage_tests {
 
     /// #4422: the storage-quota admission gate, over the same insert sites.
     /// A site is covered by one of the shared admission calls in its function
-    /// (or one call hop up), by `insert_artifact` (which admits inside), or by
+    /// (or one call hop up), by an insert primitive that admits inside, or by
     /// a `NO-QUOTA-ADMISSION:` comment saying why the row is not a publish.
     const QUOTA_GATE: InsertGate = InsertGate {
         insert_sql: INSERT_SQL,
@@ -33228,9 +33331,17 @@ mod scan_on_upload_coverage_tests {
             "locked_quota_denial(",
             // The chunked-upload completion admits through the service call.
             "check_quota_locked(",
+            // A locked publish whose handler inserts the row itself (#6972).
+            "admit_row(",
         ],
         marker: QUOTA_MARKER,
-        self_covering: &["insert_artifact("],
+        self_covering: &[
+            "insert_artifact(",
+            "publish_artifact(",
+            "insert_published(",
+            "insert_published_unheld(",
+        ],
+        covers_function: false,
     };
     const QUOTA_MARKER: &str = "NO-QUOTA-ADMISSION:";
 
@@ -33241,6 +33352,7 @@ mod scan_on_upload_coverage_tests {
         triggers: &["oci_blob_quota_refusal(", "mount_quota_refusal("],
         marker: QUOTA_MARKER,
         self_covering: &[],
+        covers_function: false,
     };
 
     /// Every publish handler #4422 covers, as `(file, function holding the
@@ -33312,6 +33424,13 @@ mod scan_on_upload_coverage_tests {
 
     type SiteSet = std::collections::BTreeSet<(String, String)>;
 
+    fn site_set(sites: &[(&str, &str)]) -> SiteSet {
+        sites
+            .iter()
+            .map(|(file, func)| (file.to_string(), func.to_string()))
+            .collect()
+    }
+
     /// Uncovered sites, the `(file, func)` of every check-admitted site, and
     /// of every marker-exempted site.
     fn run_gate(gate: &InsertGate) -> (Vec<String>, SiteSet, SiteSet) {
@@ -33370,12 +33489,9 @@ mod scan_on_upload_coverage_tests {
         }
 
         exempt.extend(blob_exempt);
-        let pinned: SiteSet = ISSUE_4422_EXEMPT_SITES
-            .iter()
-            .map(|(f, func)| (f.to_string(), func.to_string()))
-            .collect();
         assert_eq!(
-            exempt, pinned,
+            exempt,
+            site_set(ISSUE_4422_EXEMPT_SITES),
             "the NO-QUOTA-ADMISSION exemptions changed; a new one must be justified \
              and added to ISSUE_4422_EXEMPT_SITES"
         );
@@ -33391,6 +33507,11 @@ mod scan_on_upload_coverage_tests {
                    async fn good() {\n    let mut tx = begin_admitted_publish(db, r, p, n).await?;\n    \
                    q(\"INSERT INTO artifacts\");\n}\n\
                    async fn helper() {\n    let id = insert_artifact(db, a).await;\n}\n\
+                   async fn one_shot() {\n    publish_artifact(s, r, a).await?;\n}\n\
+                   async fn locked() {\n    publish.insert_published(a).await?;\n    \
+                   publish.insert_published_unheld(b).await?;\n}\n\
+                   async fn own_insert() {\n    publish.admit_row(p, n).await?;\n    \
+                   q(\"INSERT INTO artifacts\");\n}\n\
                    async fn marked() {\n    // NO-QUOTA-ADMISSION: a promotion copy, not a publish\n    \
                    q(\"INSERT INTO artifacts\");\n}\n\
                    async fn bare() {\n    // NO-QUOTA-ADMISSION: fine\n    \
@@ -33413,6 +33534,10 @@ mod scan_on_upload_coverage_tests {
                 site("bad", false, false),
                 site("good", true, false),
                 site("helper", true, false),
+                site("one_shot", true, false),
+                site("locked", true, false),
+                site("locked", true, false),
+                site("own_insert", true, false),
                 site("marked", true, true),
                 site("bare", false, false),
                 site("two", true, false),
@@ -33420,6 +33545,111 @@ mod scan_on_upload_coverage_tests {
                 site("prim", true, false),
                 // `very_short(` must not vouch for `short`.
                 site("short", false, false),
+            ]
+        );
+    }
+
+    /// #6972: the publish-lock gate, over the same insert sites. A handler that
+    /// inserts a row has written the object the row names, and unless the key
+    /// fixes the bytes, another publish of the coordinate may write it too: the
+    /// function (or one of its callers) holds the key's publish lock, through a
+    /// `LockedPublish` or a promotion's reservation, or a `NO-PUBLISH-LOCK:`
+    /// comment says why no two uploads can write different bytes to one key.
+    /// One lock covers every row of its function. Handlers that store through
+    /// `ArtifactService` have no insert here; its keys are content-addressed.
+    const LOCK_GATE: InsertGate = InsertGate {
+        insert_sql: INSERT_SQL,
+        insert_calls: INSERT_CALLS,
+        triggers: &["LockedPublish::begin(", "reserve_promotion_target("],
+        marker: LOCK_MARKER,
+        self_covering: &[
+            "publish_artifact(",
+            "insert_published(",
+            "insert_published_unheld(",
+        ],
+        covers_function: true,
+    };
+    const LOCK_MARKER: &str = "NO-PUBLISH-LOCK:";
+
+    /// The only writers allowed to take no publish lock. As with the quota's, a
+    /// new exemption fails here until it is added.
+    const ISSUE_6972_EXEMPT_SITES: &[(&str, &str)] = &[
+        ("agent_plugins.rs", "publish_plugin"),
+        ("bazel.rs", "put_file"),
+        ("gitlfs.rs", "upload_object"),
+        ("incus.rs", "upsert_artifact"),
+        ("mcp.rs", "insert_server_rows"),
+        ("mcp_write.rs", "insert_bundle_row"),
+        ("oci_v2.rs", "cache_manifest_reference_locally"),
+        ("oci_v2.rs", "upsert_manifest_artifact"),
+        ("protobuf.rs", "save_label_index"),
+        ("protobuf.rs", "upload"),
+        ("upload.rs", "complete_session_commit"),
+    ];
+
+    /// THE #6972 gate: two publishes of one coordinate cannot leave a row that
+    /// names the other's bytes, in any handler, also one written later.
+    #[test]
+    fn every_artifact_insert_holds_the_publish_lock_6972() {
+        let (uncovered, locked, exempt) = run_gate(&LOCK_GATE);
+        assert!(
+            uncovered.is_empty(),
+            "these handlers insert an `artifacts` row without the publish lock of \
+             the object it names (publish through `proxy_helpers::publish_artifact` \
+             or `LockedPublish`, or add a `{LOCK_MARKER}` comment saying why no other \
+             upload can write other bytes to the key): {uncovered:?}"
+        );
+        assert_eq!(
+            exempt,
+            site_set(ISSUE_6972_EXEMPT_SITES),
+            "the {LOCK_MARKER} exemptions changed; a new one must be justified and \
+             added to ISSUE_6972_EXEMPT_SITES"
+        );
+        // A rename or a matcher regression must not drop a publish handler out
+        // of the gate.
+        let publishes = site_set(ISSUE_4422_PUBLISH_HANDLERS);
+        let unseen: Vec<_> = publishes
+            .iter()
+            .filter(|site| !locked.contains(*site) && !exempt.contains(*site))
+            .collect();
+        assert!(unseen.is_empty(), "the gate no longer sees {unseen:?}");
+    }
+
+    /// The lock gate's matcher: one lock covers every insert of its function
+    /// and of a function called from there, the primitives of a locked publish
+    /// cover themselves, a marker exempts, and an insert without any of them
+    /// fails, also after a lock call that is only mentioned in a comment.
+    #[test]
+    fn publish_lock_gate_classifies_sites_6972() {
+        let src = "async fn bad() {\n    // LockedPublish::begin( is for others\n    \
+                   storage.put(k, b);\n    insert_artifact(db, a).await;\n}\n\
+                   async fn two() {\n    let p = LockedPublish::begin(s, r, u, t).await?;\n    \
+                   q(\"INSERT INTO artifacts\");\n    insert_artifact_row(b);\n}\n\
+                   async fn one_shot() {\n    publish_artifact(s, r, a).await?;\n}\n\
+                   async fn rows(publish: &mut LockedPublish<'_>) {\n    \
+                   publish.insert_published(a).await?;\n    \
+                   publish.insert_published_unheld(b).await?;\n}\n\
+                   async fn marked() {\n    // NO-PUBLISH-LOCK: the key contains the SHA-256\n    \
+                   insert_artifact_row(a);\n}\n\
+                   async fn copy_row() {\n    q(\"INSERT INTO artifacts\");\n}\n\
+                   async fn promote() {\n    let tx = reserve_promotion_target(d, t).await?;\n    \
+                   copy_row(tx).await?;\n}\n";
+        let sites: Vec<(String, bool, bool)> = gate_sites("x.rs", src, &LOCK_GATE)
+            .into_iter()
+            .map(|s| (s.func, s.covered, s.exempt))
+            .collect();
+        let site = |f: &str, covered, exempt| (f.to_string(), covered, exempt);
+        assert_eq!(
+            sites,
+            vec![
+                site("bad", false, false),
+                site("two", true, false),
+                site("two", true, false),
+                site("one_shot", true, false),
+                site("rows", true, false),
+                site("rows", true, false),
+                site("marked", true, true),
+                site("copy_row", true, false),
             ]
         );
     }

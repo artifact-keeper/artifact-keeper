@@ -1657,6 +1657,7 @@ async fn insert_bundle_row(
         artifact.size_bytes,
     )
     .await?;
+    // NO-PUBLISH-LOCK: the key contains the SHA-256 of the bundle (#6972).
     let id = super::proxy_helpers::insert_artifact_row(&mut tx, artifact)
         .await
         .map_err(|_| {

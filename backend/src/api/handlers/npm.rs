@@ -40,6 +40,9 @@ use crate::api::handlers::cache_headers::{check_conditional_request, compute_eta
 use crate::api::handlers::error_helpers::{map_db_err, map_storage_err};
 use crate::api::handlers::proxy_helpers::AgeGateOutcome;
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{
+    LockedPublish, PublishRepo, PublishRules, PublishTarget, TrashedRow, NPM_PUBLISH_LOCK_NAMESPACE,
+};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::AppError;
@@ -6723,10 +6726,6 @@ fn extract_version_tarball(
     })
 }
 
-// Lock-name namespace of the hosted npm publish lock (#5399), shared with
-// promotion.
-use super::publish_lock::NPM_PUBLISH_LOCK_NAMESPACE;
-
 /// The 409 a publish of an already-published `name@version` answers.
 fn npm_version_exists(package_name: &str, version: &str) -> Response {
     AppError::Conflict(format!(
@@ -6772,101 +6771,50 @@ async fn store_npm_version(
         return Err(npm_version_exists(package_name, &ver.version));
     }
 
-    super::cleanup_soft_deleted_artifact_checked(
-        &state.db,
-        &crate::models::repository::RepositoryFormat::Npm,
-        repo_id,
-        &artifact_path,
-        &ver.sha256,
-    )
-    .await
-    .map_err(|e| e.into_response())?;
-
-    // Storage quota (#2474 / #2475): the repository's own quota and, when it
-    // belongs to a project with a finite quota, the project aggregate. For a
-    // publish addressed at a virtual repository `repo_id` is already the
-    // resolved deployment-target member, so the MEMBER's repository and
-    // project quotas are the ones charged. This unlocked preflight rejects
-    // before any bytes are written; the authoritative admission happens
-    // under lock in the same transaction as the artifact INSERT below.
     let size_bytes = ver.tarball_bytes.len() as i64;
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo_id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        size_bytes,
-    )
-    .await?;
 
-    // On a shared cloud namespace the key is repo-scoped (#4293), so the guard
-    // below only ever refuses a key another repository could own on the
-    // legacy flat scheme (`STORAGE_KEY_SCHEME=flat`).
+    // On a shared cloud namespace the key is repo-scoped (#4293), so the
+    // ownership guard of the publish only ever refuses a key another repository
+    // could own on the legacy flat scheme (`STORAGE_KEY_SCHEME=flat`).
     let storage_key = build_npm_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
         &location.backend,
         repo_id,
         &artifact_path,
     );
-    proxy_helpers::guard_cross_repo_write(state, repo_id, &location.backend, &storage_key).await?;
-    let storage = state.storage_for_repo_or_500(location)?;
 
-    // #5399: every publish of one `name@version` writes the same
-    // path-derived key, so the duplicate check above cannot decide a race.
-    // The storage write runs INSIDE the publishing transaction, after
-    // `lock_publish_key`: concurrent publishes of one version serialise here,
-    // and a loser sees the winner's committed row under the lock BEFORE its
-    // write and answers 409 without touching the winner's object. Every
-    // failure after the write rolls the row back and runs
-    // `discard_unreferenced_publish_object`, which takes the same lock and
-    // removes the object only when no committed row names it.
-    let published: Result<uuid::Uuid, Response> = async {
-        let mut tx = state.db.begin().await.map_err(map_db_err)?;
-        super::publish_lock::lock_publish_key(
-            &mut tx,
-            NPM_PUBLISH_LOCK_NAMESPACE,
-            repo_id,
-            &location.backend,
-            &storage_key,
-        )
-        .await
-        .map_err(map_db_err)?;
-        let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM artifacts \
-             WHERE repository_id = $1 AND path = $2 AND is_deleted = false)",
-        )
-        .bind(repo_id)
-        .bind(&artifact_path)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
-        if taken {
-            return Err(npm_version_exists(package_name, &ver.version));
-        }
-
-        // Write while holding only this key's publish lock. The
-        // repository-wide locks this transaction takes next (the quota
-        // admission's ledger and project rows, and the usage-ledger row the
-        // `artifacts` insert trigger updates) are acquired after the write, so
-        // a slow object write never stalls other publishes into the same
-        // repository or project (the ordering of #4892).
-        storage
-            .put(&storage_key, Bytes::from(ver.tarball_bytes.clone()))
-            .await
-            .map_err(map_storage_err)?;
-
-        // Atomic quota admission, in the same transaction as the INSERT so
-        // concurrent publishes into the repository (or any sibling repository
-        // of a capped project) cannot jointly over-admit. A denial here is
-        // only reachable when a concurrent upload consumed the headroom after
-        // the preflight above.
-        super::publish_quota::admit_publish_in_tx(
-            &mut tx,
-            &state.db,
-            repo_id,
-            &artifact_path,
-            size_bytes,
-        )
-        .await?;
+    // #5399: every publish of one `name@version` writes the same path-derived
+    // key, so the duplicate check above cannot decide a race. `LockedPublish`
+    // stores the tarball inside the publishing transaction, under the key's
+    // publish lock: a loser sees the winner's committed row before its write
+    // and answers 409 without touching the winner's object.
+    //
+    // Storage quota (#2474 / #2475): the repository's own quota and, when it
+    // belongs to a project with a finite quota, the project aggregate. For a
+    // publish addressed at a virtual repository `repo_id` is already the
+    // resolved deployment-target member, so the MEMBER's repository and
+    // project quotas are the ones charged.
+    let repo = PublishRepo {
+        id: repo_id,
+        location: location.clone(),
+        namespace: NPM_PUBLISH_LOCK_NAMESPACE,
+    };
+    let taken = || npm_version_exists(package_name, &ver.version);
+    let rules = PublishRules::new(TrashedRow::Released(&RepositoryFormat::Npm), taken)
+        .storage_errors(map_storage_err);
+    let target = PublishTarget {
+        path: Some(&artifact_path),
+        storage_key: &storage_key,
+        checksum_sha256: &ver.sha256,
+        size_bytes,
+    };
+    let mut publish = LockedPublish::begin(state, repo, rules, &[target]).await?;
+    let outcome = async {
+        publish
+            .put_bytes(&storage_key, Bytes::from(ver.tarball_bytes.clone()))
+            .await?;
+        publish.admit_row(&artifact_path, size_bytes).await?;
+        let tx = publish.tx()?;
 
         // `ON CONFLICT DO NOTHING` returns no row when a writer that does not
         // take the publish lock committed this path first: answer the same
@@ -6893,10 +6841,10 @@ async fn store_npm_version(
         .bind("application/gzip")
         .bind(&storage_key)
         .bind(user_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(map_db_err)?
-        .ok_or_else(|| npm_version_exists(package_name, &ver.version))?;
+        .ok_or_else(taken)?;
 
         let npm_metadata = serde_json::json!({
             "name": package_name,
@@ -6910,36 +6858,17 @@ async fn store_npm_version(
         )
         .bind(artifact_id)
         .bind(&npm_metadata)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(map_db_err)?;
         // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
-        crate::services::quarantine_service::apply_upload_hold_hosted(
-            &mut tx,
-            repo_id,
-            artifact_id,
-        )
-        .await
-        .map_err(IntoResponse::into_response)?;
-        tx.commit().await.map_err(map_db_err)?;
+        crate::services::quarantine_service::apply_upload_hold_hosted(tx, repo_id, artifact_id)
+            .await
+            .map_err(IntoResponse::into_response)?;
         Ok(artifact_id)
     }
     .await;
-    let artifact_id = match published {
-        Ok(id) => id,
-        Err(response) => {
-            super::publish_lock::discard_unreferenced_publish_object(
-                &state.db,
-                &storage,
-                NPM_PUBLISH_LOCK_NAMESPACE,
-                repo_id,
-                &location.backend,
-                &storage_key,
-            )
-            .await;
-            return Err(response);
-        }
-    };
+    let artifact_id = publish.finish(outcome).await?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -25729,15 +25658,16 @@ mod publish_race_5399_tests {
         .expect("seed live row");
 
         for key in [&orphan, &live] {
-            crate::api::handlers::publish_lock::discard_unreferenced_publish_object(
-                &pool,
-                &storage,
-                super::NPM_PUBLISH_LOCK_NAMESPACE,
-                repo_id,
-                "s3",
-                key,
-            )
-            .await;
+            let repo = super::PublishRepo {
+                id: repo_id,
+                location: crate::storage::StorageLocation {
+                    backend: "s3".to_string(),
+                    path: String::new(),
+                },
+                namespace: super::NPM_PUBLISH_LOCK_NAMESPACE,
+            };
+            crate::api::handlers::publish_lock::discard_publish_object(&pool, &storage, repo, key)
+                .await;
         }
         let objects = mem.objects.lock().unwrap().clone();
         tdh::cleanup(&pool, repo_id, user_id).await;
@@ -25750,6 +25680,35 @@ mod publish_race_5399_tests {
             objects.contains_key(&live),
             "a committed row's object is kept"
         );
+    }
+
+    /// A publish of one version whose tarball names the publisher.
+    fn race_tarball(key: &str, publisher: &str) -> tdh::RacingPublish {
+        let tarball = bytes::Bytes::from(format!("{publisher} tarball"));
+        let body = publish_body("race-6972", "1.0.0", &tarball);
+        let uri = format!("/{key}/race-6972");
+        (tdh::put_json(uri, body), vec![tarball])
+    }
+
+    /// #6972: a version trashed while another publish of it waits for the lock
+    /// gives way to it, row and tarball alike, as it does without a race. The
+    /// second publish used to answer 409 and delete the trashed row's tarball.
+    #[tokio::test]
+    async fn a_version_trashed_during_a_publish_gives_way_as_a_whole_6972() {
+        tdh::assert_trash_during_publish_gives_way(
+            "npm",
+            super::router,
+            super::NPM_PUBLISH_LOCK_NAMESPACE,
+            race_tarball,
+        )
+        .await;
+    }
+
+    /// #6972: the publish answers a refused storage write as before.
+    #[tokio::test]
+    async fn a_refused_write_keeps_its_answer_6972() {
+        let want = tdh::APP_STORAGE_ERRORS;
+        tdh::assert_refused_write_answers("npm", super::router, race_tarball, want).await;
     }
 }
 

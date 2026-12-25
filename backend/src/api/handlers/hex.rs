@@ -25,6 +25,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::hex::{
@@ -939,13 +940,8 @@ async fn publish_package(
 
     let artifact_path = build_hex_artifact_path(&pkg_name, &pkg_version);
 
-    proxy_helpers::ensure_unique_artifact_path(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        "Package version already exists",
-    )
-    .await?;
+    let taken = "Package version already exists";
+    proxy_helpers::reject_if_path_taken(&state.db, repo.id, &artifact_path, taken).await?;
 
     let storage_key = build_hex_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
@@ -954,13 +950,16 @@ async fn publish_package(
         &pkg_name,
         &pkg_version,
     );
-    proxy_helpers::put_artifact_bytes(&state, &repo, &storage_key, body.clone()).await?;
 
     let size_bytes = body.len() as i64;
 
-    // Insert artifact record
-    let artifact_id = proxy_helpers::insert_artifact(
-        &state.db,
+    // Store the tarball and its artifact record
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::AnyBytes, || {
+            (StatusCode::CONFLICT, taken).into_response()
+        }),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,
@@ -972,6 +971,7 @@ async fn publish_package(
             storage_key: &storage_key,
             uploaded_by: user_id,
         },
+        proxy_helpers::PublishBody::Bytes(body),
     )
     .await?;
 
@@ -987,7 +987,7 @@ async fn publish_package(
     .await;
 
     // Catalog row + the one artifact.uploaded webhook event this publish fires
-    // (#3659, #3939). Not inside `insert_artifact`: its other callers already
+    // (#3659, #3939). Not inside `publish_artifact`: its other callers already
     // register, so emitting there would double-deliver.
     crate::services::package_service::register_published_package(
         &state.db,
@@ -3453,6 +3453,27 @@ mod tests {
             },
             download: &|key| tdh::get(format!("/{key}/tarballs/shared5662-1.0.0.tar")),
             expected: &tar_data,
+        })
+        .await;
+    }
+
+    /// #6972: two racing uploads of one release must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_publishes_of_one_release_6972() {
+        tdh::assert_publish_race("hex", super::router, |key, publisher| {
+            let metadata = "{<<\"name\">>, <<\"race\">>}.\n{<<\"version\">>, <<\"1.0.0\">>}.\n";
+            let release = bytes::Bytes::from(build_tar(&[
+                ("CHECKSUM", REAL_CHECKSUM.as_bytes()),
+                ("metadata.config", metadata.as_bytes()),
+                ("contents.tar.gz", publisher.as_bytes()),
+            ]));
+            let request = tdh::post(
+                format!("/{key}/publish"),
+                "application/octet-stream",
+                release.clone(),
+            );
+            (request, vec![release])
         })
         .await;
     }

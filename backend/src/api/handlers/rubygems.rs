@@ -43,6 +43,7 @@ use crate::api::handlers::cache_headers;
 use crate::api::handlers::proxy_helpers::{
     self, RepoInfo, DEFAULT_METADATA_MAX_BYTES, LARGE_METADATA_MAX_BYTES,
 };
+use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::rubygems::{RubygemsHandler, SpecEntry};
@@ -527,13 +528,8 @@ async fn push_gem(
     crate::services::upload_service::validate_artifact_path(&artifact_path)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
-    proxy_helpers::ensure_unique_artifact_path(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        "Gem version already exists",
-    )
-    .await?;
+    let taken = "Gem version already exists";
+    proxy_helpers::reject_if_path_taken(&state.db, repo.id, &artifact_path, taken).await?;
 
     // Repo-scoped on a shared cloud namespace (#5662), so two repositories
     // holding the same gem version do not collide on one key; reads go
@@ -544,7 +540,6 @@ async fn push_gem(
         repo.id,
         &format!("{}/{}/{}", gem_name, gem_version, filename),
     );
-    proxy_helpers::put_artifact_bytes(&state, &repo, &storage_key, body.clone()).await?;
 
     // Build metadata JSON
     let gem_metadata = serde_json::json!({
@@ -556,8 +551,12 @@ async fn push_gem(
 
     // Insert artifact record
     let gem_version_str = gem_version.to_string();
-    let artifact_id = proxy_helpers::insert_artifact(
-        &state.db,
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::AnyBytes, || {
+            (StatusCode::CONFLICT, taken).into_response()
+        }),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,
@@ -569,6 +568,7 @@ async fn push_gem(
             storage_key: &storage_key,
             uploaded_by: user_id,
         },
+        proxy_helpers::PublishBody::Bytes(body),
     )
     .await?;
 
@@ -589,7 +589,7 @@ async fn push_gem(
     .await;
 
     // Catalog row + the one artifact.uploaded webhook event this publish fires
-    // (#3659, #3939). Not inside `insert_artifact`: its other callers already
+    // (#3659, #3939). Not inside `publish_artifact`: its other callers already
     // register, so emitting there would double-deliver.
     crate::services::package_service::register_published_package(
         &state.db,
@@ -3405,6 +3405,22 @@ mod tests {
             },
             download: &|key| tdh::get(format!("/{key}/gems/shared5662-1.0.0.gem")),
             expected: &gem,
+        })
+        .await;
+    }
+
+    /// #6972: two racing uploads of one gem version must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_pushes_of_one_gem_6972() {
+        tdh::assert_publish_race("rubygems", super::router, |key, publisher| {
+            // Bytes after the tar's end marker change the file, not the gem.
+            let mut gem = build_test_gem("race", "1.0.0");
+            gem.extend_from_slice(publisher.as_bytes());
+            let gem = Bytes::from(gem);
+            let uri = format!("/{key}/api/v1/gems");
+            let request = tdh::post(uri, "application/octet-stream", gem.clone());
+            (request, vec![gem])
         })
         .await;
     }

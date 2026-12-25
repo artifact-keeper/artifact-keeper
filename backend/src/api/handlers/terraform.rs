@@ -62,6 +62,7 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishIdentity, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::validation::validate_outbound_url;
 use crate::api::SharedState;
@@ -1670,12 +1671,12 @@ async fn upload_module(
         crate::api::handlers::db_err(e)
     })?;
 
+    let taken = || {
+        let message = format!("Module {} version {} already exists", module_name, version);
+        (StatusCode::CONFLICT, message).into_response()
+    };
     if existing.is_some() {
-        return Err((
-            StatusCode::CONFLICT,
-            format!("Module {} version {} already exists", module_name, version),
-        )
-            .into_response());
+        return Err(taken());
     }
 
     // Stream the request body to the repository's backend when it supports
@@ -1711,55 +1712,31 @@ async fn upload_module(
     crate::services::upload_service::validate_artifact_path(&artifact_path)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
-
     // Store the file, from local scratch or by copying the object the
-    // repository's backend already staged. `put_staged_body` runs the
-    // cross-repo write guard (#2584) and the quota preflight before writing.
-    proxy_helpers::put_staged_body(
+    // repository's backend already staged, and its artifact record.
+    let rules = PublishRules::new(TrashedRow::AnyBytes, taken).unique(PublishIdentity {
+        name: &module_name,
+        version: &version,
+        ignore_case: false,
+    });
+    let artifact_id = proxy_helpers::publish_artifact(
         &state,
         &repo,
-        super::publish_quota::PublishAt::StorageKey(&storage_key),
-        &storage_key,
-        staged,
-        &digests,
+        rules,
+        proxy_helpers::NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: &module_name,
+            version: &version,
+            size_bytes,
+            checksum_sha256: &checksum,
+            content_type: archive.content_type(),
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        proxy_helpers::PublishBody::Staged(staged),
     )
     .await?;
-
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
-    )
-    .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        module_name,
-        version,
-        size_bytes,
-        checksum,
-        archive.content_type(),
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
-        .await
-        .map_err(axum::response::IntoResponse::into_response)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -2437,18 +2414,16 @@ async fn upload_provider(
         crate::api::handlers::db_err(e)
     })?;
 
+    let taken = || {
+        let message = format!(
+            "Provider {} version {} for {} already exists",
+            provider_name, version, platform
+        );
+        (StatusCode::CONFLICT, message).into_response()
+    };
     if existing.is_some() {
-        return Err((
-            StatusCode::CONFLICT,
-            format!(
-                "Provider {} version {} for {} already exists",
-                provider_name, version, platform
-            ),
-        )
-            .into_response());
+        return Err(taken());
     }
-
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
 
     // Stream the request body to the repository's backend when it supports
     // native streaming, else to local scratch, computing the content digests in
@@ -2485,52 +2460,25 @@ async fn upload_provider(
     );
 
     // Store the file, from local scratch or by copying the object the
-    // repository's backend already staged. `put_staged_body` runs the
-    // cross-repo write guard (#2584) and the quota preflight before writing.
-    proxy_helpers::put_staged_body(
+    // repository's backend already staged, and its artifact record.
+    let artifact_id = proxy_helpers::publish_artifact(
         &state,
         &repo,
-        super::publish_quota::PublishAt::StorageKey(&storage_key),
-        &storage_key,
-        staged,
-        &digests,
+        PublishRules::new(TrashedRow::AnyBytes, taken),
+        proxy_helpers::NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: &provider_name,
+            version: &version,
+            size_bytes,
+            checksum_sha256: &checksum,
+            content_type: "application/zip",
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        proxy_helpers::PublishBody::Staged(staged),
     )
     .await?;
-
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
-    )
-    .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        provider_name,
-        version,
-        size_bytes,
-        checksum,
-        "application/zip",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
-        .await
-        .map_err(axum::response::IntoResponse::into_response)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -7365,6 +7313,31 @@ mod catalog_registration_tests {
                 ))
             },
             expected: zip,
+        })
+        .await;
+    }
+
+    fn race_archive(key: &str, publisher: &str, coordinate: &str) -> tdh::RacingPublish {
+        let archive = bytes::Bytes::from(format!("PK\x03\x04{publisher} archive"));
+        let uri = format!("{}/{key}/v1/{coordinate}", super::MOUNT_PREFIX);
+        (tdh::put(uri, archive.clone()), vec![archive])
+    }
+
+    /// #6972: two racing uploads of one module version must leave the winner's
+    /// bytes under the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_module_6972() {
+        tdh::assert_publish_race("terraform", mounted, |key, publisher| {
+            race_archive(key, publisher, "modules/acme/race/aws/1.0.0")
+        })
+        .await;
+    }
+
+    /// #6972: the same for a provider build.
+    #[tokio::test]
+    async fn racing_uploads_of_one_provider_6972() {
+        tdh::assert_publish_race("terraform", mounted, |key, publisher| {
+            race_archive(key, publisher, "providers/acme/race/1.0.0/linux/amd64")
         })
         .await;
     }

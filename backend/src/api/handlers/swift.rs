@@ -22,6 +22,7 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishIdentity, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::swift::SwiftHandler;
@@ -1296,22 +1297,23 @@ async fn publish_release(
         )
     })?;
 
-    if existing.is_some() {
-        return Err(swift_error_response(
+    let taken = || {
+        swift_error_response(
             StatusCode::CONFLICT,
             "A release with this version already exists",
-        ));
+        )
+    };
+    if existing.is_some() {
+        return Err(taken());
     }
-
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
 
     // Prefer the explicit X-Swift-Package-Manifest header (lets clients override
     // what's inside the archive), and fall back to parsing Package.swift from
     // the uploaded zip when the header is absent. Without the fallback, raw
     // `PUT ... application/zip` uploads fail SwiftPM dependency resolution
     // because the manifest endpoint returns 404 even though the archive is
-    // perfectly valid (issue #1100). Read from the staged body, before
-    // `put_staged_body` consumes it.
+    // perfectly valid (issue #1100). Read from the staged body, before the
+    // publish consumes it.
     let manifest = match headers
         .get("X-Swift-Package-Manifest")
         .and_then(|v| v.to_str().ok())
@@ -1339,12 +1341,13 @@ async fn publish_release(
         }
     };
 
-    // Stream the staged archive into storage, from local scratch or by copying
-    // the object the repository's backend already staged (#4990). The checksum
-    // is over the ARCHIVE, not the multipart envelope -- SwiftPM verifies the
-    // source archive's checksum, and this same value is what the release-metadata
-    // `checksum` and the download `Digest` header report (#3595). The key is
-    // repo-scoped on a shared cloud namespace (#5662), so two registries
+    // The checksum is over the ARCHIVE, not the multipart envelope -- SwiftPM
+    // verifies the source archive's checksum, and this same value is what the
+    // release-metadata `checksum` and the download `Digest` header report
+    // (#3595).
+    let computed_sha256 = parts.digests.sha256;
+    let size_bytes = parts.staged.size_bytes();
+    // The key is repo-scoped on a shared cloud namespace (#5662), so two registries
     // holding the same release do not collide on one key; reads go through
     // the row's storage_key, so legacy flat-key rows keep serving.
     let storage_key = crate::storage::StorageKeyScheme::from_env().write_key(
@@ -1353,18 +1356,6 @@ async fn publish_release(
         repo.id,
         &format!("{}/{}/{}/{}.zip", scope, name, version, name),
     );
-    let put = proxy_helpers::put_staged_body(
-        &state,
-        &repo,
-        super::publish_quota::PublishAt::StorageKey(&storage_key),
-        &storage_key,
-        parts.staged,
-        &parts.digests,
-    )
-    .await?;
-    let computed_sha256 = put.checksum_sha256;
-    let size_bytes = put.bytes_written as i64;
-
     let mut swift_metadata = serde_json::json!({
         "scope": scope,
         "name": name,
@@ -1395,55 +1386,40 @@ async fn publish_release(
         .filter(|d| !d.is_empty())
         .map(str::to_string);
 
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
+    // Store the archive, from local scratch or by copying the object the
+    // repository's backend already staged (#4990), and its artifact record.
+    // Package identifiers ignore case, and two spellings of one have different
+    // paths, so the release is locked and checked by its identity as well.
+    let rules = PublishRules::new(TrashedRow::AnyBytes, taken)
+        .unique(PublishIdentity {
+            name: &package_id,
+            version: &version,
+            ignore_case: true,
+        })
+        .db_errors(|e| {
+            swift_error_response(
+                crate::api::handlers::db_status(e),
+                crate::api::handlers::db_err_message(e),
+            )
+        });
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        rules,
+        proxy_helpers::NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: &package_id,
+            version: &version,
+            size_bytes,
+            checksum_sha256: &computed_sha256,
+            content_type: "application/zip",
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        proxy_helpers::PublishBody::Staged(parts.staged),
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        package_id,
-        version,
-        size_bytes,
-        computed_sha256,
-        "application/zip",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        swift_error_response(
-            crate::api::handlers::db_status(&e),
-            crate::api::handlers::db_err_message(&e),
-        )
-    })?;
-    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
-        .await
-        .map_err(|e| {
-            swift_error_response(
-                crate::api::handlers::db_status(&e),
-                crate::api::handlers::db_err_message(&e),
-            )
-        })?;
-    tx.commit().await.map_err(|e| {
-        swift_error_response(
-            crate::api::handlers::db_status(&e),
-            crate::api::handlers::db_err_message(&e),
-        )
-    })?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -2599,6 +2575,67 @@ mod multipart_publish_tests {
             expected: &archive,
         })
         .await;
+    }
+
+    /// A release of the package `name` whose archive carries the publisher in
+    /// its zip comment.
+    fn race_release(key: &str, publisher: &str, name: &str) -> tdh::RacingPublish {
+        let mut archive = source_archive();
+        let comment_length = archive.len() - 2;
+        archive[comment_length] = publisher.len() as u8;
+        archive.extend_from_slice(publisher.as_bytes());
+        let request = publish_request(
+            format!("/{key}/acme/{name}/1.0.0"),
+            &format!("multipart/form-data; boundary={BOUNDARY}"),
+            publish_envelope(&[("source-archive", "application/zip", &archive)]),
+        );
+        (request, vec![archive.into()])
+    }
+
+    /// #6972: two racing publishes of one release must leave the winner's bytes
+    /// under the winner's row.
+    #[tokio::test]
+    async fn racing_publishes_of_one_release_6972() {
+        tdh::assert_publish_race("swift", super::router, |key, publisher| {
+            race_release(key, publisher, "RacePackage")
+        })
+        .await;
+    }
+
+    /// #6972: package names are case-insensitive, but the two spellings have
+    /// their own path and key: only one of them may become the release.
+    #[tokio::test]
+    async fn racing_publishes_of_two_spellings_of_one_release_6972() {
+        tdh::assert_publish_race("swift", super::router, |key, publisher| {
+            let name = match publisher {
+                "first" => "RacePackage",
+                _ => "racepackage",
+            };
+            race_release(key, publisher, name)
+        })
+        .await;
+    }
+
+    /// #6972: SE-0292 wants errors as problem+json, also one of a statement
+    /// inside the locked publish.
+    #[tokio::test]
+    async fn a_refused_insert_is_a_problem_document_6972() {
+        let Some(fx) = tdh::Fixture::setup("local", "swift").await else {
+            return;
+        };
+        let (request, bodies) = race_release(&fx.repo_key, "refused", "RacePackage");
+        let sha = crate::api::handlers::proxy_helpers::sha256_hex(&bodies[0]);
+        let suffix = fx.repo_id.simple().to_string();
+        let raise = "RAISE EXCEPTION 'injected artifacts insert fault';";
+        let fault = tdh::install_artifact_row_fault(&fx.pool, &suffix, &sha, "BEFORE", raise).await;
+        let app = fx.router_with_auth(super::router());
+        let (status, body, headers) = tdh::send_with_headers(app, request).await;
+        tdh::drop_test_trigger(&fx.pool, "artifacts", &fault, &fault).await;
+        fx.teardown().await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(headers["content-type"], "application/problem+json");
+        assert_eq!(body, r#"{"detail":"Database operation failed"}"#);
     }
 
     #[tokio::test]

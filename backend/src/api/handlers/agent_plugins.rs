@@ -979,6 +979,7 @@ async fn publish_plugin(
             size_bytes,
         )
         .await?;
+        // NO-PUBLISH-LOCK: the key contains the SHA-256 of the bytes (#6972).
         let id = proxy_helpers::insert_artifact_row(
             &mut tx,
             proxy_helpers::NewArtifact {

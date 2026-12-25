@@ -35,6 +35,7 @@ use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
 use crate::api::handlers::proxy_helpers::{apply_range_to_streamed_serve, effective_range};
+use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::services::proxy_service::UPSTREAM_COMMIT_HEADER;
@@ -1849,9 +1850,9 @@ async fn upload_file_impl(
 
     // A published file is immutable, so a re-publish to a taken path is
     // refused before its body is received rather than after (#5291). The
-    // authoritative check (which also sweeps a soft-deleted row) still runs
-    // below, after staging, where it always ran. A request that declares an
-    // empty body skips this probe so it keeps answering 400.
+    // authoritative check runs under the publish lock below, after staging. A
+    // request that declares an empty body skips this probe so it keeps
+    // answering 400.
     if super::upload_body::declared_content_length(&headers) != Some(0) {
         reject_if_artifact_path_taken(&state.db, repo.id, &artifact_path).await?;
     }
@@ -1875,17 +1876,6 @@ async fn upload_file_impl(
     let computed_sha256 = digests.sha256.clone();
     let size_bytes = staged.size_bytes();
 
-    proxy_helpers::ensure_unique_artifact_path(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        "File already exists at this path",
-    )
-    .await?;
-
-    // Same quota preflight and cross-repository write guard as the buffered
-    // `put_artifact_bytes` this replaces, then the staged bytes are streamed
-    // (or copied server-side) to the final key and the staging copy released.
     // Repo-scoped on a shared cloud namespace (#5662), so two repositories
     // holding the same model file do not collide on one key; reads go
     // through the row's storage_key, so legacy flat-key rows keep serving.
@@ -1895,15 +1885,6 @@ async fn upload_file_impl(
         repo.id,
         &format!("{}/{}/{}", model_id, revision, filename),
     );
-    proxy_helpers::put_staged_body(
-        &state,
-        &repo,
-        super::publish_quota::PublishAt::StorageKey(&storage_key),
-        &storage_key,
-        staged,
-        &digests,
-    )
-    .await?;
 
     let metadata = serde_json::json!({
         "model_id": model_id,
@@ -1911,9 +1892,12 @@ async fn upload_file_impl(
         "filename": filename,
     });
 
-    // Insert artifact record
-    let artifact_id = proxy_helpers::insert_artifact(
-        &state.db,
+    // Stream (or copy server-side) the staged bytes to the final key and
+    // insert the artifact record.
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::AnyBytes, path_taken),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,
@@ -1925,6 +1909,7 @@ async fn upload_file_impl(
             storage_key: &storage_key,
             uploaded_by: user_id,
         },
+        proxy_helpers::PublishBody::Staged(staged),
     )
     .await?;
 
@@ -1993,10 +1978,14 @@ async fn upload_file_impl(
         .unwrap())
 }
 
+/// The upload route's 409 for a path that already holds a file.
+fn path_taken() -> Response {
+    (StatusCode::CONFLICT, "File already exists at this path").into_response()
+}
+
 /// Refuse with the upload route's 409 when a live artifact already sits at
-/// `artifact_path`. Read-only: unlike
-/// [`proxy_helpers::ensure_unique_artifact_path`] it never sweeps a
-/// soft-deleted row, so it can run before the body has been received (#5291).
+/// `artifact_path`. Read-only, so it can run before the body has been received
+/// (#5291).
 #[allow(clippy::result_large_err)]
 async fn reject_if_artifact_path_taken(
     db: &PgPool,
@@ -2012,7 +2001,7 @@ async fn reject_if_artifact_path_taken(
     .await
     .map_err(super::db_err)?;
     match existing {
-        Some(_) => Err((StatusCode::CONFLICT, "File already exists at this path").into_response()),
+        Some(_) => Err(path_taken()),
         None => Ok(()),
     }
 }
@@ -2632,6 +2621,19 @@ mod tests {
             },
             download: &|key| tdh::get(format!("/{key}/scoped5662-model/resolve/main/config.json")),
             expected: file,
+        })
+        .await;
+    }
+
+    /// #6972: two racing uploads of one model file must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_model_file_6972() {
+        tdh::assert_publish_race("huggingface", super::router, |key, publisher| {
+            let file = bytes::Bytes::from(format!("{publisher} model file"));
+            let request =
+                upload_request(key, "race-model", "config.json", Body::from(file.clone()));
+            (request, vec![file])
         })
         .await;
     }

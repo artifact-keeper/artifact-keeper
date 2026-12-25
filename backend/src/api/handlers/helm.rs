@@ -33,12 +33,12 @@ use sqlx::{PgPool, Row};
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{LockedPublish, PublishRules, PublishTarget, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::helm::{generate_index_yaml, ChartYaml, HelmHandler, HelmIndex};
 use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::proxy_service::ProxyService;
-use crate::services::quarantine_service;
 
 // ---------------------------------------------------------------------------
 // Router
@@ -1092,171 +1092,99 @@ async fn upload_chart(
         "Chart {} version {} already exists",
         chart_name, chart_version
     );
-    proxy_helpers::ensure_unique_artifact_path(&state.db, repo.id, &artifact_path, &conflict_msg)
-        .await?;
+    proxy_helpers::reject_if_path_taken(&state.db, repo.id, &artifact_path, &conflict_msg).await?;
 
     // The prov is stored under the chart's filename + `.prov` -- the exact path
     // helm derives from the index URL (#2635).
     let prov_filename = prov_filename(&filename);
     let prov_artifact_path = format!("{}/{}/{}", chart_name, chart_version, prov_filename);
     if staged_prov.is_some() {
-        proxy_helpers::ensure_unique_artifact_path(
-            &state.db,
-            repo.id,
-            &prov_artifact_path,
-            &conflict_msg,
-        )
-        .await?;
+        proxy_helpers::reject_if_path_taken(&state.db, repo.id, &prov_artifact_path, &conflict_msg)
+            .await?;
     }
 
     // A chart and its provenance are one publish, so they must land as one
-    // unit (#2635). Ordering below is load-bearing:
-    //
-    //   1. BOTH objects go to storage first. Object storage cannot join a DB
-    //      transaction, so every fallible storage write happens while the
-    //      repository still has no row pointing at this coordinate.
-    //   2. BOTH rows are inserted inside ONE transaction. A fault on the prov
-    //      row rolls the chart row back with it.
-    //
-    // The property that matters is that a failure is *retryable*: nothing
-    // commits a chart row until the prov is safely stored, so the publisher's
-    // retry cannot collide with a half-finished predecessor in
-    // `ensure_unique_artifact_path` and get a 409 it can never clear. An
-    // orphaned object left in storage by an interrupted upload is overwritten
-    // by that retry -- the storage key is fully determined by the repository,
-    // chart name and version.
+    // unit (#2635): both objects and both rows, or neither. The publish holds
+    // the lock of both objects throughout, and a failure removes what it wrote
+    // (#6972), so the publisher can always retry.
 
-    // Stream the staged archive into the repo's StorageBackend, from local
-    // scratch or by copying the object the backend already staged (#4990).
     // Repo-scoped on a shared cloud namespace (#5662), so two repositories
     // holding the same chart version do not collide on one key; reads go
     // through the row's storage_key, so legacy flat-key rows keep serving.
     let key_scheme = crate::storage::StorageKeyScheme::from_env();
-    let storage_key = key_scheme.write_key(
-        &repo.storage_backend,
-        "helm",
-        repo.id,
-        &format!("{}/{}/{}", chart_name, chart_version, filename),
-    );
-    let put = proxy_helpers::put_staged_body(
-        &state,
-        &repo,
-        super::publish_quota::PublishAt::StorageKey(&storage_key),
-        &storage_key,
-        staged,
-        &digests,
-    )
-    .await?;
-    let computed_sha256 = put.checksum_sha256;
-
-    let size_bytes = put.bytes_written as i64;
-
-    // #2635: persist the provenance BEFORE the chart row is committed. Any
-    // failure here is propagated with `?` -- the handler must never fall
-    // through to a `{"saved":true}` reply while the prov is on the floor, and
-    // must never leave behind a chart that advertises provenance it cannot
-    // serve.
-    // Repo-scoped beside its chart (#5662).
-    let prov_storage_key = key_scheme.write_key(
-        &repo.storage_backend,
-        "helm",
-        repo.id,
-        &format!("{}/{}/{}", chart_name, chart_version, prov_filename),
-    );
-    let prov_put = match staged_prov {
-        Some((prov, prov_digests)) => Some(
-            proxy_helpers::put_staged_body(
-                &state,
-                &repo,
-                super::publish_quota::PublishAt::StorageKey(&prov_storage_key),
-                &prov_storage_key,
-                prov,
-                &prov_digests,
-            )
-            .await?,
-        ),
-        None => None,
+    let write_key = |filename: &str| {
+        key_scheme.write_key(
+            &repo.storage_backend,
+            "helm",
+            repo.id,
+            &format!("{}/{}/{}", chart_name, chart_version, filename),
+        )
     };
-
-    // Both objects are in storage. Commit both rows together or neither.
-    let mut tx = state
-        .db
-        .begin()
-        .await
-        .map_err(|e| proxy_helpers::internal_error("Database", e))?;
-
-    // Each row is admitted against the storage quotas in this transaction
-    // right before its INSERT, so the prov is admitted against usage that
-    // already includes the chart (#4422).
-    super::publish_quota::admit_publish_in_tx(
-        &mut tx,
-        &state.db,
-        repo.id,
-        &artifact_path,
+    let storage_key = write_key(&filename);
+    let prov_storage_key = write_key(&prov_filename);
+    let size_bytes = staged.size_bytes();
+    let chart_row = proxy_helpers::NewArtifact {
+        repository_id: repo.id,
+        path: &artifact_path,
+        name: chart_name,
+        version: chart_version,
         size_bytes,
-    )
-    .await?;
-    let artifact_id = proxy_helpers::insert_artifact_row(
-        &mut tx,
-        proxy_helpers::NewArtifact {
-            repository_id: repo.id,
-            path: &artifact_path,
-            name: chart_name,
-            version: chart_version,
-            size_bytes,
-            checksum_sha256: &computed_sha256,
-            content_type: "application/gzip",
-            storage_key: &storage_key,
-            uploaded_by: user_id,
-        },
-    )
-    .await?;
+        checksum_sha256: &digests.sha256,
+        content_type: "application/gzip",
+        storage_key: &storage_key,
+        uploaded_by: user_id,
+    };
+    let prov_row = staged_prov
+        .as_ref()
+        .map(|(prov, prov_digests)| proxy_helpers::NewArtifact {
+            path: &prov_artifact_path,
+            size_bytes: prov.size_bytes(),
+            checksum_sha256: &prov_digests.sha256,
+            content_type: PROV_CONTENT_TYPE,
+            storage_key: &prov_storage_key,
+            ..chart_row
+        });
+    let targets: Vec<PublishTarget> = std::iter::once(&chart_row)
+        .chain(&prov_row)
+        .map(PublishTarget::from)
+        .collect();
 
-    let prov_artifact_id = match prov_put.as_ref() {
-        Some(prov_put) => {
-            let prov_size = prov_put.bytes_written as i64;
-            super::publish_quota::admit_publish_in_tx(
-                &mut tx,
-                &state.db,
-                repo.id,
-                &prov_artifact_path,
-                prov_size,
-            )
-            .await?;
-            Some(
-                // NO-SCAN-ON-UPLOAD: the `.prov` row is the chart's provenance
-                // signature, not package content; the chart row above is scanned.
-                proxy_helpers::insert_artifact_row(
-                    &mut tx,
-                    proxy_helpers::NewArtifact {
-                        repository_id: repo.id,
-                        path: &prov_artifact_path,
-                        name: chart_name,
-                        version: chart_version,
-                        size_bytes: prov_size,
-                        checksum_sha256: &prov_put.checksum_sha256,
-                        content_type: PROV_CONTENT_TYPE,
-                        storage_key: &prov_storage_key,
-                        uploaded_by: user_id,
-                    },
-                )
-                .await?,
-            )
-        }
+    // From local scratch, or by copying the object the backend already staged
+    // (#4990).
+    let chart_write = staged.prepare_write().await?;
+    let prov_write = match &staged_prov {
+        Some((prov, _)) => Some(prov.prepare_write().await?),
         None => None,
     };
-
-    // The upload holds commit with the rows (GHSA-7jgx-44vm-93pr).
-    for id in std::iter::once(artifact_id).chain(prov_artifact_id) {
-        quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, id)
-            .await
-            .map_err(IntoResponse::into_response)?;
+    let rules = PublishRules::new(TrashedRow::AnyBytes, || {
+        (StatusCode::CONFLICT, conflict_msg.clone()).into_response()
+    });
+    let mut publish = LockedPublish::begin(&state, &repo, rules, &targets).await?;
+    let outcome = async {
+        publish.put(&storage_key, chart_write).await?;
+        if let Some(prov_write) = prov_write {
+            publish.put(&prov_storage_key, prov_write).await?;
+        }
+        // Each row is admitted against the storage quotas right before its
+        // INSERT, so the prov is admitted against usage that already includes
+        // the chart (#4422).
+        let artifact_id = publish.insert_published(chart_row).await?;
+        let prov_artifact_id = match prov_row {
+            // NO-SCAN-ON-UPLOAD: the `.prov` row is the chart's provenance
+            // signature, not package content; the chart row above is scanned.
+            Some(prov_row) => Some(publish.insert_published(prov_row).await?),
+            None => None,
+        };
+        Ok((artifact_id, prov_artifact_id))
     }
-
-    // Until this returns, a fault has left the repository exactly as it was.
-    tx.commit()
-        .await
-        .map_err(|e| proxy_helpers::internal_error("Database", e))?;
+    .await;
+    let published = publish.finish(outcome).await;
+    staged.discard().await;
+    let prov_size_bytes = staged_prov.as_ref().map(|(prov, _)| prov.size_bytes());
+    if let Some((prov, _)) = staged_prov {
+        prov.discard().await;
+    }
+    let (artifact_id, prov_artifact_id) = published?;
 
     // Post-commit follow-ups: metadata recording is best-effort by contract.
 
@@ -1298,7 +1226,7 @@ async fn upload_chart(
         chart_name,
         chart_version,
         size_bytes,
-        &computed_sha256,
+        &digests.sha256,
         chart_yaml.description.as_deref(),
         Some(serde_json::json!({ "format": "helm" })),
     )
@@ -1330,19 +1258,17 @@ async fn upload_chart(
         size_bytes,
     )
     .await;
-    if let Some(prov_artifact_id) = prov_artifact_id {
-        if let Some(prov_put) = prov_put.as_ref() {
-            // #4725: fan out to subscribed push peers.
-            super::queue_push_sync_tasks_for_upload(
-                &state.db,
-                &headers,
-                repo.id,
-                prov_artifact_id,
-                &prov_artifact_path,
-                prov_put.bytes_written as i64,
-            )
-            .await;
-        }
+    if let Some((prov_artifact_id, prov_size_bytes)) = prov_artifact_id.zip(prov_size_bytes) {
+        // #4725: fan out to subscribed push peers.
+        super::queue_push_sync_tasks_for_upload(
+            &state.db,
+            &headers,
+            repo.id,
+            prov_artifact_id,
+            &prov_artifact_path,
+            prov_size_bytes,
+        )
+        .await;
     }
 
     let prov_stored = prov_artifact_id.is_some();
@@ -2603,6 +2529,41 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
         .await;
     }
 
+    /// A chart and its `.prov`, both with bytes of the publisher's own.
+    fn race_chart(key: &str, publisher: &str) -> tdh::RacingPublish {
+        let chart = bytes::Bytes::from(build_tgz(
+            "racechart/Chart.yaml",
+            format!("apiVersion: v2\nname: racechart\nversion: 0.1.0\ndescription: {publisher}\n")
+                .as_bytes(),
+        ));
+        let prov = bytes::Bytes::from([REAL_PROV, publisher.as_bytes()].concat());
+        let request = tdh::post(
+            format!("/{key}/api/charts"),
+            "multipart/form-data; boundary=BOUNDARY",
+            multipart_body(
+                "BOUNDARY",
+                &[
+                    ("chart", "racechart-0.1.0.tgz", &chart),
+                    ("prov", "racechart-0.1.0.tgz.prov", &prov),
+                ],
+            ),
+        );
+        (request, vec![chart, prov])
+    }
+
+    /// #6972: two racing uploads of one signed chart must leave the winner's
+    /// chart and `.prov` under the winner's rows.
+    #[tokio::test]
+    async fn racing_uploads_of_one_signed_chart_6972() {
+        tdh::assert_publish_race("helm", super::router, race_chart).await;
+    }
+
+    /// #6972: when the `.prov` row is refused, the chart goes too.
+    #[tokio::test]
+    async fn a_failed_upload_leaves_no_chart_and_no_prov_6972() {
+        tdh::assert_failed_publish_leaves_nothing("helm", super::router, race_chart).await;
+    }
+
     // -----------------------------------------------------------------------
     // cm-push default URL shape (#2941)
     // -----------------------------------------------------------------------
@@ -3037,8 +2998,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
     /// Object storage cannot join the transaction, but the rows can -- and that
     /// alone is what turns an unretryable 409 into a retryable failure. The
     /// fault injected here is a `UNIQUE(repository_id, path)` violation, the
-    /// shape a publisher racing between `ensure_unique_artifact_path` and the
-    /// insert produces.
+    /// shape a writer that takes no publish lock produces.
     #[tokio::test]
     async fn test_helm_chart_and_prov_rows_roll_back_together() {
         let Some(f) = tdh::Fixture::setup("local", "helm").await else {
@@ -3079,7 +3039,7 @@ wsDcBAEBCgAQBQJqWW7VCRA8wAoTVPCkgwAAVAoMACmQbvnhlkWncOkVJXfissGD\n\
             prov_result.is_err(),
             "the conflicting prov row must fail the insert"
         );
-        // Exactly what the handler's `?` does: drop the transaction unfinished.
+        // The handler rolls its transaction back.
         drop(tx);
 
         // The chart row must have gone with it, leaving the coordinate free.

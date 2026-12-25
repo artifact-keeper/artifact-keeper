@@ -30,6 +30,9 @@ use tracing::info;
 use crate::api::extractors::RequestBaseUrl;
 use crate::api::handlers::error_helpers::{map_db_err, map_storage_err};
 use crate::api::handlers::proxy_helpers;
+use crate::api::handlers::publish_lock::{
+    PublishIdentity, PublishRepo, PublishRules, TrashedRow, CARGO_PUBLISH_LOCK_NAMESPACE,
+};
 use crate::api::middleware::auth::{require_auth_with_bearer_fallback, AuthExtension};
 use crate::api::validation::validate_outbound_url;
 use crate::api::SharedState;
@@ -1816,49 +1819,6 @@ fn crate_version_exists(name: &str, version: &str) -> Response {
         .unwrap()
 }
 
-/// The checked purge of a trashed crate at `artifact_path`, on the publishing
-/// transaction under the publish lock (GHSA-2mmv-j8j3-cg5p). A trashed row
-/// whose checksum differs is refused with the 409 the release-immutability
-/// guard answers; one with the same bytes is deleted here. Every crate file
-/// is a release, so this does not ask the cache classifier.
-async fn purge_trashed_crate_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    repository_id: uuid::Uuid,
-    artifact_path: &str,
-    checksum: &str,
-) -> Result<(), Response> {
-    let prior: Option<String> = sqlx::query_scalar(
-        "SELECT checksum_sha256 FROM artifacts \
-         WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
-    )
-    .bind(repository_id)
-    .bind(artifact_path)
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(map_db_err)?;
-    let Some(prior) = prior else {
-        return Ok(());
-    };
-    if !prior.eq_ignore_ascii_case(checksum) {
-        return Err(AppError::Conflict(
-            "Artifact version already exists and is immutable".to_string(),
-        )
-        .into_response());
-    }
-    sqlx::query(
-        "DELETE FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
-    )
-    .bind(repository_id)
-    .bind(artifact_path)
-    .execute(&mut **tx)
-    .await
-    .map_err(map_db_err)?;
-    Ok(())
-}
-
-/// Lock-name namespace of the hosted Cargo publish lock (GHSA-2mmv-j8j3-cg5p).
-const CARGO_PUBLISH_LOCK_NAMESPACE: &str = "cargo-publish";
-
 /// The storage key a new `.crate` file is written to, for the
 /// `{name}/{version}/{name}-{version}.crate` artifact path.
 ///
@@ -1915,133 +1875,48 @@ async fn store_crate_artifact(
         repo.id,
         &artifact_path,
     );
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        crate_bytes.len() as i64,
-    )
-    .await?;
-    proxy_helpers::guard_cross_repo_write(state, repo.id, &repo.storage_backend, &storage_key)
-        .await?;
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
     let size_bytes = crate_bytes.len() as i64;
 
     // GHSA-2mmv-j8j3-cg5p: every publish of one crate version writes the same
     // path-derived key, and the duplicate check in `publish` is an unlocked
-    // read, so it cannot decide a race. The write runs inside the publishing
-    // transaction, after `lock_publish_key`: concurrent publishes of one
-    // version serialise there, and a loser sees the winner's committed row
-    // under the lock and answers 409 before it writes. A publish that fails
-    // after its write rolls the row back and removes its object through
-    // `discard_unreferenced_publish_object`, which keeps it when a committed
-    // row names it. Same protocol as the npm publish (#5399).
-    let mut wrote = false;
-    let published: Result<uuid::Uuid, Response> = async {
-        let mut tx = state.db.begin().await.map_err(map_db_err)?;
-        super::publish_lock::lock_publish_key(
-            &mut tx,
-            CARGO_PUBLISH_LOCK_NAMESPACE,
-            repo.id,
-            &repo.storage_backend,
-            &storage_key,
-        )
-        .await
-        .map_err(map_db_err)?;
-        let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM artifacts \
-             WHERE repository_id = $1 AND is_deleted = false \
-               AND (path = $2 OR (name = $3 AND version = $4)))",
-        )
-        .bind(repo.id)
-        .bind(&artifact_path)
-        .bind(name_lower)
-        .bind(crate_version)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_db_err)?;
-        if taken {
-            return Err(crate_version_exists(name_lower, crate_version));
-        }
-        // Under the lock and before the write: a trashed release at the path
-        // comes back with its own bytes only, and its tombstone is purged in
-        // this transaction, so a rollback restores it. Purged before the lock,
-        // a republish of the trashed bytes opened a window in which another
-        // publish saw neither row and published other bytes as the release.
-        purge_trashed_crate_in_tx(&mut tx, repo.id, &artifact_path, checksum).await?;
-
-        wrote = true;
-        storage
-            .put(&storage_key, crate_bytes.clone())
-            .await
-            .map_err(map_storage_err)?;
-
-        super::publish_quota::admit_publish_in_tx(
-            &mut tx,
-            &state.db,
-            repo.id,
-            &artifact_path,
-            size_bytes,
-        )
-        .await?;
-        // `ON CONFLICT DO NOTHING`: a writer that does not take the publish
-        // lock may have committed this path first; answer the same 409.
-        let artifact_id: uuid::Uuid = sqlx::query_scalar(
-            r#"
-            INSERT INTO artifacts (
-                repository_id, path, name, version, size_bytes,
-                checksum_sha256, content_type, storage_key, uploaded_by
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            ON CONFLICT (repository_id, path) DO NOTHING
-            RETURNING id
-            "#,
-        )
-        .bind(repo.id)
-        .bind(&artifact_path)
-        .bind(name_lower)
-        .bind(crate_version)
-        .bind(size_bytes)
-        .bind(checksum)
-        .bind("application/x-tar")
-        .bind(&storage_key)
-        .bind(user_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_db_err)?
-        .ok_or_else(|| crate_version_exists(name_lower, crate_version))?;
-        // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
-        crate::services::quarantine_service::apply_upload_hold_hosted(
-            &mut tx,
-            repo.id,
-            artifact_id,
-        )
-        .await
-        .map_err(IntoResponse::into_response)?;
-        tx.commit().await.map_err(map_db_err)?;
-        Ok(artifact_id)
-    }
-    .await;
-    let artifact_id = match published {
-        Ok(id) => id,
-        Err(response) => {
-            if wrote {
-                // A trashed row's object is what a restore serves: it is kept
-                // as a reference like a live row's.
-                super::publish_lock::discard_publish_object(
-                    &state.db,
-                    &storage,
-                    CARGO_PUBLISH_LOCK_NAMESPACE,
-                    (repo.id, &repo.storage_backend, &storage_key),
-                    true,
-                )
-                .await;
-            }
-            return Err(response);
-        }
+    // read, so it cannot decide a race. `LockedPublish` asks again under the
+    // key's publish lock, before it writes: by path, and by name and version,
+    // which a crate stored through another route may have at another path. A
+    // trashed release comes back with its own bytes only; every crate file is a
+    // release, so this does not ask the cache classifier.
+    let artifact = proxy_helpers::NewArtifact {
+        repository_id: repo.id,
+        path: &artifact_path,
+        name: name_lower,
+        version: crate_version,
+        size_bytes,
+        checksum_sha256: checksum,
+        content_type: "application/x-tar",
+        storage_key: &storage_key,
+        uploaded_by: user_id,
     };
+    let rules = PublishRules::new(TrashedRow::SameBytes, || {
+        crate_version_exists(name_lower, crate_version)
+    })
+    .unique(PublishIdentity {
+        name: name_lower,
+        version: crate_version,
+        ignore_case: false,
+    })
+    .storage_errors(map_storage_err);
+    let publish_repo = PublishRepo {
+        id: repo.id,
+        location: repo.storage_location(),
+        namespace: CARGO_PUBLISH_LOCK_NAMESPACE,
+    };
+    let artifact_id = proxy_helpers::publish_artifact(
+        state,
+        publish_repo,
+        rules,
+        artifact,
+        proxy_helpers::PublishBody::Bytes(crate_bytes),
+    )
+    .await?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -11257,6 +11132,39 @@ mod duplicate_publish_tests {
         assert_eq!(revived, Ok(()), "the trashed bytes come back");
         assert_eq!(checksum, sha256(X));
         assert_eq!(&served[..], X);
+    }
+
+    /// A publish of one version whose crate file names the publisher.
+    fn race_crate(key: &str, publisher: &str) -> tdh::RacingPublish {
+        let crate_file = bytes::Bytes::from(format!("{publisher} crate"));
+        let metadata = br#"{"name":"race","vers":"1.0.0"}"#;
+        let mut payload = Vec::new();
+        for part in [&metadata[..], &crate_file[..]] {
+            payload.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            payload.extend_from_slice(part);
+        }
+        let uri = format!("/{key}/api/v1/crates/new");
+        (tdh::put(uri, payload.into()), vec![crate_file])
+    }
+
+    /// #6972: a crate trashed while another publish of its version waits for
+    /// the lock keeps its object.
+    #[tokio::test]
+    async fn a_crate_trashed_during_a_publish_keeps_its_object_6972() {
+        tdh::assert_trash_during_publish_keeps_object(
+            "cargo",
+            super::router,
+            super::CARGO_PUBLISH_LOCK_NAMESPACE,
+            race_crate,
+        )
+        .await;
+    }
+
+    /// #6972: the publish answers a refused storage write as before.
+    #[tokio::test]
+    async fn a_refused_write_keeps_its_answer_6972() {
+        let want = tdh::APP_STORAGE_ERRORS;
+        tdh::assert_refused_write_answers("cargo", super::router, race_crate, want).await;
     }
 }
 

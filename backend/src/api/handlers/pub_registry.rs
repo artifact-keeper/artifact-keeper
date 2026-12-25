@@ -24,6 +24,7 @@ use tracing::info;
 
 use crate::api::extractors::RequestBaseUrl;
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::models::repository::RepositoryType;
@@ -763,18 +764,17 @@ async fn upload_package(
     .await
     .map_err(crate::api::handlers::db_err)?;
 
-    if existing.is_some() {
-        return Err(pub_error_response(
+    let taken = || {
+        pub_error_response(
             StatusCode::CONFLICT,
             "CONFLICT",
             "Package version already exists",
-        ));
+        )
+    };
+    if existing.is_some() {
+        return Err(taken());
     }
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
-
-    // Stream the staged archive into the repo's StorageBackend, from local
-    // scratch or by copying the object the backend already staged (#4990).
     // The key is repo-scoped on a shared cloud namespace (#5662), so two
     // repositories holding the same version do not collide on one key; reads
     // go through the row's storage_key, so legacy flat-key rows keep serving.
@@ -784,16 +784,7 @@ async fn upload_package(
         repo.id,
         &format!("{}/{}/{}", pkg_name, pkg_version, filename),
     );
-    let put = proxy_helpers::put_staged_body(
-        &state,
-        &repo,
-        super::publish_quota::PublishAt::StorageKey(&storage_key),
-        &storage_key,
-        staged,
-        &digests,
-    )
-    .await?;
-    let computed_sha256 = put.checksum_sha256;
+    let size_bytes = staged.size_bytes();
 
     // Build metadata JSON
     let pub_metadata = serde_json::json!({
@@ -801,42 +792,26 @@ async fn upload_package(
         "filename": filename,
     });
 
-    let size_bytes = put.bytes_written as i64;
-
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
+    // Store the archive, from local scratch or by copying the object the
+    // backend already staged (#4990), and its artifact record.
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::AnyBytes, taken),
+        proxy_helpers::NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: pkg_name,
+            version: pkg_version,
+            size_bytes,
+            checksum_sha256: &digests.sha256,
+            content_type: "application/gzip",
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        proxy_helpers::PublishBody::Staged(staged),
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        pkg_name,
-        pkg_version.to_string(),
-        size_bytes,
-        computed_sha256,
-        "application/gzip",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
-        .await
-        .map_err(axum::response::IntoResponse::into_response)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -878,7 +853,7 @@ async fn upload_package(
         pkg_name,
         pkg_version,
         size_bytes,
-        &computed_sha256,
+        &digests.sha256,
         pubspec.description.as_deref().filter(|d| !d.is_empty()),
     )
     .await;
@@ -2579,6 +2554,19 @@ mod publish_protocol_tests {
             },
             download: &|key| tdh::get(format!("/{key}/packages/shared_pkg/versions/1.0.0.tar.gz")),
             expected: &archive,
+        })
+        .await;
+    }
+
+    /// #6972: two racing uploads of one version must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_uploads_of_one_version_6972() {
+        tdh::assert_publish_race("pub", super::router, |key, publisher| {
+            let archive = tdh::gzip_by(publisher, pub_archive("race_pkg", "1.0.0"));
+            let (content_type, body) = multipart_file(&archive);
+            let uri = format!("/{key}/api/packages/versions/newUpload");
+            (tdh::post(uri, &content_type, body), vec![archive])
         })
         .await;
     }

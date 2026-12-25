@@ -1184,6 +1184,7 @@ impl crate::storage::StorageBackend for FallbackProbeStorage {
 pub struct FailingStorage {
     message: String,
     fail_exists: bool,
+    stages: bool,
 }
 
 impl FailingStorage {
@@ -1191,6 +1192,7 @@ impl FailingStorage {
         Self {
             message: message.into(),
             fail_exists: false,
+            stages: false,
         }
     }
 
@@ -1198,6 +1200,13 @@ impl FailingStorage {
     /// that is down: the read paths that probe before they read (#5894).
     pub fn failing_exists(mut self) -> Self {
         self.fail_exists = true;
+        self
+    }
+
+    /// An upload can still be staged on the store; only the write to its final
+    /// key fails (#6972).
+    pub fn staging_uploads(mut self) -> Self {
+        self.stages = true;
         self
     }
 
@@ -1228,9 +1237,13 @@ impl crate::storage::StorageBackend for FailingStorage {
     }
     async fn put_stream(
         &self,
-        _key: &str,
-        _stream: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
+        key: &str,
+        stream: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
     ) -> crate::error::Result<crate::storage::PutStreamResult> {
+        if self.stages {
+            let staged = MemStorage::default();
+            return crate::storage::buffered_put_stream_fallback(&staged, key, stream).await;
+        }
         self.fail()
     }
     fn supports_streamed_assembly(&self) -> bool {
@@ -3930,16 +3943,8 @@ pub(crate) async fn fail_upload_hold_writes(pool: &PgPool, repo_id: Uuid) {
 
 /// Undo [`fail_upload_hold_writes`].
 pub(crate) async fn restore_upload_hold_writes(pool: &PgPool, repo_id: Uuid) {
-    let tag = repo_id.simple();
-    for sql in [
-        format!("DROP TRIGGER IF EXISTS ak_test_fail_hold_{tag} ON artifacts"),
-        format!("DROP FUNCTION IF EXISTS ak_test_fail_hold_{tag}()"),
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .execute(pool)
-            .await
-            .expect("drop the failing hold trigger");
-    }
+    let name = format!("ak_test_fail_hold_{}", repo_id.simple());
+    drop_test_trigger(pool, "artifacts", &name, &name).await;
 }
 
 /// The live `artifacts` row at `path` in `repo_id`: its id and hold columns.
@@ -5384,6 +5389,38 @@ pub fn expected_after_label_write_5625() -> Vec<(String, String, Option<String>,
     ]
 }
 
+/// Run DDL on a table that other tests use at the same time, in one
+/// transaction.
+///
+/// While a table lock waits, every later statement on the table waits behind
+/// it. One of them may be what another test needs before it ends the very
+/// transaction the lock waits for, a deadlock Postgres cannot see (#6972). So
+/// the wait is given up after a moment and begun again, as in the migrations
+/// that alter `artifacts`.
+pub(crate) async fn run_test_ddl(pool: &PgPool, statements: &[String]) {
+    const ATTEMPTS: usize = 200;
+    for attempt in 1.. {
+        let ran: Result<(), sqlx::Error> = async {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout = '500ms'")
+                .execute(&mut *tx)
+                .await?;
+            for sql in statements {
+                sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await
+        }
+        .await;
+        let Err(e) = ran else { return };
+        // 55P03 lock_not_available: the wait ran past `lock_timeout`.
+        let gave_up = e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03");
+        assert!(gave_up && attempt < ATTEMPTS, "{statements:?}: {e}");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Drop a trigger, and its function, that a test put on a shared table
 /// (#5647).
 ///
@@ -5393,18 +5430,12 @@ pub fn expected_after_label_write_5625() -> Vec<(String, String, Option<String>,
 /// other's upgrade waits for, and Postgres aborts one of them with 40P01.
 /// Taking the exclusive lock first, in the same transaction, makes them queue.
 pub(crate) async fn drop_test_trigger(pool: &PgPool, table: &str, trigger: &str, function: &str) {
-    let mut tx = pool.begin().await.expect("begin test trigger drop");
-    for sql in [
+    let statements = [
         format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"),
         format!("DROP TRIGGER IF EXISTS {trigger} ON {table}"),
         format!("DROP FUNCTION IF EXISTS {function}()"),
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
-            .execute(&mut *tx)
-            .await
-            .expect("drop test trigger");
-    }
-    tx.commit().await.expect("commit test trigger drop");
+    ];
+    run_test_ddl(pool, &statements).await;
 }
 
 /// Install an `INSERT OR UPDATE` row trigger on `artifacts`, fired at
@@ -5424,24 +5455,21 @@ pub(crate) async fn install_artifact_row_fault(
     body: &str,
 ) -> String {
     let func = format!("ak_test_artifact_fault_{suffix}");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE OR REPLACE FUNCTION {func}() RETURNS trigger AS $$ \
-         BEGIN \
-           IF NEW.checksum_sha256 = '{checksum_sha256}' THEN {body} END IF; \
-           RETURN NEW; \
-         END; \
-         $$ LANGUAGE plpgsql"
-    )))
-    .execute(pool)
-    .await
-    .expect("create artifact fault function");
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "CREATE TRIGGER {func} {timing} INSERT OR UPDATE ON artifacts \
-         FOR EACH ROW EXECUTE FUNCTION {func}()"
-    )))
-    .execute(pool)
-    .await
-    .expect("create artifact fault trigger");
+    let statements = [
+        format!(
+            "CREATE OR REPLACE FUNCTION {func}() RETURNS trigger AS $$ \
+             BEGIN \
+               IF NEW.checksum_sha256 = '{checksum_sha256}' THEN {body} END IF; \
+               RETURN NEW; \
+             END; \
+             $$ LANGUAGE plpgsql"
+        ),
+        format!(
+            "CREATE TRIGGER {func} {timing} INSERT OR UPDATE ON artifacts \
+             FOR EACH ROW EXECUTE FUNCTION {func}()"
+        ),
+    ];
+    run_test_ddl(pool, &statements).await;
     func
 }
 
@@ -5781,4 +5809,671 @@ impl WriteFault {
     pub(crate) async fn remove(self) {
         drop_test_trigger(&self.pool, self.table, &self.name, &self.name).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Publish races (#6972)
+// ---------------------------------------------------------------------------
+
+/// Advisory-lock key of the publish races. They run one at a time: each puts a
+/// trigger on `artifacts`, and the table lock that takes waits for the
+/// transaction another race keeps open on purpose.
+const PUBLISH_RACE_TEST_LOCK_KEY: i64 = 0x5052_6972; // "PR" + issue #6972
+
+/// How long a publish race waits for any one of its steps.
+const RACE_STEP_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One publish of a race: its request, and the body of every artifact row it
+/// commits, in the order it inserts them.
+pub(crate) type RacingPublish = (Request<Body>, Vec<Bytes>);
+
+/// `gzip`, a gzip file, stamped with a modification time of the publisher's
+/// own: other bytes, the same content.
+pub(crate) fn gzip_by(publisher: &str, mut gzip: Vec<u8>) -> Bytes {
+    gzip[4] = publisher.len() as u8;
+    gzip.into()
+}
+
+/// How the second publish of a coordinate must end.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecondPublish {
+    /// Refused with 409.
+    Refused,
+    /// Accepted, and what the coordinate holds afterwards.
+    Replaces,
+}
+
+/// Two servers on one database and one storage directory, each with a pool of
+/// its own, whose sessions carry the server's name.
+struct RacingServers {
+    /// The test's own connections, neither server's.
+    pool: PgPool,
+    names: [String; 2],
+    routers: [Router; 2],
+    user_id: Uuid,
+    repo_id: Uuid,
+    repo_key: String,
+    storage_dir: PathBuf,
+}
+
+type Publishing = tokio::task::JoinHandle<(StatusCode, Bytes)>;
+
+impl RacingServers {
+    async fn start(format: &str, router: fn() -> Router<SharedState>) -> Option<Self> {
+        let pool = try_pool().await?;
+        let options: sqlx::postgres::PgConnectOptions = crate::testing::require_db_url()?
+            .parse()
+            .expect("parse DATABASE_URL");
+        let (user_id, username) = create_user(&pool).await;
+        let (repo_id, repo_key, storage_dir) = create_repo(&pool, "local", format).await;
+        let tag = &repo_id.simple().to_string()[..12];
+        let names = ["first", "second"].map(|which| format!("ak-race-{tag}-{which}"));
+        let routers = names.each_ref().map(|name| {
+            let pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(3)
+                .connect_lazy_with(options.clone().application_name(name));
+            let state = build_state(pool, storage_dir.to_str().unwrap());
+            router_with_auth(router(), state, admin_auth(user_id, &username))
+        });
+        Some(Self {
+            pool,
+            names,
+            routers,
+            user_id,
+            repo_id,
+            repo_key,
+            storage_dir,
+        })
+    }
+
+    fn publish(&self, server: usize, request: Request<Body>) -> Publishing {
+        tokio::spawn(send(self.routers[server].clone(), request))
+    }
+
+    /// Make the insert of the row that records `body` run `sql` first or, with
+    /// `"AFTER"`, last. Remove it with [`drop_test_trigger`].
+    async fn on_insert_of(&self, body: &Bytes, timing: &str, sql: &str) -> String {
+        let suffix = self.repo_id.simple().to_string();
+        let sha = super::proxy_helpers::sha256_hex(body);
+        install_artifact_row_fault(&self.pool, &suffix, &sha, timing, sql).await
+    }
+
+    /// Wait until a session of `server` waits for a lock (with `advisory`, for
+    /// an advisory one) or its publish has finished: `Ok(true)` when it waits.
+    async fn waits_or_finishes(
+        &self,
+        server: usize,
+        publishing: &Publishing,
+        advisory: bool,
+    ) -> Result<bool, String> {
+        let deadline = std::time::Instant::now() + RACE_STEP_BOUND;
+        while std::time::Instant::now() < deadline {
+            if publishing.is_finished() {
+                return Ok(false);
+            }
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE application_name = $1 AND wait_event_type = 'Lock' \
+                   AND (wait_event = 'advisory' OR NOT $2))",
+            )
+            .bind(&self.names[server])
+            .bind(advisory)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| format!("could not look for a waiting session: {e}"))?;
+            if waits {
+                return Ok(true);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Err(format!(
+            "{} neither waited for a lock nor finished within {RACE_STEP_BOUND:?}",
+            self.names[server]
+        ))
+    }
+
+    async fn finish(
+        &self,
+        server: usize,
+        publishing: Publishing,
+    ) -> Result<(StatusCode, Bytes), String> {
+        match tokio::time::timeout(RACE_STEP_BOUND, publishing).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(e)) => Err(format!("{} failed: {e}", self.names[server])),
+            Err(_) => Err(format!(
+                "{} did not finish within {RACE_STEP_BOUND:?}",
+                self.names[server]
+            )),
+        }
+    }
+
+    /// The SHA-256 of the bytes stored at `storage_key`, or why there are none.
+    async fn stored_sha(&self, storage_key: &str) -> String {
+        let storage = crate::storage::filesystem::FilesystemStorage::new(&self.storage_dir);
+        match crate::storage::StorageBackend::get(&storage, storage_key).await {
+            Ok(bytes) => super::proxy_helpers::sha256_hex(&bytes),
+            Err(e) => format!("no object ({e})"),
+        }
+    }
+
+    /// Path, recorded SHA-256 and stored SHA-256 of every row, trashed ones
+    /// only with `trashed`.
+    async fn rows(&self, trashed: bool) -> Vec<(String, String, String)> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT path, checksum_sha256, storage_key FROM artifacts \
+             WHERE repository_id = $1 AND (is_deleted = false OR $2) ORDER BY path",
+        )
+        .bind(self.repo_id)
+        .bind(trashed)
+        .fetch_all(&self.pool)
+        .await
+        .expect("read the rows of a race");
+        let mut found = Vec::new();
+        for (path, recorded, storage_key) in rows {
+            let stored = self.stored_sha(&storage_key).await;
+            found.push((path, recorded, stored));
+        }
+        found
+    }
+
+    /// End both servers' sessions, stuck ones too, and remove every trace.
+    async fn stop(self) {
+        let _ = sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE application_name = ANY($1)",
+        )
+        .bind(&self.names[..])
+        .execute(&self.pool)
+        .await;
+        cleanup(&self.pool, self.repo_id, self.user_id).await;
+        let _ = std::fs::remove_dir_all(&self.storage_dir);
+    }
+}
+
+/// Race two publishes of one coordinate through a format's real router: the
+/// first is accepted, the second is refused with 409, and every live row names
+/// the bytes stored for it (#6972).
+///
+/// `publish(repo_key, publisher)` builds the request of the publisher `"first"`
+/// or `"second"`; the two must carry different bytes.
+pub(crate) async fn assert_publish_race(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    publish_race(format, router, SecondPublish::Refused, publish).await;
+}
+
+/// [`assert_publish_race`] for a format in which a second publish replaces the
+/// first: both are accepted, and the second one's row and bytes stay.
+pub(crate) async fn assert_republish_race(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    publish_race(format, router, SecondPublish::Replaces, publish).await;
+}
+
+/// The first publish stops right after its first row insert, with its
+/// transaction open. The second runs on a server of its own, and once it waits
+/// for a lock, or has finished, the first goes on and commits.
+async fn publish_race(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    second_ends: SecondPublish,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    let _one_race = serial_lock_session(PUBLISH_RACE_TEST_LOCK_KEY).await;
+    let Some(servers) = RacingServers::start(format, router).await else {
+        return;
+    };
+    let (first, first_bodies) = publish(&servers.repo_key, "first");
+    let (second, second_bodies) = publish(&servers.repo_key, "second");
+
+    // The trigger that stops the first publish waits for a lock this session
+    // holds. Ending the session lets it go on.
+    let gate_key = servers.repo_id.as_u64_pair().1 as i64;
+    let mut gate = serial_lock_session(gate_key).await;
+    let stop_here = format!("PERFORM pg_advisory_xact_lock({gate_key});");
+    let trigger = servers
+        .on_insert_of(&first_bodies[0], "AFTER", &stop_here)
+        .await;
+    let raced = async {
+        let first = servers.publish(0, first);
+        if !servers.waits_or_finishes(0, &first, true).await? {
+            let (status, body) = servers.finish(0, first).await?;
+            let body = String::from_utf8_lossy(&body).into_owned();
+            return Err(format!(
+                "the first publish answered {status} ({body}) without a row insert to stop at"
+            ));
+        }
+        let second = servers.publish(1, second);
+        servers.waits_or_finishes(1, &second, false).await?;
+        drop(gate.take());
+        Ok([
+            servers.finish(0, first).await?,
+            servers.finish(1, second).await?,
+        ])
+    }
+    .await;
+    // Everything the test put into the database goes before the first panic.
+    drop(gate.take());
+    drop_test_trigger(&servers.pool, "artifacts", &trigger, &trigger).await;
+    let live = servers.rows(false).await;
+    servers.stop().await;
+
+    let answers = raced.unwrap_or_else(|stuck| panic!("{format}: {stuck}"));
+    let answered = answers
+        .each_ref()
+        .map(|(status, body)| format!("{status} {}", String::from_utf8_lossy(body)));
+    let shas = [first_bodies, second_bodies].map(|bodies| {
+        let mut shas: Vec<String> = bodies
+            .iter()
+            .map(super::proxy_helpers::sha256_hex)
+            .collect();
+        shas.sort();
+        shas
+    });
+    let whose = |sha: &String| match shas.each_ref().map(|shas| shas.contains(sha)) {
+        [true, _] => "the first publish's bytes".to_string(),
+        [_, true] => "the second publish's bytes".to_string(),
+        _ => sha.clone(),
+    };
+    for (path, recorded, stored) in &live {
+        assert_eq!(
+            recorded,
+            stored,
+            "{format}: the stored bytes do not match the row. The row of {path} names {}, \
+             storage holds {}. The publishes answered {answered:?}",
+            whose(recorded),
+            whose(stored),
+        );
+    }
+    let mut live: Vec<String> = live.into_iter().map(|(_, recorded, _)| recorded).collect();
+    live.sort();
+    let [first_shas, second_shas] = shas;
+    let (expected, second_is_right) = match second_ends {
+        SecondPublish::Refused => (first_shas, answers[1].0 == StatusCode::CONFLICT),
+        SecondPublish::Replaces => (second_shas, answers[1].0.is_success()),
+    };
+    assert_eq!(
+        live, expected,
+        "{format}: unexpected live rows. The publishes answered {answered:?}"
+    );
+    assert!(
+        answers[0].0.is_success() && second_is_right,
+        "{format}: unexpected answers {answered:?}"
+    );
+}
+
+/// Trash a published artifact while another publish of its coordinate waits
+/// for the publish lock, and check that the trashed row keeps its object
+/// (#6972): a restore serves it.
+pub(crate) async fn assert_trash_during_publish_keeps_object(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    namespace: &'static str,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    trash_during_publish(format, router, namespace, SecondPublish::Refused, publish).await;
+}
+
+/// [`assert_trash_during_publish_keeps_object`] for a format in which other
+/// bytes may take the place of a trashed row: they take it as a whole.
+pub(crate) async fn assert_trash_during_publish_gives_way(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    namespace: &'static str,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    trash_during_publish(format, router, namespace, SecondPublish::Replaces, publish).await;
+}
+
+/// The second publish must see no row before it waits, so the first one's row
+/// is moved aside until then. `namespace` is the lock namespace of the format.
+async fn trash_during_publish(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    namespace: &'static str,
+    second_ends: SecondPublish,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    let _one_race = serial_lock_session(PUBLISH_RACE_TEST_LOCK_KEY).await;
+    let Some(servers) = RacingServers::start(format, router).await else {
+        return;
+    };
+    let (first, first_bodies) = publish(&servers.repo_key, "first");
+    let (second, second_bodies) = publish(&servers.repo_key, "second");
+    let recorded = super::proxy_helpers::sha256_hex(&first_bodies[0]);
+    let text = |e: sqlx::Error| e.to_string();
+    let raced = async {
+        let answer = servers.finish(0, servers.publish(0, first)).await?;
+        let row: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, storage_key FROM artifacts \
+             WHERE repository_id = $1 AND checksum_sha256 = $2 AND is_deleted = false",
+        )
+        .bind(servers.repo_id)
+        .bind(&recorded)
+        .fetch_optional(&servers.pool)
+        .await
+        .map_err(text)?;
+        let (id, storage_key) =
+            row.ok_or_else(|| format!("the first publish left no row: {answer:?}"))?;
+
+        let mut lock = servers.pool.begin().await.map_err(text)?;
+        super::publish_lock::lock_publish_key(
+            &mut lock,
+            namespace,
+            servers.repo_id,
+            "filesystem",
+            &storage_key,
+        )
+        .await
+        .map_err(text)?;
+        let update = |sql: &'static str| sqlx::query(sql).bind(id).execute(&servers.pool);
+        update("UPDATE artifacts SET path = path || '~', name = name || '~' WHERE id = $1")
+            .await
+            .map_err(text)?;
+        let second = servers.publish(1, second);
+        let waited = servers.waits_or_finishes(1, &second, true).await?;
+        update(
+            "UPDATE artifacts SET path = RTRIM(path, '~'), name = RTRIM(name, '~'), \
+             is_deleted = true WHERE id = $1",
+        )
+        .await
+        .map_err(text)?;
+        lock.rollback().await.map_err(text)?;
+        let answer = servers.finish(1, second).await?;
+        if !waited {
+            return Err(format!("the second publish waited for no lock: {answer:?}"));
+        }
+        Ok(answer)
+    }
+    .await;
+    let rows = servers.rows(true).await;
+    servers.stop().await;
+
+    let (status, body) = raced.unwrap_or_else(|stuck| panic!("{format}: {stuck}"));
+    let answered = format!("{status} {}", String::from_utf8_lossy(&body));
+    let [(_, names, stored)] = &rows[..] else {
+        panic!("{format}: want one row, got {rows:?}; answered {answered}");
+    };
+    assert_eq!(
+        names, stored,
+        "{format}: the row names bytes that are not stored; the second publish answered {answered}"
+    );
+    let (want, as_expected) = match second_ends {
+        SecondPublish::Refused => (recorded, status == StatusCode::CONFLICT),
+        SecondPublish::Replaces => {
+            let second = super::proxy_helpers::sha256_hex(&second_bodies[0]);
+            (second, status.is_success())
+        }
+    };
+    assert_eq!(names, &want, "{format}: {answered}");
+    assert!(as_expected, "{format}: {answered}");
+}
+
+/// The answers of [`crate::error::AppError::Storage`], for
+/// [`assert_refused_write_answers`].
+pub(crate) const APP_STORAGE_ERRORS: [(StatusCode, bool, &str); 3] = [
+    (StatusCode::INSUFFICIENT_STORAGE, false, "STORAGE_FULL"),
+    (StatusCode::SERVICE_UNAVAILABLE, true, "STORAGE_UNAVAILABLE"),
+    (StatusCode::INTERNAL_SERVER_ERROR, false, "STORAGE_ERROR"),
+];
+
+/// Publish through a format's real router into a store that refuses the write
+/// to the final key: it is full, it is down, or no class covers the reason.
+/// `want` is what the format answered before its publishes went through
+/// `LockedPublish` (#6972): the status, whether it has a `Retry-After`, and
+/// the body as [`error_code_or_text`] gives it.
+pub(crate) async fn assert_refused_write_answers(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+    want: [(StatusCode, bool, &str); 3],
+) {
+    let Some(fx) = Fixture::setup("local", format).await else {
+        return;
+    };
+    let mut answers = Vec::new();
+    for message in [
+        minio_quota_exceeded_error(),
+        minio_unreachable_error(),
+        "S3 request failed: access denied".to_string(),
+    ] {
+        let store = FailingStorage::new(message).staging_uploads();
+        let state = route_repo_to_storage(&fx.pool, &fx.state, fx.repo_id, store).await;
+        let app = router_with_auth(router(), state, make_auth(fx.user_id, &fx.username));
+        let (request, _) = publish(&fx.repo_key, "first");
+        let (status, body, headers) = send_with_headers(app, request).await;
+        let retry_after = headers.contains_key(axum::http::header::RETRY_AFTER);
+        answers.push((status, retry_after, error_code_or_text(&body)));
+    }
+    fx.teardown().await;
+    let want = want.map(|(status, retry_after, said)| (status, retry_after, said.to_string()));
+    assert_eq!(answers, want, "{format}");
+}
+
+/// The `code` of a JSON error body, or the whole of any other.
+pub(crate) fn error_code_or_text(body: &[u8]) -> String {
+    let json: Option<serde_json::Value> = serde_json::from_slice(body).ok();
+    let code = json.and_then(|json| json["code"].as_str().map(str::to_string));
+    code.unwrap_or_else(|| String::from_utf8_lossy(body).into_owned())
+}
+
+/// Publish as each of `publishers` in turn, the last one while the database
+/// refuses its last artifact row. Returns what is left: every row, trashed
+/// ones too, as [`RacingServers::rows`] has them, and every stored file.
+async fn refuse_last_publish(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publishers: &[&str],
+    publish: &impl Fn(&str, &str) -> RacingPublish,
+) -> Option<(Vec<(String, String, String)>, Vec<PathBuf>)> {
+    let _one_race = serial_lock_session(PUBLISH_RACE_TEST_LOCK_KEY).await;
+    let servers = RacingServers::start(format, router).await?;
+    let (last, earlier) = publishers.split_last().expect("a publisher");
+    let mut answers = Vec::new();
+    for publisher in earlier {
+        let (request, _) = publish(&servers.repo_key, publisher);
+        answers.push(servers.finish(0, servers.publish(0, request)).await);
+    }
+    let (request, bodies) = publish(&servers.repo_key, last);
+    let refuse = "RAISE EXCEPTION 'injected artifacts insert fault';";
+    let trigger = servers
+        .on_insert_of(bodies.last().expect("a body"), "BEFORE", refuse)
+        .await;
+    answers.push(servers.finish(0, servers.publish(0, request)).await);
+    drop_test_trigger(&servers.pool, "artifacts", &trigger, &trigger).await;
+    let left = (servers.rows(true).await, files_below(&servers.storage_dir));
+    servers.stop().await;
+
+    let refused = answers.pop().expect("the last answer");
+    assert!(
+        matches!(&refused, Ok((status, _)) if status.is_server_error()),
+        "{format}: the last publish answered {refused:?}"
+    );
+    for answer in answers {
+        assert!(
+            matches!(&answer, Ok((status, _)) if status.is_success()),
+            "{format}: an earlier publish answered {answer:?}"
+        );
+    }
+    Some(left)
+}
+
+/// A publish through a format's real router that the database refuses leaves
+/// nothing behind: no row, and no object, also none that no row would have
+/// named (#6972).
+pub(crate) async fn assert_failed_publish_leaves_nothing(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    let Some((rows, files)) = refuse_last_publish(format, router, &["first"], &publish).await
+    else {
+        return;
+    };
+    assert!(
+        rows.is_empty() && files.is_empty(),
+        "{format}: a failed publish left rows {rows:?} and files {files:?}"
+    );
+}
+
+/// For a format in which a second publish replaces the first: a second one
+/// that the database refuses leaves the first row with its bytes, or neither
+/// (#6972).
+pub(crate) async fn assert_failed_republish_leaves_no_row_without_bytes(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    // The first publisher's bytes again leave the object as it was, so its row
+    // comes back. Other bytes overwrite it, so the row must not.
+    for (last, left) in [("first", 1), ("second", 0)] {
+        let publishers = ["first", last];
+        let Some((rows, files)) = refuse_last_publish(format, router, &publishers, &publish).await
+        else {
+            return;
+        };
+        let intact = rows.iter().all(|(_, recorded, stored)| recorded == stored);
+        assert!(
+            intact && (rows.len(), files.len()) == (left, left),
+            "{format}: a failed republish of the {last} publisher's bytes left rows {rows:?} \
+             and files {files:?}"
+        );
+    }
+}
+
+fn files_below(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(files_below(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// Two hosted repositories of one format on one cloud backend, the second of
+/// which takes promotions from the first (#6972).
+pub(crate) struct PromotionPair {
+    pub(crate) pool: PgPool,
+    pub(crate) source_id: Uuid,
+    pub(crate) source_key: String,
+    target_id: Uuid,
+    dirs: [PathBuf; 2],
+    user_id: Uuid,
+    app: Router,
+    mem: Arc<MemStorage>,
+}
+
+impl PromotionPair {
+    pub(crate) async fn start(format: &str, router: fn() -> Router<SharedState>) -> Option<Self> {
+        let pool = try_pool().await?;
+        let (user_id, username) = create_user(&pool).await;
+        let (source_id, source_key, source_dir) = create_cloud_repo(&pool, format, user_id).await;
+        let (target_id, _, target_dir) = create_cloud_repo(&pool, format, user_id).await;
+        let (state, mem) = build_state_with_cloud(pool.clone(), "s3");
+        Some(Self {
+            pool,
+            source_id,
+            source_key,
+            target_id,
+            dirs: [source_dir, target_dir],
+            user_id,
+            app: router_with_auth(router(), state, make_auth(user_id, &username)),
+            mem,
+        })
+    }
+
+    pub(crate) async fn send(&self, request: Request<Body>) -> (StatusCode, Bytes) {
+        send(self.app.clone(), request).await
+    }
+
+    /// Copy the source's row into the target as a promotion on a shared
+    /// backend does: the copy names the source's own object.
+    pub(crate) async fn promote(&self) {
+        let copied = sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key) \
+             SELECT $2, path, name, version, size_bytes, checksum_sha256, content_type, \
+             storage_key FROM artifacts WHERE repository_id = $1",
+        )
+        .bind(self.source_id)
+        .bind(self.target_id)
+        .execute(&self.pool)
+        .await
+        .expect("copy the row");
+        assert_eq!(copied.rows_affected(), 1, "the source holds one artifact");
+    }
+
+    /// Trash the source's artifact and, with `copy`, the promoted one.
+    pub(crate) async fn trash(&self, copy: bool) {
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = true \
+             WHERE repository_id = $1 OR ($3 AND repository_id = $2)",
+        )
+        .bind(self.source_id)
+        .bind(self.target_id)
+        .bind(copy)
+        .execute(&self.pool)
+        .await
+        .expect("trash the rows");
+    }
+
+    /// The SHA-256 each live row of the source records, with the object at its
+    /// key.
+    pub(crate) async fn live(&self) -> Vec<(String, Option<Bytes>)> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT checksum_sha256, storage_key FROM artifacts \
+             WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(self.source_id)
+        .fetch_all(&self.pool)
+        .await
+        .expect("read the source's rows");
+        let objects = self.mem.objects.lock().unwrap();
+        rows.into_iter()
+            .map(|(recorded, key)| (recorded, objects.get(&key).cloned()))
+            .collect()
+    }
+
+    pub(crate) async fn stop(self) {
+        cleanup_member_repo(&self.pool, self.target_id, &self.dirs[1]).await;
+        cleanup(&self.pool, self.source_id, self.user_id).await;
+        let _ = std::fs::remove_dir_all(&self.dirs[0]);
+    }
+}
+
+/// Publish a file, promote it on shared cloud storage, delete it and publish
+/// it again: the promoted copy names the object too, but the key is still the
+/// source's own (#6972).
+pub(crate) async fn assert_republish_after_promotion(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    publish: impl Fn(&str, &str) -> RacingPublish,
+) {
+    let Some(pair) = PromotionPair::start(format, router).await else {
+        return;
+    };
+    let (request, bodies) = publish(&pair.source_key, "first");
+    let (parts, body) = request.into_parts();
+    let body = to_bytes(body, usize::MAX).await.expect("request body");
+    let request = || Request::from_parts(parts.clone(), Body::from(body.clone()));
+    let (first, _) = pair.send(request()).await;
+    pair.promote().await;
+    pair.trash(false).await;
+    let (again, answer) = pair.send(request()).await;
+    let live = pair.live().await;
+    pair.stop().await;
+
+    let answer = String::from_utf8_lossy(&answer);
+    assert!(first.is_success(), "{format}: the first publish: {first}");
+    assert_eq!(again, first, "{format}: published again: {answer}");
+    let sha = super::proxy_helpers::sha256_hex(&bodies[0]);
+    assert_eq!(live, [(sha, Some(bodies[0].clone()))], "{format}");
 }
