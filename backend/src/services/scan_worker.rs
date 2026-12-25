@@ -793,9 +793,9 @@ async fn rescan_tick(state: &SharedState) {
 /// `Superseded` is a finished job: a verdict is stored, and a retry would
 /// replace it.
 fn classify_inconclusive(
-    reason: crate::api::handlers::proxy_helpers::ProxyScanInconclusive,
+    reason: crate::services::scan_types::ProxyScanInconclusive,
 ) -> Result<(), JobFailure> {
-    use crate::api::handlers::proxy_helpers::ProxyScanInconclusive;
+    use crate::services::scan_types::ProxyScanInconclusive;
     Err(match reason {
         ProxyScanInconclusive::Superseded => return Ok(()),
         ProxyScanInconclusive::NoScanner => {

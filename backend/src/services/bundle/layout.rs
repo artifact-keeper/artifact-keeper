@@ -23,7 +23,7 @@
 //! [`MigrationService::sanitize_path`]) before the layout match.
 
 use super::BundleError;
-use crate::api::handlers::repositories::validate_repository_key;
+use crate::util::validation::validate_repository_key;
 use crate::services::migration_service::MigrationService;
 
 /// Name of the manifest entry. It must be the first entry of the tar stream.

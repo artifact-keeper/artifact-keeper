@@ -1907,7 +1907,7 @@ async fn write_proxy_scan_blocked(
     .bind(event.repository_id)
     .bind(principal.username.as_deref())
     .bind(&event.checksum_sha256)
-    .bind(crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
+    .bind(crate::services::scan_types::PROXY_SCAN_TYPE)
     .fetch_optional(db)
     .await
     .unwrap_or_else(|e| {

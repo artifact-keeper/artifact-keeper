@@ -1229,6 +1229,50 @@ pub struct DashboardSummary {
     pub repos_unrated: i64,
 }
 
+/// One vulnerability as the dashboards count it: a distinct (artifact,
+/// advisory) pair at its highest reported severity.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct CveFindingRow {
+    pub artifact_id: Uuid,
+    pub artifact_path: String,
+    pub repository_id: Uuid,
+    /// The CVE id, upper-cased, or the finding title when the scanner
+    /// reported no CVE id (GHSA/OSV-only advisories, OpenSCAP rules).
+    pub cve_id: String,
+    pub severity: String,
+    /// True only when a live decision covers every finding row behind this
+    /// vulnerability (#5153), matching the tiles' `BOOL_AND`.
+    pub is_acknowledged: bool,
+    pub title: Option<String>,
+    pub affected_component: Option<String>,
+    pub affected_version: Option<String>,
+    pub fixed_version: Option<String>,
+    pub source_url: Option<String>,
+    pub repository_key: String,
+    /// Username of whoever acknowledged it most recently.
+    pub acknowledged_by: Option<String>,
+    pub acknowledged_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub acknowledged_reason: Option<String>,
+    /// When the earliest decision behind it lapses and it reopens (#5153).
+    /// `None`: until revoked, or not acknowledged.
+    pub acknowledgement_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Earliest detection across every scan, so it does not reset on rescan.
+    pub first_detected_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// One affected artifact, for `group_by=artifact`.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AffectedArtifactRow {
+    pub artifact_id: Uuid,
+    pub artifact_path: String,
+    pub repository_id: Uuid,
+    pub critical: i64,
+    pub high: i64,
+    pub medium: i64,
+    pub low: i64,
+    pub total: i64,
+}
+
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {

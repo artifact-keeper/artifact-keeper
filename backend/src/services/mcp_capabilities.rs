@@ -1441,13 +1441,13 @@ pub async fn record_drift_if_any(
     let (current, previous) = (&ins.snapshot, ins.previous.as_ref().expect("drifted"));
     let d = diff(Some(&previous.set()), &current.set());
     let finding = drift_finding(current, previous, &d);
-    let counts = crate::api::handlers::security::tally_severities(std::slice::from_ref(&finding));
+    let counts = crate::services::scan_types::tally_severities(std::slice::from_ref(&finding));
     let svc = crate::services::scan_result_service::ScanResultService::new(db.clone());
     let scan = svc
         .create_completed_scan_with_findings(
             current.artifact_id,
             current.repository_id,
-            crate::api::handlers::security::EXTERNAL_SCAN_TYPE,
+            crate::services::scan_types::EXTERNAL_SCAN_TYPE,
             counts,
             Some(DRIFT_SCANNER),
             std::slice::from_ref(&finding),

@@ -8012,7 +8012,7 @@ impl ProxyService {
             return Ok(None);
         }
         crate::services::proxy_scan_service::ProxyScanService::new(self.db.clone())
-            .lookup_verdict_memoized(digest, crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
+            .lookup_verdict_memoized(digest, crate::services::scan_types::PROXY_SCAN_TYPE)
             .await
     }
 
