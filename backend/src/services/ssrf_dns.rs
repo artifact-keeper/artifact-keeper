@@ -280,12 +280,12 @@ impl ResolverMode {
 /// True when a resolved IP must be dropped for the given [`ResolverMode`].
 fn is_blocked_for(mode: ResolverMode, ip: std::net::IpAddr) -> bool {
     match mode {
-        ResolverMode::Upstream => crate::api::validation::is_blocked_resolved_ip(ip),
+        ResolverMode::Upstream => crate::util::validation::is_blocked_resolved_ip(ip),
         ResolverMode::TrustedInternal => {
-            crate::api::validation::is_blocked_resolved_ip_internal(ip)
+            crate::util::validation::is_blocked_resolved_ip_internal(ip)
         }
-        ResolverMode::Webhook => crate::api::validation::is_blocked_resolved_ip_webhook(ip),
-        ResolverMode::SsoDiscovery => crate::api::validation::is_blocked_resolved_ip_sso(ip),
+        ResolverMode::Webhook => crate::util::validation::is_blocked_resolved_ip_webhook(ip),
+        ResolverMode::SsoDiscovery => crate::util::validation::is_blocked_resolved_ip_sso(ip),
     }
 }
 

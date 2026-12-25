@@ -130,7 +130,7 @@ async fn fetch_capped(req: reqwest::RequestBuilder) -> Result<Vec<u8>, String> {
 /// Look `expected` up in TXT records of `_ak-mcp-challenge.<domain>` through
 /// the DNS-over-HTTPS JSON endpoint `doh_url`.
 pub async fn check_dns_via(doh_url: &str, domain: &str, token: &str) -> Result<(), String> {
-    crate::api::validation::validate_outbound_url(doh_url, "DNS-over-HTTPS resolver")
+    crate::util::validation::validate_outbound_url(doh_url, "DNS-over-HTTPS resolver")
         .map_err(|e| e.to_string())?;
     let name = format!("{DNS_LABEL}.{domain}");
     let body = fetch_capped(
@@ -153,7 +153,7 @@ pub async fn check_dns_via(doh_url: &str, domain: &str, token: &str) -> Result<(
 
 /// Fetch `url` (the well-known file) and look for the challenge line.
 pub async fn check_http_via(url: &str, token: &str) -> Result<(), String> {
-    crate::api::validation::validate_outbound_url(url, "Namespace proof URL")
+    crate::util::validation::validate_outbound_url(url, "Namespace proof URL")
         .map_err(|e| e.to_string())?;
     let body = fetch_capped(client()?.get(url)).await?;
     if http_body_matches(&body, &expected_value(token)) {

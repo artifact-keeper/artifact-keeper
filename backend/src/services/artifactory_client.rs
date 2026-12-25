@@ -422,7 +422,7 @@ fn ping_candidate_urls(base_url: &str) -> Vec<String> {
 }
 
 fn download_uri_is_safe_to_follow(download_uri: &str) -> bool {
-    crate::api::validation::validate_outbound_url(download_uri, "Artifactory downloadUri").is_ok()
+    crate::util::validation::validate_outbound_url(download_uri, "Artifactory downloadUri").is_ok()
 }
 
 impl ArtifactoryClient {

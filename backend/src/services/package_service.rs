@@ -1143,7 +1143,7 @@ impl PackageService {
 
         // `idx_artifacts_repo_path_pattern` (migration 110) serves the
         // left-anchored LIKE; the `strpos` arm keeps only direct children.
-        let pattern = format!("{}%", crate::api::handlers::escape_like_literal(directory));
+        let pattern = format!("{}%", crate::util::sql_like::escape_like_literal(directory));
         sqlx::query(
             r#"
             WITH total AS (

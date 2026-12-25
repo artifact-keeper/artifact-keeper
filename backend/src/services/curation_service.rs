@@ -865,7 +865,7 @@ impl CurationService {
         let name_like = q
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .map(|s| format!("%{}%", crate::api::handlers::escape_like_literal(s)));
+            .map(|s| format!("%{}%", crate::util::sql_like::escape_like_literal(s)));
         let arch = arch.map(|s| s.trim()).filter(|s| !s.is_empty());
         let status = status.map(|s| s.trim()).filter(|s| !s.is_empty());
 

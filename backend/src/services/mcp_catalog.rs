@@ -118,7 +118,7 @@ pub fn parse_query(q: &CatalogQuery) -> Result<CatalogFilter> {
         None => None,
     };
     Ok(CatalogFilter {
-        like: search.map(|s| format!("%{}%", crate::api::handlers::escape_like_literal(s))),
+        like: search.map(|s| format!("%{}%", crate::util::sql_like::escape_like_literal(s))),
         status,
         namespace: q
             .namespace

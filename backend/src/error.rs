@@ -391,7 +391,7 @@ impl AppError {
     /// connection are capacity or query problems that an immediate retry
     /// only makes worse, and a closed pool means this process is stopping.
     pub(crate) fn is_transient_connection_error(&self) -> bool {
-        use crate::api::middleware::db_read_retry::{
+        use crate::util::db_connection::{
             is_transient_connection_message, is_transient_sqlstate,
         };
         match self {

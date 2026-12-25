@@ -1235,7 +1235,7 @@ impl ScanResultService {
         // the whole sweep out of the audit log with a single
         // `get_by_correlation` query. The janitor runs outside any request
         // scope, so the ID is generated here rather than inherited.
-        let sweep_correlation = crate::api::middleware::tracing::CorrelationId::generate();
+        let sweep_correlation = crate::util::request_context::CorrelationId::generate();
         let mut event_ids: Vec<Uuid> = Vec::with_capacity(reaped.len());
         let mut user_ids: Vec<Option<Uuid>> = Vec::with_capacity(reaped.len());
         let mut actions: Vec<String> = Vec::with_capacity(reaped.len());

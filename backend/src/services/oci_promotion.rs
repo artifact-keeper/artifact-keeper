@@ -22,7 +22,7 @@ use bytes::Bytes;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::handlers::oci_digest::compute_sha256;
+use crate::util::oci_digest::compute_sha256;
 use crate::api::handlers::oci_v2::{
     classify_manifest, extract_blob_refs, extract_child_digests, manifest_storage_key,
     manifest_total_size, persist_tag_and_refs_in_tx, resolve_manifest_content_type,

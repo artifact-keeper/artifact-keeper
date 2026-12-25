@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::handlers::escape_like_literal;
+use crate::util::sql_like::escape_like_literal;
 use crate::api::middleware::download_telemetry::DownloadContext;
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata, ArtifactVersion};
@@ -3304,7 +3304,7 @@ impl ArtifactService {
 
         let patterns: Vec<String> = path_prefixes
             .iter()
-            .map(|p| crate::api::handlers::like_any_overmatch_accepted(format!("{}%", p)))
+            .map(|p| crate::util::sql_like::like_any_overmatch_accepted(format!("{}%", p)))
             .collect();
 
         let artifacts: Vec<Artifact> = sqlx::query_as(

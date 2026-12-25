@@ -376,7 +376,7 @@ async fn catalog_entry(
     // PyPI matches the files of the normalised project whose name carries
     // the version (filtered exactly below), so the row cap cannot cut the
     // right file off.
-    use crate::api::handlers::escape_like_literal;
+    use crate::util::sql_like::escape_like_literal;
     let pattern = match key {
         CacheKey::Exact(p) => escape_like_literal(p),
         CacheKey::PypiFiles { prefix } => format!(

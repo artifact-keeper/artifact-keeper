@@ -40,7 +40,7 @@ use std::sync::Arc;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::api::handlers::oci_digest::compute_sha256;
+use crate::util::oci_digest::compute_sha256;
 use crate::api::handlers::oci_v2::{
     classify_manifest, extract_manifest_subject, manifest_storage_key, stored_media_type_for,
 };

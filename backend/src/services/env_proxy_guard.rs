@@ -42,7 +42,7 @@ use std::time::Duration;
 
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 
-use crate::api::validation::{self, BlockReason, HostVerdict, OutboundUrlContext, UnresolvedCause};
+use crate::util::validation::{self, BlockReason, HostVerdict, OutboundUrlContext, UnresolvedCause};
 use crate::services::ssrf_dns::first_set_env;
 
 /// Longest a proxied destination's lookup may take before it is refused.

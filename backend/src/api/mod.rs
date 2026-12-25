@@ -8,7 +8,8 @@ pub mod middleware;
 pub mod openapi;
 pub mod routes;
 pub mod serve;
-pub mod validation;
+// Lives below the web layer (#6741); every existing path keeps working.
+pub use crate::util::validation;
 
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]

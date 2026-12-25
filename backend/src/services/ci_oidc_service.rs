@@ -44,7 +44,7 @@ use tokio::sync::RwLock;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::api::handlers::escape_like_literal;
+use crate::util::sql_like::escape_like_literal;
 use crate::error::{AppError, Result};
 use crate::models::user::AuthProvider;
 use crate::services::auth_service::{
@@ -2136,7 +2136,7 @@ impl CiOidcService {
                 "CI OIDC issuer URL must use HTTPS".into(),
             ));
         }
-        crate::api::validation::validate_outbound_sso_url(issuer_url, "CI OIDC issuer URL")?;
+        crate::util::validation::validate_outbound_sso_url(issuer_url, "CI OIDC issuer URL")?;
 
         let url = format!(
             "{}/.well-known/openid-configuration",
@@ -2176,7 +2176,7 @@ impl CiOidcService {
         // configuration, so it gets the same check the issuer URL does (and
         // the SSO login path applies to the same field) before it is fetched.
         // The SSO client's connect-time check never sees an IP-literal host.
-        crate::api::validation::validate_outbound_sso_url(jwks_uri, "CI OIDC JWKS URI")?;
+        crate::util::validation::validate_outbound_sso_url(jwks_uri, "CI OIDC JWKS URI")?;
         let response = self
             .http
             .get(jwks_uri)

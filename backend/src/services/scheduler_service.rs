@@ -3790,7 +3790,7 @@ async fn curation_client_for(
     // Off the async worker: the validation may resolve the host.
     let url = upstream_url.to_string();
     let validation = tokio::task::spawn_blocking(move || {
-        crate::api::validation::validate_outbound_url(&url, "Upstream URL")
+        crate::util::validation::validate_outbound_url(&url, "Upstream URL")
     })
     .await
     .map_err(|e| format!("upstream URL validation task failed: {e}"))?;
@@ -4149,7 +4149,7 @@ async fn verify_pypi_curation_row(
     // proxy hands the name to the proxy and never resolves it locally.
     let check_url = dist_url.clone();
     let allowed = tokio::task::spawn_blocking(move || {
-        crate::api::validation::validate_outbound_url(&check_url, "Distribution URL").is_ok()
+        crate::util::validation::validate_outbound_url(&check_url, "Distribution URL").is_ok()
     })
     .await
     .unwrap_or(false);
