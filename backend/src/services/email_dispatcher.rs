@@ -197,7 +197,7 @@ pub fn build_email_subject(event: &DomainEvent) -> String {
     )
 }
 
-fn proxy_scan_data_str(event: &DomainEvent, key: &str) -> Option<&str> {
+fn proxy_scan_data_str<'a>(event: &'a DomainEvent, key: &str) -> Option<&'a str> {
     event
         .data
         .as_ref()
@@ -207,7 +207,11 @@ fn proxy_scan_data_str(event: &DomainEvent, key: &str) -> Option<&str> {
 }
 
 fn proxy_scan_data_i64(event: &DomainEvent, key: &str) -> Option<i64> {
-    event.data.as_ref().and_then(|d| d.get(key)).and_then(|v| v.as_i64())
+    event
+        .data
+        .as_ref()
+        .and_then(|d| d.get(key))
+        .and_then(|v| v.as_i64())
 }
 
 /// Render the structured detail of a `proxy_scan.vulnerable` event as plain
@@ -237,7 +241,12 @@ fn proxy_scan_detail_text(event: &DomainEvent) -> String {
     if let Some(v) = proxy_scan_data_i64(event, "findings_count") {
         lines.push(format!("Findings: {v}"));
     }
-    if let Some(ids) = event.data.as_ref().and_then(|d| d.get("cve_ids")).and_then(|v| v.as_array()) {
+    if let Some(ids) = event
+        .data
+        .as_ref()
+        .and_then(|d| d.get("cve_ids"))
+        .and_then(|v| v.as_array())
+    {
         let ids: Vec<&str> = ids.iter().filter_map(|v| v.as_str()).collect();
         if !ids.is_empty() {
             lines.push(format!("CVEs: {}", ids.join(", ")));
@@ -280,7 +289,12 @@ fn push_proxy_scan_detail_html(out: &mut String, event: &DomainEvent) {
     if let Some(v) = proxy_scan_data_i64(event, "findings_count") {
         push("Findings", v.to_string());
     }
-    if let Some(ids) = event.data.as_ref().and_then(|d| d.get("cve_ids")).and_then(|v| v.as_array()) {
+    if let Some(ids) = event
+        .data
+        .as_ref()
+        .and_then(|d| d.get("cve_ids"))
+        .and_then(|v| v.as_array())
+    {
         let ids: Vec<&str> = ids.iter().filter_map(|v| v.as_str()).collect();
         if !ids.is_empty() {
             push("CVEs", ids.join(", "));
