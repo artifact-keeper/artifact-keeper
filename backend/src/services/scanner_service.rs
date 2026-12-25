@@ -10858,8 +10858,13 @@ impl ScannerService {
         );
 
         // One quarantine decision context for the whole scanner set, so the
-        // outcome does not depend on which scanner reports last.
-        let mut quarantine_set = ScanSetQuarantine::default();
+        // outcome does not depend on which scanner reports last. #7243: a
+        // DB-update rescan runs only database-backed scanners, so its set is
+        // partial and must never release a timed hold.
+        let mut quarantine_set = ScanSetQuarantine {
+            partial: rescan.is_some(),
+            ..Default::default()
+        };
         for scanner in &self.scanners {
             // #5947: a DB-update rescan runs only the database-backed scanners.
             if let Some(r) = rescan.as_ref() {
@@ -12904,7 +12909,11 @@ impl ScannerService {
             findings_count,
             policy_result.as_ref(),
             has_timed_hold,
+            !set.partial,
         );
+        if decision.keep_timed_hold {
+            return Ok(());
+        }
         if release_waits_for_set(&decision, finished) {
             set.release_deferred = true;
             return Ok(());
@@ -13023,6 +13032,9 @@ pub(crate) struct PostScanDecision {
     /// true when the quarantine-period branch must clear quarantine_until
     pub clear_until: bool,
     pub reason: Option<String>,
+    /// #7243: a partial scan set left a timed hold untouched; no status write
+    /// is issued at all.
+    pub keep_timed_hold: bool,
 }
 
 /// What one scanner set has established about an artifact so far.
@@ -13033,6 +13045,9 @@ pub(crate) struct ScanSetQuarantine {
     /// A scanner's report would have released a hold. The release is written
     /// when the set finishes, if it still applies then.
     pub release_deferred: bool,
+    /// #7243: the set is a subset of the registered scanners (a DB-update
+    /// rescan), so it may tighten a timed hold but must never release it.
+    pub partial: bool,
 }
 
 /// Whether `decision` releases a timed hold and so has to wait until every
@@ -13052,6 +13067,9 @@ pub(crate) fn post_scan_status_decision(
     // quarantine_until = NULL, so a rescan must not treat them as an
     // expiring hold to auto-release.
     has_timed_hold: bool,
+    // #7243: false for a partial scan set (a DB-update rescan), which has not
+    // run every scanner and so may tighten a timed hold but never release it.
+    may_release_timed_hold: bool,
 ) -> PostScanDecision {
     // A policy violation is the strongest outcome and outranks every other, so it
     // is resolved first — including ahead of a timed hold's auto-release. Otherwise
@@ -13067,6 +13085,29 @@ pub(crate) fn post_scan_status_decision(
                 status: "quarantined".to_string(),
                 clear_until: true,
                 reason: Some(p.violations.join("; ")),
+                keep_timed_hold: false,
+            };
+        }
+        if !may_release_timed_hold {
+            // #7243: findings from the scanners that did run still tighten the
+            // hold into a rejection; a clean partial result leaves both
+            // quarantine_status and quarantine_until untouched.
+            return if findings_count > 0 {
+                PostScanDecision {
+                    status: crate::models::security::QuarantineStatus::Rejected
+                        .as_str()
+                        .to_string(),
+                    clear_until: true,
+                    reason: None,
+                    keep_timed_hold: false,
+                }
+            } else {
+                PostScanDecision {
+                    status: "quarantined".to_string(),
+                    clear_until: false,
+                    reason: None,
+                    keep_timed_hold: true,
+                }
             };
         }
         let state = crate::services::quarantine_service::status_after_scan(findings_count > 0);
@@ -13074,6 +13115,7 @@ pub(crate) fn post_scan_status_decision(
             status: state.as_str().to_string(),
             clear_until: true,
             reason: None,
+            keep_timed_hold: false,
         };
     }
     if let Some(p) = violation {
@@ -13081,6 +13123,7 @@ pub(crate) fn post_scan_status_decision(
             status: "quarantined".to_string(),
             clear_until: false,
             reason: Some(p.violations.join("; ")),
+            keep_timed_hold: false,
         };
     }
     PostScanDecision {
@@ -13092,6 +13135,7 @@ pub(crate) fn post_scan_status_decision(
         .to_string(),
         clear_until: false,
         reason: None,
+        keep_timed_hold: false,
     }
 }
 
@@ -14713,6 +14757,7 @@ mod tests {
                 violations: vec!["Policy 'demo-cve-gate': severity over threshold".into()],
             }),
             false,
+            true,
         );
         assert_eq!(d.status, "quarantined");
         assert_eq!(
@@ -14724,14 +14769,14 @@ mod tests {
     #[test]
     fn test_post_scan_status_no_policy_keeps_flagged_clean() {
         assert_eq!(
-            post_scan_status_decision(Some("clean"), 2, None, false).status,
+            post_scan_status_decision(Some("clean"), 2, None, false, true).status,
             "flagged"
         );
         assert_eq!(
-            post_scan_status_decision(None, 0, None, false).status,
+            post_scan_status_decision(None, 0, None, false, true).status,
             "clean"
         );
-        assert!(post_scan_status_decision(None, 0, None, false)
+        assert!(post_scan_status_decision(None, 0, None, false, true)
             .reason
             .is_none());
     }
@@ -14741,10 +14786,10 @@ mod tests {
         // current status 'quarantined' with a timed hold (quarantine_until
         // non-NULL, e.g. upload/age-gate) resolves via status_after_scan when no
         // policy is violated.
-        let d = post_scan_status_decision(Some("quarantined"), 0, None, true);
+        let d = post_scan_status_decision(Some("quarantined"), 0, None, true, true);
         assert!(d.clear_until);
         assert_eq!(d.status, "released");
-        let d = post_scan_status_decision(Some("quarantined"), 1, None, true);
+        let d = post_scan_status_decision(Some("quarantined"), 1, None, true, true);
         assert!(d.clear_until);
         assert_eq!(d.status, "rejected");
 
@@ -14753,8 +14798,49 @@ mod tests {
             allowed: true,
             violations: vec![],
         };
-        let d = post_scan_status_decision(Some("quarantined"), 0, Some(&ok), true);
+        let d = post_scan_status_decision(Some("quarantined"), 0, Some(&ok), true, true);
         assert_eq!(d.status, "released");
+    }
+
+    #[test]
+    fn test_post_scan_status_partial_rescan_never_releases_timed_hold() {
+        // #7243: a DB-update rescan runs only database-backed scanners. A clean
+        // partial verdict must leave the timed hold (status and expiry) alone;
+        // only a full scanner set may release it.
+        let d = post_scan_status_decision(Some("quarantined"), 0, None, true, false);
+        assert!(d.keep_timed_hold);
+        assert!(!d.clear_until);
+        assert_eq!(d.status, "quarantined");
+        assert!(!release_waits_for_set(&d, false));
+
+        let ok = crate::models::security::PolicyResult {
+            allowed: true,
+            violations: vec![],
+        };
+        let d = post_scan_status_decision(Some("quarantined"), 0, Some(&ok), true, false);
+        assert!(d.keep_timed_hold);
+
+        // Findings from the scanners that did run still tighten the hold.
+        let d = post_scan_status_decision(Some("quarantined"), 1, None, true, false);
+        assert!(!d.keep_timed_hold);
+        assert!(d.clear_until);
+        assert_eq!(d.status, "rejected");
+        assert!(!release_waits_for_set(&d, false));
+
+        // So does a policy violation, converting the expiring hold into a
+        // permanent policy quarantine.
+        let violated = crate::models::security::PolicyResult {
+            allowed: false,
+            violations: vec!["Policy 'sig-required': artifact is unsigned".into()],
+        };
+        let d = post_scan_status_decision(Some("quarantined"), 0, Some(&violated), true, false);
+        assert!(!d.keep_timed_hold);
+        assert!(d.clear_until);
+        assert_eq!(d.status, "quarantined");
+        assert_eq!(
+            d.reason.as_deref(),
+            Some("Policy 'sig-required': artifact is unsigned")
+        );
     }
 
     #[test]
@@ -14770,7 +14856,7 @@ mod tests {
             allowed: false,
             violations: vec!["Policy 'sig-required': artifact is unsigned".into()],
         };
-        let d = post_scan_status_decision(Some("quarantined"), 0, Some(&violated), true);
+        let d = post_scan_status_decision(Some("quarantined"), 0, Some(&violated), true, true);
         assert_eq!(d.status, "quarantined");
         assert!(
             d.clear_until,
@@ -14782,7 +14868,7 @@ mod tests {
         );
 
         // Same when the scan also produced findings.
-        let d = post_scan_status_decision(Some("quarantined"), 4, Some(&violated), true);
+        let d = post_scan_status_decision(Some("quarantined"), 4, Some(&violated), true, true);
         assert_eq!(d.status, "quarantined");
         assert!(d.clear_until);
     }
@@ -14797,9 +14883,9 @@ mod tests {
         // impure caller falls through to the legacy branch, whose UPDATE
         // guard (quarantine_status IS DISTINCT FROM 'quarantined') then makes
         // the write a no-op and the artifact stays quarantined.
-        let d = post_scan_status_decision(Some("quarantined"), 0, None, false);
+        let d = post_scan_status_decision(Some("quarantined"), 0, None, false, true);
         assert!(!d.clear_until);
-        let d = post_scan_status_decision(Some("quarantined"), 1, None, false);
+        let d = post_scan_status_decision(Some("quarantined"), 1, None, false, true);
         assert!(!d.clear_until);
     }
 
@@ -14810,7 +14896,7 @@ mod tests {
             violations: vec![],
         };
         assert_eq!(
-            post_scan_status_decision(None, 1, Some(&ok), false).status,
+            post_scan_status_decision(None, 1, Some(&ok), false, true).status,
             "flagged"
         );
     }
@@ -15713,6 +15799,106 @@ mod tests {
             Some("quarantined"),
             "a clean rescan must not auto-release an admin/policy quarantine (quarantine_until IS NULL)"
         );
+    }
+
+    /// #7243 integration test: `rescan_artifact_graded_since` runs only the
+    /// database-backed scanners (a partial set). On an artifact still carrying
+    /// a timed quarantine hold, a clean partial verdict must leave both the
+    /// status and the expiry untouched; findings from that partial set may
+    /// still tighten the hold into a permanent rejection.
+    #[tokio::test]
+    async fn test_partial_rescan_never_releases_timed_hold() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use chrono::SubsecRound;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let clean_id =
+            insert_scannable_artifact(&fx, "clean", Some("1.0.0"), "7243-clean-hold").await;
+        let findings_id =
+            insert_scannable_artifact(&fx, "findings", Some("1.0.0"), "7243-findings-hold").await;
+        let until = (Utc::now() + chrono::Duration::hours(1)).trunc_subsecs(6);
+        for id in [clean_id, findings_id] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = 'quarantined', \
+                        quarantine_until = $2, quarantine_reason = 'upload hold' \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(until)
+            .execute(&fx.pool)
+            .await
+            .expect("set timed hold");
+        }
+        sqlx::query(
+            "INSERT INTO scan_configs (repository_id, scan_enabled) VALUES ($1, true) \
+             ON CONFLICT (repository_id) DO UPDATE SET scan_enabled = true",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable scanning for the fixture repo");
+        let scan_types = vec!["grype".to_string()];
+        let since = Utc::now() - chrono::Duration::minutes(1);
+        let finding = RawFinding {
+            severity: crate::models::security::Severity::High,
+            title: "New CVE from the updated database".to_string(),
+            description: None,
+            cve_id: Some("CVE-2026-7243".to_string()),
+            affected_component: None,
+            affected_version: None,
+            fixed_version: None,
+            source: None,
+            source_url: None,
+            finding_class: crate::models::security::FindingClass::Vulnerability,
+        };
+
+        let clean = scanner_service_with(&fx, Arc::new(PinRecordingScanner::new(vec![])));
+        clean
+            .rescan_artifact_graded_since(clean_id, since, &scan_types)
+            .await
+            .expect("clean partial rescan");
+        let flagged = scanner_service_with(&fx, Arc::new(PinRecordingScanner::new(vec![finding])));
+        flagged
+            .rescan_artifact_graded_since(findings_id, since, &scan_types)
+            .await
+            .expect("partial rescan with findings");
+
+        let read_hold = |id: Uuid| {
+            let pool = fx.pool.clone();
+            async move {
+                sqlx::query_as::<_, (Option<String>, Option<DateTime<Utc>>, Option<String>)>(
+                    "SELECT quarantine_status, quarantine_until, quarantine_reason \
+                     FROM artifacts WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("read timed hold")
+            }
+        };
+        let clean_hold = read_hold(clean_id).await;
+        let findings_hold = read_hold(findings_id).await;
+        cleanup_scan_state(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            clean_hold.0.as_deref(),
+            Some("quarantined"),
+            "a clean partial rescan must not release a timed hold"
+        );
+        assert_eq!(
+            clean_hold.1,
+            Some(until),
+            "the timed hold's expiry must be left untouched"
+        );
+        assert_eq!(clean_hold.2.as_deref(), Some("upload hold"));
+        assert_eq!(
+            findings_hold.0.as_deref(),
+            Some("rejected"),
+            "findings from a partial rescan still tighten the hold"
+        );
+        assert_eq!(findings_hold.1, None);
     }
 
     // -----------------------------------------------------------------------
@@ -40036,7 +40222,11 @@ mod scan_set_order_tests {
         finished: bool,
     ) -> (Option<String>, bool) {
         let (status, hold) = state;
-        let d = post_scan_status_decision(status.as_deref(), set.findings, None, hold);
+        let d =
+            post_scan_status_decision(status.as_deref(), set.findings, None, hold, !set.partial);
+        if d.keep_timed_hold {
+            return (status, hold);
+        }
         if release_waits_for_set(&d, finished) {
             set.release_deferred = true;
             return (status, hold);
@@ -40110,15 +40300,43 @@ mod scan_set_order_tests {
         assert_eq!(seen[3].0.as_deref(), Some("released"));
     }
 
+    /// #7243: a partial scan set (DB-update rescan) may reject on findings,
+    /// but never releases a timed hold whatever order the scanners report in.
+    #[test]
+    fn a_partial_set_never_releases_a_timed_hold() {
+        let held = (Some("quarantined".to_string()), true);
+        for findings in [[0, 0, 0], [0, 2, 0], [2, 0, 0]] {
+            let mut set = ScanSetQuarantine {
+                partial: true,
+                ..Default::default()
+            };
+            let mut state = held.clone();
+            for f in findings {
+                set.findings += f;
+                state = step(state, &mut set, false);
+                assert_ne!(state.0.as_deref(), Some("released"));
+            }
+            if std::mem::take(&mut set.release_deferred) {
+                state = step(state, &mut set, true);
+            }
+            assert_ne!(state.0.as_deref(), Some("released"));
+            if findings.iter().all(|&f| f == 0) {
+                assert_eq!(state, held, "a clean partial set must keep the timed hold");
+            } else {
+                assert_eq!(state.0.as_deref(), Some("rejected"));
+            }
+        }
+    }
+
     #[test]
     fn only_a_release_waits() {
         let held = Some("quarantined");
-        let released = post_scan_status_decision(held, 0, None, true);
+        let released = post_scan_status_decision(held, 0, None, true, true);
         assert!(release_waits_for_set(&released, false));
         assert!(!release_waits_for_set(&released, true));
-        let rejected = post_scan_status_decision(held, 2, None, true);
+        let rejected = post_scan_status_decision(held, 2, None, true, true);
         assert!(!release_waits_for_set(&rejected, false));
-        let clean = post_scan_status_decision(None, 0, None, false);
+        let clean = post_scan_status_decision(None, 0, None, false, true);
         assert!(!release_waits_for_set(&clean, false));
     }
 
