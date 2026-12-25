@@ -7,7 +7,6 @@ use std::sync::Arc;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::validation::validate_outbound_url;
 use crate::error::{AppError, Result};
 #[allow(unused_imports)] // Used by sqlx query macros
 use crate::models::repository::{
@@ -15,6 +14,7 @@ use crate::models::repository::{
     RepositoryVisibility,
 };
 use crate::services::opensearch_service::{OpenSearchService, RepositoryDocument};
+use crate::util::validation::validate_outbound_url;
 
 /// What a [`RepositoryService::user_can_access_repo`] call is actually asking
 /// (#3331).
@@ -600,7 +600,7 @@ pub(crate) fn build_search_pattern(query: Option<&str>) -> Option<String> {
     query.map(|q| {
         format!(
             "%{}%",
-            crate::api::handlers::escape_like_literal(&q.to_lowercase())
+            crate::util::sql_like::escape_like_literal(&q.to_lowercase())
         )
     })
 }

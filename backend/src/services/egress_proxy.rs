@@ -365,7 +365,7 @@ pub fn validate_proxy_url(proxy_url: &str) -> Result<()> {
         ));
     }
 
-    crate::api::validation::validate_outbound_internal_url(trimmed, "Egress proxy URL")?;
+    crate::util::validation::validate_outbound_internal_url(trimmed, "Egress proxy URL")?;
 
     // A proxy URL is an endpoint, not a resource: reject anything carrying a
     // path/query/fragment so a mis-pasted value fails loudly instead of being
@@ -521,7 +521,7 @@ pub fn repo_client_builder(config: &EgressProxyConfig) -> Result<reqwest::Client
 /// is the egress proxy's own allowlist, which is normally the reason the proxy
 /// is there.
 pub fn ensure_proxied_destination_allowed(target_url: &str) -> Result<()> {
-    crate::api::validation::validate_outbound_url(target_url, "Upstream URL")
+    crate::util::validation::validate_outbound_url(target_url, "Upstream URL")
 }
 
 // ---------------------------------------------------------------------------

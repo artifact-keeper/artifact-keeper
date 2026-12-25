@@ -294,6 +294,8 @@ async fn load_virtuals(
 async fn load_members(db: &PgPool, virtual_ids: &[Uuid]) -> Result<Vec<MemberRow>> {
     let mut rows = Vec::new();
     for virtual_repo_id in virtual_ids {
+        // UNFILTERED-ENFORCEMENT: the caller compares this set with what the token
+        // owner can read.
         let members = proxy_helpers::fetch_virtual_members(db, *virtual_repo_id)
             .await
             .map_err(|r| proxy_helpers::member_walk_app_error(&r))?;

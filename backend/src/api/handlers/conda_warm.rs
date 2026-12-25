@@ -117,6 +117,8 @@ async fn warm_targets(
     if repo.repo_type == RepositoryType::Remote {
         return Ok((vec![repo.clone()], Vec::new()));
     }
+    // UNFILTERED-ENFORCEMENT: `start_warm` refuses a Virtual with a Remote the
+    // caller cannot read, and the runner has no caller.
     let members = proxy_helpers::fetch_virtual_members(&state.db, repo.id).await?;
     let (remotes, others): (Vec<_>, Vec<_>) = members
         .into_iter()

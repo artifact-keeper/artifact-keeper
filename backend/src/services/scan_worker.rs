@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::SharedState;
+use crate::services::app_state::SharedState;
 use crate::services::cluster_work::{spawn_row_claim_renewal, Claimed, WorkerIdentity};
 use crate::services::scan_queue::{
     ScanJob, ScanJobKind, ScanQueue, CLAIM_TTL_SECS, RENEW_CLAIM_SQL,
@@ -790,10 +790,8 @@ async fn rescan_tick(state: &SharedState) {
 
 /// `NoScanner` is instance-level and the next two per-attempt, so those retry.
 /// `RequestPinned` names a coordinate a job cannot carry, retrying can't help
-fn classify_inconclusive(
-    reason: crate::api::handlers::proxy_helpers::ProxyScanInconclusive,
-) -> JobFailure {
-    use crate::api::handlers::proxy_helpers::ProxyScanInconclusive;
+fn classify_inconclusive(reason: crate::services::scan_types::ProxyScanInconclusive) -> JobFailure {
+    use crate::services::scan_types::ProxyScanInconclusive;
     match reason {
         ProxyScanInconclusive::NoScanner => {
             JobFailure::Retryable("no scanner configured on this instance".to_string())

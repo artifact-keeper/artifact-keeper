@@ -730,9 +730,9 @@ impl AuditEntry {
             resource_id: None,
             resource_name: None,
             details: None,
-            ip_address: crate::api::middleware::client_ip::current_verified_client_ip(),
-            correlation_id: crate::api::middleware::tracing::current_correlation_id()
-                .map(crate::api::middleware::tracing::CorrelationId::into_string)
+            ip_address: crate::util::request_context::current_verified_client_ip(),
+            correlation_id: crate::util::request_context::current_correlation_id()
+                .map(crate::util::request_context::CorrelationId::into_string)
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
             actor_name: None,
             outcome_override: None,
@@ -828,7 +828,7 @@ impl AuditEntry {
     /// address. Authentication emitters call this so login/logout/refresh
     /// events carry the address the credential was presented from.
     pub fn with_request_client_ip(mut self) -> Self {
-        if let Some(ip) = crate::api::middleware::client_ip::current_verified_client_ip() {
+        if let Some(ip) = crate::util::request_context::current_verified_client_ip() {
             self.ip_address = Some(ip);
         }
         self
@@ -901,7 +901,7 @@ impl AuditEntry {
     /// audit write.
     pub fn correlation(mut self, correlation_id: impl AsRef<str>) -> Self {
         self.correlation_id =
-            crate::api::middleware::tracing::clamp_correlation_value(correlation_id.as_ref())
+            crate::util::request_context::clamp_correlation_value(correlation_id.as_ref())
                 .to_owned();
         self
     }
@@ -1794,11 +1794,11 @@ pub(crate) struct BlockPrincipal {
 impl BlockPrincipal {
     pub(crate) fn current() -> Self {
         Self {
-            username: crate::api::middleware::request_span::recorded_user(),
-            api_token_id: crate::api::middleware::request_span::recorded_api_token(),
-            ip: crate::api::middleware::client_ip::current_verified_client_ip(),
-            correlation_id: crate::api::middleware::tracing::current_correlation_id()
-                .map(crate::api::middleware::tracing::CorrelationId::into_string),
+            username: crate::util::request_span::recorded_user(),
+            api_token_id: crate::util::request_span::recorded_api_token(),
+            ip: crate::util::request_context::current_verified_client_ip(),
+            correlation_id: crate::util::request_context::current_correlation_id()
+                .map(crate::util::request_context::CorrelationId::into_string),
         }
     }
 
@@ -1907,7 +1907,7 @@ async fn write_proxy_scan_blocked(
     .bind(event.repository_id)
     .bind(principal.username.as_deref())
     .bind(&event.checksum_sha256)
-    .bind(crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
+    .bind(crate::services::scan_types::PROXY_SCAN_TYPE)
     .fetch_optional(db)
     .await
     .unwrap_or_else(|e| {
@@ -2102,7 +2102,7 @@ mod proxy_scan_blocked_4777_tests {
     /// request.
     #[tokio::test]
     async fn principal_carries_the_recorded_api_token() {
-        use crate::api::middleware::request_span as rs;
+        use crate::util::request_span as rs;
         let id = Uuid::new_v4();
         let p = rs::with_request_span(tracing::Span::none(), async {
             rs::record_user("ci");

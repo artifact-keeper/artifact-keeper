@@ -10,10 +10,10 @@ use sqlx::{FromRow, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::api::validation::validate_outbound_sso_url;
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
 use crate::services::encryption::{decrypt_credentials, encrypt_credentials};
+use crate::util::validation::validate_outbound_sso_url;
 
 /// A consumed download ticket: who minted it, what for, the path it is bound
 /// to, and the repository restriction of the minting credential.
@@ -1583,13 +1583,13 @@ impl AuthConfigService {
         let first = resolved.first().map(|sa| sa.ip());
         let vetted = resolved
             .into_iter()
-            .find(|sa| !crate::api::validation::is_blocked_resolved_ip(sa.ip()));
+            .find(|sa| !crate::util::validation::is_blocked_resolved_ip(sa.ip()));
         let Some(vetted) = vetted else {
             crate::services::metrics_service::record_ssrf_block("ldap");
             // Name the setting that admits a private LDAP server (#4638).
             return Err(match first {
                 Some(ip) => {
-                    crate::api::validation::blocked_resolved_ip_error("LDAP server URL", ip)
+                    crate::util::validation::blocked_resolved_ip_error("LDAP server URL", ip)
                 }
                 None => AppError::Validation(
                     "LDAP server URL is not allowed (private/internal network)".to_string(),

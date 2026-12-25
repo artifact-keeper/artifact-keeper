@@ -13,6 +13,9 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
+pub use crate::util::db_connection::record_db_pool_connection_failure;
+pub use crate::util::http_metrics::{HTTP_REQUEST_DURATION_BUCKETS, HTTP_REQUEST_DURATION_METRIC};
+pub use crate::util::validation::{record_outbound_url_blocked, record_ssrf_block};
 use metrics::{counter, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 
@@ -20,25 +23,6 @@ use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 /// for [`init_metrics`] to install it beside the Prometheus recorder.
 static PENDING_OTEL_RECORDER: Mutex<Option<Box<dyn metrics::Recorder + Send + Sync>>> =
     Mutex::new(None);
-
-/// Name of the HTTP request latency histogram recorded by
-/// `crate::api::middleware::metrics`.
-pub const HTTP_REQUEST_DURATION_METRIC: &str = "ak_http_request_duration_seconds";
-
-/// Bucket upper bounds (seconds) for [`HTTP_REQUEST_DURATION_METRIC`] (#3954).
-///
-/// Without explicit buckets `metrics-exporter-prometheus` renders a histogram
-/// as a Prometheus *summary*: per-series quantiles pre-computed over the
-/// exporter's own window, which cannot be aggregated across replicas, paths or
-/// a chosen time range, so `histogram_quantile()` is unusable. Exporting
-/// `_bucket{le=...}` series instead makes fleet-wide percentiles computable.
-///
-/// The range is sized for a registry: 5 ms covers a cached metadata hit, the
-/// sub-second buckets cover database- and storage-bound requests, and the tail
-/// out to 60 s covers upstream proxy fetches and large blob transfers.
-pub const HTTP_REQUEST_DURATION_BUCKETS: &[f64] = &[
-    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
-];
 
 /// Bucket upper bounds (seconds) for the scan queue wait and scan job duration
 /// histograms. Bucketed for the same reason as the HTTP histogram: every
@@ -142,26 +126,6 @@ pub fn record_http_header_read_timeout() {
     counter!("ak_http_header_read_timeouts_total").increment(1);
 }
 
-/// Count one database pool connection failure (#4549), labelled by `stage`:
-///
-///   * `startup` — an initial pool-connect attempt failed at boot: Postgres
-///     refusing sessions (`FATAL: sorry, too many clients already` seen from
-///     this side as a connect error) or the attempt hitting
-///     `DATABASE_ACQUIRE_TIMEOUT_SECS`. Each of the bounded startup retries
-///     increments once, so a refusal storm shows its shape before the process
-///     exits or recovers.
-///   * `request` — a pool acquire timed out while serving a request and the
-///     caller was answered `503 POOL_EXHAUSTED`.
-///
-/// The server-side `FATAL` lines themselves are only visible in the Postgres
-/// log: a pool growth attempt that fails is absorbed by sqlx's internal
-/// retry-until-acquire-timeout loop and leaves no other client-side trace.
-/// Together the two stages cover the two places #4549's saturation became
-/// visible — a replacement pod dying at startup and requests shedding load.
-pub fn record_db_pool_connection_failure(stage: &'static str) {
-    counter!("ak_db_pool_connection_failures_total", "stage" => stage.to_string()).increment(1);
-}
-
 /// Connections currently held open by the HTTP accept loop (#4676): every
 /// accepted TCP connection, from accept until hyper finishes with it,
 /// including idle keep-alive connections and ones still sending a request
@@ -193,15 +157,6 @@ impl Drop for OpenConnectionGuard {
 /// `password_change`, `upload`, `proxy_rescan`), never a key, user or address.
 pub fn record_rate_limit_rejection(limiter: &'static str) {
     counter!("ak_rate_limit_rejections_total", "limiter" => limiter).increment(1);
-}
-
-/// Count one outbound URL refused by the SSRF guard (#4676), by the bounded
-/// surface that asked: `upstream`, `webhook`, `sso`, `ldap`, `plugin`,
-/// `peer`, `internal`. Recorded beside [`record_outbound_url_blocked`], whose
-/// `label` is the caller's free-text field name; this one is the series to
-/// alert on.
-pub fn record_ssrf_block(surface: &'static str) {
-    counter!("ak_ssrf_blocks_total", "surface" => surface).increment(1);
 }
 
 /// Where a rejected credential was presented, for `ak_auth_failures_total`.
@@ -515,7 +470,7 @@ pub fn record_artifact_downloads(repo_key: &str, format: &str, count: u64) {
 pub fn record_proxy_cache_lookup(repo_key: &str, result: &'static str) {
     // The same outcome tags the request's trace (#4455), as a span attribute
     // only: the repository label above is the metric's only per-repo series.
-    crate::api::middleware::request_span::record_cache_outcome(result);
+    crate::util::request_span::record_cache_outcome(result);
     counter!(
         "ak_proxy_cache_lookups_total",
         "repository" => repo_key.to_string(),
@@ -1036,20 +991,6 @@ pub fn record_download_events_dropped(kind: &str, reason: &str, count: u64) {
 /// workers are saturated.
 pub fn set_download_event_queue_depth(depth: f64) {
     gauge!("ak_download_event_queue_depth").set(depth);
-}
-
-/// Record an outbound URL that was rejected by SSRF validation, either
-/// at handler entry (`validate_outbound_url`) or on a redirect hop
-/// inside the shared HTTP client. `reason` is `"hostname"` or `"ip"`,
-/// `label` identifies the calling site (e.g. `"Webhook URL"`,
-/// `"Cargo upstream download URL"`, `"http-client redirect"`).
-pub fn record_outbound_url_blocked(reason: &str, label: &str) {
-    counter!(
-        "ak_outbound_url_blocked_total",
-        "reason" => reason.to_string(),
-        "label" => label.to_string()
-    )
-    .increment(1);
 }
 
 /// Update storage gauge metrics from database stats.

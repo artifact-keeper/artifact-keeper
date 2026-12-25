@@ -1476,7 +1476,7 @@ impl LabelVerdict {
 /// The labels of the image a pin names, read from the backing repository's
 /// stored manifest and config blob (never fetched).
 async fn pin_labels(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     pin: &PackagePin,
 ) -> std::result::Result<BTreeMap<String, String>, String> {
     let digest = pin
@@ -1515,7 +1515,7 @@ async fn pin_labels(
 
 /// Label verdicts of every OCI pin, `(index, verdict)`.
 async fn label_verdicts(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     server_name: &str,
     pins: &[PackagePin],
 ) -> Vec<(usize, LabelVerdict)> {
@@ -1653,7 +1653,7 @@ impl McpLintScanner {
     /// mismatched image label. Returns the findings to record once the
     /// version exists ([`record_lint_findings`] with [`SERVER_JSON_SOURCE`]).
     pub async fn check_publish(
-        state: &crate::api::SharedState,
+        state: &crate::services::app_state::SharedState,
         repo_id: Uuid,
         server: &ServerJson,
         pins: &[PackagePin],
@@ -1690,7 +1690,7 @@ impl McpLintScanner {
 /// record both sources. For write paths that do not go through hosted
 /// publish (Remote ingest, admin edit, a rule change).
 pub async fn lint_stored_version(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     artifact_id: Uuid,
 ) -> Result<LintRecord> {
     let row: Option<(Uuid, Value, bool)> = sqlx::query_as(
@@ -1889,7 +1889,7 @@ pub async fn record_lint_findings(
     carried.extend(fresh);
     carried.sort();
     let raw: Vec<RawFinding> = carried.iter().map(StoredFinding::raw).collect();
-    let counts = crate::api::handlers::security::tally_severities(&raw);
+    let counts = crate::services::scan_types::tally_severities(&raw);
     let scan_id: Uuid = sqlx::query_scalar(
         "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              findings_count, critical_count, high_count, medium_count, low_count, info_count, \

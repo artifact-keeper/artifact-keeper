@@ -1671,10 +1671,7 @@ impl SbomService {
         ack: Option<bool>,
         limit: i64,
         offset: i64,
-    ) -> Result<(
-        Vec<crate::api::handlers::admin_security::CveFindingRow>,
-        i64,
-    )> {
+    ) -> Result<(Vec<crate::models::security::CveFindingRow>, i64)> {
         use sqlx::Row;
         let scope = drilldown_scope(repository_id);
         let query = sqlx::query(sqlx::AssertSqlSafe(cve_drilldown_sql(scope)));
@@ -1700,7 +1697,7 @@ impl SbomService {
             .unwrap_or(0);
         let items = rows
             .iter()
-            .map(|r| crate::api::handlers::admin_security::CveFindingRow {
+            .map(|r| crate::models::security::CveFindingRow {
                 artifact_id: r.get("artifact_id"),
                 artifact_path: r.get("artifact_path"),
                 repository_id: r.get("repository_id"),
@@ -1731,10 +1728,7 @@ impl SbomService {
         ack: Option<bool>,
         limit: i64,
         offset: i64,
-    ) -> Result<(
-        Vec<crate::api::handlers::admin_security::AffectedArtifactRow>,
-        i64,
-    )> {
+    ) -> Result<(Vec<crate::models::security::AffectedArtifactRow>, i64)> {
         use sqlx::Row;
         let scope = drilldown_scope(repository_id);
         let query = sqlx::query(sqlx::AssertSqlSafe(cve_drilldown_by_artifact_sql(scope)));
@@ -1759,18 +1753,16 @@ impl SbomService {
             .unwrap_or(0);
         let artifacts = rows
             .iter()
-            .map(
-                |r| crate::api::handlers::admin_security::AffectedArtifactRow {
-                    artifact_id: r.get("artifact_id"),
-                    artifact_path: r.get("artifact_path"),
-                    repository_id: r.get("repository_id"),
-                    critical: r.get("critical"),
-                    high: r.get("high"),
-                    medium: r.get("medium"),
-                    low: r.get("low"),
-                    total: r.get("artifact_total"),
-                },
-            )
+            .map(|r| crate::models::security::AffectedArtifactRow {
+                artifact_id: r.get("artifact_id"),
+                artifact_path: r.get("artifact_path"),
+                repository_id: r.get("repository_id"),
+                critical: r.get("critical"),
+                high: r.get("high"),
+                medium: r.get("medium"),
+                low: r.get("low"),
+                total: r.get("artifact_total"),
+            })
             .collect();
         Ok((artifacts, total))
     }

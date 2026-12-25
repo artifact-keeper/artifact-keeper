@@ -1,7 +1,7 @@
 //! Request-class attributes on the `http_request` root span (#3954 §4, #4455).
 //!
 //! The `http_request` span (built by
-//! [`make_http_request_span`](super::tracing::make_http_request_span)) used to
+//! [`make_http_request_span`](crate::api::middleware::tracing::make_http_request_span)) used to
 //! carry only the method, the redacted URI and the correlation ID, so a trace
 //! could not be filtered to a request class ("traces for repository X", "cache
 //! expired"). This module fills in the rest:

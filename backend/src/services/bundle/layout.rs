@@ -23,8 +23,8 @@
 //! [`MigrationService::sanitize_path`]) before the layout match.
 
 use super::BundleError;
-use crate::api::handlers::repositories::validate_repository_key;
 use crate::services::migration_service::MigrationService;
+use crate::util::validation::validate_repository_key;
 
 /// Name of the manifest entry. It must be the first entry of the tar stream.
 pub const MANIFEST_PATH: &str = "manifest.json";

@@ -44,7 +44,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::api::{invalidate_repo_key, RepoCache, RepoMissCache};
+use crate::services::app_state::{invalidate_repo_key, RepoCache, RepoMissCache};
 use crate::services::auth_service;
 use crate::services::npm_packument_cache::NpmPackumentCache;
 use crate::services::permission_service::PermissionService;
@@ -218,7 +218,7 @@ pub struct CacheInvalidationHandles {
     pub npm_packument_cache: Option<Arc<NpmPackumentCache>>,
     /// Cargo sparse-index cache (#6606). `None` makes the Cargo event a
     /// no-op on this replica.
-    pub cargo_index_cache: Option<crate::api::IndexCache>,
+    pub cargo_index_cache: Option<crate::services::app_state::IndexCache>,
 }
 
 /// Parse one notification payload into an [`InvalidationEvent`].

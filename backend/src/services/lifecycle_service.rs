@@ -79,7 +79,7 @@ pub use derived_state::SweepDerivedState;
 /// Run the steps a format handler's bulk soft delete owed with
 /// [`owe_fanout_in_tx`] in its transaction (#6489), once it commits
 pub(crate) async fn finish_bulk_delete(
-    state: &crate::api::AppState,
+    state: &crate::services::app_state::AppState,
     repository_id: Uuid,
     deleted_at: DateTime<Utc>,
 ) {
@@ -1945,7 +1945,7 @@ impl LifecycleService {
         )
         .bind(repository_id)
         .bind(deleted_at)
-        .bind(crate::api::handlers::npm::NPM_FAMILY_FORMATS)
+        .bind(crate::formats::npm::NPM_FAMILY_FORMATS)
         .fetch_all(&self.db)
         .await;
         let swept = match swept {
@@ -1961,7 +1961,7 @@ impl LifecycleService {
         };
         let packages: std::collections::BTreeSet<&str> = swept
             .iter()
-            .filter_map(|path| crate::api::handlers::npm::npm_package_name_from_artifact_path(path))
+            .filter_map(|path| crate::formats::npm::npm_package_name_from_artifact_path(path))
             .collect();
         for package in packages {
             crate::services::npm_packument_cache::invalidate_package_and_virtuals(

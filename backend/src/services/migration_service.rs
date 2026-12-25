@@ -1741,7 +1741,7 @@ impl MigrationService {
         // return the wrong incremental-sync watermark.
         .bind(format!(
             "{}/%",
-            crate::api::handlers::escape_like_literal(repo_key)
+            crate::util::sql_like::escape_like_literal(repo_key)
         ))
         .fetch_optional(&self.db)
         .await?;

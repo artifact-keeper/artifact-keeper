@@ -43,20 +43,20 @@ async fn restore_keeps_a_child_token_stored_before_its_parent() {
     let grandchild = seed(&pool, user_id, Some(child)).await;
     let ids = [parent, child, grandchild];
 
-    // Using or revoking a parent writes a new row version; push the parent's
-    // and then the child's after the grandchild's, so the heap holds the
-    // generations in reverse.
-    for _ in 0..20 {
+    // Using or revoking a parent writes a new row version, which can land
+    // anywhere the table has room, so the generations can end up in reverse.
+    // Touch one at random until they do: a fixed sequence can cycle through
+    // the same slots without ever getting there.
+    for _ in 0..500 {
         if heap_order(&pool, &ids).await == [grandchild, child, parent] {
             break;
         }
-        for id in [child, parent] {
-            sqlx::query("UPDATE api_tokens SET last_used_at = clock_timestamp() WHERE id = $1")
-                .bind(id)
-                .execute(&pool)
-                .await
-                .expect("touch token");
-        }
+        let id = ids[usize::from(Uuid::new_v4().as_bytes()[0]) % ids.len()];
+        sqlx::query("UPDATE api_tokens SET last_used_at = clock_timestamp() WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("touch token");
     }
     let stored = heap_order(&pool, &ids).await;
 

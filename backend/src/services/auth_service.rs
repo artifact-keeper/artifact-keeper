@@ -4281,7 +4281,7 @@ impl AuthService {
     /// #4987: audit rows written for this request name the token.
     fn record_validated_api_token(outcome: ApiTokenOutcome) -> Result<ApiTokenValidation> {
         outcome.map(|(validation, token_id)| {
-            crate::api::middleware::request_span::record_api_token(token_id);
+            crate::util::request_span::record_api_token(token_id);
             validation
         })
     }
@@ -14465,7 +14465,7 @@ mod tests {
     #[tokio::test]
     async fn test_4987_validated_api_token_is_recorded_on_the_request() {
         use crate::api::handlers::test_db_helpers as tdh;
-        use crate::api::middleware::request_span::{recorded_api_token, with_request_span};
+        use crate::util::request_span::{recorded_api_token, with_request_span};
 
         let Some(pool) = tdh::try_pool().await else {
             return;

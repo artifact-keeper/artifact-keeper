@@ -13,6 +13,9 @@
 //!   PUT  /npm/{repo_key}/{@scope}/{package}           - Publish scoped package
 
 use crate::api::handlers::upload_body::UploadBody;
+pub(crate) use crate::formats::npm::{
+    is_npm_family_format_key, npm_package_name_from_artifact_path, NPM_FAMILY_FORMATS,
+};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{
@@ -989,32 +992,6 @@ async fn compute_and_store_packument(
         (true, Some(entry)) => entry,
         _ => identity_entry,
     })
-}
-
-/// Derive the npm package name from an artifact path
-/// (`{package}/{version}/{filename}`, where a scoped package contributes two
-/// leading segments). Returns `None` for paths that do not follow the npm
-/// layout. Used by the REST artifact-delete path to invalidate the computed
-/// packument cache without parsing metadata.
-pub(crate) fn npm_package_name_from_artifact_path(path: &str) -> Option<&str> {
-    // rsplitn(3) yields [filename, version, package-possibly-with-slashes].
-    let mut segments = path.rsplitn(3, '/');
-    let _filename = segments.next().filter(|s| !s.is_empty())?;
-    let _version = segments.next().filter(|s| !s.is_empty())?;
-    segments.next().filter(|s| !s.is_empty())
-}
-
-/// The repository formats this handler serves: `yarn`, `pnpm` and `bower`
-/// repositories speak the npm wire format, publish through the same routes and
-/// serve their packuments through the same cache. A post-write step that must
-/// reach the packument (cache invalidation, dist-tag cleanup) has to match all
-/// four, not only `npm` (#5779).
-pub(crate) const NPM_FAMILY_FORMATS: &[&str] = &["npm", "yarn", "pnpm", "bower"];
-
-/// Whether a repository's `format` key is one this handler serves
-/// ([`NPM_FAMILY_FORMATS`]).
-pub(crate) fn is_npm_family_format_key(format: &str) -> bool {
-    NPM_FAMILY_FORMATS.contains(&format)
 }
 
 /// Invalidate the computed-packument cache for a package after a local write

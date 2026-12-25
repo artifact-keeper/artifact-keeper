@@ -1,6 +1,7 @@
 //! Business logic services.
 
 pub mod advisory_exclusions;
+pub mod app_state;
 pub mod archive_entry_paths;
 pub mod artifact_label_service;
 pub mod artifact_metadata;
@@ -56,7 +57,7 @@ pub mod fd_limit;
 pub mod federated_email;
 pub mod finding_acknowledgements;
 pub mod grype_scanner;
-pub mod guest_access_policy;
+pub use crate::config::guest_access_policy;
 pub mod helm_lint_checker;
 pub mod hidden_nav_items;
 pub mod http_client;
@@ -154,6 +155,7 @@ pub mod scan_rescan;
 pub mod scan_result_retention;
 pub mod scan_result_service;
 pub mod scan_state;
+pub mod scan_types;
 pub mod scan_worker;
 pub mod scanner_adapter_client;
 pub mod scanner_service;
@@ -173,7 +175,7 @@ pub mod storage_scrub_service;
 pub mod storage_service;
 pub mod storage_stats_service;
 pub mod sync_policy_service;
-pub mod token_expiry_policy;
+pub use crate::config::token_expiry_policy;
 pub mod token_scope_service;
 pub mod token_service;
 pub mod totp_policy;

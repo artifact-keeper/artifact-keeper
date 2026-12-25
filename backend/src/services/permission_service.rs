@@ -96,7 +96,7 @@ impl PermissionConditions {
                 ));
             }
             for cidr in cidrs {
-                crate::api::middleware::rate_limit::CidrRange::parse(cidr)
+                crate::util::cidr::CidrRange::parse(cidr)
                     .map_err(|e| AppError::Validation(format!("conditions.allowed_cidrs: {e}")))?;
             }
         }
@@ -283,7 +283,7 @@ fn record_condition_evaluation(
 /// rule. `IpAddr`'s `Display` contains only digits, dots and colons,
 /// so quoting it is injection-safe.
 pub(crate) fn request_ip_sql_ref() -> String {
-    match crate::api::middleware::client_ip::current_verified_client_ip() {
+    match crate::util::request_context::current_verified_client_ip() {
         Some(ip) => format!("'{ip}'"),
         None => "NULL".to_string(),
     }
@@ -295,7 +295,7 @@ pub(crate) fn request_ip_sql_ref() -> String {
 /// `None` outside a request scope or behind an unasserted trusted proxy,
 /// which fails conditioned rules closed.
 fn verified_client_ip() -> Option<std::net::IpAddr> {
-    crate::api::middleware::client_ip::current_verified_client_ip()
+    crate::util::request_context::current_verified_client_ip()
 }
 
 /// The repositories [`PermissionService::repository_access_set`] decides.
@@ -336,7 +336,7 @@ impl CacheKey {
             user_id,
             target_type: target_type.to_string(),
             target_id,
-            client_ip: crate::api::middleware::client_ip::current_verified_client_ip(),
+            client_ip: crate::util::request_context::current_verified_client_ip(),
         }
     }
 }
@@ -754,7 +754,7 @@ impl PermissionService {
         repository_id: Uuid,
         action: &str,
     ) -> Result<bool> {
-        let client_ip = crate::api::middleware::client_ip::current_verified_client_ip();
+        let client_ip = crate::util::request_context::current_verified_client_ip();
         let query = format!(
             r#"
             WITH candidate_rules AS (
@@ -1061,7 +1061,7 @@ impl PermissionService {
         // the range (None — outside a request scope, or behind a trusted
         // proxy without `XFF_TRUSTED_FOR_AUTHZ` — fails closed), exactly
         // as in `check_repository_action`.
-        let client_ip = crate::api::middleware::client_ip::current_verified_client_ip();
+        let client_ip = crate::util::request_context::current_verified_client_ip();
         let query = format!(
             r#"
             WITH candidate_rules AS (

@@ -1084,7 +1084,7 @@ impl WasmPluginService {
     /// (non-http(s) scheme, blocked host, private/internal address). Shared
     /// by install and every re-fetch so both refuse with the same `400`.
     fn validate_git_source_url(url: &str) -> Result<()> {
-        crate::api::validation::validate_outbound_url(url, "Plugin git URL")
+        crate::util::validation::validate_outbound_url(url, "Plugin git URL")
     }
 
     /// Clone a Git repository to the target directory.

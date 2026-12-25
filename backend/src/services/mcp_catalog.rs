@@ -18,8 +18,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::RepoInfo;
-use crate::api::SharedState;
 use crate::error::{AppError, Result};
+use crate::services::app_state::SharedState;
 use crate::services::audit_service::AuditAction;
 use crate::services::mcp_curation::{
     self as cur, ServePolicy, NAME_ROW_VERSION, STATUS_APPROVED, STATUS_BLOCKED, STATUS_PENDING,
@@ -118,7 +118,7 @@ pub fn parse_query(q: &CatalogQuery) -> Result<CatalogFilter> {
         None => None,
     };
     Ok(CatalogFilter {
-        like: search.map(|s| format!("%{}%", crate::api::handlers::escape_like_literal(s))),
+        like: search.map(|s| format!("%{}%", crate::util::sql_like::escape_like_literal(s))),
         status,
         namespace: q
             .namespace

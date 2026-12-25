@@ -2,6 +2,16 @@
 backend/migrations/ @artifact-keeper/backend
 backend/src/api/ @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/formats/ @artifact-keeper/backend
+# Moved out of backend/src/api/ (#6741); same reviewers as before.
+backend/src/models/dto.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/app_state.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/scan_types.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/storage/upload_staging.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/util/cidr.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/util/oci_digest.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/util/request_span.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/util/sql_like.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/util/validation.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 scripts/ @artifact-keeper/backend
 # The callers of artifact-keeper-test's reusable gate workflows. Each pins one
 # artifact-keeper-test commit (#6170); a bump changes what certifies a release.

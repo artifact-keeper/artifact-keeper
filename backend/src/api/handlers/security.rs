@@ -1,5 +1,6 @@
 //! Security scanning and policy management handlers.
 
+pub(crate) use crate::services::scan_types::{tally_severities, EXTERNAL_SCAN_TYPE};
 use axum::{
     extract::{Extension, Path, Query, State},
     routing::{delete, get, post},
@@ -2069,14 +2070,6 @@ async fn list_findings(
 // External findings ingestion (#3411)
 // ---------------------------------------------------------------------------
 
-/// The one `scan_type` every out-of-tree scanner writes under.
-///
-/// Generic, never per-vendor: `scan_results_scan_type_check` has been dropped
-/// and fully re-stated four times already, and the vendor is carried by
-/// `scan_findings.source` / `scan_results.scanner_version`, both of which are
-/// already on the wire. See `220_external_scan_type.sql`.
-pub(crate) const EXTERNAL_SCAN_TYPE: &str = "external";
-
 /// Upper bound on one submission. A scanner with more than this to say should
 /// paginate; the batch insert is a single statement and an unbounded body is a
 /// memory and lock-duration hazard.
@@ -2189,28 +2182,6 @@ pub struct IngestExternalFindingsResponse {
     pub grade: Option<String>,
     /// Repository grade status after `recalculate_score` (#4336).
     pub grade_status: String,
-}
-
-/// Per-severity counts for the `scan_results` projection, in the order
-/// `complete_scan`-style writers bind them.
-///
-/// Pulled out so the fold is unit-testable without a database: the counts are
-/// what every gate and the repository score read, so an off-by-one here is a
-/// silent mis-grade.
-pub(crate) fn tally_severities(findings: &[crate::models::security::RawFinding]) -> [i32; 5] {
-    use crate::models::security::Severity;
-    let mut counts = [0i32; 5];
-    for f in findings {
-        let slot = match f.severity {
-            Severity::Critical => 0,
-            Severity::High => 1,
-            Severity::Medium => 2,
-            Severity::Low => 3,
-            Severity::Info => 4,
-        };
-        counts[slot] += 1;
-    }
-    counts
 }
 
 /// Convert and validate one submission's findings into the internal shape.
