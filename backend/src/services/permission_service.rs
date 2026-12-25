@@ -96,7 +96,7 @@ impl PermissionConditions {
                 ));
             }
             for cidr in cidrs {
-                crate::api::middleware::rate_limit::CidrRange::parse(cidr)
+                crate::util::cidr::CidrRange::parse(cidr)
                     .map_err(|e| AppError::Validation(format!("conditions.allowed_cidrs: {e}")))?;
             }
         }

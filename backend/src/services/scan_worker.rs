@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::SharedState;
+use crate::services::app_state::SharedState;
 use crate::services::cluster_work::{spawn_row_claim_renewal, Claimed, WorkerIdentity};
 use crate::services::scan_queue::{
     ScanJob, ScanJobKind, ScanQueue, CLAIM_TTL_SECS, RENEW_CLAIM_SQL,

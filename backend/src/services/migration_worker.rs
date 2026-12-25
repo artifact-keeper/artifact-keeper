@@ -226,7 +226,7 @@ pub struct MigrationWorker {
     event_bus: Option<Arc<crate::services::event_bus::EventBus>>,
     /// Optional Cargo sparse-index cache, so retiring a crate row drops its
     /// cached index file as a delete does (#6581).
-    index_cache: Option<crate::api::IndexCache>,
+    index_cache: Option<crate::services::app_state::IndexCache>,
     /// Repositories this run retired rows in, whose delete steps are owed
     /// and run once at the end of the job (#6581).
     fanout_debt: std::sync::Mutex<std::collections::BTreeSet<Uuid>>,
@@ -258,7 +258,10 @@ impl MigrationWorker {
 
     /// Attach the Cargo sparse-index cache the delete steps of retired rows
     /// invalidate (#6581). `None` skips only that step.
-    pub fn with_index_cache(mut self, index_cache: Option<crate::api::IndexCache>) -> Self {
+    pub fn with_index_cache(
+        mut self,
+        index_cache: Option<crate::services::app_state::IndexCache>,
+    ) -> Self {
         self.index_cache = index_cache;
         self
     }

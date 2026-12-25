@@ -24,7 +24,7 @@
    "api": 1
   },
   "services/cache_invalidation.rs": {
-   "api": 6
+   "api": 4
   },
   "services/ci_oidc_service.rs": {
    "api": 2
@@ -42,10 +42,10 @@
    "api": 1
   },
   "services/lifecycle_service.rs": {
-   "api": 4
+   "api": 3
   },
   "services/lifecycle_service/derived_state.rs": {
-   "api": 7
+   "api": 5
   },
   "services/manifest_blob_refs_backfill.rs": {
    "api": 1
@@ -54,31 +54,31 @@
    "api": 2
   },
   "services/mcp_catalog.rs": {
-   "api": 3
+   "api": 2
   },
   "services/mcp_lint.rs": {
-   "api": 7
+   "api": 3
   },
   "services/mcp_namespaces.rs": {
    "api": 2
   },
   "services/mcp_packages.rs": {
-   "api": 13
+   "api": 8
   },
   "services/mcp_remote.rs": {
-   "api": 8
+   "api": 7
   },
   "services/mcp_resolver.rs": {
-   "api": 8
+   "api": 7
   },
   "services/mcp_seed.rs": {
-   "api": 2
+   "api": 1
   },
   "services/mcp_virtual_serve.rs": {
    "api": 4
   },
   "services/migration_worker.rs": {
-   "api": 26
+   "api": 24
   },
   "services/oci_inspect.rs": {
    "api": 1
@@ -101,23 +101,17 @@
   "services/package_service.rs": {
    "api": 2
   },
-  "services/permission_service.rs": {
-   "api": 1
-  },
   "services/proxy_service.rs": {
    "api": 1
   },
   "services/quota/http.rs": {
-   "api": 10
-  },
-  "services/quota/mod.rs": {
-   "api": 1
+   "api": 9
   },
   "services/rpm_publish_service.rs": {
    "api": 1
   },
   "services/rpm_repodata_builder.rs": {
-   "api": 4
+   "api": 3
   },
   "services/sbom_service.rs": {
    "api": 4
@@ -126,7 +120,7 @@
    "api": 4
   },
   "services/scan_worker.rs": {
-   "api": 4
+   "api": 3
   },
   "services/scheduler_service.rs": {
    "api": 5
@@ -139,9 +133,6 @@
   },
   "services/trash_service.rs": {
    "api": 1
-  },
-  "services/vuln_db_status.rs": {
-   "api": 3
   },
   "services/webhook_producer.rs": {
    "api": 1

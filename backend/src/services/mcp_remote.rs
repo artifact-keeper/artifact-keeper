@@ -40,11 +40,11 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
-use crate::api::SharedState;
 use crate::formats::mcp::{
     self as fmt, McpError, PackagePin, PackagePolicy, RegistryState, ServerJson, ServerStatus,
 };
 use crate::models::repository::RepositoryFormat;
+use crate::services::app_state::SharedState;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
 };

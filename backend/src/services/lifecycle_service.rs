@@ -79,7 +79,7 @@ pub use derived_state::SweepDerivedState;
 /// Run the steps a format handler's bulk soft delete owed with
 /// [`owe_fanout_in_tx`] in its transaction (#6489), once it commits
 pub(crate) async fn finish_bulk_delete(
-    state: &crate::api::AppState,
+    state: &crate::services::app_state::AppState,
     repository_id: Uuid,
     deleted_at: DateTime<Utc>,
 ) {

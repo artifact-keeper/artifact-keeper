@@ -18,8 +18,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::RepoInfo;
-use crate::api::SharedState;
 use crate::error::{AppError, Result};
+use crate::services::app_state::SharedState;
 use crate::services::audit_service::AuditAction;
 use crate::services::mcp_curation::{
     self as cur, ServePolicy, NAME_ROW_VERSION, STATUS_APPROVED, STATUS_BLOCKED, STATUS_PENDING,
