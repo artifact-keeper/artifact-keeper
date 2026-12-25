@@ -13460,9 +13460,10 @@ fn proxy_scan_notification_action(
 /// by severity stably (preserving scanner order within a severity) and dedupe
 /// on the CVE id before truncating.
 fn proxy_scan_notification_cve_ids(
-    findings: &[crate::services::scanner_service::ProxyFinding],
+    findings: &[crate::models::security::ProxyFinding],
 ) -> Vec<&str> {
-    let mut sorted: Vec<&crate::services::scanner_service::ProxyFinding> = findings.iter().collect();
+    let mut sorted: Vec<&crate::models::security::ProxyFinding> =
+        findings.iter().collect();
     sorted.sort_by(|a, b| {
         crate::services::sbom_service::severity_rank(&b.severity)
             .cmp(&crate::services::sbom_service::severity_rank(&a.severity))
