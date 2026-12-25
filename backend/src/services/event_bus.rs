@@ -24,6 +24,8 @@ pub struct DomainEvent {
     pub timestamp: String,
     /// Structured detail for events whose payload carries more than an entity
     /// id (#5160). Deliberately optional: existing events keep their v1 shape.
+    /// This is also visible to event-stream subscribers; the webhook producer
+    /// flattens it into the delivery envelope.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
 }
