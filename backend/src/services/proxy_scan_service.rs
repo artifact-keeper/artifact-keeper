@@ -131,6 +131,33 @@ impl ProxySeverityGate {
     pub fn is_record_only(self) -> bool {
         matches!(self, Self::RecordOnly)
     }
+
+    /// Encode the effective gate on a queued `proxy_file` job (#5160), so the
+    /// worker reports the policy that actually decided this pull rather than
+    /// re-deriving it from the member repository's own config.
+    pub fn as_db_str(self) -> String {
+        match self {
+            Self::BlockOnAny => "block_on_any".to_string(),
+            Self::RecordOnly => "record_only".to_string(),
+            Self::Threshold(severity) => format!("threshold:{}", severity.as_str()),
+        }
+    }
+
+    /// Decode a gate stored on a queued `proxy_file` job; unknown or NULL
+    /// values fall back to the historical `BlockOnAny` posture.
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw {
+            "record_only" => Self::RecordOnly,
+            "block_on_any" => Self::BlockOnAny,
+            rest => match rest
+                .strip_prefix("threshold:")
+                .and_then(Severity::from_str_loose)
+            {
+                Some(severity) => Self::Threshold(severity),
+                None => Self::BlockOnAny,
+            },
+        }
+    }
 }
 
 /// Whether a cached verdict may be reused for a fresh pull.

@@ -594,6 +594,12 @@ async fn scan_proxy_file(state: &SharedState, job: &ScanJob) -> Result<(), JobFa
         .expected_component()
         .map_err(|e| JobFailure::Retryable(format!("cannot assert the queued identity: {e}")))?;
 
+    let severity_gate = job
+        .severity_gate
+        .as_deref()
+        .map(crate::services::proxy_scan_service::ProxySeverityGate::from_db_str)
+        .unwrap_or(crate::services::proxy_scan_service::ProxySeverityGate::BlockOnAny);
+
     proxy_helpers::proxy_scan_and_record(
         state,
         repo_id,
@@ -603,6 +609,7 @@ async fn scan_proxy_file(state: &SharedState, job: &ScanJob) -> Result<(), JobFa
         expected.as_ref(),
         &proxy_helpers::ProxyScanMode::File,
         DEFAULT_JOB_BUDGET,
+        severity_gate,
     )
     .await
     .map(|_| ())

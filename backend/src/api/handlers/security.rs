@@ -4757,6 +4757,12 @@ async fn rescan_proxy_cached_path(
     // (a `clean` on fewer components, or a request-pinned verdict it neither
     // graded as that coordinate nor found at least as severe, #5628; see
     // `rescan_replacement`); that is inconclusive too.
+    let severity_gate = crate::api::handlers::proxy_helpers::remote_scan_policy(&state.db, repo.id)
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, gate)| gate)
+        .unwrap_or(crate::services::proxy_scan_service::ProxySeverityGate::BlockOnAny);
     let verdict = match crate::api::handlers::proxy_helpers::proxy_rescan_and_record(
         &state,
         repo.id,
@@ -4766,6 +4772,7 @@ async fn rescan_proxy_cached_path(
         os_pin.as_ref(),
         &mode,
         budget,
+        severity_gate,
     )
     .await
     {

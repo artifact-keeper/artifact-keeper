@@ -12778,10 +12778,20 @@ pub(crate) async fn proxy_scan_and_record(
     expected: Option<&crate::services::scanner_service::ExpectedComponent>,
     mode: &ProxyScanMode,
     budget: std::time::Duration,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     scan_and_record(
-        state, repo_id, digest, synthetic, bytes, expected, mode, budget, false,
+        state,
+        repo_id,
+        digest,
+        synthetic,
+        bytes,
+        expected,
+        mode,
+        budget,
+        false,
+        severity_gate,
     )
     .await
 }
@@ -12818,6 +12828,7 @@ fn scan_file_in_flight(
     bytes: &Bytes,
     expected: Option<crate::services::scanner_service::ExpectedComponent>,
     intent: crate::api::handlers::proxy_scan_inflight::ScanIntent,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> std::result::Result<
     Option<crate::api::handlers::proxy_scan_inflight::ScanWaiter>,
     crate::api::handlers::proxy_scan_inflight::TableFull,
@@ -12871,8 +12882,8 @@ fn scan_file_in_flight(
         };
         ticket.report(ScanProgress::Running(tokio::time::Instant::now()));
         let pss = crate::services::proxy_scan_service::ProxyScanService::new(state.db.clone());
-        let observed = match pss.lookup_verdict(&digest, PROXY_SCAN_TYPE).await {
-            Ok(row) => row.map(|row| row.scanned_at),
+        let stored_row = match pss.lookup_verdict(&digest, PROXY_SCAN_TYPE).await {
+            Ok(row) => row,
             Err(e) => {
                 tracing::warn!(
                     repo_id = %repo_id, file = %synthetic.name, error = %e,
@@ -12882,6 +12893,7 @@ fn scan_file_in_flight(
                 return;
             }
         };
+        let observed = stored_row.as_ref().map(|row| row.scanned_at);
         let scanned = run_scan_within(
             &state,
             repo_id,
@@ -12936,6 +12948,29 @@ fn scan_file_in_flight(
             ticket.report(ScanProgress::Done(Err(ProxyScanInconclusive::ScanFailed)));
             return;
         }
+        if matches!(recorded, Ok(true))
+            && verdict.verdict_token() == crate::services::proxy_scan_service::VERDICT_VULNERABLE
+            && claim_proxy_scan_notification(
+                &state.db,
+                repo_id,
+                &digest,
+                verdict.verdict_token(),
+                verdict.max_severity_token(),
+            )
+            .await
+        {
+            emit_proxy_scan_vulnerable(
+                &state,
+                repo_id,
+                &digest,
+                &verdict,
+                expected.as_ref(),
+                &ProxyScanMode::File,
+                &synthetic.name,
+                severity_gate,
+            )
+            .await;
+        }
         // Only what the gate's decision reads goes to the requests waiting.
         ticket.report(ScanProgress::Done(Ok(
             crate::services::scanner_service::ProxyScanVerdict {
@@ -12973,6 +13008,7 @@ async fn wait_for_file_scan(
     synthetic: crate::models::artifact::Artifact,
     bytes: &Bytes,
     expected: Option<&crate::services::scanner_service::ExpectedComponent>,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     use crate::api::handlers::proxy_scan_inflight::{wait_for_verdict, ScanIntent};
@@ -12988,6 +13024,7 @@ async fn wait_for_file_scan(
         bytes,
         expected.cloned(),
         ScanIntent::Wait,
+        severity_gate,
     )
     .map_err(|_| ProxyScanInconclusive::BudgetExceeded)?
     .expect("a caller that waits gets a waiter");
@@ -13061,10 +13098,20 @@ pub(crate) async fn proxy_rescan_and_record(
     expected: Option<&crate::services::scanner_service::ExpectedComponent>,
     mode: &ProxyScanMode,
     budget: std::time::Duration,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     scan_and_record(
-        state, repo_id, digest, synthetic, bytes, expected, mode, budget, true,
+        state,
+        repo_id,
+        digest,
+        synthetic,
+        bytes,
+        expected,
+        mode,
+        budget,
+        true,
+        severity_gate,
     )
     .await
 }
@@ -13176,6 +13223,7 @@ async fn scan_and_record(
     mode: &ProxyScanMode,
     budget: std::time::Duration,
     rescan: bool,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> std::result::Result<crate::services::scanner_service::ProxyScanVerdict, ProxyScanInconclusive>
 {
     let filename = synthetic.name.clone();
@@ -13188,6 +13236,8 @@ async fn scan_and_record(
     let mut pin = expected.map(crate::services::scanner_service::ExpectedComponent::pin_identity);
     // A rescan writes only over the row its replacement rule compared with.
     let mut observed = None;
+    // #5160: notification dedup is per (digest, repository) in
+    // proxy_scan_notifications, claimed by claim_proxy_scan_notification.
     if rescan {
         // #3396, #5628: see `rescan_replacement`. An unreadable stored row
         // cannot be compared, so it is inconclusive too.
@@ -13252,7 +13302,361 @@ async fn scan_and_record(
         return Err(ProxyScanInconclusive::ScanFailed);
     }
     record_verdict_detail(&pss, repo_id, digest, &filename, &verdict).await;
+    if written
+        && verdict.verdict_token() == crate::services::proxy_scan_service::VERDICT_VULNERABLE
+        && claim_proxy_scan_notification(
+            &state.db,
+            repo_id,
+            digest,
+            verdict.verdict_token(),
+            verdict.max_severity_token(),
+        )
+        .await
+    {
+        emit_proxy_scan_vulnerable(
+            state,
+            repo_id,
+            digest,
+            &verdict,
+            expected,
+            mode,
+            &filename,
+            severity_gate,
+        )
+        .await;
+    }
     Ok(verdict)
+}
+
+// ---------------------------------------------------------------------------
+// proxy_scan.vulnerable notification (#5160)
+// ---------------------------------------------------------------------------
+
+/// Most CVE ids included in a `proxy_scan.vulnerable` payload. Enough to make
+/// the alert actionable without turning the webhook into a full CVE export.
+const PROXY_SCAN_NOTIFY_MAX_CVES: usize = 20;
+
+/// Claim the per-repo notification slot for a vulnerable digest (#5160).
+///
+/// Verdict rows are digest-keyed and shared across repositories, but webhook
+/// receivers are repo-scoped. Dedup is therefore per (digest, repository_id),
+/// and we also notify when max severity escalates on a rescan.
+async fn claim_proxy_scan_notification(
+    db: &sqlx::PgPool,
+    repo_id: Uuid,
+    digest: &str,
+    verdict: &str,
+    max_severity: Option<&str>,
+) -> bool {
+    claim_proxy_scan_notification_result(db, repo_id, digest, verdict, max_severity)
+        .await
+        .unwrap_or(false)
+}
+
+/// `Some(true)` when this repository should be notified, `Some(false)` when
+/// the dedup row already covers this verdict/severity, and `None` on a DB
+/// failure (so the caller can retry on a later pull).
+async fn claim_proxy_scan_notification_result(
+    db: &sqlx::PgPool,
+    repo_id: Uuid,
+    digest: &str,
+    verdict: &str,
+    max_severity: Option<&str>,
+) -> Option<bool> {
+    let row = sqlx::query_scalar::<_, i32>(
+        r#"INSERT INTO proxy_scan_notifications (checksum_sha256, repository_id, verdict, max_severity, notified_at)
+           VALUES ($1, $2, $3, $4, now())
+           ON CONFLICT (checksum_sha256, repository_id) DO UPDATE
+           SET verdict = EXCLUDED.verdict,
+               max_severity = EXCLUDED.max_severity,
+               notified_at = now()
+           WHERE proxy_scan_notifications.verdict IS DISTINCT FROM EXCLUDED.verdict
+              OR CASE COALESCE(proxy_scan_notifications.max_severity, '__none__')
+                    WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
+                    WHEN 'low' THEN 3 WHEN 'info' THEN 4 ELSE 5 END
+               > CASE COALESCE(EXCLUDED.max_severity, '__none__')
+                    WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2
+                    WHEN 'low' THEN 3 WHEN 'info' THEN 4 ELSE 5 END
+           RETURNING 1"#,
+    )
+    .bind(digest)
+    .bind(repo_id)
+    .bind(verdict)
+    .bind(max_severity)
+    .fetch_optional(db)
+    .await;
+    match row {
+        Ok(Some(_)) => Some(true),
+        Ok(None) => Some(false),
+        Err(e) => {
+            tracing::warn!(
+                repo_id = %repo_id, digest = %digest, error = %e,
+                "could not claim proxy_scan.vulnerable notification dedup row; skipping notification"
+            );
+            None
+        }
+    }
+}
+
+/// The identity of the thing that was scanned, for the webhook payload.
+#[derive(Debug, PartialEq, Eq)]
+struct ScannedSubject<'a> {
+    package_name: Option<&'a str>,
+    package_version: Option<&'a str>,
+    image: Option<&'a str>,
+    tag: Option<&'a str>,
+}
+
+/// Derive package/version or image/tag from the scan context (#5160).
+///
+/// A first-scan file path carries its coordinate in `expected`; a rescan
+/// intentionally does not pin one, so its package fields are absent. OCI
+/// scans name the manifest `image:reference` in `filename` and carry the
+/// image in the mode's context.
+fn scanned_subject<'a>(
+    expected: Option<&'a crate::services::scanner_service::ExpectedComponent>,
+    mode: &'a ProxyScanMode,
+    filename: &'a str,
+) -> ScannedSubject<'a> {
+    if let ProxyScanMode::OciImage(ctx) = mode {
+        let tag = filename
+            .strip_prefix(&format!("{}:", ctx.image))
+            .filter(|reference| crate::api::handlers::oci_v2::oci_reference_is_tag(reference));
+        return ScannedSubject {
+            package_name: None,
+            package_version: None,
+            image: Some(&ctx.image),
+            tag,
+        };
+    }
+    ScannedSubject {
+        package_name: expected.map(|e| e.name.as_str()),
+        package_version: expected.map(|e| e.version.as_str()),
+        image: None,
+        tag: None,
+    }
+}
+
+/// The `action` token reported in a `proxy_scan.vulnerable` payload (#5160).
+///
+/// This is the policy that applies to the repository, computed from the same
+/// severity gate the serve path uses: record-only never blocks, a configured
+/// threshold can let a lower-severity verdict through, everything else blocks.
+fn proxy_scan_notification_action(
+    gate: crate::services::proxy_scan_service::ProxySeverityGate,
+    max_severity: Option<crate::models::security::Severity>,
+) -> &'static str {
+    use crate::services::proxy_scan_service::ProxySeverityGate;
+    match gate {
+        ProxySeverityGate::RecordOnly => "served_record_only",
+        gate if gate.blocks(max_severity) => "blocked",
+        _ => "served_below_threshold",
+    }
+}
+
+/// At most `PROXY_SCAN_NOTIFY_MAX_CVES` distinct CVE ids for the notification
+/// payload, most severe first (#5160 review). Findings arrive in scanner order
+/// and can repeat a CVE across (component, version) rows, so sort descending
+/// by severity stably (preserving scanner order within a severity) and dedupe
+/// on the CVE id before truncating.
+fn proxy_scan_notification_cve_ids(
+    findings: &[crate::models::security::ProxyFinding],
+) -> Vec<&str> {
+    let mut sorted: Vec<&crate::models::security::ProxyFinding> = findings.iter().collect();
+    sorted.sort_by(|a, b| {
+        crate::services::sbom_service::severity_rank(&b.severity)
+            .cmp(&crate::services::sbom_service::severity_rank(&a.severity))
+    });
+    let mut seen = std::collections::HashSet::new();
+    sorted
+        .into_iter()
+        .filter(|f| seen.insert(f.cve_id.as_str()))
+        .take(PROXY_SCAN_NOTIFY_MAX_CVES)
+        .map(|f| f.cve_id.as_str())
+        .collect()
+}
+
+/// Publish `proxy_scan.vulnerable` after a successful verdict write (#5160).
+///
+/// Best-effort: a failed metadata read must never turn a recorded verdict into
+/// a failed pull. `severity_gate` is the effective gate that decided this pull
+/// (the stricter-of-two combined policy on a virtual pull), so the reported
+/// `action` matches the serve path. The repository key/format are read from
+/// the DB. Repository scoping rides on `emit_for_repo_with_data`, so only
+/// webhooks for this repository (or global ones) receive it.
+#[allow(clippy::too_many_arguments)]
+async fn emit_proxy_scan_vulnerable(
+    state: &crate::api::SharedState,
+    repo_id: Uuid,
+    digest: &str,
+    verdict: &crate::services::scanner_service::ProxyScanVerdict,
+    expected: Option<&crate::services::scanner_service::ExpectedComponent>,
+    mode: &ProxyScanMode,
+    filename: &str,
+    gate: crate::services::proxy_scan_service::ProxySeverityGate,
+) {
+    #[derive(sqlx::FromRow)]
+    struct ScanContextRow {
+        repository_key: String,
+        repository_format: String,
+    }
+
+    let row: Option<ScanContextRow> = sqlx::query_as(
+        r#"SELECT r.key AS repository_key, r.format::text AS repository_format
+           FROM repositories r
+           WHERE r.id = $1"#,
+    )
+    .bind(repo_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+
+    let Some(row) = row else {
+        tracing::warn!(
+            repo_id = %repo_id, digest = %digest,
+            "could not read repository context for proxy_scan.vulnerable webhook; skipping it"
+        );
+        return;
+    };
+    let subject = scanned_subject(expected, mode, filename);
+    // The stored counts exclude info findings; `findings_count` includes
+    // them, so the difference is the info count (floored against inconsistent
+    // legacy rows).
+    let info_count = (verdict.findings_count
+        - verdict.critical_count
+        - verdict.high_count
+        - verdict.medium_count
+        - verdict.low_count)
+        .max(0);
+    let cve_ids = proxy_scan_notification_cve_ids(&verdict.findings);
+
+    let data = serde_json::json!({
+        "repository_key": row.repository_key,
+        "repository_format": row.repository_format,
+        "filename": filename,
+        "package_name": subject.package_name,
+        "package_version": subject.package_version,
+        "image": subject.image,
+        "tag": subject.tag,
+        "digest": digest,
+        "max_severity": verdict.max_severity_token(),
+        "findings_count": verdict.findings_count,
+        "critical_count": verdict.critical_count,
+        "high_count": verdict.high_count,
+        "medium_count": verdict.medium_count,
+        "low_count": verdict.low_count,
+        "info_count": info_count,
+        "action": proxy_scan_notification_action(gate, verdict.max_severity),
+        "cve_ids": cve_ids,
+    });
+
+    state
+        .event_bus
+        .emit_for_repo_with_data("proxy_scan.vulnerable", digest, repo_id, None, data);
+}
+
+/// Short in-process dedup for the cached `BlockCached` notification path: a
+/// burst of pulls of the same vulnerable digest in one repository must not
+/// write a claim row per pull (#5160). The DB claim is authoritative across
+/// replicas; this only keeps the hot path off the database.
+static RECENT_CACHED_PROXY_SCAN_NOTIFICATIONS: once_cell::sync::Lazy<
+    moka::future::Cache<(Uuid, String), ()>,
+> = once_cell::sync::Lazy::new(|| {
+    moka::future::Cache::builder()
+        .max_capacity(100_000)
+        .time_to_live(std::time::Duration::from_secs(60))
+        .build()
+});
+
+/// Notify a repository that pulls a digest whose vulnerable verdict was
+/// recorded by another repository (#5160).
+///
+/// Verdicts are digest-keyed and shared, but webhook receivers are
+/// repo-scoped, so pulling an already-scanned vulnerable digest through a
+/// second repository must still notify that repository's receivers once. The
+/// in-process guard collapses a burst, and the claim/emit run on a spawned
+/// task so the request path does not wait on them.
+#[allow(clippy::too_many_arguments)]
+async fn notify_cached_proxy_scan_vulnerable(
+    state: &crate::api::SharedState,
+    repo_id: Uuid,
+    filename: &str,
+    digest: &str,
+    row: &crate::services::proxy_scan_service::ProxyScanRow,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
+    identity: &ProxyScanIdentity,
+    mode: &ProxyScanMode,
+) {
+    use crate::services::scanner_service::ProxyScanVerdict;
+
+    let key = (repo_id, digest.to_string());
+    if !RECENT_CACHED_PROXY_SCAN_NOTIFICATIONS
+        .entry(key.clone())
+        .or_insert(())
+        .await
+        .is_fresh()
+    {
+        return;
+    }
+
+    let state = state.clone();
+    let row = row.clone();
+    let filename = filename.to_string();
+    let digest = digest.to_string();
+    let mode = mode.clone();
+    let expected = match identity {
+        ProxyScanIdentity::Established(e) => Some(e.clone()),
+        ProxyScanIdentity::Unestablished | ProxyScanIdentity::NotApplicable => None,
+    };
+    tokio::spawn(async move {
+        let claimed = claim_proxy_scan_notification_result(
+            &state.db,
+            repo_id,
+            &digest,
+            crate::services::proxy_scan_service::VERDICT_VULNERABLE,
+            row.max_severity.as_deref(),
+        )
+        .await;
+        match claimed {
+            Some(true) => {}
+            // A DB fault should not suppress the next pull's retry.
+            None => {
+                RECENT_CACHED_PROXY_SCAN_NOTIFICATIONS
+                    .invalidate(&key)
+                    .await;
+                return;
+            }
+            Some(false) => return,
+        }
+        let verdict = ProxyScanVerdict {
+            findings_count: row.findings_count,
+            critical_count: row.critical_count,
+            high_count: row.high_count,
+            medium_count: row.medium_count,
+            low_count: row.low_count,
+            max_severity: row
+                .max_severity
+                .as_deref()
+                .and_then(crate::models::security::Severity::from_str_loose),
+            scanner_version: row.scanner_version.clone(),
+            packages: Vec::new(),
+            scan_completeness: None,
+            findings: Vec::new(),
+            components_cataloged: None,
+        };
+        emit_proxy_scan_vulnerable(
+            &state,
+            repo_id,
+            &digest,
+            &verdict,
+            expected.as_ref(),
+            &mode,
+            &filename,
+            severity_gate,
+        )
+        .await;
+    });
 }
 
 /// Run the scanners over `bytes` within `budget`, under `slot` when the caller
@@ -14020,6 +14424,7 @@ fn in_memory_proxy_file_job(
     digest: &str,
     size_bytes: i64,
     expected: Option<&crate::services::scanner_service::ExpectedComponent>,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> crate::services::scan_queue::ScanJob {
     crate::services::scan_queue::ScanJob {
         id: Uuid::new_v4(),
@@ -14035,6 +14440,7 @@ fn in_memory_proxy_file_job(
         expected_ecosystem: expected.map(|e| e.ecosystem.as_db_str().to_string()),
         expected_name: expected.map(|e| e.name.clone()),
         expected_version: expected.map(|e| e.version.clone()),
+        severity_gate: Some(severity_gate.as_db_str()),
         artifact_id: None,
         prepared: None,
         bypass_dedup: false,
@@ -14073,6 +14479,7 @@ async fn start_proxy_regrade(
     bytes: &Bytes,
     identity: &ProxyScanIdentity,
     mode: &ProxyScanMode,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) {
     use crate::services::metrics_service::record_proxy_scan_regrade;
     let expected = match identity {
@@ -14100,6 +14507,7 @@ async fn start_proxy_regrade(
             bytes.len() as i64,
             expected.as_ref(),
             crate::services::scan_queue::PRIORITY_REGRADE,
+            severity_gate,
         )
         .await
         {
@@ -14121,6 +14529,7 @@ async fn start_proxy_regrade(
                 digest,
                 bytes.len() as i64,
                 expected.as_ref(),
+                severity_gate,
             );
             let state = state.clone();
             tokio::spawn(async move {
@@ -14178,6 +14587,7 @@ async fn start_proxy_regrade(
             expected.as_ref(),
             &mode,
             budget,
+            severity_gate,
         ))
         .await;
     });
@@ -14211,11 +14621,19 @@ async fn enqueue_proxy_file_scan(
     size_bytes: i64,
     expected: Option<&crate::services::scanner_service::ExpectedComponent>,
     priority: i16,
+    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> bool {
     let queue = crate::services::scan_queue::ScanQueue::new(state.db.clone());
     match queue
-        .enqueue_proxy_file(
-            repo_id, cache_path, digest, None, size_bytes, expected, priority,
+        .enqueue_proxy_file_with_gate(
+            repo_id,
+            cache_path,
+            digest,
+            None,
+            size_bytes,
+            expected,
+            priority,
+            Some(severity_gate.as_db_str().as_str()),
         )
         .await
     {
@@ -14434,12 +14852,37 @@ async fn decide_proxy_scan_serve(
         current_version.as_deref(),
     ) {
         start_proxy_regrade(
-            state, repo_id, digest, cache_path, &synthetic, bytes, &identity, &mode,
+            state,
+            repo_id,
+            digest,
+            cache_path,
+            &synthetic,
+            bytes,
+            &identity,
+            &mode,
+            severity_gate,
         )
         .await;
     }
     match decision {
         ServeDecision::BlockCached => {
+            // #5160: a second repository pulling an already-scanned vulnerable
+            // digest never reaches the verdict-write notification path, so
+            // claim/emit its own repo-scoped alert here before the serve
+            // decision returns.
+            if let Some(row) = row.as_ref() {
+                notify_cached_proxy_scan_vulnerable(
+                    state,
+                    repo_id,
+                    filename,
+                    digest,
+                    row,
+                    severity_gate,
+                    &identity,
+                    &mode,
+                )
+                .await;
+            }
             // #3243 stage 3 / #3246: a repo that explicitly opted in via
             // `block_on_policy_violation` applies its `severity_threshold` to
             // the stored verdict — see [`stored_verdict_blocks_under_gate`].
@@ -14499,6 +14942,7 @@ async fn decide_proxy_scan_serve(
                             bytes.len() as i64,
                             expected,
                             crate::services::scan_queue::PRIORITY_CLIENT_WAITING,
+                            severity_gate,
                         )
                         .await
                 }
@@ -14517,11 +14961,28 @@ async fn decide_proxy_scan_serve(
                 )
                 .await
             } else if matches!(mode, ProxyScanMode::File) {
-                wait_for_file_scan(state, repo_id, digest, synthetic, bytes, expected).await
+                wait_for_file_scan(
+                    state,
+                    repo_id,
+                    digest,
+                    synthetic,
+                    bytes,
+                    expected,
+                    severity_gate,
+                )
+                .await
             } else {
                 let budget = proxy_scan_mode_budget(&mode);
                 proxy_scan_and_record(
-                    state, repo_id, digest, &synthetic, bytes, expected, &mode, budget,
+                    state,
+                    repo_id,
+                    digest,
+                    &synthetic,
+                    bytes,
+                    expected,
+                    &mode,
+                    budget,
+                    severity_gate,
                 )
                 .await
             };
@@ -14588,6 +15049,7 @@ async fn decide_proxy_scan_serve(
                         bytes.len() as i64,
                         expected.as_ref(),
                         crate::services::scan_queue::PRIORITY_BACKFILL,
+                        severity_gate,
                     )
                     .await
                 {
@@ -14606,6 +15068,7 @@ async fn decide_proxy_scan_serve(
                     bytes,
                     expected,
                     crate::api::handlers::proxy_scan_inflight::ScanIntent::Background,
+                    severity_gate,
                 );
                 return ProxyScanServeOutcome::Serve(ProxyScanServed::Pending);
             }
@@ -14620,6 +15083,7 @@ async fn decide_proxy_scan_serve(
                     expected.as_ref(),
                     &mode,
                     budget,
+                    severity_gate,
                 )
                 .await;
             });
@@ -17109,7 +17573,7 @@ mod tests {
     use super::*;
     use axum::http::StatusCode;
 
-    use crate::services::proxy_scan_service::ProxyScanRow;
+    use crate::services::proxy_scan_service::{ProxyScanRow, ProxySeverityGate};
 
     #[tokio::test]
     async fn backfill_enqueue_is_claimed_once_per_repo_and_digest() {
@@ -17118,6 +17582,121 @@ mod tests {
         assert!(!claim_backfill_enqueue(repo, "d1").await);
         assert!(claim_backfill_enqueue(repo, "d2").await);
         assert!(claim_backfill_enqueue(Uuid::new_v4(), "d1").await);
+    }
+
+    // -----------------------------------------------------------------------
+    // proxy_scan.vulnerable notification (#5160)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn scanned_subject_reports_either_a_package_or_an_image() {
+        use crate::services::scanner_service::{ComponentEcosystem, ExpectedComponent};
+
+        let npm = ExpectedComponent::new(ComponentEcosystem::Npm, "minimist", "1.2.5");
+        assert_eq!(
+            scanned_subject(Some(&npm), &ProxyScanMode::File, "minimist-1.2.5.tgz"),
+            ScannedSubject {
+                package_name: Some("minimist"),
+                package_version: Some("1.2.5"),
+                image: None,
+                tag: None,
+            }
+        );
+        // A rescan has no pin, so the package identity is absent rather than
+        // guessed from the file name.
+        assert_eq!(
+            scanned_subject(None, &ProxyScanMode::File, "minimist-1.2.5.tgz"),
+            ScannedSubject {
+                package_name: None,
+                package_version: None,
+                image: None,
+                tag: None,
+            }
+        );
+
+        let oci = ProxyScanMode::OciImage(OciImageScanCtx {
+            repo_id: Uuid::nil(),
+            repo_key: "docker".to_string(),
+            repo_type: "remote".to_string(),
+            location: crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: "/tmp/proxy".to_string(),
+            },
+            image: "library/alpine".to_string(),
+            upstream_url: None,
+        });
+        assert_eq!(
+            scanned_subject(None, &oci, "library/alpine:3.19"),
+            ScannedSubject {
+                package_name: None,
+                package_version: None,
+                image: Some("library/alpine"),
+                tag: Some("3.19"),
+            }
+        );
+        // A pull by digest builds `image:sha256:...`, which is not a tag.
+        assert_eq!(
+            scanned_subject(None, &oci, "library/alpine:sha256:abcdef0123456789"),
+            ScannedSubject {
+                package_name: None,
+                package_version: None,
+                image: Some("library/alpine"),
+                tag: None,
+            }
+        );
+    }
+
+    #[test]
+    fn notification_action_mirrors_the_serve_gate() {
+        use crate::models::security::Severity;
+        use crate::services::proxy_scan_service::ProxySeverityGate;
+
+        assert_eq!(
+            proxy_scan_notification_action(ProxySeverityGate::RecordOnly, Some(Severity::Critical)),
+            "served_record_only"
+        );
+        assert_eq!(
+            proxy_scan_notification_action(ProxySeverityGate::BlockOnAny, None),
+            "blocked"
+        );
+        assert_eq!(
+            proxy_scan_notification_action(
+                ProxySeverityGate::Threshold(Severity::High),
+                Some(Severity::Critical)
+            ),
+            "blocked"
+        );
+        assert_eq!(
+            proxy_scan_notification_action(
+                ProxySeverityGate::Threshold(Severity::High),
+                Some(Severity::Medium)
+            ),
+            "served_below_threshold"
+        );
+    }
+
+    #[test]
+    fn notification_cve_ids_are_severity_sorted_and_deduplicated() {
+        use crate::models::security::ProxyFinding;
+        let finding = |cve: &str, severity: &str| ProxyFinding {
+            cve_id: cve.to_string(),
+            severity: severity.to_string(),
+            package_name: Some("pkg".to_string()),
+            package_version: Some("1.0".to_string()),
+            fixed_version: None,
+            title: None,
+        };
+        let findings = vec![
+            finding("CVE-1", "low"),
+            finding("CVE-2", "critical"),
+            finding("CVE-1", "critical"),
+            finding("CVE-3", "high"),
+            finding("CVE-2", "low"),
+        ];
+        assert_eq!(
+            proxy_scan_notification_cve_ids(&findings),
+            vec!["CVE-2", "CVE-1", "CVE-3"]
+        );
     }
 
     #[test]
@@ -18030,6 +18609,7 @@ mod tests {
             None,
             &ProxyScanMode::File,
             std::time::Duration::from_millis(5),
+            ProxySeverityGate::BlockOnAny,
         )
         .await;
         assert!(matches!(result, Err(ProxyScanInconclusive::NoScanner)));
@@ -18117,6 +18697,7 @@ mod tests {
                     None,
                     &ProxyScanMode::File,
                     std::time::Duration::from_secs(30),
+                    ProxySeverityGate::BlockOnAny,
                 )
                 .await
                 .is_ok()
@@ -35472,5 +36053,103 @@ mod virtual_limit_refusal_walk_tests_6589 {
                 .expect_err("no member serves");
             assert_eq!(resp.status(), want, "{kinds:?}");
         }
+    }
+}
+
+/// #5160: `claim_proxy_scan_notification` dedups `proxy_scan.vulnerable` per
+/// (digest, repository) and re-fires only when the max severity escalates.
+#[cfg(test)]
+mod proxy_scan_notification_claim_tests {
+    use super::claim_proxy_scan_notification;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::proxy_scan_service::VERDICT_VULNERABLE;
+
+    async fn stored_severity(
+        pool: &sqlx::PgPool,
+        digest: &str,
+        repo_id: uuid::Uuid,
+    ) -> Option<String> {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT max_severity FROM proxy_scan_notifications \
+             WHERE checksum_sha256 = $1 AND repository_id = $2",
+        )
+        .bind(digest)
+        .bind(repo_id)
+        .fetch_one(pool)
+        .await
+        .expect("dedup row exists")
+    }
+
+    #[tokio::test]
+    async fn claim_dedups_per_repo_and_refires_only_on_escalation_5160() {
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let pool = &fx.pool;
+        let repo_a = fx.repo_id;
+        let digest = format!("{:0>64}", uuid::Uuid::new_v4().simple());
+        let claim = |repo, sev: Option<&'static str>| {
+            let digest = digest.clone();
+            async move {
+                claim_proxy_scan_notification(pool, repo, &digest, VERDICT_VULNERABLE, sev).await
+            }
+        };
+
+        // First claim for (digest, repo A) wins.
+        assert!(
+            claim(repo_a, Some("medium")).await,
+            "first claim must notify"
+        );
+        assert_eq!(
+            stored_severity(pool, &digest, repo_a).await.as_deref(),
+            Some("medium")
+        );
+
+        // Same severity again: deduped.
+        assert!(
+            !claim(repo_a, Some("medium")).await,
+            "repeat at same severity must not notify"
+        );
+
+        // Escalation medium -> critical: notifies and records the new level.
+        assert!(
+            claim(repo_a, Some("critical")).await,
+            "escalation must notify"
+        );
+        assert_eq!(
+            stored_severity(pool, &digest, repo_a).await.as_deref(),
+            Some("critical")
+        );
+
+        // De-escalation critical -> low: deduped, row keeps the higher level.
+        assert!(
+            !claim(repo_a, Some("low")).await,
+            "de-escalation must not notify"
+        );
+        assert_eq!(
+            stored_severity(pool, &digest, repo_a).await.as_deref(),
+            Some("critical")
+        );
+
+        // Same digest in a second repository: its own slot, notifies once.
+        let (repo_b, _, dir_b) = tdh::create_repo(pool, "remote", "npm").await;
+        assert!(
+            claim(repo_b, Some("low")).await,
+            "a second repo must get its own notification"
+        );
+        assert!(
+            !claim(repo_b, Some("low")).await,
+            "and dedup within that repo"
+        );
+        assert_eq!(
+            stored_severity(pool, &digest, repo_b).await.as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            stored_severity(pool, &digest, repo_a).await.as_deref(),
+            Some("critical")
+        );
+
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }

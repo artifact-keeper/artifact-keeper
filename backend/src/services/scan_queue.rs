@@ -425,6 +425,7 @@ pub struct ScanJob {
     pub expected_ecosystem: Option<String>,
     pub expected_name: Option<String>,
     pub expected_version: Option<String>,
+    pub severity_gate: Option<String>,
     pub artifact_id: Option<Uuid>,
     pub prepared: Option<serde_json::Value>,
     pub bypass_dedup: bool,
@@ -569,13 +570,40 @@ impl ScanQueue {
         expected: Option<&crate::services::scanner_service::ExpectedComponent>,
         priority: i16,
     ) -> Result<bool> {
+        self.enqueue_proxy_file_with_gate(
+            repository_id,
+            cache_path,
+            digest,
+            content_type,
+            size_bytes,
+            expected,
+            priority,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::enqueue_proxy_file`] carrying the effective combined severity
+    /// gate (#5160), so the worker reports the policy that decided this pull.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_proxy_file_with_gate(
+        &self,
+        repository_id: Uuid,
+        cache_path: &str,
+        digest: &str,
+        content_type: Option<&str>,
+        size_bytes: i64,
+        expected: Option<&crate::services::scanner_service::ExpectedComponent>,
+        priority: i16,
+        severity_gate: Option<&str>,
+    ) -> Result<bool> {
         use sqlx::Row;
         let result = sqlx::query(
             r#"
             INSERT INTO scan_queue
                 (kind, priority, repository_id, cache_path, digest, content_type, size_bytes,
-                 expected_ecosystem, expected_name, expected_version)
-            VALUES ('proxy_file', $1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 expected_ecosystem, expected_name, expected_version, severity_gate)
+            VALUES ('proxy_file', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             -- A waiting fail-closed pull must overtake queued backfill; GREATEST
             -- only ever raises, so backfill cannot demote it.
             ON CONFLICT (kind, digest)
@@ -597,6 +625,7 @@ impl ScanQueue {
         .bind(expected.map(|e| e.ecosystem.as_db_str()))
         .bind(expected.map(|e| e.name.clone()))
         .bind(expected.map(|e| e.version.clone()))
+        .bind(severity_gate)
         .fetch_one(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1400,6 +1429,7 @@ mod tests {
             expected_ecosystem: None,
             expected_name: None,
             expected_version: None,
+            severity_gate: None,
             artifact_id: None,
             prepared: None,
             bypass_dedup: false,

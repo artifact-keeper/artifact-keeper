@@ -757,6 +757,26 @@ mod tests {
     }
 
     #[test]
+    fn test_proxy_severity_gate_round_trips_through_scan_queue_encoding() {
+        use crate::services::proxy_scan_service::ProxySeverityGate;
+        for gate in [
+            ProxySeverityGate::BlockOnAny,
+            ProxySeverityGate::RecordOnly,
+            ProxySeverityGate::Threshold(Severity::High),
+        ] {
+            assert_eq!(ProxySeverityGate::from_db_str(&gate.as_db_str()), gate);
+        }
+        assert_eq!(
+            ProxySeverityGate::from_db_str("threshold:moderate"),
+            ProxySeverityGate::Threshold(Severity::Medium)
+        );
+        assert_eq!(
+            ProxySeverityGate::from_db_str("unknown"),
+            ProxySeverityGate::BlockOnAny
+        );
+    }
+
+    #[test]
     fn test_upsert_scan_config_request_all_disabled() {
         let json = r#"{
             "scan_enabled": false,
