@@ -343,6 +343,8 @@ async fn hosted_ownership(
     virtual_id: Uuid,
     name: &str,
 ) -> Result<HostedOwnership, Response> {
+    // UNFILTERED-ENFORCEMENT: ownership is decided over all members; only
+    // `readable` below reaches the caller.
     let all = non_remote_ids(proxy_helpers::fetch_virtual_members(&state.db, virtual_id).await?);
     if hosted_versions(&state.db, &all, name).await?.is_empty() {
         return Ok(HostedOwnership {

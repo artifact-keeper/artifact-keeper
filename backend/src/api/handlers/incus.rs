@@ -22,10 +22,10 @@
 
 #[cfg(test)]
 pub(crate) use crate::storage::upload_staging::is_staging_file;
+pub use crate::storage::upload_staging::sweep_orphan_staging_files;
 pub(crate) use crate::storage::upload_staging::{
     staging_root, STAGED_PARSE_FILE_PREFIX, STAGING_FILE_PREFIX,
 };
-pub use crate::storage::upload_staging::sweep_orphan_staging_files;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, OriginalUri, Path as AxumPath, State};
 use axum::http::header::CONTENT_TYPE;

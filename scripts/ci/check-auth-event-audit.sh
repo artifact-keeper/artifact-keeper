@@ -180,7 +180,9 @@ for name in sorted(os.listdir(handlers_dir)):
 
 # --- 2. Federated (SSO) login audit coverage ---------------------------------
 sso_path = os.path.join(handlers_dir, "sso.rs")
-if os.path.exists(sso_path):
+if not os.path.exists(sso_path):
+    errors.append("handlers/sso.rs is missing; if it moved, point this check at its new path.")
+else:
     sso_prod = production_text(sso_path)
     fed_sites = sso_prod.count("authenticate_federated")
     audit_calls = sso_prod.count("audit_federated_login")
@@ -200,7 +202,9 @@ if os.path.exists(sso_path):
 
 # --- 3. Device-grant mint and approval audit coverage ------------------------
 device_path = os.path.join(handlers_dir, "device.rs")
-if os.path.exists(device_path):
+if not os.path.exists(device_path):
+    errors.append("handlers/device.rs is missing; if it moved, point this check at its new path.")
+else:
     device_prod = production_text(device_path)
     if "generate_tokens_with_scope" in device_prod:
         required_markers = {
