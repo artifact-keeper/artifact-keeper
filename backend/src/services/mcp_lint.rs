@@ -1889,7 +1889,7 @@ pub async fn record_lint_findings(
     carried.extend(fresh);
     carried.sort();
     let raw: Vec<RawFinding> = carried.iter().map(StoredFinding::raw).collect();
-    let counts = crate::api::handlers::security::tally_severities(&raw);
+    let counts = crate::services::scan_types::tally_severities(&raw);
     let scan_id: Uuid = sqlx::query_scalar(
         "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              findings_count, critical_count, high_count, medium_count, low_count, info_count, \

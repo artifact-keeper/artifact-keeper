@@ -203,7 +203,7 @@ pub fn spawn(state: SharedState, shutdown: CancellationToken) {
         "RPM repodata builder started (#4544)"
     );
     sweep_spool_files(
-        &crate::api::handlers::incus::staging_root(&state.config.storage_path),
+        &crate::storage::upload_staging::staging_root(&state.config.storage_path),
         SPOOL_PREFIX,
         settings.build_deadline,
     );
@@ -670,7 +670,7 @@ async fn build_root(
     };
 
     // 3. Render one snapshot into spool files.
-    let spool_dir = crate::api::handlers::incus::staging_root(&state.config.storage_path);
+    let spool_dir = crate::storage::upload_staging::staging_root(&state.config.storage_path);
     let (primary, primary_w) = Spool::new(&spool_dir)?;
     let (filelists, filelists_w) = Spool::new(&spool_dir)?;
     let (other, other_w) = Spool::new(&spool_dir)?;

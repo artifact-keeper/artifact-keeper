@@ -1672,7 +1672,7 @@ impl SbomService {
         limit: i64,
         offset: i64,
     ) -> Result<(
-        Vec<crate::api::handlers::admin_security::CveFindingRow>,
+        Vec<crate::models::security::CveFindingRow>,
         i64,
     )> {
         use sqlx::Row;
@@ -1700,7 +1700,7 @@ impl SbomService {
             .unwrap_or(0);
         let items = rows
             .iter()
-            .map(|r| crate::api::handlers::admin_security::CveFindingRow {
+            .map(|r| crate::models::security::CveFindingRow {
                 artifact_id: r.get("artifact_id"),
                 artifact_path: r.get("artifact_path"),
                 repository_id: r.get("repository_id"),
@@ -1732,7 +1732,7 @@ impl SbomService {
         limit: i64,
         offset: i64,
     ) -> Result<(
-        Vec<crate::api::handlers::admin_security::AffectedArtifactRow>,
+        Vec<crate::models::security::AffectedArtifactRow>,
         i64,
     )> {
         use sqlx::Row;
@@ -1760,7 +1760,7 @@ impl SbomService {
         let artifacts = rows
             .iter()
             .map(
-                |r| crate::api::handlers::admin_security::AffectedArtifactRow {
+                |r| crate::models::security::AffectedArtifactRow {
                     artifact_id: r.get("artifact_id"),
                     artifact_path: r.get("artifact_path"),
                     repository_id: r.get("repository_id"),

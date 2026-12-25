@@ -1,7 +1,6 @@
 //! API module - HTTP handlers and middleware.
 
 pub mod download_response;
-pub mod dto;
 pub mod extractors;
 pub mod handlers;
 pub mod middleware;
@@ -9,6 +8,7 @@ pub mod openapi;
 pub mod routes;
 pub mod serve;
 // Lives below the web layer (#6741); every existing path keeps working.
+pub use crate::models::dto;
 pub use crate::util::validation;
 
 #[cfg(ak_test_shard = "services-2")]

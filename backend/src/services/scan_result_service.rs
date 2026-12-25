@@ -3854,7 +3854,7 @@ impl ScanResultService {
               AND r.repo_type IN ('remote', 'virtual')
             "#,
         )
-        .bind(crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
+        .bind(crate::services::scan_types::PROXY_SCAN_TYPE)
         .bind(crate::services::scanner_service::DEDUP_TTL_DAYS)
         .fetch_all(&self.db)
         .await
@@ -3886,7 +3886,7 @@ impl ScanResultService {
             "#,
         )
         .bind(digests)
-        .bind(crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
+        .bind(crate::services::scan_types::PROXY_SCAN_TYPE)
         .bind(per_digest)
         .fetch_all(&self.db)
         .await
@@ -4048,7 +4048,7 @@ impl ScanResultService {
                     AND psr.scan_type = $1
             "#
         )))
-        .bind(crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
+        .bind(crate::services::scan_types::PROXY_SCAN_TYPE)
         .bind(crate::services::scanner_service::DEDUP_TTL_DAYS)
         .bind(proxy_gated_format_labels())
         .bind(repository_key)
@@ -4103,7 +4103,7 @@ impl ScanResultService {
             LIMIT $4
             "#,
         )
-        .bind(crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
+        .bind(crate::services::scan_types::PROXY_SCAN_TYPE)
         .bind(crate::services::scanner_service::DEDUP_TTL_DAYS)
         .bind(repository_key)
         .bind(limit)

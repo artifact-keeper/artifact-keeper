@@ -50,7 +50,7 @@ use std::sync::Arc;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::api::dto::{Pagination, PaginationQuery};
+use crate::models::dto::{Pagination, PaginationQuery};
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
 use crate::services::peer_instance_service::{PeerInstanceService, PublishedArtifact};

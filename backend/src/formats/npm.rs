@@ -13,6 +13,32 @@ use crate::error::{AppError, Result};
 use crate::formats::FormatHandler;
 use crate::models::repository::RepositoryFormat;
 
+/// The repository formats the npm handler serves: `yarn`, `pnpm` and `bower`
+/// repositories speak the npm wire format, publish through the same routes and
+/// serve their packuments through the same cache. A post-write step that must
+/// reach the packument (cache invalidation, dist-tag cleanup) has to match all
+/// four, not only `npm` (#5779).
+pub(crate) const NPM_FAMILY_FORMATS: &[&str] = &["npm", "yarn", "pnpm", "bower"];
+
+/// Whether a repository's `format` key is one the npm handler serves
+/// ([`NPM_FAMILY_FORMATS`]).
+pub(crate) fn is_npm_family_format_key(format: &str) -> bool {
+    NPM_FAMILY_FORMATS.contains(&format)
+}
+
+/// Derive the npm package name from an artifact path
+/// (`{package}/{version}/{filename}`, where a scoped package contributes two
+/// leading segments). Returns `None` for paths that do not follow the npm
+/// layout. Used by the REST artifact-delete path to invalidate the computed
+/// packument cache without parsing metadata.
+pub(crate) fn npm_package_name_from_artifact_path(path: &str) -> Option<&str> {
+    // rsplitn(3) yields [filename, version, package-possibly-with-slashes].
+    let mut segments = path.rsplitn(3, '/');
+    let _filename = segments.next().filter(|s| !s.is_empty())?;
+    let _version = segments.next().filter(|s| !s.is_empty())?;
+    segments.next().filter(|s| !s.is_empty())
+}
+
 /// npm format handler
 pub struct NpmHandler;
 

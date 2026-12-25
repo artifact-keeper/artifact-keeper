@@ -1,5 +1,6 @@
 //! Repository management handlers.
 
+pub(crate) use crate::util::validation::validate_repository_key;
 use axum::{
     body::{Body, Bytes},
     extract::{Extension, Multipart, Path, Query, State},
@@ -2822,34 +2823,6 @@ async fn with_debian_config(
         response.debian = load_debian_config(db, repo_id).await;
     }
     response
-}
-
-/// Validate that a repository key is safe and well-formed.
-pub(crate) fn validate_repository_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.len() > 128 {
-        return Err(AppError::Validation(
-            "Repository key must be between 1 and 128 characters".to_string(),
-        ));
-    }
-    if !key
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-    {
-        return Err(AppError::Validation(
-            "Repository key must contain only alphanumeric characters, hyphens, underscores, and dots".to_string(),
-        ));
-    }
-    if key.starts_with('.') || key.starts_with('-') {
-        return Err(AppError::Validation(
-            "Repository key must not start with a dot or hyphen".to_string(),
-        ));
-    }
-    if key.contains("..") {
-        return Err(AppError::Validation(
-            "Repository key must not contain consecutive dots".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// Reject a repository key that collides with this deployment's active

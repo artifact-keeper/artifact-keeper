@@ -791,9 +791,9 @@ async fn rescan_tick(state: &SharedState) {
 /// `NoScanner` is instance-level and the next two per-attempt, so those retry.
 /// `RequestPinned` names a coordinate a job cannot carry, retrying can't help
 fn classify_inconclusive(
-    reason: crate::api::handlers::proxy_helpers::ProxyScanInconclusive,
+    reason: crate::services::scan_types::ProxyScanInconclusive,
 ) -> JobFailure {
-    use crate::api::handlers::proxy_helpers::ProxyScanInconclusive;
+    use crate::services::scan_types::ProxyScanInconclusive;
     match reason {
         ProxyScanInconclusive::NoScanner => {
             JobFailure::Retryable("no scanner configured on this instance".to_string())

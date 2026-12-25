@@ -15,12 +15,9 @@
    "api": 5
   },
   "services/artifact_service.rs": {
-   "api": 7
+   "api": 6
   },
   "services/audit_service.rs": {
-   "api": 2
-  },
-  "services/bundle/layout.rs": {
    "api": 1
   },
   "services/cache_invalidation.rs": {
@@ -42,7 +39,7 @@
    "api": 1
   },
   "services/lifecycle_service.rs": {
-   "api": 3
+   "api": 1
   },
   "services/lifecycle_service/derived_state.rs": {
    "api": 5
@@ -50,14 +47,11 @@
   "services/manifest_blob_refs_backfill.rs": {
    "api": 1
   },
-  "services/mcp_capabilities.rs": {
-   "api": 2
-  },
   "services/mcp_catalog.rs": {
    "api": 2
   },
   "services/mcp_lint.rs": {
-   "api": 3
+   "api": 2
   },
   "services/mcp_namespaces.rs": {
    "api": 2
@@ -101,9 +95,6 @@
   "services/package_service.rs": {
    "api": 2
   },
-  "services/proxy_service.rs": {
-   "api": 1
-  },
   "services/quota/http.rs": {
    "api": 9
   },
@@ -111,28 +102,19 @@
    "api": 1
   },
   "services/rpm_repodata_builder.rs": {
-   "api": 3
-  },
-  "services/sbom_service.rs": {
-   "api": 4
-  },
-  "services/scan_result_service.rs": {
-   "api": 4
+   "api": 1
   },
   "services/scan_worker.rs": {
-   "api": 3
+   "api": 1
   },
   "services/scheduler_service.rs": {
-   "api": 5
+   "api": 4
   },
   "services/storage_reindex_service.rs": {
    "api": 3
   },
   "services/token_scope_service.rs": {
    "api": 2
-  },
-  "services/trash_service.rs": {
-   "api": 1
   },
   "services/webhook_producer.rs": {
    "api": 1

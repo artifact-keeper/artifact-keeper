@@ -1,5 +1,6 @@
 //! Shared helpers for remote repository proxying and virtual repository resolution.
 
+pub(crate) use crate::services::scan_types::{ProxyScanInconclusive, PROXY_SCAN_TYPE};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -12436,9 +12437,6 @@ pub(crate) fn build_remote_repo_with_format(
 // cannot drift on the carried defenses.
 // ---------------------------------------------------------------------------
 
-/// The scan_type stored for the Grype CVE scanner in `proxy_scan_results`.
-pub(crate) const PROXY_SCAN_TYPE: &str = "grype";
-
 /// SHA-256 hex of the fetched bytes. The verdict cache is keyed on the CONTENT
 /// digest we compute ourselves — never an index-advertised digest — so a lying
 /// upstream index cannot bind a clean verdict to malicious bytes (#2954 inv 4).
@@ -12666,37 +12664,6 @@ pub(crate) fn proxy_rescan_synthetic_artifact(
         None,
         content_type.unwrap_or("application/octet-stream"),
     )
-}
-
-/// Why [`proxy_scan_and_record`] could not produce a verdict (#3455).
-///
-/// Four things make a scan inconclusive (the fourth only on a rescan), and
-/// they collapse to this one discriminated result instead of `Option`'s single
-/// `None` so a caller that cares WHICH one fired -- the rescan endpoint
-/// (#3396) -- can say so. The inline download gate's two call sites map every
-/// arm back onto the SAME fail-open/fail-closed handling they had before this
-/// change (`.ok()`-shaped), because that posture is #2954's and is explicitly
-/// out of scope here. The fail-closed one only marks the `BudgetExceeded`
-/// refusal as one a retry resolves (#5273, [`ScanPendingRetryable`]).
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum ProxyScanInconclusive {
-    /// No scanner is configured for this instance.
-    NoScanner,
-    /// The scan ran and returned an error. This also covers an OCI
-    /// blob-staging failure (#3003 PR-2): staging surfaces as an `Err` from
-    /// the scan future, not as a distinct arm -- there is no separate
-    /// "staging failed" case to discriminate.
-    ScanFailed,
-    /// The scan did not finish inside its budget. For a request waiting on a
-    /// file scan (#5231) this also covers a scan that did not get a permit
-    /// inside the queue wait, or that there was no room to start.
-    BudgetExceeded,
-    /// Rescan only (#5628): the stored verdict blocks and was graded as a
-    /// request-pinned coordinate (an OS package of a release, a Go, Composer
-    /// or Conan coordinate), and the unpinned rescan did not find it at least
-    /// as severe. A rescan cannot name that coordinate, so retrying cannot
-    /// help; a pull through the proxy re-grades it.
-    RequestPinned,
 }
 
 /// Outcome of racing `scan_fut` against `budget`, before any logging or

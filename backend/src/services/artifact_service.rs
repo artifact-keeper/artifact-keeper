@@ -3597,7 +3597,7 @@ impl ArtifactService {
                 );
             }
         }
-        if !crate::api::handlers::npm::is_npm_family_format_key(&format) {
+        if !crate::formats::npm::is_npm_family_format_key(&format) {
             return;
         }
         let mut by_package: std::collections::BTreeMap<&str, Vec<String>> =

@@ -11,6 +11,7 @@ pub(crate) mod public_endpoint;
 pub(crate) mod recording;
 pub mod registry;
 pub mod s3;
+pub mod upload_staging;
 pub mod verify;
 
 pub use failure::StorageFailure;
