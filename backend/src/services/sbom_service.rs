@@ -1026,6 +1026,38 @@ impl SbomService {
         Ok(components)
     }
 
+    /// Count the components of an SBOM.
+    pub async fn count_sbom_components(&self, sbom_id: Uuid) -> Result<i64> {
+        let total: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sbom_components WHERE sbom_id = $1")
+                .bind(sbom_id)
+                .fetch_one(&self.db)
+                .await?;
+
+        Ok(total)
+    }
+
+    /// One page of an SBOM's components. `id` breaks ties between components
+    /// that share a name, so the order is stable across pages.
+    pub async fn list_sbom_components_page(
+        &self,
+        sbom_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<SbomComponent>> {
+        let components = sqlx::query_as::<_, SbomComponent>(
+            "SELECT * FROM sbom_components WHERE sbom_id = $1 \
+             ORDER BY name, id LIMIT $2 OFFSET $3",
+        )
+        .bind(sbom_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.db)
+        .await?;
+
+        Ok(components)
+    }
+
     /// Convert SBOM between formats.
     pub async fn convert_sbom(
         &self,
