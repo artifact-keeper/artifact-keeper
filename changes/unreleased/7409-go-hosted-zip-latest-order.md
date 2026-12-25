@@ -1,0 +1,11 @@
+---
+section: Fixed
+issues: [#7409]
+risk: behavior-change
+migration: none
+affects: [go, terraform, virtual, remote, replication]
+action_required: true
+---
+- **A hosted Go repository stored any body as a module `.zip`, `@latest` answered the last upload even when it was lower or a prerelease, and `@v/list` came in text order** (#7409). A module `.zip` is now refused with 400 unless it is a zip whose every entry is under `module@version/`, with no entry path twice (also when only the case differs), no empty, `.` or `..` path element and no backslash, and whose `go.mod` (when it has one) declares the module path. A `.mod` is refused unless it declares the module path. This holds on the goproxy `PUT`, on a chunked `/api/v1/uploads` completion and on the REST `PUT` wherever the stored row is one the goproxy routes serve as a module file, and on peer replication, where a receiver's refusal fails that one file and does not back the peer off. `@latest` picks what the `go` command picks: the highest release, else the highest prerelease, else the highest pseudo-version. `@v/list` on hosted, Remote and Virtual repositories is in semver order. A Virtual's `@latest` now also ranks its hosted members' versions against its Remote members' latest, where before it only asked the Remote members and answered 404 over hosted members alone. A hosted version's `.info` `Time` stays its upload time, `.info` cannot be uploaded. The hosted Terraform module registry had the same latest bug: `GET /v1/modules/{namespace}/{name}/{provider}` answered the last upload and now answers the highest release by semver, else the highest prerelease. Modules stored before the upgrade keep serving as they are.
+
+  Action required: publishers that build module zips by hand must build them the way `golang.org/x/mod/zip` does, every entry under `module@version/`. A zip without that prefix, or a `.mod` with no `module` line, used to be stored with 201 and is now refused with 400. A `go.mod` inside a zip is read up to 1 MiB, so a module whose go.mod is larger (Go allows 16 MiB) is refused. A Remote's `@v/list` is now rebuilt in semver order with each version once, rather than passed on in the upstream's order.

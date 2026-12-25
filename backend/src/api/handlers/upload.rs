@@ -1017,7 +1017,8 @@ async fn complete_session_commit(
         .as_ref()
         .is_some_and(|target| target.input == FinalizeInput::LocalFile)
         || (!replicated_metadata
-            && rpm_header_metadata_eligible(&repo.format, &session.artifact_path));
+            && rpm_header_metadata_eligible(&repo.format, &session.artifact_path))
+        || format_finalize::is_go_module_file(&repo.format, &session.artifact_path);
     let stream_assembly = !needs_local_file
         && repo.storage_backend != "filesystem"
         && storage.supports_streamed_assembly();
@@ -1097,6 +1098,25 @@ async fn complete_session_commit(
     } else {
         None
     };
+
+    // #7409: a Go repository serves a row named after a module, with a
+    // version, at a path ending `.zip` or `.mod` as that module's zip or
+    // go.mod, so its bytes are held to what the goproxy PUT accepts. This
+    // also covers a peer replicating an older bad file.
+    if format_finalize::is_go_module_file(&repo.format, &session.artifact_path) {
+        let temp_path = temp_path.expect("a Go module file assembles locally");
+        if let Some(reason) = super::goproxy::go_stored_file_refusal(
+            &session.artifact_path,
+            completed_artifact_name(&session),
+            derived_version.as_deref(),
+            temp_path,
+        )
+        .await
+        {
+            UploadService::fail_committing(&state.db, &session, &reason).await;
+            return Err(map_err(StatusCode::BAD_REQUEST, reason));
+        }
+    }
 
     // #1846: the format-native finalize, run over the verified bytes before
     // any byte is stored under the content-addressed key, so a package its

@@ -1503,32 +1503,29 @@ async fn latest_module_version(
     let repo = resolve_terraform_repo(&state.db, &repo_key).await?;
     let module_name = build_module_name(&namespace, &name, &provider);
 
-    let artifact = sqlx::query!(
+    let rows: Vec<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
         r#"
-        SELECT version, created_at
+        SELECT version, MIN(created_at)
         FROM artifacts
         WHERE repository_id = $1
           AND name = $2
           AND is_deleted = false
           AND version IS NOT NULL
-        ORDER BY created_at DESC
-        LIMIT 1
+        GROUP BY version
         "#,
-        repo.id,
-        module_name
     )
-    .fetch_optional(&state.db)
+    .bind(repo.id)
+    .bind(&module_name)
+    .fetch_all(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
-    .ok_or_else(|| {
+    .map_err(crate::api::handlers::db_err)?;
+    let (version, created_at) = latest_module_row(&rows).ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
             format!("No versions found for module {}", module_name),
         )
             .into_response()
     })?;
-
-    let version = artifact.version.unwrap_or_default();
 
     let json = serde_json::json!({
         "id": format!("{}/{}/{}/{}", namespace, name, provider, version),
@@ -1539,7 +1536,7 @@ async fn latest_module_version(
         "provider": provider,
         "description": "",
         "source": "",
-        "published_at": artifact.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "published_at": created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "downloads": 0,
         "verified": false,
     });
@@ -1549,6 +1546,21 @@ async fn latest_module_version(
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_string(&json).unwrap()))
         .unwrap())
+}
+
+/// The latest of a module's `(version, published)` rows (#7409): the highest
+/// release by semver precedence, else the highest prerelease. A version that
+/// is not semver ranks below every one that is, the latest upload first.
+fn latest_module_row(
+    rows: &[(String, chrono::DateTime<chrono::Utc>)],
+) -> Option<&(String, chrono::DateTime<chrono::Utc>)> {
+    let rank = |version: &str| {
+        semver::Version::parse(version.strip_prefix('v').unwrap_or(version))
+            .ok()
+            .map(|parsed| (parsed.pre.is_empty(), parsed))
+    };
+    rows.iter()
+        .max_by(|a, b| rank(&a.0).cmp(&rank(&b.0)).then(a.1.cmp(&b.1)))
 }
 
 // ---------------------------------------------------------------------------
@@ -7401,6 +7413,72 @@ mod catalog_registration_tests {
         let row = row.expect("a terraform module upload must write a packages row (#3659)");
         assert_eq!(row.version, "1.4.0");
         assert_eq!(row.versions, vec!["1.4.0".to_string()]);
+    }
+
+    /// #7409: the latest module version is the highest release by semver,
+    /// not the last upload (on main 1.3.0, then 1.40.0-beta.1).
+    #[tokio::test]
+    async fn latest_module_version_is_the_highest_release_7409() {
+        let Some(fx) = tdh::Fixture::setup("local", "terraform").await else {
+            return;
+        };
+        let base = format!(
+            "{}/{}/v1/modules/acme/latest7409/aws",
+            super::MOUNT_PREFIX,
+            fx.repo_key
+        );
+        let mut got = Vec::new();
+        for version in ["1.20.0", "1.3.0", "1.40.0-beta.1"] {
+            let (status, body) = tdh::send(
+                fx.router_with_auth(mounted()),
+                tdh::put(
+                    format!("{base}/{version}"),
+                    bytes::Bytes::from(format!("PK\x03\x04module {version}")),
+                ),
+            )
+            .await;
+            assert!(
+                status.is_success(),
+                "{version}: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            if version != "1.20.0" {
+                let (status, body) =
+                    tdh::send(fx.router_with_auth(mounted()), tdh::get(base.clone())).await;
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                got.push(format!(
+                    "{status} {}",
+                    json["version"].as_str().unwrap_or("-")
+                ));
+            }
+        }
+        fx.teardown().await;
+        assert_eq!(got, ["200 OK 1.20.0", "200 OK 1.20.0"]);
+    }
+
+    #[test]
+    fn latest_module_row_ranks_releases_above_prereleases_7409() {
+        let at = |s: i64| chrono::DateTime::from_timestamp(s, 0).unwrap();
+        let rows = |vs: &[&str]| -> Vec<(String, chrono::DateTime<chrono::Utc>)> {
+            vs.iter()
+                .enumerate()
+                .map(|(i, v)| (v.to_string(), at(i as i64)))
+                .collect()
+        };
+        for (versions, want) in [
+            (&["1.20.0", "1.3.0", "1.40.0-beta.1"][..], "1.20.0"),
+            (&["1.0.0-alpha", "1.0.0-beta"][..], "1.0.0-beta"),
+            (&["v2.0.0", "1.9.0"][..], "v2.0.0"),
+            (&["main", "1.0.0", "dev"][..], "1.0.0"),
+            (&["main", "dev"][..], "dev"),
+        ] {
+            let rows = rows(versions);
+            assert_eq!(
+                super::latest_module_row(&rows).map(|r| r.0.as_str()),
+                Some(want),
+                "{versions:?}"
+            );
+        }
     }
 
     /// A provider upload must register the catalog row under the registry

@@ -371,37 +371,62 @@ fn is_dir_name(name: &str) -> bool {
 /// a `.conda`) more than one info payload, or two payload entries at one path.
 fn zip_duplicate(filename: &str, bytes: &[u8], budget: u64) -> Option<String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
-    if archive.len() as u64 > MAX_SCAN_EXTRACTED_ENTRIES {
-        return None;
+    if let Some(dup) = zip_entry_duplicate(bytes, &archive).ok()? {
+        return Some(dup);
     }
-
-    let mut records = Tree::new();
-    for name in zip_central_names(bytes, archive.central_directory_start())? {
-        if is_dir_name(&name) {
-            records.add_dir();
-            continue;
-        }
-        if let Some(dup) = records.add(&name).ok()? {
-            return Some(dup);
-        }
-    }
-
-    let mut decoded = Tree::new();
-    let mut names = Vec::with_capacity(archive.len());
-    for i in 0..archive.len() {
-        let name = archive.name_for_index(i)?.ok()?.into_owned();
-        if !is_dir_name(&name) {
-            if let Some(dup) = decoded.add(&name).ok()? {
-                return Some(dup);
-            }
-        }
-        names.push(name);
-    }
-
     if !filename.to_ascii_lowercase().ends_with(".conda") {
         return None;
     }
+    let names = (0..archive.len())
+        .map(|i| Some(archive.name_for_index(i)?.ok()?.into_owned()))
+        .collect::<Option<Vec<_>>>()?;
     conda_payload_duplicate(&mut archive, &names, budget)
+}
+
+/// The first path two non-directory entries of a zip share, by central
+/// directory record and by decoded name, or `Err` when the walk cannot
+/// finish (more than [`MAX_SCAN_EXTRACTED_ENTRIES`] entries, or a name that
+/// cannot be read).
+fn zip_entry_duplicate(
+    bytes: &[u8],
+    archive: &zip::ZipArchive<Cursor<&[u8]>>,
+) -> Result<Option<String>, ()> {
+    if archive.len() as u64 > MAX_SCAN_EXTRACTED_ENTRIES {
+        return Err(());
+    }
+    let mut records = Tree::new();
+    for name in zip_central_names(bytes, archive.central_directory_start()).ok_or(())? {
+        if is_dir_name(&name) {
+            records.add_dir();
+        } else if let Some(dup) = records.add(&name)? {
+            return Ok(Some(dup));
+        }
+    }
+    let mut decoded = Tree::new();
+    for i in 0..archive.len() {
+        let name = archive.name_for_index(i).ok_or(())?.map_err(|_| ())?;
+        if !is_dir_name(&name) {
+            if let Some(dup) = decoded.add(&name)? {
+                return Ok(Some(dup));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Why a Go module zip fails the duplicate walk (#7409): two entries at one
+/// path, or a zip the walk cannot finish, which is refused rather than let
+/// through. Only the zip walk runs, a module zip is never a tar.
+pub(crate) fn zip_module_duplicate(bytes: &[u8]) -> Option<String> {
+    let Ok(archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+        return Some("not a readable zip".to_string());
+    };
+    match zip_entry_duplicate(bytes, &archive) {
+        Ok(dup) => dup.map(|path| format!("entry {path:?} appears twice")),
+        Err(()) => Some(format!(
+            "more than {MAX_SCAN_EXTRACTED_ENTRIES} entries or an unreadable entry name"
+        )),
+    }
 }
 
 /// A `.conda` container's payload as the extractor sees it: every root-level
