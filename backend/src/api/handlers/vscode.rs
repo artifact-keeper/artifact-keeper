@@ -2171,8 +2171,6 @@ async fn enforce_gallery_age_gate(
     version: &str,
     target_platform: &str,
 ) -> Result<(), Response> {
-    use crate::services::age_gate_service::AgeGateService;
-
     let Some((params, service)) =
         gallery_age_gate_seam(state, repo, GALLERY_ASSET_GATE_SURFACE).await?
     else {
@@ -2228,13 +2226,7 @@ async fn enforce_gallery_age_gate(
     )
     .await?
     {
-        return Err(proxy_helpers::age_gate_blocked_response(
-            blocked.review_id,
-            &package,
-            &coordinate,
-            params.age_gate_min_age_days,
-            basis.map(|time| AgeGateService::package_age_days(time, Utc::now())),
-        ));
+        return Err(blocked.blocked_response(&package, &coordinate, params.age_gate_min_age_days));
     }
     gallery_age_gate_memo_allow(memo_key);
     Ok(())
@@ -5334,10 +5326,10 @@ mod tests {
         let (rejected_status, rejected_body) =
             tdh::send(tdh::router_anon(super::router(), state), request()).await;
         assert_eq!(rejected_status, StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS);
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&rejected_body).unwrap()["review_id"],
-            review_id.to_string()
-        );
+        let rejected: serde_json::Value = serde_json::from_slice(&rejected_body).unwrap();
+        assert_eq!(rejected["review_id"], review_id.to_string());
+        assert_eq!(blocked["status"], "pending", "{blocked}");
+        assert_eq!(rejected["status"], "rejected", "{rejected}");
         drop(server);
         fx.teardown().await;
     }

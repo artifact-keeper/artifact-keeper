@@ -2419,8 +2419,9 @@ async fn remote_metadata_gate(
 /// member's upstream does not host the version (the walk skips the member, as
 /// for the distribution), and the gate's `451` when the version is withheld.
 /// Where the distribution would be answered with the last-known-good wheel,
-/// the requested version's METADATA is still withheld (`451`): it describes a
-/// version the client will not be served.
+/// the requested version's METADATA is still withheld (the shared
+/// `age_gate_blocked` 451): it describes a version the client will not be
+/// served.
 async fn metadata_age_gate(
     state: &SharedState,
     repo: &RepoInfo,
@@ -2434,12 +2435,7 @@ async fn metadata_age_gate(
     match apply_pypi_download_age_gate(state, repo, project, filename, as_virtual_member).await? {
         AgeGateOutcome::Allowed => Ok(true),
         AgeGateOutcome::NotHosted => Ok(false),
-        AgeGateOutcome::Substitute(_) => Err((
-            StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
-            [(axum::http::header::CACHE_CONTROL, "no-store")],
-            "version withheld by the download age gate",
-        )
-            .into_response()),
+        AgeGateOutcome::Substitute((_, refusal)) => Err(refusal),
     }
 }
 
@@ -3493,7 +3489,7 @@ async fn apply_pypi_download_age_gate(
     project: &NormalizedProjectName,
     filename: &str,
     as_virtual_member: bool,
-) -> Result<AgeGateOutcome<String>, Response> {
+) -> Result<AgeGateOutcome<(String, Response)>, Response> {
     // Cheap struct-derived pre-check, then DB-resolve the authoritative
     // policy (mode + upstream identity) by id — struct-derived params can
     // carry a stale or defaulted mode (e.g. a virtual member's RepoInfo),
@@ -3536,9 +3532,10 @@ async fn apply_pypi_download_age_gate(
         {
             AgeGateOutcome::Allowed => AgeGateOutcome::Allowed,
             AgeGateOutcome::NotHosted => AgeGateOutcome::NotHosted,
-            AgeGateOutcome::Substitute(blocked) => AgeGateOutcome::Substitute(
+            AgeGateOutcome::Substitute(blocked) => AgeGateOutcome::Substitute((
                 pypi_lkg_filename_from_artifact_path(&blocked.last_known_good.artifact_path),
-            ),
+                blocked.blocked_response(project.as_str(), &version, params.age_gate_min_age_days),
+            )),
         },
     )
 }
@@ -3582,7 +3579,7 @@ async fn enforce_pypi_download_age_gate(
         match apply_pypi_download_age_gate(state, repo, project, filename, virtual_id.is_some())
             .await?
         {
-            AgeGateOutcome::Substitute(lkg) => lkg,
+            AgeGateOutcome::Substitute((lkg, _)) => lkg,
             AgeGateOutcome::Allowed => return Ok(AgeGateOutcome::Allowed),
             AgeGateOutcome::NotHosted => return Ok(AgeGateOutcome::NotHosted),
         };
@@ -22889,6 +22886,113 @@ mod tests {
             (StatusCode::FOUND, true),
             "the GET of the same substitute still redirects (the fast path is active)"
         );
+    }
+
+    /// #7393: PEP 658 metadata of a withheld version whose wheel would be
+    /// answered with the last-known-good one answers the shared 451 body, and
+    /// the body follows the review from pending to rejected. Before, it was
+    /// a plain-text 451 with no review id or status.
+    #[tokio::test]
+    async fn test_metadata_withheld_beside_a_last_known_good_names_the_review_7393() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let project = "agedmeta";
+        let young = "agedmeta-2.0.0-py3-none-any.whl";
+        let lkg = "agedmeta-1.0.0-py3-none-any.whl";
+        let upstream = wiremock::MockServer::start().await;
+        let old = (Utc::now() - chrono::Duration::days(3650)).to_rfc3339();
+        let now = Utc::now().to_rfc3339();
+        Mock::given(method("GET"))
+            .and(path(format!("/pypi/{project}/json")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "releases": {
+                    "1.0.0": [ { "upload_time_iso_8601": old } ],
+                    "2.0.0": [ { "upload_time_iso_8601": now } ],
+                }
+            })))
+            .mount(&upstream)
+            .await;
+        sqlx::query(
+            "UPDATE repositories SET upstream_url = $1, is_public = true, \
+             age_gate_enabled = true, age_gate_min_age_days = 30 WHERE id = $2",
+        )
+        .bind(upstream.uri())
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable age gate");
+        sqlx::query(
+            "INSERT INTO artifacts ( \
+                 repository_id, path, name, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key, uploaded_by \
+             ) VALUES ($1, $2, $3, '1.0.0', 11, 'test-lkg', 'application/zip', $4, $5)",
+        )
+        .bind(fx.repo_id)
+        .bind(format!("simple/{project}/{lkg}"))
+        .bind(project)
+        .bind(format!("rows/{}", uuid::Uuid::new_v4()))
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed last-known-good row");
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage_path);
+        let state = tdh::build_state_with_proxy_and_age_gate(fx.pool.clone(), &storage_path, proxy);
+        let metadata = || {
+            let state = state.clone();
+            let uri = format!("/{}/simple/{project}/{young}.metadata", fx.repo_key);
+            async move { tdh::send(tdh::router_anon(super::router(), state), tdh::get(uri)).await }
+        };
+
+        let (pending_status, pending_body) = metadata().await;
+        let pending: serde_json::Value =
+            serde_json::from_slice(&pending_body).unwrap_or(serde_json::Value::Null);
+        let review_id = pending["review_id"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        if let Some(review_id) = review_id {
+            state
+                .age_gate_service
+                .as_ref()
+                .unwrap()
+                .reject(review_id, fx.user_id, Some("refused"))
+                .await
+                .expect("reject");
+        }
+        let (rejected_status, rejected_body) = metadata().await;
+        let rejected: serde_json::Value =
+            serde_json::from_slice(&rejected_body).unwrap_or(serde_json::Value::Null);
+
+        let _ = sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        let withheld = StatusCode::from_u16(451).unwrap();
+        assert_eq!(pending_status, withheld);
+        assert_eq!(
+            pending["error"],
+            "age_gate_blocked",
+            "{}",
+            String::from_utf8_lossy(&pending_body)
+        );
+        assert!(review_id.is_some(), "{pending}");
+        assert_eq!(pending["status"], "pending", "{pending}");
+        assert_eq!(pending["version"], "2.0.0", "{pending}");
+        assert_eq!(pending["requested_age_days"], 0, "{pending}");
+        assert_eq!(rejected_status, withheld);
+        assert_eq!(rejected["status"], "rejected", "{rejected}");
+        assert_eq!(
+            rejected["message"], "Package version was rejected by a reviewer",
+            "{rejected}"
+        );
+        assert_eq!(rejected["review_id"], pending["review_id"], "{rejected}");
     }
 
     #[tokio::test]

@@ -784,7 +784,7 @@ One decision function (`decide_mcp_serve`) answers every read:
 | server.json refused by scan policy or rejected | omitted | skipped | `404` plain | `404` + reason | `mcp_rejected` |
 | pinned package quarantined | omitted | skipped | `404` plain | `404` + `package`, `gate: quarantine` | `mcp_backing_artifact_blocked` |
 | pinned package refused by scan policy or rejected, or by its Remote's stored proxy-scan verdict | omitted | skipped | `404` plain | `404` + `package`, `gate: scan_policy` | `mcp_backing_artifact_blocked` |
-| pinned package younger than its Remote's age gate | omitted | skipped | `404` plain | `404` + `package`, `gate: age_gate`, `review_id`, `min_age_days`, `requested_age_days` | `mcp_age_gate_blocked` |
+| pinned package younger than its Remote's age gate, or its review rejected | omitted | skipped | `404` plain | `404` + `package`, `gate: age_gate`, `review_id`, `review_status`, `min_age_days`, `requested_age_days` | `mcp_age_gate_blocked` |
 | pinned package gone, no longer what its Virtual serves (`gate: shadowed`), or the policy changed | omitted | skipped | `404` plain | `404` + `package` | `mcp_unresolvable` |
 | a gate cannot be evaluated (database error) | omitted | `503` | `503` | `503` | `mcp_gate_unavailable` |
 
@@ -1817,13 +1817,15 @@ its curation state, evaluated on every read (strongest first):
 | name `approved` | none |
 | name `pending` under `allow_with_gates` | none |
 | name `pending`/`review` (or no row) under `approval_required`; `review` under either | `curation`, `mcp_pending_review` |
-| server version younger than the Remote's age gate | `age_gate`, `mcp_age_gate_blocked` |
+| server version younger than the Remote's age gate, or its review rejected | `age_gate`, `mcp_age_gate_blocked` |
 | any of the above cannot be read (database error) | `503 mcp_gate_unavailable`, audited `MCP_GATE_UNAVAILABLE` |
 
 Then every backing-package gate applies as for a hosted version. The reason
 body (`review_id` is the curation row's id for a curation or drift hold, the
-age-gate review's id for the age gate) goes only to repository holders;
-everyone else gets the unknown-name `404`. Failing closed is a deliberate
+age-gate review's id for the age gate, with `review_status` `pending` or
+`rejected` and a `detail` to match, since the RFC 9457 `status` member is the
+HTTP status) goes only to repository holders,
+and everyone else gets the unknown-name `404`. Failing closed is a deliberate
 divergence from the npm curation seam, which fails open: this document
 decides what an agent executes.
 
@@ -2217,7 +2219,7 @@ rules (deleted versions are not holds and are not listed).
   evaluated), and always `name`, `version` and `instance`, also on a `503`
   entry, whose read body carries none of them. Members by hold: `hold` (`quarantine`, `scan_policy`,
   `backing`, `age_gate`, `unresolvable`, `resolving`, `curation`,
-  `content_drift`), `gate`, `package`, `review_id`, `min_age_days`,
+  `content_drift`), `gate`, `package`, `review_id`, `review_status`, `min_age_days`,
   `requested_age_days`, as in [What a client sees](#what-a-client-sees).
 - At most 1000 rows are gated per request; a scan stopped by that bound
   answers a `nextCursor`.

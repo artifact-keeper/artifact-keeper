@@ -1016,8 +1016,6 @@ async fn decide_cargo_download_gate(
     version: &str,
     pubtime: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), Response> {
-    use crate::services::age_gate_service::AgeGateService;
-
     let basis = service
         .download_basis(params, name_lower, version, pubtime, true)
         .await
@@ -1025,13 +1023,7 @@ async fn decide_cargo_download_gate(
     if let Some(blocked) =
         proxy_helpers::enforce_age_gate(Some(service), params, name_lower, version, basis).await?
     {
-        return Err(proxy_helpers::age_gate_blocked_response(
-            blocked.review_id,
-            name_lower,
-            version,
-            params.age_gate_min_age_days,
-            basis.map(|t| AgeGateService::package_age_days(t, chrono::Utc::now())),
-        ));
+        return Err(blocked.blocked_response(name_lower, version, params.age_gate_min_age_days));
     }
     Ok(())
 }

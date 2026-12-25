@@ -1739,17 +1739,10 @@ async fn enforce_maven_age_gate(
             .await?;
     match blocked {
         None => Ok(()),
-        Some(blocked) => Err(proxy_helpers::age_gate_blocked_response(
-            blocked.review_id,
+        Some(blocked) => Err(blocked.blocked_response(
             &target.package,
             &target.version,
             params.age_gate_min_age_days,
-            basis.map(|b| {
-                crate::services::age_gate_service::AgeGateService::package_age_days(
-                    b,
-                    chrono::Utc::now(),
-                )
-            }),
         )),
     }
 }
