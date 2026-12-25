@@ -1522,6 +1522,7 @@ egress services/proxy_service.rs::open_cached_stream_prefetched route-helper
 egress services/proxy_service.rs::open_committed_cache_body route-helper
 egress services/proxy_service.rs::read_cached_with_revalidation route-helper
 egress services/proxy_service.rs::read_release_epoch internal-read
+egress services/proxy_service.rs::refill_matches_cache internal-read
 egress services/proxy_service.rs::repo_identity_by_key not-a-storage-read
 egress services/proxy_service.rs::tee_stream route-helper
 egress services/quality_check_service.rs::fetch_artifact_content internal-read

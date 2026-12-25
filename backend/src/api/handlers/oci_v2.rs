@@ -5532,10 +5532,16 @@ async fn cache_manifest_reference_locally(
         .map_err(|e| e.to_string())?;
     let manifest_key = manifest_storage_key(&digest);
 
-    storage
-        .put(&manifest_key, content.clone())
-        .await
-        .map_err(|e| e.to_string())?;
+    // #7443: a tag pulled through a Remote refetches its manifest on every
+    // refresh, and the key names the bytes, so a held key already stores
+    // them. Rewriting it adds an object version on a versioned bucket, until
+    // the store refuses the key. The rows below are upserted either way.
+    if !crate::services::artifact_service::dedup_probe(storage.as_ref(), &manifest_key).await {
+        storage
+            .put(&manifest_key, content.clone())
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     // Classify by CONTENT — the upstream Content-Type is advisory. A body we
     // cannot classify as an image or an index is not a real manifest: keep
@@ -49724,6 +49730,74 @@ mod proxy_scan_block_tests {
             StatusCode::CONFLICT,
             "every other caller stays refused while the image is held"
         );
+    }
+
+    /// #7443: pull an unchanged tag twice through a Remote whose cache entry
+    /// is already expired, so each pull refetches the manifest. Returns the
+    /// repository backend's object writes after each pull.
+    async fn writes_of_two_refreshes_of_one_tag(fallback: bool) -> Option<(usize, usize)> {
+        let fx = tdh::Fixture::setup("remote", "docker").await?;
+        set_cache_ttl_override(&fx.pool, fx.repo_id, -7200).await;
+        let (manifest, _, _) = image_manifest(
+            &unique_fixture_bytes("cfg-7443"),
+            &unique_fixture_bytes("layer-7443"),
+        );
+        let upstream = wiremock::MockServer::start().await;
+        mount_upstream_manifest(
+            &upstream,
+            "app",
+            "latest",
+            &manifest,
+            IMAGE_MANIFEST_MT,
+            None,
+        )
+        .await;
+        wire_public_remote(&fx, &upstream).await;
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+        let backend = Arc::new(tdh::FallbackProbeStorage::new(fallback));
+        let state = tdh::route_repo_to_backend(&fx.pool, &state, fx.repo_id, backend.clone()).await;
+
+        let first = pull_manifest(&state, &fx.repo_key, "latest").await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let after_first = backend.writes();
+        let second = pull_manifest(&state, &fx.repo_key, "latest").await;
+        assert_eq!(second.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(second.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(body, manifest);
+        assert_eq!(
+            upstream_hits(&upstream).await,
+            2,
+            "precondition: the second pull refetched the expired tag"
+        );
+        Some((after_first, backend.writes()))
+    }
+
+    #[tokio::test]
+    async fn refreshing_an_unchanged_tag_does_not_rewrite_its_manifest_7443() {
+        let Some((after_first, after_second)) = writes_of_two_refreshes_of_one_tag(false).await
+        else {
+            return;
+        };
+        assert_eq!(after_first, 1, "the cold pull stores the manifest");
+        assert_eq!(
+            after_second, after_first,
+            "the refresh finds the digest key already stored and writes nothing"
+        );
+    }
+
+    /// The dedup takes `content_already_stored`, so a backend whose `exists`
+    /// can answer from a legacy fallback key still writes the canonical key.
+    #[tokio::test]
+    async fn refreshing_a_tag_still_writes_on_a_fallback_key_backend_7443() {
+        let Some((after_first, after_second)) = writes_of_two_refreshes_of_one_tag(true).await
+        else {
+            return;
+        };
+        assert_eq!(after_second, after_first + 1);
     }
 }
 
