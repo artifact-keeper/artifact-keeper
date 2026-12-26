@@ -1,5 +1,6 @@
 //! API module - HTTP handlers and middleware.
 
+pub mod admin_setup;
 pub mod download_response;
 pub mod dto;
 pub mod extractors;
@@ -424,6 +425,10 @@ impl AppState {
     /// no in-band way out. This matches the boot-time check in
     /// `provision_admin_user`.
     ///
+    /// Once first-boot setup has completed, the `admin_setup_completed`
+    /// marker (#7430) keeps the gate off even when `must_change_password` is
+    /// set again later by a reset, forced change or password expiry.
+    ///
     /// Fails closed: if the DB cannot be reached the setup lock is kept.
     pub async fn setup_still_required(&self) -> bool {
         if !self
@@ -435,7 +440,8 @@ impl AppState {
         match sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM users \
              WHERE username = 'admin' AND is_admin = true AND external_id IS NULL \
-               AND must_change_password = true AND is_active = true)",
+               AND must_change_password = true AND is_active = true) \
+             AND NOT EXISTS(SELECT 1 FROM admin_setup_completed)",
         )
         .fetch_one(&self.db)
         .await
