@@ -304,6 +304,66 @@ fn oci_unavailable_answer(refusal: Option<proxy_helpers::UpstreamLimitRefusal>) 
         .unwrap_or_else(oci_member_unavailable)
 }
 
+/// The `/v2` answer for an upstream `429` (#7437): `429 TOOMANYREQUESTS`, with
+/// the upstream's `Retry-After` when it sent one, so the client backs off and
+/// retries instead of reporting a missing object.
+fn oci_upstream_throttled(throttled: proxy_helpers::UpstreamThrottled) -> Response {
+    let mut response = oci_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "TOOMANYREQUESTS",
+        "the upstream registry is rate limiting requests, retry later",
+    );
+    if let Some(secs) = throttled.0 {
+        response.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from(secs),
+        );
+    }
+    response
+}
+
+/// The `/v2` answer for a direct Remote fetch that failed (#7437), shared by
+/// the blob and manifest GET and HEAD and the tag list. `None` when the
+/// failure reads as a miss (an upstream `404`, an anonymous refusal (#4527)
+/// or another permanent `4xx`), which the caller answers with its own
+/// `*_UNKNOWN`. Otherwise the error the client gets: `502 DENIED` when the
+/// upstream refused the Remote's credentials (#4453), `429 TOOMANYREQUESTS`
+/// for an upstream `429`, the Remote's own limit refusal (#6589), or the
+/// retryable `503 UNAVAILABLE` for an upstream `5xx`, a timeout or a
+/// transport failure (#6417). The unavailable answers carry
+/// [`proxy_helpers::MemberUnavailable`], so a virtual walk over the member
+/// still reads them as unavailable.
+fn oci_upstream_failure(error: &Response) -> Option<Response> {
+    if proxy_helpers::is_upstream_auth_failure(error) {
+        return Some(oci_upstream_auth_failed());
+    }
+    if !upstream_error_is_unavailable(error) {
+        return None;
+    }
+    let mut answer = match proxy_helpers::UpstreamThrottled::of_response(error) {
+        Some(throttled) => oci_upstream_throttled(throttled),
+        None => oci_unavailable_answer(proxy_helpers::UpstreamLimitRefusal::of_response(error)),
+    };
+    answer
+        .extensions_mut()
+        .insert(proxy_helpers::MemberUnavailable);
+    Some(answer)
+}
+
+/// The error a direct Remote pull answers when the upstream refused the
+/// Remote's credentials (#4453): `502 DENIED`, never a `*_UNKNOWN` (a client
+/// must not read a credentials problem as "this does not exist"), and never a
+/// `401`, which would make the client retry with ITS credentials against this
+/// registry.
+fn oci_upstream_auth_failed() -> Response {
+    oci_error(
+        StatusCode::BAD_GATEWAY,
+        "DENIED",
+        "upstream registry authentication failed: the upstream registry or its \
+         token service rejected this repository's upstream credentials",
+    )
+}
+
 fn oci_internal_error(message: &str) -> Response {
     oci_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", message)
 }
@@ -6296,6 +6356,10 @@ enum UpstreamFetchOutcome {
     /// over `max_object_bytes`. A walk answers with it when no member serves
     /// (#6589).
     LimitRefused(proxy_helpers::UpstreamLimitRefusal),
+    /// [`Self::Unavailable`] because the upstream answered `429` (#7437). A
+    /// direct Remote pull answers `429 TOOMANYREQUESTS` with the upstream's
+    /// `Retry-After`, a virtual walk reads it as any other unavailable member.
+    Throttled(proxy_helpers::UpstreamThrottled),
     /// The Remote holds the object: its cached copy is inside a hold (`409`),
     /// or was rejected (`403`). As indeterminate as [`Self::Indeterminate`]
     /// for a caller that only asks that, but a virtual walk answers it
@@ -6320,6 +6384,7 @@ impl UpstreamFetchOutcome {
                 | UpstreamFetchOutcome::Unavailable
                 | UpstreamFetchOutcome::UpstreamAuthFailed
                 | UpstreamFetchOutcome::LimitRefused(_)
+                | UpstreamFetchOutcome::Throttled(_)
                 | UpstreamFetchOutcome::Held(_)
         )
     }
@@ -6332,13 +6397,24 @@ impl UpstreamFetchOutcome {
         }
     }
 
-    /// Whether the member could not answer at all: [`Self::Unavailable`] or
-    /// [`Self::LimitRefused`].
+    /// Whether the member could not answer at all: [`Self::Unavailable`],
+    /// [`Self::LimitRefused`] or [`Self::Throttled`].
     fn is_unavailable(&self) -> bool {
         matches!(
             self,
-            UpstreamFetchOutcome::Unavailable | UpstreamFetchOutcome::LimitRefused(_)
+            UpstreamFetchOutcome::Unavailable
+                | UpstreamFetchOutcome::LimitRefused(_)
+                | UpstreamFetchOutcome::Throttled(_)
         )
+    }
+
+    /// The `/v2` answer of a direct Remote fetch the upstream could not
+    /// answer, as [`oci_upstream_failure`] gives it.
+    fn unavailable_answer(&self) -> Response {
+        match self {
+            UpstreamFetchOutcome::Throttled(throttled) => oci_upstream_throttled(*throttled),
+            _ => oci_unavailable_answer(self.limit_refusal()),
+        }
     }
 
     /// The member's limit refusal, if this is one.
@@ -6355,14 +6431,7 @@ impl UpstreamFetchOutcome {
     /// "this image does not exist"), and never a 401, which would make the
     /// client retry with ITS credentials against this registry.
     fn upstream_auth_error(&self) -> Option<Response> {
-        matches!(self, UpstreamFetchOutcome::UpstreamAuthFailed).then(|| {
-            oci_error(
-                StatusCode::BAD_GATEWAY,
-                "DENIED",
-                "upstream registry authentication failed: the upstream registry or its \
-                 token service rejected this repository's upstream credentials",
-            )
-        })
+        matches!(self, UpstreamFetchOutcome::UpstreamAuthFailed).then(oci_upstream_auth_failed)
     }
 }
 
@@ -6439,10 +6508,15 @@ async fn try_upstream_fetch_with_accept(
         // #4527: a permanent refusal from the token endpoint (an anonymous
         // 401/403) is a miss, though it carries `MemberUnavailable`.
         // #6589: a refusal by the Remote's own limits is kept.
+        // #7437: an upstream 429 is kept, so a direct pull answers it.
         Err(error) if upstream_error_is_unavailable(&error) => {
-            match proxy_helpers::UpstreamLimitRefusal::of_response(&error) {
-                Some(refusal) => UpstreamFetchOutcome::LimitRefused(refusal),
-                None => UpstreamFetchOutcome::Unavailable,
+            match (
+                proxy_helpers::UpstreamLimitRefusal::of_response(&error),
+                proxy_helpers::UpstreamThrottled::of_response(&error),
+            ) {
+                (Some(refusal), _) => UpstreamFetchOutcome::LimitRefused(refusal),
+                (None, Some(throttled)) => UpstreamFetchOutcome::Throttled(throttled),
+                (None, None) => UpstreamFetchOutcome::Unavailable,
             }
         }
         Err(_) => UpstreamFetchOutcome::Indeterminate,
@@ -6474,9 +6548,10 @@ async fn fetch_remote_manifest(
         return Err(resp);
     }
     // #6417: an upstream that could not answer is not a missing manifest;
-    // #6589: a refusal by the Remote's own limits is answered as itself.
+    // #6589: a refusal by the Remote's own limits is answered as itself,
+    // #7437: an upstream 429 too.
     if outcome.is_unavailable() {
-        return Err(oci_unavailable_answer(outcome.limit_refusal()));
+        return Err(outcome.unavailable_answer());
     }
     Ok(outcome.into_fetched())
 }
@@ -6662,17 +6737,12 @@ async fn try_upstream_fetch_streaming_blob_with_range(
         is_head,
     )
     .await;
-    // #6417: an upstream that could not answer is the retryable 503, not the
-    // caller's `404 BLOB_UNKNOWN`; any other failure stays a miss.
-    // #6589: a refusal by the Remote's own limits is answered as itself.
+    // #6417, #7437: an upstream that could not answer, throttled the pull or
+    // refused the Remote's credentials is not the caller's `404
+    // BLOB_UNKNOWN`; a miss stays one.
     let result = match result {
         Ok(result) => result,
-        Err(error) if upstream_error_is_unavailable(&error) => {
-            return Some(oci_unavailable_answer(
-                proxy_helpers::UpstreamLimitRefusal::of_response(&error),
-            ));
-        }
-        Err(_) => return None,
+        Err(error) => return oci_upstream_failure(&error),
     };
     Some(build_oci_streaming_proxy_response_with_range(
         result,
@@ -16510,28 +16580,23 @@ async fn fetch_upstream_tags_page(
         &upstream_path,
     )
     .await
-    .map_err(|resp| match resp.status() {
-        StatusCode::NOT_FOUND => oci_error(
-            StatusCode::NOT_FOUND,
-            "NAME_UNKNOWN",
-            "repository not found upstream",
-        ),
-        // #6417: an upstream that could not answer is the retryable 503,
-        // marked so a virtual's tag walk can tell it from a refusal.
-        _ if upstream_error_is_unavailable(&resp) => {
-            // #6589: a refusal by the Remote's own limits as itself.
-            let mut unavailable =
-                oci_unavailable_answer(proxy_helpers::UpstreamLimitRefusal::of_response(&resp));
-            unavailable
-                .extensions_mut()
-                .insert(proxy_helpers::MemberUnavailable);
-            unavailable
+    .map_err(|resp| {
+        if resp.status() == StatusCode::NOT_FOUND {
+            return oci_error(
+                StatusCode::NOT_FOUND,
+                "NAME_UNKNOWN",
+                "repository not found upstream",
+            );
         }
-        _ => oci_error(
-            StatusCode::BAD_GATEWAY,
-            "UNKNOWN",
-            "failed to fetch tags from upstream",
-        ),
+        // #6417, #7437: an upstream that could not answer or throttled the
+        // request, marked so a virtual's tag walk can tell it from a refusal.
+        oci_upstream_failure(&resp).unwrap_or_else(|| {
+            oci_error(
+                StatusCode::BAD_GATEWAY,
+                "UNKNOWN",
+                "failed to fetch tags from upstream",
+            )
+        })
     })?;
 
     // This arm PARSES the upstream body (it rebuilds the tag page rather than
@@ -60625,5 +60690,368 @@ mod virtual_limit_refusal_6589 {
                 assert_eq!(got, (want.0, want.1.to_string()), "{what} walk");
             }
         }
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod upstream_failure_status_7437 {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use tower::ServiceExt;
+    use wiremock::matchers::path_regex;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const DIGEST: &str = "sha256:7437743774377437743774377437743774377437743774377437743774377437";
+
+    struct Env {
+        pool: sqlx::PgPool,
+        state: SharedState,
+        tmp: std::path::PathBuf,
+        repos: Vec<Uuid>,
+    }
+
+    impl Env {
+        async fn new(pool: sqlx::PgPool, read_secs: Option<u64>) -> Self {
+            use crate::services::storage_service::{FilesystemBackend, StorageService};
+            let tmp = std::env::temp_dir().join(format!("oci-7437-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).expect("tmp");
+            let mut proxy = crate::services::proxy_service::ProxyService::new(
+                pool.clone(),
+                Arc::new(StorageService::new(Arc::new(FilesystemBackend::new(
+                    tmp.clone(),
+                )))),
+                crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+            );
+            if let Some(read_secs) = read_secs {
+                proxy = proxy.with_upstream_settings(crate::config::ProxyUpstreamSettings {
+                    read_secs,
+                    ..Default::default()
+                });
+            }
+            let state =
+                tdh::build_state_with_proxy(pool.clone(), tmp.to_str().unwrap(), Arc::new(proxy));
+            Self {
+                pool,
+                state,
+                tmp,
+                repos: Vec::new(),
+            }
+        }
+
+        async fn repo(&mut self, repo_type: &str, upstream: Option<&str>) -> (Uuid, String) {
+            let id = Uuid::new_v4();
+            let key = format!("oci7437{repo_type}{}", &id.simple().to_string()[..8]);
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, \
+                 upstream_url, is_public) \
+                 VALUES ($1, $2, $2, $3, '{repo_type}', 'docker'::repository_format, $4, true)"
+            )))
+            .bind(id)
+            .bind(&key)
+            .bind(format!("/tmp/oci-7437-{id}"))
+            .bind(upstream)
+            .execute(&self.pool)
+            .await
+            .expect("insert repository");
+            self.repos.push(id);
+            (id, key)
+        }
+
+        async fn virtual_over(&mut self, member: Uuid) -> String {
+            let (id, key) = self.repo("virtual", None).await;
+            sqlx::query(
+                "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+                 VALUES ($1, $2, 1)",
+            )
+            .bind(id)
+            .bind(member)
+            .execute(&self.pool)
+            .await
+            .expect("link member");
+            key
+        }
+
+        async fn send(&self, method: &str, uri: &str) -> (StatusCode, HeaderMap, String) {
+            virtual_negative_cache_clear();
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(AUTHORIZATION, "Bearer anonymous")
+                .body(Body::empty())
+                .unwrap();
+            let resp = router(None)
+                .with_state(self.state.clone())
+                .oneshot(req)
+                .await
+                .expect("oneshot");
+            let (status, body, headers) = tdh::collect_response(resp).await;
+            (status, headers, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        async fn cleanup(self) {
+            for id in self.repos.iter().rev() {
+                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await;
+            }
+            let _ = std::fs::remove_dir_all(&self.tmp);
+        }
+    }
+
+    /// An upstream answering every blob, manifest and tag-list request of
+    /// `myimage` with `response`.
+    async fn upstream(response: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(path_regex(r"^/v2/myimage/(blobs|manifests|tags)/"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Every pull route of `myimage` under `key`, with the code a miss
+    /// answers there.
+    fn routes(key: &str) -> Vec<(&'static str, String, &'static str)> {
+        vec![
+            (
+                "GET",
+                format!("/{key}/myimage/blobs/{DIGEST}"),
+                "BLOB_UNKNOWN",
+            ),
+            (
+                "HEAD",
+                format!("/{key}/myimage/blobs/{DIGEST}"),
+                "BLOB_UNKNOWN",
+            ),
+            (
+                "GET",
+                format!("/{key}/myimage/manifests/v1"),
+                "MANIFEST_UNKNOWN",
+            ),
+            (
+                "HEAD",
+                format!("/{key}/myimage/manifests/v1"),
+                "MANIFEST_UNKNOWN",
+            ),
+            ("GET", format!("/{key}/myimage/tags/list"), "NAME_UNKNOWN"),
+        ]
+    }
+
+    /// The issue's case through `/v2`: a Remote whose upstream answers `429`
+    /// gives the client `429 TOOMANYREQUESTS` with the upstream's
+    /// `Retry-After` on blob GET and HEAD, manifest GET and HEAD and the tag
+    /// list, a `503` gives `503 UNAVAILABLE` with a `Retry-After`, and a `404`
+    /// stays the route's own `*_UNKNOWN`. Through a Virtual over that Remote
+    /// a `429` or `503` is the retryable `503`, a `404` still a miss.
+    ///
+    /// FAILS BEFORE THE FIX: every `429` route answered `503 UNAVAILABLE`,
+    /// with this server's `Retry-After` instead of the upstream's.
+    #[tokio::test]
+    async fn remote_and_virtual_pulls_answer_an_upstream_failure_not_a_miss_7437() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut env = Env::new(pool, None).await;
+        let throttled =
+            upstream(ResponseTemplate::new(429).insert_header("retry-after", "42")).await;
+        let throttled_bare = upstream(ResponseTemplate::new(429)).await;
+        let down = upstream(ResponseTemplate::new(503)).await;
+        let missing = upstream(ResponseTemplate::new(404)).await;
+
+        let mut failures = Vec::new();
+        for (server, want_status, want_code, want_retry_after) in [
+            (&throttled, 429, "TOOMANYREQUESTS", Some("42")),
+            (&throttled_bare, 429, "TOOMANYREQUESTS", None),
+            (&down, 503, "UNAVAILABLE", None),
+            (&missing, 404, "", None),
+        ] {
+            let (member, remote) = env.repo("remote", Some(&server.uri())).await;
+            let virt = env.virtual_over(member).await;
+            for (method, uri, miss_code) in routes(&remote) {
+                let (status, headers, body) = env.send(method, &uri).await;
+                let code = if want_code.is_empty() {
+                    miss_code
+                } else {
+                    want_code
+                };
+                let retry_after = headers
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok());
+                let retry_ok = match (want_status, want_retry_after) {
+                    (_, Some(want)) => retry_after == Some(want),
+                    (503, None) => retry_after.is_some(),
+                    _ => true,
+                };
+                let body_ok = method == "HEAD" || body.contains(code);
+                if status.as_u16() != want_status || !retry_ok || !body_ok {
+                    failures.push(format!(
+                        "upstream {want_status}: {method} {uri} answered {status} \
+                         Retry-After {retry_after:?} {body}"
+                    ));
+                }
+            }
+            // A Virtual reads an unavailable member as such, never as a miss.
+            let virtual_status = if want_status == 404 { 404 } else { 503 };
+            for (method, uri, miss_code) in routes(&virt) {
+                let (status, _headers, body) = env.send(method, &uri).await;
+                let code = if virtual_status == 404 {
+                    miss_code
+                } else {
+                    "UNAVAILABLE"
+                };
+                if status.as_u16() != virtual_status || (method == "GET" && !body.contains(code)) {
+                    failures.push(format!(
+                        "virtual over upstream {want_status}: {method} {uri} answered \
+                         {status} {body}"
+                    ));
+                }
+            }
+        }
+
+        env.cleanup().await;
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// An upstream that does not answer within the read timeout is the
+    /// retryable `503 UNAVAILABLE` on every pull route, never a `*_UNKNOWN`.
+    #[tokio::test]
+    async fn a_remote_pull_answers_an_upstream_timeout_with_503_7437() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut env = Env::new(pool, Some(1)).await;
+        let slow = upstream(
+            ResponseTemplate::new(200)
+                .set_body_string("{}")
+                .set_delay(std::time::Duration::from_secs(4)),
+        )
+        .await;
+        let (_, remote) = env.repo("remote", Some(&slow.uri())).await;
+
+        let mut failures = Vec::new();
+        for (method, uri, miss_code) in routes(&remote) {
+            let (status, _headers, body) = env.send(method, &uri).await;
+            if status != StatusCode::SERVICE_UNAVAILABLE || body.contains(miss_code) {
+                failures.push(format!("{method} {uri} answered {status} {body}"));
+            }
+        }
+
+        env.cleanup().await;
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The blob sibling of #4518: an upstream refusing a blob request the
+    /// Remote sent its credentials with is `502 DENIED`, as the manifest
+    /// already is, not `404 BLOB_UNKNOWN`. Without credentials the refusal
+    /// stays a miss (#4527).
+    ///
+    /// FAILS BEFORE THE FIX: the credentialed blob GET and HEAD answered 404.
+    #[tokio::test]
+    async fn a_refused_blob_request_with_credentials_is_502_denied_7437() {
+        use crate::services::upstream_auth::{
+            build_credentials_json, save_upstream_auth, UpstreamAuthType,
+        };
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut env = Env::new(pool, None).await;
+        let refusing = upstream(ResponseTemplate::new(403)).await;
+        let (credentialed, credentialed_key) = env.repo("remote", Some(&refusing.uri())).await;
+        let (_, anonymous_key) = env.repo("remote", Some(&refusing.uri())).await;
+        save_upstream_auth(
+            &env.pool,
+            credentialed,
+            "basic",
+            &build_credentials_json(&UpstreamAuthType::Basic {
+                username: "svc-7437".to_string(),
+                password: Uuid::new_v4().simple().to_string(),
+            }),
+        )
+        .await
+        .expect("save upstream credentials");
+
+        let mut got = Vec::new();
+        for key in [&credentialed_key, &anonymous_key] {
+            for method in ["GET", "HEAD"] {
+                let (status, _headers, body) = env
+                    .send(method, &format!("/{key}/myimage/blobs/{DIGEST}"))
+                    .await;
+                got.push((status, method == "GET" && body.contains("DENIED")));
+            }
+        }
+
+        env.cleanup().await;
+        assert_eq!(
+            got,
+            vec![
+                (StatusCode::BAD_GATEWAY, true),
+                (StatusCode::BAD_GATEWAY, false),
+                (StatusCode::NOT_FOUND, false),
+                (StatusCode::NOT_FOUND, false),
+            ]
+        );
+    }
+
+    /// Stale-if-error still serves: a tag pulled once and cached, now past its
+    /// TTL, is served from the cache on GET and HEAD while the upstream
+    /// answers `429` or `503`.
+    #[tokio::test]
+    async fn an_expired_cached_tag_is_served_while_the_upstream_fails_7437() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut env = Env::new(pool, None).await;
+        let manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:7437743774377437743774377437743774377437743774377437743774377437","size":2},"layers":[]}"#;
+        let mut failures = Vec::new();
+        for failing in [
+            ResponseTemplate::new(429).insert_header("retry-after", "42"),
+            ResponseTemplate::new(503),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(path_regex(r"^/v2/myimage/manifests/v1$"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "application/vnd.oci.image.manifest.v1+json")
+                        .set_body_bytes(manifest.to_vec()),
+                )
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(path_regex(r"^/v2/myimage/manifests/v1$"))
+                .respond_with(failing)
+                .mount(&server)
+                .await;
+            let (id, key) = env.repo("remote", Some(&server.uri())).await;
+            sqlx::query(
+                "INSERT INTO repository_config (repository_id, key, value) \
+                 VALUES ($1, 'cache_ttl_secs', '-60')",
+            )
+            .bind(id)
+            .execute(&env.pool)
+            .await
+            .expect("set cache_ttl_secs");
+            let uri = format!("/{key}/myimage/manifests/v1");
+            let (first, _, _) = env.send("GET", &uri).await;
+            let (head, _, _) = env.send("HEAD", &uri).await;
+            let (get, _, body) = env.send("GET", &uri).await;
+            let upstream_asked = server.received_requests().await.unwrap_or_default().len();
+            if first != StatusCode::OK
+                || head != StatusCode::OK
+                || get != StatusCode::OK
+                || body.as_bytes() != manifest
+                || upstream_asked < 2
+            {
+                failures.push(format!(
+                    "first {first}, HEAD {head}, GET {get} {body}, upstream asked {upstream_asked}"
+                ));
+            }
+        }
+
+        env.cleanup().await;
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

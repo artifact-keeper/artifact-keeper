@@ -1,0 +1,6 @@
+---
+section: Fixed
+issues: [#7437]
+---
+- **An OCI Remote pull now answers an upstream rate limit with `429` and a refused blob with `502 DENIED`, never `404 BLOB_UNKNOWN`** (#7437). A blob, manifest or tag list request the upstream answered with `429` came back as the generic `503 UNAVAILABLE` with this server's own `Retry-After`, so Docker, containerd and Podman retried long before the upstream's limit reset. It is now `429 TOOMANYREQUESTS` with the upstream's `Retry-After` (seconds or an HTTP date, capped at one hour), on blob GET and HEAD, manifest GET and HEAD and the tag list. A blob request the upstream refused while the Remote sent its credentials answered `404 BLOB_UNKNOWN`, as if the layer did not exist. It is now `502 DENIED`, as the manifest already was (#4453, #4518). An upstream `5xx`, timeout or transport failure stays `503 UNAVAILABLE`, an upstream `404` and an anonymous refusal stay a miss, and an expired cached tag is still served while the upstream fails. A Virtual over such a member keeps answering the retryable `503 UNAVAILABLE`. Contributed by @nicola-preda.
+  **Behaviour change:** a client that pulled through a throttled OCI Remote now sees `429` instead of `503`. Both are retried by the common clients.

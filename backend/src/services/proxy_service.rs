@@ -2120,13 +2120,75 @@ pub(crate) fn upstream_hub_error_code(err: &AppError) -> Option<&'static str> {
 }
 
 /// `validate_upstream_status` for a response whose headers are at hand: a
-/// `401`/`403` carries the Hub's `X-Error-Code` (#5323).
+/// `401`/`403` carries the Hub's `X-Error-Code` (#5323), a `429` the
+/// upstream's `Retry-After` (#7437).
 fn validate_upstream_response_status(
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,
     url: &str,
 ) -> Result<()> {
-    validate_upstream_status(status, url).map_err(|err| with_hub_error_code(err, headers))
+    validate_upstream_status(status, url)
+        .map_err(|err| with_upstream_retry_after(with_hub_error_code(err, headers), headers))
+}
+
+/// How [`with_upstream_retry_after`] names the upstream's `Retry-After` inside
+/// a `429` message, between the status and the URL.
+const RETRY_AFTER_TAG: &str = " (Retry-After: ";
+
+/// The longest upstream `Retry-After` passed on to a client, in seconds. An
+/// upstream controls the value, so it is capped like any other input it sends.
+pub(crate) const MAX_UPSTREAM_RETRY_AFTER_SECS: u64 = 3600;
+
+/// An upstream `Retry-After` in seconds from now: delta seconds or an HTTP
+/// date, capped at [`MAX_UPSTREAM_RETRY_AFTER_SECS`]. `None` when the header is
+/// missing or unreadable.
+fn upstream_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs = match value.parse::<u64>() {
+        Ok(secs) => secs,
+        Err(_) => {
+            let at = DateTime::parse_from_rfc2822(value).ok()?;
+            u64::try_from((at.with_timezone(&Utc) - Utc::now()).num_seconds()).unwrap_or(0)
+        }
+    };
+    Some(secs.min(MAX_UPSTREAM_RETRY_AFTER_SECS))
+}
+
+/// `err` with the upstream's `Retry-After` written into it, when `err` is the
+/// error for an upstream `429` and the upstream sent a readable one (#7437).
+/// The value goes between the status and the URL, as the Hub's code does in
+/// [`with_hub_error_code`], so [`upstream_error_status`] still reads the
+/// status and a client-chosen path cannot supply a value.
+fn with_upstream_retry_after(err: AppError, headers: &reqwest::header::HeaderMap) -> AppError {
+    if upstream_error_status(&err) != Some(StatusCode::TOO_MANY_REQUESTS) {
+        return err;
+    }
+    let (AppError::BadGateway(message), Some(secs)) = (&err, upstream_retry_after_secs(headers))
+    else {
+        return err;
+    };
+    let prefix = upstream_status_prefix(StatusCode::TOO_MANY_REQUESTS);
+    match message.strip_prefix(&prefix) {
+        Some(rest) => AppError::BadGateway(format!("{prefix}{RETRY_AFTER_TAG}{secs}){rest}")),
+        None => err,
+    }
+}
+
+/// The `Retry-After` of an upstream `429`, in seconds, as
+/// [`with_upstream_retry_after`] recorded it (#7437).
+pub(crate) fn upstream_retry_after(err: &AppError) -> Option<u64> {
+    let AppError::BadGateway(message) = err else {
+        return None;
+    };
+    let rest = message
+        .strip_prefix(&upstream_status_prefix(StatusCode::TOO_MANY_REQUESTS))?
+        .strip_prefix(RETRY_AFTER_TAG)?;
+    let (secs, _) = rest.split_once(')')?;
+    secs.parse().ok()
 }
 
 /// Whether a single path segment is a dot segment, in the same sense the WHATWG
@@ -21842,6 +21904,63 @@ mod tests {
             StatusCode::FORBIDDEN
         ));
         assert_eq!(upstream_hub_error_code(&spoofed), None);
+    }
+
+    /// #7437: an upstream `429` keeps its `Retry-After`, as delta seconds or an
+    /// HTTP date, capped, without changing how the status reads. Any other
+    /// status, or an unreadable value, carries none.
+    #[test]
+    fn test_upstream_429_keeps_its_retry_after_7437() {
+        let with = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+            headers
+        };
+        let url = "https://registry.example/v2/library/alpine/blobs/sha256:00";
+        let throttled = |headers: &reqwest::header::HeaderMap| {
+            validate_upstream_response_status(StatusCode::TOO_MANY_REQUESTS, headers, url)
+                .expect_err("429 must fail")
+        };
+
+        let secs = throttled(&with("42"));
+        assert!(matches!(secs, AppError::BadGateway(_)), "{secs:?}");
+        assert_eq!(
+            upstream_error_status(&secs),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(upstream_retry_after(&secs), Some(42));
+        assert_eq!(
+            classify_member_fetch_failure(&secs),
+            MemberFetchFailure::Unavailable
+        );
+        assert!(secs.to_string().contains(url), "{secs}");
+
+        let date = (Utc::now() + chrono::Duration::seconds(120)).to_rfc2822();
+        let dated = upstream_retry_after(&throttled(&with(&date))).expect("an HTTP date");
+        assert!((100..=120).contains(&dated), "{dated}");
+        let past = (Utc::now() - chrono::Duration::seconds(120)).to_rfc2822();
+        assert_eq!(upstream_retry_after(&throttled(&with(&past))), Some(0));
+        assert_eq!(
+            upstream_retry_after(&throttled(&with("999999999"))),
+            Some(MAX_UPSTREAM_RETRY_AFTER_SECS)
+        );
+        assert_eq!(upstream_retry_after(&throttled(&with("soon"))), None);
+        assert_eq!(
+            upstream_retry_after(&throttled(&reqwest::header::HeaderMap::new())),
+            None
+        );
+
+        let down =
+            validate_upstream_response_status(StatusCode::SERVICE_UNAVAILABLE, &with("42"), url)
+                .expect_err("503 must fail");
+        assert_eq!(upstream_retry_after(&down), None);
+
+        // A client-chosen path cannot supply a value: it sits after the URL.
+        let spoofed = AppError::BadGateway(format!(
+            "Upstream returned error status {}: https://r.example/x (Retry-After: 7)",
+            StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert_eq!(upstream_retry_after(&spoofed), None);
     }
 
     /// #5323: a 401 carrying the Hub's error headers is the Hub's answer, not
