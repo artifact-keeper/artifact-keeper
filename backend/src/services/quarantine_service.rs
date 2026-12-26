@@ -545,9 +545,11 @@ pub fn download_gate(
 /// Determine the new quarantine status after a scan completes.
 ///
 /// `has_findings` indicates whether the scan found any issues (true = findings
-/// exist, false = clean scan).
-pub fn status_after_scan(has_findings: bool) -> QuarantineStatus {
-    if has_findings {
+/// exist, false = clean scan). `repository_policy_allows` is true when an
+/// enabled scan policy of the repository itself allowed the artifact, so its
+/// severity limit decides instead of any finding (#7137).
+pub fn status_after_scan(has_findings: bool, repository_policy_allows: bool) -> QuarantineStatus {
+    if has_findings && !repository_policy_allows {
         QuarantineStatus::Rejected
     } else {
         QuarantineStatus::Released
@@ -4018,12 +4020,18 @@ mod tests {
 
     #[test]
     fn test_status_after_scan_clean() {
-        assert_eq!(status_after_scan(false), QuarantineStatus::Released);
+        assert_eq!(status_after_scan(false, false), QuarantineStatus::Released);
+        assert_eq!(status_after_scan(false, true), QuarantineStatus::Released);
     }
 
     #[test]
     fn test_status_after_scan_findings() {
-        assert_eq!(status_after_scan(true), QuarantineStatus::Rejected);
+        assert_eq!(status_after_scan(true, false), QuarantineStatus::Rejected);
+    }
+
+    #[test]
+    fn test_status_after_scan_findings_within_the_repository_policy_7137() {
+        assert_eq!(status_after_scan(true, true), QuarantineStatus::Released);
     }
 
     // -----------------------------------------------------------------------

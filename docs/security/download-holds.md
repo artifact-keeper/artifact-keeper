@@ -41,6 +41,22 @@ has no content of its own, so set it on the member repositories. Before the
 fix for #5324, create accepted the two fields and stored neither, leaving the
 repository unheld until a `PATCH`.
 
+When the scan of a held artifact completes, the hold ends. A scan policy
+that refuses the artifact turns it into a permanent `scan_policy` hold. Otherwise
+a clean scan releases it. A scan with findings rejects it, unless an enabled
+scan policy of the repository itself took part: then the artifact is released
+when no applicable policy, the repository's own or a global one, refuses it
+(#7137). Acknowledged and `info` findings never count against `max_severity`.
+Global policies alone do not change the reject on any finding, and an artifact
+already rejected stays rejected.
+
+Any enabled policy of the repository now decides the hold with its
+`max_severity` (`critical` by default), including one created only for
+promotion checks (`require_signature`, `min_staging_hours`,
+`max_artifact_age_days`) or for predicates. Review the repository policies of
+repositories with the quarantine period turned on: one meant only for
+promotion now releases held artifacts that have findings below `critical`.
+
 Create also refuses (`400`, naming the field) the update-only settings it
 does not apply, rather than ignoring them: a non-empty
 `release_repository_key`, `curation_enabled: true`, and any
