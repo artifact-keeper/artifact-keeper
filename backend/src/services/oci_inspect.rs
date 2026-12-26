@@ -222,19 +222,31 @@ pub fn manifest_is_index(bytes: &[u8]) -> Result<bool> {
     Ok(is_index_media_type(&m.media_type) || (!m.manifests.is_empty() && m.config.is_none()))
 }
 
+/// Whether an index entry is an attestation manifest rather than an image
+/// platform: BuildKit marks it with `vnd.docker.reference.type =
+/// attestation-manifest` and the `unknown/unknown` platform. Takes the raw
+/// annotation and `(os, architecture)` so the index writers in `oci_v2` and
+/// the inspector share one rule
+pub(crate) fn is_attestation_descriptor(
+    reference_type: Option<&str>,
+    os_arch: Option<(&str, &str)>,
+) -> bool {
+    reference_type == Some(ATTESTATION_REFERENCE_TYPE) || os_arch == Some(("unknown", "unknown"))
+}
+
 /// Pick the platform manifest an index describes. `None` when the index
 /// lists no image manifests at all.
 pub fn choose_from_index(index_bytes: &[u8]) -> Result<Option<IndexChoice>> {
     let index = parse_manifest_json(index_bytes)?;
     let is_attestation = |d: &Descriptor| {
-        d.annotations
-            .get("vnd.docker.reference.type")
-            .map(|t| t == ATTESTATION_REFERENCE_TYPE)
-            .unwrap_or(false)
-            || d.platform
+        is_attestation_descriptor(
+            d.annotations
+                .get("vnd.docker.reference.type")
+                .map(String::as_str),
+            d.platform
                 .as_ref()
-                .map(|p| p.os == "unknown" && p.architecture == "unknown")
-                .unwrap_or(false)
+                .map(|p| (p.os.as_str(), p.architecture.as_str())),
+        )
     };
     let mut platforms = Vec::new();
     let mut chosen: Option<&Descriptor> = None;

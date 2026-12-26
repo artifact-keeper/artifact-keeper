@@ -3136,8 +3136,8 @@ pub(crate) fn extract_manifest_subject(
 }
 
 /// Insert (parent_digest, child_digest, repository_id) rows into
-/// `oci_manifest_refs` for every child of an image index. Idempotent: on
-/// conflict the existing row is kept.
+/// `oci_manifest_refs` for every child of an image index, with each child's
+/// platform (see [`insert_child_manifest_refs`]). Idempotent
 ///
 /// Called inline from `handle_put_manifest` and from the startup
 /// backfill. The caller is responsible for verifying that `parent_body`
@@ -3154,27 +3154,109 @@ pub(crate) async fn record_oci_manifest_refs(
     parent_digest: &str,
     parent_body: &[u8],
 ) -> Result<usize, sqlx::Error> {
-    let children = extract_child_digests(parent_body);
+    insert_child_manifest_refs(db, repo_id, parent_digest, &extract_child_refs(parent_body)).await
+}
+
+/// One child of an image index with the platform its descriptor names
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChildManifestRef {
+    pub digest: String,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub variant: Option<String>,
+    pub is_attestation: bool,
+}
+
+/// The children of an image index with their platforms, first entry per
+/// digest. Same tolerance as [`extract_child_digests`]: entries without a
+/// string `digest` are skipped, a body that is not JSON yields nothing
+pub(crate) fn extract_child_refs(body: &[u8]) -> Vec<ChildManifestRef> {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(entries) = json.get("manifests").and_then(|m| m.as_array()) else {
+        return Vec::new();
+    };
+    // Postgres TEXT can't hold NUL, such a value is stored as unknown
+    let text = |v: Option<&serde_json::Value>| {
+        v.and_then(|v| v.as_str())
+            .filter(|s| !s.contains('\0'))
+            .map(str::to_string)
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some(digest) = entry.get("digest").and_then(|d| d.as_str()) else {
+            continue;
+        };
+        if !seen.insert(digest) {
+            continue;
+        }
+        let platform = entry.get("platform");
+        let os = text(platform.and_then(|p| p.get("os")));
+        let arch = text(platform.and_then(|p| p.get("architecture")));
+        let is_attestation = crate::services::oci_inspect::is_attestation_descriptor(
+            entry
+                .get("annotations")
+                .and_then(|a| a.get("vnd.docker.reference.type"))
+                .and_then(|t| t.as_str()),
+            os.as_deref().zip(arch.as_deref()),
+        );
+        out.push(ChildManifestRef {
+            digest: digest.to_string(),
+            os,
+            arch,
+            variant: text(platform.and_then(|p| p.get("variant"))).filter(|v| !v.is_empty()),
+            is_attestation,
+        });
+    }
+    out
+}
+
+/// Insert the `oci_manifest_refs` rows of an index in one round-trip
+/// (`UNNEST`). A row that already exists keeps its edge and gets the
+/// platform columns filled when an older release wrote it without them
+pub(crate) async fn insert_child_manifest_refs<'e, E>(
+    executor: E,
+    repo_id: Uuid,
+    parent_digest: &str,
+    children: &[ChildManifestRef],
+) -> Result<usize, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     if children.is_empty() {
         return Ok(0);
     }
-    // Batched insert: expand the child digest array via UNNEST and
-    // pair every row with the constant parent_digest / repo_id. One
-    // round-trip total. `query_as` over `query!` because sqlx's macro
-    // form does not currently type-check `UNNEST` array bindings
-    // against the offline metadata cache without explicit casts.
+    let digests: Vec<&str> = children.iter().map(|c| c.digest.as_str()).collect();
+    let oses: Vec<Option<&str>> = children.iter().map(|c| c.os.as_deref()).collect();
+    let arches: Vec<Option<&str>> = children.iter().map(|c| c.arch.as_deref()).collect();
+    let variants: Vec<Option<&str>> = children.iter().map(|c| c.variant.as_deref()).collect();
+    let attestations: Vec<bool> = children.iter().map(|c| c.is_attestation).collect();
     let res = sqlx::query(
         r#"
-        INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id)
-        SELECT $1, child, $3
-        FROM UNNEST($2::text[]) AS t(child)
-        ON CONFLICT (parent_digest, child_digest, repository_id) DO NOTHING
+        INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id,
+                                       platform_os, platform_arch, platform_variant,
+                                       is_attestation)
+        SELECT $1, t.child, $3, t.os, t.arch, t.variant, t.attestation
+        FROM UNNEST($2::text[], $4::text[], $5::text[], $6::text[], $7::bool[])
+             AS t(child, os, arch, variant, attestation)
+        ON CONFLICT (parent_digest, child_digest, repository_id) DO UPDATE
+            SET platform_os = EXCLUDED.platform_os,
+                platform_arch = EXCLUDED.platform_arch,
+                platform_variant = EXCLUDED.platform_variant,
+                is_attestation = EXCLUDED.is_attestation
+            WHERE oci_manifest_refs.is_attestation IS NULL
         "#,
     )
     .bind(parent_digest)
-    .bind(&children)
+    .bind(&digests)
     .bind(repo_id)
-    .execute(db)
+    .bind(&oses)
+    .bind(&arches)
+    .bind(&variants)
+    .bind(&attestations)
+    .execute(executor)
     .await?;
     Ok(res.rows_affected() as usize)
 }
@@ -3611,22 +3693,13 @@ async fn persist_manifest_in_tx(
     //    the tag back when `tx` is dropped without a commit.
     match class {
         ManifestClass::Index => {
-            let children = extract_child_digests(manifest_body);
-            if !children.is_empty() {
-                sqlx::query(
-                    r#"
-                    INSERT INTO oci_manifest_refs (parent_digest, child_digest, repository_id)
-                    SELECT $1, child, $3
-                    FROM UNNEST($2::text[]) AS t(child)
-                    ON CONFLICT (parent_digest, child_digest, repository_id) DO NOTHING
-                    "#,
-                )
-                .bind(manifest_digest)
-                .bind(&children)
-                .bind(repo_id)
-                .execute(&mut **tx)
-                .await?;
-            }
+            insert_child_manifest_refs(
+                &mut **tx,
+                repo_id,
+                manifest_digest,
+                &extract_child_refs(manifest_body),
+            )
+            .await?;
         }
         ManifestClass::Image => {
             let refs = extract_blob_refs(manifest_body);
@@ -26475,6 +26548,49 @@ mod oci_manifest_refs_tests {
         assert_eq!(children, vec!["sha256:aaaa", "sha256:bbbb"]);
     }
 
+    #[test]
+    fn extract_child_refs_reads_platforms_and_attestations_1339() {
+        let body = br#"{
+            "manifests": [
+                {"digest": "sha256:amd", "platform": {"architecture": "amd64", "os": "linux"}},
+                {"digest": "sha256:v7", "platform": {"architecture": "arm", "os": "linux", "variant": "v7"}},
+                {"digest": "sha256:empty", "platform": {"architecture": "arm", "os": "linux", "variant": ""}},
+                {"digest": "sha256:att", "platform": {"architecture": "unknown", "os": "unknown"}},
+                {"digest": "sha256:ann", "annotations": {"vnd.docker.reference.type": "attestation-manifest"}},
+                {"digest": "sha256:nul", "platform": {"architecture": "amd\u0000", "os": "linux"}},
+                {"digest": "sha256:bare"},
+                {"digest": "sha256:amd", "platform": {"architecture": "arm64", "os": "linux"}}
+            ]
+        }"#;
+        let refs = extract_child_refs(body);
+        let child = |digest: &str,
+                     os: Option<&str>,
+                     arch: Option<&str>,
+                     variant: Option<&str>,
+                     att: bool| {
+            ChildManifestRef {
+                digest: digest.to_string(),
+                os: os.map(str::to_string),
+                arch: arch.map(str::to_string),
+                variant: variant.map(str::to_string),
+                is_attestation: att,
+            }
+        };
+        assert_eq!(
+            refs,
+            vec![
+                child("sha256:amd", Some("linux"), Some("amd64"), None, false),
+                child("sha256:v7", Some("linux"), Some("arm"), Some("v7"), false),
+                child("sha256:empty", Some("linux"), Some("arm"), None, false),
+                child("sha256:att", Some("unknown"), Some("unknown"), None, true),
+                child("sha256:ann", None, None, None, true),
+                child("sha256:nul", Some("linux"), None, None, false),
+                child("sha256:bare", None, None, None, false),
+            ]
+        );
+        assert!(extract_child_refs(b"not json").is_empty());
+    }
+
     // -- manifest_blob_refs (#1635) blob-edge extraction --------------------
 
     #[test]
@@ -29325,6 +29441,227 @@ mod manifest_digest_db_tests {
         assert_eq!(
             after_repush, only_a,
             "and stays out when the other name pushes the same index"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // artifact-keeper-web#1339: platforms of an index in the tag listing
+    // -----------------------------------------------------------------
+
+    /// Push a BuildKit-shaped image under `image:tag`: one child per arch,
+    /// each followed by its `unknown/unknown` attestation manifest, then the
+    /// index listing them all. Returns the index bytes
+    async fn push_attested_image(rig: &ScopeRig, image: &str, tag: &str, arches: &[&str]) -> Bytes {
+        let mut entries = Vec::new();
+        for arch in arches {
+            let mut child_digest = String::new();
+            for kind in ["image", "attestation"] {
+                let note = format!("1339-{arch}-{kind}");
+                let config = format!("{{\"note\":\"{note}\"}}").into_bytes();
+                let layer = format!("{note} layer").into_bytes();
+                rig.push_blob(image, &config).await;
+                rig.push_blob(image, &layer).await;
+                let manifest = scope_image_manifest(&config, &layer, &note);
+                let digest = sha256_digest(&manifest);
+                rig.push_manifest(image, &digest, SCOPE_MANIFEST_CT, &manifest)
+                    .await;
+                entries.push(if kind == "image" {
+                    child_digest = digest.clone();
+                    serde_json::json!({
+                        "mediaType": SCOPE_MANIFEST_CT,
+                        "digest": digest,
+                        "size": manifest.len(),
+                        "platform": {"architecture": arch, "os": "linux"},
+                    })
+                } else {
+                    serde_json::json!({
+                        "mediaType": SCOPE_MANIFEST_CT,
+                        "digest": digest,
+                        "size": manifest.len(),
+                        "platform": {"architecture": "unknown", "os": "unknown"},
+                        "annotations": {
+                            "vnd.docker.reference.type": "attestation-manifest",
+                            "vnd.docker.reference.digest": child_digest,
+                        },
+                    })
+                });
+            }
+        }
+        let index = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": SCOPE_INDEX_CT,
+                "manifests": entries,
+            }))
+            .unwrap(),
+        );
+        rig.push_manifest(image, tag, SCOPE_INDEX_CT, &index).await;
+        index
+    }
+
+    /// `(is_index, platform_count)` of every tag the Artifacts tab lists with
+    /// `group_by=docker_tag`, by `image:tag`
+    async fn grouped_tag_platforms(
+        fx: &tdh::Fixture,
+    ) -> std::collections::BTreeMap<String, (bool, serde_json::Value)> {
+        let app = tdh::router_with_auth(
+            crate::api::handlers::repositories::router(),
+            fx.state.clone(),
+            tdh::admin_auth(fx.user_id, &fx.username),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!("/{}/artifacts?group_by=docker_tag", fx.repo_key)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("artifacts json");
+        v["docker_tags"]
+            .as_array()
+            .expect("docker_tags")
+            .iter()
+            .map(|t| {
+                (
+                    format!(
+                        "{}:{}",
+                        t["image"].as_str().unwrap(),
+                        t["tag"].as_str().unwrap()
+                    ),
+                    (
+                        t["is_index"].as_bool().unwrap(),
+                        t["platform_count"].clone(),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_single_arch_index_with_an_attestation_lists_one_platform_1339() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        push_attested_image(&rig, "app", "single", &["amd64"]).await;
+        rig.push_image("app", "plain", "1339-plain").await;
+        let listed = grouped_tag_platforms(&rig.fx).await;
+        rig.teardown().await;
+
+        assert_eq!(
+            listed,
+            [
+                ("app:plain".to_string(), (false, serde_json::json!(1))),
+                ("app:single".to_string(), (true, serde_json::json!(1))),
+            ]
+            .into(),
+            "the attestation manifest is not a platform"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_platforms_with_attestations_list_two_platforms_1339() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        push_attested_image(&rig, "app", "multi", &["amd64", "arm64"]).await;
+        let listed = grouped_tag_platforms(&rig.fx).await;
+        rig.teardown().await;
+
+        assert_eq!(
+            listed,
+            [("app:multi".to_string(), (true, serde_json::json!(2)))].into()
+        );
+    }
+
+    /// Rows an older release wrote carry no platform: the count is unknown
+    /// until the index is written again, and a re-push fills them
+    #[tokio::test]
+    async fn an_index_recorded_without_platforms_lists_null_until_repushed_1339() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let index = push_attested_image(&rig, "app", "old", &["amd64"]).await;
+        sqlx::query(
+            "UPDATE oci_manifest_refs SET platform_os = NULL, platform_arch = NULL, \
+             platform_variant = NULL, is_attestation = NULL WHERE repository_id = $1",
+        )
+        .bind(rig.fx.repo_id)
+        .execute(&rig.fx.pool)
+        .await
+        .expect("strip the platform columns");
+        let before = grouped_tag_platforms(&rig.fx).await;
+        rig.push_manifest("app", "old", SCOPE_INDEX_CT, &index)
+            .await;
+        let after = grouped_tag_platforms(&rig.fx).await;
+        rig.teardown().await;
+
+        assert_eq!(
+            before,
+            [("app:old".to_string(), (true, serde_json::Value::Null))].into()
+        );
+        assert_eq!(
+            after,
+            [("app:old".to_string(), (true, serde_json::json!(1)))].into()
+        );
+    }
+
+    /// A Remote caches the upstream index through the same writer
+    #[tokio::test]
+    async fn a_remote_caches_a_single_arch_index_as_one_platform_1339() {
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let child = format!("sha256:{}", "1".repeat(64));
+        let attestation = format!("sha256:{}", "2".repeat(64));
+        let index = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": SCOPE_INDEX_CT,
+                "manifests": [
+                    {
+                        "mediaType": SCOPE_MANIFEST_CT,
+                        "digest": child,
+                        "size": 1,
+                        "platform": {"architecture": "amd64", "os": "linux"},
+                    },
+                    {
+                        "mediaType": SCOPE_MANIFEST_CT,
+                        "digest": attestation,
+                        "size": 1,
+                        "platform": {"architecture": "unknown", "os": "unknown"},
+                        "annotations": {
+                            "vnd.docker.reference.type": "attestation-manifest",
+                            "vnd.docker.reference.digest": child,
+                        },
+                    },
+                ],
+            }))
+            .unwrap(),
+        );
+        let info = OciRepoInfo {
+            id: fx.repo_id,
+            key: fx.repo_key.clone(),
+            location: crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: fx.storage_dir.to_string_lossy().to_string(),
+            },
+            repo_type: RepositoryType::Remote.as_str().to_string(),
+            upstream_url: Some("https://upstream.example.invalid".to_string()),
+            visibility: crate::models::repository::RepositoryVisibility::Private,
+            image: "library/app".to_string(),
+        };
+        cache_manifest_reference_locally(&fx.state, &info, "1.0", &index, Some(SCOPE_INDEX_CT))
+            .await
+            .expect("cache the index");
+        let listed = grouped_tag_platforms(&fx).await;
+        let _ = sqlx::query("DELETE FROM oci_manifests WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        cleanup(&fx).await;
+
+        assert_eq!(
+            listed,
+            [("library/app:1.0".to_string(), (true, serde_json::json!(1)))].into()
         );
     }
 

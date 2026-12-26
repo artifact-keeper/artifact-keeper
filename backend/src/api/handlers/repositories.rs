@@ -8636,8 +8636,16 @@ pub struct DockerTagResponse {
     /// this is the sum of layer counts across child manifests.  `0` when
     /// the manifest could not be parsed.
     pub layer_count: i32,
-    /// Whether this manifest is a multi-arch image index.
+    /// Whether this manifest is an image index (manifest list). A single-arch
+    /// BuildKit push with attestations is an index too, use `platform_count`
+    /// to tell a multi-arch image
     pub is_index: bool,
+    /// Distinct image platforms the tag serves: `1` for an image manifest,
+    /// the non-attestation `(os, architecture, variant)` children for an
+    /// index. `null` when unknown: an index whose child rows were recorded
+    /// by an older release without their platforms (the next push of
+    /// it fills them), or one with no child rows at all
+    pub platform_count: Option<i32>,
     /// Last push (or update) timestamp from the underlying `oci_tags` row.
     pub last_pushed_at: chrono::DateTime<chrono::Utc>,
     /// Rolled-up scan status across all scanners configured for this
@@ -11298,17 +11306,20 @@ async fn list_artifacts_grouped_by_docker_tag(
         .map(|r| r.manifest_digest.clone())
         .collect();
 
-    let child_sizes = if index_digests.is_empty() {
-        std::collections::HashMap::new()
+    let (child_sizes, platform_counts) = if index_digests.is_empty() {
+        Default::default()
     } else {
-        fetch_index_child_sizes(&state.db, &repo_ids, &index_digests).await?
+        (
+            fetch_index_child_sizes(&state.db, &repo_ids, &index_digests).await?,
+            fetch_index_platform_counts(&state.db, &repo_ids, &index_digests).await?,
+        )
     };
 
     // Rows arrive in (image, tag) order straight from the keyset index; no
     // in-memory re-sort or slicing is needed.
     let mut docker_tags: Vec<DockerTagResponse> = rows
         .into_iter()
-        .map(|row| build_docker_tag_response(row, repo_key, &child_sizes))
+        .map(|row| build_docker_tag_response(row, repo_key, &child_sizes, &platform_counts))
         .collect();
     // #1758: a tag reports its manifest artifact's latest promotion.
     let manifest_ids: Vec<Uuid> = docker_tags.iter().map(|t| t.id).collect();
@@ -11692,6 +11703,61 @@ async fn fetch_index_child_sizes(
     Ok(out)
 }
 
+/// Distinct image platforms per index digest (artifact-keeper-web#1339),
+/// from the child rows' platform columns. Attestation manifests don't count,
+/// a child without a platform counts as its own one. An index with any row
+/// written before migration 497 (`is_attestation` NULL) is left out, so the
+/// caller reports it as unknown
+async fn fetch_index_platform_counts(
+    db: &sqlx::PgPool,
+    repository_ids: &[Uuid],
+    index_digests: &[String],
+) -> Result<std::collections::HashMap<String, i32>> {
+    type ChildPlatformRow = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<bool>,
+    );
+    let rows: Vec<ChildPlatformRow> = sqlx::query_as(
+        r#"SELECT DISTINCT parent_digest, child_digest, platform_os, platform_arch,
+                  platform_variant, is_attestation
+             FROM oci_manifest_refs
+            WHERE repository_id = ANY($1)
+              AND parent_digest = ANY($2)"#,
+    )
+    .bind(repository_ids)
+    .bind(index_digests)
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+
+    let mut platforms: std::collections::HashMap<String, Option<std::collections::HashSet<_>>> =
+        std::collections::HashMap::new();
+    for (parent, child, os, arch, variant, is_attestation) in rows {
+        let entry = platforms
+            .entry(parent)
+            .or_insert_with(|| Some(Default::default()));
+        match (is_attestation, entry.as_mut()) {
+            (None, _) => *entry = None,
+            (Some(false), Some(set)) => {
+                let key = match (os, arch) {
+                    (Some(os), Some(arch)) => (os, arch, variant),
+                    _ => (child, String::new(), None),
+                };
+                set.insert(key);
+            }
+            _ => {}
+        }
+    }
+    Ok(platforms
+        .into_iter()
+        .filter_map(|(parent, set)| Some((parent, set?.len() as i32)))
+        .collect())
+}
+
 /// Convert a fetched `DockerTagRow` into the response shape.
 ///
 /// Folds in the per-index child total (if any) so multi-arch tags
@@ -11701,8 +11767,14 @@ fn build_docker_tag_response(
     row: DockerTagRow,
     repo_key: &str,
     index_child_sizes: &std::collections::HashMap<String, i64>,
+    index_platform_counts: &std::collections::HashMap<String, i32>,
 ) -> DockerTagResponse {
     let is_index = is_docker_index_content_type(&row.manifest_content_type);
+    let platform_count = if is_index {
+        index_platform_counts.get(&row.manifest_digest).copied()
+    } else {
+        Some(1)
+    };
     let child_size = if is_index {
         index_child_sizes
             .get(&row.manifest_digest)
@@ -11726,6 +11798,7 @@ fn build_docker_tag_response(
         // layer_count alongside size_bytes on the artifact row.
         layer_count: 0,
         is_index,
+        platform_count,
         last_pushed_at: row.last_pushed_at,
         scan_status: row.scan_status,
         last_promotion: None,
@@ -22191,6 +22264,7 @@ mod tests {
             total_size_bytes: 250_000_000,
             layer_count: 8,
             is_index: false,
+            platform_count: Some(1),
             last_pushed_at: chrono::Utc::now(),
             scan_status: Some("completed".to_string()),
             last_promotion: None,
@@ -22285,7 +22359,7 @@ mod tests {
         let row = docker_tag_row("application/vnd.oci.image.manifest.v1+json", 12_345_678);
         let children = std::collections::HashMap::new();
 
-        let resp = build_docker_tag_response(row, "docker-hub", &children);
+        let resp = build_docker_tag_response(row, "docker-hub", &children, &Default::default());
 
         assert_eq!(resp.total_size_bytes, 12_345_678);
         assert!(!resp.is_index);
@@ -22306,7 +22380,7 @@ mod tests {
         let mut children = std::collections::HashMap::new();
         children.insert("sha256:parentdigest".to_string(), 500_000_000); // 500 MB across arches
 
-        let resp = build_docker_tag_response(row, "docker-hub", &children);
+        let resp = build_docker_tag_response(row, "docker-hub", &children, &Default::default());
 
         assert_eq!(resp.total_size_bytes, 2_500 + 500_000_000);
         assert!(resp.is_index);
@@ -22321,7 +22395,7 @@ mod tests {
         let row = docker_tag_row("application/vnd.oci.image.index.v1+json", 1_234);
         let children = std::collections::HashMap::new();
 
-        let resp = build_docker_tag_response(row, "docker-hub", &children);
+        let resp = build_docker_tag_response(row, "docker-hub", &children, &Default::default());
 
         assert_eq!(resp.total_size_bytes, 1_234);
         assert!(resp.is_index);
@@ -22333,7 +22407,7 @@ mod tests {
         row.scan_status = Some("completed".to_string());
         let children = std::collections::HashMap::new();
 
-        let resp = build_docker_tag_response(row, "docker-hub", &children);
+        let resp = build_docker_tag_response(row, "docker-hub", &children, &Default::default());
 
         assert_eq!(resp.scan_status.as_deref(), Some("completed"));
     }
@@ -22488,7 +22562,7 @@ mod tests {
         let mut children = std::collections::HashMap::new();
         children.insert("sha256:parentdigest".to_string(), 1_000);
 
-        let resp = build_docker_tag_response(row, "docker-hub", &children);
+        let resp = build_docker_tag_response(row, "docker-hub", &children, &Default::default());
 
         assert_eq!(resp.total_size_bytes, i64::MAX);
     }
