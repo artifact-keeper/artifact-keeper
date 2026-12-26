@@ -192,8 +192,8 @@ pub const MAX_STATIC_JWKS_BYTES: usize = 64 * 1024;
 /// exchange endpoint is unauthenticated and a forged token only needs the
 /// provider's issuer, so without this anyone could flood the `security` log.
 /// Keyed by provider id, of which there are few, so the map stays small.
-static UNKNOWN_KID_WARNINGS: std::sync::LazyLock<crate::api::middleware::rate_limit::RateLimiter> =
-    std::sync::LazyLock::new(|| crate::api::middleware::rate_limit::RateLimiter::new(1, 60));
+static UNKNOWN_KID_WARNINGS: std::sync::LazyLock<crate::services::rate_limiter::RateLimiter> =
+    std::sync::LazyLock::new(|| crate::services::rate_limiter::RateLimiter::new(1, 60));
 
 /// `iss` / `aud` read out of an assertion that has NOT been verified yet,
 /// used only to choose which configured provider to verify it against (#3548).

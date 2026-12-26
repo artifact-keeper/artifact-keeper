@@ -1,6 +1,11 @@
 //! Shared helpers for remote repository proxying and virtual repository resolution.
 
 pub(crate) use crate::services::scan_types::{ProxyScanInconclusive, PROXY_SCAN_TYPE};
+pub(crate) use crate::storage::upload_staging::delete_generic_staging;
+pub use crate::storage::upload_staging::{
+    sweep_stale_generic_upload_staging, GENERIC_UPLOAD_STAGING_MAX_AGE_HOURS,
+    GENERIC_UPLOAD_STAGING_PREFIX,
+};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -10903,21 +10908,6 @@ fn upload_too_large_response(max: u64) -> Response {
         .into_response()
 }
 
-/// Key namespace for generic upload bodies staged directly on a repository's
-/// object-storage backend instead of local scratch (#3916). Deliberately
-/// distinct from the chunked-session namespace
-/// ([`crate::services::upload_service::STAGING_KEY_PREFIX`]) so the two
-/// reapers can never claim each other's objects.
-pub const GENERIC_UPLOAD_STAGING_PREFIX: &str = "generic-upload-staging/";
-
-/// Age after which a tracked generic staging object has no live owner: the
-/// upload that wrote it was killed (crash, eviction, shutdown) before it could
-/// promote or delete it. Generous, so no in-flight multi-GiB upload is reaped.
-pub const GENERIC_UPLOAD_STAGING_MAX_AGE_HOURS: i64 = 24;
-
-/// Rows reaped per sweep pass, so one pass stays bounded.
-const GENERIC_UPLOAD_STAGING_SWEEP_BATCH: i64 = 500;
-
 /// An upload body staged as an object on the repository's own storage backend
 /// (#3916) -- the object-storage counterpart of [`StagedUpload`].
 ///
@@ -10977,73 +10967,6 @@ impl Drop for BackendStagedUpload {
             });
         }
     }
-}
-
-/// Delete one generic staging object, then its tracking row. The row is kept
-/// when the object delete fails so the sweep retries it.
-pub(crate) async fn delete_generic_staging(
-    db: &PgPool,
-    storage: &dyn crate::storage::StorageBackend,
-    key: &str,
-) -> bool {
-    match storage.delete(key).await {
-        Ok(()) | Err(AppError::NotFound(_)) => {}
-        Err(e) => {
-            tracing::warn!(key = %key, error = %e, "Failed to delete staged upload object");
-            return false;
-        }
-    }
-    let _ = sqlx::query("DELETE FROM generic_upload_staging WHERE storage_key = $1")
-        .bind(key)
-        .execute(db)
-        .await;
-    true
-}
-
-/// Reclaim generic staging objects (#3916) whose upload died before it could
-/// promote or delete them: every tracked object older than `max_age_hours`,
-/// oldest first, at most one bounded batch per call. A row whose backend is no
-/// longer registered is dropped (nothing can reach its object). Returns how
-/// many objects were reclaimed.
-pub async fn sweep_stale_generic_upload_staging(
-    db: &PgPool,
-    registry: &crate::storage::StorageRegistry,
-    max_age_hours: i64,
-) -> usize {
-    let rows: Vec<(String, String, String)> = match sqlx::query_as(
-        "SELECT storage_key, storage_backend, storage_path FROM generic_upload_staging \
-         WHERE created_at < NOW() - make_interval(hours => $1::int) \
-         ORDER BY created_at LIMIT $2",
-    )
-    .bind(max_age_hours as i32)
-    .bind(GENERIC_UPLOAD_STAGING_SWEEP_BATCH)
-    .fetch_all(db)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(error = %e, "Generic upload staging sweep query failed");
-            return 0;
-        }
-    };
-    let mut reclaimed = 0;
-    for (key, backend, path) in rows {
-        match registry.backend_for(&StorageLocation { backend, path }) {
-            Ok(storage) => {
-                if delete_generic_staging(db, storage.as_ref(), &key).await {
-                    reclaimed += 1;
-                }
-            }
-            Err(e) => {
-                tracing::warn!(key = %key, error = %e, "Dropping generic staging row for an unregistered backend");
-                let _ = sqlx::query("DELETE FROM generic_upload_staging WHERE storage_key = $1")
-                    .bind(&key)
-                    .execute(db)
-                    .await;
-            }
-        }
-    }
-    reclaimed
 }
 
 /// Object-storage counterpart of [`stage_stream_content_addressed`] (#3916):

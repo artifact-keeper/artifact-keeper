@@ -20,19 +20,10 @@
   "services/cache_invalidation.rs": {
    "api": 4
   },
-  "services/ci_oidc_service.rs": {
-   "api": 2
-  },
   "services/debian_backfill_service.rs": {
    "api": 2
   },
   "services/health_monitor_service.rs": {
-   "api": 1
-  },
-  "services/ldap_basic_auth.rs": {
-   "api": 2
-  },
-  "services/ldap_sync_service.rs": {
    "api": 1
   },
   "services/lifecycle_service.rs": {
@@ -84,7 +75,7 @@
    "api": 1
   },
   "services/scheduler_service.rs": {
-   "api": 4
+   "api": 2
   },
   "services/storage_reindex_service.rs": {
    "api": 3

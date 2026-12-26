@@ -1626,13 +1626,12 @@ impl ScheduledJob for UploadCleanupJob {
 
         // #3916: generic uploads staged on object storage by a replica that
         // died before promoting or deleting them.
-        let stale_staging =
-            crate::api::handlers::proxy_helpers::sweep_stale_generic_upload_staging(
-                &self.db,
-                &self.registry,
-                crate::api::handlers::proxy_helpers::GENERIC_UPLOAD_STAGING_MAX_AGE_HOURS,
-            )
-            .await;
+        let stale_staging = crate::storage::upload_staging::sweep_stale_generic_upload_staging(
+            &self.db,
+            &self.registry,
+            crate::storage::upload_staging::GENERIC_UPLOAD_STAGING_MAX_AGE_HOURS,
+        )
+        .await;
         if stale_staging > 0 {
             tracing::info!(
                 "Removed {} orphaned generic upload staging object(s)",
