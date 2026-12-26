@@ -5897,6 +5897,7 @@ r#"INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checks
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                ON CONFLICT (repository_id, path) DO UPDATE SET "#,
 crate::services::quarantine_service::upsert_hold_reset_sql!(),
+crate::services::artifact_service::content_replaced_sql!("EXCLUDED.checksum_sha256"),
 r#"
                  version = EXCLUDED.version,
                  size_bytes = EXCLUDED.size_bytes,
@@ -15837,7 +15838,9 @@ where
                                       THEN artifacts.quarantine_reason END,
              quarantine_source = CASE WHEN artifacts.checksum_sha256 = EXCLUDED.checksum_sha256
                                       THEN artifacts.quarantine_source END,
-             is_deleted = false,
+             "#,
+        crate::services::artifact_service::content_replaced_sql!("EXCLUDED.checksum_sha256"),
+        r#"is_deleted = false,
              updated_at = NOW()
            RETURNING id"#,
     ))
@@ -28313,6 +28316,44 @@ mod manifest_digest_db_tests {
         assert_eq!(headers[CONTENT_TYPE], SCOPE_MANIFEST_CT);
         assert_eq!(served, body);
         assert_eq!(blobs, 2);
+    }
+
+    /// A tag pushed again to other bytes stamps the tag row's
+    /// `content_updated_at`, the same manifest again and the digest rows do
+    /// not (artifact-keeper-web#1042)
+    #[tokio::test]
+    async fn a_tag_moved_to_other_bytes_sets_content_updated_at_1042() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let stamp = |path: String| {
+            let pool = rig.fx.pool.clone();
+            let repo = rig.fx.repo_id;
+            async move {
+                sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+                    "SELECT content_updated_at FROM artifacts WHERE repository_id = $1 AND path = $2",
+                )
+                .bind(repo)
+                .bind(path)
+                .fetch_optional(&pool)
+                .await
+                .expect("row")
+                .flatten()
+            }
+        };
+        let tag = "v2/app/manifests/1.0".to_string();
+        let (first, _, _) = rig.push_image("app", "1.0", "1042-a").await;
+        rig.push_image("app", "1.0", "1042-a").await;
+        assert_eq!(stamp(tag.clone()).await, None, "the same manifest again");
+        let (second, _, _) = rig.push_image("app", "1.0", "1042-b").await;
+        let moved = stamp(tag).await;
+        let digest_rows = (
+            stamp(format!("v2/app/manifests/{first}")).await,
+            stamp(format!("v2/app/manifests/{second}")).await,
+        );
+        rig.teardown().await;
+        assert!(moved.is_some(), "the tag now names other bytes");
+        assert_eq!(digest_rows, (None, None));
     }
 
     /// #5793: a never-pushed name, and a name that holds a different image,

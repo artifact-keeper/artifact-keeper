@@ -6195,6 +6195,9 @@ async fn upload(
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 ON CONFLICT (repository_id, path) DO UPDATE SET "#,
                 crate::services::quarantine_service::upsert_hold_reset_sql!(),
+                crate::services::artifact_service::content_replaced_sql!(
+                    "EXCLUDED.checksum_sha256"
+                ),
                 r#"
                     name = EXCLUDED.name,
                     version = EXCLUDED.version,
@@ -6727,6 +6730,7 @@ async fn publish_plugin_prefix_metadata(
             VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (repository_id, path) DO UPDATE SET "#,
             crate::services::quarantine_service::upsert_hold_reset_sql!(),
+            crate::services::artifact_service::content_replaced_sql!("EXCLUDED.checksum_sha256"),
             r#"
                 name = EXCLUDED.name,
                 version = EXCLUDED.version,
@@ -8644,6 +8648,47 @@ mod tests {
     // These exercise the maven `download` handler end-to-end through the
     // actual axum Router so a future refactor that breaks virtual-repo
     // routing surfaces the failure here, not at release-gate time.
+
+    /// A SNAPSHOT redeploy of other bytes stamps `content_updated_at`, the
+    /// same bytes again do not (artifact-keeper-web#1042)
+    #[tokio::test]
+    async fn snapshot_redeploy_sets_content_updated_at_1042() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let path = "com/example/probe/1.0-SNAPSHOT/probe-1.0-SNAPSHOT.jar";
+        let mut stamps = Vec::new();
+        for bytes in [&b"first"[..], b"first", b"second"] {
+            let app = fx.router_with_auth(super::router());
+            let (status, _) = tdh::send(
+                app,
+                tdh::put(
+                    format!("/{}/{}", fx.repo_key, path),
+                    bytes::Bytes::from_static(bytes),
+                ),
+            )
+            .await;
+            assert!(status.is_success(), "{status}");
+            let stamp: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+                "SELECT content_updated_at FROM artifacts WHERE repository_id = $1 AND path = $2",
+            )
+            .bind(fx.repo_id)
+            .bind(path)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("row");
+            stamps.push(stamp);
+        }
+        fx.teardown().await;
+        assert_eq!(
+            stamps[..2],
+            [None, None],
+            "first deploy and an identical redeploy"
+        );
+        assert!(stamps[2].is_some(), "a redeploy of other bytes");
+    }
 
     /// #3839 / #4476: the PUT path takes its Maven mutability from
     /// `cache_classifier::maven_coordinate_is_republishable`, not from a

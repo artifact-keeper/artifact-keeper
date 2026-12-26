@@ -22,6 +22,21 @@ use crate::services::repository_service::RepositoryService;
 use crate::services::scanner_service::ScannerService;
 use crate::storage::StorageBackend;
 
+/// `content_updated_at` for a write that stores the bytes `$new` on an
+/// existing `artifacts` row (artifact-keeper-web#1042): moves only when the
+/// SHA-256 changes, so a revive with the same bytes, a delete, a restore,
+/// a rename or a quarantine change never does
+macro_rules! content_replaced_sql {
+    ($new:literal) => {
+        concat!(
+            "content_updated_at = CASE WHEN LOWER(artifacts.checksum_sha256) IS DISTINCT FROM LOWER(",
+            $new,
+            ") THEN NOW() ELSE artifacts.content_updated_at END, "
+        )
+    };
+}
+pub(crate) use content_replaced_sql;
+
 /// Cancel any in-flight push retries for an artifact that is being deleted, so
 /// a delete supersedes pending/failed uploads instead of racing with them.
 const CANCEL_SUPERSEDED_PUSH_TASKS_SQL: &str = r#"
@@ -2073,6 +2088,8 @@ impl ArtifactService {
                     content_type = EXCLUDED.content_type,
                     storage_key = EXCLUDED.storage_key,
                     uploaded_by = EXCLUDED.uploaded_by,
+                    -- content_replaced_sql!("EXCLUDED.checksum_sha256"), inlined
+                    content_updated_at = CASE WHEN LOWER(artifacts.checksum_sha256) IS DISTINCT FROM LOWER(EXCLUDED.checksum_sha256) THEN NOW() ELSE artifacts.content_updated_at END,
                     is_deleted = false,
                     updated_at = NOW(),
                     indexed_at = CASE
@@ -8933,6 +8950,25 @@ mod upload_hold_reset_tests {
             shared,
             "ArtifactService::upload's upsert must carry upsert_hold_reset_sql! inline"
         );
+    }
+
+    /// The upload statement carries [`content_replaced_sql`] inline, right
+    /// before `is_deleted = false` (artifact-keeper-web#1042)
+    #[test]
+    fn upload_statement_carries_the_content_stamp_1042() {
+        const MARK: &str = "-- content_replaced_sql!(\"EXCLUDED.checksum_sha256\"), inlined";
+        let shared = squash(content_replaced_sql!("EXCLUDED.checksum_sha256"));
+        let source = include_str!("artifact_service.rs");
+        let start = source.find(MARK).expect("the inline copy") + MARK.len();
+        let tests = source
+            .find("mod upload_hold_reset_tests")
+            .expect("this module");
+        assert!(start < tests, "the statement is found in the service code");
+        let end = start
+            + source[start..]
+                .find("is_deleted = false")
+                .expect("the next assignment");
+        assert_eq!(squash(&source[start..end]), shared);
     }
 
     struct Env {
