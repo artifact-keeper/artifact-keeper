@@ -2291,11 +2291,10 @@ fn classify_stream_write(
 /// metadata file a format leaves unscanned — is cached with no scan
 /// record at all.
 ///
-/// Until that gap is closed, the worst failure mode is *silent*: an
-/// operator enables "Scan on Proxy", pulls packages, sees zero scans, and
-/// assumes they are protected. This helper drives a loud, structured
-/// warning so the gap is observable in logs/alerts instead of being
-/// invisible.
+/// The worst failure mode there is *silent*: an operator enables "Scan on
+/// Proxy", pulls packages, sees no scans, and assumes they are protected.
+/// This helper drives a loud, structured warning so the gap is observable
+/// in logs/alerts instead of being invisible.
 ///
 /// Returns `true` only when scan-on-proxy is enabled for the repo, the
 /// cache write actually created a new entry (`newly_cached`), and the
@@ -2303,7 +2302,8 @@ fn classify_stream_write(
 /// gate stores a `proxy_scan_results` row for every digest it scans —
 /// clean, vulnerable, or record-only — so a verdict row for the cached
 /// content's digest means the object was not cached unscanned, and the
-/// warning would be wrong noise about it. A plain cache hit re-serves
+/// warning would be wrong noise about it. Fills the gate commits itself
+/// and version listings never get here (#7401). A plain cache hit re-serves
 /// already-cached bytes and must not log on every request; a failed/empty
 /// cache write (`newly_cached == false`) created nothing to warn about.
 pub(crate) fn should_warn_proxy_scan_skipped(
@@ -2312,6 +2312,16 @@ pub(crate) fn should_warn_proxy_scan_skipped(
     has_scan_record: bool,
 ) -> bool {
     proxy_scan_enabled && newly_cached && !has_scan_record
+}
+
+/// A PEP 658 `.metadata` file (`simple/<project>/<dist>.metadata`): the
+/// dist's core metadata, which the gate never scans (#7401). Kept out of
+/// [`cache_classifier::is_version_listing`], which also drives the age hold.
+fn is_pypi_dist_metadata(format: &RepositoryFormat, path: &str) -> bool {
+    matches!(
+        format,
+        RepositoryFormat::Pypi | RepositoryFormat::Poetry | RepositoryFormat::Jupyter
+    ) && path.to_ascii_lowercase().ends_with(".metadata")
 }
 
 /// Build the operator-facing message for the scan-on-proxy gap (#1274), or
@@ -2331,11 +2341,11 @@ pub(crate) fn proxy_scan_skipped_warning(
         return None;
     }
     Some(format!(
-        "scan_on_proxy is enabled for this repository but proxied artifacts are not \
-         yet scanned (#1274): the security scanner operates on the `artifacts` table \
-         and proxy-cached content is not recorded there (#1278). The artifact '{}' \
-         was cached UNSCANNED. Run a manual scan or host the package instead of \
-         proxying it if a scan is required.",
+        "scan_on_proxy is enabled for this repository, but the artifact '{}' was \
+         cached UNSCANNED: the scan-on-proxy gate does not scan this file (its \
+         format or file type is not gated), or it is over the scan size cap. \
+         Rescan the proxy cache or host the package \
+         instead of proxying it if a scan is required.",
         artifact_path
     ))
 }
@@ -8415,16 +8425,10 @@ impl ProxyService {
             .await
         {
             Ok(()) => {
-                // One digest for both concerns below: the #1274 gap check
-                // (a stored verdict for it means the gate scanned the
-                // object, #5630) and the catalog index's checksum.
+                // No scan gap warning: only the scan gate defers a commit,
+                // and it has scanned this body or will (#7401). A held fill
+                // is gated on every read once released.
                 let checksum = StorageService::calculate_hash(&commit.content);
-                self.warn_if_proxy_scan_unsupported(
-                    commit.repository_id,
-                    &commit.cache_path,
-                    Some(&checksum),
-                )
-                .await;
                 self.index_cached_package(
                     commit.repository_id,
                     &commit.cache_path,
@@ -8963,12 +8967,16 @@ impl ProxyService {
                     );
                 } else {
                     // New artifact cached from upstream: surface the
-                    // scan-on-proxy gap (#1274) so an enabled-but-
-                    // unimplemented setting fails loudly, not silently —
-                    // unless the object carries a scan record (#5630).
+                    // scan-on-proxy gap (#1274) unless the object carries
+                    // a scan record (#5630).
                     let checksum = StorageService::calculate_hash(&resp.content);
-                    self.warn_if_proxy_scan_unsupported(repo.id, cache_path, Some(&checksum))
-                        .await;
+                    self.warn_if_proxy_scan_unsupported(
+                        repo.id,
+                        &repo.key,
+                        cache_path,
+                        Some(&checksum),
+                    )
+                    .await;
 
                     // #1999: index the newly-cached Maven artifact into
                     // the package catalog (packages/package_versions
@@ -10101,23 +10109,27 @@ impl ProxyService {
 
         // Cache miss + successful upstream fetch: a new artifact is being
         // cached. Surface the scan-on-proxy gap (#1274) before teeing to
-        // the background cache writer so an enabled-but-unimplemented
-        // setting is observable in logs rather than silently doing nothing.
+        // the background cache writer.
         // #5630: only without a scan record — a digest-verified fill (an
         // OCI blob, a Cargo `cksum`-pinned file) names the SHA-256 its
         // bytes are gated on, and a stored verdict for it means the object
         // was scanned, not cached UNSCANNED. A fill whose expectation is
-        // non-SHA-256 (npm's SRI) or absent has no digest to look up here:
-        // those arms are the unscanned ones, which is the gap this
-        // warning exists to surface.
+        // non-SHA-256 (npm's SRI) or absent has no digest to look up here.
+        // On a scanning Remote such a fill is a file the gate does not scan,
+        // or one over the scan byte cap served fail-open.
         let expected_sha256 = match expected_checksum.as_ref() {
             Some(ExpectedCommitDigest::Resolved(CacheCommitDigest::Sha256Hex(hex))) => {
                 Some(hex.clone())
             }
             _ => None,
         };
-        self.warn_if_proxy_scan_unsupported(repo.id, cache_path, expected_sha256.as_deref())
-            .await;
+        self.warn_if_proxy_scan_unsupported(
+            repo.id,
+            &repo.key,
+            cache_path,
+            expected_sha256.as_deref(),
+        )
+        .await;
 
         // #1999: index the newly-cached Maven artifact into the package
         // catalog (packages/package_versions only — never the artifacts
@@ -13443,6 +13455,13 @@ impl ProxyService {
     /// every newly cached object of a scanning Remote (64/hour on the
     /// reporting instance) while claiming each one was "cached UNSCANNED".
     ///
+    /// The gate's own commit ([`Self::publish_deferred`]) does not call
+    /// this: under `fail_open` or `record_only` it can commit before the
+    /// verdict exists, and the scan still follows (#7401). A version
+    /// listing (npm packument, PyPI simple page,
+    /// [`cache_classifier::is_version_listing`]) or a PyPI `.metadata` file
+    /// is metadata the gate never scans, so it never warns either.
+    ///
     /// `content_digest` is the SHA-256 of the cached bytes on the buffered
     /// paths, the expected content-addressed digest on a digest-verified
     /// streaming fill, and `None` on a plain streaming fill — the formats
@@ -13469,6 +13488,7 @@ impl ProxyService {
     async fn warn_if_proxy_scan_unsupported(
         &self,
         repository_id: Uuid,
+        repo_key: &str,
         artifact_path: &str,
         content_digest: Option<&str>,
     ) {
@@ -13487,6 +13507,17 @@ impl ProxyService {
         .ok()
         .flatten()
         .unwrap_or(false);
+        if proxy_scan_enabled {
+            // The fetch paths pass a Generic stand-in, so classify by the
+            // stored format.
+            if let Some((_, format)) = self.repo_identity_by_key(repo_key).await {
+                if cache_classifier::is_version_listing(&format, artifact_path)
+                    || is_pypi_dist_metadata(&format, artifact_path)
+                {
+                    return;
+                }
+            }
+        }
         // Repositories that do not scan on proxy never warn, so they skip
         // the verdict read on every cache commit.
         let has_scan_record = match content_digest {
@@ -14229,15 +14260,22 @@ mod tests {
     }
 
     #[test]
-    fn test_proxy_scan_warning_message_includes_path_and_issue_refs() {
+    fn test_proxy_scan_warning_message_includes_path_and_grep_tokens() {
         let msg = proxy_scan_skipped_warning(true, true, false, "react/-/react-18.2.0.tgz")
             .expect("warning must be produced when enabled + newly cached + unscanned");
         // Operators grep/alert on these tokens; pin them.
         assert!(msg.contains("scan_on_proxy is enabled"));
-        assert!(msg.contains("#1274"));
-        assert!(msg.contains("#1278"));
         assert!(msg.contains("UNSCANNED"));
         assert!(msg.contains("react/-/react-18.2.0.tgz"));
+    }
+
+    /// Proxy scanning ships, so the text must not say it is unimplemented
+    /// (#7401).
+    #[test]
+    fn test_proxy_scan_warning_message_does_not_claim_proxy_scanning_is_missing_7401() {
+        let msg = proxy_scan_skipped_warning(true, true, false, "a/-/a-1.0.0.tgz").unwrap();
+        assert!(!msg.contains("not yet scanned"), "{msg}");
+        assert!(!msg.contains("#1274"), "{msg}");
     }
 
     #[test]
@@ -14269,7 +14307,7 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let (repo_id, _repo_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
+        let (repo_id, repo_key, dir) = tdh::create_repo(&pool, "remote", "maven").await;
         sqlx::query(
             "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
                  scan_on_proxy, block_on_policy_violation, severity_threshold) \
@@ -14302,7 +14340,12 @@ mod tests {
         let capture = tdh::LogCapture::default();
         let guard = capture.install(tracing::Level::WARN);
         proxy
-            .warn_if_proxy_scan_unsupported(repo_id, "org/a/1.0/a-1.0.jar", Some(&scanned_digest))
+            .warn_if_proxy_scan_unsupported(
+                repo_id,
+                &repo_key,
+                "org/a/1.0/a-1.0.jar",
+                Some(&scanned_digest),
+            )
             .await;
         tracing::warn!("5630 absence control");
         drop(guard);
@@ -14321,7 +14364,12 @@ mod tests {
         let capture = tdh::LogCapture::default();
         let guard = capture.install(tracing::Level::WARN);
         proxy
-            .warn_if_proxy_scan_unsupported(repo_id, "org/b/1.0/b-1.0.jar", Some(&unscanned_digest))
+            .warn_if_proxy_scan_unsupported(
+                repo_id,
+                &repo_key,
+                "org/b/1.0/b-1.0.jar",
+                Some(&unscanned_digest),
+            )
             .await;
         drop(guard);
         let logs = capture.text();
@@ -14335,7 +14383,12 @@ mod tests {
         let capture = tdh::LogCapture::default();
         let guard = capture.install(tracing::Level::WARN);
         proxy
-            .warn_if_proxy_scan_unsupported(repo_id, "org/b/1.0/b-1.0.jar", Some(&unscanned_digest))
+            .warn_if_proxy_scan_unsupported(
+                repo_id,
+                &repo_key,
+                "org/b/1.0/b-1.0.jar",
+                Some(&unscanned_digest),
+            )
             .await;
         tracing::warn!("5630 absence control");
         drop(guard);
