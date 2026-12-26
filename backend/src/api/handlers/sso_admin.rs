@@ -20,6 +20,7 @@ use crate::error::{AppError, Result};
 use crate::services::audit_service::{
     audit_fire_and_forget, changed_fields, AuditAction, AuditEntry, ResourceType,
 };
+use crate::services::auth_config_service::without_env_owned_marker;
 use crate::services::auth_config_service::{
     AuthConfigService, CreateLdapConfigRequest, CreateOidcConfigRequest, CreateSamlConfigRequest,
     LdapConfigResponse, LdapTestResult, OidcConfigResponse, SamlConfigResponse, SsoProviderInfo,
@@ -226,9 +227,10 @@ pub async fn get_oidc(
 pub async fn create_oidc(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
-    Json(req): Json<CreateOidcConfigRequest>,
+    Json(mut req): Json<CreateOidcConfigRequest>,
 ) -> Result<Json<OidcConfigResponse>> {
     auth.require_admin()?;
+    req.attribute_mapping = req.attribute_mapping.map(without_env_owned_marker);
     let result = AuthConfigService::create_oidc(&state.db, req).await?;
     sso_audit(&state, &auth, "oidc")
         .created(result.id, &result.name, result.is_enabled)
@@ -257,9 +259,10 @@ pub async fn update_oidc(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
-    Json(req): Json<UpdateOidcConfigRequest>,
+    Json(mut req): Json<UpdateOidcConfigRequest>,
 ) -> Result<Json<OidcConfigResponse>> {
     auth.require_admin()?;
+    req.attribute_mapping = req.attribute_mapping.map(without_env_owned_marker);
     let before = AuthConfigService::get_oidc(&state.db, id).await?;
     let credential_replaced = req.client_secret.is_some();
     let result = AuthConfigService::update_oidc(&state.db, id, req).await?;
@@ -1531,6 +1534,198 @@ mod tests {
         assert_eq!(rows[1].details["credential_replaced"], true);
         assert_eq!(rows[2].details["is_enabled"], true);
         assert_eq!(rows[3].details["is_enabled"], false);
+    }
+
+    mod env_owned_marker_db {
+        use super::*;
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::oidc_env_bootstrap::{plan_mapping_reconcile, ENV_OWNED_KEYS_MARKER};
+        use axum::http::StatusCode;
+        use bytes::Bytes;
+
+        fn admin_app(state: &SharedState) -> axum::Router {
+            let mut admin = tdh::make_auth(Uuid::new_v4(), "admin-7506");
+            admin.is_admin = true;
+            tdh::router_with_auth_ext(router(), state.clone(), admin)
+        }
+
+        async fn stored_mapping(pool: &sqlx::PgPool, id: Uuid) -> serde_json::Value {
+            AuthConfigService::get_oidc_stored_attribute_mapping(pool, id)
+                .await
+                .expect("stored mapping")
+        }
+
+        fn assert_claim_map(mapping: &serde_json::Value, what: &str) {
+            let map = mapping.as_object().expect("attribute_mapping is an object");
+            assert!(
+                !map.contains_key(ENV_OWNED_KEYS_MARKER),
+                "{what}: the env ownership marker must not reach the API: {mapping}"
+            );
+            assert!(
+                map.values().all(|v| v.is_string()),
+                "{what}: the seeded claim mappings read back as strings: {mapping}"
+            );
+        }
+
+        async fn put_mapping(
+            state: &SharedState,
+            id: Uuid,
+            body: serde_json::Value,
+        ) -> serde_json::Value {
+            let (status, body) = tdh::send(
+                admin_app(state),
+                tdh::put_json(format!("/oidc/{id}"), Bytes::from(body.to_string())),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            serde_json::from_slice(&body).expect("json body")
+        }
+
+        /// #7506: an env-bootstrapped provider reads back as a plain claim
+        /// map on list and get, and an admin update that cannot see the
+        /// ownership marker (a wholesale replace built from that GET, as the
+        /// Terraform provider sends, or a merge carrying a stale stringified
+        /// marker or a null) keeps it, so the next boot still removes what
+        /// `OIDC_*` set
+        #[tokio::test]
+        async fn admin_api_hides_and_keeps_the_env_ownership_marker_7506_db() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let _guard = tdh::sso_provider_serial_lock().await;
+            let state = tdh::build_state(pool.clone(), "/tmp");
+            let id = Uuid::new_v4();
+            sqlx::query(
+                r#"
+                INSERT INTO oidc_configs (
+                    id, name, issuer_url, client_id, client_secret_encrypted,
+                    scopes, attribute_mapping, is_enabled, env_seeded
+                )
+                VALUES ($1, $2, 'https://issuer.test.invalid', 'client-7506', '00',
+                        ARRAY['openid']::TEXT[], $3, false, true)
+                "#,
+            )
+            .bind(id)
+            .bind(format!("env-7506-{id}"))
+            .bind(json!({
+                "groups_claim": "groups",
+                "email_claim": "mail",
+                ENV_OWNED_KEYS_MARKER: ["groups_claim"],
+            }))
+            .execute(&pool)
+            .await
+            .expect("seed env-bootstrapped provider");
+
+            let (status, body) = tdh::send(admin_app(&state), tdh::get("/oidc".into())).await;
+            assert_eq!(status, StatusCode::OK);
+            let list: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+            let listed = list
+                .as_array()
+                .expect("list")
+                .iter()
+                .find(|c| c["id"] == id.to_string())
+                .expect("seeded provider listed")
+                .clone();
+            assert_claim_map(&listed["attribute_mapping"], "list");
+
+            let (status, body) =
+                tdh::send(admin_app(&state), tdh::get(format!("/oidc/{id}"))).await;
+            assert_eq!(status, StatusCode::OK);
+            let got: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+            assert_claim_map(&got["attribute_mapping"], "get");
+            assert_eq!(
+                got["attribute_mapping"],
+                json!({"groups_claim": "groups", "email_claim": "mail"})
+            );
+
+            let mut round_trip = got["attribute_mapping"].clone();
+            round_trip["email_claim"] = json!("email");
+            let updated = put_mapping(
+                &state,
+                id,
+                json!({"attribute_mapping": round_trip, "attribute_mapping_replace": true}),
+            )
+            .await;
+            assert_claim_map(&updated["attribute_mapping"], "replace response");
+            assert_eq!(
+                stored_mapping(&pool, id).await[ENV_OWNED_KEYS_MARKER],
+                json!(["groups_claim"]),
+                "a wholesale replace from the API keeps the stored marker"
+            );
+
+            for forged in [json!("groups_claim"), serde_json::Value::Null] {
+                let updated = put_mapping(
+                    &state,
+                    id,
+                    json!({"attribute_mapping": {ENV_OWNED_KEYS_MARKER: forged}}),
+                )
+                .await;
+                assert_claim_map(&updated["attribute_mapping"], "merge response");
+            }
+            let stored = stored_mapping(&pool, id).await;
+            let _ = sqlx::query("DELETE FROM oidc_configs WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+            assert_eq!(
+                stored[ENV_OWNED_KEYS_MARKER],
+                json!(["groups_claim"]),
+                "a marker sent through the API is ignored"
+            );
+
+            // The next boot with OIDC_GROUPS_CLAIM unset drops the key the
+            // environment set and keeps the admin's email claim
+            let plan = plan_mapping_reconcile(&stored, Some(&json!({})));
+            assert_eq!(
+                plan.desired,
+                json!({"email_claim": "email", ENV_OWNED_KEYS_MARKER: []})
+            );
+        }
+
+        /// #7506: the marker is not writable through the admin API either, a
+        /// create that carries one stores only the claim mappings
+        #[tokio::test]
+        async fn admin_api_create_drops_an_env_ownership_marker_7506_db() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            if std::env::var("SSO_ENCRYPTION_KEY").is_err() && std::env::var("JWT_SECRET").is_err()
+            {
+                return;
+            }
+            let _guard = tdh::sso_provider_serial_lock().await;
+            let state = tdh::build_state(pool.clone(), "/tmp");
+            let body = json!({
+                "name": format!("api-7506-{}", Uuid::new_v4()),
+                "issuer_url": "https://issuer.test.invalid",
+                "client_id": "client-7506",
+                "client_secret": "secret-7506",
+                "is_enabled": false,
+                "attribute_mapping": {
+                    "groups_claim": "groups",
+                    ENV_OWNED_KEYS_MARKER: ["groups_claim"],
+                },
+            });
+            let (status, body) = tdh::send(
+                admin_app(&state),
+                tdh::post(
+                    "/oidc".into(),
+                    "application/json",
+                    Bytes::from(body.to_string()),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let created: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+            let id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
+            let stored = stored_mapping(&pool, id).await;
+            let _ = sqlx::query("DELETE FROM oidc_configs WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await;
+            assert_claim_map(&created["attribute_mapping"], "create response");
+            assert_eq!(stored, json!({"groups_claim": "groups"}));
+        }
     }
 
     mod preprovision_db {

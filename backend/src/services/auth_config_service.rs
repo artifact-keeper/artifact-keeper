@@ -14,6 +14,7 @@ use crate::api::validation::validate_outbound_sso_url;
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
 use crate::services::encryption::{decrypt_credentials, encrypt_credentials};
+use crate::services::oidc_env_bootstrap::ENV_OWNED_KEYS_MARKER;
 
 /// A consumed download ticket: who minted it, what for, the path it is bound
 /// to, and the repository restriction of the minting credential.
@@ -730,6 +731,18 @@ pub fn merge_attribute_mapping(
     }
 }
 
+/// Drop the env bootstrap's ownership marker from an OIDC `attribute_mapping`.
+///
+/// The marker is server-side bookkeeping for the `OIDC_*` reconcile (#3507),
+/// not a claim mapping, so the admin API neither returns it nor accepts it
+/// (#7506)
+pub fn without_env_owned_marker(mut mapping: serde_json::Value) -> serde_json::Value {
+    if let Some(map) = mapping.as_object_mut() {
+        map.remove(ENV_OWNED_KEYS_MARKER);
+    }
+    mapping
+}
+
 // ---------------------------------------------------------------------------
 // Service implementation
 // ---------------------------------------------------------------------------
@@ -777,6 +790,23 @@ impl AuthConfigService {
         .ok_or_else(|| AppError::NotFound(format!("OIDC config {id} not found")))?;
 
         Ok(Self::oidc_row_to_response(row))
+    }
+
+    /// The stored `attribute_mapping` of one OIDC provider, env ownership
+    /// marker included, for the `OIDC_*` reconcile. Every API response drops
+    /// the marker (#7506)
+    pub async fn get_oidc_stored_attribute_mapping(
+        pool: &PgPool,
+        id: Uuid,
+    ) -> Result<serde_json::Value> {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT attribute_mapping FROM oidc_configs WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to get OIDC config: {e}")))?
+        .ok_or_else(|| AppError::NotFound(format!("OIDC config {id} not found")))
     }
 
     /// Internal helper that returns the decrypted client secret.
@@ -892,6 +922,10 @@ impl AuthConfigService {
         validate_oidc_issuer(&issuer_url)?;
         let client_id = req.client_id.unwrap_or(existing.client_id);
         let scopes = req.scopes.unwrap_or(existing.scopes);
+        let stored_marker = existing
+            .attribute_mapping
+            .get(ENV_OWNED_KEYS_MARKER)
+            .cloned();
         // Issue #1191: deep-merge attribute_mapping by default. Callers that
         // want the legacy wholesale-replace behavior must opt in.
         let mut attribute_mapping = match req.attribute_mapping {
@@ -899,6 +933,12 @@ impl AuthConfigService {
             Some(patch) => merge_attribute_mapping(&existing.attribute_mapping, &patch),
             None => existing.attribute_mapping,
         };
+        // An admin API client never sees the env ownership marker (#7506), so
+        // its wholesale replace keeps the stored one. Only the env bootstrap,
+        // which sends a new marker, changes it
+        if let (Some(map), Some(marker)) = (attribute_mapping.as_object_mut(), stored_marker) {
+            map.entry(ENV_OWNED_KEYS_MARKER).or_insert(marker);
+        }
         if let Some(group) = req.admin_group {
             if let Some(map) = attribute_mapping.as_object_mut() {
                 map.insert("admin_group".to_string(), serde_json::Value::String(group));
@@ -1089,7 +1129,7 @@ impl AuthConfigService {
             client_id: row.client_id,
             has_secret: !row.client_secret_encrypted.is_empty(),
             scopes: row.scopes,
-            attribute_mapping: row.attribute_mapping,
+            attribute_mapping: without_env_owned_marker(row.attribute_mapping),
             is_enabled: row.is_enabled,
             auto_create_users: row.auto_create_users,
             pkce_enabled: row.pkce_enabled,
