@@ -328,6 +328,7 @@ route GET /api/v1/auth/sso/saml/:id/login public-by-design
 route POST /api/v1/auth/ticket public-by-design
 route POST /api/v1/auth/tokens write
 route DELETE /api/v1/auth/tokens/:token_id write
+route POST /api/v1/auth/tokens/repo-selector/preview metadata-only
 route POST /api/v1/auth/totp/disable write
 route POST /api/v1/auth/totp/enable write
 route POST /api/v1/auth/totp/enroll/complete write
