@@ -13381,6 +13381,22 @@ async fn persist_generic_staged_upload(
         version
     };
 
+    // #7409: a Go repository serves a row named after a module, with a
+    // version, at a path ending `.zip` or `.mod` as that module's zip or
+    // go.mod (a one-element module path such as `example.com`).
+    if super::upload::format_finalize::is_go_module_file(&repo.format, &path) {
+        let refusal = match staged.local_path() {
+            Ok(file) => {
+                super::goproxy::go_stored_file_refusal(&path, &name, version.as_deref(), file).await
+            }
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(reason) = refusal {
+            staged.discard().await;
+            return Err(AppError::Validation(reason).into_response());
+        }
+    }
+
     // Content-Type resolution priority:
     //   1. WASM plugin metadata (format-aware)
     //   2. the request's declared Content-Type header (honour the client),

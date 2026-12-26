@@ -3319,7 +3319,8 @@ pub(crate) fn failure_scope_for_send_error(e: &reqwest::Error) -> FailureScope {
 /// Classify a non-success peer response (#4921).
 ///
 /// Only a 400 or 409 whose body names a checksum mismatch, an occupied
-/// immutable path or a refused delete of a released artifact, and a 403, 413
+/// immutable path, a refused delete of a released artifact or a Go module
+/// file the receiver refuses (#7409), and a 403, 413
 /// or 507 whose body names a storage-quota refusal (a receiver answers 403
 /// since 1.12, older ones 413 or 507), are item rejections. Every
 /// other status, including a 409 for a chunk still in progress, stays a peer
@@ -3340,6 +3341,9 @@ pub(crate) fn failure_scope_for_peer_response(status: u16, body: &str) -> Failur
             body.contains("checksum mismatch")
                 || body.contains("already exists and is immutable")
                 || body.contains("cannot delete an immutable/released artifact")
+                || body.contains("not a module zip for")
+                || body.contains("not a go.mod for")
+                || body.contains("not a module file for")
         }
         403 | 413 | 507 => {
             body.contains("storage quota exceeded")
@@ -7275,6 +7279,27 @@ mod tests {
     // -----------------------------------------------------------------------
     // #4921: protobuf commit pushes and item-scoped failures
     // -----------------------------------------------------------------------
+
+    /// #7409: a receiver that refuses a Go module file refuses that file
+    /// only, so a peer replicating an older bad zip is not backed off.
+    #[test]
+    fn a_refused_go_module_file_is_an_item_failure_7409() {
+        for body in [
+            r#"{"error":"not a module zip for example.com/demo@v1.0.0: not a readable module zip"}"#,
+            r#"{"error":"not a go.mod for example.com/demo@v1.0.0: it declares no module path"}"#,
+            r#"{"error":"not a module file for example.com/demo@v1.0.0: 600000000 bytes is over Go's 524288000 byte limit"}"#,
+        ] {
+            assert_eq!(
+                failure_scope_for_peer_response(400, body),
+                FailureScope::Item,
+                "{body}"
+            );
+        }
+        assert_eq!(
+            failure_scope_for_peer_response(400, r#"{"error":"bad request"}"#),
+            FailureScope::Peer
+        );
+    }
 
     #[test]
     fn peer_response_scope_separates_item_rejections_4921() {
