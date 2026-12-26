@@ -816,6 +816,55 @@ pub fn merge_plugin_prefix_metadata(docs: &[String]) -> Option<String> {
     ))
 }
 
+/// Check if a path is a checksum request. Returns the base path and checksum type.
+pub(crate) fn parse_checksum_path(path: &str) -> Option<(&str, ChecksumType)> {
+    if let Some(base) = path.strip_suffix(".sha512") {
+        Some((base, ChecksumType::Sha512))
+    } else if let Some(base) = path.strip_suffix(".sha256") {
+        Some((base, ChecksumType::Sha256))
+    } else if let Some(base) = path.strip_suffix(".sha1") {
+        Some((base, ChecksumType::Sha1))
+    } else if let Some(base) = path.strip_suffix(".md5") {
+        Some((base, ChecksumType::Md5))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ChecksumType {
+    Md5,
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+/// Whether a hosted Maven `path` is stored WITHOUT an artifact row: checksum
+/// sidecars and `maven-metadata.xml` are row-less puts (see `upload`). The
+/// storage reindex (#1570) must never register these as artifacts.
+pub(crate) fn is_rowless_maven_path(path: &str) -> bool {
+    parse_checksum_path(path).is_some() || MavenHandler::is_metadata(path)
+}
+
+pub(crate) fn content_type_for_path(path: &str) -> &'static str {
+    if path.ends_with(".pom") || path.ends_with(".xml") {
+        "text/xml"
+    } else if path.ends_with(".jar") || path.ends_with(".war") || path.ends_with(".ear") {
+        "application/java-archive"
+    } else if path.ends_with(".asc") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// The version directory of a Maven file path, with its trailing `/`
+/// (`com/acme/demo/1.0/demo-1.0.jar` -> `com/acme/demo/1.0/`): the directory
+/// whose files together make up the version (#4633).
+pub(crate) fn maven_version_directory(path: &str) -> Option<&str> {
+    path.rfind('/').map(|i| &path[..=i])
+}
+
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {

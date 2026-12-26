@@ -525,7 +525,7 @@ async fn rebuild_keys(
         .bind(payload)
         .execute(&mut **tx)
         .await?;
-    super::repodata_cache::invalidate_local(repo_id, &touched).await;
+    crate::services::conda_repodata_cache::invalidate_local(repo_id, &touched).await;
     Ok(())
 }
 

@@ -1959,7 +1959,7 @@ impl MigrationWorker {
                     meta.get("groupId").and_then(|v| v.as_str()),
                     meta.get("artifactId").and_then(|v| v.as_str()),
                 ) {
-                    crate::api::handlers::maven::invalidate_maven_metadata_cache(
+                    crate::services::maven_metadata_cache::invalidate_maven_metadata_cache(
                         repository_id,
                         group_id,
                         maven_artifact_id,
@@ -3219,7 +3219,7 @@ r#"
                             meta.get("groupId").and_then(|v| v.as_str()),
                             meta.get("artifactId").and_then(|v| v.as_str()),
                         ) {
-                            crate::api::handlers::maven::invalidate_maven_metadata_cache(
+                            crate::services::maven_metadata_cache::invalidate_maven_metadata_cache(
                                 repository_id,
                                 group_id,
                                 maven_artifact_id,

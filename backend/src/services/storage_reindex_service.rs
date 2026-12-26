@@ -139,7 +139,7 @@ fn classify_key(key: &str, prefix: &str) -> Candidate {
         return Candidate::Skip;
     };
     if path.is_empty()
-        || crate::api::handlers::maven::is_rowless_maven_path(path)
+        || crate::formats::maven::is_rowless_maven_path(path)
         || MavenHandler::parse_coordinates(path).is_err()
     {
         return Candidate::Skip;
@@ -363,7 +363,7 @@ impl StorageReindexService {
         .bind(&digests.sha256)
         .bind(&digests.sha1)
         .bind(&digests.md5)
-        .bind(crate::api::handlers::maven::content_type_for_path(path))
+        .bind(crate::formats::maven::content_type_for_path(path))
         .bind(key)
         .bind(actor)
         .fetch_optional(&mut *tx)
@@ -395,7 +395,7 @@ impl StorageReindexService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        crate::api::handlers::maven::invalidate_maven_metadata_cache(
+        crate::services::maven_metadata_cache::invalidate_maven_metadata_cache(
             repo_id,
             &coords.group_id,
             &coords.artifact_id,

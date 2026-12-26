@@ -647,7 +647,9 @@ async fn clear_package_caches(
                     gas.insert((coords.group_id, coords.artifact_id));
                 }
                 if let Some(dir) =
-                    crate::api::handlers::maven::snapshot_version_metadata_dir_key(&row.path)
+                    crate::services::maven_stored_metadata::snapshot_version_metadata_dir_key(
+                        &row.path,
+                    )
                 {
                     snapshot_dirs.entry(dir).or_insert_with(|| row.path.clone());
                 }
@@ -670,7 +672,7 @@ async fn clear_package_caches(
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            crate::api::handlers::cargo::invalidate_crate_index_caches(
+            crate::services::cache_invalidation::invalidate_crate_index_caches(
                 db,
                 cache,
                 repository_id,
@@ -775,7 +777,7 @@ async fn clear_maven(
             .ok()
     });
     for (group_id, artifact_id) in gas {
-        crate::api::handlers::maven::clear_stored_maven_metadata_in(
+        crate::services::maven_stored_metadata::clear_stored_maven_metadata_in(
             storage.as_deref(),
             repository_id,
             &repo.storage_backend,
@@ -787,11 +789,15 @@ async fn clear_maven(
     // The sweep runs on the replica holding the scheduler lease: drop the
     // caches, the Virtual merges included, on every replica (#6606).
     let gas: Vec<(String, String)> = gas.iter().cloned().collect();
-    crate::api::handlers::maven::invalidate_maven_caches_after_delete(db, repository_id, &gas)
-        .await;
+    crate::services::cache_invalidation::invalidate_maven_caches_after_delete(
+        db,
+        repository_id,
+        &gas,
+    )
+    .await;
     if let Some(storage) = storage.as_deref() {
         for artifact_path in snapshot_dirs.values() {
-            crate::api::handlers::maven::clear_stored_snapshot_version_metadata_in(
+            crate::services::maven_stored_metadata::clear_stored_snapshot_version_metadata_in(
                 storage,
                 repository_id,
                 &repo.storage_backend,

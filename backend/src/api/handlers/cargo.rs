@@ -10,6 +10,15 @@
 //!   GET  /cargo/{repo_key}/api/v1/crates/{name}/{version}/download - Download crate
 //!   GET  /cargo/{repo_key}/index/*path                             - Sparse index lookup
 
+use crate::services::cache_invalidation::invalidate_crate_index_caches;
+pub(crate) use crate::services::cargo_index_cache::{
+    index_cache_get, index_cache_key, index_cache_set,
+};
+#[cfg(test)]
+pub(crate) use crate::services::cargo_index_cache::{
+    index_cache_invalidate, remove_crate_index_entries, INDEX_CACHE_TTL_SECS,
+};
+
 use crate::api::handlers::upload_body::UploadBody;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -41,8 +50,6 @@ use crate::models::repository::{RepositoryFormat, RepositoryType};
 // In-process caches
 // ---------------------------------------------------------------------------
 
-const INDEX_CACHE_TTL_SECS: u64 = 300;
-
 /// TTL for cached upstream `config.json` data (the `dl` download URL).
 /// Upstream registries change their config.json very rarely, so 1 hour
 /// is a reasonable balance between freshness and upstream request volume.
@@ -55,88 +62,6 @@ type ConfigCache = std::sync::Arc<tokio::sync::RwLock<HashMap<String, (String, I
 /// Module-level cache for upstream `config.json` download URLs.
 static UPSTREAM_CONFIG_CACHE: once_cell::sync::Lazy<ConfigCache> =
     once_cell::sync::Lazy::new(|| std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new())));
-
-/// The index cache key for one crate of one repository.
-///
-/// Keyed by repository ID, not by repository key: a key is reusable (rename,
-/// or delete and create), and an entry cached for a private repository must
-/// not be served for a different repository that later takes the same key.
-fn index_cache_key(repo_id: uuid::Uuid, name_lower: &str) -> String {
-    format!("{repo_id}:{name_lower}")
-}
-
-async fn index_cache_get(cache: &IndexCache, key: &str) -> Option<Bytes> {
-    let c = cache.read().await;
-    let (bytes, at) = c.get(key)?;
-    if at.elapsed().as_secs() < INDEX_CACHE_TTL_SECS {
-        Some(bytes.clone())
-    } else {
-        None
-    }
-}
-
-async fn index_cache_set(cache: &IndexCache, key: String, bytes: Bytes) {
-    let mut c = cache.write().await;
-    c.retain(|_, (_, at)| at.elapsed().as_secs() < INDEX_CACHE_TTL_SECS);
-    c.insert(key, (bytes, Instant::now()));
-}
-
-#[cfg(test)]
-async fn index_cache_invalidate(cache: &IndexCache, key: &str) {
-    cache.write().await.remove(key);
-}
-
-/// Drop the cached sparse-index entries of `crates` (lowercased names) in
-/// the repository `repo_id` and in every virtual repository that includes
-/// it, recursively (#3840). Run whenever a crate's version set
-/// changes: on publish, and on every delete path, the REST delete and the
-/// lifecycle sweep (#6469), which otherwise left the index listing a removed
-/// version for up to [`INDEX_CACHE_TTL_SECS`]. The ancestors are looked up
-/// once for all crates, and the cache lock is taken once. The other replicas
-/// drop the same entries through the cache-invalidation listener (#6606).
-pub(crate) async fn invalidate_crate_index_caches(
-    db: &sqlx::PgPool,
-    cache: &IndexCache,
-    repo_id: uuid::Uuid,
-    crates: &[String],
-) {
-    if crates.is_empty() {
-        return;
-    }
-    // Entries are keyed by repository id ([`index_cache_key`]), so the scopes
-    // named here, locally and to the other replicas, are ids too.
-    let mut repo_scopes = vec![repo_id.to_string()];
-    repo_scopes.extend(
-        crate::services::repository_service::RepositoryService::new(db.clone())
-            .virtual_ancestor_ids(repo_id)
-            .await
-            .into_iter()
-            .map(|id| id.to_string()),
-    );
-    let crates: Vec<String> = crates.iter().map(|name| name.to_lowercase()).collect();
-    remove_crate_index_entries(cache, &repo_scopes, &crates).await;
-    // The index cache is per process: tell the other replicas too (#6606),
-    // after the local drop, as npm does for its packuments (#2490).
-    crate::services::cache_invalidation::notify_cargo_index_invalidated(db, &repo_scopes, &crates)
-        .await;
-}
-
-/// Drop the cached sparse-index files of `crates` (lowercased) under each of
-/// `repo_scopes` (repository ids, as [`index_cache_key`] writes them). Shared
-/// by the local invalidation and the cross-replica listener (#6606), so the
-/// two cannot drift apart.
-pub(crate) async fn remove_crate_index_entries(
-    cache: &IndexCache,
-    repo_scopes: &[String],
-    crates: &[String],
-) {
-    let mut c = cache.write().await;
-    for name in crates {
-        for scope in repo_scopes {
-            c.remove(&format!("{scope}:{name}"));
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Upstream config.json resolution

@@ -31,8 +31,12 @@
 //! without the separator; both spellings are accepted (#5642). See
 //! [`token_router`] for the full caveat.
 
+use crate::services::conda_repodata_cache::gzip_compress;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -95,12 +99,6 @@ mod virtual_merge;
 
 pub use shard_store::spawn_backfill as spawn_conda_shard_backfill;
 pub use shard_synth::sweep_leftover_spills as sweep_conda_shard_synth_spills;
-
-/// Drop this process's kept documents of `repo_id`'s `subdirs` (every subdir
-/// when empty): the cross-replica half of a shard rebuild (#4174).
-pub async fn invalidate_cached_repodata(repo_id: uuid::Uuid, subdirs: &[String]) {
-    repodata_cache::invalidate_local(repo_id, subdirs).await;
-}
 
 // ---------------------------------------------------------------------------
 // CEP-26: Conda naming constraints
@@ -368,15 +366,6 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .map(|v| v.split(',').any(|e| e.trim().starts_with("gzip")))
         .unwrap_or(false)
-}
-
-/// Gzip-compress data using flate2.
-fn gzip_compress(data: &[u8]) -> Vec<u8> {
-    use flate2::write::GzEncoder;
-    use flate2::Compression;
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(data).unwrap();
-    encoder.finish().unwrap()
 }
 
 /// Build a cacheable response with ETag and Cache-Control headers.

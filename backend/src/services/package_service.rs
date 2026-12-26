@@ -995,7 +995,7 @@ impl PackageService {
                         // as the publish path records it.
                         if matches!(row.format.as_str(), "maven" | "gradle") {
                             if let Some(directory) =
-                                crate::api::handlers::maven::maven_version_directory(&row.path)
+                                crate::formats::maven::maven_version_directory(&row.path)
                             {
                                 self.try_set_version_size_to_directory_total(
                                     row.repository_id,
@@ -1333,7 +1333,7 @@ pub(crate) fn maven_catalog_coordinates(path: &str) -> Option<(String, String, O
     Some((
         format!("{group_id}:{artifact_id}"),
         version.to_string(),
-        crate::api::handlers::maven::maven_version_directory(path),
+        crate::formats::maven::maven_version_directory(path),
     ))
 }
 

@@ -5,6 +5,7 @@ pub mod byte_budget;
 pub mod cidr;
 pub mod content_coding;
 pub mod db_connection;
+pub mod etag;
 pub mod glob;
 pub mod http_metrics;
 pub mod oci_digest;

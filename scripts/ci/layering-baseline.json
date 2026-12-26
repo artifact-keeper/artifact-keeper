@@ -11,23 +11,14 @@
   "formats/alpine.rs": {
    "api": 1
   },
-  "services/age_gate_service.rs": {
-   "api": 4
-  },
   "services/artifact_service.rs": {
    "api": 3
-  },
-  "services/cache_invalidation.rs": {
-   "api": 4
   },
   "services/debian_backfill_service.rs": {
    "api": 2
   },
   "services/lifecycle_service.rs": {
    "api": 1
-  },
-  "services/lifecycle_service/derived_state.rs": {
-   "api": 5
   },
   "services/manifest_blob_refs_backfill.rs": {
    "api": 1
@@ -42,7 +33,7 @@
    "api": 4
   },
   "services/migration_worker.rs": {
-   "api": 24
+   "api": 22
   },
   "services/oci_inspect.rs": {
    "api": 1
@@ -62,17 +53,11 @@
   "services/oci_referenced_content.rs": {
    "api": 1
   },
-  "services/package_service.rs": {
-   "api": 2
-  },
   "services/rpm_publish_service.rs": {
    "api": 1
   },
   "services/rpm_repodata_builder.rs": {
    "api": 1
-  },
-  "services/storage_reindex_service.rs": {
-   "api": 3
   },
   "telemetry.rs": {
    "services": 1

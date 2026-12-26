@@ -10,11 +10,12 @@
 //! shared per #2079 so adding HTTP caching to a new format handler only
 //! requires importing these three helpers — no copy/paste, no divergence.
 
+pub use crate::util::etag::compute_etag;
+
 use axum::body::Body;
 use axum::http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_NONE_MATCH, VARY};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use sha2::{Digest, Sha256};
 
 /// Default `Cache-Control` value used by [`cacheable_response`] for mutable
 /// metadata resources (matches typical Maven Central / Nexus TTLs and lets
@@ -54,18 +55,6 @@ pub fn negotiated_cache_control(request_headers: &HeaderMap) -> &'static str {
     } else {
         DEFAULT_CACHE_CONTROL
     }
-}
-
-/// Compute a quoted ETag from the SHA-256 of the response body bytes.
-///
-/// The double-quoted form is what `If-None-Match` carries on the wire, so we
-/// always emit the canonical form here to keep equality comparison cheap and
-/// avoid a quoting layer at the comparison site.
-pub fn compute_etag(body: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(body);
-    let hash = format!("{:x}", hasher.finalize());
-    format!("\"{}\"", hash)
 }
 
 /// Check the request's `If-None-Match` against the computed ETag.

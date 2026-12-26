@@ -1041,7 +1041,7 @@ async fn store_rebuild(
     .await
     .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
-    repodata_cache::invalidate_local(repo_id, &[subdir.to_string()]).await;
+    crate::services::conda_repodata_cache::invalidate_local(repo_id, &[subdir.to_string()]).await;
     tracing::info!(
         repo = %repo_id,
         subdir,
