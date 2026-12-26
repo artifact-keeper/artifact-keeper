@@ -23,6 +23,7 @@ use crate::api::handlers::repositories::{
 use crate::api::middleware::auth::{AuthExtension, WRITE_ARTIFACTS_SCOPE};
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
+use crate::models::artifact::Artifact;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
 };
@@ -1126,28 +1127,12 @@ pub async fn approve_promotion(
     )
     .await?;
 
-    #[derive(sqlx::FromRow)]
-    #[allow(dead_code)]
-    struct ArtifactRow {
-        id: Uuid,
-        path: String,
-        name: String,
-        version: Option<String>,
-        size_bytes: i64,
-        checksum_sha256: String,
-        checksum_md5: Option<String>,
-        checksum_sha1: Option<String>,
-        content_type: String,
-        storage_key: String,
-        quarantine_status: Option<String>,
-        quarantine_until: Option<DateTime<Utc>>,
-    }
-
-    let artifact: ArtifactRow = sqlx::query_as(
+    let artifact: Artifact = sqlx::query_as(
         r#"
-        SELECT id, path, name, version, size_bytes,
+        SELECT id, repository_id, path, name, version, size_bytes,
                checksum_sha256, checksum_md5, checksum_sha1,
-               content_type, storage_key, quarantine_status, quarantine_until
+               content_type, storage_key, is_deleted, uploaded_by,
+               quarantine_status, quarantine_until, created_at, updated_at
         FROM artifacts
         WHERE id = $1 AND repository_id = $2 AND is_deleted = false
         "#,
@@ -1551,9 +1536,9 @@ pub async fn approve_promotion(
     super::promotion::announce_promoted_copy(
         &state,
         new_artifact_id,
-        target_repo.id,
-        &artifact.path,
-        artifact.size_bytes,
+        &target_repo,
+        &artifact,
+        oci_image.as_ref(),
         auth.user_id,
     )
     .await;
@@ -3722,10 +3707,25 @@ mod tests {
             let tgt_key = make_repo_key(&pool, "aok-t", &tdir).await;
             let src = repo_id_for_key(&pool, &src_key).await;
             let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            sqlx::query("UPDATE repositories SET format = 'npm' WHERE id IN ($1, $2)")
+                .bind(src)
+                .bind(tgt)
+                .execute(&pool)
+                .await
+                .expect("use npm repositories for the catalog check");
             let user = make_admin(&pool, "aok").await;
             let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
             let storage = storage_for(&state, &pool, src).await;
             let artifact = make_artifact(&pool, src, &storage, "aok").await;
+            sqlx::query(
+                r#"INSERT INTO packages (repository_id, name, version, size_bytes, description, metadata)
+                   SELECT repository_id, name, version, size_bytes, 'approved package', '{"format":"npm"}'
+                   FROM artifacts WHERE id = $1"#,
+            )
+            .bind(artifact)
+            .execute(&pool)
+            .await
+            .expect("seed source catalog");
             make_rule(&pool, src, tgt, None, Some(0)).await;
             let requester = make_requester(&pool, "aok").await;
             let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
@@ -3747,6 +3747,20 @@ mod tests {
                 "a rule-met approval must copy the artifact"
             );
             assert_eq!(approval_status(&pool, approval).await, "approved");
+
+            let catalog: (String, String, String) = sqlx::query_as(
+                "SELECT pv.version, p.description, p.metadata->>'format' \
+                 FROM packages p JOIN package_versions pv ON pv.package_id = p.id \
+                 WHERE p.repository_id = $1 AND p.name = 'aok'",
+            )
+            .bind(tgt)
+            .fetch_one(&pool)
+            .await
+            .expect("approved copy must appear in the target catalog");
+            assert_eq!(
+                catalog,
+                ("1.0.0".into(), "approved package".into(), "npm".into())
+            );
 
             cleanup(&pool, &[src, tgt], user).await;
             cleanup_user(&pool, requester).await;
