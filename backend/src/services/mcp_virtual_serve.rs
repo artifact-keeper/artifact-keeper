@@ -74,8 +74,8 @@
 //! is served fewer pinned files, never other bytes.
 //!
 //! [`curation_allowed_members`]: proxy_helpers::curation_allowed_members
-//! [`fetch_virtual_expansion`]: crate::api::handlers::proxy_helpers::fetch_virtual_expansion
-//! [`npm_virtual_eligible_members`]: crate::api::handlers::npm::npm_virtual_eligible_members
+//! [`fetch_virtual_expansion`]: crate::services::virtual_members::fetch_virtual_expansion
+//! [`npm_virtual_eligible_members`]: crate::services::virtual_ownership::npm_virtual_eligible_members
 //! [`virtual_non_remote_owns_name_exact_version`]: crate::api::handlers::proxy_helpers::virtual_non_remote_owns_name_exact_version
 
 use std::collections::HashSet;
@@ -83,12 +83,15 @@ use std::collections::HashSet;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::handlers::proxy_helpers::ExpandedMember;
-use crate::api::handlers::{escape_like_literal, proxy_helpers};
 use crate::formats::mcp::{McpError, PackagePin};
 use crate::formats::pypi::PypiHandler;
 use crate::models::repository::{Repository, RepositoryType};
 use crate::services::mcp_packages::{lookup_name, lookup_version, name_predicate};
+use crate::services::virtual_members::{
+    fetch_virtual_expansion, non_remote_leaf_ids, ExpandedMember,
+};
+use crate::services::virtual_ownership::non_remote_ids_own_name_exact_version;
+use crate::util::sql_like::escape_like_literal;
 
 /// One `artifacts` row of a pinned coordinate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,12 +318,14 @@ async fn guarded_members(
     match registry_type {
         "npm" => {
             let tarball = npm_tarball(name, version);
-            let (ownership, members) = crate::api::handlers::npm::npm_virtual_eligible_members(
-                db, virtual_id, leaves, members, name, &tarball,
-            )
-            .await
-            .map_err(walk_err)?;
-            if crate::api::handlers::npm::npm_virtual_remotes_allowed(ownership, &members) {
+            let (ownership, members) =
+                crate::services::virtual_ownership::npm_virtual_eligible_members(
+                    db, virtual_id, leaves, members, name, &tarball,
+                )
+                .await
+                .map_err(walk_err)?;
+            if crate::services::virtual_ownership::npm_virtual_remotes_allowed(ownership, &members)
+            {
                 Ok(members)
             } else {
                 Ok(without_remotes(members))
@@ -329,10 +334,10 @@ async fn guarded_members(
         "cargo" => {
             let name_lower = name.to_ascii_lowercase();
             let owned = crate::formats::cargo::is_valid_cargo_name(&name_lower)
-                && proxy_helpers::non_remote_ids_own_name_exact_version(
+                && non_remote_ids_own_name_exact_version(
                     db,
                     virtual_id,
-                    &proxy_helpers::non_remote_leaf_ids(leaves),
+                    &non_remote_leaf_ids(leaves),
                     &name_lower,
                     version,
                     "cargo",
@@ -363,7 +368,7 @@ fn serves_upstream(m: &Repository) -> bool {
 /// The leaf members of Virtual `virtual_id` in walk order (the one
 /// expansion a decision reads, #5537).
 async fn leaves_of(db: &PgPool, virtual_id: Uuid) -> Result<Vec<ExpandedMember>, McpError> {
-    Ok(proxy_helpers::fetch_virtual_expansion(db, virtual_id)
+    Ok(fetch_virtual_expansion(db, virtual_id)
         .await
         .map_err(walk_err)?
         .members)

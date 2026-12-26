@@ -9,13 +9,17 @@ backend/src/services/caller_identity.rs @artifact-keeper/backend @artifact-keepe
 backend/src/services/cargo_index_cache.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/conda_repodata_cache.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/debian_package.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/download_context.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/federated_groups.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/maven_metadata_cache.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/maven_stored_metadata.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/npm_dist_tags.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/rate_limiter.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/rpm_metadata.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/scan_types.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/storage_probe.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/virtual_members.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/virtual_ownership.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/vscode_age_gate_memo.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/webhook_delivery.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/storage/upload_staging.rs @artifact-keeper/backend @artifact-keeper/platform-sdk

@@ -24,7 +24,6 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -1604,15 +1603,6 @@ impl LintRefusal {
     }
 }
 
-impl IntoResponse for LintRefusal {
-    fn into_response(self) -> Response {
-        if let LintRefusal::Internal(cause) = &self {
-            tracing::error!(error = %cause, "MCP lint failed");
-        }
-        crate::api::handlers::mcp::problem(self.status(), self.code(), &self.detail(), self.extra())
-    }
-}
-
 /// Refuse when any finding blocks.
 pub fn refuse_blocking(findings: &[LintFinding]) -> std::result::Result<(), LintRefusal> {
     let blocking: Vec<LintFinding> = findings
@@ -3136,7 +3126,10 @@ mod tests {
             (500, "internal error")
         );
         assert_eq!(internal.extra(), json!({}));
-        assert_eq!(internal.into_response().status(), 500);
+        assert_eq!(
+            crate::api::handlers::mcp::lint_refusal(internal).status(),
+            500
+        );
     }
 
     #[test]

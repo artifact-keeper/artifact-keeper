@@ -749,6 +749,13 @@ impl IntoResponse for AppError {
     }
 }
 
+/// Convert any `Display`-able error into a `Database` `AppError` response.
+///
+/// Usage: `.map_err(map_db_err)?`
+pub fn map_db_err(e: impl std::fmt::Display) -> Response {
+    AppError::Database(e.to_string()).into_response()
+}
+
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {

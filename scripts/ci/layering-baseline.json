@@ -1,12 +1,6 @@
 {
  "_comment": "Upward references per file in backend/src production code; scripts/ci/layering.py check fails when one grows (#6740). `pending`: open pull requests' exact increases, allowed until they expire.",
  "files": {
-  "formats/alpine.rs": {
-   "api": 1
-  },
-  "services/artifact_service.rs": {
-   "api": 2
-  },
   "services/lifecycle_service.rs": {
    "api": 1
   },
@@ -14,13 +8,7 @@
    "api": 1
   },
   "services/mcp_lint.rs": {
-   "api": 2
-  },
-  "services/mcp_packages.rs": {
-   "api": 3
-  },
-  "services/mcp_virtual_serve.rs": {
-   "api": 4
+   "api": 1
   },
   "services/migration_worker.rs": {
    "api": 3

@@ -27,6 +27,7 @@ pub(crate) use crate::services::maven_stored_metadata::{
     snapshot_version_metadata_path,
 };
 
+pub use crate::util::sql_like::escape_like_literal;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
@@ -250,36 +251,6 @@ async fn resolve_maven_repo(
 // ---------------------------------------------------------------------------
 // Path helpers
 // ---------------------------------------------------------------------------
-
-/// Escape SQL LIKE metacharacters in a user-supplied literal so it can be
-/// safely concatenated into a LIKE pattern.
-///
-/// The returned string is intended to be used with an `ESCAPE '\'` clause.
-/// Three characters are escaped: the escape character `\` itself (must come
-/// first so we do not double-escape escapes we just inserted), the
-/// zero-or-more wildcard `%`, and the single-character wildcard `_`.
-///
-/// Without this, user-controlled segments in artifact paths could inject LIKE
-/// wildcards and cause queries to match unrelated artifact rows in the same
-/// repository (wrong artifact served, information disclosure).
-///
-/// Visibility is `pub` (not `pub(crate)`) so that the
-/// `tests/security_regression_tests.rs` integration test can reach this
-/// helper from outside the crate to verify GHSA-7f39-724h-cccm and
-/// GHSA-cxcr-cmqm-6rrw remain fixed.
-pub fn escape_like_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
 
 /// Given a `-SNAPSHOT` artifact path, build a SQL LIKE pattern that matches
 /// the corresponding timestamp-resolved filename stored in the database.

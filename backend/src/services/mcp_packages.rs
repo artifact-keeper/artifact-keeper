@@ -395,7 +395,7 @@ pub(crate) async fn content_repo_ids(
     if !repo.is_virtual() {
         return Ok(vec![repo.id]);
     }
-    crate::api::handlers::proxy_helpers::fetch_virtual_member_leaf_ids(db, repo.id)
+    crate::services::virtual_members::fetch_virtual_member_leaf_ids(db, repo.id)
         .await
         .map_err(|_| McpError::Internal("virtual member walk failed".into()))
 }
@@ -1927,7 +1927,7 @@ async fn repo_facts<'c>(
             .await
             .map_err(|_| ())?;
         let scan_gate = if age.repo_type == crate::models::repository::RepositoryType::Remote {
-            crate::api::handlers::proxy_helpers::remote_scan_policy(db, repo_id)
+            crate::services::scan_config_service::remote_scan_policy(db, repo_id)
                 .await
                 .map_err(|_| ())?
                 .map(|(_, gate)| gate)
@@ -1947,8 +1947,9 @@ async fn stored_verdict_blocks(
     hex: &str,
     gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> Result<bool, ()> {
-    use crate::api::handlers::proxy_helpers::{stored_verdict_blocks_under_gate, PROXY_SCAN_TYPE};
+    use crate::services::proxy_scan_service::stored_verdict_blocks_under_gate;
     use crate::services::proxy_scan_service::{verdict_blocks, ProxyScanService};
+    use crate::services::scan_types::PROXY_SCAN_TYPE;
     if gate.is_record_only() {
         return Ok(false);
     }

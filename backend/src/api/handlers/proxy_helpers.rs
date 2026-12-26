@@ -1,10 +1,34 @@
 //! Shared helpers for remote repository proxying and virtual repository resolution.
 
 pub(crate) use crate::services::scan_types::{ProxyScanInconclusive, PROXY_SCAN_TYPE};
+#[cfg(test)]
+pub(crate) use crate::services::virtual_members::{
+    expand_virtual_members, virtual_expansion_count,
+};
+pub(crate) use crate::services::virtual_members::{
+    fetch_virtual_expansion, fetch_virtual_members, non_remote_leaf_ids, virtual_member_ranks,
+};
 pub(crate) use crate::storage::upload_staging::delete_generic_staging;
 pub use crate::storage::upload_staging::{
     sweep_stale_generic_upload_staging, GENERIC_UPLOAD_STAGING_MAX_AGE_HOURS,
     GENERIC_UPLOAD_STAGING_PREFIX,
+};
+
+#[cfg(test)]
+pub(crate) use crate::services::virtual_ownership::pypi_version_owned;
+pub(crate) use crate::services::virtual_ownership::{
+    non_remote_ids_own_name_exact_version, non_remote_ids_own_name_version, shadowing_guard_db_err,
+};
+
+#[cfg(test)]
+pub(crate) use crate::services::scan_config_service::direct_policy_from_rows;
+pub(crate) use crate::services::scan_config_service::{
+    remote_scan_policy, scan_config_unreadable, scan_policy_from_row, MemberScanPolicy,
+    ScanConfigRow,
+};
+
+pub(crate) use crate::services::proxy_scan_service::{
+    stored_verdict_blocks_under_gate, stored_verdict_decision,
 };
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -18,7 +42,6 @@ use crate::api::download_response::{content_disposition_attachment, try_presigne
 use crate::api::handlers::error_helpers::{map_db_err, map_storage_err};
 use crate::api::AppState;
 use crate::error::AppError;
-use crate::formats::pypi::PypiHandler;
 use crate::models::repository::{
     is_deleting_key, ReplicationPriority, Repository, RepositoryFormat, RepositoryType,
     RepositoryVisibility,
@@ -6796,43 +6819,6 @@ pub(crate) async fn effective_virtual_scan_policy(
     Ok(chain_policy(rows.iter().map(|row| row.2.as_ref())))
 }
 
-/// The scan-on-proxy policy a DIRECT Remote pull is served under, or `None`
-/// when the repository has not enabled scan-on-proxy (#4102): the check every
-/// format's Remote arm runs before choosing the gate over its streaming path.
-///
-/// One `scan_configs` read for the flag, the action and the severity gate,
-/// mapped by [`scan_policy_from_row`], the same mapping the Virtual walk's
-/// [`virtual_member_scan_policies`] uses, so a member and a direct pull of the
-/// same repository resolve one policy. A missing row is scanning off. An
-/// UNREADABLE row fails closed with a retryable 503 (#4365 item 5): reading
-/// the flag as off would stream the pull unscanned for as long as the database
-/// is failing, which is the opposite of what the Virtual walk and the generic
-/// download route do.
-pub(crate) async fn remote_scan_policy(
-    db: &PgPool,
-    repo_id: Uuid,
-) -> Result<Option<MemberScanPolicy>, Response> {
-    let rows = read_scan_config_rows(db, repo_id, &[repo_id]).await?;
-    Ok(direct_policy_from_rows(&rows, repo_id))
-}
-
-/// One `scan_configs` row as the proxy scan policy reads it:
-/// `(scan_on_proxy, proxy_scan_action, block_on_policy_violation,
-/// severity_threshold)`.
-type ScanConfigRow = (bool, String, bool, String);
-
-/// The DB-free half of [`remote_scan_policy`]: `repo_id`'s own row, if any,
-/// mapped by [`scan_policy_from_row`]; a missing row or a disabled flag is
-/// `None`.
-fn direct_policy_from_rows(
-    rows: &[(Uuid, ScanConfigRow)],
-    repo_id: Uuid,
-) -> Option<MemberScanPolicy> {
-    let (enabled, action, gate) =
-        scan_policy_from_row(rows.iter().find(|r| r.0 == repo_id).map(|r| &r.1));
-    enabled.then_some((action, gate))
-}
-
 /// [`reject_ambiguous_client_path`](crate::services::proxy_service::reject_ambiguous_client_path)
 /// over the client-derived segments of a request a format route proxies
 /// (#4365 item 3, strict form), as a `400` response; a no-op when the
@@ -6864,397 +6850,6 @@ pub(crate) fn reject_ambiguous_client_segments(
         }
     }
     Ok(())
-}
-
-/// The retryable 503 every proxy serve path answers when the scan-on-proxy
-/// configuration cannot be read (#4365 item 5).
-pub(crate) fn scan_config_unreadable() -> Response {
-    AppError::ServiceUnavailable(
-        "scan-on-proxy configuration is temporarily unreadable".to_string(),
-    )
-    .into_response()
-}
-
-/// `(enabled, action, severity_gate)` for one repository's `scan_configs`
-/// row. A missing row is disabled / fail-open / block-on-any, the column
-/// defaults. Shared by the direct and the Virtual policy reads.
-fn scan_policy_from_row(
-    row: Option<&ScanConfigRow>,
-) -> (
-    bool,
-    crate::services::proxy_scan_service::ProxyScanAction,
-    crate::services::proxy_scan_service::ProxySeverityGate,
-) {
-    use crate::services::proxy_scan_service::{ProxyScanAction, ProxySeverityGate};
-    row.map(|(enabled, action, block, threshold)| {
-        (
-            *enabled,
-            ProxyScanAction::from_db(action),
-            crate::services::scan_config_service::proxy_severity_gate_for_row(
-                *block, threshold, action,
-            ),
-        )
-    })
-    .unwrap_or((
-        false,
-        ProxyScanAction::FailOpen,
-        ProxySeverityGate::BlockOnAny,
-    ))
-}
-
-/// Edges of the membership subgraph reachable from a virtual repository root,
-/// with the member's full `repositories` row attached.
-///
-/// `UNION` (not `UNION ALL`) de-duplicates by edge
-/// `(virtual_repo_id, member_repo_id, priority)`, so the recursion stops the
-/// moment no NEW edge appears: a cycle (`A -> B -> A`) contributes its edges
-/// once and terminates in O(edges) with no depth parameter, and a diamond
-/// (two virtuals sharing a member) expands the shared edge once. The
-/// recursive term only follows edges whose SOURCE is itself a virtual
-/// repository, matching the write-time invariant that only virtuals have
-/// members; garbage rows keyed at a non-virtual parent never enter the walk.
-///
-/// Dynamic query API (not the `query!` macro) so this graph walk does not
-/// depend on an updated offline SQLx cache — the convention the
-/// cycle-detection and storage-aggregation walks already use.
-const VIRTUAL_MEMBER_EDGES_SQL: &str = r#"
-    WITH RECURSIVE reach AS (
-        SELECT vrm.virtual_repo_id, vrm.member_repo_id, vrm.priority
-          FROM virtual_repo_members vrm
-         WHERE vrm.virtual_repo_id = $1
-        UNION
-        SELECT vrm.virtual_repo_id, vrm.member_repo_id, vrm.priority
-          FROM reach
-          JOIN repositories parent
-            ON parent.id = reach.member_repo_id
-           AND parent.repo_type = 'virtual'
-          JOIN virtual_repo_members vrm
-            ON vrm.virtual_repo_id = reach.member_repo_id
-    )
-    SELECT
-        reach.virtual_repo_id AS parent_id,
-        reach.priority AS member_priority,
-        r.id, r.key, r.name, r.description,
-        r.format, r.repo_type,
-        r.storage_backend, r.storage_path, r.upstream_url,
-        r.visibility, r.is_public, r.quota_bytes, r.promotion_only,
-        r.replication_priority,
-        r.curation_enabled, r.curation_source_repo_id, r.curation_target_repo_id,
-        r.curation_default_action, r.curation_sync_interval_secs, r.curation_auto_fetch,
-        r.age_gate_enabled, r.age_gate_min_age_days, r.versioning_enabled,
-        r.project_id, r.created_at, r.updated_at
-      FROM reach
-      JOIN repositories r ON r.id = reach.member_repo_id
-    "#;
-
-/// One leaf of a recursive membership expansion: the repository plus the
-/// chain of `virtual_repo_members.priority` values along the path the walk
-/// FIRST reached it by, root's direct-member slot first. A leaf directly
-/// under the root has a one-element path; a leaf inside a nested virtual at
-/// the root's slot 2, sitting at the nested virtual's slot 1, has `[2, 1]`.
-/// Equal-priority siblings share a path prefix element, so the path preserves
-/// the "tie" a caller comparing priorities must see (#2311); the dense rank
-/// [`virtual_member_ranks`] derives from it is what those callers consume.
-#[derive(Debug)]
-pub(crate) struct ExpandedMember {
-    pub repo: Repository,
-    pub priority_path: Vec<i32>,
-    /// The nested virtual repositories on that same path, outermost first
-    /// (the root itself excluded): empty for a direct member.
-    pub via: Vec<Uuid>,
-}
-
-/// Result of recursively expanding a virtual repository's membership; see
-/// [`fetch_virtual_members`] for the semantics. Carries the two guard flags
-/// alongside the member list so the wrapper can log them and tests can assert
-/// them directly.
-#[derive(Debug)]
-pub(crate) struct VirtualMemberExpansion {
-    /// Leaf (non-virtual) members, de-duplicated, in DFS pre-order priority.
-    pub members: Vec<ExpandedMember>,
-    /// At least one membership edge was skipped because following it would
-    /// have re-entered a repository already on the current path — the stored
-    /// graph contains a cycle. Unreachable through the API (the write-time
-    /// guard in `RepositoryService::add_virtual_member` refuses cycle-closing
-    /// inserts), so a set flag signals direct table manipulation or a guard
-    /// bug.
-    pub cycle_edge_skipped: bool,
-    /// At least one repository beyond `MAX_VIRTUAL_DEPTH` was not expanded
-    /// (virtual) or not listed (leaf), so the result is truncated.
-    pub depth_limit_reached: bool,
-}
-
-/// Recursive expansion behind [`fetch_virtual_members`].
-///
-/// The edge rows come from [`VIRTUAL_MEMBER_EDGES_SQL`]; the traversal itself
-/// runs in Rust as an iterative depth-first pre-order walk:
-///
-/// * each virtual is EXPANDED at most once and each leaf EMITTED at most
-///   once, so the walk is O(V + E) even on heavily shared (diamond) graphs;
-///   because children are visited in priority order, the first visit to a
-///   repository is always via the lexicographically smallest priority path,
-///   which is exactly the rank the resolution callers expect;
-/// * an edge whose target is already on the current path closes a CYCLE: it
-///   is skipped and [`VirtualMemberExpansion::cycle_edge_skipped`] is set —
-///   defence in depth behind the write-time guard, never a hang;
-/// * repositories deeper than
-///   [`MAX_VIRTUAL_DEPTH`](crate::services::repository_service::MAX_VIRTUAL_DEPTH)
-///   — the same bound the write-time cycle guard enforces — are dropped and
-///   [`VirtualMemberExpansion::depth_limit_reached`] is set.
-pub(crate) async fn expand_virtual_members(
-    db: &PgPool,
-    virtual_repo_id: Uuid,
-) -> Result<VirtualMemberExpansion, Response> {
-    use sqlx::Row as _;
-
-    let rows = sqlx::query(VIRTUAL_MEMBER_EDGES_SQL)
-        .bind(virtual_repo_id)
-        .fetch_all(db)
-        .await
-        // Route through map_db_err so pool saturation surfaces as 503 (capacity
-        // shed) instead of 500, and to avoid leaking raw DB error text (#1437).
-        .map_err(map_db_err)?;
-
-    // Adjacency: parent virtual id -> its direct members in priority order
-    // (ties broken by key so equal priorities still resolve deterministically).
-    let mut children: std::collections::HashMap<Uuid, Vec<(i32, Repository)>> =
-        std::collections::HashMap::new();
-    for row in &rows {
-        let parent_id: Uuid = row.try_get("parent_id").map_err(map_db_err)?;
-        let priority: i32 = row.try_get("member_priority").map_err(map_db_err)?;
-        let member: Repository = sqlx::FromRow::from_row(row).map_err(map_db_err)?;
-        children
-            .entry(parent_id)
-            .or_default()
-            .push((priority, member));
-    }
-    for members in children.values_mut() {
-        members.sort_by(|(pa, a), (pb, b)| pa.cmp(pb).then_with(|| a.key.cmp(&b.key)));
-    }
-
-    // Everything goes through the stack — leaves as `Emit` events, virtuals
-    // as `Enter` — pushed in reverse priority order so the LIFO pop visits
-    // children highest-priority first. Emitting leaves inline while their
-    // parent is processed would interleave them behind a higher-priority
-    // sibling virtual's subtree. Each event carries the priority path from
-    // the root to the node it names.
-    enum Event {
-        Enter(Uuid, usize, Vec<i32>, Vec<Uuid>),
-        // Boxed: `Repository` is ~300 bytes against `Enter`'s 24, and the
-        // enum would size every event to the largest variant.
-        Emit(Box<ExpandedMember>),
-        Exit(Uuid),
-    }
-
-    const MAX_DEPTH: usize = crate::services::repository_service::MAX_VIRTUAL_DEPTH;
-
-    let mut members: Vec<ExpandedMember> = Vec::new();
-    let mut expanded: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    let mut emitted: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
-    let mut on_path: std::collections::HashSet<Uuid> =
-        std::collections::HashSet::from([virtual_repo_id]);
-    let mut cycle_edge_skipped = false;
-    let mut depth_limit_reached = false;
-    let mut stack = vec![Event::Enter(virtual_repo_id, 0, Vec::new(), Vec::new())];
-
-    while let Some(event) = stack.pop() {
-        match event {
-            Event::Exit(id) => {
-                on_path.remove(&id);
-            }
-            Event::Emit(child) => {
-                if emitted.insert(child.repo.id) {
-                    members.push(*child);
-                }
-            }
-            Event::Enter(id, depth, path, via) => {
-                // The depth cap is applied BEFORE the node is marked expanded:
-                // a virtual first reached too deep (down the long side of a
-                // diamond) must still expand when a later, shallower path
-                // reaches it, otherwise its leaves would vanish from the
-                // listing even though they sit well within the cap.
-                if depth > MAX_DEPTH {
-                    depth_limit_reached = true;
-                    continue;
-                }
-                if !expanded.insert(id) {
-                    // Already expanded via an earlier (better-ranked) path.
-                    continue;
-                }
-                on_path.insert(id);
-                stack.push(Event::Exit(id));
-                let Some(kids) = children.get(&id) else {
-                    continue;
-                };
-                // The parent's whole ancestor chain (parent included) is on
-                // `on_path` here — its Exit pops only after its subtree — so
-                // an edge back onto the chain is exactly a cycle.
-                for (priority, child) in kids.iter().rev() {
-                    if on_path.contains(&child.id) {
-                        cycle_edge_skipped = true;
-                        continue;
-                    }
-                    let mut child_path = Vec::with_capacity(path.len() + 1);
-                    child_path.extend_from_slice(&path);
-                    child_path.push(*priority);
-                    if child.repo_type == RepositoryType::Virtual {
-                        let mut child_via = via.clone();
-                        child_via.push(child.id);
-                        stack.push(Event::Enter(child.id, depth + 1, child_path, child_via));
-                    } else if depth + 1 > MAX_DEPTH {
-                        depth_limit_reached = true;
-                    } else {
-                        stack.push(Event::Emit(Box::new(ExpandedMember {
-                            repo: child.clone(),
-                            priority_path: child_path,
-                            via: via.clone(),
-                        })));
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(VirtualMemberExpansion {
-        members,
-        cycle_edge_skipped,
-        depth_limit_reached,
-    })
-}
-
-/// Fetch a virtual repository's content-owning members in resolution order
-/// (#3840).
-///
-/// Membership is expanded RECURSIVELY: a member that is itself a virtual
-/// repository contributes its own members, inlined at the slot the nested
-/// virtual occupies in its parent's priority order (depth-first pre-order —
-/// the ordering rule every resolution and listing caller shares, so "which
-/// member wins a duplicate coordinate" is decided identically everywhere by
-/// construction). Only LEAF repositories (local, remote, staging) are
-/// returned: a virtual owns no artifacts, so the intermediate nodes could
-/// never serve content and only confused the single-level walk into listing
-/// nothing. A repository reachable through several paths (a diamond) appears
-/// once, at its best (lexicographically smallest) priority rank.
-///
-/// Guards (the invariants the issue calls out):
-///
-/// * **Cycles terminate and are reported.** The write-time guard refuses
-///   cycle-closing inserts, so a cycle can only arrive through direct table
-///   manipulation; the read walk then skips the cycle-closing edge and logs a
-///   warning rather than hanging or silently truncating.
-/// * **Depth is capped** at `MAX_VIRTUAL_DEPTH` (32), the same bound the
-///   write-time guard enforces; deeper members are omitted and a warning is
-///   logged.
-///
-/// This helper applies NO access predicate: every caller must narrow the
-/// result against the CALLER (see [`authorize_virtual_members`]) unless it is
-/// an enforcement walk that deliberately needs the unfiltered set. Visibility
-/// is decided by the LEAF's ACL alone — intermediate virtuals are transparent
-/// grouping, the same convention `get_virtual_storage_usage` documents for
-/// the storage aggregate.
-pub async fn fetch_virtual_members(
-    db: &PgPool,
-    virtual_repo_id: Uuid,
-) -> Result<Vec<Repository>, Response> {
-    Ok(fetch_virtual_expansion(db, virtual_repo_id)
-        .await?
-        .members
-        .into_iter()
-        .map(|m| m.repo)
-        .collect())
-}
-
-/// [`expand_virtual_members`] plus the guard-flag logging every caller wants;
-/// the shape behind [`fetch_virtual_members`] for callers that also need each
-/// leaf's priority path ([`fetch_virtual_member_priorities`],
-/// [`pypi_virtual_isolates_name`]).
-pub(crate) async fn fetch_virtual_expansion(
-    db: &PgPool,
-    virtual_repo_id: Uuid,
-) -> Result<VirtualMemberExpansion, Response> {
-    #[cfg(test)]
-    VIRTUAL_EXPANSIONS.with(|n| n.set(n.get() + 1));
-    let expansion = expand_virtual_members(db, virtual_repo_id).await?;
-    if expansion.cycle_edge_skipped {
-        tracing::warn!(
-            virtual_repo_id = %virtual_repo_id,
-            "virtual repository membership graph contains a cycle; \
-             cycle-closing edges were skipped during member expansion"
-        );
-    }
-    if expansion.depth_limit_reached {
-        tracing::warn!(
-            virtual_repo_id = %virtual_repo_id,
-            max_depth = crate::services::repository_service::MAX_VIRTUAL_DEPTH,
-            "virtual repository nesting exceeds the maximum depth; deeper members were omitted"
-        );
-    }
-    Ok(expansion)
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Calls of [`fetch_virtual_expansion`] on this thread: a test on a
-    /// current-thread runtime counts how often one decision expands a
-    /// Virtual (#5537).
-    static VIRTUAL_EXPANSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// How many times [`fetch_virtual_expansion`] ran on this thread.
-#[cfg(test)]
-pub(crate) fn virtual_expansion_count() -> usize {
-    VIRTUAL_EXPANSIONS.with(|n| n.get())
-}
-
-/// The ids of the non-Remote leaves of an expansion, in resolution order:
-/// the member set the shadowing guards look for an owner in.
-pub(crate) fn non_remote_leaf_ids(members: &[ExpandedMember]) -> Vec<Uuid> {
-    members
-        .iter()
-        .filter(|m| m.repo.repo_type != RepositoryType::Remote)
-        .map(|m| m.repo.id)
-        .collect()
-}
-
-/// Dense resolution rank of every leaf in an expansion, keyed by repository
-/// id: `1` for the best-ranked leaf, increasing in resolution order, with
-/// leaves that share a priority path (equal-priority siblings under the same
-/// parent) sharing a rank. Lower means higher priority, exactly as
-/// `virtual_repo_members.priority` reads for a flat virtual — and for a flat
-/// virtual whose priorities run 1, 2, 3… the rank IS the priority. Nested
-/// leaves take ranks between their parent virtual's neighbours, so a caller
-/// comparing "does the owning local outrank this remote" (#2311) gets an
-/// answer consistent with the order the resolver actually walks.
-pub(crate) fn virtual_member_ranks(
-    members: &[ExpandedMember],
-) -> std::collections::HashMap<Uuid, i32> {
-    let mut rank_of_path: std::collections::HashMap<&[i32], i32> = std::collections::HashMap::new();
-    let mut ranks = std::collections::HashMap::with_capacity(members.len());
-    for m in members {
-        let next = rank_of_path.len() as i32 + 1;
-        let rank = *rank_of_path
-            .entry(m.priority_path.as_slice())
-            .or_insert(next);
-        ranks.insert(m.repo.id, rank);
-    }
-    ranks
-}
-
-/// Ids of a virtual repository's leaf members in the same resolution order
-/// [`fetch_virtual_members`] returns, for callers that only need the id set
-/// (package-catalog listing filters, ownership probes).
-#[allow(clippy::result_large_err)]
-pub async fn fetch_virtual_member_leaf_ids(
-    db: &PgPool,
-    virtual_repo_id: Uuid,
-) -> Result<Vec<Uuid>, Response> {
-    // UNFILTERED-ENFORCEMENT: the id form of the same raw walk; its callers
-    // narrow or use it for ownership checks.
-    Ok(fetch_virtual_members(db, virtual_repo_id)
-        .await?
-        .into_iter()
-        .map(|m| m.id)
-        .collect())
 }
 
 /// Convert a member-walk failure (the [`map_db_err`] response shape
@@ -9140,126 +8735,6 @@ pub async fn virtual_non_remote_owns_name_version(
     .await
 }
 
-/// [`virtual_non_remote_owns_name_version`] over the non-Remote leaves of an
-/// expansion the caller already holds ([`non_remote_leaf_ids`]), so one
-/// decision expands the Virtual once (#5537).
-#[allow(clippy::result_large_err)]
-pub(crate) async fn non_remote_ids_own_name_version(
-    db: &PgPool,
-    virtual_repo_id: Uuid,
-    non_remote_ids: &[Uuid],
-    package_name: &str,
-    version: Option<&str>,
-    format: &str,
-) -> Result<bool, Response> {
-    if non_remote_ids.is_empty() {
-        return Ok(false);
-    }
-
-    // Name-only fallback (original behaviour): any local version of the name
-    // suppresses the proxy. Single round trip with a LIMIT 1 short-circuit.
-    let Some(version) = version else {
-        let exists = sqlx::query(
-            "SELECT 1 FROM artifacts \
-             WHERE repository_id = ANY($1) \
-               AND is_deleted = false \
-               AND LOWER(name) = LOWER($2) \
-             LIMIT 1",
-        )
-        .bind(non_remote_ids)
-        .bind(package_name)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| shadowing_guard_db_err(virtual_repo_id, format, e))?;
-        return Ok(exists.is_some());
-    };
-
-    // Version-aware path. The requested version is parsed from the filename
-    // while `artifacts.version` is the upload-metadata version, and neither is
-    // PEP 440-canonical for legacy rows, so exact SQL equality both leaks
-    // (false negative) and 404s (false positive). Compare canonically in Rust:
-    // fetch the local versions for this name and match `1.0`==`1.0.0` etc.
-    let stored_versions: Vec<String> = sqlx::query_scalar(
-        "SELECT version FROM artifacts \
-         WHERE repository_id = ANY($1) \
-           AND is_deleted = false \
-           AND LOWER(name) = LOWER($2) \
-           AND version IS NOT NULL",
-    )
-    .bind(non_remote_ids)
-    .bind(package_name)
-    .fetch_all(db)
-    .await
-    .map_err(|e| shadowing_guard_db_err(virtual_repo_id, format, e))?;
-
-    Ok(pypi_version_owned(version, &stored_versions))
-}
-
-/// Exact-version variant of the npm shadowing guard, made priority-aware by
-/// #3955: returns `Some(min_priority)` — the smallest
-/// `virtual_repo_members.priority` among the non-Remote members owning this
-/// exact `name@version` — or `None` when no non-Remote member owns it.
-/// (`artifacts.version` holds the exact string npm published: `1.0.0` and
-/// `1.0.0-next.3` are distinct versions, compared byte-for-byte.)
-///
-/// The caller must then decide suppression PER REMOTE MEMBER, exactly as the
-/// PyPI PEP 708 isolation does (#2311, see [`pypi_virtual_isolates_name`]): a
-/// Remote member `R` is suppressed only when an owning non-Remote member
-/// OUTRANKS it (`min_priority < R.priority`). A Remote member ranked at or
-/// above every owner still surfaces — the operator explicitly placed the
-/// upstream there, and the merged packument (#2844) already advertises that
-/// winner's `dist.integrity` for the version. Suppressing it anyway made the
-/// two legs of the virtual disagree: the packument pointed npm at the
-/// upstream's SRI digest while the tarball route served the hosted member's
-/// bytes, and npm failed with EINTEGRITY (#3955).
-///
-/// The version-aware shape (rather than name-only) is #3646's: a hosted
-/// member holding one fork build of a name suppresses Remote members only
-/// for the version it actually owns, so every upstream version the merged
-/// packument advertises stays downloadable.
-///
-/// `non_remote_ids` are the Virtual's non-Remote leaves, from an expansion
-/// the caller already holds ([`non_remote_leaf_ids`]), so one decision
-/// expands the Virtual once (#5537).
-///
-/// Fails closed on DB error (matches [`virtual_non_remote_owns_name`]).
-#[allow(clippy::result_large_err)]
-pub(crate) async fn npm_virtual_owner_min_priority(
-    db: &PgPool,
-    virtual_repo_id: Uuid,
-    non_remote_ids: &[Uuid],
-    package_name: &str,
-    version: &str,
-) -> Result<Option<i32>, Response> {
-    if non_remote_ids.is_empty() {
-        return Ok(None);
-    }
-
-    // Which non-Remote members own this exact name@version, and at what
-    // member priority? Joined against `virtual_repo_members` — the same
-    // table `fetch_virtual_member_priorities` reads — so the ownership and
-    // the priority the caller compares it against cannot drift apart.
-    let owning: Vec<(Uuid, i32)> = sqlx::query_as(
-        "SELECT DISTINCT a.repository_id, vrm.priority \
-         FROM artifacts a \
-         INNER JOIN virtual_repo_members vrm \
-                 ON vrm.member_repo_id = a.repository_id \
-                AND vrm.virtual_repo_id = $4 \
-         WHERE a.repository_id = ANY($1) \
-           AND a.is_deleted = false \
-           AND LOWER(a.name) = LOWER($2) \
-           AND a.version = $3",
-    )
-    .bind(non_remote_ids)
-    .bind(package_name)
-    .bind(version)
-    .bind(virtual_repo_id)
-    .fetch_all(db)
-    .await
-    .map_err(|e| shadowing_guard_db_err(virtual_repo_id, "npm", e))?;
-    Ok(owning.iter().map(|(_, priority)| *priority).min())
-}
-
 /// Exact-version variant of [`virtual_non_remote_owns_name`] for formats whose
 /// version is an opaque string compared byte-for-byte (npm semver: `1.0.0`
 /// and `1.0.0-next.3` are distinct versions, and `artifacts.version` holds the
@@ -9294,80 +8769,6 @@ pub async fn virtual_non_remote_owns_name_exact_version(
         format,
     )
     .await
-}
-
-/// [`virtual_non_remote_owns_name_exact_version`] over the non-Remote leaves
-/// of an expansion the caller already holds ([`non_remote_leaf_ids`], #5537).
-#[allow(clippy::result_large_err)]
-pub(crate) async fn non_remote_ids_own_name_exact_version(
-    db: &PgPool,
-    virtual_repo_id: Uuid,
-    non_remote_ids: &[Uuid],
-    package_name: &str,
-    version: &str,
-    format: &str,
-) -> Result<bool, Response> {
-    if non_remote_ids.is_empty() {
-        return Ok(false);
-    }
-
-    let exists = sqlx::query(
-        "SELECT 1 FROM artifacts \
-         WHERE repository_id = ANY($1) \
-           AND is_deleted = false \
-           AND LOWER(name) = LOWER($2) \
-           AND version = $3 \
-         LIMIT 1",
-    )
-    .bind(non_remote_ids)
-    .bind(package_name)
-    .bind(version)
-    .fetch_optional(db)
-    .await
-    .map_err(|e| shadowing_guard_db_err(virtual_repo_id, format, e))?;
-    Ok(exists.is_some())
-}
-
-/// Decide whether `requested` matches any of the locally-owned `stored`
-/// versions for the shadowing guard.
-///
-/// Fail-safe: when `requested` cannot be confidently canonicalized (e.g. a
-/// PEP 427 filename-escaped local segment that drops the `+`, yielding
-/// `1.2.3_gitsha`), we cannot prove it differs from the locally-owned versions,
-/// so we treat the name as owned (suppress the proxy) rather than allowing
-/// fan-out. Allowing fan-out for a locally-owned name+version is the
-/// dependency-confusion hole. When both sides canonicalize we compare by PEP 440
-/// equality; an unparseable stored row falls back to exact case-insensitive
-/// match.
-fn pypi_version_owned(requested: &str, stored_versions: &[String]) -> bool {
-    let Some(requested_canon) = PypiHandler::canonical_version(requested) else {
-        return true;
-    };
-
-    stored_versions
-        .iter()
-        .any(|stored| match PypiHandler::canonical_version(stored) {
-            Some(s) => requested_canon == s,
-            None => stored.eq_ignore_ascii_case(requested),
-        })
-}
-
-fn shadowing_guard_db_err(virtual_repo_id: Uuid, format: &str, e: sqlx::Error) -> Response {
-    let text = e.to_string();
-    // Pool saturation is transient capacity, not a guard failure: shed to 503 +
-    // Retry-After so clients back off, instead of failing closed to 500 (#1437).
-    // Real query failures still fail closed to a non-leaking 500 below.
-    if crate::error::is_pool_timeout(&text) {
-        return map_db_err(text);
-    }
-    tracing::error!(
-        event = "shadowing_guard_db_error",
-        virtual_repo_id = %virtual_repo_id,
-        format = format,
-        error = %text,
-        "shadowing-guard DB query failed; failing closed to 500",
-    );
-    (StatusCode::INTERNAL_SERVER_ERROR, "Database error").into_response()
 }
 
 /// PEP 708 dependency-confusion decision for a PyPI virtual repository (#1600,
@@ -14218,51 +13619,6 @@ pub(crate) enum ProxyScanServeOutcome {
     Deny(Response),
 }
 
-/// The shared digest-verdict gate for a buffered proxy download: lookup →
-/// [`crate::services::proxy_scan_service::decide_serve`] → scan-inline /
-/// async-scan per the repo action, persisting verdicts via
-/// [`proxy_scan_and_record`]. Every format serve path calls this after its
-/// buffered capped fetch, so the #2954 fail-closed contract and the #2976
-/// freshness gate are exercised through ONE implementation.
-///
-/// `synthetic` is the format-specific scan identity for these bytes; it is
-/// also what the async fail-open scan runs over.
-/// Does a stored BLOCKING (`vulnerable`) verdict row still block under the
-/// repo's severity gate (#3243 stage 3 / #3246)?
-///
-/// Pure so the fail-closed edges are unit-testable without a DB:
-/// * a verdict whose stored `max_severity` is KNOWN and strictly below an
-///   opted-in threshold is released (the manifest serves);
-/// * an absent or unparseable stored `max_severity` (legacy rows) blocks even
-///   under a configured threshold — never fail-open on an ungraded verdict;
-/// * a missing row blocks (the caller only asks on `BlockCached`, where a row
-///   is present; `None` is the defensive arm and takes the strict answer);
-/// * `ProxySeverityGate::BlockOnAny` (every repo that has not opted in via
-///   `block_on_policy_violation`) blocks unconditionally — the historical
-///   posture, byte-for-byte.
-///
-/// `false` is not always "serve": a partly read archive with only minor
-/// findings is inconclusive
-/// ([`SeverityDecision`](crate::services::proxy_scan_service::SeverityDecision)).
-pub(crate) fn stored_verdict_blocks_under_gate(
-    row: Option<&crate::services::proxy_scan_service::ProxyScanRow>,
-    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
-) -> bool {
-    stored_verdict_decision(row, severity_gate)
-        == crate::services::proxy_scan_service::SeverityDecision::Blocks
-}
-
-/// [`stored_verdict_blocks_under_gate`] with all three answers.
-pub(crate) fn stored_verdict_decision(
-    row: Option<&crate::services::proxy_scan_service::ProxyScanRow>,
-    severity_gate: crate::services::proxy_scan_service::ProxySeverityGate,
-) -> crate::services::proxy_scan_service::SeverityDecision {
-    match row {
-        None => crate::services::proxy_scan_service::SeverityDecision::Blocks,
-        Some(r) => severity_gate.decide_stored(r.max_severity.as_deref()),
-    }
-}
-
 /// Audit and count a pull refused on a stored `vulnerable` verdict by a serve
 /// path outside [`gate_proxy_scan_serve`] (#4987): a conda `.sigs` sidecar
 /// following its package, NuGet's digest-pinned row repair, an OCI blob
@@ -14909,6 +14265,15 @@ async fn enqueue_proxy_file_scan(
     }
 }
 
+/// The shared digest-verdict gate for a buffered proxy download: lookup →
+/// [`crate::services::proxy_scan_service::decide_serve`] → scan-inline /
+/// async-scan per the repo action, persisting verdicts via
+/// [`proxy_scan_and_record`]. Every format serve path calls this after its
+/// buffered capped fetch, so the #2954 fail-closed contract and the #2976
+/// freshness gate are exercised through ONE implementation.
+///
+/// `synthetic` is the format-specific scan identity for these bytes; it is
+/// also what the async fail-open scan runs over.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn gate_proxy_scan_serve(
     state: &crate::api::SharedState,
@@ -15998,38 +15363,6 @@ async fn read_chain_scan_configs(
         .collect())
 }
 
-/// `scan_configs` rows for `ids`, keyed by repository id, in ONE read: the
-/// only query the proxy scan policy runs, for a direct pull (one id) and a
-/// Virtual walk alike. An unreadable config is the retryable 503 of
-/// [`scan_config_unreadable`]: whether any side is fail-closed is exactly
-/// what cannot be read, so the caller must not serve unscanned.
-/// `context_id` (the pulled repository) only labels the log line.
-async fn read_scan_config_rows(
-    db: &PgPool,
-    context_id: Uuid,
-    ids: &[Uuid],
-) -> Result<Vec<(Uuid, ScanConfigRow)>, Response> {
-    let rows: Vec<(Uuid, bool, String, bool, String)> = sqlx::query_as(
-        r#"SELECT repository_id, scan_on_proxy, proxy_scan_action,
-                  block_on_policy_violation, severity_threshold
-           FROM scan_configs WHERE repository_id = ANY($1)"#,
-    )
-    .bind(ids)
-    .fetch_all(db)
-    .await
-    .map_err(|e| {
-        tracing::warn!(
-            repo_id = %context_id, error = %e,
-            "could not read the scan-on-proxy config; failing the pull closed (#4365)"
-        );
-        scan_config_unreadable()
-    })?;
-    Ok(rows
-        .into_iter()
-        .map(|(id, enabled, action, block, threshold)| (id, (enabled, action, block, threshold)))
-        .collect())
-}
-
 /// The policy a member is served under, from the `scan_configs` of every
 /// side of its chain (`None` for a side without a row): the requested
 /// virtual, any nested virtual on the way, and the member itself. Folds
@@ -16112,13 +15445,6 @@ where
     )
     .await
 }
-
-/// The scan-on-proxy policy a scanning Virtual member is served under: the
-/// stricter-of-two action and the combined severity gate (#4100).
-pub(crate) type MemberScanPolicy = (
-    crate::services::proxy_scan_service::ProxyScanAction,
-    crate::services::proxy_scan_service::ProxySeverityGate,
-);
 
 /// The DB-free core of [`walk_virtual_members_with_scan`]: the priority walk
 /// over members already paired with their resolved policy (`None` = this

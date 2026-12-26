@@ -11,10 +11,10 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::middleware::download_telemetry::DownloadContext;
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata, ArtifactVersion};
 use crate::models::repository::{Repository, RepositoryFormat};
+use crate::services::download_context::DownloadContext;
 use crate::services::opensearch_service::{ArtifactDocument, OpenSearchService};
 use crate::services::quality_check_service::QualityCheckService;
 use crate::services::repository_service::RepositoryService;
@@ -3720,7 +3720,7 @@ impl ArtifactService {
             }
         }
         for (package, versions) in by_package {
-            if let Err(e) = crate::api::handlers::npm::drop_dist_tags_for_deleted_versions(
+            if let Err(e) = crate::services::npm_dist_tags::drop_dist_tags_for_deleted_versions(
                 db,
                 repository_id,
                 package,

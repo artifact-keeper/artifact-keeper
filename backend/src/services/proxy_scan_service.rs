@@ -2032,6 +2032,42 @@ impl ProxyScanService {
     }
 }
 
+/// Does a stored BLOCKING (`vulnerable`) verdict row still block under the
+/// repo's severity gate (#3243 stage 3 / #3246)?
+///
+/// Pure so the fail-closed edges are unit-testable without a DB:
+/// * a verdict whose stored `max_severity` is KNOWN and strictly below an
+///   opted-in threshold is released (the manifest serves);
+/// * an absent or unparseable stored `max_severity` (legacy rows) blocks even
+///   under a configured threshold — never fail-open on an ungraded verdict;
+/// * a missing row blocks (the caller only asks on `BlockCached`, where a row
+///   is present; `None` is the defensive arm and takes the strict answer);
+/// * `ProxySeverityGate::BlockOnAny` (every repo that has not opted in via
+///   `block_on_policy_violation`) blocks unconditionally — the historical
+///   posture, byte-for-byte.
+///
+/// `false` is not always "serve": a partly read archive with only minor
+/// findings is inconclusive
+/// ([`SeverityDecision`]).
+pub(crate) fn stored_verdict_blocks_under_gate(
+    row: Option<&ProxyScanRow>,
+    severity_gate: ProxySeverityGate,
+) -> bool {
+    stored_verdict_decision(row, severity_gate)
+        == SeverityDecision::Blocks
+}
+
+/// [`stored_verdict_blocks_under_gate`] with all three answers.
+pub(crate) fn stored_verdict_decision(
+    row: Option<&ProxyScanRow>,
+    severity_gate: ProxySeverityGate,
+) -> SeverityDecision {
+    match row {
+        None => SeverityDecision::Blocks,
+        Some(r) => severity_gate.decide_stored(r.max_severity.as_deref()),
+    }
+}
+
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
 mod tests {

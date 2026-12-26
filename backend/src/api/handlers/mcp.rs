@@ -258,6 +258,19 @@ pub fn problem(status: u16, code: &str, detail: &str, extra: serde_json::Value) 
     refusal_bytes(status, serde_json::to_vec(&body).unwrap_or_default())
 }
 
+/// The refusal a registry lint answers a write with.
+pub(crate) fn lint_refusal(refusal: mcp_lint::LintRefusal) -> Response {
+    if let mcp_lint::LintRefusal::Internal(cause) = &refusal {
+        tracing::error!(error = %cause, "MCP lint failed");
+    }
+    problem(
+        refusal.status(),
+        refusal.code(),
+        &refusal.detail(),
+        refusal.extra(),
+    )
+}
+
 /// The `Retry-After` (seconds) a `503` of this surface carries when the
 /// refusal set none of its own (`mcp_gate_unavailable`, #5637), so a client
 /// backs off instead of retrying at once.
@@ -2537,7 +2550,7 @@ async fn publish_server(
     let resolving = !resolution.pending.is_empty();
     let lint = mcp_lint::McpLintScanner::check_publish(&state, repo.id, &server, &pins)
         .await
-        .map_err(IntoResponse::into_response)?;
+        .map_err(lint_refusal)?;
 
     let bytes = fmt::canonical_bytes(&server);
     let sha256 = fmt::sha256_hex(&bytes);
@@ -2854,8 +2867,8 @@ async fn update_status_impl(
     repo.reject_if_promotion_only(false).map_err(reproblem)?;
     super::mcp_edges::require_namespace_write(state, &ext, repo.id, name, "write", headers).await?;
     let (next, message) = parse_status_update(body).map_err(mcp_error)?;
-    let status_lint = mcp_lint::McpLintScanner::check_status_message(message.as_deref())
-        .map_err(IntoResponse::into_response)?;
+    let status_lint =
+        mcp_lint::McpLintScanner::check_status_message(message.as_deref()).map_err(lint_refusal)?;
     // One transaction under the per-server lock: every version changes or
     // none does, and `isLatest` is recomputed from the state just written.
     let mut tx = state.db.begin().await.map_err(internal)?;

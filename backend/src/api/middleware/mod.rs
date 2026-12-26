@@ -5,7 +5,7 @@ pub mod client_ip;
 pub mod db_admission;
 pub mod db_read_retry;
 pub mod demo;
-pub mod download_telemetry;
+pub use crate::services::download_context as download_telemetry;
 pub mod guest_access;
 pub mod metrics;
 pub mod nul_path;

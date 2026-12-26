@@ -80,7 +80,7 @@ impl AlpineHandler {
     /// Extract PKGINFO from an APK package, signed or not (#5170): the gzip
     /// members are read by the same reader the proxy scan gate uses.
     pub fn extract_pkginfo(content: &[u8]) -> Result<PkgInfo> {
-        let text = crate::api::handlers::proxy_scan_archive::read_apk_pkginfo_for_metadata(content)
+        let text = crate::services::os_package_metadata::read_apk_pkginfo_for_metadata(content)
             .map_err(|e| AppError::Validation(format!("Invalid APK package: {e}")))?;
         Self::parse_pkginfo(&text)
     }
