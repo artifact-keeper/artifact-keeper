@@ -20,9 +20,7 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::models::quality::{QualityGateEvaluation, QualityGateViolation};
-use crate::models::repository::{
-    Repository, RepositoryFormat, RepositoryType, RepositoryVisibility,
-};
+use crate::models::repository::{Repository, RepositoryType, RepositoryVisibility};
 use crate::models::sbom::PolicyAction;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
