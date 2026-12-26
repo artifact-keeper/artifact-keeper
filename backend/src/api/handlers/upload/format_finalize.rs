@@ -117,7 +117,7 @@ pub(crate) enum StagedNativeFinalize {
     Incus(serde_json::Value),
     /// A parsed and validated Debian package (control metadata, maintainer
     /// scripts), which `Packages` renders.
-    Debian(Box<crate::api::handlers::debian::StagedDebianPackage>),
+    Debian(Box<crate::services::debian_package::StagedDebianPackage>),
     /// A Maven file's `artifact_metadata` document and catalog entry, which
     /// `maven-metadata.xml` and the grouped listings read.
     Maven(Box<StagedMaven>),
@@ -309,7 +309,7 @@ pub(crate) fn metadata_document(
                 None => {
                     let filename = basename(context.artifact_path);
                     let (name, version, release, arch) =
-                        crate::api::handlers::rpm::parse_rpm_filename(filename)
+                        crate::services::rpm_metadata::parse_rpm_filename(filename)
                             .ok_or_else(|| "not an RPM package file name".to_string())?;
                     crate::api::handlers::rpm::build_rpm_metadata(
                         &name, &version, &release, &arch, filename,
@@ -404,7 +404,7 @@ pub(crate) fn native_target(
                 .map(|c| target(c, FinalizeInput::LocalFile))
         }
         RepositoryFormat::Debian => {
-            crate::api::handlers::debian::package_coordinates_from_path(artifact_path)
+            crate::services::debian_package::package_coordinates_from_path(artifact_path)
                 .map(|c| target(c, FinalizeInput::LocalFile))
         }
         RepositoryFormat::Maven | RepositoryFormat::Gradle => {
@@ -474,7 +474,7 @@ pub(crate) fn native_target(
         RepositoryFormat::Rpm => {
             let filename = basename(artifact_path);
             let (name, version, release, _arch) =
-                crate::api::handlers::rpm::parse_rpm_filename(filename)?;
+                crate::services::rpm_metadata::parse_rpm_filename(filename)?;
             Some(target(
                 (
                     name,
@@ -646,7 +646,7 @@ pub(crate) async fn stage(
             // `native_target` accepted the path through the same
             // `staged_package_target` check, so `Ok(None)` (not a pool
             // package) is unreachable.
-            crate::api::handlers::debian::finalize_from_staged(artifact_path, file)
+            crate::services::debian_package::finalize_from_staged(artifact_path, file)
                 .await?
                 .map(|staged| StagedNativeFinalize::Debian(Box::new(staged)))
                 .ok_or_else(|| "not a Debian pool package".to_string())
@@ -1041,7 +1041,7 @@ pub(crate) async fn record(
         }
         StagedNativeFinalize::Debian(package) => {
             let (upload, deb_head) = package.parts();
-            crate::api::handlers::debian::record_debian_package_extras(
+            crate::services::debian_package::record_debian_package_extras(
                 &state.db,
                 context.repository_id,
                 artifact_id,

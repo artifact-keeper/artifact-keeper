@@ -2181,6 +2181,27 @@ fn check_embedded_code(lang: NestedLang, body: &str, out: &mut Vec<Hit>) {
     }
 }
 
+/// True when `prog` is a POSIX-style shell, i.e. an interpreter the shell
+/// rule set in [`crate::services::conda_scripts`] actually describes.
+///
+/// RPM's `%post -p /usr/bin/python3` and Debian's `#!/usr/bin/perl` are both
+/// legal, and shell rules run over Python or Perl are wrong in both
+/// directions — they miss `os.system(...)` and fire on `print("| sh")`. A
+/// script under any other interpreter is therefore reported as un-analysed
+/// rather than scanned. The check keys on the basename of the first token so
+/// `/bin/sh -e` and `/usr/bin/env bash` both count.
+pub(crate) fn is_shell_interpreter(prog: &str) -> bool {
+    let mut tokens = prog.split_whitespace();
+    let mut program = tokens.next().unwrap_or("");
+    if program.rsplit('/').next() == Some("env") {
+        program = tokens.next().unwrap_or("");
+    }
+    matches!(
+        program.rsplit('/').next().unwrap_or(""),
+        "sh" | "bash" | "dash" | "ash" | "ksh" | "mksh" | "zsh"
+    )
+}
+
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
 mod tests {

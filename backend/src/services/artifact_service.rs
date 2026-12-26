@@ -2192,7 +2192,7 @@ impl ArtifactService {
             if format == "rpm" {
                 // #6383: an RPM document too large for the column keeps the
                 // "unparseable" marker instead of failing the upload (#3801).
-                crate::api::handlers::rpm::write_rpm_metadata_in_tx(
+                crate::services::rpm_metadata::write_rpm_metadata_in_tx(
                     &mut tx,
                     artifact.id,
                     &metadata,

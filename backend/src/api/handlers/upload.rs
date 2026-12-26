@@ -9,6 +9,10 @@
 //!
 //! All I/O is streamed directly to disk; chunks are never buffered in memory.
 
+#[cfg(test)]
+use crate::services::rpm_metadata::read_file_prefix;
+pub(crate) use crate::services::rpm_metadata::read_rpm_header_prefix;
+
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -1735,7 +1739,7 @@ async fn complete_session_commit(
             // The RPM document keeps the native route's size-limit fallback,
             // behind a savepoint so a retry does not abort the artifact
             // transaction.
-            crate::api::handlers::rpm::record_rpm_metadata_in_tx(
+            crate::services::rpm_metadata::record_rpm_metadata_in_tx(
                 &mut tx,
                 artifact_id,
                 session.repository_id,
@@ -2355,32 +2359,6 @@ const NOT_HOSTED_SESSION_ERROR: &str =
 /// peer replicating into it (#5455).
 const MCP_SESSION_ERROR: &str = super::repositories::MCP_GENERIC_WRITE_REFUSED;
 
-/// Extract a simple artifact name from its path (last path component without extension).
-/// Read the leading bytes of an uploaded `.rpm` that hold its lead,
-/// signature header and main header (#2588): a 64 KiB read grown to the
-/// size the headers declare, never past what a within-limits package can
-/// need ([`crate::formats::rpm::RPM_HEADER_READ_MAX`]). Reading the whole
-/// header lets every over-limit case be answered with 400 at upload (#3801)
-/// rather than being discovered later by the repodata heal.
-pub(crate) async fn read_rpm_header_prefix(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let mut prefix = read_file_prefix(path, 64 * 1024).await?;
-    for _ in 0..3 {
-        match crate::formats::rpm::RpmHandler::header_bytes_needed(&prefix) {
-            Some(needed)
-                if needed > prefix.len() && needed <= crate::formats::rpm::RPM_HEADER_READ_MAX =>
-            {
-                let grown = read_file_prefix(path, needed as u64).await?;
-                if grown.len() <= prefix.len() {
-                    break; // the file ends inside the header
-                }
-                prefix = grown;
-            }
-            _ => break,
-        }
-    }
-    Ok(prefix)
-}
-
 /// Whether the chunked commit extracts safetensors header metadata (#2382):
 /// an eligible `.safetensors` path in an Mlmodel repository, unless the
 /// session is a trusted replication carrying the source row's metadata.
@@ -2405,15 +2383,7 @@ pub(crate) fn rpm_header_metadata_eligible(
         && artifact_path.ends_with(".rpm")
 }
 
-/// Read at most `limit` bytes from the start of `path`.
-async fn read_file_prefix(path: &std::path::Path, limit: u64) -> std::io::Result<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(path).await?;
-    let mut buf = Vec::new();
-    file.take(limit).read_to_end(&mut buf).await?;
-    Ok(buf)
-}
-
+/// Extract a simple artifact name from its path (last path component without extension).
 fn artifact_name_from_path(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }

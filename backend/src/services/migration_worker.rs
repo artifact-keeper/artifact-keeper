@@ -1681,14 +1681,14 @@ impl MigrationWorker {
             return None;
         }
         let filename = artifact_path.rsplit('/').next().unwrap_or(artifact_path);
-        let prefix = crate::api::handlers::upload::read_rpm_header_prefix(temp_path)
+        let prefix = crate::services::rpm_metadata::read_rpm_header_prefix(temp_path)
             .await
             .ok()?;
         // Parsing an untrusted header (up to `RPM_HEADER_READ_MAX`) is CPU
         // work; keep it off the async runtime, as the upload paths do.
         let filename = filename.to_string();
         match tokio::task::spawn_blocking(move || {
-            crate::api::handlers::rpm::build_rpm_artifact_metadata(&filename, &prefix)
+            crate::services::rpm_metadata::build_rpm_artifact_metadata(&filename, &prefix)
         })
         .await
         {
@@ -1760,12 +1760,12 @@ impl MigrationWorker {
         artifact_path: &str,
         temp_path: &std::path::Path,
         debian_component: Option<&str>,
-    ) -> Option<crate::api::handlers::debian::StagedDebianPackage> {
+    ) -> Option<crate::services::debian_package::StagedDebianPackage> {
         if !package_type.eq_ignore_ascii_case("debian") {
             return None;
         }
         let stored_path = debian_destination_path(artifact_path, debian_component);
-        match crate::api::handlers::debian::finalize_from_staged(&stored_path, temp_path).await {
+        match crate::services::debian_package::finalize_from_staged(&stored_path, temp_path).await {
             Ok(package) => package,
             Err(reason) => {
                 tracing::warn!(
@@ -3189,7 +3189,7 @@ r#"
                 // repository so the repodata cache re-renders). Best-effort:
                 // without it the package is still listed, from its filename.
                 if let (Some(id), Some(meta)) = (artifact_id, &rpm_metadata) {
-                    if let Err(e) = crate::api::handlers::rpm::record_rpm_metadata(
+                    if let Err(e) = crate::services::rpm_metadata::record_rpm_metadata(
                         &self.db,
                         id,
                         repository_id,
@@ -3243,7 +3243,7 @@ r#"
                 // repository bump instead of the filename-derived entry below.
                 if let (Some(id), Some(package)) = (artifact_id, &debian_package) {
                     let (upload, deb_head) = package.parts();
-                    crate::api::handlers::debian::record_debian_package_extras(
+                    crate::services::debian_package::record_debian_package_extras(
                         &self.db,
                         repository_id,
                         id,
@@ -4304,7 +4304,7 @@ pub(crate) fn debian_destination_path(artifact_path: &str, component: Option<&st
     let rest = rest.strip_prefix("pool/").unwrap_or(rest);
     let component = match component {
         Some(component) => component,
-        None if crate::api::handlers::debian::staged_package_target(artifact_path).is_some()
+        None if crate::services::debian_package::staged_package_target(artifact_path).is_some()
             && !is_pool_prefix_layout(rest) =>
         {
             return artifact_path.to_string();
@@ -14654,7 +14654,7 @@ mod tests {
         let meta = meta.expect("the migrated .rpm must have a header-metadata row");
         assert_eq!(meta["name"], "ak-meta-test", "{meta}");
         assert!(
-            meta.get(crate::api::handlers::rpm::RPM_REPODATA_KEY)
+            meta.get(crate::services::rpm_metadata::RPM_REPODATA_KEY)
                 .is_some(),
             "the repodata block is recorded: {meta}"
         );

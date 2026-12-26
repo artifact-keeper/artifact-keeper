@@ -5,9 +5,6 @@
    "api": 1
   },
   "services/artifact_service.rs": {
-   "api": 3
-  },
-  "services/debian_backfill_service.rs": {
    "api": 2
   },
   "services/lifecycle_service.rs": {
@@ -26,7 +23,7 @@
    "api": 4
   },
   "services/migration_worker.rs": {
-   "api": 10
+   "api": 3
   },
   "services/oci_manifest_refs_backfill.rs": {
    "api": 1
