@@ -1676,12 +1676,15 @@ async fn complete_session_commit(
             && rpm_header_metadata_eligible(&repo.format, &session.artifact_path)
         {
             if let Some(obj) = metadata.as_object_mut() {
-                obj.remove(super::rpm::RPM_REPODATA_KEY);
+                obj.remove(crate::services::rpm_metadata::RPM_REPODATA_KEY);
                 if let Some(block) = rpm_upload_metadata
                     .as_ref()
-                    .and_then(|m| m.get(super::rpm::RPM_REPODATA_KEY))
+                    .and_then(|m| m.get(crate::services::rpm_metadata::RPM_REPODATA_KEY))
                 {
-                    obj.insert(super::rpm::RPM_REPODATA_KEY.to_string(), block.clone());
+                    obj.insert(
+                        crate::services::rpm_metadata::RPM_REPODATA_KEY.to_string(),
+                        block.clone(),
+                    );
                 }
             }
         }

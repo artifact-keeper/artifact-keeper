@@ -1,7 +1,7 @@
 use super::*;
 use crate::api::handlers::proxy_scan_archive::test_support::minimal_rpm;
-use crate::api::handlers::rpm::RpmArtifact;
 use crate::api::handlers::test_db_helpers as tdh;
+use crate::services::rpm_repodata_render::RpmArtifact;
 use axum::http::StatusCode;
 use axum::Router;
 
@@ -15,7 +15,7 @@ const DOCS: [&str; 5] = [
 
 fn admin_app(f: &tdh::Fixture) -> Router {
     tdh::router_with_auth_ext(
-        Router::new().nest("/rpm", rpm::router()),
+        Router::new().nest("/rpm", crate::api::handlers::rpm::router()),
         f.state.clone(),
         tdh::admin_auth(f.user_id, &f.username),
     )
@@ -38,7 +38,7 @@ async fn upload(f: &tdh::Fixture, path: &str, name: &str, version: &str) {
 
 async fn get(f: &tdh::Fixture, path: &str) -> (StatusCode, Bytes) {
     tdh::send(
-        f.router_anon(Router::new().nest("/rpm", rpm::router())),
+        f.router_anon(Router::new().nest("/rpm", crate::api::handlers::rpm::router())),
         tdh::get(format!("/rpm/{}/{path}", f.repo_key)),
     )
     .await

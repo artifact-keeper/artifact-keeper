@@ -64,11 +64,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::api::handlers::rpm;
 use crate::error::{AppError, Result};
 use crate::services::app_state::SharedState;
 use crate::services::cluster_lock::{lease_object_id, ClusterLease, ClusterLock, PgAdvisoryLock};
 use crate::services::rpm_repodata_cache::{revision_prefix, StoredRepodata};
+use crate::services::rpm_repodata_render as rpm;
 use crate::storage::StorageLocation;
 
 /// Advisory-lock class (`classid`) for building one RPM repodata root.

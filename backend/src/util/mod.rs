@@ -8,6 +8,7 @@ pub mod db_connection;
 pub mod etag;
 pub mod glob;
 pub mod http_metrics;
+pub mod metadata_epoch;
 pub mod oci_digest;
 pub mod request_context;
 pub mod strict_tar;

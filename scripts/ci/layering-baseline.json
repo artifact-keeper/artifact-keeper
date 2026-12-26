@@ -24,12 +24,6 @@
   },
   "services/oci_referenced_content.rs": {
    "api": 1
-  },
-  "services/rpm_publish_service.rs": {
-   "api": 1
-  },
-  "services/rpm_repodata_builder.rs": {
-   "api": 1
   }
  },
  "pending": {

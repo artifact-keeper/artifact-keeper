@@ -156,6 +156,7 @@ pub mod rpm_metadata;
 pub mod rpm_publish_service;
 pub mod rpm_repodata_builder;
 pub mod rpm_repodata_cache;
+pub mod rpm_repodata_render;
 pub mod rpm_version_retention;
 pub mod saml_service;
 pub mod sbom_service;
