@@ -3932,7 +3932,7 @@ mod raw_error_body_class_tests {
         let mut unmatched: Vec<String> = Vec::new();
         let sources: Vec<(String, String)> = rust_sources()
             .into_iter()
-            .filter(|(path, _)| path.to_string_lossy().contains("api/handlers"))
+            .filter(|(path, _)| holds_handler_code(path))
             .map(|(path, src)| {
                 (
                     path.file_name()
