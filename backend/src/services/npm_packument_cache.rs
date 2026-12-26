@@ -72,6 +72,12 @@ pub const NPM_PACKUMENT_FRESH_TTL_DEFAULT_SECS: u64 =
 /// when the background refresh keeps failing.
 pub const NPM_PACKUMENT_STALE_MAX_DEFAULT_SECS: u64 = 86_400;
 
+/// Fresh window of an entry computed from a body served under the
+/// `stale-if-error` grace (#7399), when the configured one is longer. A
+/// cache-only Remote serves every expired body that way, so the window also
+/// bounds its refreshes to one per entry per window.
+pub const STALE_BUILT_FRESH_TTL: Duration = Duration::from_secs(30);
+
 /// Soft cap on in-process cache entries, mirroring
 /// [`crate::api::SIGNED_RELEASE_CACHE_MAX_ENTRIES`]. A large install
 /// re-resolve touches ~1k packuments; four variants each (full/corgi x
@@ -81,7 +87,7 @@ pub const NPM_PACKUMENT_CACHE_MAX_ENTRIES: usize = 8_192;
 /// Versioned namespace for encoded entries and their invalidation indexes.
 /// Keep this in sync with [`REDIS_ENTRY_VERSION`] so mixed-version replicas
 /// never reject and overwrite each other's values during rolling deploys.
-const REDIS_ENTRY_NAMESPACE: &str = "ak:npm-packument:v3:";
+const REDIS_ENTRY_NAMESPACE: &str = "ak:npm-packument:v4:";
 
 /// Stable namespace for cross-replica coordination keys.
 const REDIS_COORDINATION_NAMESPACE: &str = "ak:npm-packument:";
@@ -155,6 +161,11 @@ pub struct CachedPackument {
     pub content_type: String,
     pub content_encoding: Option<String>,
     pub etag: String,
+    /// When the packument was computed from a body served under the
+    /// `stale-if-error` grace (#4581), the instant that body stopped being
+    /// fresh. Every hit on the entry carries `Warning: 110` and
+    /// `X-AK-Stale-Since` until a fresh compute replaces it (#7399).
+    pub stale_since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A successful cache read: the entry plus its age, so freshness is always
@@ -592,7 +603,11 @@ impl PackumentCacheBackend for InProcessPackumentCache {
 /// A repository key may itself look like a UUID, so a key-scoped v2 entry
 /// left in Redis by an earlier release must never be readable as an id-scoped
 /// one: in the new namespace it is simply absent, and it expires by its TTL.
-const REDIS_ENTRY_VERSION: u8 = 3;
+///
+/// v4 carries [`CachedPackument::stale_since`] (#7399). A v3 value cannot say
+/// whether it was computed from a stale body, so it is a miss that recomputes
+/// rather than an entry served without its markers.
+const REDIS_ENTRY_VERSION: u8 = 4;
 
 /// Milliseconds since the Unix epoch. Redis entries store their write time so
 /// freshness is computed client-side; wall-clock time (not `Instant`) because
@@ -606,7 +621,8 @@ fn now_unix_ms() -> u64 {
 
 /// Serialize an entry for Redis:
 /// `version(1) | stored_at_ms(8 BE) | ct_len(2 BE) | content_type |
-///  enc_len(1) | content_encoding | etag_len(1) | etag | body`.
+///  enc_len(1) | content_encoding | etag_len(1) | etag |
+///  stale_flag(1) | [stale_since_ms(8 BE)] | body`.
 ///
 /// `etag` precedes the body for the same reason the other headers do: every
 /// field but the body is length-prefixed, so the body is whatever remains.
@@ -627,6 +643,13 @@ fn encode_redis_entry(entry: &CachedPackument, stored_at_ms: u64) -> Vec<u8> {
     out.extend_from_slice(&enc[..enc.len().min(u8::MAX as usize)]);
     out.push(etag.len().min(u8::MAX as usize) as u8);
     out.extend_from_slice(&etag[..etag.len().min(u8::MAX as usize)]);
+    match entry.stale_since {
+        Some(since) => {
+            out.push(1);
+            out.extend_from_slice(&since.timestamp_millis().to_be_bytes());
+        }
+        None => out.push(0),
+    }
     out.extend_from_slice(&entry.bytes);
     out
 }
@@ -657,13 +680,23 @@ fn decode_redis_entry(raw: &[u8]) -> Option<(CachedPackument, u64)> {
     if etag.is_empty() {
         return None;
     }
-    let body = raw.get(etag_end..)?;
+    let (stale_since, body_start) = match *raw.get(etag_end)? {
+        0 => (None, etag_end + 1),
+        1 => {
+            let end = etag_end.checked_add(9)?;
+            let ms = i64::from_be_bytes(raw.get(etag_end + 1..end)?.try_into().ok()?);
+            (Some(chrono::DateTime::from_timestamp_millis(ms)?), end)
+        }
+        _ => return None,
+    };
+    let body = raw.get(body_start..)?;
     Some((
         CachedPackument {
             bytes: Bytes::copy_from_slice(body),
             content_type,
             content_encoding,
             etag,
+            stale_since,
         },
         stored_at_ms,
     ))
@@ -1192,10 +1225,18 @@ impl NpmPackumentCache {
         Some(Arc::new(Self::new(backend, fresh_ttl)))
     }
 
-    /// Look up an entry and classify its freshness.
+    /// Look up an entry and classify its freshness. An entry computed from a
+    /// body served under the `stale-if-error` grace is fresh for at most
+    /// [`STALE_BUILT_FRESH_TTL`], so its marker clears soon after the upstream
+    /// answers again without a refresh on every hit.
     pub async fn lookup(&self, key: &str) -> Option<(CachedPackument, Freshness)> {
         let hit = self.backend.get(key).await?;
-        Some((hit.entry, classify_freshness(hit.age, self.fresh_ttl)))
+        let fresh_ttl = if hit.entry.stale_since.is_some() {
+            self.fresh_ttl.min(STALE_BUILT_FRESH_TTL)
+        } else {
+            self.fresh_ttl
+        };
+        Some((hit.entry, classify_freshness(hit.age, fresh_ttl)))
     }
 
     /// Store a computed entry without an invalidation-race guard. Only for
@@ -1467,6 +1508,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: "\"test-etag\"".to_string(),
+            stale_since: None,
         }
     }
 
@@ -1476,6 +1518,7 @@ mod tests {
             content_type: "application/vnd.npm.install-v1+json".to_string(),
             content_encoding: Some("gzip".to_string()),
             etag: "\"test-etag-gz\"".to_string(),
+            stale_since: None,
         }
     }
 
@@ -1827,6 +1870,18 @@ mod tests {
     }
 
     #[test]
+    fn redis_entry_round_trips_stale_since_7399() {
+        let since = chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
+        let e = CachedPackument {
+            stale_since: Some(since),
+            ..entry(b"{\"name\":\"x\"}")
+        };
+        let (decoded, _) = decode_redis_entry(&encode_redis_entry(&e, 7)).expect("decode");
+        assert_eq!(decoded.stale_since, Some(since));
+        assert_eq!(decoded, e);
+    }
+
+    #[test]
     fn redis_entry_decode_rejects_corrupt_input() {
         let good = encode_redis_entry(&entry(b"{}"), 42);
         // Empty / too short.
@@ -1842,9 +1897,19 @@ mod tests {
         oversize_ct[10] = 0xFF;
         assert!(decode_redis_entry(&oversize_ct).is_none());
         // Non-UTF-8 content type.
-        let mut bad_utf8 = good;
+        let mut bad_utf8 = good.clone();
         bad_utf8[11] = 0xFF;
         assert!(decode_redis_entry(&bad_utf8).is_none());
+        // The stale flag: cut off, an unknown value, a timestamp cut short.
+        // The body is `{}`, so the flag is the third byte from the end.
+        let flag_at = good.len() - 3;
+        assert!(decode_redis_entry(&good[..flag_at]).is_none());
+        let mut bad_flag = good.clone();
+        bad_flag[flag_at] = 2;
+        assert!(decode_redis_entry(&bad_flag).is_none());
+        let mut short_since = good[..flag_at].to_vec();
+        short_since.extend_from_slice(&[1, 0, 0, 0]);
+        assert!(decode_redis_entry(&short_since).is_none());
     }
 
     #[test]
@@ -1854,6 +1919,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: "\"empty\"".to_string(),
+            stale_since: None,
         };
         let (decoded, _) = decode_redis_entry(&encode_redis_entry(&e, 7)).expect("decode");
         assert_eq!(decoded, e);
@@ -1868,6 +1934,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: String::new(),
+            stale_since: None,
         };
         assert!(decode_redis_entry(&encode_redis_entry(&e, 7)).is_none());
     }
@@ -1890,10 +1957,10 @@ mod tests {
     #[test]
     fn redis_index_key_is_namespaced_per_prefix() {
         let index = RedisPackumentCache::index_key(&invalidation_prefix(REPO, "pkg"));
-        assert_eq!(index, format!("ak:npm-packument:v3:idx:{REPO}:pkg:"));
+        assert_eq!(index, format!("ak:npm-packument:v4:idx:{REPO}:pkg:"));
         assert_eq!(
             RedisPackumentCache::namespaced("entry"),
-            "ak:npm-packument:v3:entry"
+            "ak:npm-packument:v4:entry"
         );
         assert_eq!(
             RedisPackumentCache::lease_key("flight"),
@@ -2662,6 +2729,33 @@ mod tests {
             Freshness::Stale
         );
         assert!(facade_with_age(None).lookup("k").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn lookup_gives_a_stale_computed_entry_a_short_fresh_window_7399() {
+        let classify = |stale: bool, age: Duration| async move {
+            let hit = CacheHit {
+                entry: CachedPackument {
+                    stale_since: stale
+                        .then(|| chrono::DateTime::from_timestamp_millis(1_700_000_000_000))
+                        .flatten(),
+                    ..entry(b"cached")
+                },
+                age,
+            };
+            NpmPackumentCache::new(
+                Arc::new(FixedAgeBackend::new(Some(hit))),
+                Duration::from_secs(300),
+            )
+            .lookup("k")
+            .await
+            .unwrap()
+            .1
+        };
+        let past_window = STALE_BUILT_FRESH_TTL + Duration::from_secs(1);
+        assert_eq!(classify(true, Duration::ZERO).await, Freshness::Fresh);
+        assert_eq!(classify(true, past_window).await, Freshness::Stale);
+        assert_eq!(classify(false, past_window).await, Freshness::Fresh);
     }
 
     #[tokio::test]

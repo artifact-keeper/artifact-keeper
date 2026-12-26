@@ -906,6 +906,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: "\"test-etag\"".to_string(),
+            stale_since: None,
         }
     }
 
