@@ -40433,7 +40433,7 @@ mod tests {
     #[test]
     fn test_create_and_update_share_quarantine_validation() {
         let src = include_str!("repositories.rs");
-        let code = src.split("#[cfg(test)]").next().expect("non-test code");
+        let code = crate::source_scan::production_code(src);
         assert!(
             code.contains("SharedRepoConfigSettings::from(payload).validate(repo_type)"),
             "update_repository must validate quarantine through SharedRepoConfigSettings"

@@ -3,11 +3,21 @@ backend/migrations/ @artifact-keeper/backend
 backend/src/api/ @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/formats/ @artifact-keeper/backend
 # Moved out of backend/src/api/ (#6741); same reviewers as before.
+backend/src/config/guest_access_policy.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/config/token_expiry_policy.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/error/quota_refusal.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/error/storage_failure.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/formats/maven.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/formats/npm.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/formats/oci.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/models/dto.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/models/security.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/app_state.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/cache_invalidation.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/caller_identity.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/cargo_index_cache.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/conda_repodata_cache.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/conda_scripts.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/debian_package.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/download_context.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/federated_groups.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
@@ -15,18 +25,22 @@ backend/src/services/maven_metadata_cache.rs @artifact-keeper/backend @artifact-
 backend/src/services/maven_stored_metadata.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/npm_dist_tags.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/oci_manifest_store.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/proxy_scan_service.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/rate_limiter.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/rpm_metadata.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/rpm_repodata_render.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/scan_config_service.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/scan_types.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/storage_probe.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/virtual_members.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/virtual_ownership.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/vscode_age_gate_memo.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/webhook_delivery.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/storage/keys.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/storage/upload_staging.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/telemetry/write_observer.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/util/cidr.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/util/db_connection.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/util/etag.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/util/metadata_epoch.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/util/oci_digest.rs @artifact-keeper/backend @artifact-keeper/platform-sdk

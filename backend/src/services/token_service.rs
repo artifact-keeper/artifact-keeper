@@ -637,10 +637,7 @@ mod tests {
         // Read the guard's definition from the production part of this
         // file, so the string in this test cannot satisfy the check.
         let token_service = read("src/services/token_service.rs");
-        let production = token_service
-            .split("#[cfg(test)]")
-            .next()
-            .expect("split always yields one part");
+        let production = crate::source_scan::production_code(&token_service);
         assert!(production.contains("pub(crate) async fn refuse_ci_account_mint("));
         assert!(read("src/services/caller_identity.rs").contains("pub fn require_admin(&self)"));
 

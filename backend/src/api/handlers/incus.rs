@@ -3279,11 +3279,9 @@ mod tests {
     fn every_production_write_to_finalizing_stamps_the_phase() {
         // Slice off the test module so fixtures — which legitimately seed the
         // legacy phaseless shape on purpose — are not scanned.
-        let production = INCUS_RS_SRC
-            .split("#[cfg(test)]")
-            .next()
-            .expect("source has a production prefix");
+        let production = crate::source_scan::production_code(INCUS_RS_SRC);
 
+        let mut writes = 0usize;
         let mut unstamped = Vec::new();
         for (idx, _) in production.match_indices("'finalizing'") {
             // Look at the surrounding statement, not the whole file.
@@ -3297,11 +3295,17 @@ mod tests {
             // `WHERE ... status = 'finalizing'` reads are not writes.
             let writes_status =
                 stmt.contains("SET status = 'finalizing'") || stmt.contains("INSERT INTO");
+            writes += usize::from(writes_status);
             if writes_status && !stmt.contains("finalize_phase") {
                 unstamped.push(stmt.lines().next().unwrap_or("").trim().to_string());
             }
         }
 
+        assert!(
+            writes >= 3,
+            "the scan found only {writes} writes to 'finalizing', it no longer reads \
+             the production code"
+        );
         assert!(
             unstamped.is_empty(),
             "these production statements move a session into 'finalizing' without \

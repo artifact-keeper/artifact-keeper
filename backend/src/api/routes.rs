@@ -2707,10 +2707,7 @@ mod tests {
         // source like `logout_route_runs_through_optional_auth_middleware`.
         // Only the production half of the file: this test's own text names
         // the function too.
-        let production_src = ROUTES_RS_SRC
-            .split("#[cfg(test)]")
-            .next()
-            .expect("routes.rs has a test module");
+        let production_src = crate::source_scan::production_code(ROUTES_RS_SRC);
         assert_eq!(
             production_src
                 .matches("handlers::repositories::download_router()")

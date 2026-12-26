@@ -3307,7 +3307,7 @@ mod tests {
                 include_str!("../../services/mcp_introspection.rs"),
             ),
         ] {
-            let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+            let production = crate::source_scan::production_code(src);
             for needle in [
                 concat!("reqwest", "::"),
                 concat!("Client", "::builder("),
@@ -3329,7 +3329,7 @@ mod tests {
     #[test]
     fn mcp_remote_sync_fetches_only_through_the_proxy_helper() {
         let src = include_str!("../mcp/remote.rs");
-        let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let production = crate::source_scan::production_code(src);
         for needle in [
             concat!("reqwest", "::"),
             concat!("Client", "::builder("),

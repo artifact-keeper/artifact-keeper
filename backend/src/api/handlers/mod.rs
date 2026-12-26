@@ -3456,6 +3456,21 @@ mod raw_error_body_class_tests {
             "Failed to reap stale sessions",
             "background task",
         ),
+        (
+            "webhook_delivery.rs",
+            "Failed to claim retry queue",
+            "background task",
+        ),
+        (
+            "webhook_delivery.rs",
+            "Failed to build HTTP client",
+            "background task",
+        ),
+        (
+            "webhook_delivery.rs",
+            "Failed to fetch webhook",
+            "background task",
+        ),
     ];
 
     /// Whether `line` carries a `"Failed to <verb> …: {` format string.
@@ -3562,13 +3577,79 @@ mod raw_error_body_class_tests {
             .any(|(f, message, _)| *f == file && line.contains(message))
     }
 
-    /// Every offending site under `api/handlers`, as `file:line: source`.
+    /// Files outside `api/handlers` whose code was moved out of it (#6741).
+    /// Handlers still answer with what these functions return, so the
+    /// error-body gates keep reading them. Add a file here when handler code
+    /// moves to it.
+    const MOVED_OUT_OF_HANDLERS: &[&str] = &[
+        "config/defaults.rs",
+        "config/guest_access_policy.rs",
+        "config/token_expiry_policy.rs",
+        "config/totp_policy.rs",
+        "error/quota_refusal.rs",
+        "error/rpm_layout.rs",
+        "error/storage_failure.rs",
+        "error/wasm.rs",
+        "models/dto.rs",
+        "services/app_state.rs",
+        "services/caller_identity.rs",
+        "services/cargo_index_cache.rs",
+        "services/conda_repodata_cache.rs",
+        "services/debian_package.rs",
+        "services/download_context.rs",
+        "services/federated_groups.rs",
+        "services/maven_metadata_cache.rs",
+        "services/maven_stored_metadata.rs",
+        "services/npm_dist_tags.rs",
+        "services/oci_manifest_store.rs",
+        "services/quota/denial.rs",
+        "services/rate_limiter.rs",
+        "services/rpm_metadata.rs",
+        "services/rpm_repodata_render.rs",
+        "services/scan_types.rs",
+        "services/storage_probe.rs",
+        "services/virtual_members.rs",
+        "services/virtual_ownership.rs",
+        "services/vscode_age_gate_memo.rs",
+        "services/webhook_delivery.rs",
+        "storage/upload_staging.rs",
+        "telemetry/pending_recorder.rs",
+        "telemetry/write_observer.rs",
+        "util/cidr.rs",
+        "util/db_connection.rs",
+        "util/etag.rs",
+        "util/http_metrics.rs",
+        "util/metadata_epoch.rs",
+        "util/oci_digest.rs",
+        "util/request_span.rs",
+        "util/sql_like.rs",
+        "util/validation.rs",
+    ];
+
+    /// Whether the error-body gates read this file.
+    fn holds_handler_code(path: &std::path::Path) -> bool {
+        path.to_string_lossy().contains("api/handlers")
+            || MOVED_OUT_OF_HANDLERS.iter().any(|f| path.ends_with(f))
+    }
+
+    #[test]
+    fn every_file_moved_out_of_handlers_is_still_there_6741() {
+        let sources = rust_sources();
+        for file in MOVED_OUT_OF_HANDLERS {
+            assert!(
+                sources.iter().any(|(path, _)| path.ends_with(file)),
+                "{file} is gone: list the file its code moved to instead"
+            );
+        }
+    }
+
+    /// Every offending site in the handler code, as `file:line: source`.
     fn offenders() -> (Vec<String>, usize) {
         let mut out: Vec<String> = Vec::new();
         let mut files = 0usize;
 
         for (path, src) in rust_sources() {
-            if !path.to_string_lossy().contains("api/handlers") {
+            if !holds_handler_code(&path) {
                 continue;
             }
             files += 1;
@@ -3657,7 +3738,7 @@ mod raw_error_body_class_tests {
         let mut offenders: Vec<String> = Vec::new();
         let mut files = 0usize;
         for (path, src) in rust_sources() {
-            if !path.to_string_lossy().contains("api/handlers") {
+            if !holds_handler_code(&path) {
                 continue;
             }
             files += 1;

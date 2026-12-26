@@ -2965,7 +2965,7 @@ mod tests {
                 continue;
             }
             let src = std::fs::read_to_string(&path).unwrap();
-            let production = src.split("#[cfg(test)]").next().unwrap();
+            let production = crate::source_scan::production_code(&src);
             for needle in &needles {
                 if production.contains(needle.as_str()) {
                     offenders.push(format!("{}: {needle}", path.display()));

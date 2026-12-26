@@ -33566,7 +33566,7 @@ mod virtual_read_authz_tests {
 
         let mut walks = 0usize;
         for (name, src) in &sources() {
-            let spans = super::proxy_download_recording_tests::test_spans(src);
+            let spans = crate::source_scan::test_spans(src);
             let mut from = 0usize;
             while let Some(rel) = src[from..].find(NEEDLE) {
                 let at = from + rel;
@@ -33791,7 +33791,8 @@ mod virtual_read_authz_tests {
 #[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod scan_on_upload_coverage_tests {
-    use super::proxy_download_recording_tests::{test_spans, top_level_fns};
+    use super::proxy_download_recording_tests::top_level_fns;
+    use crate::source_scan::test_spans;
 
     /// Raw SQL inserts, tolerant of case, line breaks and a schema prefix.
     const INSERT_SQL: &str = r"(?i)INSERT\s+INTO\s+(public\.)?artifacts\b";
@@ -34360,6 +34361,8 @@ mod scan_on_upload_coverage_tests {
 #[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod proxy_download_recording_tests {
+    use crate::source_scan::test_spans;
+
     /// Every format handler that can serve bytes from an upstream. Read at
     /// COMPILE time (`include_str!`), so this gate is database-free and runs in
     /// the offline lib suite.
@@ -34583,28 +34586,6 @@ mod proxy_download_recording_tests {
     const SELF_ONLY_RECORDERS: &[&str] = &["serve_scanned_proxy_file("];
 
     const MARKER: &str = "UNRECORDED-PROXY-SERVE:";
-
-    /// Byte spans covered by `#[cfg(test)]` items, which must not be scanned:
-    /// test fixtures mention these primitives constantly and a test asserting
-    /// on a handler's behaviour is not itself a serve path.
-    ///
-    /// A top-level `#[cfg(test)]` item ends at the next line that is exactly
-    /// `}` in column 0 — rustfmt guarantees that for a top-level item, and the
-    /// handlers are all rustfmt-clean (CI enforces `cargo fmt --check`).
-    pub(super) fn test_spans(src: &str) -> Vec<(usize, usize)> {
-        let mut spans = Vec::new();
-        let mut from = 0usize;
-        while let Some(rel) = src[from..].find("\n#[cfg(test)]") {
-            let start = from + rel + 1;
-            let end = match src[start..].find("\n}\n") {
-                Some(r) => start + r + 3,
-                None => src.len(),
-            };
-            spans.push((start, end));
-            from = end;
-        }
-        spans
-    }
 
     /// Byte offsets and names of the top-level `fn` items outside test spans.
     /// A top-level item starts in column 0, so a line beginning with an
