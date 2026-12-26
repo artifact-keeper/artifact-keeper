@@ -4410,7 +4410,7 @@ mod tests {
         // The tag moves: the served digest does not, the drift is recorded.
         let moved = index_body('b');
         let moved_digest = format!("sha256:{}", fmt::sha256_hex(&moved));
-        crate::api::handlers::oci_v2::persist_tag_and_refs(
+        crate::services::oci_manifest_store::persist_tag_and_refs(
             &env.fx.pool,
             oci.id,
             "acme/mcp",
@@ -6845,7 +6845,7 @@ mod tests {
         sqlx::query("INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) VALUES ($1, 'acme/one', '1.0', $2, $3)")
             .bind(member.id).bind(&digest).bind(IMAGE_MT).execute(&env.fx.pool).await.unwrap();
         // A tag push writes only the tag-path manifest row.
-        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        crate::services::oci_manifest_store::upsert_manifest_artifact(
             &env.fx.pool,
             member.id,
             "acme/one",
@@ -6895,7 +6895,7 @@ mod tests {
         // The tag moves: the push rewrites the tag-path row in place.
         let moved = image('d');
         let moved_digest = format!("sha256:{}", fmt::sha256_hex(&moved));
-        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        crate::services::oci_manifest_store::upsert_manifest_artifact(
             &env.fx.pool,
             member.id,
             "acme/one",
@@ -7181,7 +7181,7 @@ mod tests {
         /// Upsert the manifest row of `reference` to `digest` through the
         /// shared upsert every manifest writer uses (no tag row, no bytes).
         async fn upsert(&self, reference: &str, digest: &str) {
-            crate::api::handlers::oci_v2::upsert_manifest_artifact(
+            crate::services::oci_manifest_store::upsert_manifest_artifact(
                 &self.env.fx.pool,
                 self.docker.id,
                 ALIAS_IMAGE,
@@ -7895,7 +7895,7 @@ mod tests {
             .fetch_one(&mut *push)
             .await
             .unwrap();
-        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        crate::services::oci_manifest_store::upsert_manifest_artifact(
             &mut *push,
             rig.docker.id,
             ALIAS_IMAGE,

@@ -33795,8 +33795,13 @@ mod scan_on_upload_coverage_tests {
 
     /// Raw SQL inserts, tolerant of case, line breaks and a schema prefix.
     const INSERT_SQL: &str = r"(?i)INSERT\s+INTO\s+(public\.)?artifacts\b";
-    /// Calls of the shared insert primitives.
-    const INSERT_CALLS: &[&str] = &["insert_artifact(", "insert_artifact_row("];
+    /// Calls of the shared insert primitives, and of the manifest row's upsert
+    /// in `services/oci_manifest_store.rs`.
+    const INSERT_CALLS: &[&str] = &[
+        "insert_artifact(",
+        "insert_artifact_row(",
+        "upsert_manifest_artifact(",
+    ];
     const TRIGGER: &str = "trigger_scan_on_upload(";
     const MARKER: &str = "NO-SCAN-ON-UPLOAD:";
     /// The shared insert primitives in this file: their callers are checked.
@@ -33829,7 +33834,8 @@ mod scan_on_upload_coverage_tests {
         ("terraform.rs", "upload_provider"),
         ("vscode.rs", "publish_extension"),
         ("mcp.rs", "insert_server_rows"),
-        ("oci_v2.rs", "upsert_manifest_artifact"),
+        ("oci_manifest_store.rs", "upsert_manifest_artifact"),
+        ("oci_v2.rs", "commit_pushed_manifest"),
         ("upload.rs", "complete_session_commit"),
         ("helm.rs", "upload_chart"),
         ("hex.rs", "publish_package"),
@@ -33849,6 +33855,11 @@ mod scan_on_upload_coverage_tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/handlers");
         let mut out = Vec::new();
         collect_handler_sources(&dir, "", &mut out);
+        // The manifest row's insert, which the handlers call.
+        let store = "oci_manifest_store.rs";
+        let src = std::fs::read_to_string(dir.join("../../services").join(store))
+            .expect("read the OCI manifest store source");
+        out.push((store.to_string(), src));
         out.sort();
         out
     }
@@ -34195,7 +34206,8 @@ mod scan_on_upload_coverage_tests {
         ("approval.rs", "approve_promotion"),
         ("oci_v2.rs", "cache_manifest_reference_locally"),
         ("oci_v2.rs", "stage_proxy_image_blobs"),
-        ("oci_v2.rs", "upsert_manifest_artifact"),
+        ("oci_manifest_store.rs", "upsert_manifest_artifact"),
+        ("oci_v2.rs", "commit_pushed_manifest"),
         ("promotion.rs", "insert_promoted_artifact_row"),
         ("protobuf.rs", "save_label_index"),
     ];

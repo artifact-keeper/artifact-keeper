@@ -14,6 +14,10 @@
 //! write access and a local container repository (a remote or virtual repo
 //! cannot receive a push).
 
+use crate::services::oci_manifest_store::{
+    blob_recorded_in_repository, manifest_recorded_in_repository,
+};
+
 use axum::{
     extract::{Extension, Path, Query, State},
     http::{header, StatusCode},
@@ -568,54 +572,6 @@ async fn digest_belongs_to_image(
         .fetch_all(db)
         .await?;
     Ok(paths_attribute_to_image(&paths, repo_key, image))
-}
-
-/// Whether repository `repo_id` itself records manifest `digest`: its
-/// `oci_manifests` row, any tag of the repository naming it (a manifest a
-/// pre-1.11 replica pushed before the row existed), or a live manifest-shaped
-/// catalog row with those bytes (migrated data before the backfill records
-/// it). Used for the children an index lists, which are read only when this
-/// repository holds them.
-pub(crate) async fn manifest_recorded_in_repository(
-    db: &sqlx::PgPool,
-    repo_id: Uuid,
-    digest: &str,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        concat!(
-            "SELECT EXISTS (SELECT 1 FROM oci_manifests WHERE repository_id = $1 AND digest = $2) \
-                 OR EXISTS (SELECT 1 FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2) \
-                 OR EXISTS (SELECT 1 FROM artifacts a WHERE a.repository_id = $1 \
-                     AND $2 LIKE 'sha256:%' AND a.is_deleted = false \
-                     AND a.checksum_sha256 = SUBSTRING($2 FROM 8)::bpchar AND ",
-            crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
-            ")"
-        ),
-    )
-    .bind(repo_id)
-    .bind(digest)
-    .fetch_one(db)
-    .await?)
-}
-
-/// Whether repository `repo_id` records blob `digest` (its `oci_blobs` row),
-/// the same record the registry's blob GET serves a hosted blob from. Used
-/// for the config and provenance blobs an inspected manifest names: a
-/// manifest can name any digest, and on storage shared by several
-/// repositories the object of a blob recorded only for another repository is
-/// readable by its digest key.
-pub(crate) async fn blob_recorded_in_repository(
-    db: &sqlx::PgPool,
-    repo_id: Uuid,
-    digest: &str,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM oci_blobs WHERE repository_id = $1 AND digest = $2)",
-    )
-    .bind(repo_id)
-    .bind(digest)
-    .fetch_one(db)
-    .await?)
 }
 
 /// The non-recursive half of [`digest_belongs_to_image`]: a tag of `image`

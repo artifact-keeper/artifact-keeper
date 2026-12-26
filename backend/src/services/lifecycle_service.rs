@@ -1856,7 +1856,7 @@ impl LifecycleService {
             // manifest's last tag is gone (#6581): its ref, blob-ref and
             // subject edges and its `oci_manifests` record. Best-effort: the
             // reconcile retires whatever this leaves.
-            match crate::api::handlers::oci_v2::unwind_swept_manifests(
+            match crate::services::oci_manifest_store::unwind_swept_manifests(
                 &self.db,
                 repository_id,
                 deleted_at,
@@ -4635,7 +4635,7 @@ mod tests {
             ManifestClass::Index => "application/vnd.oci.image.index.v1+json",
             _ => "application/vnd.oci.image.manifest.v1+json",
         };
-        crate::api::handlers::oci_v2::persist_tag_and_refs(
+        crate::services::oci_manifest_store::persist_tag_and_refs(
             pool,
             repository_id,
             image,
@@ -4647,7 +4647,7 @@ mod tests {
         )
         .await
         .expect("persist tag and refs");
-        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        crate::services::oci_manifest_store::upsert_manifest_artifact(
             pool,
             repository_id,
             image,
@@ -4854,9 +4854,9 @@ mod tests {
     /// sees its tag and leaves everything in place.
     #[tokio::test]
     async fn test_sweep_unwind_waits_for_an_in_flight_repush_6581() {
-        use crate::api::handlers::oci_v2::persist_tag_and_refs_in_tx;
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::formats::oci::ManifestClass;
+        use crate::services::oci_manifest_store::persist_tag_and_refs_in_tx;
 
         let Some(fixture) = tdh::Fixture::setup("local", "docker").await else {
             return;
@@ -4909,7 +4909,8 @@ mod tests {
         let unwind = {
             let pool = pool.clone();
             tokio::spawn(async move {
-                crate::api::handlers::oci_v2::unwind_swept_manifests(&pool, repo, deleted_at).await
+                crate::services::oci_manifest_store::unwind_swept_manifests(&pool, repo, deleted_at)
+                    .await
             })
         };
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;

@@ -104,6 +104,7 @@ pub mod npm_packument_cache;
 pub mod oci_image_scope;
 pub mod oci_inspect;
 pub mod oci_manifest_refs_backfill;
+pub mod oci_manifest_store;
 pub mod oci_manifests;
 pub mod oci_migration_reindex;
 pub mod oci_promotion;

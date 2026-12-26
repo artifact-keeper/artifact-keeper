@@ -1,31 +1,6 @@
 {
  "_comment": "Upward references per file in backend/src production code; scripts/ci/layering.py check fails when one grows (#6740). `pending`: open pull requests' exact increases, allowed until they expire.",
- "files": {
-  "services/lifecycle_service.rs": {
-   "api": 1
-  },
-  "services/manifest_blob_refs_backfill.rs": {
-   "api": 1
-  },
-  "services/mcp_lint.rs": {
-   "api": 1
-  },
-  "services/migration_worker.rs": {
-   "api": 3
-  },
-  "services/oci_manifest_refs_backfill.rs": {
-   "api": 1
-  },
-  "services/oci_migration_reindex.rs": {
-   "api": 2
-  },
-  "services/oci_promotion.rs": {
-   "api": 1
-  },
-  "services/oci_referenced_content.rs": {
-   "api": 1
-  }
- },
+ "files": {},
  "pending": {
   "5783": {
    "added": "2026-12-03",

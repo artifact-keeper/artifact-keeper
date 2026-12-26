@@ -512,7 +512,7 @@ async fn process_candidate(
 
     check_manifest_size(body.len())?;
 
-    let inserted = crate::api::handlers::oci_v2::record_manifest_blob_refs(
+    let inserted = crate::services::oci_manifest_store::record_manifest_blob_refs(
         db,
         candidate.repository_id,
         &candidate.manifest_digest,

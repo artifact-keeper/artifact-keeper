@@ -14,6 +14,7 @@ backend/src/services/federated_groups.rs @artifact-keeper/backend @artifact-keep
 backend/src/services/maven_metadata_cache.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/maven_stored_metadata.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/npm_dist_tags.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/oci_manifest_store.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/rate_limiter.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/rpm_metadata.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/rpm_repodata_render.rs @artifact-keeper/backend @artifact-keeper/platform-sdk

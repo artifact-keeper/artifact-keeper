@@ -2902,7 +2902,7 @@ impl MigrationWorker {
                         // (path, name, version, checksum, size, content type,
                         // tombstone resurrection on conflict). `None` uploader:
                         // an imported manifest has no pushing user.
-                        let id = crate::api::handlers::oci_v2::upsert_manifest_artifact(
+                        let id = crate::services::oci_manifest_store::upsert_manifest_artifact(
                             &mut *tx,
                             repository_id,
                             image,
@@ -3146,7 +3146,7 @@ r#"
                         // The root after its referenced content (#6581): the walk
                         // took the per-digest manifest lock on the root and every
                         // child in one sorted call, so this re-takes nothing new.
-                        crate::api::handlers::oci_v2::persist_tag_and_refs_in_tx(
+                        crate::services::oci_manifest_store::persist_tag_and_refs_in_tx(
                             &mut tx,
                             repository_id,
                             image,
@@ -3272,7 +3272,7 @@ r#"
                                 oci_manifest_class,
                                 Some(crate::formats::oci::ManifestClass::Index)
                             ) {
-                                crate::api::handlers::oci_v2::index_child_artifact_size_sum(
+                                crate::services::oci_manifest_store::index_child_artifact_size_sum(
                                     &self.db,
                                     repository_id,
                                     &computed_digest,

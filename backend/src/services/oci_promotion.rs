@@ -22,12 +22,12 @@ use bytes::Bytes;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::handlers::oci_v2::{persist_tag_and_refs_in_tx, upsert_manifest_artifact};
 use crate::error::{AppError, Result};
 use crate::formats::oci::{
     classify_manifest, extract_blob_refs, extract_child_digests, manifest_total_size,
     resolve_manifest_content_type, ManifestClass,
 };
+use crate::services::oci_manifest_store::{persist_tag_and_refs_in_tx, upsert_manifest_artifact};
 use crate::storage::keys::manifest_storage_key;
 use crate::storage::StorageBackend;
 use crate::util::oci_digest::compute_sha256;

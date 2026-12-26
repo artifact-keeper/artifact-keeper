@@ -9,7 +9,7 @@
 //! This module owns every write to that table:
 //!
 //! * [`upsert_in_tx`] — called from
-//!   [`persist_tag_and_refs_in_tx`](crate::api::handlers::oci_v2::persist_tag_and_refs_in_tx)
+//!   [`persist_tag_and_refs_in_tx`](crate::services::oci_manifest_store::persist_tag_and_refs_in_tx)
 //!   in the same transaction as the `oci_tags` upsert, so every path that
 //!   commits a manifest (push, proxy cache, migration import) records it, and a
 //!   rolled-back push leaves no row behind.
@@ -1960,11 +1960,10 @@ async fn run_maintenance_every(db: PgPool, registry: Arc<StorageRegistry>, inter
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::handlers::oci_v2::{
-        delete_oci_manifest_and_artifacts, persist_tag_and_refs, OciIndexDeleteScope,
-    };
+    use crate::api::handlers::oci_v2::{delete_oci_manifest_and_artifacts, OciIndexDeleteScope};
     use crate::api::handlers::test_db_helpers as tdh;
     use crate::formats::oci::ManifestClass;
+    use crate::services::oci_manifest_store::persist_tag_and_refs;
     use crate::storage::StorageBackend;
 
     type Ts = chrono::DateTime<chrono::Utc>;
@@ -2175,7 +2174,7 @@ mod tests {
     /// (`CASCADE_OCI_TAGS_SQL`): the manifest's `artifacts` row in the trash
     /// and its tag gone, with its edge rows untouched.
     async fn expire_like_lifecycle(pool: &PgPool, repo_id: Uuid, tag: &str, digest: &str) {
-        let id = crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        let id = crate::services::oci_manifest_store::upsert_manifest_artifact(
             pool,
             repo_id,
             "app",
@@ -2335,7 +2334,7 @@ mod tests {
     /// at `v2/app/manifests/<reference>`.
     async fn push_image(pool: &PgPool, repo_id: Uuid, reference: &str, digest: &str, body: &[u8]) {
         persist_image(pool, repo_id, reference, digest, body).await;
-        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        crate::services::oci_manifest_store::upsert_manifest_artifact(
             pool,
             repo_id,
             "app",

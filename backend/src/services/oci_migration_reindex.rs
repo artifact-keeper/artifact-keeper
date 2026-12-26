@@ -601,7 +601,7 @@ async fn process_candidate(
     // #6805: insert the tag only if it is missing. This row was selected
     // because no tag names its digest, which is also true when a later push
     // moved the tag to a newer manifest; an upsert here would move it back.
-    let kept_digest = crate::api::handlers::oci_v2::persist_tag_if_absent_and_refs(
+    let kept_digest = crate::services::oci_manifest_store::persist_tag_if_absent_and_refs(
         db,
         candidate.repository_id,
         &image,
@@ -801,7 +801,7 @@ async fn register_child_manifest_from_artifacts(
         &class,
         &crate::formats::oci::resolve_manifest_content_type(None, &body),
     );
-    crate::api::handlers::oci_v2::persist_tag_and_refs(
+    crate::services::oci_manifest_store::persist_tag_and_refs(
         db,
         candidate.repository_id,
         image,
@@ -1509,7 +1509,7 @@ mod tests {
                 .await
                 .expect("store manifest body");
             let class = v2::classify_manifest(body);
-            v2::persist_tag_and_refs(
+            crate::services::oci_manifest_store::persist_tag_and_refs(
                 &self.pool,
                 self.repo_id,
                 image,
@@ -1521,7 +1521,7 @@ mod tests {
             )
             .await
             .expect("persist tag and refs");
-            v2::upsert_manifest_artifact(
+            crate::services::oci_manifest_store::upsert_manifest_artifact(
                 &self.pool,
                 self.repo_id,
                 image,
@@ -1561,7 +1561,7 @@ mod tests {
                 Some("https://source.example.test"),
             )
             .to_json();
-            v2::upsert_manifest_artifact(
+            crate::services::oci_manifest_store::upsert_manifest_artifact(
                 &self.pool,
                 self.repo_id,
                 image,

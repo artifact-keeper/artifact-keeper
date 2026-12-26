@@ -48,13 +48,13 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::api::handlers::oci_v2::{persist_tag_and_refs_in_tx, upsert_manifest_artifact};
 use crate::formats::oci::{
     classify_manifest, extract_blob_refs, extract_child_digests, manifest_total_size,
     resolve_manifest_content_type, stored_media_type_for, ManifestClass,
 };
 use crate::services::migration_service::MigrationError;
 use crate::services::oci_manifest_refs_backfill::MAX_INDEX_MANIFEST_BYTES;
+use crate::services::oci_manifest_store::{persist_tag_and_refs_in_tx, upsert_manifest_artifact};
 use crate::services::source_registry::{OciContentKind, SourceRegistry};
 use crate::storage::keys::{blob_storage_key, manifest_storage_key};
 use crate::storage::StorageBackend;

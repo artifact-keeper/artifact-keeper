@@ -1494,7 +1494,7 @@ async fn pin_labels(
         .storage_for_repo(&crate::storage::StorageLocation { backend, path })
         .map_err(|e| e.to_string())?;
     let db = &state.db;
-    use crate::api::handlers::image_builds::{
+    use crate::services::oci_manifest_store::{
         blob_recorded_in_repository, manifest_recorded_in_repository,
     };
     let doc = crate::services::oci_inspect::inspect(
