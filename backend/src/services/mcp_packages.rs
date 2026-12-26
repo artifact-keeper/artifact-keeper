@@ -117,7 +117,7 @@ pub fn parse_namespace_allow(value: &str) -> Result<Vec<String>, String> {
 /// to every reader of the MCP registry, who may be a wider audience.
 pub(crate) async fn caller_may_map(
     db: &PgPool,
-    caller: &crate::api::middleware::auth::AuthExtension,
+    caller: &crate::services::caller_identity::AuthExtension,
     repo_id: Uuid,
 ) -> crate::error::Result<bool> {
     if !caller.can_access_repo(repo_id) {
@@ -133,7 +133,7 @@ pub(crate) async fn caller_may_map(
 /// MCP registry still publishes packages its principal can read.
 pub(crate) async fn principal_may_read(
     db: &PgPool,
-    caller: &crate::api::middleware::auth::AuthExtension,
+    caller: &crate::services::caller_identity::AuthExtension,
     repo_id: Uuid,
 ) -> crate::error::Result<bool> {
     use crate::services::repository_service::{RepoAccess, RepositoryService};
@@ -174,7 +174,7 @@ pub fn unreadable_package_detail(pkg: &mcp::Package) -> String {
 /// checked the same way.
 pub async fn refuse_unreadable_backing(
     db: &PgPool,
-    caller: &crate::api::middleware::auth::AuthExtension,
+    caller: &crate::services::caller_identity::AuthExtension,
     settings: &McpSettings,
     server: &ServerJson,
 ) -> Result<(), McpError> {
@@ -218,7 +218,7 @@ pub async fn refuse_unreadable_backing(
 /// is not an existence oracle.
 pub async fn settings_to_store(
     db: &PgPool,
-    caller: &crate::api::middleware::auth::AuthExtension,
+    caller: &crate::services::caller_identity::AuthExtension,
     format: &RepositoryFormat,
     policy: Option<&str>,
     repos: Option<&BTreeMap<String, String>>,

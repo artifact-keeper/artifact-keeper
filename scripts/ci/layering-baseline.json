@@ -15,10 +15,7 @@
    "api": 4
   },
   "services/artifact_service.rs": {
-   "api": 6
-  },
-  "services/audit_service.rs": {
-   "api": 1
+   "api": 3
   },
   "services/cache_invalidation.rs": {
    "api": 4
@@ -50,11 +47,8 @@
   "services/mcp_lint.rs": {
    "api": 2
   },
-  "services/mcp_namespaces.rs": {
-   "api": 2
-  },
   "services/mcp_packages.rs": {
-   "api": 8
+   "api": 4
   },
   "services/mcp_virtual_serve.rs": {
    "api": 4

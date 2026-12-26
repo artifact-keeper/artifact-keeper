@@ -5,6 +5,7 @@ backend/src/formats/ @artifact-keeper/backend
 # Moved out of backend/src/api/ (#6741); same reviewers as before.
 backend/src/models/dto.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/app_state.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
+backend/src/services/caller_identity.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/services/scan_types.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/storage/upload_staging.rs @artifact-keeper/backend @artifact-keeper/platform-sdk
 backend/src/util/cidr.rs @artifact-keeper/backend @artifact-keeper/platform-sdk

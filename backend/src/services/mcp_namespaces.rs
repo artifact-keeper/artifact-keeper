@@ -460,7 +460,7 @@ async fn requires_grant(db: &PgPool, repo_id: Uuid) -> Result<bool> {
 /// write handler calls this once the server name is known.
 pub async fn authorize_write(
     db: &PgPool,
-    auth: &crate::api::middleware::auth::AuthExtension,
+    auth: &crate::services::caller_identity::AuthExtension,
     repo_id: Uuid,
     name: &str,
     action: &str,
@@ -491,7 +491,7 @@ pub async fn authorize_write(
 /// snapshots the permission handler audits (`None` on create/delete).
 pub async fn audit_grant_change(
     db: &PgPool,
-    auth: &crate::api::middleware::auth::AuthExtension,
+    auth: &crate::services::caller_identity::AuthExtension,
     rule_id: Uuid,
     before: Option<&serde_json::Value>,
     after: Option<&serde_json::Value>,

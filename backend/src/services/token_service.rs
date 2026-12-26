@@ -642,7 +642,7 @@ mod tests {
             .next()
             .expect("split always yields one part");
         assert!(production.contains("pub(crate) async fn refuse_ci_account_mint("));
-        assert!(read("src/api/middleware/auth.rs").contains("pub fn require_admin(&self)"));
+        assert!(read("src/services/caller_identity.rs").contains("pub fn require_admin(&self)"));
 
         fn rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).expect("read src/api") {

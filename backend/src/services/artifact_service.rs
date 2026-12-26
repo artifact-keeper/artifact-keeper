@@ -3442,7 +3442,7 @@ impl ArtifactService {
     pub async fn delete_by(
         &self,
         id: Uuid,
-        actor: Option<&crate::api::middleware::auth::AuthExtension>,
+        actor: Option<&crate::services::caller_identity::AuthExtension>,
     ) -> Result<()> {
         self.delete_as(id, true, actor).await
     }
@@ -3463,7 +3463,7 @@ impl ArtifactService {
         &self,
         id: Uuid,
         enqueue_sync_tasks: bool,
-        actor: Option<&crate::api::middleware::auth::AuthExtension>,
+        actor: Option<&crate::services::caller_identity::AuthExtension>,
     ) -> Result<()> {
         let artifact = self.prepare_delete(id).await?;
         let mut tx = self
@@ -3577,7 +3577,7 @@ impl ArtifactService {
         &self,
         artifact: &Artifact,
         enqueue_sync_tasks: bool,
-        actor: Option<&crate::api::middleware::auth::AuthExtension>,
+        actor: Option<&crate::services::caller_identity::AuthExtension>,
     ) {
         let id = artifact.id;
 

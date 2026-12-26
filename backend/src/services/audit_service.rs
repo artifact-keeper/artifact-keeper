@@ -747,7 +747,7 @@ impl AuditEntry {
     pub fn for_principal(
         action: AuditAction,
         resource_type: ResourceType,
-        auth: &crate::api::middleware::auth::AuthExtension,
+        auth: &crate::services::caller_identity::AuthExtension,
     ) -> Self {
         Self::new(action, resource_type)
             .user(auth.user_id)
