@@ -2,4 +2,4 @@
 section: Fixed
 issues: [#7002]
 ---
-- **Promoted OCI tags, PyPI distributions, and Cargo crates appear in the target package catalog** (#7002). Single, bulk, and approved promotions register the promoted version in the target repository.
+- **New promotions register packages in the target catalog** (#7002). Single, bulk and approved promotions now list OCI tags, Cargo crates and packages served by the PyPI, npm and Maven handlers, including Poetry and Jupyter. Earlier promotions are unchanged. `POST /api/v1/admin/packages/backfill` can repair Cargo, Maven and Gradle entries, but does not cover PyPI, npm or OCI.

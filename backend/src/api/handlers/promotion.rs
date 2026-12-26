@@ -1858,24 +1858,8 @@ pub(crate) async fn announce_promoted_copy(
 ) {
     if let Some(image) = oci_image {
         image.register_package(&state.db, target.id, artifact).await;
-    } else if let Some(version) = artifact.version.as_deref().filter(|version| {
-        !version.is_empty()
-            && matches!(
-                target.format,
-                RepositoryFormat::Pypi | RepositoryFormat::Cargo
-            )
-    }) {
-        crate::services::package_service::PackageService::new(state.db.clone())
-            .try_create_or_update_from_artifact(
-                target.id,
-                &artifact.name,
-                version,
-                artifact.size_bytes,
-                &artifact.checksum_sha256,
-                None,
-                None,
-            )
-            .await;
+    } else {
+        register_promoted_package(&state.db, target, artifact).await;
     }
 
     state
@@ -1890,6 +1874,66 @@ pub(crate) async fn announce_promoted_copy(
     )
     .await;
     invalidate_promoted_crate_index(state, new_artifact_id, target.id).await;
+}
+
+/// Use the same coordinates as the native handler. A Maven artifact's name
+/// alone loses the group, and checksum sidecars are not separate packages.
+async fn register_promoted_package(
+    db: &sqlx::PgPool,
+    target: &Repository,
+    artifact: &crate::models::artifact::Artifact,
+) {
+    use crate::services::package_service::{backfill_catalog_coordinates, PackageService};
+
+    let format = target.format.handler_key();
+    if !matches!(format, "pypi" | "cargo" | "npm" | "maven") {
+        return;
+    }
+    let Some((name, version)) = backfill_catalog_coordinates(
+        format,
+        &artifact.path,
+        &artifact.name,
+        artifact.version.as_deref(),
+    ) else {
+        return;
+    };
+
+    // The source package describes its current version. Never attach that
+    // metadata to an older version promoted out of order.
+    let (description, metadata) = sqlx::query_as::<_, (Option<String>, Option<serde_json::Value>)>(
+        "SELECT description, metadata FROM packages \
+         WHERE repository_id = $1 AND name = $2 AND version = $3",
+    )
+    .bind(artifact.repository_id)
+    .bind(&name)
+    .bind(&version)
+    .fetch_optional(db)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not read source package metadata during promotion");
+        None
+    })
+    .unwrap_or_default();
+
+    let packages = PackageService::new(db.clone());
+    packages
+        .try_create_or_update_from_artifact(
+            target.id,
+            &name,
+            &version,
+            artifact.size_bytes,
+            &artifact.checksum_sha256,
+            description.as_deref(),
+            metadata,
+        )
+        .await;
+    if format == "maven" {
+        if let Some(directory) = super::maven::maven_version_directory(&artifact.path) {
+            packages
+                .try_set_version_size_to_directory_total(target.id, &name, &version, directory)
+                .await;
+        }
+    }
 }
 
 /// Drop the target's cached sparse-index entry for a crate a promotion just
@@ -3837,11 +3881,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn announced_pypi_and_cargo_copies_register_target_versions() {
+    async fn announced_copies_register_target_catalog_coordinates_7002() {
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::models::artifact::Artifact;
 
-        for format in ["pypi", "cargo"] {
+        for (format, path, expected) in [
+            ("pypi", "probe/1.2.3", "probe"),
+            ("poetry", "probe/1.2.3", "probe"),
+            ("jupyter", "probe/1.2.3", "probe"),
+            ("cargo", "probe/1.2.3", "probe"),
+            ("npm", "probe/-/probe-1.2.3.tgz", "probe"),
+            (
+                "maven",
+                "org/acme/probe/1.2.3/probe-1.2.3.jar",
+                "org.acme:probe",
+            ),
+        ] {
             let Some(fixture) = tdh::Fixture::setup("local", format).await else {
                 return;
             };
@@ -3853,11 +3908,12 @@ mod tests {
             let artifact = sqlx::query_as::<_, Artifact>(
                 "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, content_type, storage_key) \
-                 VALUES ($1, 'probe/1.2.3', 'probe', '1.2.3', 37, $2, \
-                         'application/octet-stream', 'probe/1.2.3') RETURNING *",
+                 VALUES ($1, $3, 'probe', '1.2.3', 37, $2, \
+                         'application/octet-stream', $3) RETURNING *",
             )
             .bind(fixture.repo_id)
             .bind(&checksum)
+            .bind(path)
             .fetch_one(&fixture.pool)
             .await
             .expect("insert committed promotion copy");
@@ -3875,9 +3931,10 @@ mod tests {
             let version: Option<(String, i64, String)> = sqlx::query_as(
                 "SELECT pv.version, pv.size_bytes, pv.checksum_sha256 \
                  FROM packages p JOIN package_versions pv ON pv.package_id = p.id \
-                 WHERE p.repository_id = $1 AND p.name = 'probe'",
+                 WHERE p.repository_id = $1 AND p.name = $2",
             )
             .bind(fixture.repo_id)
+            .bind(expected)
             .fetch_optional(&fixture.pool)
             .await
             .expect("read destination catalog");
