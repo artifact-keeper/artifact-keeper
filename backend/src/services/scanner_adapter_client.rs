@@ -1203,7 +1203,9 @@ pub(crate) fn tar_workspace_capped(
     cap_bytes: u64,
 ) -> Result<NamedTempFile> {
     let spool = NamedTempFile::new_in(spool_dir).map_err(|e| {
-        AppError::Internal(format!("Failed to create workspace tar in SCAN_WORKSPACE_PATH: {e}"))
+        AppError::Internal(format!(
+            "Failed to create workspace tar in SCAN_WORKSPACE_PATH: {e}"
+        ))
     })?;
     let mut builder = tar::Builder::new(spool);
     builder.follow_symlinks(false);
