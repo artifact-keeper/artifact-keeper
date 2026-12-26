@@ -6,6 +6,16 @@
 // cannot be converted to AppError without breaking Docker/OCI client compat.
 // Consider wrapping oci_error to also log via tracing for consistency.
 
+pub(crate) use crate::formats::oci::{
+    blob_refs_to_columns, classify_manifest, descriptor_size, extract_blob_refs,
+    extract_child_digests, extract_manifest_subject, image_descriptors, manifest_total_size,
+    oci_reference_is_tag, resolve_manifest_content_type, stored_media_type_for, ManifestClass,
+    OCI_IMAGE_MEDIA_TYPE, OCI_INDEX_MEDIA_TYPE,
+};
+#[cfg(test)]
+pub(crate) use crate::formats::oci::{is_index_content_type, sniff_manifest_media_type, BlobRef};
+pub(crate) use crate::storage::keys::{blob_storage_key, manifest_storage_key};
+
 use std::error::Error as StdError;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -58,7 +68,6 @@ use crate::services::auth_service::{is_api_token_shape, is_jwt_shape, AuthServic
 use crate::services::metrics_service::AuthFailureReason;
 use crate::services::repository_service::{format_handler_key, parse_format_str};
 use crate::services::scanner_service::ProxyScanClass;
-use crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX;
 
 // ---------------------------------------------------------------------------
 // OCI error helpers
@@ -1676,27 +1685,6 @@ fn push_scope(image_name: &str) -> String {
 // Storage helpers
 // ---------------------------------------------------------------------------
 
-/// Prefix of every final, content-addressed OCI blob key.
-pub(crate) const OCI_BLOB_KEY_PREFIX: &str = "oci-blobs/";
-
-pub(crate) fn blob_storage_key(digest: &str) -> String {
-    format!("{OCI_BLOB_KEY_PREFIX}{digest}")
-}
-
-/// Storage key for an OCI manifest object: [`OCI_MANIFEST_STORAGE_PREFIX`]
-/// followed by the manifest digest. This is the source of truth on writes.
-///
-/// WARNING: the `oci-manifests/` prefix is also embedded as a SQL literal in
-/// the lifecycle cascade (`backend/src/services/lifecycle_service.rs`,
-/// `CASCADE_OCI_TAGS_SQL`) and in the storage GC orphan predicate
-/// (`backend/src/services/storage_gc_service.rs`, `ORPHAN_PREDICATE_SQL`).
-/// Postgres cannot read the Rust constant, so those sites pin the literal to
-/// [`OCI_MANIFEST_STORAGE_PREFIX`] with compile-time assertions; changing the
-/// constant forces those assertions (and the SQL) to be updated in lockstep.
-pub(crate) fn manifest_storage_key(digest: &str) -> String {
-    format!("{}{}", OCI_MANIFEST_STORAGE_PREFIX, digest)
-}
-
 /// A manifest PUT *by digest* must hash to that digest (compared
 /// case-insensitively, since clients may send uppercase hex); a *tag* reference
 /// is unconstrained. Extracted so the integrity guard in `handle_put_manifest`
@@ -3017,187 +3005,6 @@ async fn recover_committed_completion_after_commit_error(
     Ok(false)
 }
 
-/// Whether a content-type string identifies an OCI / Docker image index
-/// (a "manifest list"). These manifests carry no layers of their own;
-/// they reference per-architecture child manifests by digest, which is
-/// what the storage GC's `oci_manifest_refs` table tracks for #1179.
-///
-/// The match is on the bare media type, ignoring `;` parameters and
-/// surrounding whitespace, so clients that include charset hints still
-/// trip the right branch.
-pub(crate) fn is_index_content_type(content_type: &str) -> bool {
-    let bare = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        bare.as_str(),
-        "application/vnd.oci.image.index.v1+json"
-            | "application/vnd.docker.distribution.manifest.list.v2+json"
-    )
-}
-
-const OCI_INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
-const OCI_IMAGE_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
-
-/// Content-based classification of a manifest body, independent of the
-/// declared media type.
-///
-/// The blob-GC readiness gate keys on the stored `manifest_content_type`,
-/// which is the (absent/spoofable) request/upstream header. So an index
-/// pushed with an image/missing Content-Type — or a degenerate body with
-/// neither a `manifests` array nor a `config` descriptor — must be
-/// recognised by CONTENT, else it lands as a ref-less "live image" and pins
-/// the gate forever (#1409 C1). Classifying by content lets the push path
-/// reject the degenerate case and lets callers store a media type that
-/// matches the body.
-#[derive(Debug)]
-pub(crate) enum ManifestClass {
-    /// Has a `manifests` array: an image index / manifest list. Protected
-    /// through `oci_manifest_refs`, not `manifest_blob_refs`.
-    Index,
-    /// Has a `config` descriptor: a normal image manifest.
-    Image,
-    /// Unparseable, or neither an index nor an image. The push path rejects
-    /// these; nothing may create a live tag for one.
-    Malformed,
-}
-
-pub(crate) fn classify_manifest(body: &[u8]) -> ManifestClass {
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return ManifestClass::Malformed;
-    };
-    // "Is a runnable image" WINS over a co-present `manifests` array (#3003
-    // round 2). A body carrying a real image config + real rootfs layers AND a
-    // (possibly empty) `manifests` array is what a runtime runs as an IMAGE,
-    // so it must be classified as one:
-    //
-    //   * security — the inline proxy scan gate keys on this class, and the
-    //     manifests-array-first order let a real image be waved through as an
-    //     "index" and served unscanned;
-    //   * GC correctness — the same body previously recorded
-    //     `oci_manifest_refs` for its (often empty) children and NO
-    //     `manifest_blob_refs`, i.e. exactly the ref-less live tag that pins
-    //     the blob-GC readiness gate deployment-wide (#1409 C1).
-    //
-    // Only a PURE index — a `manifests` array with no image config of its own
-    // — stays `Index`.
-    if crate::services::scanner_service::oci_manifest_is_runnable_image(body) {
-        return ManifestClass::Image;
-    }
-    if json.get("manifests").and_then(|m| m.as_array()).is_some() {
-        return ManifestClass::Index;
-    }
-    if json
-        .get("config")
-        .and_then(|c| c.get("digest"))
-        .and_then(|d| d.as_str())
-        .is_some()
-    {
-        return ManifestClass::Image;
-    }
-    ManifestClass::Malformed
-}
-
-/// The media type to STORE in `oci_tags.manifest_content_type`, derived from
-/// the manifest's CONTENT rather than trusting the (absent/spoofable)
-/// header, so it can never disagree with the body (the blob-GC gate keys on
-/// it, #1409 C1):
-/// - `Index`  → keep the header if it is already an index media type
-///   (preserving the OCI-vs-Docker variant), else the canonical OCI index
-///   type, so the gate always excludes it (even an empty index).
-/// - `Image`  → keep the header if it is a non-index type, else the canonical
-///   OCI image type (an image must never be stored with an index media type,
-///   which the gate would wrongly exclude).
-/// - `Malformed` → header verbatim; callers must not persist a tag for one.
-pub(crate) fn stored_media_type_for(class: &ManifestClass, header: &str) -> String {
-    match class {
-        ManifestClass::Index if !is_index_content_type(header) => OCI_INDEX_MEDIA_TYPE.to_string(),
-        ManifestClass::Image if is_index_content_type(header) => OCI_IMAGE_MEDIA_TYPE.to_string(),
-        _ => header.to_string(),
-    }
-}
-
-/// Parse an OCI image index manifest body and return the list of child
-/// manifest digests. Used by both the push handler (to populate
-/// `oci_manifest_refs` synchronously) and the startup backfill (to fill
-/// in any rows that pre-date this code).
-///
-/// Returns an empty vec when the body is not parseable as JSON or has no
-/// `manifests` array. Callers should treat that as a no-op rather than
-/// an error, since a stray non-conformant manifest should not block the
-/// rest of GC protection.
-pub(crate) fn extract_child_digests(body: &[u8]) -> Vec<String> {
-    let json: serde_json::Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    json.get("manifests")
-        .and_then(|m| m.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.get("digest").and_then(|d| d.as_str()))
-                .map(|s| s.to_string())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The `subject` edge of a pushed manifest, extracted once at PUT time and
-/// persisted to `oci_manifest_subjects` so the OCI 1.1 Referrers API (#3108)
-/// can answer `GET /v2/<name>/referrers/<digest>` without re-parsing stored
-/// manifests.
-#[derive(Debug, PartialEq)]
-pub(crate) struct ManifestSubject {
-    /// Digest of the manifest this one refers to (`subject.digest`).
-    pub subject_digest: String,
-    /// The referrer manifest's own media type (body `mediaType`, falling back
-    /// to the stored content type when the field is absent).
-    pub media_type: String,
-    /// Descriptor `artifactType` per distribution-spec 1.1: the manifest's
-    /// `artifactType` field, else `config.mediaType` for image manifests.
-    pub artifact_type: Option<String>,
-    /// The referrer manifest's `annotations`, copied into the descriptor.
-    pub annotations: Option<serde_json::Value>,
-}
-
-/// Extract the `subject` edge from a manifest body, if any.
-///
-/// Returns `None` for bodies without a `subject.digest` string (the common
-/// case) and for unparseable JSON — a manifest without a subject is simply
-/// not a referrer, never an error.
-pub(crate) fn extract_manifest_subject(
-    body: &[u8],
-    stored_media_type: &str,
-) -> Option<ManifestSubject> {
-    let json: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let subject_digest = json.get("subject")?.get("digest")?.as_str()?.to_string();
-    let media_type = json
-        .get("mediaType")
-        .and_then(|m| m.as_str())
-        .unwrap_or(stored_media_type)
-        .to_string();
-    let artifact_type = json
-        .get("artifactType")
-        .and_then(|a| a.as_str())
-        .map(str::to_string)
-        .or_else(|| {
-            json.get("config")
-                .and_then(|c| c.get("mediaType"))
-                .and_then(|m| m.as_str())
-                .map(str::to_string)
-        });
-    let annotations = json.get("annotations").filter(|a| a.is_object()).cloned();
-    Some(ManifestSubject {
-        subject_digest,
-        media_type,
-        artifact_type,
-        annotations,
-    })
-}
-
 /// Insert (parent_digest, child_digest, repository_id) rows into
 /// `oci_manifest_refs` for every child of an image index. Idempotent: on
 /// conflict the existing row is kept.
@@ -3240,83 +3047,6 @@ pub(crate) async fn record_oci_manifest_refs(
     .execute(db)
     .await?;
     Ok(res.rows_affected() as usize)
-}
-
-/// A single (blob_digest, kind) edge extracted from an image manifest.
-/// `kind` is `"config"` for the config blob and `"layer"` for each layer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlobRef {
-    pub digest: String,
-    pub kind: &'static str,
-}
-
-/// Parse an OCI / Docker *image* manifest body and return the blob edges
-/// it pulls in: the single `config.digest` (kind `"config"`) plus every
-/// `layers[].digest` (kind `"layer"`). Used by both the push handler (to
-/// populate `manifest_blob_refs` synchronously) and the startup backfill
-/// (to reconstruct rows for manifests that pre-date this code) for #1635.
-///
-/// Returns an empty vec when the body is not parseable as JSON or carries
-/// no `config`/`layers` blobs. An image *index* (manifest list) has
-/// neither a `config` nor a `layers` array -- it lists child manifests
-/// under `manifests[]` -- so passing an index body here yields an empty
-/// vec. Callers are still expected to gate on [`is_index_content_type`]
-/// so index manifests never reach this path, but the empty-vec behaviour
-/// makes a stray call harmless.
-///
-/// Malformed entries (missing or non-string `digest`) are skipped rather
-/// than erroring, mirroring [`extract_child_digests`]: a single
-/// non-conformant manifest must not block blob-reference recording for
-/// the rest of the corpus.
-pub fn extract_blob_refs(body: &[u8]) -> Vec<BlobRef> {
-    let json: serde_json::Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let mut refs = Vec::new();
-    if let Some(cfg) = json
-        .get("config")
-        .and_then(|c| c.get("digest"))
-        .and_then(|d| d.as_str())
-    {
-        refs.push(BlobRef {
-            digest: cfg.to_string(),
-            kind: "config",
-        });
-    }
-    if let Some(layers) = json.get("layers").and_then(|l| l.as_array()) {
-        for layer in layers {
-            if let Some(d) = layer.get("digest").and_then(|d| d.as_str()) {
-                refs.push(BlobRef {
-                    digest: d.to_string(),
-                    kind: "layer",
-                });
-            }
-        }
-    }
-    refs
-}
-
-/// Split a slice of [`BlobRef`] into the two parallel column vectors the
-/// `UNNEST`-based insert in [`record_manifest_blob_refs`] binds: the blob
-/// digests (`$2::text[]`) and their kinds (`$3::text[]`), index-aligned so
-/// row `i` pairs `digests[i]` with `kinds[i]`. Returns `None` when there
-/// is nothing to insert (empty input), letting the caller short-circuit
-/// the DB round-trip.
-///
-/// Pure and DB-free so the array-pairing logic is unit-testable without a
-/// database (the raw `sqlx::query(sqlx::AssertSqlSafe(&*...)).execute()` is exercised only by the
-/// Tier-2 integration tests).
-fn blob_refs_to_columns(refs: &[BlobRef]) -> Option<(Vec<String>, Vec<String>)> {
-    if refs.is_empty() {
-        return None;
-    }
-    // Split into parallel arrays so a single UNNEST round-trip can pair
-    // each blob digest with its kind, all against the constant
-    // manifest_digest / repo_id.
-    let blob_digests: Vec<String> = refs.iter().map(|r| r.digest.clone()).collect();
-    let kinds: Vec<String> = refs.iter().map(|r| r.kind.to_string()).collect();
-    Some((blob_digests, kinds))
 }
 
 /// Insert (manifest_digest, blob_digest, repository_id, kind) rows into
@@ -12353,41 +12083,6 @@ fn stores_own_manifests(repo_type: &str) -> bool {
     repo_type == RepositoryType::Local || repo_type == RepositoryType::Staging
 }
 
-/// Whether a string is safe to emit verbatim as an HTTP header value. A
-/// manifest `mediaType` sniffed from the (attacker-controlled) body must pass
-/// this before it becomes the `Content-Type` header, or building the response
-/// would panic on an invalid header byte (e.g. an embedded newline).
-fn is_header_safe(value: &str) -> bool {
-    axum::http::HeaderValue::from_str(value).is_ok()
-}
-
-/// Sniff the `mediaType` of a manifest out of its JSON body, if present and
-/// usable as a header value. Returns `None` for non-JSON bodies, a
-/// missing/blank `mediaType`, or a value that is not a valid header.
-fn sniff_manifest_media_type(body: &[u8]) -> Option<String> {
-    crate::formats::oci::OciHandler::parse_manifest(body)
-        .ok()
-        .and_then(|manifest| manifest.media_type)
-        .map(|media_type| media_type.trim().to_string())
-        .filter(|media_type| !media_type.is_empty() && is_header_safe(media_type))
-}
-
-/// Decide the media type to serve for a manifest body. Prefers an explicit
-/// stored value (`oci_tags.manifest_content_type`), falls back to sniffing the
-/// body's `mediaType`, and finally to the OCI image-manifest default. An
-/// untagged manifest served content-addressably has no stored content type, so
-/// the body sniff is what gives it a correct media type.
-pub(crate) fn resolve_manifest_content_type(stored: Option<&str>, body: &[u8]) -> String {
-    if let Some(stored) = stored {
-        let stored = stored.trim();
-        if !stored.is_empty() && is_header_safe(stored) {
-            return stored.to_string();
-        }
-    }
-    sniff_manifest_media_type(body)
-        .unwrap_or_else(|| crate::formats::oci::media_types::OCI_MANIFEST.to_string())
-}
-
 /// How a digest reference resolves on a repository that stores its own
 /// manifests (#1683): through the repository's `oci_manifests` row, the
 /// first-class record of the manifests it holds, scoped to the requested
@@ -15069,58 +14764,10 @@ async fn handle_get_manifest(
     )
 }
 
-/// True when a manifest reference is a tag rather than a digest
-/// (`sha256:...`). Same filter as the tags/list handler and the
-/// `docker_tag` grouping query (`POSITION(':' IN tag) = 0`): OCI tag
-/// grammar (`[a-zA-Z0-9_][a-zA-Z0-9._-]*`) can never contain `:`.
-pub(crate) fn oci_reference_is_tag(reference: &str) -> bool {
-    !reference.contains(':')
-}
-
 /// The largest descriptor `size` a pushed manifest may declare (1 PiB). A
 /// larger value is not a real blob; it only serves to overflow the sums the
 /// usage ledger is charged with (#4422).
 pub(crate) const MAX_DESCRIPTOR_SIZE: i64 = 1 << 50;
-
-/// A descriptor's declared `size`, when present and an integer.
-fn descriptor_size(descriptor: &serde_json::Value) -> Option<i64> {
-    descriptor.get("size").and_then(|s| s.as_i64())
-}
-
-/// Total image size derived from a manifest body: `config.size` plus the sum
-/// of `layers[].size`, falling back to the body length when the body is not
-/// JSON. Shared by the live manifest-PUT path and the migration importer
-/// (#2676) so both size the artifact/catalog rows identically.
-///
-/// The sizes are client- or upstream-declared, so a negative size counts as
-/// zero and the sum saturates (#4422): a forged descriptor must never drive
-/// the row negative, which would zero the repository's usage ledger.
-pub(crate) fn manifest_total_size(body: &[u8]) -> i64 {
-    if let Ok(manifest_json) = serde_json::from_slice::<serde_json::Value>(body) {
-        image_descriptors(&manifest_json)
-            .iter()
-            .map(|d| descriptor_size(d).unwrap_or(0).max(0))
-            .fold(0i64, i64::saturating_add)
-    } else {
-        body.len() as i64
-    }
-}
-
-/// The config and layer descriptors of an image manifest (empty for an
-/// index, whose children are sized by their own manifests).
-fn image_descriptors(manifest: &serde_json::Value) -> Vec<&serde_json::Value> {
-    manifest
-        .get("config")
-        .into_iter()
-        .chain(
-            manifest
-                .get("layers")
-                .and_then(|l| l.as_array())
-                .into_iter()
-                .flatten(),
-        )
-        .collect()
-}
 
 /// #4422: reject a pushed manifest whose descriptors declare a negative or
 /// absurd (`> MAX_DESCRIPTOR_SIZE`) `size` (config, layers, and an index's

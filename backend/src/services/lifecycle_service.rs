@@ -4628,7 +4628,7 @@ mod tests {
         body: &[u8],
         age_days: i64,
     ) -> String {
-        use crate::api::handlers::oci_v2::{classify_manifest, ManifestClass};
+        use crate::formats::oci::{classify_manifest, ManifestClass};
         let digest = crate::api::handlers::oci_digest::compute_sha256(body);
         let class = classify_manifest(body);
         let content_type = match class {
@@ -4854,8 +4854,9 @@ mod tests {
     /// sees its tag and leaves everything in place.
     #[tokio::test]
     async fn test_sweep_unwind_waits_for_an_in_flight_repush_6581() {
-        use crate::api::handlers::oci_v2::{persist_tag_and_refs_in_tx, ManifestClass};
+        use crate::api::handlers::oci_v2::persist_tag_and_refs_in_tx;
         use crate::api::handlers::test_db_helpers as tdh;
+        use crate::formats::oci::ManifestClass;
 
         let Some(fixture) = tdh::Fixture::setup("local", "docker").await else {
             return;

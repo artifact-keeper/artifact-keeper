@@ -9,6 +9,8 @@
 //! file in a single HTTP request. This prevents timeouts and memory exhaustion
 //! when syncing large artifacts. OCI layers use their own streaming path.
 
+use crate::storage::keys::OCI_BLOB_KEY_PREFIX;
+
 use crate::services::cluster_work::{Claimed, WorkerIdentity};
 use crate::services::peer_instance_service::RETRACT_TASK;
 use crate::services::upstream_pause::{self, UpstreamPauseGate};
@@ -2129,9 +2131,6 @@ async fn peer_already_holds_pushed_bytes(
 // OCI/Docker manifest replication (#4790)
 // ---------------------------------------------------------------------------
 
-/// Prefix of every final, content-addressed OCI blob key (mirrors
-/// `oci_v2::OCI_BLOB_KEY_PREFIX`).
-const OCI_BLOB_KEY_PREFIX: &str = "oci-blobs/";
 /// Prefix of every OCI manifest storage key (mirrors
 /// `oci_v2::manifest_storage_key`).
 const OCI_MANIFEST_KEY_PREFIX: &str = "oci-manifests/";

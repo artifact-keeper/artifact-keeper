@@ -7816,7 +7816,7 @@ fn oci_upload_keys_owned_by_deleted_repo(backend: &str, keys: Vec<String>) -> Ve
         return keys;
     }
     keys.into_iter()
-        .filter(|key| !key.starts_with(crate::api::handlers::oci_v2::OCI_BLOB_KEY_PREFIX))
+        .filter(|key| !key.starts_with(crate::storage::keys::OCI_BLOB_KEY_PREFIX))
         .collect()
 }
 

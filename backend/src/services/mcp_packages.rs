@@ -1172,9 +1172,7 @@ async fn resolve_oci_package(
         .storage_for_repo(&location)
         .map_err(|e| McpError::Internal(e.to_string()))?;
     let body = storage
-        .get(&crate::api::handlers::oci_v2::manifest_storage_key(
-            &found.digest,
-        ))
+        .get(&crate::storage::keys::manifest_storage_key(&found.digest))
         .await
         .map_err(|_| McpError::PackageNotFound {
             index,

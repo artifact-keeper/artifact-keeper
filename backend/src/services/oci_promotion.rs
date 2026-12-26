@@ -22,12 +22,13 @@ use bytes::Bytes;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::handlers::oci_v2::{
-    classify_manifest, extract_blob_refs, extract_child_digests, manifest_storage_key,
-    manifest_total_size, persist_tag_and_refs_in_tx, resolve_manifest_content_type,
-    upsert_manifest_artifact, ManifestClass,
-};
+use crate::api::handlers::oci_v2::{persist_tag_and_refs_in_tx, upsert_manifest_artifact};
 use crate::error::{AppError, Result};
+use crate::formats::oci::{
+    classify_manifest, extract_blob_refs, extract_child_digests, manifest_total_size,
+    resolve_manifest_content_type, ManifestClass,
+};
+use crate::storage::keys::manifest_storage_key;
 use crate::storage::StorageBackend;
 use crate::util::oci_digest::compute_sha256;
 
@@ -394,7 +395,7 @@ mod tests {
     #[test]
     fn manifest_lock_digests_are_every_manifest_and_child_sorted_once() {
         use super::{PreparedOciImage, WalkedManifest};
-        use crate::api::handlers::oci_v2::ManifestClass;
+        use crate::formats::oci::ManifestClass;
         let (a, b, c) = (
             format!("sha256:{}", "a".repeat(64)),
             format!("sha256:{}", "b".repeat(64)),

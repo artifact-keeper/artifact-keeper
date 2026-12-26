@@ -19,8 +19,8 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::api::handlers::oci_v2::{blob_storage_key, manifest_storage_key};
 use crate::error::{AppError, Result};
+use crate::storage::keys::{blob_storage_key, manifest_storage_key};
 use crate::storage::StorageBackend;
 
 pub const MEDIA_OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";

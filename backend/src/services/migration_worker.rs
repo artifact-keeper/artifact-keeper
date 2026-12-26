@@ -2663,11 +2663,8 @@ impl MigrationWorker {
         // would reproduce the unpullable-tag bug this fixes.
         let oci_manifest_class = match &oci_manifest_body {
             Some(body) => {
-                let class = crate::api::handlers::oci_v2::classify_manifest(body);
-                if matches!(
-                    class,
-                    crate::api::handlers::oci_v2::ManifestClass::Malformed
-                ) {
+                let class = crate::formats::oci::classify_manifest(body);
+                if matches!(class, crate::formats::oci::ManifestClass::Malformed) {
                     return Err(MigrationError::Other(format!(
                         "Docker/OCI manifest '{artifact_path}' is neither an image manifest nor an image index (or is not valid JSON)"
                     )));
@@ -2738,9 +2735,9 @@ impl MigrationWorker {
         // keeps the generic CAS key. The `artifacts` row below points at the
         // same key in all cases, so the UI/download API keep working.
         let storage_key = match &oci_role {
-            OciRole::Blob { digest } => crate::api::handlers::oci_v2::blob_storage_key(digest),
+            OciRole::Blob { digest } => crate::storage::keys::blob_storage_key(digest),
             OciRole::Manifest { .. } => {
-                crate::api::handlers::oci_v2::manifest_storage_key(&computed_digest)
+                crate::storage::keys::manifest_storage_key(&computed_digest)
             }
             OciRole::NotOci => ArtifactService::storage_key_from_checksum(&sha256_hex),
         };
@@ -2825,11 +2822,9 @@ impl MigrationWorker {
                 let manifest_content_type = match (&oci_manifest_body, &oci_manifest_class) {
                     (Some(body), Some(class)) => Some(bounded_manifest_media_type(
                         class,
-                        crate::api::handlers::oci_v2::stored_media_type_for(
+                        crate::formats::oci::stored_media_type_for(
                             class,
-                            &crate::api::handlers::oci_v2::resolve_manifest_content_type(
-                                None, body,
-                            ),
+                            &crate::formats::oci::resolve_manifest_content_type(None, body),
                         ),
                     )),
                     _ => None,
@@ -3272,10 +3267,10 @@ r#"
                         // multi-arch index (whose own body carries no
                         // layers).
                         (OciRole::Manifest { .. }, Some(body)) => {
-                            let base = crate::api::handlers::oci_v2::manifest_total_size(body);
+                            let base = crate::formats::oci::manifest_total_size(body);
                             let child_sum = if matches!(
                                 oci_manifest_class,
-                                Some(crate::api::handlers::oci_v2::ManifestClass::Index)
+                                Some(crate::formats::oci::ManifestClass::Index)
                             ) {
                                 crate::api::handlers::oci_v2::index_child_artifact_size_sum(
                                     &self.db,
@@ -4438,7 +4433,7 @@ pub(crate) fn migration_artifact_identity(
 ///
 /// A Docker/OCI manifest's `artifacts.size_bytes` is the sum of its referenced
 /// config and layer sizes (matching the live push path's
-/// [`crate::api::handlers::oci_v2::manifest_total_size`]), not the manifest
+/// [`crate::formats::oci::manifest_total_size`]), not the manifest
 /// body's own byte count — the body is a few hundred bytes of JSON while the
 /// image it references is far larger on disk. Everything else keeps the
 /// transferred byte count.
@@ -4448,9 +4443,7 @@ pub(crate) fn migration_artifact_size_bytes(
     content_size: i64,
 ) -> i64 {
     match (oci_role, oci_manifest_body) {
-        (OciRole::Manifest { .. }, Some(body)) => {
-            crate::api::handlers::oci_v2::manifest_total_size(body)
-        }
+        (OciRole::Manifest { .. }, Some(body)) => crate::formats::oci::manifest_total_size(body),
         _ => content_size,
     }
 }
@@ -4511,7 +4504,7 @@ pub(crate) fn migration_catalog_entry(
     match oci_role {
         OciRole::Blob { .. } => None,
         OciRole::Manifest { image, reference } => {
-            if crate::api::handlers::oci_v2::oci_reference_is_tag(reference) {
+            if crate::formats::oci::oci_reference_is_tag(reference) {
                 Some(CatalogEntry {
                     name: image.clone(),
                     version: reference.clone(),
@@ -4754,14 +4747,14 @@ async fn retire_rows_at_paths(
 pub(crate) const MAX_STORED_CONTENT_TYPE_LEN: usize = 255;
 
 pub(crate) fn bounded_manifest_media_type(
-    class: &crate::api::handlers::oci_v2::ManifestClass,
+    class: &crate::formats::oci::ManifestClass,
     media_type: String,
 ) -> String {
     if media_type.len() <= MAX_STORED_CONTENT_TYPE_LEN {
         return media_type;
     }
     match class {
-        crate::api::handlers::oci_v2::ManifestClass::Index => {
+        crate::formats::oci::ManifestClass::Index => {
             crate::formats::oci::media_types::OCI_INDEX.to_string()
         }
         _ => crate::formats::oci::media_types::OCI_MANIFEST.to_string(),
@@ -4801,7 +4794,7 @@ pub(crate) fn normalize_digest_segment(segment: &str) -> Option<String> {
 ///
 /// Whether a manifest is an image or an index is NOT decided here — that
 /// classification comes from the downloaded bytes
-/// ([`crate::api::handlers::oci_v2::classify_manifest`]), never the filename.
+/// ([`crate::formats::oci::classify_manifest`]), never the filename.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OciRole {
     /// A manifest (image or index). `image` is the image name within the
@@ -5679,7 +5672,7 @@ mod tests {
 
     #[test]
     fn test_bounded_manifest_media_type_falls_back_to_class_default_when_too_long() {
-        use crate::api::handlers::oci_v2::ManifestClass;
+        use crate::formats::oci::ManifestClass;
         let docker = "application/vnd.docker.distribution.manifest.v2+json".to_string();
         assert_eq!(
             bounded_manifest_media_type(&ManifestClass::Image, docker.clone()),

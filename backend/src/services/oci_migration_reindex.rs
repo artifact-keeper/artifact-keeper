@@ -569,18 +569,15 @@ async fn process_candidate(
         ));
     }
 
-    let class = crate::api::handlers::oci_v2::classify_manifest(&body);
-    if matches!(
-        class,
-        crate::api::handlers::oci_v2::ManifestClass::Malformed
-    ) {
+    let class = crate::formats::oci::classify_manifest(&body);
+    if matches!(class, crate::formats::oci::ManifestClass::Malformed) {
         return Err("body is neither an image manifest nor an image index".to_string());
     }
 
     // Copy the bytes to the digest-addressed key the V2 pull path reads.
     // The CAS copy is left in place (the `artifacts` row still points at
     // it); manifests are tiny so the duplication is negligible.
-    let manifest_key = crate::api::handlers::oci_v2::manifest_storage_key(&digest);
+    let manifest_key = crate::storage::keys::manifest_storage_key(&digest);
     let already_stored = storage.exists(&manifest_key).await.unwrap_or(false);
     if !already_stored {
         storage
@@ -597,9 +594,9 @@ async fn process_candidate(
     // Media type from the BODY's own `mediaType` (no client header exists
     // here); a Docker schema2 body stored under the OCI media type makes
     // `docker pull` reject the manifest as a mediaType mismatch.
-    let content_type = crate::api::handlers::oci_v2::stored_media_type_for(
+    let content_type = crate::formats::oci::stored_media_type_for(
         &class,
-        &crate::api::handlers::oci_v2::resolve_manifest_content_type(None, &body),
+        &crate::formats::oci::resolve_manifest_content_type(None, &body),
     );
     // #6805: insert the tag only if it is missing. This row was selected
     // because no tag names its digest, which is also true when a later push
@@ -634,8 +631,8 @@ async fn process_candidate(
     // Children whose bytes were never migrated are logged and left for a
     // re-migration — the parent tag resolving is strictly better than nothing.
     let mut children_registered = 0usize;
-    if matches!(class, crate::api::handlers::oci_v2::ManifestClass::Index) {
-        for child_digest in crate::api::handlers::oci_v2::extract_child_digests(&body) {
+    if matches!(class, crate::formats::oci::ManifestClass::Index) {
+        for child_digest in crate::formats::oci::extract_child_digests(&body) {
             match register_child_manifest_from_artifacts(
                 db,
                 registry,
@@ -683,7 +680,7 @@ async fn register_present_blobs(
     body: &[u8],
 ) -> Result<usize, String> {
     let mut registered = 0usize;
-    for blob_ref in crate::api::handlers::oci_v2::extract_blob_refs(body) {
+    for blob_ref in crate::formats::oci::extract_blob_refs(body) {
         let Some(hex) = blob_ref.digest.strip_prefix("sha256:") else {
             continue;
         };
@@ -784,15 +781,12 @@ async fn register_child_manifest_from_artifacts(
             computed, child_digest
         ));
     }
-    let class = crate::api::handlers::oci_v2::classify_manifest(&body);
-    if matches!(
-        class,
-        crate::api::handlers::oci_v2::ManifestClass::Malformed
-    ) {
+    let class = crate::formats::oci::classify_manifest(&body);
+    if matches!(class, crate::formats::oci::ManifestClass::Malformed) {
         return Err(format!("child manifest {} is malformed", child_digest));
     }
 
-    let manifest_key = crate::api::handlers::oci_v2::manifest_storage_key(child_digest);
+    let manifest_key = crate::storage::keys::manifest_storage_key(child_digest);
     if !storage.exists(&manifest_key).await.unwrap_or(false) {
         storage
             .put(&manifest_key, body.clone())
@@ -803,9 +797,9 @@ async fn register_child_manifest_from_artifacts(
     let child_blobs =
         register_present_blobs(db, candidate.repository_id, &candidate.path, &body).await?;
 
-    let content_type = crate::api::handlers::oci_v2::stored_media_type_for(
+    let content_type = crate::formats::oci::stored_media_type_for(
         &class,
-        &crate::api::handlers::oci_v2::resolve_manifest_content_type(None, &body),
+        &crate::formats::oci::resolve_manifest_content_type(None, &body),
     );
     crate::api::handlers::oci_v2::persist_tag_and_refs(
         db,

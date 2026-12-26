@@ -27,25 +27,19 @@
    "api": 2
   },
   "services/mcp_packages.rs": {
-   "api": 4
+   "api": 3
   },
   "services/mcp_virtual_serve.rs": {
    "api": 4
   },
   "services/migration_worker.rs": {
-   "api": 22
-  },
-  "services/oci_inspect.rs": {
-   "api": 1
+   "api": 10
   },
   "services/oci_manifest_refs_backfill.rs": {
    "api": 1
   },
-  "services/oci_manifests.rs": {
-   "api": 2
-  },
   "services/oci_migration_reindex.rs": {
-   "api": 15
+   "api": 2
   },
   "services/oci_promotion.rs": {
    "api": 1

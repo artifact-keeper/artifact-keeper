@@ -40,11 +40,10 @@ use std::sync::Arc;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::api::handlers::oci_v2::{
-    classify_manifest, extract_manifest_subject, manifest_storage_key, stored_media_type_for,
-};
+use crate::formats::oci::{classify_manifest, extract_manifest_subject, stored_media_type_for};
 use crate::services::cluster_lock::{ClusterLock, PgAdvisoryLock};
 use crate::services::manifest_blob_refs_backfill::check_manifest_size;
+use crate::storage::keys::manifest_storage_key;
 use crate::storage::{StorageLocation, StorageRegistry};
 use crate::util::oci_digest::compute_sha256;
 
@@ -654,9 +653,7 @@ pub(crate) async fn hold_target_with(
             .bind(digest_path)
             .bind(format!("{name}:{held_digest}"))
             .bind(seen)
-            .bind(crate::api::handlers::oci_v2::manifest_storage_key(
-                &held_digest,
-            ))
+            .bind(crate::storage::keys::manifest_storage_key(&held_digest))
             .bind(&held_digest)
             .fetch_optional(&mut *db)
             .await?
@@ -1964,9 +1961,10 @@ async fn run_maintenance_every(db: PgPool, registry: Arc<StorageRegistry>, inter
 mod tests {
     use super::*;
     use crate::api::handlers::oci_v2::{
-        delete_oci_manifest_and_artifacts, persist_tag_and_refs, ManifestClass, OciIndexDeleteScope,
+        delete_oci_manifest_and_artifacts, persist_tag_and_refs, OciIndexDeleteScope,
     };
     use crate::api::handlers::test_db_helpers as tdh;
+    use crate::formats::oci::ManifestClass;
     use crate::storage::StorageBackend;
 
     type Ts = chrono::DateTime<chrono::Utc>;
