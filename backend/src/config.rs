@@ -389,6 +389,10 @@ pub fn secret_env_present(name: &str) -> bool {
 /// Default for [`Config::http_header_read_timeout_secs`] (#4665).
 pub const DEFAULT_HTTP_HEADER_READ_TIMEOUT_SECS: u64 = 10;
 
+/// Default for [`Config::http_keep_alive_timeout_secs`] (#7509): longer than
+/// ingress-nginx's 60 s upstream idle timeout.
+pub const DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS: u64 = 75;
+
 /// Default listen IP for the gRPC and metrics listeners (#2161): every
 /// interface, which is what both listeners hard-coded before they were
 /// configurable.
@@ -1674,15 +1678,24 @@ pub struct Config {
 
     /// How long, in seconds, an HTTP/1 connection may take to deliver a
     /// complete request head (request line plus headers) on the API and
-    /// metrics listeners (#4665). A client that connects and trickles header
-    /// bytes is disconnected when it expires, and
-    /// `ak_http_header_read_timeouts_total` is incremented, instead of
-    /// holding a socket open for as long as it likes. The clock restarts for
-    /// each request on a keep-alive connection, so an idle keep-alive
-    /// connection is closed after the same interval. HTTP/2 connections are
+    /// metrics listeners, measured from the first byte of the head (#4665).
+    /// A client that connects and trickles header bytes is disconnected when
+    /// it expires, and `ak_http_header_read_timeouts_total` is incremented,
+    /// instead of holding a socket open for as long as it likes. Idle
+    /// keep-alive connections are bounded separately by
+    /// [`Config::http_keep_alive_timeout_secs`]. HTTP/2 connections are
     /// unaffected. Env var: `HTTP_HEADER_READ_TIMEOUT_SECS`. Default 10. Set
     /// to 0 to disable the timeout.
     pub http_header_read_timeout_secs: u64,
+
+    /// How long, in seconds, an idle HTTP/1 keep-alive connection is held open
+    /// waiting for the next request on the API and metrics listeners (#7509).
+    /// Keep this above a reverse proxy's upstream idle timeout (ingress-nginx
+    /// keeps connections for 60 s by default), so the proxy does not send a
+    /// request just as the backend closes the connection. HTTP/2 connections
+    /// are unaffected. Env var: `HTTP_KEEP_ALIVE_TIMEOUT_SECS`. Default 75. Set
+    /// to 0 to disable the timeout.
+    pub http_keep_alive_timeout_secs: u64,
 
     /// Accept-queue length requested for the API listener (#4647): how many
     /// completed TCP handshakes the kernel holds while the process has not
@@ -2288,6 +2301,7 @@ redacted_debug!(Config {
     show global_request_timeout_secs,
     show proxy_scan_queue_wait_secs,
     show http_header_read_timeout_secs,
+    show http_keep_alive_timeout_secs,
     show http_listen_backlog,
     show upload_progress_window_secs,
     show upload_min_progress_bytes,
@@ -2470,6 +2484,7 @@ impl Default for Config {
             global_request_timeout_secs: 120,
             proxy_scan_queue_wait_secs: 60,
             http_header_read_timeout_secs: DEFAULT_HTTP_HEADER_READ_TIMEOUT_SECS,
+            http_keep_alive_timeout_secs: DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS,
             http_listen_backlog: 0,
             upload_progress_window_secs: 60,
             upload_min_progress_bytes: 16 * 1024,
@@ -2576,6 +2591,13 @@ impl Config {
     pub fn http_header_read_timeout(&self) -> Option<std::time::Duration> {
         (self.http_header_read_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(self.http_header_read_timeout_secs))
+    }
+
+    /// The HTTP/1 idle keep-alive timeout to hand the server (#7509); `None`
+    /// when `HTTP_KEEP_ALIVE_TIMEOUT_SECS=0` turned it off.
+    pub fn http_keep_alive_timeout(&self) -> Option<std::time::Duration> {
+        (self.http_keep_alive_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.http_keep_alive_timeout_secs))
     }
 
     /// The explicit API-listener backlog, or `None` for the OS maximum
@@ -2919,6 +2941,10 @@ impl Config {
             http_header_read_timeout_secs: env_parse(
                 "HTTP_HEADER_READ_TIMEOUT_SECS",
                 DEFAULT_HTTP_HEADER_READ_TIMEOUT_SECS,
+            ),
+            http_keep_alive_timeout_secs: env_parse(
+                "HTTP_KEEP_ALIVE_TIMEOUT_SECS",
+                DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS,
             ),
             http_listen_backlog: env_parse("HTTP_LISTEN_BACKLOG", 0_u32),
             upload_progress_window_secs: env_parse("UPLOAD_PROGRESS_WINDOW_SECS", 60_u64),
@@ -4069,36 +4095,103 @@ mod tests {
     /// value, treats 0 as "off", and falls back to the default on garbage.
     #[test]
     fn test_http_header_read_timeout_parsing() {
+        type Raw = Option<&'static str>;
+        type Expected = (
+            Raw,
+            u64,
+            Option<std::time::Duration>,
+            Raw,
+            u64,
+            Option<std::time::Duration>,
+        );
         let _lock = ENV_MUTEX.lock().unwrap();
         let saved_db = env::var("DATABASE_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
-        let saved = env::var("HTTP_HEADER_READ_TIMEOUT_SECS").ok();
+        let saved_header = env::var("HTTP_HEADER_READ_TIMEOUT_SECS").ok();
+        let saved_keep_alive = env::var("HTTP_KEEP_ALIVE_TIMEOUT_SECS").ok();
         env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
-        let cases: [(Option<&str>, u64, Option<std::time::Duration>); 4] = [
-            (None, 10, Some(std::time::Duration::from_secs(10))),
-            (Some("3"), 3, Some(std::time::Duration::from_secs(3))),
-            (Some("0"), 0, None),
-            (Some("ten"), 10, Some(std::time::Duration::from_secs(10))),
+        let cases: [Expected; 5] = [
+            (
+                None,
+                10,
+                Some(std::time::Duration::from_secs(10)),
+                None,
+                75,
+                Some(std::time::Duration::from_secs(75)),
+            ),
+            (
+                Some("3"),
+                3,
+                Some(std::time::Duration::from_secs(3)),
+                Some("20"),
+                20,
+                Some(std::time::Duration::from_secs(20)),
+            ),
+            (Some("0"), 0, None, Some("0"), 0, None),
+            (
+                Some("ten"),
+                10,
+                Some(std::time::Duration::from_secs(10)),
+                Some("seventy-five"),
+                75,
+                Some(std::time::Duration::from_secs(75)),
+            ),
+            (
+                Some("5"),
+                5,
+                Some(std::time::Duration::from_secs(5)),
+                Some("30"),
+                30,
+                Some(std::time::Duration::from_secs(30)),
+            ),
         ];
-        for (raw, secs, timeout) in cases {
-            match raw {
+        for (header_raw, header_secs, header_timeout, keep_raw, keep_secs, keep_timeout) in cases {
+            match header_raw {
                 Some(v) => env::set_var("HTTP_HEADER_READ_TIMEOUT_SECS", v),
                 None => env::remove_var("HTTP_HEADER_READ_TIMEOUT_SECS"),
             }
+            match keep_raw {
+                Some(v) => env::set_var("HTTP_KEEP_ALIVE_TIMEOUT_SECS", v),
+                None => env::remove_var("HTTP_KEEP_ALIVE_TIMEOUT_SECS"),
+            }
             let config = Config::from_env().expect("config should load");
-            assert_eq!(config.http_header_read_timeout_secs, secs, "{raw:?}");
-            assert_eq!(config.http_header_read_timeout(), timeout, "{raw:?}");
+            assert_eq!(
+                config.http_header_read_timeout_secs, header_secs,
+                "{header_raw:?}"
+            );
+            assert_eq!(
+                config.http_header_read_timeout(),
+                header_timeout,
+                "{header_raw:?}"
+            );
+            assert_eq!(
+                config.http_keep_alive_timeout_secs, keep_secs,
+                "{keep_raw:?}"
+            );
+            assert_eq!(
+                config.http_keep_alive_timeout(),
+                keep_timeout,
+                "{keep_raw:?}"
+            );
         }
         assert_eq!(
             Config::default().http_header_read_timeout_secs,
             DEFAULT_HTTP_HEADER_READ_TIMEOUT_SECS
         );
+        assert_eq!(
+            Config::default().http_keep_alive_timeout_secs,
+            DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS
+        );
 
-        match saved {
+        match saved_header {
             Some(v) => env::set_var("HTTP_HEADER_READ_TIMEOUT_SECS", v),
             None => env::remove_var("HTTP_HEADER_READ_TIMEOUT_SECS"),
+        }
+        match saved_keep_alive {
+            Some(v) => env::set_var("HTTP_KEEP_ALIVE_TIMEOUT_SECS", v),
+            None => env::remove_var("HTTP_KEEP_ALIVE_TIMEOUT_SECS"),
         }
         match saved_db {
             Some(v) => env::set_var("DATABASE_URL", v),

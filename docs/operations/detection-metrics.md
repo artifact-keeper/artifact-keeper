@@ -30,7 +30,7 @@ sum by (surface, reason) (increase(ak_auth_failures_total[15m]))
 | Metric | Type | Labels | Moves when |
 |---|---|---|---|
 | `ak_http_connections_open` | gauge | none | a TCP connection is accepted (+1) and when hyper finishes with it (-1), however it ends |
-| `ak_http_header_read_timeouts_total` | counter | none | a connection is closed because the client did not send a complete request head within `HTTP_HEADER_READ_TIMEOUT_SECS` (#4665); idle keep-alive closes are not counted |
+| `ak_http_header_read_timeouts_total` | counter | none | a connection is closed because the client did not send a complete request head within `HTTP_HEADER_READ_TIMEOUT_SECS` (#4665); idle keep-alive closes by `HTTP_KEEP_ALIVE_TIMEOUT_SECS` (#7509) are not counted |
 
 `ak_http_connections_open` includes idle keep-alive connections and
 connections still sending a request head. A slow-connection hold shows as this
