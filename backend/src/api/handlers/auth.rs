@@ -174,6 +174,10 @@ pub fn protected_router() -> Router<SharedState> {
         .route("/ticket", post(create_download_ticket))
         .route("/tokens", post(create_api_token))
         .route("/tokens/:token_id", delete(revoke_api_token))
+        .route(
+            "/tokens/repo-selector/preview",
+            post(preview_token_repo_selector),
+        )
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -1039,6 +1043,106 @@ pub async fn revoke_api_token(
     Ok(())
 }
 
+/// Preview a personal token's repository selector request
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewTokenRepoSelectorRequest {
+    /// The `repo_selector` of a `POST /api/v1/auth/tokens` request
+    #[schema(value_type = Object)]
+    pub repo_selector: serde_json::Value,
+}
+
+/// Preview a personal token's repository selector response
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PreviewTokenRepoSelectorResponse {
+    /// Repositories the selector matches that the caller can read
+    pub matched_repositories: Vec<super::service_accounts::MatchedRepoResponse>,
+    /// Number of `matched_repositories`
+    pub total: usize,
+}
+
+/// Preview which repositories a personal token's selector would reach
+///
+/// The self-service counterpart of the service-account preview (#1333 in
+/// artifact-keeper-web). A selector only narrows the owner's own access, so
+/// the answer is the match filtered to what the caller can read, by the rule
+/// `require_visible` applies. A repository the caller cannot read is left out
+#[utoipa::path(
+    post,
+    path = "/tokens/repo-selector/preview",
+    context_path = "/api/v1/auth",
+    tag = "auth",
+    security(("bearer_auth" = [])),
+    request_body = PreviewTokenRepoSelectorRequest,
+    responses(
+        (status = 200, description = "Matched repositories the caller can read", body = PreviewTokenRepoSelectorResponse),
+        (status = 400, description = "Unknown field, or a repo_selector that does not restrict", body = super::super::openapi::ErrorResponse),
+        (status = 401, description = "Not authenticated", body = super::super::openapi::ErrorResponse),
+        (status = 413, description = "Request body too large", body = super::super::openapi::ErrorResponse),
+        (status = 500, description = "Database error", body = super::super::openapi::ErrorResponse),
+    )
+)]
+pub async fn preview_token_repo_selector(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Json(payload): Json<PreviewTokenRepoSelectorRequest>,
+) -> Result<Json<PreviewTokenRepoSelectorResponse>> {
+    use crate::models::repository::RepositoryVisibility;
+    use crate::services::repo_selector_service::{
+        parse_token_selector_strict, validate_token_repo_selector, RepoSelectorService,
+    };
+    use crate::services::repository_service::{RepoAccess, RepositoryService};
+
+    // The same 400s the mint answers for this selector
+    validate_token_repo_selector(&payload.repo_selector)?;
+    let selector = parse_token_selector_strict(&payload.repo_selector)
+        .map_err(|e| AppError::Validation(format!("Invalid repo_selector: {e}")))?;
+
+    let matched = RepoSelectorService::new(state.db.clone())
+        .resolve(&selector)
+        .await?;
+    let ids: Vec<Uuid> = matched.iter().map(|r| r.id).collect();
+    let visibilities: Vec<(Uuid, RepositoryVisibility)> =
+        sqlx::query_as("SELECT id, visibility FROM repositories WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+    let mut readable =
+        super::last_promotion::readable_repo_ids(&state.db, visibilities.clone(), Some(&auth))
+            .await;
+    // A grant without the read action lists a private repository but does not
+    // read it, `require_visible` checks the action too (#3331)
+    let private: Vec<Uuid> = visibilities
+        .iter()
+        .filter(|(id, v)| *v == RepositoryVisibility::Private && readable.contains(id))
+        .map(|(id, _)| *id)
+        .collect();
+    if !auth.is_admin && !private.is_empty() {
+        let can_read: std::collections::HashSet<Uuid> = RepositoryService::new(state.db.clone())
+            .repo_ids_user_can_access(&private, auth.user_id, RepoAccess::READ)
+            .await?
+            .into_iter()
+            .collect();
+        readable.retain(|id| !private.contains(id) || can_read.contains(id));
+    }
+
+    let items: Vec<super::service_accounts::MatchedRepoResponse> = matched
+        .into_iter()
+        .filter(|r| readable.contains(&r.id))
+        .map(|r| super::service_accounts::MatchedRepoResponse {
+            id: r.id,
+            key: r.key,
+            format: r.format,
+        })
+        .collect();
+
+    Ok(Json(PreviewTokenRepoSelectorResponse {
+        total: items.len(),
+        matched_repositories: items,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Download tickets
 // ---------------------------------------------------------------------------
@@ -1251,6 +1355,7 @@ pub async fn create_download_ticket(
         get_current_user,
         create_api_token,
         revoke_api_token,
+        preview_token_repo_selector,
         create_download_ticket,
     ),
     components(schemas(
@@ -1262,6 +1367,8 @@ pub async fn create_download_ticket(
         UserResponse,
         CreateApiTokenRequest,
         CreateApiTokenResponse,
+        PreviewTokenRepoSelectorRequest,
+        PreviewTokenRepoSelectorResponse,
         CreateTicketRequest,
         TicketResponse,
     ))
@@ -4430,6 +4537,268 @@ mod personal_token_repo_selector_tests {
             .execute(&rig.pool)
             .await;
         cleanup(&rig).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // artifact-keeper-web#1333: a personal token's selector preview, for
+    // callers that are not instance administrators
+    // -----------------------------------------------------------------------
+
+    const PREVIEW: &str = "/auth/tokens/repo-selector/preview";
+
+    /// Repositories next to the rig's granted A and B: a private one the user
+    /// holds no grant on, an internal one and a public one
+    struct Others {
+        hidden: (Uuid, String),
+        internal: (Uuid, String),
+        public: (Uuid, String),
+    }
+
+    async fn others(rig: &Rig) -> Others {
+        let mut made = Vec::new();
+        for visibility in ["private", "internal", "public"] {
+            let (id, key, _) = tdh::create_repo(&rig.pool, "local", "ansible").await;
+            sqlx::query(
+                "UPDATE repositories SET visibility = $2::repository_visibility WHERE id = $1",
+            )
+            .bind(id)
+            .bind(visibility)
+            .execute(&rig.pool)
+            .await
+            .unwrap();
+            made.push((id, key));
+        }
+        let mut made = made.into_iter();
+        Others {
+            hidden: made.next().unwrap(),
+            internal: made.next().unwrap(),
+            public: made.next().unwrap(),
+        }
+    }
+
+    async fn drop_others(rig: &Rig, o: &Others) {
+        for (id, _) in [&o.hidden, &o.internal, &o.public] {
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(id)
+                .execute(&rig.pool)
+                .await;
+        }
+    }
+
+    fn matched_keys(resp: &serde_json::Value) -> Vec<String> {
+        let mut keys: Vec<String> = resp["matched_repositories"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no matched_repositories: {resp}"))
+            .iter()
+            .map(|r| r["key"].as_str().unwrap().to_string())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn sorted(keys: &[&String]) -> Vec<String> {
+        let mut keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+        keys.sort();
+        keys
+    }
+
+    #[tokio::test]
+    async fn token_selector_preview_lists_only_what_the_caller_can_read_1333() {
+        let Some(rig) = setup().await else {
+            return;
+        };
+        let o = others(&rig).await;
+        let every = json!({"repo_selector": {"match_repos": [
+            rig.repo_a.0, rig.repo_b.0, o.hidden.0, o.internal.0, o.public.0,
+        ]}});
+        let readable = sorted(&[&rig.repo_a.1, &rig.repo_b.1, &o.internal.1, &o.public.1]);
+
+        let (status, resp) = post(&rig, Cred::Session(session(&rig)), PREVIEW, every.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(matched_keys(&resp), readable, "{resp}");
+        assert_eq!(resp["total"], 4, "{resp}");
+
+        // A bearer token through the production auth middleware answers the same
+        let (status, minted) =
+            mint(&rig, json!({"name": "all", "scopes": ["read:artifacts"]})).await;
+        assert_eq!(status, StatusCode::OK, "{minted}");
+        let token = minted["token"].as_str().unwrap().to_string();
+        let (status, resp) = post(&rig, Cred::Token(&token), PREVIEW, every.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(matched_keys(&resp), readable, "{resp}");
+
+        // Every criterion, not only `match_repos`, leaves the hidden one out
+        for selector in [
+            json!({"match_repos": [o.hidden.0]}),
+            json!({"match_pattern": o.hidden.1}),
+            json!({"match_formats": ["ansible"], "match_pattern": o.hidden.1}),
+        ] {
+            let (status, resp) = post(
+                &rig,
+                Cred::Session(session(&rig)),
+                PREVIEW,
+                json!({"repo_selector": selector}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{selector} -> {resp}");
+            assert_eq!(resp["total"], 0, "{selector} -> {resp}");
+            assert!(
+                !resp.to_string().contains(&o.hidden.1),
+                "{selector} -> {resp}"
+            );
+        }
+
+        // Control: an administrator is shown the hidden repository, so the
+        // filter is the caller's access and not the selector
+        let admin = tdh::admin_auth(rig.user_id, &rig.username);
+        let (status, resp) = post(&rig, Cred::Session(admin), PREVIEW, every).await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["total"], 5, "{resp}");
+
+        drop_others(&rig, &o).await;
+        cleanup(&rig).await;
+    }
+
+    /// A repository-restricted token previews within its own restriction,
+    /// as `require_visible` reads it: public repositories stay readable
+    #[tokio::test]
+    async fn token_selector_preview_from_a_scoped_token_stays_in_its_scope_1333() {
+        let Some(rig) = setup().await else {
+            return;
+        };
+        let o = others(&rig).await;
+        let parent = parent_scoped_to_a(&rig).await;
+        let (status, resp) = post(
+            &rig,
+            Cred::Token(&parent),
+            PREVIEW,
+            json!({"repo_selector": {"match_repos": [
+                rig.repo_a.0, rig.repo_b.0, o.hidden.0, o.internal.0, o.public.0,
+            ]}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(
+            matched_keys(&resp),
+            sorted(&[&rig.repo_a.1, &o.public.1]),
+            "{resp}"
+        );
+
+        drop_others(&rig, &o).await;
+        cleanup(&rig).await;
+    }
+
+    #[tokio::test]
+    async fn token_selector_preview_refuses_what_the_mint_refuses_1333() {
+        let Some(rig) = setup().await else {
+            return;
+        };
+        for body in [
+            json!({"repo_selector": {}}),
+            json!({"repo_selector": {"match_format": ["ansible"]}}),
+            json!({"repo_selector": "ansible"}),
+            json!({}),
+            // The service-account preview's field: no other account's grants
+            // can be asked about here
+            json!({"repo_selector": {"match_formats": ["ansible"]}, "service_account_id": rig.user_id}),
+        ] {
+            let (status, resp) =
+                post(&rig, Cred::Session(session(&rig)), PREVIEW, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body} -> {resp}");
+        }
+
+        // No credential: the production auth middleware answers 401
+        let (status, resp) = post(
+            &rig,
+            Cred::Token("not-a-token"),
+            PREVIEW,
+            json!({"repo_selector": {"match_formats": ["ansible"]}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{resp}");
+
+        cleanup(&rig).await;
+    }
+
+    /// A grant without `read` lists a private repository in the repository
+    /// list but does not read it, so the preview leaves it out too
+    #[tokio::test]
+    async fn token_selector_preview_needs_the_read_action_1333() {
+        let Some(rig) = setup().await else {
+            return;
+        };
+        let (write_only, write_only_key, _) = tdh::create_repo(&rig.pool, "local", "ansible").await;
+        tdh::grant_permission(
+            &rig.pool,
+            "user",
+            rig.user_id,
+            "repository",
+            write_only,
+            &["write"],
+        )
+        .await;
+        let (status, resp) = post(
+            &rig,
+            Cred::Session(session(&rig)),
+            PREVIEW,
+            json!({"repo_selector": {"match_repos": [rig.repo_a.0, write_only]}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(matched_keys(&resp), sorted(&[&rig.repo_a.1]), "{resp}");
+        assert!(!resp.to_string().contains(&write_only_key), "{resp}");
+
+        let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+            .bind(write_only)
+            .execute(&rig.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(write_only)
+            .execute(&rig.pool)
+            .await;
+        cleanup(&rig).await;
+    }
+
+    /// A token without an artifact read scope reads only what anonymous
+    /// callers read, so it previews only public repositories
+    #[tokio::test]
+    async fn token_selector_preview_from_a_token_without_read_lists_public_only_1333() {
+        let Some(rig) = setup().await else {
+            return;
+        };
+        let o = others(&rig).await;
+        let (status, minted) =
+            mint(&rig, json!({"name": "r", "scopes": ["read:repositories"]})).await;
+        assert_eq!(status, StatusCode::OK, "{minted}");
+        let token = minted["token"].as_str().unwrap().to_string();
+        let (status, resp) = post(
+            &rig,
+            Cred::Token(&token),
+            PREVIEW,
+            json!({"repo_selector": {"match_repos": [
+                rig.repo_a.0, rig.repo_b.0, o.hidden.0, o.internal.0, o.public.0,
+            ]}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(matched_keys(&resp), sorted(&[&o.public.1]), "{resp}");
+
+        drop_others(&rig, &o).await;
+        cleanup(&rig).await;
+    }
+
+    #[test]
+    fn token_selector_preview_is_in_the_openapi_spec_1333() {
+        let spec = serde_json::to_value(crate::api::openapi::build_openapi()).unwrap();
+        let op = &spec["paths"]["/api/v1/auth/tokens/repo-selector/preview"]["post"];
+        assert!(
+            op.is_object(),
+            "{}",
+            spec["paths"].as_object().unwrap().len()
+        );
+        for status in ["200", "400", "401", "413", "500"] {
+            assert!(op["responses"].get(status).is_some(), "{status}: {op}");
+        }
     }
 }
 
