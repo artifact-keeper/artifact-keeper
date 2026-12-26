@@ -10,6 +10,8 @@
 //! [`install_otel_recorder`]). The handle returned by [`init_metrics`] keeps
 //! rendering the Prometheus half.
 
+pub use crate::telemetry::pending_recorder::install_otel_recorder;
+use crate::telemetry::pending_recorder::PENDING_OTEL_RECORDER;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
@@ -18,11 +20,6 @@ pub use crate::util::http_metrics::{HTTP_REQUEST_DURATION_BUCKETS, HTTP_REQUEST_
 pub use crate::util::validation::{record_outbound_url_blocked, record_ssrf_block};
 use metrics::{counter, gauge, histogram};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
-
-/// The OpenTelemetry recorder handed over by `telemetry::init_tracing`, waiting
-/// for [`init_metrics`] to install it beside the Prometheus recorder.
-static PENDING_OTEL_RECORDER: Mutex<Option<Box<dyn metrics::Recorder + Send + Sync>>> =
-    Mutex::new(None);
 
 /// Bucket upper bounds (seconds) for the scan queue wait and scan job duration
 /// histograms. Bucketed for the same reason as the HTTP histogram: every
@@ -104,18 +101,6 @@ pub(crate) fn build_global_recorder(
         None => Box::new(prometheus),
     };
     (recorder, handle)
-}
-
-/// Hand the OpenTelemetry `metrics` recorder to [`init_metrics`] (#4337).
-///
-/// Called by `telemetry::init_tracing` when OTLP metrics export is enabled,
-/// which `main` does before it calls [`init_metrics`] (the recorder must be in
-/// place before the startup pool connect records anything, #4828). Nothing is
-/// recorded to OTLP until [`init_metrics`] has installed the fan-out.
-pub fn install_otel_recorder(otel: impl metrics::Recorder + Send + Sync + 'static) {
-    *PENDING_OTEL_RECORDER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(otel));
 }
 
 /// Count one HTTP connection closed because the client did not deliver a

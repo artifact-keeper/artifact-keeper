@@ -1,5 +1,10 @@
 //! Application error types and result alias.
 
+pub mod quota_refusal;
+pub mod rpm_layout;
+pub mod storage_failure;
+pub mod wasm;
+
 use axum::{
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -245,9 +250,9 @@ pub enum AppError {
     QuotaExceeded(String),
 
     /// A quota refusal with its figures (storage, repository, transfer or
-    /// upload size); rendered by [`crate::services::quota::QuotaRefusal`].
+    /// upload size); rendered by [`quota_refusal::QuotaRefusal`].
     #[error("Quota refused: {}", .0.message)]
-    QuotaRefused(Box<crate::services::quota::QuotaRefusal>),
+    QuotaRefused(Box<quota_refusal::QuotaRefusal>),
 
     #[error("Storage error: {0}")]
     Storage(String),
@@ -268,7 +273,7 @@ pub enum AppError {
     Internal(String),
 
     #[error("WASM error: {0}")]
-    Wasm(#[from] crate::services::wasm_runtime::WasmError),
+    Wasm(#[from] wasm::WasmError),
 
     #[error("Bad gateway: {0}")]
     BadGateway(String),
@@ -423,11 +428,11 @@ impl AppError {
     /// strings on their way to the handler (`AppError::Storage(e.to_string())`
     /// in most format handlers, `Internal(format!(..))` in a few services);
     /// the backends tag the message with a fixed marker so the class survives
-    /// that (see [`crate::storage::failure`]). An `Io` error only ever
+    /// that (see [`crate::error::storage_failure`]). An `Io` error only ever
     /// classifies as out of space: a reset connection there is usually the
     /// client hanging up mid-upload, not the store.
-    pub(crate) fn storage_failure(&self) -> Option<crate::storage::StorageFailure> {
-        use crate::storage::StorageFailure;
+    pub(crate) fn storage_failure(&self) -> Option<crate::error::storage_failure::StorageFailure> {
+        use crate::error::storage_failure::StorageFailure;
         match self {
             Self::Storage(msg) | Self::Internal(msg) => StorageFailure::from_message(msg),
             Self::Io(err) => StorageFailure::from_io(err),
@@ -500,14 +505,18 @@ impl AppError {
             // reaching a limit it was given, a full backend is the server
             // failing to store what it accepted to store (RFC 4918 507), and
             // the operator, not the client, has to act.
-            e if e.storage_failure() == Some(crate::storage::StorageFailure::Full) => {
+            e if e.storage_failure()
+                == Some(crate::error::storage_failure::StorageFailure::Full) =>
+            {
                 (StatusCode::INSUFFICIENT_STORAGE, "STORAGE_FULL")
             }
             // #5649: the storage backend could not be reached or did not
             // answer within the connect timeout / retry budget. Nothing was
             // stored, so the request is retryable: 503 + Retry-After, the
             // same contract as `DATABASE_UNAVAILABLE`.
-            e if e.storage_failure() == Some(crate::storage::StorageFailure::Unavailable) => {
+            e if e.storage_failure()
+                == Some(crate::error::storage_failure::StorageFailure::Unavailable) =>
+            {
                 (StatusCode::SERVICE_UNAVAILABLE, "STORAGE_UNAVAILABLE")
             }
             // ENAMETOOLONG is a client-supplied path that exceeds the
@@ -612,10 +621,14 @@ impl AppError {
             Self::Migration(_) => "Database migration failed".to_string(),
             // #5649 / #5650: fixed wording. The backend's own text (a MinIO
             // XML error naming the bucket and request ids) stays in the log.
-            e if e.storage_failure() == Some(crate::storage::StorageFailure::Full) => {
+            e if e.storage_failure()
+                == Some(crate::error::storage_failure::StorageFailure::Full) =>
+            {
                 STORAGE_FULL_MESSAGE.to_string()
             }
-            e if e.storage_failure() == Some(crate::storage::StorageFailure::Unavailable) => {
+            e if e.storage_failure()
+                == Some(crate::error::storage_failure::StorageFailure::Unavailable) =>
+            {
                 STORAGE_UNAVAILABLE_MESSAGE.to_string()
             }
             Self::Storage(msg) if is_name_too_long(msg) => {
@@ -690,8 +703,8 @@ impl IntoResponse for AppError {
             crate::util::db_connection::record_db_pool_connection_failure("request");
         }
         let layout_error = match &self {
-            Self::Database(message) => crate::services::rpm_layout::database_error(message),
-            Self::Sqlx(error) => crate::services::rpm_layout::database_error(&error.to_string()),
+            Self::Database(message) => rpm_layout::database_error(message),
+            Self::Sqlx(error) => rpm_layout::database_error(&error.to_string()),
             _ => None,
         };
         if let Some(error) = layout_error {
@@ -705,7 +718,7 @@ impl IntoResponse for AppError {
         if let Some(class) = self.storage_failure() {
             // Feeds the storage check on `/health` and `/readyz`: a full
             // bucket still answers the connectivity probe (#5650).
-            crate::storage::failure::record_failure(class);
+            crate::error::storage_failure::record_failure(class);
         }
 
         let level = self.log_level();
@@ -1155,8 +1168,8 @@ mod tests {
         );
         // A quota refusal is never a 5xx.
         for refusal in [
-            crate::services::quota::QuotaRefusal::instance_storage(1, 1, None),
-            crate::services::quota::QuotaRefusal::upload_size(1, None),
+            quota_refusal::QuotaRefusal::instance_storage(1, 1, None),
+            quota_refusal::QuotaRefusal::upload_size(1, None),
         ] {
             let err = AppError::QuotaRefused(Box::new(refusal));
             assert!(err.status_and_code().0.is_client_error());
@@ -1514,7 +1527,7 @@ mod tests {
     fn minio_quota_error() -> String {
         format!(
             "Failed to put object 'generic/x.bin': {}",
-            crate::storage::StorageFailure::Full.tag(
+            crate::error::storage_failure::StorageFailure::Full.tag(
                 "S3 request failed. caused by: Server returned non-2xx status code: \
                  400 Bad Request: <?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>\
                  XMinioAdminBucketQuotaExceeded</Code><Message>Bucket quota exceeded</Message>\
@@ -1557,7 +1570,7 @@ mod tests {
 
     #[tokio::test]
     async fn storage_full_maps_to_507_with_a_neutral_body_5650() {
-        crate::storage::failure::reset_failure_signal();
+        crate::error::storage_failure::reset_failure_signal();
         // Re-wrapped the way the format handlers do (`map_storage_err`).
         let inner = AppError::Storage(minio_quota_error());
         for err in [
@@ -1575,8 +1588,8 @@ mod tests {
             assert_no_backend_text(&body);
         }
         assert!(
-            crate::storage::failure::refused_for_space_within(
-                crate::storage::failure::STORAGE_FULL_SIGNAL_WINDOW
+            crate::error::storage_failure::refused_for_space_within(
+                crate::error::storage_failure::STORAGE_FULL_SIGNAL_WINDOW
             ),
             "a 507 must feed the storage health signal"
         );
@@ -1586,7 +1599,7 @@ mod tests {
     async fn storage_unavailable_maps_to_503_with_retry_after_5649() {
         let err = AppError::Storage(format!(
             "Failed to put object 'k': {}",
-            crate::storage::StorageFailure::Unavailable.tag(
+            crate::error::storage_failure::StorageFailure::Unavailable.tag(
                 "S3 connection refused. caused by: Error performing PUT <url> in 10.2s, \
                  after 6 retries - HTTP error: error sending request: connection refused"
             )

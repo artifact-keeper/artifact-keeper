@@ -39,6 +39,7 @@ mod db_spans;
 mod json_log;
 mod otel_logs;
 mod otel_metrics;
+pub(crate) mod pending_recorder;
 pub(crate) mod write_observer;
 
 use std::time::{Duration, Instant};
@@ -921,7 +922,7 @@ fn init_with_otel(
     let meter_provider = metrics_exporter.map(|exporter| {
         let (recorder, provider) =
             otel_metrics::build_otel_metrics_recorder(exporter, resource.clone());
-        crate::services::metrics_service::install_otel_recorder(recorder);
+        pending_recorder::install_otel_recorder(recorder);
         otel_metrics::MetricsGuard::new(provider)
     });
 

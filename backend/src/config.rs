@@ -3,6 +3,7 @@
 pub mod defaults;
 pub mod guest_access_policy;
 pub mod token_expiry_policy;
+pub mod totp_policy;
 
 use crate::error::{AppError, Result};
 #[cfg(not(test))]
@@ -548,9 +549,9 @@ pub(crate) fn database_tcp_keepalives_from_env() -> bool {
 /// typo must neither silently disable enforcement an operator already stored in
 /// the database, nor silently lock an instance down. Pure so the truth table is
 /// unit-testable without touching the environment.
-fn parse_totp_policy_env(value: Option<&str>) -> Option<crate::services::totp_policy::TotpPolicy> {
+fn parse_totp_policy_env(value: Option<&str>) -> Option<crate::config::totp_policy::TotpPolicy> {
     let raw = value?;
-    match crate::services::totp_policy::TotpPolicy::parse(raw) {
+    match crate::config::totp_policy::TotpPolicy::parse(raw) {
         Some(policy) => Some(policy),
         None => {
             tracing::warn!(
@@ -1526,7 +1527,7 @@ pub struct Config {
     /// `required_for_all`. An unparseable value is ignored (with a warning) so a
     /// typo can neither lock the instance down nor silently disable enforcement
     /// that is already stored in the database.
-    pub totp_policy: Option<crate::services::totp_policy::TotpPolicy>,
+    pub totp_policy: Option<crate::config::totp_policy::TotpPolicy>,
 
     /// Optional pin for the API token expiration policy (#3460).
     ///
@@ -2861,7 +2862,7 @@ impl Config {
             device_auth: DeviceAuthConfig::from_env(),
             proxy_upstream: ProxyUpstreamSettings::from_env(),
             totp_policy: parse_totp_policy_env(
-                env::var(crate::services::totp_policy::TOTP_POLICY_ENV_VAR)
+                env::var(crate::config::totp_policy::TOTP_POLICY_ENV_VAR)
                     .ok()
                     .as_deref(),
             ),
@@ -5656,7 +5657,7 @@ mod tests {
     /// manipulation and no `ENV_MUTEX`.
     #[test]
     fn test_parse_totp_policy_env() {
-        use crate::services::totp_policy::TotpPolicy;
+        use crate::config::totp_policy::TotpPolicy;
 
         // Unset => no pin; the stored setting governs.
         assert_eq!(parse_totp_policy_env(None), None);

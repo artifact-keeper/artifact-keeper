@@ -1,7 +1,6 @@
 //! Storage backends.
 
 pub mod azure;
-pub mod failure;
 pub mod filesystem;
 pub mod gcs;
 pub mod keys;
@@ -14,7 +13,7 @@ pub mod s3;
 pub mod upload_staging;
 pub mod verify;
 
-pub use failure::StorageFailure;
+pub use crate::error::storage_failure::{self as failure, StorageFailure};
 pub use keys::StorageKeyScheme;
 pub use path_format::StoragePathFormat;
 pub use registry::{backend_is_repo_isolated, StorageLocation, StorageRegistry};

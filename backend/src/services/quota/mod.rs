@@ -38,12 +38,14 @@
 //! A per-repository or per-project quota refusal answers `403 QUOTA_EXCEEDED`
 //! with the same extra fields.
 
+pub mod denial;
 pub mod disk;
-pub mod refusal;
 pub mod storage;
 pub mod transfer;
 
-pub use refusal::{QuotaRefusal, RefusalKind};
+pub(crate) use crate::error::quota_refusal::{format_bytes, percent};
+pub use crate::error::quota_refusal::{QuotaRefusal, RefusalKind};
+pub use denial::QuotaDenial;
 pub use storage::StorageQuotaStatus;
 pub use transfer::{TransferMeter, TransferQuotaStatus};
 
@@ -76,36 +78,6 @@ impl QuotaOverview {
             quota_help_url: state.config.quotas.help_url.clone(),
             disk: disk::status(&state.config.quotas),
         })
-    }
-}
-
-/// `part / whole` as a percentage with two decimals, `None` for an unset
-/// (zero) whole.
-pub(crate) fn percent(part: u64, whole: u64) -> Option<f64> {
-    if whole == 0 {
-        return None;
-    }
-    Some(((part as f64 / whole as f64) * 10_000.0).round() / 100.0)
-}
-
-/// Bytes for a message: binary units with one decimal (`10.0 GiB`), so the
-/// figures match how the limits are configured.
-pub(crate) fn format_bytes(bytes: u64) -> String {
-    const UNITS: [(&str, u64); 4] = [
-        ("TiB", 1 << 40),
-        ("GiB", 1 << 30),
-        ("MiB", 1 << 20),
-        ("KiB", 1 << 10),
-    ];
-    for (unit, size) in UNITS {
-        if bytes >= size {
-            return format!("{:.1} {unit}", bytes as f64 / size as f64);
-        }
-    }
-    if bytes == 1 {
-        "1 byte".to_string()
-    } else {
-        format!("{bytes} bytes")
     }
 }
 
