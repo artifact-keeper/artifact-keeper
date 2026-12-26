@@ -20,7 +20,9 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::models::quality::{QualityGateEvaluation, QualityGateViolation};
-use crate::models::repository::{RepositoryType, RepositoryVisibility};
+use crate::models::repository::{
+    Repository, RepositoryFormat, RepositoryType, RepositoryVisibility,
+};
 use crate::models::sbom::PolicyAction;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
@@ -1844,20 +1846,50 @@ async fn insert_promoted_artifact_row(
 /// into a Cargo repository also drops the crate's cached sparse-index entry
 /// there and in the Virtuals serving it, as publish does
 /// (GHSA-r6vp-hhh9-xm97).
+/// The target catalog update is best-effort and must not emit a second
+/// `artifact.uploaded` event.
 pub(crate) async fn announce_promoted_copy(
     state: &SharedState,
     new_artifact_id: Uuid,
-    target_repo_id: Uuid,
-    path: &str,
-    size_bytes: i64,
+    target: &Repository,
+    artifact: &crate::models::artifact::Artifact,
+    oci_image: Option<&crate::services::oci_promotion::PreparedOciImage>,
     promoted_by: Uuid,
 ) {
+    if let Some(image) = oci_image {
+        image.register_package(&state.db, target.id, artifact).await;
+    } else if let Some(version) = artifact.version.as_deref().filter(|version| {
+        !version.is_empty()
+            && matches!(
+                target.format,
+                RepositoryFormat::Pypi | RepositoryFormat::Cargo
+            )
+    }) {
+        crate::services::package_service::PackageService::new(state.db.clone())
+            .try_create_or_update_from_artifact(
+                target.id,
+                &artifact.name,
+                version,
+                artifact.size_bytes,
+                &artifact.checksum_sha256,
+                None,
+                None,
+            )
+            .await;
+    }
+
     state
         .event_bus
-        .emit_artifact_uploaded(new_artifact_id, target_repo_id, Some(promoted_by));
-    super::queue_push_sync_tasks_now(&state.db, target_repo_id, new_artifact_id, path, size_bytes)
-        .await;
-    invalidate_promoted_crate_index(state, new_artifact_id, target_repo_id).await;
+        .emit_artifact_uploaded(new_artifact_id, target.id, Some(promoted_by));
+    super::queue_push_sync_tasks_now(
+        &state.db,
+        target.id,
+        new_artifact_id,
+        &artifact.path,
+        artifact.size_bytes,
+    )
+    .await;
+    invalidate_promoted_crate_index(state, new_artifact_id, target.id).await;
 }
 
 /// Drop the target's cached sparse-index entry for a crate a promotion just
@@ -2424,9 +2456,9 @@ pub async fn promote_artifact(
     announce_promoted_copy(
         &state,
         new_artifact_id,
-        target_repo.id,
-        &artifact.path,
-        artifact.size_bytes,
+        &target_repo,
+        &artifact,
+        oci_image.as_ref(),
         auth.user_id,
     )
     .await;
@@ -3015,9 +3047,9 @@ pub async fn promote_artifacts_bulk(
         announce_promoted_copy(
             &state,
             new_artifact_id,
-            target_repo.id,
-            &artifact.path,
-            artifact.size_bytes,
+            &target_repo,
+            &artifact,
+            oci_image.as_ref(),
             auth.user_id,
         )
         .await;
