@@ -102,7 +102,7 @@ SQL
 
 # The #5195 claim, as the backend runs it (two statements in one transaction;
 # generated from WEBHOOK_CLAIM_LANES_SQL and WEBHOOK_CLAIM_ROWS_SQL in
-# backend/src/api/handlers/webhooks.rs with 8 free lanes).
+# backend/src/services/webhook_delivery.rs with 8 free lanes).
 NEW_LANES="$(cat <<'SQL'
 WITH hooks AS (
     SELECT w.id, w.delivery_failures > 0 AS failing

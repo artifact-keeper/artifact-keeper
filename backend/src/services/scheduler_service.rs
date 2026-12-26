@@ -1252,7 +1252,7 @@ struct WebhookSecretCleanupJob {
 
 impl ScheduledJob for WebhookSecretCleanupJob {
     async fn tick(&mut self) {
-        match crate::api::handlers::webhooks::cleanup_expired_previous_secrets(&self.db).await {
+        match crate::services::webhook_delivery::cleanup_expired_previous_secrets(&self.db).await {
             Ok(0) => {}
             Ok(n) => tracing::info!("Cleared {} expired webhook previous-secret entries", n),
             Err(e) => tracing::warn!("Webhook previous-secret cleanup failed: {}", e),
@@ -2111,7 +2111,7 @@ pub fn spawn_all(
         let db = db.clone();
         tokio::spawn(async move {
             tokio::time::sleep(secs(15)).await;
-            crate::api::handlers::webhooks::run_webhook_delivery_worker(db).await;
+            crate::services::webhook_delivery::run_webhook_delivery_worker(db).await;
         });
     }
 

@@ -3500,17 +3500,6 @@ mod raw_error_body_class_tests {
             "Failed to reap stale sessions",
             "background task",
         ),
-        (
-            "webhooks.rs",
-            "Failed to claim retry queue",
-            "background task",
-        ),
-        (
-            "webhooks.rs",
-            "Failed to build HTTP client",
-            "background task",
-        ),
-        ("webhooks.rs", "Failed to fetch webhook", "background task"),
     ];
 
     /// Whether `line` carries a `"Failed to <verb> …: {` format string.

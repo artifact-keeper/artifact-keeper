@@ -23,9 +23,6 @@
   "services/debian_backfill_service.rs": {
    "api": 2
   },
-  "services/health_monitor_service.rs": {
-   "api": 1
-  },
   "services/lifecycle_service.rs": {
    "api": 1
   },
@@ -74,17 +71,10 @@
   "services/rpm_repodata_builder.rs": {
    "api": 1
   },
-  "services/scheduler_service.rs": {
-   "api": 2
-  },
   "services/storage_reindex_service.rs": {
    "api": 3
   },
-  "services/webhook_producer.rs": {
-   "api": 1
-  },
   "telemetry.rs": {
-   "api": 5,
    "services": 1
   }
  },
