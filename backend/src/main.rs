@@ -2242,22 +2242,18 @@ async fn bootstrap_oidc_from_env(db: &sqlx::PgPool) -> Result<()> {
             // group and group-based admin elevation stops (#3420). Log the
             // transition either way — silently changing who is admin, in
             // either direction, is the part operators cannot audit.
-            if let Some(current) = existing.iter().find(|c| c.id == id) {
+            if existing.iter().any(|c| c.id == id) {
                 // #3507: the replace above is applied to a *complete* desired
                 // mapping instead of the handful of keys OIDC_* derives, so
                 // admin-API-set keys the environment does not own survive the
                 // boot. Env-owned keys still win, and an env-owned key the
-                // environment stopped setting is still deleted.
-                let plan = plan_mapping_reconcile(
-                    &current.attribute_mapping,
-                    update.attribute_mapping.as_ref(),
-                );
+                // environment stopped setting is still deleted. Read from the
+                // row because API responses drop the ownership marker (#7506)
+                let current = AuthConfigService::get_oidc_stored_attribute_mapping(db, id).await?;
+                let plan = plan_mapping_reconcile(&current, update.attribute_mapping.as_ref());
                 warn_discarded_mapping_keys(&name, &plan.discarded);
                 update.attribute_mapping = Some(plan.desired);
-                match plan_admin_group_reconcile(
-                    update.admin_group.as_deref(),
-                    &current.attribute_mapping,
-                ) {
+                match plan_admin_group_reconcile(update.admin_group.as_deref(), &current) {
                     AdminGroupReconcile::Set { from: None, to } => tracing::info!(
                         "OIDC provider '{}': OIDC_ADMIN_GROUP sets the admin group to '{}'",
                         name,
@@ -4850,6 +4846,57 @@ mod tests {
         let providers = AuthConfigService::list_oidc(&iso).await.unwrap();
         set_only_env(OIDC_ENV, &[]);
         assert!(!providers[0].is_enabled, "env-seeded provider is disabled");
+    }
+
+    /// #7506: the admin API does not return the env ownership marker, and an
+    /// admin replace built from what it returns (the Terraform provider's PUT)
+    /// does not stop the next boot from removing a claim `OIDC_*` set
+    #[tokio::test]
+    async fn bootstrap_oidc_removes_an_env_claim_after_an_admin_replace_7506() {
+        use artifact_keeper_backend::services::auth_config_service::{
+            AuthConfigService, UpdateOidcConfigRequest,
+        };
+        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        std::env::set_var("JWT_SECRET", "boot-test-jwt-secret-at-least-32-bytes");
+        let owned = [OIDC_ENV, &["OIDC_GROUPS_CLAIM"]].concat();
+        let base = [
+            ("OIDC_ISSUER", "https://issuer.example.com"),
+            ("OIDC_CLIENT_ID", "ak-boot"),
+            ("OIDC_CLIENT_SECRET", "oidc-boot-secret"),
+        ];
+
+        let mut env = base.to_vec();
+        env.push(("OIDC_GROUPS_CLAIM", "groups"));
+        set_only_env(&owned, &env);
+        bootstrap_oidc_from_env(&iso).await.expect("create");
+        let provider = AuthConfigService::list_oidc(&iso).await.unwrap().remove(0);
+        assert!(
+            provider.attribute_mapping.get("env_owned_keys").is_none(),
+            "{}",
+            provider.attribute_mapping
+        );
+
+        let mut mapping = provider.attribute_mapping.clone();
+        mapping["email_claim"] = serde_json::json!("mail");
+        let replace: UpdateOidcConfigRequest = serde_json::from_value(serde_json::json!({
+            "attribute_mapping": mapping,
+            "attribute_mapping_replace": true,
+        }))
+        .unwrap();
+        AuthConfigService::update_oidc(&iso, provider.id, replace)
+            .await
+            .expect("admin replace");
+
+        set_only_env(&owned, &base);
+        bootstrap_oidc_from_env(&iso).await.expect("reconcile");
+        let mapping = AuthConfigService::get_oidc(&iso, provider.id)
+            .await
+            .unwrap()
+            .attribute_mapping;
+        set_only_env(&owned, &[]);
+        assert_eq!(mapping, serde_json::json!({"email_claim": "mail"}));
     }
 
     const LDAP_ENV: &[&str] = &["LDAP_NAME", "LDAP_URL", "LDAP_BASE_DN"];
