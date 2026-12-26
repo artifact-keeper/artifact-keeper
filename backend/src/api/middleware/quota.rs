@@ -39,8 +39,8 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http_body::{Frame, SizeHint};
 
-use super::{storage, QuotaRefusal, TransferMeter};
 use crate::services::app_state::SharedState;
+use crate::services::quota::{storage, QuotaRefusal, TransferMeter};
 use crate::services::repository_service::RepositoryService;
 
 /// The full request path, also inside a nested router.
@@ -236,7 +236,7 @@ async fn admission_refusal(
     // runs before the database budget and is never skipped by it. An OCI
     // cross-repository blob mount writes no bytes and is not refused.
     if stores_bytes {
-        if let Some(refusal) = super::disk::refusal(declared) {
+        if let Some(refusal) = crate::services::quota::disk::refusal(declared) {
             return Some(refusal);
         }
     }
@@ -1059,7 +1059,7 @@ mod tests {
             .unwrap();
         let elapsed = started.elapsed();
         drop(held);
-        super::storage::install(&QuotaSettings::default());
+        crate::services::quota::storage::install(&QuotaSettings::default());
         Some((response.status(), elapsed))
     }
 
@@ -1103,13 +1103,15 @@ mod tests {
         let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
             return;
         };
-        let used = super::storage::instance_used_bytes(&pool).await.unwrap();
+        let used = crate::services::quota::storage::instance_used_bytes(&pool)
+            .await
+            .unwrap();
         let gib = 1u64 << 30;
         let (state, _dir) = quota_state(pool, used + 4 * gib, None);
         let write = target(true, true, Some("libs")).unwrap();
         let refusal = admission_refusal(&state, &write, Some(16 * gib), true).await;
         let admitted = admission_refusal(&state, &write, Some(1024), true).await;
-        super::storage::install(&QuotaSettings::default());
+        crate::services::quota::storage::install(&QuotaSettings::default());
         let refusal = refusal.expect("over the storage quota");
         assert_eq!(refusal.into_response().status(), StatusCode::FORBIDDEN);
         assert!(admitted.is_none(), "1 KiB fits");

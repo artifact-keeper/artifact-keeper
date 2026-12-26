@@ -594,7 +594,7 @@ pub(crate) fn served_entry(
         // Rows ingested before the origin was stored stripped may still
         // carry userinfo: strip it on serve as well.
         source["upstreamUrl"] = match url.as_str() {
-            Some(u) => crate::services::mcp_remote::display_upstream(u).into(),
+            Some(u) => crate::api::mcp::remote::display_upstream(u).into(),
             None => url.clone(),
         };
     }
@@ -2294,7 +2294,7 @@ pub(super) async fn insert_server_rows(
         .map_err(internal)?;
     // A version stored `resolving` commits with its fill job (#5253).
     if let Some(user) = resolve_for {
-        crate::services::mcp_resolver::enqueue(&mut tx, artifact_id, repository_id, user)
+        crate::api::mcp::resolver::enqueue(&mut tx, artifact_id, repository_id, user)
             .await
             .map_err(internal)?;
     }
@@ -2519,10 +2519,10 @@ async fn publish_server(
     )
     .await
     .map_err(internal)?;
-    let resolution = crate::services::mcp_resolver::resolve_document(
+    let resolution = crate::api::mcp::resolver::resolve_document(
         &state,
         &settings,
-        crate::services::mcp_resolver::Target {
+        crate::api::mcp::resolver::Target {
             repo_id: repo.id,
             repo_key: &repo.key,
             name: &server.name,
@@ -2572,7 +2572,7 @@ async fn publish_server(
         .map_err(reproblem)?;
 
     let registry = RegistryState::new_active(Utc::now());
-    let metadata = crate::services::mcp_resolver::metadata_with_resolution(
+    let metadata = crate::api::mcp::resolver::metadata_with_resolution(
         &state.db,
         fmt::metadata_doc(&server, &registry, settings.policy, &pins),
         &resolution,
@@ -3265,10 +3265,7 @@ mod tests {
                 "services/mcp_curation.rs",
                 include_str!("../../services/mcp_curation.rs"),
             ),
-            (
-                "services/mcp_catalog.rs",
-                include_str!("../../services/mcp_catalog.rs"),
-            ),
+            ("api/mcp/catalog.rs", include_str!("../mcp/catalog.rs")),
             ("api/handlers/mcp_remote.rs", include_str!("mcp_remote.rs")),
             (
                 "api/handlers/mcp_virtual.rs",
@@ -3318,7 +3315,7 @@ mod tests {
     /// guard, size cap, upstream credentials): never a client of its own.
     #[test]
     fn mcp_remote_sync_fetches_only_through_the_proxy_helper() {
-        let src = include_str!("../../services/mcp_remote.rs");
+        let src = include_str!("../mcp/remote.rs");
         let production = src.split("#[cfg(test)]").next().unwrap_or(src);
         for needle in [
             concat!("reqwest", "::"),
@@ -9867,7 +9864,7 @@ mod tests {
     /// documents the route fetched first may be recorded before it).
     async fn wait_cached(pool: &sqlx::PgPool, case: &ShadowCase, remote: Uuid) {
         for _ in 0..100 {
-            let entry = crate::services::mcp_resolver::cached_entry(
+            let entry = crate::api::mcp::resolver::cached_entry(
                 pool,
                 remote,
                 case.ty,
@@ -9905,7 +9902,7 @@ mod tests {
         let id = env.server_artifact("com.acme/shadow", "1.0.0").await;
         env.publish_pkg(case, &m[0], b"hosted B", None).await;
         pull_through(&env, case, &up, remote, &remote_key, b"upstream A").await;
-        assert!(crate::services::mcp_resolver::run_job(&up.state, id).await);
+        assert!(crate::api::mcp::resolver::run_job(&up.state, id).await);
         let res: serde_json::Value = sqlx::query_scalar(
             "SELECT COALESCE(metadata->'resolution', 'null'::jsonb) FROM artifact_metadata \
              WHERE artifact_id = $1",
@@ -10166,12 +10163,12 @@ mod tests {
             res["pending"][0]["fillRepository"], walked,
             "the walk serves from '{walked}', not the direct '{direct_key}': {res}"
         );
-        assert!(crate::services::mcp_resolver::run_job(&up.state, id).await);
+        assert!(crate::api::mcp::resolver::run_job(&up.state, id).await);
         // The fill's cache row commits after its stream ends; the job looks
         // again on its next attempt, as the background resolver would.
         wait_cached(&env.fx.pool, case, walked_id).await;
         if resolution().await["state"] == "resolving" {
-            assert!(crate::services::mcp_resolver::run_job(&up.state, id).await);
+            assert!(crate::api::mcp::resolver::run_job(&up.state, id).await);
         }
         let res = resolution().await;
         assert_eq!(res["state"], "resolved", "{res}");

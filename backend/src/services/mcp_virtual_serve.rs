@@ -763,7 +763,7 @@ mod tests {
                 "{file}"
             );
             assert!(
-                crate::services::mcp_resolver::pypi_file_matches(file, "Acme-Echo", "1.0"),
+                crate::api::mcp::resolver::pypi_file_matches(file, "Acme-Echo", "1.0"),
                 "{file}"
             );
         }

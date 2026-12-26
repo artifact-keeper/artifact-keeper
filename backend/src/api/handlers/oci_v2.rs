@@ -809,7 +809,7 @@ pub(crate) struct OciWriteCheck {
 /// repository, and the repository `write` decision
 /// ([`require_oci_repo_write_access`]).
 ///
-/// The quota pre-check (`services::quota::http::upload_admission`) asks this
+/// The quota pre-check (`api::middleware::quota::upload_admission`) asks this
 /// before it answers a quota refusal, so a caller the handler would refuse
 /// gets the handler's answer (401, 403 `DENIED`, 404 `NAME_UNKNOWN`) and never
 /// the repository's quota or usage. Any doubt answers `false`: the handler

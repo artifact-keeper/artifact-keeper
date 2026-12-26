@@ -574,7 +574,16 @@ fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// Files under `api/` scanned for storage reads anyway, because they move
 /// bytes outside the response to the request (the generic promotion copy).
-const EGRESS_SCANNED_API_FILES: [&str; 1] = ["api/handlers/promotion.rs"];
+const EGRESS_SCANNED_API_FILES: [&str; 8] = [
+    "api/handlers/promotion.rs",
+    "api/mcp/catalog.rs",
+    "api/mcp/remote.rs",
+    "api/mcp/resolver.rs",
+    "api/mcp/seed.rs",
+    "api/middleware/quota.rs",
+    "api/scan_worker.rs",
+    "api/token_scope_service.rs",
+];
 
 /// Every `<file>::<fn>` outside `api/` and `storage/` (plus
 /// [`EGRESS_SCANNED_API_FILES`]) whose production code awaits a byte-reading

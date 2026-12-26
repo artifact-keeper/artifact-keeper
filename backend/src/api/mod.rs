@@ -3,10 +3,13 @@
 pub mod download_response;
 pub mod extractors;
 pub mod handlers;
+pub mod mcp;
 pub mod middleware;
 pub mod openapi;
 pub mod routes;
+pub mod scan_worker;
 pub mod serve;
+pub mod token_scope_service;
 // Lives below the web layer (#6741); every existing path keeps working.
 pub use crate::models::dto;
 pub use crate::util::validation;

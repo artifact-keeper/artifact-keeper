@@ -1034,7 +1034,7 @@ async fn pin_packages(
         // `artifacts` (OCI pulls write manifest rows and resolve above).
         if let (Err(McpError::PackageNotFound { .. }), Some(repo)) = (&found, mapped) {
             if pkg.registry_type != "oci" {
-                match crate::services::mcp_resolver::cached_pin_through(
+                match crate::api::mcp::resolver::cached_pin_through(
                     &run.state.db,
                     repo,
                     index,

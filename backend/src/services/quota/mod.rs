@@ -39,14 +39,7 @@
 //! with the same extra fields.
 
 pub mod disk;
-pub mod http;
-#[cfg(ak_test_shard = "router")]
-#[cfg(test)]
-mod redirect_meter_tests;
 pub mod refusal;
-#[cfg(ak_test_shard = "router")]
-#[cfg(test)]
-mod router_tests;
 pub mod storage;
 pub mod transfer;
 

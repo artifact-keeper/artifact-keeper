@@ -15,6 +15,7 @@ use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
 use crate::api::middleware::auth::AuthExtension;
+use crate::api::token_scope_service::{self, UnreachableVirtual};
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::services::audit_service::{api_token_mint_audit_entry, audit_fire_and_forget};
@@ -25,7 +26,6 @@ use crate::services::repo_selector_service::{
     parse_token_selector_strict, RepoSelectorService, ResolvedTokenScope, TokenScopeError,
 };
 use crate::services::service_account_service::{ServiceAccountService, ServiceAccountSummary};
-use crate::services::token_scope_service::{self, UnreachableVirtual};
 use crate::services::token_service::TokenService;
 
 /// Create service account routes (all require admin)

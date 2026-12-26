@@ -394,7 +394,7 @@ mod tests {
             ),
             (
                 MCP_REMOTE_SYNC_JOB,
-                include_str!("mcp_remote.rs"),
+                include_str!("../api/mcp/remote.rs"),
                 "MCP_REMOTE_SYNC_JOB",
                 None,
                 ".skip_tick(",

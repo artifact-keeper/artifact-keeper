@@ -308,8 +308,8 @@ mod tests {
             // #6035: tagged with the row's size for the transfer meter.
             assert_eq!(
                 resp.extensions()
-                    .get::<crate::services::quota::http::PresignedDownload>(),
-                Some(&crate::services::quota::http::PresignedDownload(7))
+                    .get::<crate::api::middleware::quota::PresignedDownload>(),
+                Some(&crate::api::middleware::quota::PresignedDownload(7))
             );
         }
     }
@@ -401,8 +401,8 @@ mod tests {
         // #6035: tagged with the sidecar's size for the transfer meter.
         assert_eq!(
             resp.extensions()
-                .get::<crate::services::quota::http::PresignedDownload>(),
-            Some(&crate::services::quota::http::PresignedDownload(11))
+                .get::<crate::api::middleware::quota::PresignedDownload>(),
+            Some(&crate::api::middleware::quota::PresignedDownload(11))
         );
     }
 

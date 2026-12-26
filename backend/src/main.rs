@@ -1376,15 +1376,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     // #5253: hourly upstream sync of Remote MCP registries. Every replica
     // ticks; a scheduler lease picks one per tick and a per-repository
     // cluster lock keeps a manual trigger from overlapping a run.
-    artifact_keeper_backend::services::mcp_remote::spawn(
-        state.clone(),
-        runtime_shutdown_token.clone(),
-    );
+    artifact_keeper_backend::api::mcp::remote::spawn(state.clone(), runtime_shutdown_token.clone());
 
     // #5253: the MCP registry's async package resolver (fills Remote backing
     // repositories for versions published `resolving`). Every replica ticks;
     // jobs are row-claimed.
-    artifact_keeper_backend::services::mcp_resolver::spawn(
+    artifact_keeper_backend::api::mcp::resolver::spawn(
         state.clone(),
         runtime_shutdown_token.clone(),
     );
@@ -1405,13 +1402,11 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // Drains the durable scan queue (migration 362) when SCAN_QUEUE_ENABLED and
     // SCAN_WORKER_ENABLED are both on, before the listeners bind
-    artifact_keeper_backend::services::scan_worker::spawn_scan_worker(
+    artifact_keeper_backend::api::scan_worker::spawn_scan_worker(
         match worker_scanner_service {
-            Some(scanner) => {
-                artifact_keeper_backend::services::scan_worker::state_with_worker_scanner(
-                    &state, scanner,
-                )
-            }
+            Some(scanner) => artifact_keeper_backend::api::scan_worker::state_with_worker_scanner(
+                &state, scanner,
+            ),
             None => state.clone(),
         },
         runtime_shutdown_token.clone(),

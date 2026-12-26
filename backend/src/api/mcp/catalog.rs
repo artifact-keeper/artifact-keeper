@@ -1,7 +1,7 @@
 //! The upstream catalog and approval queue of Remote MCP registries (#5253).
 //!
 //! Every read here is a database read of what the sync recorded
-//! (`services::mcp_remote`): browsing never calls upstream, and nothing here
+//! (`api::mcp::remote`): browsing never calls upstream, and nothing here
 //! makes an entry visible on `/v0.1` (that is `services::mcp_curation` at
 //! read time). Decisions (approve, block, reopen, `name@version` pins,
 //! bulk decisions by full-name glob or by id) write `curation_packages`, audit
@@ -18,6 +18,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::RepoInfo;
+use crate::api::mcp::remote::{self as mcp_remote, StoredRow};
 use crate::error::{AppError, Result};
 use crate::services::app_state::SharedState;
 use crate::services::audit_service::AuditAction;
@@ -25,7 +26,6 @@ use crate::services::mcp_curation::{
     self as cur, ServePolicy, NAME_ROW_VERSION, STATUS_APPROVED, STATUS_BLOCKED, STATUS_PENDING,
     STATUS_REVIEW,
 };
-use crate::services::mcp_remote::{self, StoredRow};
 
 pub const DEFAULT_LIMIT: i64 = 50;
 pub const MAX_LIMIT: i64 = 200;

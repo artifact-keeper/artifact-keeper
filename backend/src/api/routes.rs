@@ -257,11 +257,11 @@ pub fn create_router(state: SharedState) -> Router {
         // middleware, so an unauthenticated caller still gets its 401 first.
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            crate::services::quota::http::upload_admission,
+            crate::api::middleware::quota::upload_admission,
         ))
         .layer(middleware::from_fn_with_state(
             state.transfer_meter.clone(),
-            crate::services::quota::http::transfer_meter,
+            crate::api::middleware::quota::transfer_meter,
         ))
         // Per-principal in-flight upload cap (GHSA-9f9r-c4w8-rjv9). Layered
         // inside the visibility middleware so it sees the caller's identity.
@@ -365,11 +365,11 @@ pub fn create_router(state: SharedState) -> Router {
                 ))
                 .layer(middleware::from_fn_with_state(
                     state.clone(),
-                    crate::services::quota::http::upload_admission,
+                    crate::api::middleware::quota::upload_admission,
                 ))
                 .layer(middleware::from_fn_with_state(
                     state.transfer_meter.clone(),
-                    crate::services::quota::http::transfer_meter,
+                    crate::api::middleware::quota::transfer_meter,
                 ))
                 // Outermost: a cross-site mutation riding the `Basic`
                 // credential a browser cached is refused before any quota or
@@ -401,7 +401,7 @@ pub fn create_router(state: SharedState) -> Router {
     // upload-size refusal.
     router = router.layer(middleware::from_fn_with_state(
         state.config.max_upload_size_bytes,
-        crate::services::quota::http::quota_envelope,
+        crate::api::middleware::quota::quota_envelope,
     ));
 
     // Apply guest-access guard (issue #850). When guest access is disabled,
@@ -1598,7 +1598,7 @@ fn api_v1_routes(
                 // limit before the body is read.
                 .layer(middleware::from_fn_with_state(
                     state.clone(),
-                    crate::services::quota::http::upload_admission,
+                    crate::api::middleware::quota::upload_admission,
                 ))
                 // Inside the auth layer below, so it sees the caller
                 // (GHSA-9f9r-c4w8-rjv9).
@@ -1642,7 +1642,7 @@ fn api_v1_routes(
             handlers::repositories::download_router()
                 .layer(middleware::from_fn_with_state(
                     state.transfer_meter.clone(),
-                    crate::services::quota::http::transfer_meter,
+                    crate::api::middleware::quota::transfer_meter,
                 ))
                 .layer(middleware::from_fn_with_state(
                     presign_rate_limit_state,
@@ -2165,7 +2165,7 @@ fn api_v1_routes(
             handlers::upload::router()
                 .layer(middleware::from_fn_with_state(
                     state.clone(),
-                    crate::services::quota::http::upload_admission,
+                    crate::api::middleware::quota::upload_admission,
                 ))
                 // Inside the auth layer, so it sees the caller
                 // (GHSA-9f9r-c4w8-rjv9).
@@ -2370,7 +2370,7 @@ mod tests {
         let rest = &after[next..];
         let wrapper = &rest[..rest.find("\n                ))").unwrap_or(rest.len())];
         assert!(
-            wrapper.contains("crate::services::quota::http::upload_admission"),
+            wrapper.contains("crate::api::middleware::quota::upload_admission"),
             "the layer right outside the OCI limiter must be the quota pre-check, \
              found: {wrapper}"
         );

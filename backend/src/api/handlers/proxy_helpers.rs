@@ -14878,7 +14878,7 @@ async fn start_proxy_regrade(
                     .await;
                 let Ok(_permit) = permit else { return };
                 if let Err(why) = crate::services::scan_queue::in_background(
-                    crate::services::scan_worker::scan_proxy_file_in_process(&state, &job),
+                    crate::api::scan_worker::scan_proxy_file_in_process(&state, &job),
                 )
                 .await
                 {
@@ -22887,8 +22887,8 @@ mod tests {
         // #6035: tagged with the sidecar's size for the transfer meter.
         assert_eq!(
             resp.extensions()
-                .get::<crate::services::quota::http::PresignedDownload>(),
-            Some(&crate::services::quota::http::PresignedDownload(11))
+                .get::<crate::api::middleware::quota::PresignedDownload>(),
+            Some(&crate::api::middleware::quota::PresignedDownload(11))
         );
     }
 
@@ -22939,8 +22939,8 @@ mod tests {
         // #6035: tagged with the sidecar's size for the transfer meter.
         assert_eq!(
             resp.extensions()
-                .get::<crate::services::quota::http::PresignedDownload>(),
-            Some(&crate::services::quota::http::PresignedDownload(11))
+                .get::<crate::api::middleware::quota::PresignedDownload>(),
+            Some(&crate::api::middleware::quota::PresignedDownload(11))
         );
     }
 
@@ -22991,8 +22991,8 @@ mod tests {
         assert_eq!(
             signed
                 .extensions()
-                .get::<crate::services::quota::http::PresignedDownload>(),
-            Some(&crate::services::quota::http::PresignedDownload(11))
+                .get::<crate::api::middleware::quota::PresignedDownload>(),
+            Some(&crate::api::middleware::quota::PresignedDownload(11))
         );
 
         assert!(redirect(&presigned, PATH, &head).await.is_none());
@@ -23035,7 +23035,7 @@ mod tests {
         };
         let tagged = |resp: &Response| {
             resp.extensions()
-                .get::<crate::services::quota::http::PresignedDownload>()
+                .get::<crate::api::middleware::quota::PresignedDownload>()
                 .copied()
         };
 
@@ -23048,7 +23048,7 @@ mod tests {
                 .expect("a fresh entry must be redirected without a second sidecar read");
         assert_eq!(
             tagged(&resp),
-            Some(crate::services::quota::http::PresignedDownload(11))
+            Some(crate::api::middleware::quota::PresignedDownload(11))
         );
 
         let member = test_local_member("maven-proxy");
@@ -23059,7 +23059,7 @@ mod tests {
             .expect("a fresh member entry must be redirected without a second sidecar read");
         assert_eq!(
             tagged(&resp),
-            Some(crate::services::quota::http::PresignedDownload(11))
+            Some(crate::api::middleware::quota::PresignedDownload(11))
         );
     }
 
@@ -25072,8 +25072,8 @@ mod tests {
         // #6035: the redirect carries the object size for the transfer meter.
         assert_eq!(
             resp.extensions()
-                .get::<crate::services::quota::http::PresignedDownload>(),
-            Some(&crate::services::quota::http::PresignedDownload(11))
+                .get::<crate::api::middleware::quota::PresignedDownload>(),
+            Some(&crate::api::middleware::quota::PresignedDownload(11))
         );
         let location = resp
             .headers()

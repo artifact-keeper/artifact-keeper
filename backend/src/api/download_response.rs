@@ -66,7 +66,7 @@ pub enum DownloadResponse {
     ///
     /// The size is part of the variant so no redirect can be built without
     /// it: the response is tagged with
-    /// [`PresignedDownload`](crate::services::quota::http::PresignedDownload),
+    /// [`PresignedDownload`](crate::api::middleware::quota::PresignedDownload),
     /// and the transfer meter counts the object when the URL is issued, since
     /// its bytes then leave storage without passing through the backend
     /// (#6035).
@@ -138,7 +138,7 @@ impl IntoResponse for DownloadResponse {
                     )
                     .body(Body::empty())
                     .unwrap();
-                crate::services::quota::http::tag_presigned_download(&mut response, size_bytes);
+                crate::api::middleware::quota::tag_presigned_download(&mut response, size_bytes);
                 response
             }
             DownloadResponse::Content {
@@ -576,8 +576,8 @@ mod tests {
         // #6035: the redirect carries the object size for the transfer meter.
         assert_eq!(
             resp.extensions()
-                .get::<crate::services::quota::http::PresignedDownload>(),
-            Some(&crate::services::quota::http::PresignedDownload(1234))
+                .get::<crate::api::middleware::quota::PresignedDownload>(),
+            Some(&crate::api::middleware::quota::PresignedDownload(1234))
         );
     }
 

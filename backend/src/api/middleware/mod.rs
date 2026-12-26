@@ -10,6 +10,13 @@ pub mod guest_access;
 pub mod metrics;
 pub mod nul_path;
 pub(crate) mod oci_errors;
+pub mod quota;
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod quota_redirect_meter_tests;
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod quota_router_tests;
 pub mod rate_limit;
 pub use crate::util::request_span;
 pub mod security_headers;

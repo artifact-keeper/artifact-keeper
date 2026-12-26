@@ -47,9 +47,6 @@
   "services/manifest_blob_refs_backfill.rs": {
    "api": 1
   },
-  "services/mcp_catalog.rs": {
-   "api": 2
-  },
   "services/mcp_lint.rs": {
    "api": 2
   },
@@ -58,15 +55,6 @@
   },
   "services/mcp_packages.rs": {
    "api": 8
-  },
-  "services/mcp_remote.rs": {
-   "api": 7
-  },
-  "services/mcp_resolver.rs": {
-   "api": 7
-  },
-  "services/mcp_seed.rs": {
-   "api": 1
   },
   "services/mcp_virtual_serve.rs": {
    "api": 4
@@ -95,16 +83,10 @@
   "services/package_service.rs": {
    "api": 2
   },
-  "services/quota/http.rs": {
-   "api": 9
-  },
   "services/rpm_publish_service.rs": {
    "api": 1
   },
   "services/rpm_repodata_builder.rs": {
-   "api": 1
-  },
-  "services/scan_worker.rs": {
    "api": 1
   },
   "services/scheduler_service.rs": {
@@ -112,9 +94,6 @@
   },
   "services/storage_reindex_service.rs": {
    "api": 3
-  },
-  "services/token_scope_service.rs": {
-   "api": 2
   },
   "services/webhook_producer.rs": {
    "api": 1
