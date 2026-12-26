@@ -48,9 +48,9 @@ keep their own path variables, `GCS_PRIVATE_KEY_PATH` and
    - Startup configuration (`DATABASE_URL`, `JWT_SECRET`, `PEER_API_KEY`,
      `ADMIN_PASSWORD`, storage credentials, …) — the backend refuses to
      start.
-   - `MIGRATION_ENCRYPTION_KEY` — the migration API request fails; the
-     built-in dev fallback is still used only when the key is genuinely
-     unset, as before.
+   - `MIGRATION_ENCRYPTION_KEY` — the migration API request fails.
+     `JWT_SECRET` encrypts the stored source credentials only when the key is
+     genuinely unset.
    - `LDAP_BIND_PASSWORD` and `GITHUB_TOKEN` — these must not take the whole
      process down, so the error is logged and the secret is treated as
      absent, exactly as if the variable were unset.

@@ -18,6 +18,17 @@ use crate::models::plugin::PluginResourceLimits;
 /// Default fuel per second of execution time.
 const FUEL_PER_SECOND: u64 = 100_000_000;
 
+/// How often the epoch of a plugin's engine advances ([`tick_epoch`]).
+const EPOCH_TICK: Duration = Duration::from_millis(10);
+
+/// The most random bytes a guest gets from one call. Generating them is
+/// synchronous host work that no deadline can interrupt, so it has to be
+/// short; wasmtime's own limit is 64 MiB.
+const MAX_RANDOM_BYTES: u64 = 64 * 1024;
+
+#[cfg(test)]
+pub(crate) mod test_component;
+
 /// Errors that can occur during WASM execution.
 #[derive(Debug, Error)]
 pub enum WasmError {
@@ -105,7 +116,14 @@ impl PluginContext {
             .build();
 
         // Build minimal WASI context for plugins
-        let wasi_ctx = WasiCtxBuilder::new().inherit_stdio().build();
+        let wasi_ctx = WasiCtxBuilder::new()
+            .inherit_stdio()
+            .max_random_size(MAX_RANDOM_BYTES)
+            // Every address is denied anyway, but creating a socket would
+            // still take a file descriptor of the server.
+            .allow_tcp(false)
+            .allow_udp(false)
+            .build();
 
         Self {
             plugin_id,
@@ -194,6 +212,11 @@ impl WasmRuntime {
         // Enable fuel-based execution metering
         config.consume_fuel(true);
 
+        // Fuel only counts the guest's own instructions. The epoch advances
+        // with time, so a guest that spends its time in host calls reaches a
+        // check as well ([`WasmRuntime::create_yielding_store`]).
+        config.epoch_interruption(true);
+
         // Enable Component Model for WIT interfaces
         config.wasm_component_model(true);
 
@@ -236,6 +259,7 @@ impl WasmRuntime {
         let engine =
             Engine::new(&self.config).map_err(|e| WasmError::EngineError(e.to_string()))?;
         let engine = Arc::new(engine);
+        tick_epoch(&engine)?;
 
         // Compile the component
         let component = Component::new(&engine, wasm_bytes)
@@ -300,6 +324,9 @@ impl WasmRuntime {
             .set_fuel(fuel)
             .map_err(|e| WasmError::EngineError(e.to_string()))?;
 
+        // Without a deadline the first check would trap.
+        store.set_epoch_deadline(u64::MAX / 2);
+
         debug!(
             "Created store for plugin {} with {} fuel, {} MB memory limit",
             plugin_id, fuel, limits.memory_mb
@@ -307,6 +334,41 @@ impl WasmRuntime {
 
         Ok(store)
     }
+
+    /// [`Self::create_store`] for a call that must share its thread and end at
+    /// a deadline: the guest gives way to other tasks every [`EPOCH_TICK`],
+    /// which is where [`execute_with_timeout`] can end it. Such a store takes
+    /// only async calls.
+    pub fn create_yielding_store(
+        &self,
+        compiled: &CompiledPlugin,
+        plugin_id: &str,
+        format_key: &str,
+        limits: &PluginResourceLimits,
+    ) -> WasmResult<Store<PluginContext>> {
+        let mut store = self.create_store(compiled, plugin_id, format_key, limits)?;
+        store.epoch_deadline_async_yield_and_update(1);
+        store.set_epoch_deadline(1);
+        Ok(store)
+    }
+}
+
+/// Advance the epoch of `engine` every [`EPOCH_TICK`] on a thread of its own,
+/// so a guest holding an async worker cannot delay it. The thread ends with
+/// the engine: at the next tick after the last user of the plugin is gone.
+fn tick_epoch(engine: &Engine) -> WasmResult<()> {
+    let engine = engine.weak();
+    std::thread::Builder::new()
+        .name("wasm-epoch".to_string())
+        .spawn(move || {
+            while let Some(engine) = engine.upgrade() {
+                engine.increment_epoch();
+                drop(engine);
+                std::thread::sleep(EPOCH_TICK);
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| WasmError::EngineError(format!("Failed to start the epoch thread: {e}")))
 }
 
 impl Default for WasmRuntime {
@@ -778,6 +840,22 @@ mod tests {
         config.consume_fuel(true);
         let runtime = WasmRuntime::with_config(config);
         let _ = &runtime.config;
+    }
+
+    /// The test plugins are WAT text. A mistake in one fails here, with the
+    /// parser's or validator's message, and not only as a failed call in the
+    /// tests that use it.
+    #[test]
+    fn test_the_wat_test_plugins_are_valid_components() {
+        let runtime = WasmRuntime::new().unwrap();
+        for (plugin, text) in [
+            ("spinning", test_component::spinning()),
+            ("waiting", test_component::waiting(1)),
+            ("drawing_random", test_component::drawing_random(1, 1)),
+        ] {
+            let valid = runtime.validate(text.as_bytes());
+            assert!(valid.is_ok(), "{plugin}: {valid:?}");
+        }
     }
 
     #[test]

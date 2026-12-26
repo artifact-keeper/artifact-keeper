@@ -73,11 +73,32 @@ pub(crate) const OS_PACKAGE_IN_GENERIC_REASON: &str = "named as an operating-sys
 /// so the upgrade takes nothing offline; a rescan replaces the row.
 pub(crate) const OS_PACKAGE_NOT_REGRADED_REASON: &str = "scanned before operating-system packages were graded against a distribution release; rescan to grade it";
 
-/// All `scan_results` statuses for an artifact, used to classify scan state.
+/// A scan that did not see the whole archive: it could not be unpacked, or some
+/// entries were refused. Whatever it found, the rest is ungraded, so
+/// `block_unscanned` refuses it like an operating-system package with no release
+/// ([`ScanState::ArchiveUnread`]). The scan-reuse query excludes it by its first
+/// words: a full scan volume is one cause, and a later scan may succeed.
+pub(crate) const ARCHIVE_UNREAD_REASON: &str =
+    "the archive could not be fully unpacked, so part of its contents was not scanned";
+
+/// The same in a repository with no package format (`generic` and its aliases):
+/// never refused for that, as for [`OS_PACKAGE_IN_GENERIC_REASON`].
+pub(crate) const ARCHIVE_UNREAD_IN_GENERIC_REASON: &str = "the archive could not be fully unpacked, so part of its contents was not scanned; not refused, because this repository holds any kind of file";
+
+/// All statuses of the artifact's scans of its current bytes, used to
+/// classify scan state.
+///
+/// Every scan read in this module goes through `artifact_scan_results($1,
+/// $2)` (migration 486): the artifact's `scan_results` rows whose
+/// `checksum_sha256` is `$2`, or the checksum the artifact row holds now when
+/// `$2` is NULL. Gates bind NULL; a scan deciding its own verdict binds the
+/// bytes it read. A write of different bytes under the
+/// same row (an overwrite, or a re-upload over a deleted path) keeps the row
+/// id, and a verdict on the previous bytes must not speak for the new ones
+/// (GHSA-g5cx-gp8x-3whr). Bytes nobody has scanned read as unscanned.
 pub(crate) const SCAN_STATE_SQL: &str = r#"
     SELECT status, error_message, scan_completeness_reason
-    FROM scan_results
-    WHERE artifact_id = $1
+    FROM artifact_scan_results($1, $2)
 "#;
 
 /// The LATEST `scan_results` row per `scan_type` for an artifact (#3142).
@@ -95,8 +116,7 @@ pub(crate) const SCAN_STATE_SQL: &str = r#"
 /// terminal verdict — the fail-closed direction.
 pub(crate) const LATEST_PER_SCAN_TYPE_SQL: &str = r#"
     SELECT DISTINCT ON (scan_type) status, error_message, scan_completeness_reason
-    FROM scan_results
-    WHERE artifact_id = $1
+    FROM artifact_scan_results($1, $2)
     ORDER BY scan_type, completed_at DESC NULLS LAST, created_at DESC
 "#;
 
@@ -113,21 +133,23 @@ pub(crate) const ANY_LATEST_UNCATALOGED_SQL: &str = r#"
     SELECT EXISTS (
         SELECT 1
           FROM (SELECT DISTINCT ON (scan_type) status, scan_completeness
-                  FROM scan_results
-                 WHERE artifact_id = $1
+                  FROM artifact_scan_results($1, $2)
                  ORDER BY scan_type, completed_at DESC NULLS LAST, created_at DESC) latest
          WHERE latest.status = 'completed'
            AND latest.scan_completeness = 'not_cataloged'
     )
 "#;
 
-/// Run [`ANY_LATEST_UNCATALOGED_SQL`] for one artifact.
-pub(crate) async fn any_latest_uncataloged(
-    db: &sqlx::PgPool,
+/// Run [`ANY_LATEST_UNCATALOGED_SQL`] for one artifact, on the scans of the
+/// bytes `checksum` (`None`: the bytes the row holds now).
+pub(crate) async fn any_latest_uncataloged<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     artifact_id: uuid::Uuid,
+    checksum: Option<&str>,
 ) -> crate::error::Result<bool> {
     sqlx::query_scalar(ANY_LATEST_UNCATALOGED_SQL)
         .bind(artifact_id)
+        .bind(checksum)
         .fetch_one(db)
         .await
         .map_err(|e| crate::error::AppError::Database(e.to_string()))
@@ -162,20 +184,26 @@ pub(crate) fn any_scanner_failed(latest_per_scan_type: &[ScanStateRow]) -> bool 
 /// could not grade an operating-system package and then crashed on the rescan
 /// has still graded nothing, so its last conclusion has to outlive the crash.
 /// Only a later scan by the same scanner that completes replaces it.
+///
+/// Over the scans of the bytes `$2` (NULL: the bytes the row holds now), like
+/// every read in this module (GHSA-g5cx-gp8x-3whr).
 pub(crate) const LATEST_COMPLETED_PER_SCAN_TYPE_SQL: &str = r#"
     SELECT DISTINCT ON (scan_type) status, error_message, scan_completeness_reason
-    FROM scan_results
-    WHERE artifact_id = $1 AND status = 'completed'
+    FROM artifact_scan_results($1, $2)
+    WHERE status = 'completed'
     ORDER BY scan_type, completed_at DESC NULLS LAST, created_at DESC
 "#;
 
-/// Run [`LATEST_COMPLETED_PER_SCAN_TYPE_SQL`] for one artifact.
-pub(crate) async fn latest_completed_per_scan_type(
-    db: &sqlx::PgPool,
+/// Run [`LATEST_COMPLETED_PER_SCAN_TYPE_SQL`] for one artifact, on the scans
+/// of the bytes `checksum` (`None`: the bytes the row holds now).
+pub(crate) async fn latest_completed_per_scan_type<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     artifact_id: uuid::Uuid,
+    checksum: Option<&str>,
 ) -> crate::error::Result<Vec<ScanStateRow>> {
     sqlx::query_as(LATEST_COMPLETED_PER_SCAN_TYPE_SQL)
         .bind(artifact_id)
+        .bind(checksum)
         .fetch_all(db)
         .await
         .map_err(|e| crate::error::AppError::Database(e.to_string()))
@@ -212,6 +240,22 @@ pub(crate) fn any_scanner_left_os_package_ungraded(
     })
 }
 
+/// Whether ANY scanner's last completed scan did not see the whole archive,
+/// refused by `block_unscanned` or not. A security score only subtracts for
+/// findings, so such an artifact has none worth the name either. Input must be
+/// the rows of [`LATEST_COMPLETED_PER_SCAN_TYPE_SQL`].
+pub(crate) fn any_scanner_left_archive_unread(
+    latest_completed_per_scan_type: &[ScanStateRow],
+) -> bool {
+    latest_completed_per_scan_type.iter().any(|row| {
+        row.status == "completed"
+            && matches!(
+                row.scan_completeness_reason.as_deref(),
+                Some(ARCHIVE_UNREAD_REASON | ARCHIVE_UNREAD_IN_GENERIC_REASON)
+            )
+    })
+}
+
 /// [`classify_scan_state`], except that an artifact some scanner's last completed
 /// scan could not grade is [`ScanState::Inconclusive`] whatever else completed
 /// and whatever failed since: any-completed-wins would otherwise call it
@@ -223,6 +267,12 @@ pub(crate) fn classify_gated_scan_state(
 ) -> ScanState {
     if any_scanner_inconclusive(latest_completed_per_scan_type) {
         return ScanState::Inconclusive;
+    }
+    if latest_completed_per_scan_type.iter().any(|row| {
+        row.status == "completed"
+            && row.scan_completeness_reason.as_deref() == Some(ARCHIVE_UNREAD_REASON)
+    }) {
+        return ScanState::ArchiveUnread;
     }
     classify_scan_state(rows)
 }
@@ -306,6 +356,9 @@ pub(crate) enum ScanState {
     /// A scan completed but could not grade the artifact: an operating-system
     /// package whose distribution release could not be established.
     Inconclusive,
+    /// A scan completed without seeing the whole archive:
+    /// [`ARCHIVE_UNREAD_REASON`].
+    ArchiveUnread,
 }
 
 impl ScanState {
@@ -320,6 +373,7 @@ impl ScanState {
                 | ScanState::Failed
                 | ScanState::NeverScanned
                 | ScanState::Inconclusive
+                | ScanState::ArchiveUnread
         )
     }
 
@@ -333,6 +387,7 @@ impl ScanState {
             ScanState::NeverScanned => "never_scanned",
             ScanState::NotApplicable => "not_applicable",
             ScanState::Inconclusive => "os_release_unknown",
+            ScanState::ArchiveUnread => "archive_unread",
         }
     }
 }
@@ -415,6 +470,22 @@ mod tests {
         assert_eq!(state, ScanState::Inconclusive);
         assert!(state.is_unscanned());
         assert_eq!(state.reason_token(), "os_release_unknown");
+    }
+
+    /// An archive the scan did not fully read is refused, except in a generic
+    /// repository. Neither scan is reused for another upload.
+    #[test]
+    fn test_an_unread_archive_is_refused_except_in_generic() {
+        for (reason, wanted) in [
+            (ARCHIVE_UNREAD_REASON, ScanState::ArchiveUnread),
+            (ARCHIVE_UNREAD_IN_GENERIC_REASON, ScanState::Completed),
+        ] {
+            let rows = [completed_with_reason(reason)];
+            assert_eq!(classify_gated_scan_state(&rows, &rows), wanted);
+            assert!(reason.starts_with("the archive could not be fully"));
+        }
+        assert!(crate::services::scan_result_service::FIND_REUSABLE_SCAN_SQL
+            .contains("NOT LIKE 'the archive could not be fully%'"));
     }
 
     /// A package disagreeing with the repository's distribution is refused too;

@@ -77,6 +77,106 @@ const FORWARDED_HEADER_ALLOWLIST: &[&str] = &[
     "user-agent",
 ];
 
+/// Response headers a plugin may set, besides `x-` headers of its own.
+///
+/// An `/ext` response is served from the instance's origin, so a header that
+/// acts on more than this response is not the plugin's to set: `Set-Cookie`
+/// could replace the signed-in user's session, `Clear-Site-Data` end it, and
+/// `Refresh` or `Link` load something else. Only headers that describe the
+/// response itself pass; everything else is dropped. `Cache-Control` and
+/// `Location` pass in part ([`own_cache_control`], [`own_location`]).
+const RESPONSE_HEADER_ALLOWLIST: &[&str] = &[
+    "accept-ranges",
+    "allow",
+    "cache-control",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-range",
+    "content-security-policy",
+    "content-type",
+    "etag",
+    "last-modified",
+    "location",
+    "retry-after",
+    "vary",
+];
+
+/// `x-` headers that a browser or a reverse proxy in front of this server
+/// acts on. `x-accel-redirect` and `x-sendfile` make a proxy serve another
+/// file.
+const RESPONSE_HEADER_DENIED_PREFIXES: &[&str] = &[
+    "x-accel-",
+    "x-content-type-options",
+    "x-dns-prefetch-control",
+    "x-forwarded-",
+    "x-frame-options",
+    "x-lighttpd-",
+    "x-litespeed-",
+    "x-permitted-cross-domain-policies",
+    "x-reproxy-",
+    "x-robots-tag",
+    "x-sendfile",
+    "x-xss-protection",
+];
+
+/// Whether a plugin may set the response header `name` (lowercase).
+fn is_plugin_response_header(name: &str) -> bool {
+    RESPONSE_HEADER_ALLOWLIST.contains(&name)
+        || (name.starts_with("x-")
+            && !RESPONSE_HEADER_DENIED_PREFIXES
+                .iter()
+                .any(|denied| name.starts_with(denied)))
+}
+
+/// A plugin's `Cache-Control`, limited to what it may decide: how long the
+/// client itself keeps the response. A plugin that sends none gets the same as
+/// for an empty value. Whether a shared cache may store it
+/// depends on who can read the repository, which the plugin does not know, so
+/// the result is always `private`.
+fn own_cache_control(value: &str) -> String {
+    let mut directives = vec!["private".to_string()];
+    for directive in value.split(',') {
+        let directive = directive.trim().to_ascii_lowercase();
+        let is_max_age = directive
+            .strip_prefix("max-age=")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if is_max_age
+            || matches!(
+                directive.as_str(),
+                "no-store" | "no-cache" | "must-revalidate" | "no-transform" | "immutable"
+            )
+        {
+            directives.push(directive);
+        }
+    }
+    directives.join(", ")
+}
+
+/// The path of a redirect to `location`, sent in answer to `request_path`, if
+/// it stays in this repository: under the plugin's own `/ext` URL or the
+/// repository's download URL. It is resolved the way a browser does before it
+/// is compared, so `..`, `//host` and `\\host` do not get past the check, and
+/// the resolved path is what is sent, so the client cannot resolve it to
+/// something else.
+fn own_location(location: &str, request_path: &str, context: &WasmRepoContext) -> Option<String> {
+    let target = url::Url::parse(&format!("{}{}", context.base_url, request_path))
+        .ok()?
+        .join(location)
+        .ok()?;
+    let is_own = [&context.base_url, &context.download_base_url]
+        .into_iter()
+        .filter_map(|base| url::Url::parse(base).ok())
+        .any(|base| {
+            target
+                .as_str()
+                .strip_prefix(base.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+        });
+    is_own.then(|| target[url::Position::BeforePath..].to_string())
+}
+
 /// Convert HTTP headers to a list of string pairs, skipping non-UTF-8 values
 /// and any header outside [`FORWARDED_HEADER_ALLOWLIST`].
 fn headers_to_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
@@ -239,7 +339,10 @@ async fn handle_wasm_request(
     );
 
     // 6. Execute plugin
-    let response = registry
+    // The request is moved into the call (GHSA-qv9j); a redirect in the answer
+    // is resolved against its path.
+    let request_path = wasm_request.path.clone();
+    let mut response = registry
         .execute_handle_request(format_key, wasm_request, &wasm_context, &artifacts)
         .await
         .map_err(|e| {
@@ -250,7 +353,20 @@ async fn handle_wasm_request(
             )
         })?;
 
-    // 7. Convert WASM response to HTTP response
+    // 7. Convert WASM response to HTTP response, without a redirect that
+    // leaves the repository
+    response.headers.retain_mut(|(name, value)| {
+        if !name.eq_ignore_ascii_case("location") {
+            return true;
+        }
+        match own_location(value, &request_path, &wasm_context) {
+            Some(path) => {
+                *value = path;
+                true
+            }
+            None => false,
+        }
+    });
     wasm_response_to_http(response)
 }
 
@@ -286,14 +402,30 @@ fn build_wasm_request(
     (wasm_request, wasm_context)
 }
 
-/// Convert a WASM HTTP response to an axum HTTP response.
+/// Convert a WASM HTTP response to an axum HTTP response, keeping only the
+/// headers a plugin may set ([`RESPONSE_HEADER_ALLOWLIST`]).
 #[allow(clippy::result_large_err)]
 fn wasm_response_to_http(
     response: crate::services::wasm_bindings::WasmHttpResponse,
 ) -> Result<Response<Body>, Response<Body>> {
     let mut builder = Response::builder().status(response.status);
+    if !response
+        .headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+    {
+        // Without one, a shared cache may store the response by its own rules.
+        builder = builder.header("cache-control", own_cache_control(""));
+    }
     for (key, value) in &response.headers {
-        builder = builder.header(key.as_str(), value.as_str());
+        let name = key.to_ascii_lowercase();
+        if !is_plugin_response_header(&name) {
+            tracing::debug!(header = %name, "Dropped a response header a plugin may not set");
+        } else if name == "cache-control" {
+            builder = builder.header(name, own_cache_control(value));
+        } else {
+            builder = builder.header(name, value.as_str());
+        }
     }
     builder
         .body(Body::from(response.body))
@@ -833,6 +965,110 @@ mod tests {
         let resp = wasm_response_to_http(wasm_resp).unwrap();
         let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
         assert_eq!(body.as_ref(), &[0x1f, 0x8b, 0x08, 0x00]);
+    }
+
+    /// A plugin cannot set headers that act on the whole origin or on a cache
+    /// other clients share, in any letter case. Control: headers that describe
+    /// the response, and an `x-` header of its own, reach the client.
+    #[test]
+    fn test_wasm_response_drops_headers_that_reach_beyond_the_response() {
+        let header = |name: &str, value: &str| (name.to_string(), value.to_string());
+        let response = wasm_response_to_http(crate::services::wasm_bindings::WasmHttpResponse {
+            status: 200,
+            headers: vec![
+                header("content-type", "text/plain"),
+                header("ETag", "\"abc\""),
+                header("allow", "GET, HEAD"),
+                header("x-plugin", "1"),
+                header("cache-control", "Public, max-age=60, s-maxage=31536000"),
+                header("Set-Cookie", "ak_access_token=chosen"),
+                header("clear-site-data", "\"cookies\""),
+                header("refresh", "0; url=https://other.example/"),
+                header("access-control-allow-origin", "*"),
+                header("strict-transport-security", "max-age=0"),
+                header("X-Accel-Redirect", "/internal/file"),
+                header("x-frame-options", "ALLOWALL"),
+            ],
+            body: b"body".to_vec(),
+        })
+        .unwrap();
+        let mut names: Vec<_> = response.headers().keys().map(|k| k.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["allow", "cache-control", "content-type", "etag", "x-plugin"]
+        );
+        assert_eq!(response.headers()["cache-control"], "private, max-age=60");
+    }
+
+    /// A plugin that says nothing about caching does not leave its response to
+    /// a shared cache's own rules.
+    #[test]
+    fn test_wasm_response_without_cache_control_is_private() {
+        let response = wasm_response_to_http(crate::services::wasm_bindings::WasmHttpResponse {
+            status: 200,
+            headers: vec![(
+                "last-modified".to_string(),
+                "Wed, 21 Oct 2015 07:28:00 GMT".to_string(),
+            )],
+            body: b"body".to_vec(),
+        })
+        .unwrap();
+        let sent: Vec<_> = response.headers().get_all("cache-control").iter().collect();
+        assert_eq!(sent, ["private"]);
+    }
+
+    #[test]
+    fn test_plugin_redirects_stay_in_the_repository() {
+        let (request, context) = build_wasm_request(
+            &HeaderMap::new(),
+            &Method::GET,
+            "https://ak.example:8443",
+            "/simple/lib/".to_string(),
+            Vec::new(),
+            "pypi-custom",
+            "my-pypi",
+        );
+        for (own, sent) in [
+            (
+                "https://ak.example:8443/ext/pypi-custom/my-pypi/simple/",
+                "/ext/pypi-custom/my-pypi/simple/",
+            ),
+            (
+                "https://ak.example:8443/api/v1/repositories/my-pypi/download/lib-1.0.whl",
+                "/api/v1/repositories/my-pypi/download/lib-1.0.whl",
+            ),
+            ("/ext/pypi-custom/my-pypi", "/ext/pypi-custom/my-pypi"),
+            ("../other/", "/ext/pypi-custom/my-pypi/simple/other/"),
+            (
+                "lib.whl?x=1",
+                "/ext/pypi-custom/my-pypi/simple/lib/lib.whl?x=1",
+            ),
+        ] {
+            assert_eq!(
+                own_location(own, &request.path, &context).as_deref(),
+                Some(sent),
+                "{own}"
+            );
+        }
+        for other in [
+            "https://other.example/",
+            "//other.example/ext/pypi-custom/my-pypi/",
+            "\\\\other.example\\",
+            "https://ak.example:8443@other.example/ext/pypi-custom/my-pypi/",
+            "http://ak.example:8443/ext/pypi-custom/my-pypi/",
+            "/ext/pypi-custom/my-pypi-2/",
+            "/ext/pypi-custom/my-pypi/%2e%2e/private/",
+            "../../../../../api/v1/users",
+            "/",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(
+                own_location(other, &request.path, &context),
+                None,
+                "{other}"
+            );
+        }
     }
 
     /// A plugin's headers reach the browser through the global security

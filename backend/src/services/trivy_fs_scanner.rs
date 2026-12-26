@@ -73,10 +73,12 @@ impl TrivyFsScanner {
     /// else that looks like a scannable package is handled here.
     pub fn is_applicable(artifact: &Artifact) -> bool {
         // Skip OCI / Docker image manifests — those belong to ImageScanner.
-        if crate::services::scanner_service::is_oci_image_artifact(artifact) {
-            return false;
-        }
+        !crate::services::scanner_service::is_oci_image_artifact(artifact)
+            && Self::has_scannable_name(artifact)
+    }
 
+    /// Whether the file name is one Trivy reads.
+    fn has_scannable_name(artifact: &Artifact) -> bool {
         // Use the original filename from the path for extension detection
         let original_filename = artifact.path.rsplit('/').next().unwrap_or(&artifact.name);
         let name_lower = original_filename.to_lowercase();
@@ -757,6 +759,13 @@ impl Scanner for TrivyFsScanner {
         Self::is_applicable(artifact)
     }
 
+    /// With the whole target, a file that only looks like an image manifest is
+    /// scanned like any other.
+    fn is_applicable_for_target(&self, target: &ScanTarget<'_>) -> bool {
+        !crate::services::scanner_service::target_is_oci_manifest(target)
+            && Self::has_scannable_name(target.artifact)
+    }
+
     /// CLI mode: probe `trivy --version` once and cache the parsed version
     /// string (`None` if the binary is missing). Adapter mode: return the
     /// version the adapter reported on the last successful scan (`None`
@@ -812,7 +821,7 @@ impl TrivyFsScanner {
         // defensive assertion so a future caller bypassing the orchestrator
         // does not silently smuggle a non-applicable artifact through.
         debug_assert!(
-            Self::is_applicable(artifact),
+            Self::has_scannable_name(artifact),
             "TrivyFsScanner::scan called on a non-applicable artifact; the orchestrator must gate on is_applicable first"
         );
 
@@ -908,6 +917,11 @@ impl TrivyFsScanner {
         );
         // #3014: the adapter's DB for this scan (None in CLI mode).
         output.vuln_db = vuln_db;
+        // Trivy opens a Java archive itself, so the raw file is a real scan.
+        if workspace.archive_unread() && !is_jvm_archive_name(&artifact.path) {
+            output.scan_completeness =
+                crate::services::scanner_service::ScanCompleteness::ArchiveUnread;
+        }
         // #5236: an Alpine subpackage pin's synthetic origin record.
         crate::services::scanner_service::fold_apk_origin_record(&mut output, pin);
 
@@ -1622,6 +1636,35 @@ mod tests {
             }
         }
         assert_inventory_names_bundled(&pom.expect("the upload must carry the jar inventory"));
+    }
+
+    /// Trivy opens a Java archive itself, so one our unpacker rejects is still
+    /// scanned. Any other archive is not.
+    #[tokio::test]
+    async fn scan_gap_1_only_a_java_archive_is_read_without_unpacking() {
+        for (name, wanted) in [
+            ("widget-1.0.0.jar", "complete"),
+            ("widget-1.0.0.tgz", "partial"),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            crate::services::scanner_adapter_client::test_support::mount_fs_scan_success(
+                &server,
+                "fs-unread",
+                serde_json::json!({"report": {"Results": []}, "stderr": ""}),
+            )
+            .await;
+            let dir = tempfile::tempdir().unwrap();
+            let scanner = TrivyFsScanner::new_with_adapter(
+                server.uri(),
+                dir.path().to_string_lossy().to_string(),
+            );
+            let artifact = make_test_artifact(name, "application/octet-stream", name);
+            let output = scanner
+                .scan(&artifact, None, &Bytes::from_static(b"not an archive"))
+                .await
+                .expect("adapter-backed scan should complete");
+            assert_eq!(output.scan_completeness.as_str(), wanted, "{name}");
+        }
     }
 
     /// #6233: the prune matches exactly what grype's directory scan excludes
