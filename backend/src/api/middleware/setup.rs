@@ -527,4 +527,83 @@ mod tests {
             "a pending built-in admin still gates"
         );
     }
+
+    /// #7430: a reset, forced change or expiry that sets
+    /// `must_change_password` on the built-in admin after setup completed must
+    /// not re-arm the API-wide setup lock on this or any other replica.
+    #[tokio::test]
+    async fn setup_still_required_ignores_pending_admin_after_setup_completed_7430() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let admin = crate::api::BUILTIN_ADMIN_USERNAME;
+        sqlx::query("DELETE FROM admin_setup_completed")
+            .execute(&pool)
+            .await
+            .expect("clean setup marker");
+        sqlx::query("DELETE FROM users WHERE username = $1")
+            .bind(admin)
+            .execute(&pool)
+            .await
+            .expect("clean admin state");
+        sqlx::query(
+            "INSERT INTO users (username, email, password_hash, is_admin, must_change_password) \
+             VALUES ($1, $2, 'x', true, true)",
+        )
+        .bind(admin)
+        .bind(format!("{admin}@test.local"))
+        .execute(&pool)
+        .await
+        .expect("seed admin");
+
+        let dir = std::env::temp_dir().join(format!("ak-setup-7430-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state =
+            crate::api::handlers::test_db_helpers::build_state(pool.clone(), dir.to_str().unwrap());
+
+        // First-boot gate still applies before completion.
+        state.setup_required.store(true, Ordering::Relaxed);
+        assert!(state.setup_still_required().await);
+
+        // Setup completes; a later admin password reset sets the flag again.
+        crate::api::admin_setup::mark_setup_completed(&pool)
+            .await
+            .expect("mark setup complete");
+        state.setup_required.store(true, Ordering::Relaxed);
+        assert!(!state.setup_still_required().await);
+        assert!(!state.setup_required.load(Ordering::Relaxed));
+
+        // A gated request passes straight through setup_guard.
+        state.setup_required.store(true, Ordering::Relaxed);
+        let app = axum::Router::new()
+            .fallback(|| async { StatusCode::OK })
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                setup_guard,
+            ));
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/repositories")
+            .body(Body::empty())
+            .unwrap();
+        let (status, _) = crate::api::handlers::test_db_helpers::send(app, req).await;
+        assert_eq!(status, StatusCode::OK, "API stays unlocked after reset");
+
+        // Control: without the marker and without a later password change, a
+        // first-boot pending admin still gates.
+        crate::api::admin_setup::clear_setup_completed(&pool)
+            .await
+            .expect("clear marker");
+        state.setup_required.store(true, Ordering::Relaxed);
+        assert!(state.setup_still_required().await);
+
+        let _ = sqlx::query("DELETE FROM admin_setup_completed")
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE username = $1")
+            .bind(admin)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

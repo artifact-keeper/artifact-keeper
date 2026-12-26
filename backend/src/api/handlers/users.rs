@@ -633,11 +633,16 @@ pub async fn update_user(
     // the password is rotated. Other replicas re-arm at their next restart,
     // as with boot-time arming. Only the built-in `admin` arms the gate
     // (#4634); another admin's pending change is enforced per user instead.
+    // #7430: once first-boot setup is complete, a later reset or forced change
+    // on that account never re-arms the gate.
     if matches!(payload.is_active, Some(true))
         && user.username == crate::api::BUILTIN_ADMIN_USERNAME
         && user.is_admin
         && user.must_change_password
         && user.external_id.is_none()
+        && !crate::api::admin_setup::is_setup_completed(&state.db)
+            .await
+            .unwrap_or(false)
     {
         state
             .setup_required
@@ -1430,15 +1435,19 @@ async fn change_password_inner(
     let policy = PasswordPolicyConfig::from_config(&state.config);
     validate_password_with_policy(&payload.new_password, &policy)?;
 
-    // Fetch user row once: password_hash + must_change_password
-    let user_row = sqlx::query_as::<_, (Option<String>, bool)>(
-        "SELECT password_hash, must_change_password FROM users WHERE id = $1",
+    // Fetch user row once: password_hash + must_change_password + identity
+    // needed to record first-boot setup completion for the built-in admin.
+    let user_row = sqlx::query_as::<_, (Option<String>, bool, String, bool, Option<String>)>(
+        "SELECT password_hash, must_change_password, username, is_admin, external_id \
+         FROM users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+    let is_builtin_admin =
+        user_row.2 == crate::api::BUILTIN_ADMIN_USERNAME && user_row.3 && user_row.4.is_none();
 
     let current_hash = user_row
         .0
@@ -1504,6 +1513,13 @@ async fn change_password_inner(
 
     if result.rows_affected() == 0 {
         return Err(AppError::NotFound("User not found".to_string()));
+    }
+
+    // #7430: clearing the built-in admin's flag marks first-boot setup done.
+    // Later admin resets, forced changes and expiry re-set the flag, but must
+    // never re-arm the API-wide gate or regenerate the password at restart.
+    if is_builtin_admin {
+        crate::api::admin_setup::mark_setup_completed(&mut *tx).await?;
     }
 
     // Record the old password hash in history and trim excess entries
@@ -4688,6 +4704,81 @@ mod password_audit_tests {
             "change_password with a PBKDF2 current hash failed: {:?}",
             changed.err()
         );
+    }
+
+    /// #7430: rotating the built-in admin's password records first-boot setup
+    /// completion. A later password reset (which sets `must_change_password`
+    /// again) must not re-arm the API-wide gate.
+    #[tokio::test]
+    async fn builtin_admin_password_change_marks_setup_complete_7430() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        sqlx::query("DELETE FROM admin_setup_completed")
+            .execute(&pool)
+            .await
+            .expect("clean setup marker");
+        sqlx::query("DELETE FROM users WHERE username = 'admin'")
+            .execute(&pool)
+            .await
+            .expect("clean admin state");
+        let current = "OldPass!7430";
+        let hash = bcrypt::hash(current, 4).expect("hash password");
+        sqlx::query(
+            "INSERT INTO users (username, email, password_hash, is_admin, must_change_password) \
+             VALUES ('admin', 'admin@localhost', $1, true, true)",
+        )
+        .bind(&hash)
+        .execute(&pool)
+        .await
+        .expect("seed built-in admin");
+        let (admin_id,): (Uuid,) = sqlx::query_as("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .expect("read admin id");
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = tdh::build_state(pool.clone(), dir.path().to_str().unwrap());
+        let res = change_password(
+            State(state.clone()),
+            Extension(tdh::make_auth(admin_id, "admin")),
+            Path(admin_id),
+            Json(ChangePasswordRequest {
+                current_password: Some(current.to_string()),
+                new_password: "NewPass!7430".to_string(),
+            }),
+        )
+        .await;
+        assert!(res.is_ok(), "change_password failed: {:?}", res.err());
+        assert!(
+            crate::api::admin_setup::is_setup_completed(&pool)
+                .await
+                .expect("setup state"),
+            "rotating the built-in admin's password must complete first-boot setup"
+        );
+
+        // A later admin password reset sets the flag again; setup stays done.
+        sqlx::query("UPDATE users SET must_change_password = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&pool)
+            .await
+            .expect("simulate reset");
+        assert!(
+            crate::api::admin_setup::is_setup_completed(&pool)
+                .await
+                .expect("setup state"),
+            "a later reset must not undo first-boot setup completion"
+        );
+
+        sqlx::query("DELETE FROM admin_setup_completed")
+            .execute(&pool)
+            .await
+            .expect("clean setup marker");
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(admin_id)
+            .execute(&pool)
+            .await
+            .expect("clean admin state");
     }
 }
 

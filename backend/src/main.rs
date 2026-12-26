@@ -2456,11 +2456,12 @@ fn build_ldap_bootstrap_request(
 
 /// Provision the initial admin user on first boot and determine setup mode.
 ///
-/// Returns `true` when the API should be locked until the admin changes
-/// the default password (i.e. `must_change_password` is still set and no
-/// explicit `ADMIN_PASSWORD` env var was provided). A password preset via
-/// `INITIAL_ADMIN_PASSWORD`/`_FILE` (#2803) deliberately still returns `true`:
-/// it is a bootstrap credential, not a final one.
+/// Returns `true` only while first-boot setup is pending: the built-in admin
+/// still has `must_change_password` set and no `admin_setup_completed` marker
+/// exists. A password preset via `INITIAL_ADMIN_PASSWORD`/`_FILE` (#2803)
+/// deliberately still returns `true`: it is a bootstrap credential, not a
+/// final one. Once setup has completed, later resets, forced changes and
+/// password expiry never re-arm the gate or regenerate the password (#7430).
 ///
 /// Uses a PostgreSQL advisory lock to prevent race conditions when multiple
 /// replicas start simultaneously.  The lock is held for the duration of the
@@ -2531,6 +2532,12 @@ async fn provision_admin_user(
         .execute(&mut *tx)
         .await
         .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+
+    // #7430: only first-boot setup arms the gate and regenerates the admin
+    // password. Later resets, forced changes and expiry also set
+    // `must_change_password`, so completion is tracked in its own marker.
+    let setup_completed =
+        artifact_keeper_backend::api::admin_setup::is_setup_completed(&mut *tx).await?;
 
     // #2875: detect installs already affected by the pre-fix collision. A row
     // that is `auth_provider = 'local'` yet still carries a federated
@@ -2633,24 +2640,29 @@ async fn provision_admin_user(
         // change nothing and leave no trace of why the login kept failing.
         admin_password_env_ignored(&mut tx, admin_password.clone()).await?;
 
-        if !must_change && !demo_mode {
-            if let Some(env_pw) = admin_password.as_deref() {
-                if is_insecure_default_password(env_pw) {
-                    tracing::warn!("ADMIN_PASSWORD matches a well-known default.");
-                    sqlx::query(
-                        "UPDATE users SET must_change_password = true WHERE username = 'admin'",
-                    )
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        artifact_keeper_backend::error::AppError::Database(e.to_string())
-                    })?;
-                    tx.commit().await.map_err(|e| {
-                        artifact_keeper_backend::error::AppError::Database(e.to_string())
-                    })?;
-                    return Ok(true);
-                }
+        if setup_completed {
+            if must_change {
+                tracing::info!(
+                    "Built-in admin has a pending password change, but initial setup is complete; \
+                     the API stays unlocked and the admin password is not regenerated."
+                );
             }
+            tx.commit()
+                .await
+                .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+            return Ok(false);
+        }
+
+        if !must_change {
+            // An existing active admin with no pending change has already
+            // completed setup (or was created with a final ADMIN_PASSWORD).
+            // Record that so a later reset or a stale weak ADMIN_PASSWORD
+            // cannot re-arm the first-boot gate (#7430).
+            artifact_keeper_backend::api::admin_setup::mark_setup_completed(&mut *tx).await?;
+            tx.commit()
+                .await
+                .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+            return Ok(false);
         }
 
         if must_change {
@@ -2835,6 +2847,13 @@ async fn provision_admin_user(
         return Ok(false);
     }
 
+    if must_change {
+        // A freshly provisioned admin with a pending change is a new
+        // first-boot setup, even if the marker survived an admin deletion.
+        artifact_keeper_backend::api::admin_setup::clear_setup_completed(&mut *tx).await?;
+    } else {
+        artifact_keeper_backend::api::admin_setup::mark_setup_completed(&mut *tx).await?;
+    }
     tx.commit()
         .await
         .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
@@ -4984,9 +5003,9 @@ mod tests {
     /// The provisioning branches the other tests do not reach, in boot order
     /// on one database: opting out, an unusable ADMIN_PASSWORD_FILE, a weak
     /// preset, an unwritable password file, a federated `admin`, a final
-    /// ADMIN_PASSWORD, that password later edited to a well-known default,
-    /// a restart with the password file present, and one where it can no
-    /// longer be regenerated.
+    /// ADMIN_PASSWORD, that password later edited to a well-known default
+    /// (#7430: no longer re-arms the gate), a first-boot restart with the
+    /// password file present, and one where it can no longer be regenerated.
     #[tokio::test]
     async fn provision_admin_user_covers_every_startup_outcome() {
         let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
@@ -5042,20 +5061,31 @@ mod tests {
         assert!(!provision_admin_user(pool, storage, &policy).await.unwrap());
         assert!(!admin_state(pool).await.unwrap().1);
 
-        // Edited afterwards to a well-known default: ignored, gate armed.
-        set_only_env(ADMIN_ENV, &[("ADMIN_PASSWORD", "admin")]);
-        assert!(provision_admin_user(pool, storage, &policy).await.unwrap());
+        fn test_password() -> String {
+            format!("{}{}", "ad", "min")
+        }
+        // Edited afterwards to a well-known default: #7430 -- setup already
+        // completed, so a stale weak ADMIN_PASSWORD must not re-arm the gate.
+        set_only_env(ADMIN_ENV, &[("ADMIN_PASSWORD", &test_password())]);
+        assert!(!provision_admin_user(pool, storage, &policy).await.unwrap());
         let (hash, must_change) = admin_state(pool).await.unwrap();
-        assert!(must_change);
+        assert!(!must_change);
 
-        // Gate armed, password file present: kept as is.
+        // First-boot gate armed, password file present: kept as is.
+        sqlx::query("UPDATE users SET must_change_password = true WHERE username = 'admin'")
+            .execute(pool)
+            .await
+            .unwrap();
+        artifact_keeper_backend::api::admin_setup::clear_setup_completed(pool)
+            .await
+            .unwrap();
         let password_file = std::path::Path::new(storage).join("admin.password");
         std::fs::write(&password_file, "kept\n").unwrap();
         set_only_env(ADMIN_ENV, &[]);
         assert!(provision_admin_user(pool, storage, &policy).await.unwrap());
         assert_eq!(std::fs::read_to_string(&password_file).unwrap(), "kept\n");
 
-        // Gate armed, file missing and not writable: the old hash stays.
+        // First-boot gate armed, file missing and not writable: the old hash stays.
         assert!(provision_admin_user(pool, blocked, &policy).await.unwrap());
         assert_eq!(admin_state(pool).await.unwrap().0, hash);
 
@@ -5063,6 +5093,9 @@ mod tests {
         // password file written.
         sqlx::query("DELETE FROM users WHERE username = 'admin'")
             .execute(pool)
+            .await
+            .unwrap();
+        artifact_keeper_backend::api::admin_setup::clear_setup_completed(pool)
             .await
             .unwrap();
         let fresh = dir.path().join("fresh");
@@ -5073,6 +5106,114 @@ mod tests {
         set_only_env(ADMIN_ENV, &[]);
         assert!(armed);
         assert!(fresh.join("admin.password").is_file());
+    }
+
+    /// #7430: once first-boot setup is complete, a password reset, forced
+    /// change or expiry that sets `must_change_password` on the built-in admin
+    /// must affect only that account: restart stays unlocked and never
+    /// regenerates the admin password, even without `admin.password` or a
+    /// preset password.
+    #[tokio::test]
+    async fn restart_after_admin_password_reset_does_not_relock_7430() {
+        let Some(owned_pool) = artifact_keeper_backend::testing::try_pool_with(3).await else {
+            return;
+        };
+        let pool = &owned_pool;
+        let clean = || async {
+            sqlx::query("DELETE FROM admin_setup_completed")
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM users WHERE username = 'admin'")
+                .execute(pool)
+                .await
+                .unwrap();
+        };
+        clean().await;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        let storage = storage.to_str().unwrap();
+        let password_file = dir.path().join("storage").join("admin.password");
+        let policy = PasswordPolicyConfig::default();
+        set_only_env(ADMIN_ENV, &[]);
+
+        // First-boot setup completed: final password set after account
+        // creation, marker written and admin.password deleted.
+        let final_hash = AuthService::hash_password("Final-Admin-Password-7430!")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO users (username, email, password_hash, is_admin, must_change_password, \
+                                created_at, password_changed_at) \
+             VALUES ('admin', 'admin@localhost', $1, true, false, NOW() - INTERVAL '1 hour', NOW())",
+        )
+        .bind(&final_hash)
+        .execute(pool)
+        .await
+        .unwrap();
+        artifact_keeper_backend::api::admin_setup::mark_setup_completed(pool)
+            .await
+            .unwrap();
+
+        // Admin password reset: new temporary password, flag set again, no
+        // admin.password file.
+        let temp_hash = AuthService::hash_password("Temporary-Reset-Password-7430!")
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE users SET password_hash = $1, must_change_password = true, \
+             password_changed_at = NOW() WHERE username = 'admin'",
+        )
+        .bind(&temp_hash)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(!provision_admin_user(pool, storage, &policy).await.unwrap());
+        assert_eq!(admin_state(pool).await.unwrap(), (temp_hash.clone(), true));
+        assert!(!password_file.exists());
+
+        // Forced change / expiry variant with a stale weak ADMIN_PASSWORD and
+        // an INITIAL_ADMIN_PASSWORD preset also configured; only the marker
+        // proves completion now.
+        sqlx::query("UPDATE users SET password_changed_at = created_at WHERE username = 'admin'")
+            .execute(pool)
+            .await
+            .unwrap();
+        set_only_env(
+            ADMIN_ENV,
+            &[
+                ("ADMIN_PASSWORD", "admin"),
+                (INITIAL_ADMIN_PASSWORD_ENV, "Bootstrap-7430!x"),
+            ],
+        );
+        assert!(!provision_admin_user(pool, storage, &policy).await.unwrap());
+        assert_eq!(admin_state(pool).await.unwrap(), (temp_hash.clone(), true));
+        assert!(!password_file.exists());
+
+        // Restoring a backup taken without the marker still proves completion
+        // from the admin's changed-password timestamp.
+        artifact_keeper_backend::api::admin_setup::clear_setup_completed(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET password_changed_at = NOW() WHERE username = 'admin'")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(!provision_admin_user(pool, storage, &policy).await.unwrap());
+        assert_eq!(admin_state(pool).await.unwrap(), (temp_hash, true));
+        assert!(!password_file.exists());
+
+        // Control: a genuinely pending first-boot admin (no marker, unchanged
+        // password) still arms the gate and generates the password file.
+        sqlx::query("UPDATE users SET password_changed_at = created_at WHERE username = 'admin'")
+            .execute(pool)
+            .await
+            .unwrap();
+        set_only_env(ADMIN_ENV, &[]);
+        assert!(provision_admin_user(pool, storage, &policy).await.unwrap());
+        assert!(password_file.is_file());
+
+        clean().await;
     }
 
     #[test]
