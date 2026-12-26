@@ -4235,6 +4235,34 @@ pub fn build_scan_state_with_leaf_scanners(
     build_state_with_proxy_and_scanner(fx.pool.clone(), storage_path, proxy, Arc::new(svc))
 }
 
+/// [`build_state`] with a scanner service holding exactly `scanners`, for
+/// tests that span several repositories and so have no [`Fixture`] (#7403)
+pub fn build_state_with_scanners(
+    pool: PgPool,
+    storage_path: &str,
+    scanners: Vec<Arc<dyn crate::services::scanner_service::Scanner>>,
+) -> SharedState {
+    let mut state = app_state_with(cfg(storage_path), pool.clone(), storage_path);
+    let svc = crate::services::scanner_service::ScannerService::new_for_test_with_scanners(
+        pool,
+        scanners,
+        state.storage.clone(),
+        state.storage_registry.clone(),
+        storage_path.to_string(),
+        std::path::Path::new(storage_path)
+            .join("scan-workspace")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    state.set_scanner_service(Arc::new(svc));
+    Arc::new(state)
+}
+
+/// The clean [`UploadProbeScanner`], for [`build_state_with_scanners`]
+pub fn upload_probe_scanner() -> Arc<dyn crate::services::scanner_service::Scanner> {
+    Arc::new(UploadProbeScanner)
+}
+
 /// Leaf scanner for the #4166 scan-on-upload handler tests: applies to
 /// everything and completes clean. Its rows use scan_type `malware` -- allowed
 /// by the `scan_results_scan_type_check` constraint and used by no real
