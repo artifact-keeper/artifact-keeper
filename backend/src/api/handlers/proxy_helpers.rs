@@ -17930,7 +17930,8 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("composer.lock"), b"{}").unwrap();
-        let tar = tar_workspace_capped(dir.path(), 1024 * 1024).unwrap();
+        let spools = tempfile::tempdir().unwrap();
+        let tar = tar_workspace_capped(dir.path(), spools.path(), 1024 * 1024).unwrap();
         let client = ScannerAdapterFsClient::new(server.uri())
             .with_ready_wait(AdapterReadyWait::Budget(std::time::Duration::from_secs(60)));
 
