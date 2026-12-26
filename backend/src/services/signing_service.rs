@@ -978,11 +978,11 @@ fn map_delete_key_error(err: sqlx::Error) -> AppError {
     let message = match err.as_database_error().and_then(|db| db.constraint()) {
         Some(SIGNING_CONFIG_KEY_FK) => {
             "Signing key is in use by a repository signing config; \
-             point that config at another key first"
+             point that config at another key or delete the repository first"
         }
         Some(ROTATED_FROM_FK) => {
             "Signing key was rotated and its successor still references it; \
-             revoke it instead if it must stop signing"
+             delete the successor first, or revoke this key if it must stop signing"
         }
         _ => "Signing key is still in use",
     };

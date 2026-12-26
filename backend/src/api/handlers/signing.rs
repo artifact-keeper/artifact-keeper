@@ -2253,7 +2253,11 @@ mod config_route_key_capability_tests {
         );
         assert!(key_exists(&f, old).await, "a refused delete keeps the key");
 
-        delete_keys(&f, &[old, successor]).await;
+        for key in [successor, old] {
+            let (status, body) = send_delete_key(&f, key).await;
+            assert_eq!(status, StatusCode::OK, "successor first, then old: {body}");
+            assert!(!key_exists(&f, key).await, "an unused key is deleted");
+        }
         f.teardown().await;
     }
 
