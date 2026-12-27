@@ -319,6 +319,20 @@ pub fn classify(format: &RepositoryFormat, path: &str) -> Mutability {
         // resolve afresh on every request.
         RepositoryFormat::Go => classify_go(&lower),
 
+        // A Composer Remote pins each dist archive it checked against the
+        // upstream sha1 under `dist-pinned/<vendor>/<package>/<version>/
+        // <reference>.zip` (#6767), so a lockfile install gets the bytes the
+        // first install got. A reference that is only the version can be
+        // rebuilt, and `dist/` holds what nothing checked, so both revalidate.
+        RepositoryFormat::Composer => match path.split('/').collect::<Vec<_>>()[..] {
+            ["dist-pinned", _, _, version, leaf]
+                if leaf.strip_suffix(".zip").is_some_and(|r| r != version) =>
+            {
+                Mutability::Immutable
+            }
+            _ => Mutability::mutable_default(),
+        },
+
         // GitHub release files can be replaced under the same tag and name.
         // Only the explicit mirror formats get a long, finite cache lifetime.
         RepositoryFormat::Github | RepositoryFormat::Mise | RepositoryFormat::Aqua => {

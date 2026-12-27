@@ -2201,6 +2201,7 @@ async fn serve_scanned_virtual_go_zip(
         proxy,
         path: &zip.serve_key.cache_key,
         member_fetch_urls: &no_fetch_urls,
+        verified: None,
         local_fetch,
         default_content_type: "application/zip",
         disposition: None,
