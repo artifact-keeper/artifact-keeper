@@ -2428,6 +2428,17 @@ mod age_gate_content_tests {
         gated: bool,
         min_age: i32,
     ) -> Option<(StatusCode, bytes::Bytes)> {
+        content_via(format, gated, min_age, false).await
+    }
+
+    /// [`content`], asked directly or through a public Virtual whose only
+    /// member is the Remote (#7274).
+    async fn content_via(
+        format: &str,
+        gated: bool,
+        min_age: i32,
+        through_virtual: bool,
+    ) -> Option<(StatusCode, bytes::Bytes)> {
         let fx = tdh::Fixture::setup("remote", format).await?;
         sqlx::query(
             "UPDATE repositories SET upstream_url = 'http://127.0.0.1:9', is_public = true, \
@@ -2472,14 +2483,29 @@ mod age_gate_content_tests {
         .execute(&fx.pool)
         .await
         .expect("reject");
+        let virt = if through_virtual {
+            let (id, key, dir) = tdh::create_repo(&fx.pool, "virtual", format).await;
+            tdh::publish_repo(&fx.pool, id).await;
+            tdh::link_virtual_member(&fx.pool, id, fx.repo_id, 0).await;
+            Some((id, key, dir))
+        } else {
+            None
+        };
+        let key = virt
+            .as_ref()
+            .map_or(fx.repo_key.as_str(), |(_, key, _)| key);
         let answer = tdh::send(
             tdh::router_anon(router(), state),
-            tdh::get(format!(
-                "/content?repository_key={}&path={PATH}",
-                fx.repo_key
-            )),
+            tdh::get(format!("/content?repository_key={key}&path={PATH}")),
         )
         .await;
+        if let Some((id, _, dir)) = &virt {
+            let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1")
+                .bind(id)
+                .execute(&fx.pool)
+                .await;
+            tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+        }
         fx.teardown().await;
         Some(answer)
     }
@@ -2494,6 +2520,18 @@ mod age_gate_content_tests {
             let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
             assert_eq!(json["error"], "age_gate_blocked");
         }
+    }
+
+    /// #7274: a Virtual reads its gated Remote member's stored row only when the
+    /// member's age gate lets it through, as the generic download walk does.
+    #[tokio::test]
+    async fn a_gated_remotes_rejected_file_is_refused_through_a_virtual_7274() {
+        let Some((status, body)) = content_via("pypi", true, 7, true).await else {
+            return;
+        };
+        assert_eq!(status.as_u16(), 451, "{body:?}");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(json["error"], "age_gate_blocked");
     }
 
     /// A Remote that scans on proxy serves an enforced format's files only through the
