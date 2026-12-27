@@ -128,9 +128,14 @@ curl -sS -X POST "$AK/api/v1/admin/ci-oidc/$PROVIDER_ID/mappings" \
   a glob. Artifact Keeper logs a startup warning naming those mappings; review
   them after upgrade and replace literal `*` or `?` characters with an exact
   claim value or a narrower pattern.
-- A glob can be broader than intended. `repo:org/app*` matches `repo:org/app`
-  and also `repo:org/app-fork`; use an exact value or a tighter pattern when
-  the claim value has a meaningful suffix.
+- A glob can be broader than intended. On a `sub` claim, `*` crosses `:` but
+  stops at `/` and `@`: `repo:org/app*` matches `repo:org/app:pull_request` and
+  `repo:org/app:environment:prod`, but not `repo:org/app:ref:refs/heads/main`.
+  To match that subject, use the full value `repo:org/app:ref:refs/heads/*`,
+  which still does not match branch names containing `/` (such as
+  `refs/heads/release/1.0`). Likewise `@*` does not match `@refs/tags/v1` (write
+  `@refs/tags/*`). Use an exact value or a tighter pattern when the claim value
+  has a meaningful suffix.
 - Prefer immutable claims. In GitLab, `project_id` survives a project rename or
   transfer and `project_path` does not. If a path is freed and reused by another
   project, a `project_path` filter admits that new project.
