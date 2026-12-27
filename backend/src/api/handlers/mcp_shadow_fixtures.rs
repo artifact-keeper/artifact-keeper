@@ -312,6 +312,43 @@ pub(crate) async fn publish_native(
     }
 }
 
+/// A hosted PyPI row stored under `name` for a file named after another
+/// project, as older data can hold one (uploads refuse it, #7406). Returns its
+/// id, as [`PublishedPackage::artifact_ids`].
+pub(crate) async fn seed_legacy_pypi_row(
+    fx: &Fixture,
+    repo_id: Uuid,
+    name: &str,
+    version: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Vec<Uuid> {
+    let path = format!("{name}/{version}/{filename}");
+    let id = tdh::seed_live_row(
+        &fx.pool,
+        repo_id,
+        (name, version, &path),
+        &sha256_hex(bytes),
+        bytes.len() as i64,
+        "application/octet-stream",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'pypi', $2)",
+    )
+    .bind(id)
+    .bind(serde_json::json!({
+        "name": name,
+        "normalized_name": name,
+        "version": version,
+        "filename": filename,
+    }))
+    .execute(&fx.pool)
+    .await
+    .expect("seed pypi metadata");
+    vec![id]
+}
+
 /// `(name, version, path)` as stored for `ids`, in `ids` order.
 pub(crate) async fn artifact_columns(
     pool: &sqlx::PgPool,

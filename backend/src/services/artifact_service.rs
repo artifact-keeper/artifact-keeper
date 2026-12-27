@@ -167,6 +167,123 @@ pub struct CommitMetadata<'a> {
     pub metadata: serde_json::Value,
 }
 
+/// Whether the repository already holds the PyPI file at `path` (#7406), as
+/// Warehouse decides it: the same file name, the release's sdist under another
+/// spelling, or a wheel with the same build and tags. A live row refuses any
+/// bytes, a removed row or a release reserved by storage GC refuses other bytes.
+/// pip resolves a file by its name and a release by its normalised name and
+/// version, so either would let other bytes stand in for a released file.
+/// `project` (PEP 503 normalised) and `version` are the release of `path`.
+pub(crate) async fn pypi_file_taken(
+    conn: &mut sqlx::PgConnection,
+    repository_id: Uuid,
+    path: &str,
+    project: &str,
+    version: &str,
+    checksum_sha256: &str,
+    except: Option<Uuid>,
+) -> std::result::Result<bool, sqlx::Error> {
+    use crate::formats::pypi::PypiHandler;
+    let filename = path.rsplit('/').next().unwrap_or(path);
+    let (low, high) = crate::api::handlers::proxy_helpers::reverse_suffix_range(filename);
+    // The live rows ending in the file name (the reverse-path index, also under a
+    // generic plan), then every row of the project, then the reserved releases.
+    let mut rows: Vec<(Option<Uuid>, String, String, bool)> =
+        sqlx::query_as::<_, (Uuid, String, String)>(
+            "SELECT id, path, checksum_sha256 FROM artifacts \
+             WHERE repository_id = $1 AND is_deleted = false \
+               AND reverse(path) ~>=~ $2 AND reverse(path) ~<~ $3 \
+             UNION ALL \
+             SELECT id, path, checksum_sha256 FROM artifacts \
+             WHERE repository_id = $1 AND is_deleted = false AND path = $4",
+        )
+        .bind(repository_id)
+        .bind(&low)
+        .bind(&high)
+        .bind(filename)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(id, path, sum)| (Some(id), path, sum, true))
+        .collect();
+    rows.extend(
+        sqlx::query_as::<_, (Uuid, String, String, bool)>(
+            "SELECT id, path, checksum_sha256, is_deleted FROM artifacts \
+             WHERE repository_id = $1 AND name = $2",
+        )
+        .bind(repository_id)
+        .bind(project)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(id, path, sum, deleted)| (Some(id), path, sum, !deleted)),
+    );
+    rows.extend(
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT path, checksum_sha256 FROM released_artifact_ledger \
+             WHERE repository_id = $1 \
+               AND (LOWER(name) = $2 OR path = $3 OR right(path, length($3) + 1) = '/' || $3)",
+        )
+        .bind(repository_id)
+        .bind(project)
+        .bind(filename)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .map(|(path, sum)| (None, path, sum, false)),
+    );
+    Ok(rows.into_iter().any(|(id, other_path, other_sum, live)| {
+        if except.is_some() && id == except {
+            return false;
+        }
+        // A removed row at this path is the release check's to decide.
+        if !live && other_path == path {
+            return false;
+        }
+        let other = other_path.rsplit('/').next().unwrap_or(&other_path);
+        PypiHandler::same_release_file(filename, project, version, other)
+            && (live || !other_sum.eq_ignore_ascii_case(checksum_sha256))
+    }))
+}
+
+/// [`pypi_file_taken`] for the row this transaction just wrote, under a lock on
+/// the release, so two uploads of one release file under different spellings
+/// cannot both commit.
+pub(crate) async fn claim_pypi_file(
+    tx: &mut sqlx::PgConnection,
+    repository_id: Uuid,
+    artifact_id: Uuid,
+    path: &str,
+    project: &str,
+    version: &str,
+    checksum_sha256: &str,
+) -> Result<()> {
+    let canonical = crate::formats::pypi::PypiHandler::canonical_version(version)
+        .unwrap_or_else(|| version.to_string());
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "pypi-release\u{1f}{repository_id}\u{1f}{project}\u{1f}{canonical}"
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    if pypi_file_taken(
+        tx,
+        repository_id,
+        path,
+        project,
+        version,
+        checksum_sha256,
+        Some(artifact_id),
+    )
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    {
+        return Err(AppError::Conflict("File already exists".to_string()));
+    }
+    Ok(())
+}
+
 /// Who writes an upload's package catalog row (`packages` /
 /// `package_versions`) once its artifact row commits (#6318, #6346).
 #[derive(Debug, Clone, Copy, Default)]
@@ -2112,6 +2229,18 @@ impl ArtifactService {
         // error is truthful and its retry starts clean (no 409 for a package
         // that was stored, no package stored without metadata).
         if let Some(CommitMetadata { format, metadata }) = commit_metadata {
+            if format == "pypi" {
+                claim_pypi_file(
+                    &mut tx,
+                    repository_id,
+                    artifact.id,
+                    path,
+                    &crate::formats::pypi::PypiHandler::normalize_name(name),
+                    version.unwrap_or_default(),
+                    checksum_sha256,
+                )
+                .await?;
+            }
             if format == "rpm" {
                 // #6383: an RPM document too large for the column keeps the
                 // "unparseable" marker instead of failing the upload (#3801).

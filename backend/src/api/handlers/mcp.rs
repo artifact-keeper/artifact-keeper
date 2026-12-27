@@ -10057,36 +10057,27 @@ mod tests {
         env.soft_delete(&below.artifact_ids).await;
         assert_eq!(env.view().await, View::Served);
 
-        // A file named for the project, uploaded under another project.
-        let other = sf::publish_native(
-            &env.fx,
-            "pypi",
-            &m[1].key,
-            m[1].id,
-            "zzz",
-            "1.0",
-            b"zzz",
-            Some("acme_echo-1.0.zip"),
-        )
-        .await;
+        // A file named for the project, stored under another project. Uploads
+        // refuse that (#7406), so the row is seeded as older data.
+        let other =
+            sf::seed_legacy_pypi_row(&env.fx, m[1].id, "zzz", "1.0", "acme_echo-1.0.zip", b"zzz")
+                .await;
         assert_eq!(
             env.view().await,
             shadowed(),
             "served for acme-echo's file name"
         );
-        env.soft_delete(&other.artifact_ids).await;
+        env.soft_delete(&other).await;
         assert_eq!(env.view().await, View::Served);
 
-        // #5537: a legacy egg named for the project, uploaded under another.
-        let egg = sf::publish_native(
+        // #5537: a legacy egg named for the project, stored under another.
+        let egg = sf::seed_legacy_pypi_row(
             &env.fx,
-            "pypi",
-            &m[1].key,
             m[1].id,
             "zzz",
             "1.0",
+            "acme_echo-1.0-py3.12.egg",
             b"zzz egg",
-            Some("acme_echo-1.0-py3.12.egg"),
         )
         .await;
         assert_eq!(
@@ -10094,7 +10085,7 @@ mod tests {
             shadowed(),
             "served for acme-echo's legacy egg"
         );
-        env.soft_delete(&egg.artifact_ids).await;
+        env.soft_delete(&egg).await;
         assert_eq!(env.view().await, View::Served);
 
         // One pinned file gone (the other still gated and served).
