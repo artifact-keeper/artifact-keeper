@@ -111,7 +111,7 @@ curl -sS -X POST "$AK/api/v1/admin/ci-oidc/$PROVIDER_ID/mappings" \
   `payments-staging`. Escape a `/` inside a member name as `~1` and a `~` as
   `~0`. A key without a leading `/` is always a top-level claim name, dots
   included: `"kubernetes.io"` compares the whole object. A malformed pointer
-  or glob is refused with `400` when the mapping is created or updated.
+  is refused with `400` when the mapping is created or updated.
 - A reusable GitHub Actions workflow can be pinned to its shared workflow
   without listing every tag:
   `{"job_workflow_ref": "octo-org/shared-workflows/.github/workflows/*@refs/tags/*"}`.
@@ -119,10 +119,11 @@ curl -sS -X POST "$AK/api/v1/admin/ci-oidc/$PROVIDER_ID/mappings" \
   that workflow, in every repository that calls it. Because `*` does not cross
   `/` or `@`, this does not match a nested workflow path or a branch ref whose
   name contains `@refs/tags/...`.
-- Glob patterns are compiled when the mapping is created or updated. A malformed
-  glob is refused with `400`, naming the filter key. Filters without `*` or `?`
-  keep exact-equality behaviour, including filters that contain `[`, `{`, or
-  `\`.
+- Glob patterns are compiled when the mapping is created or updated. Every
+  character except `*` and `?` is escaped, so no pattern is syntactically
+  malformed; `400`, naming the filter key, is returned only when the compiled
+  regex exceeds the size limit. Filters without `*` or `?` keep exact-equality
+  behaviour, including filters that contain `[`, `{`, or `\`.
 - Before 1.14.0, `*` and `?` compared as literal characters. After upgrading,
   any existing mapping whose claim filters contain `*` or `?` is interpreted as
   a glob. Artifact Keeper logs a startup warning naming those mappings; review

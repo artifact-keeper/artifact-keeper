@@ -348,9 +348,10 @@ type ClaimFilterCache = std::sync::RwLock<HashMap<Uuid, CachedClaimFilters>>;
 /// A key starting with `/` must be a valid JSON Pointer:
 /// `serde_json::Value::pointer` does not reject a stray `~` (it would look up
 /// a member literally named `~2bad`), so without this check a typo would save
-/// fine and then silently never match. Glob patterns are compiled here too,
-/// so a malformed pattern is refused with 400 instead of silently never
-/// matching at the next exchange.
+/// fine and then silently never match. Glob patterns are compiled here too:
+/// no pattern is syntactically malformed because everything except `*` and `?`
+/// is escaped, so only a pattern exceeding the regex size limit is refused
+/// with 400 instead of failing at the next exchange.
 fn validate_claim_filters(claim_filters: &serde_json::Value) -> Result<()> {
     let Some(map) = claim_filters.as_object() else {
         return Ok(());
