@@ -19148,11 +19148,16 @@ mod remote_sha1_header_4963_tests {
         let dir = tempfile::tempdir().unwrap();
         let state = proxied_state(&pool, &dir);
 
-        // The client's first pull: the sidecar is not cached yet, so no header
-        // (the client fetches `.sha1` as before).
+        // The client's first pull: usually no header (the client then fetches
+        // `.sha1` itself). The pull also fetches the sidecar to verify the jar,
+        // and the header is there when that lands in the cache first.
+        let expected = sha1_of(body);
         let (status, _, cold) = pull(&state, &virtual_key, JAR).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(sha1_header(&cold), None, "nothing cached yet");
+        assert!(
+            sha1_header(&cold).is_none_or(|sha1| sha1 == expected),
+            "a cold serve states the right SHA-1 or none: {cold:?}"
+        );
         warm(&state, &virtual_key, &remote_key, &dir, JAR).await;
         let before = server.received_requests().await.unwrap().len();
 
@@ -19162,7 +19167,6 @@ mod remote_sha1_header_4963_tests {
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(&served[..], body);
-        let expected = sha1_of(body);
         assert_eq!(sha1_header(&headers), Some(expected.as_str()), "warm GET");
         assert_eq!(head_status, StatusCode::OK);
         assert_eq!(
