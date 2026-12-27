@@ -1,4 +1,4 @@
--- 496_proxy_cache_revalidations.sql
+-- 509_proxy_cache_revalidations.sql
 -- #7443: freshness of a proxy-cache entry that upstream confirmed unchanged.
 --
 -- A revalidation that gets a 304, a refill that gets the bytes the cache
