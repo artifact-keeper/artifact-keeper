@@ -27695,16 +27695,10 @@ mod virtual_member_digest_7320 {
         /// What npm does before every tarball: read the packument through
         /// the Virtual, which caches each member's.
         async fn packument(&self, pkg: &str) {
-            let read = super::get_package_metadata(
-                &self.state,
-                tdh::admin_auth_ext().as_ref(),
-                &self.fx.repo_key,
-                pkg,
-                "http://localhost",
-                false,
-            )
-            .await;
-            assert!(read.is_ok(), "the Virtual packument must resolve");
+            let (status, _) = self
+                .send(tdh::get(format!("/{}/{pkg}", self.fx.repo_key)))
+                .await;
+            assert_eq!(status, StatusCode::OK, "the Virtual packument must resolve");
         }
 
         async fn pull_as(&self, pkg: &str, is_head: bool) -> (StatusCode, Bytes) {
@@ -27714,25 +27708,28 @@ mod virtual_member_digest_7320 {
 
         /// The tarball alone, as `npm ci` asks for it from a lockfile.
         async fn tarball(&self, pkg: &str, is_head: bool) -> (StatusCode, Bytes) {
-            let ctx = crate::api::middleware::download_telemetry::DownloadContext {
-                is_head,
-                ..Default::default()
+            let uri = format!("/{}/{pkg}/-/{pkg}-1.0.0.tgz", self.fx.repo_key);
+            let request = if is_head {
+                tdh::head(uri)
+            } else {
+                tdh::get(uri)
             };
-            let result = super::download_tarball(
-                axum::extract::State(self.state.clone()),
-                axum::Extension(tdh::admin_auth_ext()),
-                axum::extract::Path((
-                    self.fx.repo_key.clone(),
-                    pkg.to_string(),
-                    format!("{pkg}-1.0.0.tgz"),
-                )),
-                ctx,
-            )
-            .await;
-            let (status, body, _) = tdh::collect_response(result.unwrap_or_else(|resp| resp)).await;
+            let got = self.send(request).await;
             // The fill's tee writer commits after the body is drained.
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            (status, body)
+            got
+        }
+
+        async fn send(
+            &self,
+            request: axum::http::Request<axum::body::Body>,
+        ) -> (StatusCode, Bytes) {
+            let auth = tdh::admin_auth(self.fx.user_id, &self.fx.username);
+            tdh::send(
+                tdh::router_with_auth(super::router(), self.state.clone(), auth),
+                request,
+            )
+            .await
         }
 
         async fn pull(&self, pkg: &str) -> (StatusCode, Bytes) {
