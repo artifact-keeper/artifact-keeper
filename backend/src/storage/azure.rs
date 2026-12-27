@@ -228,6 +228,15 @@ const AZURE_COPY_SOURCE_URL_MAX_LEN: usize = 2 * 1024;
 /// skew between this host and Azure storage (Azure's documented allowance).
 const SAS_CLOCK_SKEW_ALLOWANCE_MINUTES: i64 = 15;
 
+/// Client for the Azure AD and managed identity token requests. The first
+/// carries the client secret in its body, which a 307 or 308 repeats, so a
+/// redirect is followed only on the same origin.
+fn token_client_builder(allow_http: bool) -> reqwest::ClientBuilder {
+    crate::services::http_client::credentialed_client_builder()
+        .timeout(Duration::from_secs(30))
+        .https_only(!allow_http)
+}
+
 impl TokenCredentialProvider {
     /// Build a provider from environment variables.
     fn from_env(client: &reqwest::Client) -> Result<Self> {
@@ -320,10 +329,19 @@ impl TokenCredentialProvider {
             "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
             tenant_id
         );
+        self.request_service_principal_token(&url, client_id, client_secret)
+            .await
+    }
 
+    async fn request_service_principal_token(
+        &self,
+        url: &str,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<CachedToken> {
         let response = self
             .client
-            .post(&url)
+            .post(url)
             .form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", client_id),
@@ -705,9 +723,7 @@ impl AzureBackend {
             .connect_timeout(connect_timeout)
             .build()
             .map_err(|e| AppError::Storage(format!("Failed to create HTTP client: {}", e)))?;
-        let token_client = crate::services::http_client::base_client_builder()
-            .timeout(Duration::from_secs(30))
-            .https_only(!needs_http)
+        let token_client = token_client_builder(needs_http)
             .build()
             .map_err(|e| AppError::Storage(format!("Failed to create HTTP client: {}", e)))?;
 
@@ -3985,6 +4001,89 @@ mod tests {
             .expect("copy task")
             .expect("copy succeeds once Azure answers");
         server.await.expect("server task");
+    }
+
+    /// The bearer token for the copy source stays on the storage endpoint.
+    #[tokio::test]
+    async fn test_copy_does_not_follow_a_redirect_to_another_origin() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let (azure, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&azure);
+        let other = tdh::mount_redirects(&azure, 307, "/moved", "/renamed", "/blob").await;
+        for server in [&azure, &other] {
+            wiremock::Mock::given(wiremock::matchers::path("/blob"))
+                .respond_with(wiremock::ResponseTemplate::new(201))
+                .mount(server)
+                .await;
+        }
+        let mut backend = create_cached_rbac_backend_with_endpoint(azure.uri());
+        backend.copy_client = crate::services::http_client::server_side_copy_client_builder(true)
+            .build()
+            .expect("build copy client");
+        let mut statuses = Vec::new();
+        for route in ["moved", "renamed"] {
+            let response = backend
+                .authorized_put_blob_from_url(
+                    &format!("{}/{route}", azure.uri()),
+                    route,
+                    "https://acct.blob.core.windows.net/c/src",
+                    Duration::from_secs(10),
+                )
+                .await
+                .expect("the endpoint answers");
+            statuses.push(response.status().as_u16());
+        }
+
+        let at_other = other.received_requests().await.unwrap_or_default();
+        assert!(at_other.is_empty(), "the copy was repeated: {at_other:?}");
+        assert_eq!(statuses, [307, 201], "control: same origin is followed");
+        let at_azure = azure.received_requests().await.unwrap_or_default();
+        assert!(
+            at_azure
+                .iter()
+                .all(|r| r.headers.contains_key("x-ms-copy-source-authorization")),
+            "control: the storage endpoint receives the credential"
+        );
+    }
+
+    /// The client secret stays on the login endpoint, also on a 307, which
+    /// repeats the form body.
+    #[tokio::test]
+    async fn test_service_principal_login_does_not_follow_a_redirect_to_another_origin() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let (login, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&login);
+        let other = tdh::mount_redirects(&login, 307, "/moved", "/renamed", "/token").await;
+        for server in [&login, &other] {
+            wiremock::Mock::given(wiremock::matchers::path("/token"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"access_token": "at", "expires_in": 3600}),
+                    ),
+                )
+                .mount(server)
+                .await;
+        }
+        let provider = TokenCredentialProvider {
+            client: token_client_builder(true)
+                .build()
+                .expect("build token client"),
+            credential: service_principal_cred(),
+            cache: RwLock::new(None),
+        };
+        let moved = provider
+            .request_service_principal_token(&format!("{}/moved", login.uri()), "id", "s3cret")
+            .await;
+        let renamed = provider
+            .request_service_principal_token(&format!("{}/renamed", login.uri()), "id", "s3cret")
+            .await;
+
+        let at_other = other.received_requests().await.unwrap_or_default();
+        assert!(at_other.is_empty(), "the form was repeated: {at_other:?}");
+        assert!(moved.is_err());
+        assert!(renamed.is_ok(), "control: a redirect on the same origin");
     }
 
     /// Shared Key backend whose endpoint is `listener`, with the clients

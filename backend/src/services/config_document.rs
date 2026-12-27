@@ -499,6 +499,22 @@ pub fn plan(
                 changes
             }
         };
+        // `PATCH` refuses this while the import is under way, which would leave the
+        // rest of the document undone, so the plan refuses it first.
+        let turns_curation_on = desired.curation_enabled
+            && !current
+                .get(&desired.key)
+                .is_some_and(|now| now.curation_enabled);
+        if turns_curation_on
+            && matches!(desired.repo_type.as_str(), "remote" | "virtual")
+            && crate::services::repository_service::parse_format_str(&desired.format)
+                .is_some_and(|format| !crate::formats::format_applies_curation(&format))
+        {
+            out.errors.push(format!(
+                "repository {}: curation_enabled cannot be set, because {} does not apply curation rules to downloads",
+                desired.key, desired.format
+            ));
+        }
         if let Some(source) = &desired.curation_source_repository_key {
             if !doc_keys.contains(source.as_str()) && !target_keys.contains(source) {
                 out.errors.push(format!(
@@ -942,6 +958,51 @@ mod tests {
         assert!(all.contains("member ghost"), "{all}");
         assert!(all.contains("appears twice"), "{all}");
         assert!(p.refusal_message().starts_with("config import refused"));
+    }
+
+    /// Curation on a format that ignores it fails the plan, so nothing is written.
+    /// A target that has it on already keeps it.
+    #[test]
+    fn plan_refuses_curation_on_a_format_that_does_not_apply_it() {
+        let curated = |format: &str, repo_type: &str| {
+            let mut repo = remote("r");
+            repo.format = format.into();
+            repo.repo_type = repo_type.into();
+            repo.curation_enabled = true;
+            repo
+        };
+        let off = |repo: &ConfigRepository| {
+            let mut repo = repo.clone();
+            repo.curation_enabled = false;
+            repo
+        };
+        for (format, repo_type, applicable) in [
+            ("go", "remote", false),
+            ("go", "virtual", false),
+            ("go", "staging", true),
+            ("npm", "remote", true),
+        ] {
+            let desired = curated(format, repo_type);
+            for (now, expected) in [
+                (None, applicable),
+                (Some(off(&desired)), applicable),
+                (Some(desired.clone()), true),
+            ] {
+                let current: Vec<ConfigRepository> = now.into_iter().collect();
+                let p = plan(
+                    &doc(vec![desired.clone()]),
+                    &by_key(&current),
+                    &keys(&["r"]),
+                    &BTreeMap::new(),
+                );
+                assert_eq!(p.applicable, expected, "{format} {repo_type}: {p:?}");
+                assert_eq!(
+                    p.errors.iter().any(|e| e.contains("curation_enabled")),
+                    !expected,
+                    "{format} {repo_type}: {p:?}"
+                );
+            }
+        }
     }
 
     #[test]

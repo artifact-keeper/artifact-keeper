@@ -210,6 +210,12 @@ lets an attacker forge tokens if it ever leaks, so treat it like a private key:
   schedule rotations during a low-traffic window and roll the new value out to
   every backend replica at once.
 
+  `JWT_SECRET` also encrypts the source credentials stored for a migration
+  (Artifactory, Nexus) while `MIGRATION_ENCRYPTION_KEY` is not set, so a
+  rotation makes them unreadable. To keep them, follow
+  [Rotating `JWT_SECRET`](docs/operations/rollback.md#rotating-jwt_secret-without-losing-migration-credentials)
+  first.
+
 ### SSO group mapping trusts the IdP group taxonomy
 
 The optional `map_groups_to_groups` setting on an OIDC or SAML provider

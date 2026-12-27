@@ -182,6 +182,10 @@ fn parse_timeout_secs(raw: Option<&str>, name: &str, default: u64) -> u64 {
     }
 }
 
+/// Redirects to another origin followed for one request. An artifact download
+/// needs one or two (filestore, CDN).
+const MAX_ORIGIN_CHANGES: usize = 5;
+
 /// Artifactory REST API client
 pub struct ArtifactoryClient {
     client: Client,
@@ -451,7 +455,7 @@ impl ArtifactoryClient {
         config: &ArtifactoryClientConfig,
         allow_http: bool,
     ) -> Result<Client, ArtifactoryError> {
-        Ok(crate::services::http_client::base_client_builder()
+        Ok(crate::services::http_client::credentialed_client_builder()
             .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
             .read_timeout(Duration::from_secs(config.timeout_secs))
             .https_only(!allow_http)
@@ -485,12 +489,49 @@ impl ArtifactoryClient {
         }
     }
 
+    /// Send an authenticated GET. `buffered` applies the whole-request ceiling.
+    ///
+    /// The client does not follow a redirect to another origin, because it
+    /// would repeat `X-JFrog-Art-Api` there. Artifactory's redirect downloads
+    /// (S3, GCS, Azure or CDN-backed filestores) are such redirects, so they
+    /// are followed here, without the credential: the redirect URL carries its
+    /// own signature. Once dropped, the credential is not sent again, not even
+    /// to the original origin.
+    async fn get_authenticated(
+        &self,
+        url: &str,
+        buffered: bool,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let with_ceiling = |builder: RequestBuilder| {
+            if buffered {
+                self.buffered(builder)
+            } else {
+                builder
+            }
+        };
+        let mut response = with_ceiling(self.auth_request(self.client.get(url)))
+            .send()
+            .await?;
+        for _ in 0..MAX_ORIGIN_CHANGES {
+            let Some(next) = crate::services::http_client::redirect_to_another_origin(&response)
+            else {
+                break;
+            };
+            // The redirect policy checked this address before it stopped. A
+            // new request starts with an unchecked one, so check it again.
+            if !download_uri_is_safe_to_follow(next.as_str()) {
+                break;
+            }
+            response = with_ceiling(self.client.get(next)).send().await?;
+        }
+        Ok(response)
+    }
+
     /// Make a GET request to the Artifactory API with retry logic
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, ArtifactoryError> {
         self.request_with_retry(|| async {
             let url = format!("{}{}", self.config.base_url, path);
-            let request = self.buffered(self.auth_request(self.client.get(&url)));
-            request.send().await
+            self.get_authenticated(&url, true).await
         })
         .await
     }
@@ -672,8 +713,7 @@ impl ArtifactoryClient {
         for url in ping_candidate_urls(&self.config.base_url) {
             // The whole-request ceiling, so a connection test cannot be held
             // open indefinitely by a source that answers one byte at a time.
-            let request = self.buffered(self.auth_request(self.client.get(&url)));
-            match request.send().await {
+            match self.get_authenticated(&url, true).await {
                 Ok(response) if response.status().is_success() => return Ok(true),
                 // Non-success: this deployment does not answer this ping
                 // shape; try the next candidate.
@@ -800,16 +840,8 @@ impl ArtifactoryClient {
         path: &str,
         buffered: bool,
     ) -> Result<reqwest::Response, ArtifactoryError> {
-        let with_ceiling = |builder: RequestBuilder| {
-            if buffered {
-                self.buffered(builder)
-            } else {
-                builder
-            }
-        };
         let raw_url = format!("{}/{}/{}", self.config.base_url, repo_key, path);
-        let request = with_ceiling(self.auth_request(self.client.get(&raw_url)));
-        let response = request.send().await?;
+        let response = self.get_authenticated(&raw_url, buffered).await?;
 
         if response.status().as_u16() != 404 {
             return Ok(response);
@@ -871,9 +903,7 @@ impl ArtifactoryClient {
             "Direct artifact download returned 404; retrying with Artifactory storage downloadUri"
         );
 
-        let fallback_request = with_ceiling(self.auth_request(self.client.get(download_uri)));
-        fallback_request
-            .send()
+        self.get_authenticated(&download_uri, buffered)
             .await
             .map_err(ArtifactoryError::from)
     }
@@ -1906,5 +1936,98 @@ mod tests {
         let client = ArtifactoryClient::new(config).unwrap();
         use crate::services::source_registry::SourceRegistry;
         assert_eq!(client.source_type(), "artifactory");
+    }
+
+    // -----------------------------------------------------------------------
+    // Redirects to another origin
+    // -----------------------------------------------------------------------
+
+    /// Artifactory's redirect downloads send the client to the filestore's own
+    /// host. The download must still work there, and the source credential
+    /// must stay with the source.
+    #[tokio::test]
+    async fn test_redirect_to_another_origin_is_followed_without_the_credential() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let (source, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&source);
+        // Another port on the allowlisted address is another origin.
+        let listener =
+            std::net::TcpListener::bind((source.address().ip(), 0)).expect("bind filestore");
+        let filestore = MockServer::builder().listener(listener).start().await;
+
+        for (from, to) in [
+            ("/artifactory/libs/a.jar", format!("{}/a", source.uri())),
+            ("/a", format!("{}/bucket/a?sig=x", filestore.uri())),
+            (
+                "/artifactory/api/system/ping",
+                format!("{}/ping", filestore.uri()),
+            ),
+        ] {
+            Mock::given(path(from))
+                .respond_with(ResponseTemplate::new(302).insert_header("location", to.as_str()))
+                .mount(&source)
+                .await;
+        }
+        for answered in ["/bucket/a", "/ping"] {
+            Mock::given(path(answered))
+                .respond_with(ResponseTemplate::new(200).set_body_string("bytes"))
+                .mount(&filestore)
+                .await;
+        }
+
+        for auth in [
+            ArtifactoryAuth::ApiToken("source-token".to_string()),
+            ArtifactoryAuth::BasicAuth {
+                username: "source-user".to_string(),
+                password: "source-password".to_string(),
+            },
+        ] {
+            let config = ArtifactoryClientConfig {
+                base_url: format!("{}/artifactory", source.uri()),
+                auth,
+                ..Default::default()
+            };
+            let client = ArtifactoryClient {
+                client: ArtifactoryClient::build_http_client(&config, true).expect("client"),
+                config,
+            };
+
+            let body = client
+                .download_artifact("libs", "a.jar")
+                .await
+                .expect("the redirected download succeeds");
+            assert_eq!(&body[..], b"bytes");
+            assert!(client.ping().await.expect("ping"));
+        }
+
+        let at_source = source.received_requests().await.unwrap_or_default();
+        for header in ["x-jfrog-art-api", "authorization"] {
+            assert_eq!(
+                at_source
+                    .iter()
+                    .filter(|r| r.headers.contains_key(header))
+                    .count(),
+                3,
+                "control: {header} is sent to the source, also after a redirect on it"
+            );
+        }
+        let at_filestore = filestore.received_requests().await.unwrap_or_default();
+        assert_eq!(
+            at_filestore.len(),
+            4,
+            "every redirect reaches the filestore"
+        );
+        for request in &at_filestore {
+            for header in ["x-jfrog-art-api", "authorization"] {
+                assert!(
+                    !request.headers.contains_key(header),
+                    "{header} was sent to the redirect target {}",
+                    request.url
+                );
+            }
+        }
     }
 }

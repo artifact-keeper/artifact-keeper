@@ -16,9 +16,9 @@ ARG PROTOC_VERSION=36.1
 # >= 0.1.32 accepts `cook --locked`. cargo-auditable is the upstream release's
 # prebuilt static (musl) binary, pinned by sha256 per architecture: compiling it
 # here cost ~4 minutes of every cold image build. CARGO_AUDITABLE_VERSION must
-# match release.yml's and release-cli-caches.yml's `cargo-auditable@` pin, so
-# the image binary and the release tarballs embed their dependency graph with
-# the same tool. Refresh both sums when the version moves, from the release's
+# match release.yml's `cargo-auditable@` pin, so the image binary and the
+# release tarballs embed their dependency graph with the same tool. Refresh
+# both sums when the version moves, from the release's
 # cargo-auditable-<arch>-unknown-linux-musl.tar.xz.sha256 assets.
 ARG CARGO_CHEF_VERSION=0.1.78
 ARG CARGO_AUDITABLE_VERSION=0.7.7

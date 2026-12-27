@@ -3139,6 +3139,7 @@ mod tests {
     /// recorded against the removed rows still count.
     #[tokio::test]
     async fn sweep_removes_only_placeholders_older_than_the_fill_timeout_6648() {
+        let _serial = tdh::placeholder_sweep_serial_lock().await;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
@@ -3188,7 +3189,7 @@ mod tests {
         .await
         .expect("age the rows");
 
-        let swept = sweep_placeholders_in(
+        sweep_placeholders_in(
             &pool,
             std::time::Duration::from_secs(3600),
             PLACEHOLDER_SWEEP_BATCH_SIZE,
@@ -3198,7 +3199,6 @@ mod tests {
         .await
         .expect("sweep");
 
-        assert!(swept >= 1, "the old placeholder is removed");
         assert_eq!(
             catalog_paths(&pool, repo).await,
             vec![
@@ -3215,6 +3215,7 @@ mod tests {
     /// left, and a lost lease stops the sweep before its next batch.
     #[tokio::test]
     async fn sweep_runs_in_batches_and_stops_on_a_lost_lease_6648() {
+        let _serial = tdh::placeholder_sweep_serial_lock().await;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
@@ -3317,6 +3318,7 @@ mod tests {
     /// while its fill still runs.
     #[tokio::test]
     async fn sweep_keeps_an_old_placeholder_a_new_fill_reused_6648() {
+        let _serial = tdh::placeholder_sweep_serial_lock().await;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };

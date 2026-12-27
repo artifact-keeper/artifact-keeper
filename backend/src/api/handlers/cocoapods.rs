@@ -552,8 +552,10 @@ async fn download_pod(
         &proxy_helpers::StoredRow {
             repo: &repo,
             filename,
+            artifact_id: artifact.id,
             storage_key: &artifact.storage_key,
             size_bytes: artifact.size_bytes,
+            is_head: ctx.is_head,
         },
         PodArchive {
             name: &path_info.name,
@@ -653,6 +655,17 @@ async fn push_pod(
     if existing.is_some() {
         return Err((StatusCode::CONFLICT, "Pod version already exists").into_response());
     }
+    // GHSA-2f3m-rx6c-qp6f: the path keeps the name's case while downloads
+    // match it case-insensitively, so a case variant of a live or trashed
+    // version is the same release at another path.
+    super::refuse_version_at_other_path(
+        &state.db,
+        repo.id,
+        (pod_name, pod_version, &artifact_path),
+        super::VersionIdentity::Exact,
+        || (StatusCode::CONFLICT, "Pod version already exists").into_response(),
+    )
+    .await?;
 
     // Refuse an over-quota upload before a soft-deleted row at this path is
     // purged (#4422).
@@ -664,7 +677,15 @@ async fn push_pod(
     )
     .await?;
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
+    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
+    super::purge_tombstone_for_republish(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Cocoapods,
+        repo.id,
+        &artifact_path,
+        &computed_sha256,
+    )
+    .await?;
     // Store the pod archive. Repo-scoped on a shared cloud namespace (#5662),
     // so two repositories holding the same pod version do not collide on one
     // key; downloads go through the row's storage_key and the podspec sidecar
@@ -818,17 +839,22 @@ async fn all_specs(
 ) -> Result<Response, Response> {
     let repo = resolve_cocoapods_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let held = crate::services::quarantine_service::held_listing_ids(&state.db, &[repo.id], None)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let artifacts: Vec<(String, Option<String>, Option<serde_json::Value>)> = sqlx::query_as(
         r#"
-        SELECT a.name, a.version, am.metadata as "metadata?"
+        SELECT a.name, a.version, am.metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
           AND a.is_deleted = false
+          AND a.id <> ALL($2)
         ORDER BY a.name, a.created_at DESC
         "#,
-        repo.id
     )
+    .bind(repo.id)
+    .bind(&held)
     .fetch_all(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -837,12 +863,10 @@ async fn all_specs(
     let mut specs: std::collections::HashMap<String, Vec<serde_json::Value>> =
         std::collections::HashMap::new();
 
-    for a in &artifacts {
-        let name = a.name.clone();
-        let version = a.version.clone().unwrap_or_default();
+    for (name, version, metadata) in artifacts {
+        let version = version.unwrap_or_default();
 
-        let summary = a
-            .metadata
+        let summary = metadata
             .as_ref()
             .and_then(|m| m.get("podspec"))
             .and_then(|ps| ps.get("summary"))
@@ -2672,6 +2696,8 @@ mod scan_on_proxy_4109 {
             for uri in [
                 format!("/{key}/pods/{FILE}%3Fx"),
                 format!("/{key}/pods/{FILE}%23x"),
+                // Encoded twice: the upstream would decode what is left.
+                format!("/{key}/pods/{}", FILE.replace('.', "%252e")),
             ] {
                 let (status, _, _) = crate::api::handlers::test_db_helpers::send_with_headers(
                     crate::api::handlers::test_db_helpers::router_anon(

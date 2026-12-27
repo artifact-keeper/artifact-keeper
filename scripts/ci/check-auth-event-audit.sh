@@ -204,7 +204,7 @@ if os.path.exists(device_path):
     device_prod = production_text(device_path)
     if "generate_tokens_with_scope" in device_prod:
         required_markers = {
-            "persist_refresh_jti_from_pair": "persist the minted refresh JTI for replay detection",
+            "persist_session_refresh_jti": "persist the minted refresh JTI for replay detection",
             "AuditAction::Login,": "audit device token issuance as a login",
             "AuditAction::DeviceCodeIssued": "audit device code issuance",
             "AuditAction::DeviceAuthorizationApproved": "audit device approvals",
