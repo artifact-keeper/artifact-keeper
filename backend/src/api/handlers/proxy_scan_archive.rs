@@ -128,6 +128,22 @@ pub(crate) trait ArchiveKind: Send + Sync {
     fn expected_sha256(&self) -> Option<&str> {
         None
     }
+
+    /// The SHA-1 the upstream published for this file, for a format whose
+    /// client no longer checks it (Composer, #6767). Bytes that match neither
+    /// it nor [`Self::cached_sha256`] are refused with `502` and never cached.
+    fn expected_sha1(&self) -> Option<&str> {
+        None
+    }
+
+    /// The SHA-256 of the entry the proxy cache held for this file when the
+    /// request began, which was checked when it was committed (#6767): those
+    /// bytes are served even after the upstream publishes another SHA-1 for
+    /// the same file. Bytes refetched because the entry went away in between
+    /// do not have it, so they are checked against [`Self::expected_sha1`].
+    fn cached_sha256(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// One proxied package file of an archive format, served through the generic
@@ -166,9 +182,30 @@ impl<K: ArchiveKind> proxy_helpers::ScannedProxyFile for ScannedArchive<'_, K> {
         &self,
         _state: &SharedState,
         req: &ScannedProxyRequest<'_>,
-        _bytes: &Bytes,
+        bytes: &Bytes,
         digest: &str,
     ) -> Result<(), Response> {
+        if let Some(expected) = self
+            .kind
+            .expected_sha1()
+            .filter(|_| self.kind.cached_sha256() != Some(digest))
+        {
+            use sha1::Digest as _;
+            let actual = hex::encode(sha1::Sha1::digest(bytes));
+            if actual != expected {
+                tracing::warn!(
+                    target: "security",
+                    repo_id = %req.repo_id, file = %req.filename, actual_sha1 = %actual,
+                    expected_sha1 = %expected, format = %K::LABEL,
+                    "proxied package does not match the sha1 its upstream published; refusing it, nothing cached"
+                );
+                return Err(crate::error::AppError::BadGateway(format!(
+                    "upstream {} does not match its published checksum",
+                    req.filename
+                ))
+                .into_response());
+            }
+        }
         let Some(expected) = self
             .kind
             .expected_sha256()
@@ -210,17 +247,36 @@ impl<K: ArchiveKind> proxy_helpers::ScannedProxyFile for ScannedArchive<'_, K> {
         // `proxy_helpers::serve_scanned_proxy_file`, which records this
         // fail-open over-cap fallback after it resolves (#4098). Needed because
         // the #3446 gate attributes this call to the impl method around it.
-        let result = proxy_helpers::proxy_fetch_streaming_with_cache_key(
-            self.proxy,
-            req.repo_id,
-            req.repo_key,
-            req.fetch_base,
-            req.source_path,
-            req.cache_path,
-            req.format.clone(),
-            req.is_head(),
-        )
-        .await?;
+        let result = match self.kind.expected_sha1() {
+            Some(sha1) => {
+                proxy_helpers::proxy_fetch_streaming_with_cache_key_sha1(
+                    self.proxy,
+                    req.repo_id,
+                    req.repo_key,
+                    req.fetch_base,
+                    req.source_path,
+                    req.cache_path,
+                    sha1,
+                    self.kind.cached_sha256(),
+                    req.format.clone(),
+                    req.is_head(),
+                )
+                .await?
+            }
+            None => {
+                proxy_helpers::proxy_fetch_streaming_with_cache_key(
+                    self.proxy,
+                    req.repo_id,
+                    req.repo_key,
+                    req.fetch_base,
+                    req.source_path,
+                    req.cache_path,
+                    req.format.clone(),
+                    req.is_head(),
+                )
+                .await?
+            }
+        };
         proxy_helpers::stream_fetch_result(result, K::CONTENT_TYPE, self.disposition)
     }
 
@@ -279,6 +335,9 @@ pub(crate) struct UnscannedArchiveRuns<'a, L> {
     /// Absolute upstream URLs for Remote members whose download URL cannot be
     /// derived from `member.upstream_url` + `path` (#3952), keyed by member id.
     pub member_fetch_urls: &'a std::collections::HashMap<uuid::Uuid, String>,
+    /// A walk whose Remote members serve only the dist URL, and the SHA-1,
+    /// their own metadata names (#6767).
+    pub verified: Option<&'a proxy_helpers::VerifiedMemberFetch<'a>>,
     pub local_fetch: L,
     pub default_content_type: &'a str,
     pub disposition: Option<&'a str>,
@@ -323,6 +382,18 @@ where
                 Some(runs.proxy),
                 runs.path,
                 runs.member_fetch_urls,
+                Some(runs.ctx),
+                &runs.local_fetch,
+            )
+            .await
+        } else if let Some(verified) = runs.verified {
+            proxy_helpers::resolve_virtual_download_from_members_with_verified_fetch_urls(
+                run,
+                fallback,
+                Some(runs.proxy),
+                runs.path,
+                runs.member_fetch_urls,
+                verified,
                 Some(runs.ctx),
                 &runs.local_fetch,
             )
@@ -494,6 +565,7 @@ where
         proxy,
         path: route.upstream_path,
         member_fetch_urls: &no_fetch_urls,
+        verified: None,
         local_fetch,
         default_content_type: route.default_content_type,
         disposition: route.virtual_disposition,
