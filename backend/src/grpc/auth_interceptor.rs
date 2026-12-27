@@ -2,18 +2,22 @@
 //!
 //! Validates JWT tokens from the `authorization` metadata field on all gRPC
 //! requests. In addition to authentication (valid token, correct type), the
-//! interceptor enforces authorization by requiring the `is_admin` claim. All
-//! current gRPC services (SBOM, CVE History, Security Policy) are admin-only
-//! operations, matching the HTTP layer's `admin_middleware` behaviour.
+//! interceptor requires an effective admin. All current gRPC services (SBOM, CVE
+//! History, Security Policy) are admin-only operations, matching the HTTP layer's
+//! `admin_middleware` behaviour.
 //!
-//! On top of the admin floor, the interceptor also stamps the authenticated
-//! principal's action-scope ceiling (`Claims.scopes`) into the request
-//! extensions as a [`GrpcPrincipal`]. Per-method authorization is then enforced
-//! by each service method calling [`authorize_grpc_scope`] as its first line,
-//! mirroring the REST layer's `AuthExtension::has_scope` / `require_scope`
-//! (`api/middleware/auth.rs`). A method-agnostic tonic `Request<()>` interceptor
-//! cannot see the gRPC method path, so the required scope must be selected
-//! per-method at the handler, not in the interceptor.
+//! "Effective admin" is the REST rule, taken from the same code
+//! (`AuthExtension::from(Claims)`, `api/middleware/auth.rs`): a live admin user
+//! presenting a credential whose scope ceiling grants the `admin` scope and that
+//! is not restricted to some repositories (GHSA-vvc3, GHSA-8jr5, #3901).
+//!
+//! On top of the admin floor, the interceptor stamps the principal into the
+//! request extensions as a [`GrpcPrincipal`]. Per-method authorization is then
+//! enforced by each service method calling [`authorize_grpc_scope`] as its first
+//! line, mirroring the REST layer's `AuthExtension::has_scope` / `require_scope`.
+//! A method-agnostic tonic `Request<()>` interceptor cannot see the gRPC method
+//! path, so the required scope must be selected per-method at the handler, not
+//! in the interceptor.
 
 use jsonwebtoken::{decode, DecodingKey};
 use sqlx::PgPool;
@@ -22,12 +26,14 @@ use tonic::{Request, Status};
 use crate::services::auth_service::Claims;
 
 /// Authenticated principal stamped into the gRPC request extensions by the
-/// interceptor. Carries the live `is_admin` role and the token's action-scope
+/// interceptor. Carries the effective admin role and the token's action-scope
 /// ceiling so per-method authorization ([`authorize_grpc_scope`]) can mirror the
 /// REST `AuthExtension` without re-decoding the JWT.
 #[derive(Clone, Debug)]
 pub struct GrpcPrincipal {
-    /// Live server-side admin role (re-derived from the DB when a pool is wired).
+    /// Effective admin: the live server-side role (re-derived from the DB when a
+    /// pool is wired), and only if the token grants `admin` and is not
+    /// restricted to some repositories.
     pub is_admin: bool,
     /// Action-scope ceiling copied from `Claims.scopes`. `None` = interactive/full
     /// token (no scope restriction); `Some(list)` = allowlist evaluated by
@@ -214,23 +220,26 @@ impl AuthInterceptor {
             }
         }
 
+        // The REST principal for these claims, so both planes make one decision:
+        // this conversion applies the token's scope ceiling and repository
+        // restriction to the live role (GHSA-vvc3, GHSA-8jr5).
+        let auth = crate::api::middleware::auth::AuthExtension::from(token_data.claims);
+
         // Authorization: reject non-admin users when admin is required.
         // This mirrors the HTTP admin_middleware check.
-        if self.require_admin && !token_data.claims.is_admin {
+        if self.require_admin && !auth.is_admin {
             return Err(Status::permission_denied("Admin access required"));
         }
 
-        // Stamp the authenticated principal (live is_admin + the token's
-        // action-scope ceiling) so each service method can enforce its required
-        // scope via `authorize_grpc_scope`, mirroring REST's `has_scope`.
+        // Stamp the authenticated principal so each service method can enforce
+        // its required scope via `authorize_grpc_scope`, mirroring REST's
+        // `has_scope`.
         let mut req = req;
         req.extensions_mut().insert(GrpcPrincipal {
-            is_admin: token_data.claims.is_admin,
-            scopes: token_data.claims.scopes.clone(),
-            user_id: token_data.claims.sub,
-            allowed_repo_ids: crate::models::access_scope::AccessScope::from(
-                &token_data.claims.allowed_repo_ids,
-            ),
+            is_admin: auth.is_admin,
+            scopes: auth.scopes,
+            user_id: auth.user_id,
+            allowed_repo_ids: auth.allowed_repo_ids,
         });
 
         Ok(req)
@@ -504,9 +513,10 @@ mod tests {
             "authorization",
             format!("Bearer {token}").parse().expect("metadata"),
         );
-        let stamped = AuthInterceptor::new("secret", None)
+        // Below the admin gate: a restricted token is not an admin.
+        let stamped = AuthInterceptor::new_auth_only("secret", None)
             .intercept(req)
-            .expect("a valid admin token");
+            .expect("a valid token");
         let principal = stamped
             .extensions()
             .get::<GrpcPrincipal>()
@@ -603,27 +613,34 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 
-    #[test]
-    fn test_intercept_stamps_principal_scopes() {
-        // The interceptor must copy Claims.scopes into the stamped principal so
-        // per-method enforcement sees the token's ceiling.
-        let mut claims = test_claims(Uuid::new_v4(), true, "access", None);
-        claims.scopes = Some(vec!["read:artifacts".to_string()]);
-        let token = encode(
+    fn signed(claims: &Claims) -> String {
+        encode(
             &Header::default(),
-            &claims,
+            claims,
             &EncodingKey::from_secret(b"secret"),
         )
-        .unwrap();
-        let interceptor = AuthInterceptor::new("secret", None);
+        .unwrap()
+    }
+
+    fn scoped_admin_claims(scopes: &[&str]) -> Claims {
+        let mut claims = test_claims(Uuid::new_v4(), true, "access", None);
+        claims.scopes = Some(scopes.iter().map(|s| s.to_string()).collect());
+        claims
+    }
+
+    #[test]
+    fn test_intercept_stamps_principal_scopes() {
+        // Below the admin gate (an auth-only interceptor), the token's ceiling
+        // is carried so per-method enforcement sees it.
+        let claims = scoped_admin_claims(&["read:artifacts"]);
+        let interceptor = AuthInterceptor::new_auth_only("secret", None);
         let req = interceptor
-            .intercept(request_with_token(&token))
-            .expect("admin token should pass");
+            .intercept(request_with_token(&signed(&claims)))
+            .expect("authenticated token should pass");
         let principal = req
             .extensions()
             .get::<GrpcPrincipal>()
             .expect("principal stamped");
-        assert!(principal.is_admin);
         assert_eq!(
             principal.scopes,
             Some(vec!["read:artifacts".to_string()]),
@@ -637,6 +654,111 @@ mod tests {
                 .code(),
             tonic::Code::PermissionDenied
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // GHSA-vvc3 and GHSA-8jr5 on this plane: a token's scope and its repository
+    // restriction bind ahead of admin, decided by the same code as REST.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_narrow_scoped_admin_token_is_not_an_admin() {
+        let interceptor = AuthInterceptor::new("secret", None);
+        for scope in [
+            "read:artifacts",
+            "write:artifacts",
+            "delete:artifacts",
+            "read:repositories",
+            "write:repositories",
+            "delete:repositories",
+        ] {
+            let token = signed(&scoped_admin_claims(&[scope]));
+            let err = interceptor
+                .intercept(request_with_token(&token))
+                .expect_err(scope);
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "{scope}");
+            assert!(err.message().contains("Admin access required"), "{scope}");
+        }
+        let empty = signed(&scoped_admin_claims(&[]));
+        assert!(interceptor.intercept(request_with_token(&empty)).is_err());
+    }
+
+    #[test]
+    fn test_admin_scope_and_session_tokens_stay_admin() {
+        let interceptor = AuthInterceptor::new("secret", None);
+        for token in [
+            signed(&scoped_admin_claims(&["admin"])),
+            signed(&scoped_admin_claims(&["*"])),
+            signed(&test_claims(Uuid::new_v4(), true, "access", None)),
+        ] {
+            let req = interceptor
+                .intercept(request_with_token(&token))
+                .expect("a full admin credential passes");
+            assert!(req.extensions().get::<GrpcPrincipal>().unwrap().is_admin);
+        }
+    }
+
+    #[test]
+    fn test_ceiling_does_not_lift_a_non_admin() {
+        let mut claims = scoped_admin_claims(&["admin"]);
+        claims.is_admin = false;
+        let err = AuthInterceptor::new("secret", None)
+            .intercept(request_with_token(&signed(&claims)))
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[test]
+    fn test_repository_restricted_admin_token_is_not_an_admin() {
+        let interceptor = AuthInterceptor::new("secret", None);
+        for scopes in [None, Some("admin"), Some("*")] {
+            for repos in [vec![Uuid::new_v4()], vec![]] {
+                let mut claims = test_claims(Uuid::new_v4(), true, "access", None);
+                claims.scopes = scopes.map(|s| vec![s.to_string()]);
+                claims.allowed_repo_ids = Some(repos);
+                let err = interceptor
+                    .intercept(request_with_token(&signed(&claims)))
+                    .expect_err("a repository-restricted token is not an admin");
+                assert_eq!(err.code(), tonic::Code::PermissionDenied, "{scopes:?}");
+            }
+        }
+    }
+
+    /// With a live pool the ceiling applies to the database role, not the claim.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_grpc_ceiling_applies_to_the_live_role() {
+        let url = match std::env::var("DATABASE_URL") {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let pool = match PgPool::connect(&url).await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let admin_id = insert_user(&pool, true).await;
+        let interceptor = AuthInterceptor::new("secret", Some(pool.clone()));
+
+        let mut claims = test_claims(
+            admin_id,
+            false,
+            "access",
+            Some(chrono::Utc::now().timestamp_millis()),
+        );
+        claims.scopes = Some(vec!["read:artifacts".to_string()]);
+        let narrow = interceptor.intercept(request_with_token(&signed(&claims)));
+        claims.scopes = Some(vec!["admin".to_string()]);
+        let full = interceptor.intercept(request_with_token(&signed(&claims)));
+
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(admin_id)
+            .execute(&pool)
+            .await;
+        assert_eq!(
+            narrow.unwrap_err().code(),
+            tonic::Code::PermissionDenied,
+            "a live admin's narrow token is not an admin"
+        );
+        assert!(full.is_ok(), "a live admin's admin-scoped token is");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

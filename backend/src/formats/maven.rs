@@ -171,6 +171,65 @@ impl MavenHandler {
         ))
     }
 
+    /// The path prefixes that every file of the release `path` belongs to
+    /// starts with, or an empty list when `path` is not a file of one version
+    /// (an artifact- or group-level `maven-metadata.xml`, a malformed path).
+    ///
+    /// A released version is its directory: `g/a/1.0/`. A SNAPSHOT directory
+    /// holds many builds, so there the scope is the one build the file names:
+    /// `g/a/1.0-SNAPSHOT/a-1.0-20260211.124623-1` (or `a-1.0-SNAPSHOT`)
+    /// followed by `.` or `-`, which leaves the other builds out.
+    pub fn release_file_prefixes(path: &str) -> Vec<String> {
+        let Some((directory, filename)) = path.rsplit_once('/') else {
+            return Vec::new();
+        };
+        let mut segments = directory.rsplit('/');
+        let (Some(version), Some(artifact), Some(_group)) =
+            (segments.next(), segments.next(), segments.next())
+        else {
+            return Vec::new();
+        };
+        if version.is_empty() || artifact.is_empty() {
+            return Vec::new();
+        }
+        // The filename carries its version, which is what tells a version
+        // directory from the artifact directory above it. It follows the
+        // artifact id (`a-1.0.jar`); only the short sbt form
+        // (`sbt-a-1.0.jar`) has to be searched for.
+        let base = version.strip_suffix("-SNAPSHOT").unwrap_or(version);
+        let marker = format!("-{base}");
+        let named = filename
+            .strip_prefix(artifact)
+            .and_then(|rest| rest.strip_prefix(marker.as_str()));
+        let after_build = |remainder: &str| {
+            let rest = if base.len() == version.len() {
+                remainder
+            } else {
+                match remainder.strip_prefix("-SNAPSHOT") {
+                    Some(rest) => rest,
+                    None => Some(Self::strip_snapshot_timestamp(remainder))
+                        .filter(|rest| rest.len() < remainder.len())?,
+                }
+            };
+            rest.starts_with(['.', '-']).then_some(rest.len())
+        };
+        let Some(tail) = named.and_then(after_build).or_else(|| {
+            filename
+                .match_indices(marker.as_str())
+                .find_map(|(at, _)| after_build(&filename[at + marker.len()..]))
+        }) else {
+            return Vec::new();
+        };
+        if base.len() == version.len() {
+            return vec![format!("{directory}/")];
+        }
+        let build = &filename[..filename.len() - tail];
+        vec![
+            format!("{directory}/{build}."),
+            format!("{directory}/{build}-"),
+        ]
+    }
+
     /// Strip a Maven SNAPSHOT timestamp-build suffix from a remainder string.
     ///
     /// Pattern: `-YYYYMMDD.HHMMSS-N` where N is one or more digits.
@@ -180,7 +239,7 @@ impl MavenHandler {
     /// - `"-20260314.155654-1-sources.jar"` -> `"-sources.jar"`
     ///
     /// Returns the input unchanged if the pattern doesn't match.
-    fn strip_snapshot_timestamp(remainder: &str) -> &str {
+    pub(crate) fn strip_snapshot_timestamp(remainder: &str) -> &str {
         let b = remainder.as_bytes();
         // Minimum: -YYYYMMDD.HHMMSS-N = 18 chars
         if b.len() < 18
@@ -922,6 +981,65 @@ mod tests {
         assert_eq!(coords.version, "1.2.3-SNAPSHOT");
         assert_eq!(coords.classifier, Some("sources".to_string()));
         assert_eq!(coords.extension, "jar");
+    }
+
+    #[test]
+    fn release_file_prefixes_scope_one_release() {
+        let scope = MavenHandler::release_file_prefixes;
+        for file in ["lib-1.0.jar", "lib-1.0.pom", "lib-1.0-sources.jar.sha1"] {
+            assert_eq!(
+                scope(&format!("com/example/lib/1.0/{file}")),
+                ["com/example/lib/1.0/"],
+                "{file}"
+            );
+        }
+        // The short sbt plugin filename.
+        assert_eq!(
+            scope("com/example/sbt-foo_2.12_1.0/2.0.4/sbt-foo-2.0.4.jar"),
+            ["com/example/sbt-foo_2.12_1.0/2.0.4/"]
+        );
+        // The version also occurs inside the artifact id.
+        assert_eq!(
+            scope("com/example/foo-10/1/foo-10-1.jar"),
+            ["com/example/foo-10/1/"]
+        );
+        let ext = "com/example/lib-1.0-ext/1.0-SNAPSHOT";
+        for build in [
+            "lib-1.0-ext-1.0-20260211.124623-1",
+            "lib-1.0-ext-1.0-SNAPSHOT",
+        ] {
+            assert_eq!(
+                scope(&format!("{ext}/{build}-sources.jar")),
+                [format!("{ext}/{build}."), format!("{ext}/{build}-")]
+            );
+        }
+        // One build of a SNAPSHOT, not the whole directory.
+        let dir = "com/example/lib/1.0-SNAPSHOT";
+        assert_eq!(
+            scope(&format!("{dir}/lib-1.0-20260211.124623-1-sources.jar")),
+            [
+                format!("{dir}/lib-1.0-20260211.124623-1."),
+                format!("{dir}/lib-1.0-20260211.124623-1-"),
+            ]
+        );
+        assert_eq!(
+            scope(&format!("{dir}/lib-1.0-SNAPSHOT.jar")),
+            [
+                format!("{dir}/lib-1.0-SNAPSHOT."),
+                format!("{dir}/lib-1.0-SNAPSHOT-"),
+            ]
+        );
+        // Not a file of one version.
+        for path in [
+            "com/example/lib/maven-metadata.xml",
+            "com/example/lib/1.0-SNAPSHOT/maven-metadata.xml",
+            "com/example/lib/1.0/other-2.0.jar",
+            "com/example/lib/1.0/lib-1.01.jar",
+            "lib-1.0.jar",
+            "",
+        ] {
+            assert!(scope(path).is_empty(), "{path}");
+        }
     }
 
     #[test]

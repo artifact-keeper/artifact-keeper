@@ -2908,7 +2908,7 @@ impl From<crate::services::proxy_scan_service::ProxyScanRow> for ProxyScanVerdic
             high_count: r.high_count,
             medium_count: r.medium_count,
             low_count: r.low_count,
-            max_severity: r.max_severity,
+            max_severity: crate::services::proxy_scan_service::shown_severity(r.max_severity),
             scanner_version: r.scanner_version,
             scanned_at: r.scanned_at,
         }
@@ -3042,7 +3042,7 @@ pub async fn delete_proxy_scan_verdicts(
                 "scan_type": r.scan_type,
                 "verdict": r.verdict,
                 "findings_count": r.findings_count,
-                "max_severity": r.max_severity,
+                "max_severity": crate::services::proxy_scan_service::shown_severity(r.max_severity.clone()),
                 "scanner_version": r.scanner_version,
                 "scanned_at": r.scanned_at,
             }))

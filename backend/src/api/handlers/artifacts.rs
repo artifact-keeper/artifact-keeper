@@ -26,8 +26,11 @@ use crate::error::{AppError, Result};
 /// # The `action` argument (#3704)
 ///
 /// `action` is the `permissions` verb the calling handler performs — `read`
-/// for the by-id reads and their sub-resource siblings, `write` for the label
-/// and SBOM mutations that share this gate. It is threaded (rather than fixed,
+/// for the by-id reads and their sub-resource siblings, `write` for the
+/// external-findings ingest. The label and SBOM mutations ask `read` here, so
+/// a caller who may not read the repository gets the same 404 as a missing
+/// artifact rather than a `403` that confirms it, and leave the token scope
+/// and the `write` action to [`require_repo_action`]. It is threaded (rather than fixed,
 /// the way `require_visible` fixes `read`) precisely because the call sites
 /// genuinely differ, and only the `read` ones take the public short-circuit
 /// below.
@@ -42,7 +45,8 @@ use crate::error::{AppError, Result};
 ///
 /// Writes and deletes are unaffected: `public_read_satisfies_acl` is read-only
 /// by construction, so a token scoped to repo A still cannot set or remove a
-/// label on an artifact in public repo B. Private repositories never take the
+/// label on an artifact in public repo B ([`require_repo_action`] refuses
+/// it). Private repositories never take the
 /// shortcut.
 ///
 /// # This gate never authorizes a mutation (#4193)
@@ -111,7 +115,9 @@ pub(crate) async fn check_artifact_visibility(
                 // a read of a PRIVATE repository, so it answers the same
                 // existence-hiding `NotFound("Artifact not found")` the
                 // private-repo arm below and a nonexistent artifact id produce,
-                // not a 403 that says the artifact exists. Writes keep the 403.
+                // not a 403 that says the artifact exists. A `write` keeps the
+                // 403; the label and SBOM mutations ask `read` here for that
+                // reason.
                 if action == "read" {
                     // Same fields and level as the middleware's ACL read
                     // denials, so the operator can still tell this from a
@@ -226,7 +232,7 @@ pub struct ArtifactStatsResponse {
         ("id" = Uuid, Path, description = "Artifact ID")
     ),
     responses(
-        (status = 200, description = "Artifact details", body = ArtifactResponse),
+        (status = 200, description = "Artifact details. `metadata` is null while the artifact's download is refused (quarantine, rejection or scan policy)", body = ArtifactResponse),
         (status = 404, description = "Artifact not found", body = crate::api::openapi::ErrorResponse),
     )
 )]
@@ -267,6 +273,10 @@ pub async fn get_artifact(
             .fetch_optional(&state.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+    let metadata = match metadata {
+        Some(_) if stored_metadata_withheld(&state.db, id).await? => None,
+        other => other,
+    };
 
     // #1758: the latest successful promotion, same contract as the listing.
     let last_promotion = crate::api::handlers::last_promotion::fetch_last_promotions(
@@ -349,6 +359,22 @@ async fn require_existing_visible_artifact(
     require_mcp_servable(state, auth, id).await
 }
 
+/// Whether the stored metadata document of artifact `id` is left out of an
+/// answer that still shows the artifact's record.
+///
+/// The document can quote the artifact's own content (a Swift `Package.swift`,
+/// a conda attestation bundle), so it is withheld exactly when the download is
+/// refused: a hold, a rejection or the scan policy. The record itself stays
+/// visible, because its quarantine state is what a user looks up. A gate that
+/// cannot be evaluated is an error, never a pass.
+pub(crate) async fn stored_metadata_withheld(db: &sqlx::PgPool, id: Uuid) -> Result<bool> {
+    match crate::services::quarantine_service::check_artifact_download(db, id).await {
+        Ok(()) => Ok(false),
+        Err(AppError::Conflict(_) | AppError::Authorization(_)) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// The MCP serve decision on the by-id routes (#5253): an MCP server version
 /// (or a bundle of one) that readers are not served now is "Artifact not
 /// found" for a caller who does not hold the repository, as on the registry
@@ -404,7 +430,7 @@ pub(crate) async fn mcp_servable(
         ("id" = Uuid, Path, description = "Artifact ID")
     ),
     responses(
-        (status = 200, description = "Artifact metadata", body = ArtifactMetadataResponse),
+        (status = 200, description = "Artifact metadata. `metadata` and `properties` are empty while the artifact's download is refused (quarantine, rejection or scan policy)", body = ArtifactMetadataResponse),
         (status = 404, description = "Artifact or metadata not found", body = crate::api::openapi::ErrorResponse),
     )
 )]
@@ -432,12 +458,20 @@ pub async fn get_artifact_metadata(
     .ok_or_else(|| AppError::NotFound("Artifact metadata not found".to_string()))?;
 
     let embeds_mcp = served.is_some();
+    let (document, properties) = if stored_metadata_withheld(&state.db, id).await? {
+        (serde_json::json!({}), serde_json::json!({}))
+    } else {
+        (
+            super::mcp::with_served_server(metadata.metadata, served),
+            metadata.properties,
+        )
+    };
     let mut response =
         axum::response::IntoResponse::into_response(Json(ArtifactMetadataResponse {
             artifact_id: metadata.artifact_id,
             format: metadata.format,
-            metadata: super::mcp::with_served_server(metadata.metadata, served),
-            properties: metadata.properties,
+            metadata: document,
+            properties,
         }));
     if embeds_mcp {
         // The embedded server.json follows the request's base URL and the
@@ -799,8 +833,8 @@ mod public_read_repo_scope_3704 {
     /// of one confirm which artifact ids exist in private repositories. The two
     /// answers are compared as `(status, body)` pairs. The caller is GRANTED
     /// read on C, so only the scope ceiling can refuse it (drop the ceiling and
-    /// it answers 200); the in-scope control reads a PRIVATE repository. Writes
-    /// are unchanged: the label PUT on C still answers the ceiling's 403.
+    /// it answers 200); the in-scope control reads a PRIVATE repository. The
+    /// label PUT on C stays refused, with the same 404 as a missing id.
     #[tokio::test]
     async fn test_3717_private_repo_artifact_scope_denial_matches_the_missing_artifact_answer() {
         let Some(pool) = tdh::try_pool().await else {
@@ -865,6 +899,11 @@ mod public_read_repo_scope_3704 {
         let private_metadata = probe(tdh::get(format!("/{art_c}/metadata"))).await;
         let missing_metadata = probe(tdh::get(format!("/{art_missing}/metadata"))).await;
         let private_put = probe(tdh::put_json(format!("/{art_c}/labels"), labels_body())).await;
+        let missing_put = probe(tdh::put_json(
+            format!("/{art_missing}/labels"),
+            labels_body(),
+        ))
+        .await;
 
         for repo in [repo_a, repo_c] {
             tdh::cleanup(&pool, repo, user_id).await;
@@ -902,13 +941,19 @@ mod public_read_repo_scope_3704 {
             "#3717: the `/metadata` sub-resource shares the gate and must match too"
         );
 
-        // The security half: writes are NOT unified.
+        // The security half: the write stays refused. It is refused with the
+        // missing-artifact answer, not a `403`: the token cannot read the
+        // repository, so a `403` would confirm the artifact exists (#5458).
         assert_eq!(
-            private_put,
-            scope_denied(),
-            "#3717 must not touch writes: a label PUT on an artifact in a private \
-             repository outside the token's scope stays refused by the scope \
-             ceiling with 403"
+            private_put, missing_put,
+            "a label PUT on an artifact in a private repository outside the \
+             token's scope must stay refused, with the same answer as an id \
+             naming no artifact"
+        );
+        assert_eq!(
+            missing_put,
+            not_found(),
+            "the refusal is the existence-hiding 404"
         );
     }
 
@@ -1220,5 +1265,114 @@ mod deleting_repository_by_id_5694 {
             };
             assert_eq!(status, expected, "GET /{id}{suffix}");
         }
+    }
+}
+
+/// The stored metadata document can quote the artifact's content, so the three
+/// routes that return it leave it out while the download is refused, and keep
+/// showing the record.
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt, buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod stored_metadata_download_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+
+    const MARKER: &str = "stored-content-marker";
+
+    /// The three answers for one artifact: by id, its metadata, and by path.
+    async fn answers(fx: &tdh::Fixture, id: Uuid, path: &str) -> Vec<(StatusCode, String)> {
+        let repositories = crate::api::handlers::repositories::router;
+        let requests = [
+            (router(), format!("/{id}")),
+            (router(), format!("/{id}/metadata")),
+            (repositories(), format!("/{}/artifacts/{path}", fx.repo_key)),
+        ];
+        let mut out = Vec::new();
+        for (routes, uri) in requests {
+            let (status, body) = tdh::send(fx.router_anon(routes), tdh::get(uri)).await;
+            out.push((status, String::from_utf8_lossy(&body).into_owned()));
+        }
+        out
+    }
+
+    async fn check(format: &str, path: &str, document: serde_json::Value) {
+        let Some(fx) = tdh::Fixture::setup("local", format).await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let id = tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            path,
+            path,
+            "scope.pkg",
+            "1.0.0",
+            "application/octet-stream",
+            bytes::Bytes::from_static(b"payload"),
+            fx.user_id,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO artifact_metadata (artifact_id, format, metadata, properties) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(id)
+        .bind(format)
+        .bind(document)
+        .bind(serde_json::json!({ "note": MARKER }))
+        .execute(&fx.pool)
+        .await
+        .expect("store the metadata document");
+
+        let mut results = Vec::new();
+        // The last state is the control: a released artifact shows it again.
+        for (status, shown) in [
+            (None, true),
+            (Some("quarantined"), false),
+            (Some("rejected"), false),
+            (Some("released"), true),
+        ] {
+            sqlx::query("UPDATE artifacts SET quarantine_status = $2 WHERE id = $1")
+                .bind(id)
+                .bind(status)
+                .execute(&fx.pool)
+                .await
+                .expect("set the quarantine state");
+            results.push((status, shown, answers(&fx, id, path).await));
+        }
+        fx.teardown().await;
+
+        for (state, shown, answers) in results {
+            for (route, (status, body)) in answers.iter().enumerate() {
+                let case = format!("{format}, {state:?}, route {route}: {body}");
+                assert_eq!(*status, StatusCode::OK, "{case}");
+                assert!(body.contains(&id.to_string()), "the record stays: {case}");
+                assert_eq!(body.contains(MARKER), shown, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn swift_manifest_is_left_out_while_the_release_is_refused() {
+        check(
+            "swift",
+            "scope.pkg/1.0.0.zip",
+            serde_json::json!({ "manifest": format!("// swift-tools-version:5.9 {MARKER}") }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn conda_attestation_is_left_out_while_the_package_is_refused() {
+        check(
+            "conda",
+            "noarch/pkg-1.0.0-0.conda",
+            serde_json::json!({ "attestation": { "note": MARKER } }),
+        )
+        .await;
     }
 }

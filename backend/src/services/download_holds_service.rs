@@ -222,9 +222,13 @@ impl DownloadHoldsService {
     }
 
     pub async fn summary(&self) -> Result<HoldsSummary> {
-        let age_gate_pending = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*)::bigint FROM age_gate_reviews WHERE status = 'pending'",
-        )
+        // The same rows the review queue lists as pending.
+        let age_gate_pending = sqlx::query_scalar::<_, i64>(concat!(
+            "SELECT COUNT(*)::bigint FROM age_gate_reviews r
+             INNER JOIN repositories repo ON repo.id = r.repository_id
+             WHERE r.status = 'pending' OR ",
+            crate::services::age_gate_service::newer_file_waiting_sql!()
+        ))
         .fetch_one(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -523,7 +527,9 @@ impl DownloadHoldsService {
                     quarantine_status: None,
                     hold_source: None,
                     violations: Vec::new(),
-                    max_severity: e.max_severity.clone(),
+                    max_severity: crate::services::proxy_scan_service::shown_severity(
+                        e.max_severity.clone(),
+                    ),
                     scanned_at: Some(e.scanned_at),
                 });
             }
