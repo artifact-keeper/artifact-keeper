@@ -6050,10 +6050,14 @@ mod metadata_db_tests {
 
     #[test]
     fn test_build_remote_dist_target_happy_path() {
-        let doc = packagist_v2_doc();
+        // An address, not a name: the outbound check looks names up, and what
+        // the machine's DNS answers must not decide this test.
+        let mut doc = packagist_v2_doc();
+        doc["packages"]["monolog/monolog"][0]["dist"]["url"] =
+            "https://8.8.8.8/repos/Seldaek/monolog/zipball/aaa111".into();
         let target = build_remote_dist_target(&doc, "monolog/monolog", "2.0.0", "aaa111")
-            .expect("public github dist URL must resolve");
-        assert_eq!(target.fetch_base, "https://api.github.com");
+            .expect("a public dist URL must be accepted");
+        assert_eq!(target.fetch_base, "https://8.8.8.8");
         assert_eq!(target.fetch_path, "repos/Seldaek/monolog/zipball/aaa111");
         // shasum present -> content-addressed cache key.
         assert_eq!(target.cache_path, "dist/monolog/monolog/sha1digest.zip");
