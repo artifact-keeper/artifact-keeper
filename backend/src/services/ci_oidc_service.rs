@@ -333,6 +333,16 @@ impl CompiledClaimFilter {
     }
 }
 
+/// One cached compilation of a mapping's `claim_filters`.
+struct CachedClaimFilters {
+    provider_id: Uuid,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    source: serde_json::Value,
+    compiled: Arc<Vec<(String, CompiledClaimFilter)>>,
+}
+
+type ClaimFilterCache = std::sync::RwLock<HashMap<Uuid, CachedClaimFilters>>;
+
 /// Validate a `claim_filters` document when it is saved.
 ///
 /// A key starting with `/` must be a valid JSON Pointer:
@@ -1303,13 +1313,16 @@ impl CiOidcService {
     /// [`Self::delete_mapping`] would; the ids are returned for the same
     /// refresh-token revocation.
     pub async fn delete(&self, id: Uuid) -> Result<Vec<Uuid>> {
-        self.delete_and_deactivate(
-            "DELETE FROM ci_oidc_providers WHERE id = $1",
-            &[id],
-            format!("{}%", escape_like_literal(&format!("ci:{id}:"))),
-            "CI OIDC provider not found",
-        )
-        .await
+        let deactivated = self
+            .delete_and_deactivate(
+                "DELETE FROM ci_oidc_providers WHERE id = $1",
+                &[id],
+                format!("{}%", escape_like_literal(&format!("ci:{id}:"))),
+                "CI OIDC provider not found",
+            )
+            .await?;
+        Self::invalidate_provider_claim_filters(id);
+        Ok(deactivated)
     }
 
     pub async fn toggle(&self, id: Uuid, enabled: bool) -> Result<CiOidcProviderResponse> {
@@ -1814,13 +1827,16 @@ impl CiOidcService {
     /// refresh-token families, which needs an `AuthService`.
     pub async fn delete_mapping(&self, provider_id: Uuid, mapping_id: Uuid) -> Result<Vec<Uuid>> {
         // An escaped key with no wildcard: the pattern matches it exactly.
-        self.delete_and_deactivate(
-            "DELETE FROM ci_oidc_identity_mappings WHERE id = $1 AND provider_id = $2",
-            &[mapping_id, provider_id],
-            escape_like_literal(&service_account_external_id(provider_id, mapping_id)),
-            "CI OIDC identity mapping not found",
-        )
-        .await
+        let deactivated = self
+            .delete_and_deactivate(
+                "DELETE FROM ci_oidc_identity_mappings WHERE id = $1 AND provider_id = $2",
+                &[mapping_id, provider_id],
+                escape_like_literal(&service_account_external_id(provider_id, mapping_id)),
+                "CI OIDC identity mapping not found",
+            )
+            .await?;
+        Self::invalidate_mapping_claim_filters(mapping_id);
+        Ok(deactivated)
     }
 
     /// Shared body of [`Self::delete`] and [`Self::delete_mapping`]: delete
@@ -2509,18 +2525,27 @@ impl CiOidcService {
         }
     }
 
+    fn compiled_claim_filter_cache() -> &'static ClaimFilterCache {
+        static CACHE: OnceLock<ClaimFilterCache> = OnceLock::new();
+        CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+    }
+
+    fn invalidate_mapping_claim_filters(mapping_id: Uuid) {
+        if let Ok(mut cache) = Self::compiled_claim_filter_cache().write() {
+            cache.remove(&mapping_id);
+        }
+    }
+
+    fn invalidate_provider_claim_filters(provider_id: Uuid) {
+        if let Ok(mut cache) = Self::compiled_claim_filter_cache().write() {
+            cache.retain(|_, entry| entry.provider_id != provider_id);
+        }
+    }
+
     fn compiled_claim_filters(
         mapping: &CiOidcIdentityMapping,
     ) -> Result<Arc<Vec<(String, CompiledClaimFilter)>>> {
-        struct CachedClaimFilters {
-            updated_at: chrono::DateTime<chrono::Utc>,
-            source: serde_json::Value,
-            compiled: Arc<Vec<(String, CompiledClaimFilter)>>,
-        }
-
-        static CACHE: OnceLock<std::sync::RwLock<HashMap<Uuid, CachedClaimFilters>>> =
-            OnceLock::new();
-        let cache = CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+        let cache = Self::compiled_claim_filter_cache();
 
         if let Ok(read) = cache.read() {
             if let Some(entry) = read.get(&mapping.id) {
@@ -2549,6 +2574,7 @@ impl CiOidcService {
             write.insert(
                 mapping.id,
                 CachedClaimFilters {
+                    provider_id: mapping.provider_id,
                     updated_at: mapping.updated_at,
                     source: mapping.claim_filters.clone(),
                     compiled: Arc::clone(&compiled),
@@ -3960,12 +3986,35 @@ mod tests {
             .to_string()
             .contains("No CI OIDC identity mappings configured"));
 
+        assert!(
+            CiOidcService::compiled_claim_filter_cache()
+                .read()
+                .expect("cache lock")
+                .contains_key(&created.id),
+            "resolving a mapping should populate the compiled claim-filter cache"
+        );
+
         svc.delete_mapping(provider.id, created.id)
             .await
             .expect("mapping should delete");
+        assert!(
+            !CiOidcService::compiled_claim_filter_cache()
+                .read()
+                .expect("cache lock")
+                .contains_key(&created.id),
+            "deleting a mapping must evict its compiled claim filters"
+        );
         svc.delete(provider.id)
             .await
             .expect("provider should delete");
+        assert!(
+            !CiOidcService::compiled_claim_filter_cache()
+                .read()
+                .expect("cache lock")
+                .iter()
+                .any(|(_, entry)| entry.provider_id == provider.id),
+            "deleting a provider must evict its mappings' compiled claim filters"
+        );
     }
     // -----------------------------------------------------------------------
     // Mapping-provisioned service accounts (fix-ci-oidc-identity-key)
