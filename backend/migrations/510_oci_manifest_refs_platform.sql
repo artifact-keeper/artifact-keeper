@@ -1,4 +1,4 @@
--- 497_oci_manifest_refs_platform.sql
+-- 510_oci_manifest_refs_platform.sql
 -- artifact-keeper-web#1339: the platform of each child an image index lists
 --
 -- The Docker tag listing marked every index as multi-arch, so a single-arch
@@ -27,4 +27,4 @@ ALTER TABLE oci_manifest_refs
     ADD COLUMN IF NOT EXISTS is_attestation BOOLEAN;
 
 COMMENT ON COLUMN oci_manifest_refs.is_attestation IS
-    'True when the child is an attestation manifest, not an image platform (artifact-keeper-web#1339); NULL on rows written before migration 497';
+    'True when the child is an attestation manifest, not an image platform (artifact-keeper-web#1339); NULL on rows written before migration 510';

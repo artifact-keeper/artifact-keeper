@@ -11788,7 +11788,7 @@ async fn fetch_index_child_sizes(
 /// Distinct image platforms per index digest (artifact-keeper-web#1339),
 /// from the child rows' platform columns. Attestation manifests don't count,
 /// a child without a platform counts as its own one. An index with any row
-/// written before migration 497 (`is_attestation` NULL) is left out, so the
+/// written before migration 510 (`is_attestation` NULL) is left out, so the
 /// caller reports it as unknown
 async fn fetch_index_platform_counts(
     db: &sqlx::PgPool,
