@@ -857,13 +857,19 @@ pub(crate) async fn guard_cas_key_for_commit(
     }
 }
 
+const CAS_KEY_BUSY_MESSAGE: &str =
+    "Identical content is being removed by storage garbage collection; retry the upload";
+
 /// The retryable answer when an upload cannot be committed safely while a
 /// storage GC delete of its content holds the key (#4980).
 pub(crate) fn cas_key_busy_error() -> AppError {
-    AppError::ServiceUnavailable(
-        "Identical content is being removed by storage garbage collection; retry the upload"
-            .to_string(),
-    )
+    AppError::ServiceUnavailable(CAS_KEY_BUSY_MESSAGE.to_string())
+}
+
+/// Whether `error` is the retryable GC-busy refusal from
+/// [`cas_key_busy_error`] (#6969).
+pub(crate) fn is_cas_key_busy(error: &AppError) -> bool {
+    matches!(error, AppError::ServiceUnavailable(m) if m == CAS_KEY_BUSY_MESSAGE)
 }
 
 /// The outcome of [`begin_guarded_cas_commit`].
@@ -907,6 +913,30 @@ pub(crate) async fn begin_guarded_cas_commit(
                 backoff = (backoff * 2).min(std::time::Duration::from_millis(500));
             }
         }
+    }
+}
+
+/// Wait until no storage GC delete of `storage_key` is in flight, then
+/// release the guard without committing a row (#6969). Writers that must put
+/// bytes before their row exists (backup restore) call this before writing
+/// and re-check the object after the row commits; the guard slot is never
+/// held across the write itself (see [`guard_cas_key_for_commit`]).
+/// Shares [`CAS_COMMIT_GC_WAIT`] and the retry loop of
+/// [`begin_guarded_cas_commit`] so the two cannot drift apart.
+pub(crate) async fn wait_for_cas_gc_delete(
+    db: &PgPool,
+    storage: &dyn StorageBackend,
+    location: &crate::storage::StorageLocation,
+    storage_key: &str,
+) -> Result<()> {
+    match begin_guarded_cas_commit(db, storage, location, storage_key).await? {
+        GuardedCasCommit::Ready(tx) => {
+            tx.rollback()
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            Ok(())
+        }
+        GuardedCasCommit::Missing => Ok(()),
     }
 }
 

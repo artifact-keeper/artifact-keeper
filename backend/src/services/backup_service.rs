@@ -682,45 +682,16 @@ async fn restore_to(
             ))
         }
     };
-    // #6969 RS2: hold the GC upload guard while writing so a GC delete cannot
-    // land between the put and the later row restore, which would leave a live
-    // row with no bytes. Both Clear and Missing are safe to write: Missing only
-    // means the object is absent now, which is expected during restore.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let mut backoff = std::time::Duration::from_millis(50);
-    loop {
-        let mut tx = db
-            .begin()
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-        match crate::services::artifact_service::guard_cas_key_for_commit(
-            &mut tx,
-            backend.as_ref(),
-            location,
-            key,
-        )
-        .await?
-        {
-            crate::services::artifact_service::CasKeyGuard::Collecting => {
-                drop(tx);
-                if std::time::Instant::now() >= deadline {
-                    return Err(AppError::ServiceUnavailable(
-                        "Storage garbage collection is deleting this key; retry the restore"
-                            .to_string(),
-                    ));
-                }
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(std::time::Duration::from_millis(500));
-            }
-            _ => {
-                backend.put_stream(key, source).await?;
-                tx.commit()
-                    .await
-                    .map_err(|e| AppError::Database(e.to_string()))?;
-                return Ok(backend);
-            }
-        }
-    }
+    // #6969: wait out any fresh GC delete lease before writing, without
+    // holding a transaction across a potentially long put. A GC claim that
+    // lands after this check and deletes the object before the table pass is
+    // caught and rewritten by `BackupService::verify_restored_objects` once
+    // the restored row exists. A lease that outlasts the wait ends the object
+    // pass with an error, so no row is committed without its bytes.
+    crate::services::artifact_service::wait_for_cas_gc_delete(db, backend.as_ref(), location, key)
+        .await?;
+    backend.put_stream(key, source).await?;
+    Ok(backend)
 }
 
 /// What the verify pass keeps of an archive
@@ -3259,6 +3230,7 @@ impl BackupService {
         // object whose live row no longer has the checksum the archive
         // recorded for it changed since the backup, and is kept as it is
         // (#6976).
+        let mut restored_objects = Vec::new();
         if options.restore_artifacts {
             if let Err(e) = self
                 .restore_objects(
@@ -3267,6 +3239,7 @@ impl BackupService {
                     &scanned.artifact_digests,
                     (limits, archive_len),
                     options.restore_database,
+                    &mut restored_objects,
                     &mut result,
                 )
                 .await
@@ -3344,6 +3317,21 @@ impl BackupService {
             }
         }
 
+        // #6969 RS2: a GC claim that ran between the object and table passes
+        // could have deleted bytes while no row named them. Now that the rows
+        // are committed, re-check each restored object behind the GC commit
+        // guard and rewrite any that GC removed from the archive.
+        if options.restore_artifacts && options.restore_database && !restored_objects.is_empty() {
+            self.verify_restored_objects(
+                storage_path,
+                (limits, archive_len),
+                &scanned.artifact_digests,
+                &restored_objects,
+                &mut result,
+            )
+            .await?;
+        }
+
         // Any error above means part of the archive, or part of what the
         // operator may have expected it to hold, did not come back (#5654).
         if !result.errors.is_empty() {
@@ -3363,6 +3351,7 @@ impl BackupService {
     /// keeps that newer row.
     /// Such objects are kept as they are, are not counted as restored, and
     /// are reported in one `result.errors` entry.
+    #[allow(clippy::too_many_arguments)]
     async fn restore_objects(
         &self,
         storage_path: &str,
@@ -3370,6 +3359,7 @@ impl BackupService {
         artifact_digests: &[[u8; 32]],
         (limits, archive_len): (ExtractLimits, u64),
         restores_rows: bool,
+        restored_objects: &mut Vec<(StorageLocation, String)>,
         result: &mut RestoreResult,
     ) -> Result<()> {
         let mut owners = archive_artifact_owners(entries);
@@ -3477,8 +3467,23 @@ impl BackupService {
                     match write {
                         Ok(backend) => {
                             copy_from.get_or_insert(backend);
+                            let target = (location.clone(), storage_key.clone());
+                            if !restored_objects.contains(&target) {
+                                restored_objects.push(target);
+                            }
                         }
                         Err(e) => {
+                            if crate::services::artifact_service::is_cas_key_busy(&e) {
+                                // A GC delete lease outlasted the guard wait:
+                                // stopping the object pass here keeps the table
+                                // pass from committing a row without bytes.
+                                return Err(AppError::ServiceUnavailable(format!(
+                                    "Storage garbage collection is still deleting {storage_key} \
+                                     in {} '{}'; retry the restore once its delete finishes \
+                                     or its lease expires",
+                                    location.backend, location.path
+                                )));
+                            }
                             restored_everywhere = false;
                             result.errors.push(format!(
                                 "Failed to restore {} to {} '{}': {}",
@@ -3509,6 +3514,152 @@ impl BackupService {
                 kept.len(),
                 capped_list(&kept, 5)
             ));
+        }
+        Ok(())
+    }
+
+    /// #6969 RS2: re-check every restored object behind the upload commit
+    /// guard once the restored rows have been committed. GC's orphan-key
+    /// re-check now sees the live row, so an object still present is safe;
+    /// one deleted in the window between the object and table passes is
+    /// rewritten from the archive. A fresh GC delete lease that outlasts the
+    /// guard wait is reported in `result.errors` rather than passed off as a
+    /// clean restore.
+    async fn verify_restored_objects(
+        &self,
+        storage_path: &str,
+        (limits, archive_len): (ExtractLimits, u64),
+        artifact_digests: &[[u8; 32]],
+        restored: &[(StorageLocation, String)],
+        result: &mut RestoreResult,
+    ) -> Result<()> {
+        use crate::services::artifact_service::{begin_guarded_cas_commit, GuardedCasCommit};
+
+        let Some(registry) = &self.storage_registry else {
+            return Ok(());
+        };
+        let mut pending = restored.to_vec();
+        let mut rewrites = 0;
+        while !pending.is_empty() {
+            let mut missing = Vec::new();
+            for (location, key) in pending {
+                let outcome = match registry.backend_for(&location) {
+                    Ok(backend) => {
+                        begin_guarded_cas_commit(&self.db, backend.as_ref(), &location, &key).await
+                    }
+                    Err(e) => Err(e),
+                };
+                match outcome {
+                    Ok(GuardedCasCommit::Ready(tx)) => {
+                        tx.rollback()
+                            .await
+                            .map_err(|e| AppError::Database(e.to_string()))?;
+                    }
+                    Ok(GuardedCasCommit::Missing) => missing.push((location, key)),
+                    Err(e) => result.errors.push(format!(
+                        "Could not verify restored object {key} in {} '{}': {e}",
+                        location.backend, location.path
+                    )),
+                }
+            }
+            if missing.is_empty() {
+                return Ok(());
+            }
+            if rewrites >= 3 {
+                for (location, key) in missing {
+                    result.errors.push(format!(
+                        "Restored object {key} in {} '{}' is still absent after rewriting it from \
+                         the archive: its row was restored but its bytes were removed by storage \
+                         garbage collection",
+                        location.backend, location.path
+                    ));
+                }
+                return Ok(());
+            }
+            rewrites += 1;
+            tracing::warn!(
+                objects = missing.len(),
+                "restored objects were deleted by storage GC before their rows committed; \
+                 rewriting them from the archive"
+            );
+            Self::rewrite_missing_objects(
+                &self.archive_storage,
+                registry,
+                storage_path,
+                (limits, archive_len),
+                artifact_digests,
+                &missing,
+                result,
+            )
+            .await?;
+            pending = missing;
+        }
+        Ok(())
+    }
+
+    /// Rewrite the given `(location, key)` pairs from the verified archive.
+    /// Only the wanted entries' bodies are read into memory; every entry is
+    /// still verified by the archive reader.
+    async fn rewrite_missing_objects(
+        archive_storage: &Arc<StorageService>,
+        registry: &StorageRegistry,
+        storage_path: &str,
+        (limits, archive_len): (ExtractLimits, u64),
+        artifact_digests: &[[u8; 32]],
+        missing: &[(StorageLocation, String)],
+        result: &mut RestoreResult,
+    ) -> Result<()> {
+        let wanted: std::collections::HashSet<&str> =
+            missing.iter().map(|(_, key)| key.as_str()).collect();
+        let compressed = archive_storage.get_stream(storage_path).await?;
+        let digests = artifact_digests.to_vec();
+        let (tx, mut restored) = mpsc::channel(1);
+        let reader = tokio::task::spawn_blocking(move || {
+            stream_artifact_entries(
+                blocking_reader(compressed),
+                limits,
+                archive_len,
+                &digests,
+                tx,
+            )
+        });
+        let mut rewritten = std::collections::HashSet::new();
+        while let Some(RestoreEntry { storage_key, body }) = restored.recv().await {
+            if !wanted.contains(storage_key.as_str()) {
+                continue;
+            }
+            let content = body
+                .try_fold(bytes::BytesMut::new(), |mut buf, chunk| async move {
+                    buf.extend_from_slice(&chunk);
+                    Ok::<_, AppError>(buf)
+                })
+                .await?
+                .freeze();
+            for (location, key) in missing.iter().filter(|(_, k)| k == &storage_key) {
+                let write = match registry.backend_for(location) {
+                    Ok(backend) => backend.put(key, content.clone()).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = write {
+                    result.errors.push(format!(
+                        "Failed to rewrite restored object {key} in {} '{}': {e}",
+                        location.backend, location.path
+                    ));
+                }
+            }
+            rewritten.insert(storage_key);
+        }
+        reader
+            .await
+            .map_err(|e| AppError::Internal(format!("restore rewrite pass: {e}")))??;
+        for (location, key) in missing {
+            if !rewritten.contains(key.as_str()) {
+                result.errors.push(format!(
+                    "Could not rewrite restored object {key} in {} '{}': it is no longer in the \
+                     archive",
+                    location.backend, location.path
+                ));
+            }
         }
         Ok(())
     }
