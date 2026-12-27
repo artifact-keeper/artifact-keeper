@@ -4336,7 +4336,7 @@ async fn get_package_version_metadata(
             .map_err(|e| {
                 AppError::Internal(format!("Failed to read packument body: {}", e)).into_response()
             })?;
-        let mut packument: serde_json::Value = serde_json::from_slice(&body_bytes).map_err(|e| {
+        let mut packument = serde_json::from_slice(&body_bytes).map_err(|e| {
             AppError::Internal(format!("Failed to parse packument JSON: {}", e)).into_response()
         })?;
         remove_packument_versions(&mut packument, &held);
