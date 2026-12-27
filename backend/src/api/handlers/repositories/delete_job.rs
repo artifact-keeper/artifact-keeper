@@ -211,10 +211,16 @@ fn db_err(e: sqlx::Error) -> AppError {
 /// Record a delete job for `repo` and rename the repository to
 /// [`deleting_key`] in one transaction. Returns the job, and `false` when a
 /// job for the repository was already in flight (that job is returned).
+///
+/// Refused with 409 while another repository's signing config uses one of
+/// `repo`'s signing keys: the keys go with the repository and the job would
+/// fail on that binding (#7522). `name_bindings` names those repositories in
+/// the refusal, for a caller who may see them.
 pub(crate) async fn enqueue(
     db: &PgPool,
     repo: &crate::models::repository::Repository,
     requested_by: Uuid,
+    name_bindings: bool,
 ) -> Result<(RepositoryDeleteJobRow, bool)> {
     let mut tx = db.begin().await.map_err(db_err)?;
     // Serialise concurrent deletes of one repository on its row.
@@ -240,6 +246,7 @@ pub(crate) async fn enqueue(
     {
         return Ok((existing, false));
     }
+    refuse_while_keys_bound_elsewhere(&mut tx, repo.id, name_bindings).await?;
     // A repository a failed job left renamed keeps the key it had when its
     // delete was first requested, so the new job still purges that key's
     // proxy-cache subtree and still answers a `DELETE` of that key.
@@ -289,6 +296,43 @@ pub(crate) async fn enqueue(
         .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
     Ok((job, true))
+}
+
+/// The 409 for a repository whose signing keys another repository's signing
+/// config uses. Runs under the repository row lock `enqueue` takes, which a
+/// bind of one of its keys (`SigningService::update_signing_config`) waits
+/// for, so that bind either committed before this check or sees the job.
+async fn refuse_while_keys_bound_elsewhere(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: Uuid,
+    name_bindings: bool,
+) -> Result<()> {
+    let bound_by: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT r.key FROM repository_signing_config rsc \
+           JOIN signing_keys sk ON sk.id = rsc.signing_key_id \
+           JOIN repositories r ON r.id = rsc.repository_id \
+          WHERE sk.repository_id = $1 AND rsc.repository_id <> $1 \
+          ORDER BY r.key",
+    )
+    .bind(repo_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    if bound_by.is_empty() {
+        return Ok(());
+    }
+    let message = if name_bindings {
+        format!(
+            "The signing config of {} uses a signing key of this repository, \
+             unbind it there first (\"signing_key_id\": null)",
+            bound_by.join(", ")
+        )
+    } else {
+        "Another repository's signing config uses a signing key of this repository, \
+         a signing administrator has to unbind it there first"
+            .to_string()
+    };
+    Err(AppError::Conflict(message))
 }
 
 /// The repository a delete job is still working on, or that a failed job
@@ -1329,7 +1373,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let done = run_to_completion(&fx.state, job.id).await;
         let mut counts = Vec::new();
         for peer_id in &peers {
@@ -1388,7 +1432,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, created) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, created) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         assert!(created);
         // Another replica claimed it, reached `delete_rows`, and died.
         sqlx::query(
@@ -1431,10 +1475,10 @@ mod tests {
         };
         let service = fx.state.create_repository_service();
         let repo = service.get_by_id(fx.repo_id).await.unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let renamed = service.get_by_id(fx.repo_id).await.unwrap();
         assert_eq!(renamed.key, deleting_key(job.id));
-        let (again, created) = enqueue(&fx.pool, &renamed, fx.user_id).await.unwrap();
+        let (again, created) = enqueue(&fx.pool, &renamed, fx.user_id, true).await.unwrap();
         assert!(!created);
         assert_eq!(again.id, job.id);
         let (listed, _) = service
@@ -1476,6 +1520,119 @@ mod tests {
         )
     }
 
+    /// #7522: a repository whose signing key another repository's signing
+    /// config uses is refused with 409, untouched (not renamed, no job, its
+    /// artifacts kept). A signing administrator is told which repository, a
+    /// caller who is not one is not. Once that config unbinds the key, the
+    /// delete goes through.
+    #[tokio::test]
+    async fn a_repository_whose_key_another_config_binds_is_refused_7522() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        seed(&fx, 2, 0).await;
+        let (other, other_key, other_dir) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        let signing = crate::services::signing_service::SigningService::new(
+            fx.pool.clone(),
+            &fx.state.config.jwt_secret,
+        );
+        let key = signing
+            .create_key(crate::services::signing_service::CreateKeyRequest {
+                repository_id: Some(fx.repo_id),
+                name: format!("rd-7522-{}", Uuid::new_v4()),
+                key_type: "rsa".to_string(),
+                algorithm: "rsa2048".to_string(),
+                uid_name: None,
+                uid_email: None,
+                created_by: None,
+            })
+            .await
+            .expect("create signing key")
+            .id;
+        signing
+            .update_signing_config(other, Some(key), true, false, false)
+            .await
+            .expect("bind the key in the other repository");
+
+        let (status, refused) = delete_key(&fx, &fx.repo_key).await;
+        let repo = fx
+            .state
+            .create_repository_service()
+            .get_by_id(fx.repo_id)
+            .await
+            .unwrap();
+        let jobs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM repository_delete_jobs WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        let artifacts: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                .bind(fx.repo_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        // A repository-restricted admin token is not a signing administrator.
+        let mut scoped = admin(&fx);
+        scoped.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![fx.repo_id]);
+        let unnamed_app = tdh::router_with_auth(super::super::router(), fx.state.clone(), scoped);
+        let (unnamed_status, unnamed_body) = tdh::send(
+            unnamed_app,
+            axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!("/{}", fx.repo_key))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let unnamed = String::from_utf8_lossy(&unnamed_body).into_owned();
+
+        signing
+            .update_signing_config(other, None, true, false, false)
+            .await
+            .expect("unbind");
+        let (accepted_status, accepted) = delete_key(&fx, &fx.repo_key).await;
+        let finished = match accepted["id"].as_str().and_then(|id| id.parse().ok()) {
+            Some(job_id) => Some(run_to_completion(&fx.state, job_id).await),
+            None => None,
+        };
+
+        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
+            .bind(other)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(other)
+            .execute(&fx.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&other_dir);
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert!(
+            refused.to_string().contains(&other_key),
+            "a signing administrator is told which repository: {refused}"
+        );
+        assert_eq!(repo.key, fx.repo_key, "the repository is not renamed");
+        assert_eq!(jobs, 0, "no job is recorded");
+        assert_eq!(artifacts, 2, "no artifact is deleted");
+        assert_eq!(unnamed_status, StatusCode::CONFLICT, "{unnamed}");
+        assert!(
+            !unnamed.contains(&other_key),
+            "a caller who is not a signing administrator is not told: {unnamed}"
+        );
+        assert_eq!(accepted_status, StatusCode::ACCEPTED, "{accepted}");
+        let finished = finished.expect("a job");
+        assert_eq!(finished.status, "completed", "{finished:?}");
+    }
+
     /// #4311: a repeated `DELETE` of the key the repository had answers with
     /// the job in flight instead of 404; after a failed job it starts a new
     /// one that keeps the original key (whose proxy-cache subtree it purges
@@ -1494,7 +1651,7 @@ mod tests {
             .await
             .unwrap();
         // Recorded but not started, as if its worker had not run yet.
-        let (first, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (first, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
 
         let (status, again) = delete_key(&fx, &fx.repo_key).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{again}");
@@ -1693,7 +1850,7 @@ mod tests {
             .get_by_id(repo_a)
             .await
             .unwrap();
-        let (job, _) = enqueue(&pool, &repo, user_id).await.unwrap();
+        let (job, _) = enqueue(&pool, &repo, user_id, true).await.unwrap();
         let claimed = claim(&pool, Some(job.id)).await.unwrap().expect("claimed");
         let lost = CancellationToken::new();
         assert!(collect(&state, &claimed).await.is_ok());
@@ -1880,7 +2037,7 @@ mod tests {
             .get_by_id(repo_a)
             .await
             .unwrap();
-        let (job, _) = enqueue(&pool, &repo, user_id).await.unwrap();
+        let (job, _) = enqueue(&pool, &repo, user_id, true).await.unwrap();
         let done = run_to_completion(&state, job.id).await;
         let purged = !mem.objects.lock().unwrap().contains_key(&late.storage_key);
         gate.resume.notify_one();
@@ -1944,7 +2101,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let claimed = claim(&fx.pool, Some(job.id))
             .await
             .unwrap()
@@ -2028,7 +2185,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let held = claim(&fx.pool, Some(job.id)).await.unwrap();
         assert!(held.is_some(), "the first claim takes the job");
         assert!(
@@ -2080,7 +2237,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let members: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM virtual_repo_members WHERE member_repo_id = $1",
         )
@@ -2132,7 +2289,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let done = run_to_completion(&fx.state, job.id).await;
         assert_eq!(done.status, "completed", "{done:?}");
         let key = format!(
@@ -2234,7 +2391,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let done = run_to_completion(&state, job.id).await;
         let status_app = tdh::router_with_auth(super::router(), state.clone(), admin(&fx));
         let (status, body) = tdh::send(status_app, tdh::get(format!("/{}", job.id))).await;
@@ -2308,7 +2465,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let (other_id, other_name) = tdh::create_user(&fx.pool).await;
         let get = |auth: AuthExtension| {
             let app = tdh::router_with_auth(super::router(), fx.state.clone(), auth);
