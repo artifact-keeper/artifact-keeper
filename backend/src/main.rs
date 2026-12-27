@@ -1,5 +1,10 @@
 //! Artifact Keeper - Main Entry Point
 
+// Optimised builds compute the layout of every nested async fn, and the
+// longest proxy call chains nest deeper than the default limit of 128
+// ("queries overflow the depth limit"). Debug and test builds do not reach it.
+#![recursion_limit = "256"]
+
 // ---------------------------------------------------------------------------
 // Global allocator selection (non-Windows only)
 // ---------------------------------------------------------------------------
@@ -702,6 +707,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             }
         });
     }
+
+    // Move stored migration source credentials off the passphrase that earlier
+    // releases built into the source (GHSA-jjvh-93qm-xp34).
+    tokio::spawn(
+        artifact_keeper_backend::services::migration_credentials::run_reencryption(db_pool.clone()),
+    );
 
     // Maintenance of the first-class `oci_manifests` existence table (#1683 /
     // #4433): at startup the backfill of manifests committed before migration
@@ -2036,6 +2047,7 @@ async fn initialize_wasm_plugins_if_enabled(
         plugins_dir,
         config.plugins_require_signed,
         config.plugins_trusted_pubkey.clone(),
+        config.plugins_require_signed_manifest,
     )
     .await
     .map(Some)
@@ -2046,6 +2058,7 @@ async fn initialize_wasm_plugins(
     plugins_dir: PathBuf,
     require_signed: bool,
     trusted_pubkey: Option<String>,
+    require_signed_manifest: bool,
 ) -> Result<(Arc<PluginRegistry>, Arc<WasmPluginService>)> {
     tracing::info!("Initializing WASM plugin system");
 
@@ -2060,13 +2073,16 @@ async fn initialize_wasm_plugins(
     // Create WASM plugin service. The signature policy gates the install/reload
     // ingress paths; startup loading below intentionally reuses already-trusted
     // DB records and is not re-gated.
-    let wasm_service = Arc::new(WasmPluginService::new(
-        db_pool.clone(),
-        registry.clone(),
-        plugins_dir.clone(),
-        require_signed,
-        trusted_pubkey,
-    ));
+    let wasm_service = Arc::new(
+        WasmPluginService::new(
+            db_pool.clone(),
+            registry.clone(),
+            plugins_dir.clone(),
+            require_signed,
+            trusted_pubkey,
+        )
+        .with_signed_manifest_required(require_signed_manifest),
+    );
 
     // Ensure plugins directory exists
     wasm_service.ensure_plugins_dir().await?;
@@ -4219,7 +4235,7 @@ mod tests {
         };
         let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (_, service_a) =
-            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None)
+            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None, false)
                 .await
                 .expect("replica A starts");
 
@@ -4246,11 +4262,11 @@ mod tests {
         std::fs::remove_dir_all(dir_a.path()).unwrap();
 
         let (registry_b, _) =
-            initialize_wasm_plugins(iso.pool.clone(), dir_b.path().into(), false, None)
+            initialize_wasm_plugins(iso.pool.clone(), dir_b.path().into(), false, None, false)
                 .await
                 .expect("replica B starts");
         let (registry_a, _) =
-            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None)
+            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None, false)
                 .await
                 .expect("replica A restarts without its file");
         let status: String = sqlx::query_scalar("SELECT status::text FROM plugins WHERE id = $1")

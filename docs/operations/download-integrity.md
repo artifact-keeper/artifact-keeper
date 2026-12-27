@@ -27,6 +27,14 @@ as a clean response under its original digest (#3919, #4323).
   tarballs, PyPI files, Cargo crates, NuGet packages (V3 flat container and
   V2) and Helm charts, and every other format route that serves a hosted row
   through the shared `serve_local_artifact` tail (#4989).
+- The hosted downloads of Alpine, Chef, CocoaPods, Composer, Conan, Conda,
+  Debian, Git LFS, Go (`.mod` and `.zip`), JetBrains, MCP bundles, Pub, RPM,
+  sbt, Swift, VS Code and agent plugins, and the repository tree content
+  route without `max_bytes`. PyPI `.metadata` and Swift `Package.swift` are
+  read out of the stored archive, which is checked first.
+- OCI manifests pulled by tag, directly or through a Virtual, checked against
+  the digest the tag records. A Remote fetches the manifest again instead of
+  answering `502`.
 - The artifact route `GET /api/v1/repositories/{key}/artifacts/{path}` of a
   virtual repository, which serves the member's bytes. A corrupt member is the
   final `502` there too, not a `404` (#4989).

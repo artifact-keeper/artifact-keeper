@@ -154,7 +154,9 @@ done
 info "Generating secure credentials..."
 
 JWT_SECRET="$(generate_password)$(generate_password)"
+MIGRATION_ENCRYPTION_KEY="$(generate_password)$(generate_password)"
 AK_WEBHOOK_SECRET_KEY="$(generate_webhook_key)"
+DEPENDENCY_TRACK_ADMIN_PASSWORD="$(generate_password)"
 
 if [ -z "$AK_ADMIN_PASSWORD" ]; then
     AK_ADMIN_PASSWORD="$(generate_password)"
@@ -218,6 +220,7 @@ ADMIN_PASSWORD=${AK_ADMIN_PASSWORD}
 
 # Security keys (auto-generated, keep these secret)
 JWT_SECRET=${JWT_SECRET}
+MIGRATION_ENCRYPTION_KEY=${MIGRATION_ENCRYPTION_KEY}
 AK_WEBHOOK_SECRET_KEY=${AK_WEBHOOK_SECRET_KEY}
 
 # Search backend (OpenSearch runs in single-node mode with the security
@@ -243,6 +246,9 @@ RUST_LOG=info
 # integration flag and the profile are set together (re-run with AK_DTRACK=1,
 # or set both here, to enable it).
 DEPENDENCY_TRACK_ENABLED=false
+# Password of the Dependency-Track "admin" account (auto-generated), set when
+# Dependency-Track first starts.
+DEPENDENCY_TRACK_ADMIN_PASSWORD=${DEPENDENCY_TRACK_ADMIN_PASSWORD}
 ENVEOF
 
 if [ "$AK_DTRACK" = "1" ] && [ "$AK_MINIMAL" != "1" ]; then

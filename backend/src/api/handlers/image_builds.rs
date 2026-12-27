@@ -683,6 +683,61 @@ const SELECT_LIVE_MANIFEST_ROW_PATHS_SQL: &str = concat!(
 // Handlers
 // ---------------------------------------------------------------------------
 
+/// The `/v2` manifest gate for a route that reads a stored image's config:
+/// every live alias of the manifest must pass the download gate, so a held or
+/// rejected image (or one the scan policy refuses) is not described here
+/// either. A manifest with no catalog row passes, as it does on `/v2`; a
+/// failed lookup is an error.
+async fn require_servable_manifest(db: &sqlx::PgPool, repo_id: Uuid, digest: &str) -> Result<()> {
+    let aliases = crate::services::oci_manifests::alias_rows(db, repo_id, &[digest]).await?;
+    let rows: Vec<_> = aliases
+        .iter()
+        .map(crate::services::oci_manifests::AliasRow::gate_row)
+        .collect();
+    crate::services::quarantine_service::enforce_download_gate_rows(db, &rows)
+        .await
+        .map_err(|(_, refusal)| refusal)?;
+    // A platform manifest reachable only through held indexes (GHSA-xw69).
+    crate::services::oci_manifests::enforce_parent_hold_gate(db, repo_id, digest).await
+}
+
+/// Whether an index's child manifest is the repository's own, refusing one
+/// [`require_servable_manifest`] refuses ([`oci_inspect::inspect`] answers a
+/// refused platform manifest with the refusal, and a refused attestation by
+/// leaving out the provenance).
+async fn child_servable_in_repository(
+    db: &sqlx::PgPool,
+    repo_id: Uuid,
+    digest: &str,
+) -> Result<bool> {
+    if !manifest_recorded_in_repository(db, repo_id, digest).await? {
+        return Ok(false);
+    }
+    require_servable_manifest(db, repo_id, digest).await?;
+    Ok(true)
+}
+
+/// [`oci_inspect::inspect`] over a manifest of `repo_id`, for a caller who may
+/// pull it: the manifest named, and each manifest an index resolves to, must
+/// pass [`require_servable_manifest`].
+async fn inspect_servable(
+    db: &sqlx::PgPool,
+    storage: &dyn crate::storage::StorageBackend,
+    repo_id: Uuid,
+    reference: &str,
+    digest: &str,
+) -> Result<ImageInspect> {
+    require_servable_manifest(db, repo_id, digest).await?;
+    oci_inspect::inspect(
+        storage,
+        reference,
+        digest,
+        |child| async move { child_servable_in_repository(db, repo_id, &child).await },
+        |blob| async move { blob_recorded_in_repository(db, repo_id, &blob).await },
+    )
+    .await
+}
+
 #[utoipa::path(
     get,
     operation_id = "inspect_image",
@@ -697,7 +752,9 @@ const SELECT_LIVE_MANIFEST_ROW_PATHS_SQL: &str = concat!(
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "The image as its manifest, config and provenance describe it", body = ImageInspect),
-        (status = 404, description = "Repository, image or reference not found")
+        (status = 403, description = "The image was rejected, or the scan policy refuses it"),
+        (status = 404, description = "Repository, image or reference not found"),
+        (status = 409, description = "The image is quarantined")
     )
 )]
 async fn inspect_image(
@@ -720,15 +777,7 @@ async fn inspect_image(
         resolve_manifest_digest(&state.db, repo.id, &repo.key, &q.image, &q.reference).await?;
     let storage = state.storage_for_repo(&repo.storage_location())?;
     let reference = format!("{}/{}:{}", repo.key, q.image, q.reference);
-    let (db, repo_id) = (&state.db, repo.id);
-    let doc = oci_inspect::inspect(
-        storage.as_ref(),
-        &reference,
-        &digest,
-        |child| async move { manifest_recorded_in_repository(db, repo_id, &child).await },
-        |blob| async move { blob_recorded_in_repository(db, repo_id, &blob).await },
-    )
-    .await?;
+    let doc = inspect_servable(&state.db, storage.as_ref(), repo.id, &reference, &digest).await?;
     Ok(Json(doc))
 }
 
@@ -820,19 +869,13 @@ async fn base_image_info(
         };
     let storage = state.storage_for_repo(&base_repo.storage_location())?;
     let full = format!("{}/{}:{}", base_repo.key, image, reference);
-    let db = &state.db;
-    let base_repo_id = base_repo.id;
-    match oci_inspect::inspect(
-        storage.as_ref(),
-        &full,
-        &digest,
-        |child| async move { manifest_recorded_in_repository(db, base_repo_id, &child).await },
-        |blob| async move { blob_recorded_in_repository(db, base_repo_id, &blob).await },
-    )
-    .await
-    {
+    match inspect_servable(&state.db, storage.as_ref(), base_repo.id, &full, &digest).await {
         Ok(doc) => Ok(Json(base_info_from_inspect(&full, &doc))),
-        Err(AppError::NotFound(_)) => Ok(Json(not_found)),
+        // A base the registry would refuse to serve (held, rejected, blocked by
+        // the scan policy) cannot be built on: the wizard is not offered it.
+        Err(AppError::NotFound(_) | AppError::Conflict(_) | AppError::Authorization(_)) => {
+            Ok(Json(not_found))
+        }
         Err(e) => Err(e),
     }
 }
@@ -947,6 +990,7 @@ async fn create_build(
         repository_key: repo.key.clone(),
         user_id: auth.user_id,
         username: auth.username.clone(),
+        access: auth.allowed_repo_ids.clone(),
     };
     tokio::spawn(image_build_service::run_build(job));
     Ok((StatusCode::ACCEPTED, Json(to_response(&repo.key, record))).into_response())
@@ -2019,6 +2063,148 @@ mod tests {
         assert!(doc["provenance"].is_null(), "{body}");
         let info = f.base_info(app, "attested-foreign").await;
         assert_eq!(info["found"], true, "{info}");
+
+        f.cleanup().await;
+    }
+
+    /// An image `/v2` would refuse to serve is not described either: a hold or
+    /// a rejection on the manifest, or on the child manifest an index resolves
+    /// to, refuses `image-inspect` and makes `base-info` answer "not found".
+    #[tokio::test]
+    async fn inspect_refuses_a_held_or_rejected_image() {
+        let Some(f) = SharedStoragePair::setup().await else {
+            return;
+        };
+        let app = "team/app";
+        // The index's child gets a catalog row, as a by-digest push records.
+        catalog_manifest(&f.pool, f.public_id, app, &f.owned_child, 1).await;
+        // (the row held, the reference inspected, a marker of its config)
+        for (held, reference, marker) in [
+            (
+                &f.owned_untagged,
+                f.owned_untagged.as_str(),
+                "public-untagged",
+            ),
+            (&f.owned_child, "multi", "public-child"),
+        ] {
+            let (status, body) = f.inspect(app, reference).await;
+            assert_eq!(status, StatusCode::OK, "control, {reference}: {body}");
+            assert!(body.contains(marker), "control, {reference}: {body}");
+            for (hold, want) in [
+                ("quarantined", StatusCode::CONFLICT),
+                ("rejected", StatusCode::FORBIDDEN),
+            ] {
+                sqlx::query(
+                    "UPDATE artifacts SET quarantine_status = $3 \
+                     WHERE repository_id = $1 AND path = $2",
+                )
+                .bind(f.public_id)
+                .bind(format!("v2/{app}/manifests/{held}"))
+                .bind(hold)
+                .execute(&f.pool)
+                .await
+                .expect("hold the manifest");
+                let (status, body) = f.inspect(app, reference).await;
+                assert_eq!(status, want, "{hold} {reference}: {body}");
+                assert!(!body.contains(marker), "{hold} {reference}: {body}");
+                let info = f.base_info(app, reference).await;
+                assert_eq!(info["found"], false, "{hold} {reference}: {info}");
+            }
+        }
+        // Control: an image with no hold in the same repository.
+        let (status, body) = f.inspect(app, "1").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        f.cleanup().await;
+    }
+
+    /// A hold on a multi-platform image is recorded on its index. The platform
+    /// manifest under it, asked for by its own digest, is refused as `/v2`
+    /// refuses it, and described again once the hold is gone.
+    #[tokio::test]
+    async fn inspect_refuses_a_platform_manifest_of_a_held_index() {
+        let Some(f) = SharedStoragePair::setup().await else {
+            return;
+        };
+        let app = "team/app";
+        for digest in [&f.owned_index, &f.owned_child] {
+            catalog_manifest(&f.pool, f.public_id, app, digest, 1).await;
+        }
+        let mut seen = Vec::new();
+        for hold in [None, Some("quarantined"), Some("rejected"), None] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $3 \
+                 WHERE repository_id = $1 AND path = $2",
+            )
+            .bind(f.public_id)
+            .bind(format!("v2/{app}/manifests/{}", f.owned_index))
+            .bind(hold)
+            .execute(&f.pool)
+            .await
+            .expect("set the hold of the index");
+            let (status, body) = f.inspect(app, &f.owned_child).await;
+            seen.push((status, body.contains("public-child")));
+        }
+        f.cleanup().await;
+
+        assert_eq!(
+            seen,
+            [
+                (StatusCode::OK, true),
+                (StatusCode::CONFLICT, false),
+                (StatusCode::FORBIDDEN, false),
+                (StatusCode::OK, true),
+            ],
+            "no hold, quarantined, rejected, no hold"
+        );
+    }
+
+    /// A held or rejected attestation manifest costs the provenance only: the
+    /// image it describes is still served, so it is still described.
+    #[tokio::test]
+    async fn inspect_leaves_out_the_provenance_of_a_held_attestation() {
+        let Some(f) = SharedStoragePair::setup().await else {
+            return;
+        };
+        let app = "team/app";
+        let attestation: String = sqlx::query_scalar(
+            "SELECT r.child_digest FROM oci_manifest_refs r \
+             JOIN oci_tags t ON t.repository_id = r.repository_id \
+              AND t.manifest_digest = r.parent_digest \
+             WHERE r.repository_id = $1 AND t.tag = 'attested-own' \
+               AND NOT EXISTS (SELECT 1 FROM oci_manifest_refs o \
+                   JOIN oci_tags u ON u.repository_id = o.repository_id \
+                    AND u.manifest_digest = o.parent_digest \
+                   WHERE o.repository_id = r.repository_id \
+                     AND o.child_digest = r.child_digest \
+                     AND u.tag = 'attested-foreign')",
+        )
+        .bind(f.public_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("the attestation of attested-own");
+        catalog_manifest(&f.pool, f.public_id, app, &attestation, 1).await;
+        let (status, body) = f.inspect(app, "attested-own").await;
+        assert_eq!(status, StatusCode::OK, "control: {body}");
+        let doc: serde_json::Value = serde_json::from_str(&body).expect("inspect JSON");
+        assert!(!doc["provenance"].is_null(), "control: {body}");
+        for hold in ["quarantined", "rejected"] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $3 \
+                 WHERE repository_id = $1 AND path = $2",
+            )
+            .bind(f.public_id)
+            .bind(format!("v2/{app}/manifests/{attestation}"))
+            .bind(hold)
+            .execute(&f.pool)
+            .await
+            .expect("hold the attestation");
+            let (status, body) = f.inspect(app, "attested-own").await;
+            assert_eq!(status, StatusCode::OK, "{hold}: {body}");
+            let doc: serde_json::Value = serde_json::from_str(&body).expect("inspect JSON");
+            assert_eq!(doc["config"]["user"], "public-attested", "{hold}: {body}");
+            assert!(doc["provenance"].is_null(), "{hold}: {body}");
+        }
 
         f.cleanup().await;
     }

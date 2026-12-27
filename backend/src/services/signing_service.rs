@@ -26,6 +26,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+/// The refusal for a key id that names no key. A key the caller may not see
+/// answers with the same words.
+pub const SIGNING_KEY_NOT_FOUND: &str = "Signing key not found";
+
 /// `signing_keys.name` of the dedicated key that signs a hosted hex
 /// repository's registry resources. Also the discriminator for the partial
 /// unique index that keeps provisioning idempotent (migration 167).
@@ -1017,6 +1021,15 @@ pub struct SigningKeyTrustChallenge {
     pub algorithm: String,
 }
 
+/// One repository and the key that signs its metadata.
+#[derive(Debug, sqlx::FromRow)]
+pub struct KeyBinding {
+    pub signing_key_id: Uuid,
+    pub repository_id: Uuid,
+    /// The repository is public, so its signing configuration is too.
+    pub is_public: bool,
+}
+
 /// Input used to verify and persist an external trust attestation.
 pub struct VerifyTrustAttestationRequest {
     pub signing_key_id: Uuid,
@@ -1250,7 +1263,7 @@ impl SigningService {
         )
         .fetch_optional(&self.db)
         .await?
-        .ok_or_else(|| AppError::NotFound("Signing key not found".to_string()))?;
+        .ok_or_else(|| AppError::NotFound(SIGNING_KEY_NOT_FOUND.to_string()))?;
 
         Ok(key.into())
     }
@@ -1281,7 +1294,7 @@ created_at:{created_at}\n",
             .bind(key_id)
             .fetch_optional(&self.db)
             .await?
-            .ok_or_else(|| AppError::NotFound("Signing key not found".to_string()))?;
+            .ok_or_else(|| AppError::NotFound(SIGNING_KEY_NOT_FOUND.to_string()))?;
         Ok(key)
     }
 
@@ -1540,6 +1553,25 @@ created_at:{created_at}\n",
         Ok(keys.into_iter().map(|k| k.into()).collect())
     }
 
+    /// Which repositories are signed with which key: all of them, or those of
+    /// `key_id`.
+    pub async fn key_bindings(&self, key_id: Option<Uuid>) -> Result<Vec<KeyBinding>> {
+        sqlx::query_as::<_, KeyBinding>(
+            r#"
+            SELECT rsc.signing_key_id, rsc.repository_id,
+                   r.visibility = 'public' AS is_public
+            FROM repository_signing_config rsc
+            JOIN repositories r ON r.id = rsc.repository_id
+            WHERE rsc.signing_key_id IS NOT NULL
+              AND ($1::uuid IS NULL OR rsc.signing_key_id = $1)
+            "#,
+        )
+        .bind(key_id)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
     /// Deactivate (revoke) a signing key.
     pub async fn revoke_key(&self, key_id: Uuid, user_id: Option<Uuid>) -> Result<()> {
         // Also pull `expires_at` in to now: a revoked rotation predecessor must
@@ -1669,6 +1701,9 @@ created_at:{created_at}\n",
         };
 
         let signature_sha256 = hex::encode(Sha256::digest(&signature));
+        // The marker names the bytes it signed: the gates accept it only
+        // while the artifact row still holds them (GHSA-g5cx-gp8x-3whr).
+        let content_sha256 = hex::encode(Sha256::digest(content));
 
         self.record_artifact_signature(
             key.id,
@@ -1676,6 +1711,7 @@ created_at:{created_at}\n",
             performed_by,
             &algorithm,
             &signature_sha256,
+            &content_sha256,
         )
         .await?;
         self.mark_key_used(key.id).await?;
@@ -1687,10 +1723,13 @@ created_at:{created_at}\n",
         }))
     }
 
-    /// Insert the single `used_for_signing` audit row that attests `artifact_id`
-    /// under `key_id` (#2535). Idempotent on `(key_id, artifact_id)`: re-signing
-    /// the same artifact with the same active key does not accumulate duplicate
-    /// markers.
+    /// Insert the single `used_for_signing` audit row that attests the bytes
+    /// `checksum_sha256` of `artifact_id` under `key_id` (#2535). The
+    /// `require_signature` gates accept a marker only while the artifact row
+    /// still holds the bytes it names (GHSA-g5cx-gp8x-3whr). Idempotent on
+    /// `(key_id, artifact_id, checksum_sha256)`: re-signing the same bytes with
+    /// the same active key does not accumulate duplicate markers, and signing
+    /// new bytes written under the same row records a marker for them.
     async fn record_artifact_signature(
         &self,
         key_id: Uuid,
@@ -1698,6 +1737,7 @@ created_at:{created_at}\n",
         performed_by: Option<Uuid>,
         algorithm: &str,
         signature_sha256: &str,
+        checksum_sha256: &str,
     ) -> Result<()> {
         sqlx::query(
             r#"
@@ -1706,13 +1746,15 @@ created_at:{created_at}\n",
                    jsonb_build_object(
                        'artifact_id', $3::text,
                        'algorithm', $4::text,
-                       'signature_sha256', $5::text
+                       'signature_sha256', $5::text,
+                       'checksum_sha256', $6::text
                    )
             WHERE NOT EXISTS (
                 SELECT 1 FROM signing_key_audit ska
                 WHERE ska.signing_key_id = $1
                   AND ska.action = 'used_for_signing'
                   AND ska.details->>'artifact_id' = $3::text
+                  AND ska.details->>'checksum_sha256' = $6::text
             )
             "#,
         )
@@ -1721,6 +1763,7 @@ created_at:{created_at}\n",
         .bind(artifact_id)
         .bind(algorithm)
         .bind(signature_sha256)
+        .bind(checksum_sha256)
         .execute(&self.db)
         .await?;
         Ok(())
@@ -4339,9 +4382,9 @@ mod tests {
             "signing an artifact must record exactly one marker"
         );
 
-        // Re-signing the same artifact with the same active key is idempotent.
+        // Re-signing the same bytes with the same active key is idempotent.
         service
-            .sign_artifact_content(repo, artifact_id, b"artifact-bytes-again", None)
+            .sign_artifact_content(repo, artifact_id, b"artifact-bytes", None)
             .await
             .expect("sign_artifact_content failed")
             .expect("still signable");
@@ -4349,6 +4392,40 @@ mod tests {
             used_for_signing_count(&pool, key_id, artifact_id).await,
             1,
             "repeated signing must not duplicate the marker"
+        );
+
+        // GHSA-g5cx-gp8x-3whr: other bytes written under the same row are
+        // signed with a marker of their own, naming them.
+        service
+            .sign_artifact_content(repo, artifact_id, b"artifact-bytes-again", None)
+            .await
+            .expect("sign_artifact_content failed")
+            .expect("still signable");
+        assert_eq!(
+            used_for_signing_count(&pool, key_id, artifact_id).await,
+            2,
+            "signing new bytes must record a marker for them"
+        );
+        let named: Vec<String> = sqlx::query_scalar(
+            "SELECT details->>'checksum_sha256' FROM signing_key_audit \
+             WHERE signing_key_id = $1 AND action = 'used_for_signing' \
+               AND details->>'artifact_id' = $2::text ORDER BY created_at, id",
+        )
+        .bind(key_id)
+        .bind(artifact_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read markers");
+        let mut expected = vec![
+            hex::encode(Sha256::digest(b"artifact-bytes")),
+            hex::encode(Sha256::digest(b"artifact-bytes-again")),
+        ];
+        let mut named_sorted = named.clone();
+        named_sorted.sort();
+        expected.sort();
+        assert_eq!(
+            named_sorted, expected,
+            "each marker names the bytes it signed"
         );
     }
 

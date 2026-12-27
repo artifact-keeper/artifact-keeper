@@ -961,6 +961,8 @@ pub(crate) mod test_support {
             &rig.digest(),
         )
         .await;
+        // The rig pulls anonymously, and some routes check that themselves.
+        tdh::publish_repo(&pool, rig.fx.repo_id).await;
         let set_action = |action: &'static str| {
             let pool = pool.clone();
             let repo_id = rig.fx.repo_id;
@@ -1023,6 +1025,13 @@ pub(crate) mod test_support {
         assert_eq!(json(&locked_body)["error"], "scan_pending");
         assert_eq!(pending, StatusCode::OK);
         assert_eq!(scan_header(&pending_headers).as_deref(), Some("pending"));
+        assert_eq!(
+            pending_headers
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "a file served before its verdict is not cached"
+        );
         assert_eq!(&pending_body[..], &body[..]);
         assert_eq!(off, StatusCode::OK, "scan-on-proxy off: served as before");
         assert_eq!(scan_header(&off_headers), None);

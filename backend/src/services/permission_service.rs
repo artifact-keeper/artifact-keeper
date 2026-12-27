@@ -8,6 +8,7 @@
 
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
@@ -412,6 +413,11 @@ pub struct PermissionService {
     db: PgPool,
     cache: RwLock<HashMap<CacheKey, CacheEntry>>,
     rules_cache: RwLock<HashMap<RulesCacheKey, RulesCacheEntry>>,
+    /// Counts [`Self::invalidate_cache`] calls. A lookup notes it before it
+    /// reads the database and keeps its result only if it has not moved, so
+    /// a value read before a change is not cached after the change's
+    /// invalidation.
+    generation: AtomicU64,
 }
 
 impl PermissionService {
@@ -420,6 +426,7 @@ impl PermissionService {
             db,
             cache: RwLock::new(HashMap::new()),
             rules_cache: RwLock::new(HashMap::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -838,6 +845,7 @@ impl PermissionService {
         }
 
         debug!(target_type, %target_id, "rules cache miss, querying database");
+        let generation = self.generation();
 
         // Projects (#2472): a repository target also has rules when its owning
         // project carries a grant, so the fine-grained gate engages for
@@ -863,31 +871,7 @@ impl PermissionService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // Populate cache.
-        match self.rules_cache.write() {
-            Ok(mut cache) => {
-                cache.retain(|_, v| !v.is_expired());
-                cache.insert(
-                    key,
-                    RulesCacheEntry {
-                        exists,
-                        inserted_at: Instant::now(),
-                    },
-                );
-            }
-            Err(poisoned) => {
-                error!("rules cache write lock poisoned, recovering to update cache");
-                let mut cache = poisoned.into_inner();
-                cache.retain(|_, v| !v.is_expired());
-                cache.insert(
-                    key,
-                    RulesCacheEntry {
-                        exists,
-                        inserted_at: Instant::now(),
-                    },
-                );
-            }
-        }
+        self.store_rules_exist(key, exists, generation);
 
         if !exists {
             warn!(target_type, %target_id, "no permission rules found for target");
@@ -899,6 +883,9 @@ impl PermissionService {
     /// Clear both permission caches. Call this after any CRUD operation
     /// on the `permissions` table to ensure stale grants are not served.
     pub fn invalidate_cache(&self) {
+        // Before the clears: a lookup that stores under the lock either still
+        // sees the old count and is cleared below, or sees the new one.
+        self.generation.fetch_add(1, Ordering::SeqCst);
         match self.cache.write() {
             Ok(mut cache) => cache.clear(),
             Err(poisoned) => {
@@ -913,6 +900,50 @@ impl PermissionService {
                 poisoned.into_inner().clear();
             }
         }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Cache `actions` for `key`, unless the cache was invalidated since
+    /// `generation` was noted. Evicts stale entries to keep memory bounded.
+    fn store_actions(&self, key: CacheKey, actions: Vec<String>, generation: u64) {
+        let mut cache = self.cache.write().unwrap_or_else(|poisoned| {
+            error!("permission cache write lock poisoned, recovering to update cache");
+            poisoned.into_inner()
+        });
+        if self.generation() != generation {
+            return;
+        }
+        cache.retain(|_, v| !v.is_expired());
+        cache.insert(
+            key,
+            CacheEntry {
+                actions,
+                inserted_at: Instant::now(),
+            },
+        );
+    }
+
+    /// [`Self::store_actions`] for the rules cache. A stale `false` here would
+    /// leave a target's new rules unenforced.
+    fn store_rules_exist(&self, key: RulesCacheKey, exists: bool, generation: u64) {
+        let mut cache = self.rules_cache.write().unwrap_or_else(|poisoned| {
+            error!("rules cache write lock poisoned, recovering to update cache");
+            poisoned.into_inner()
+        });
+        if self.generation() != generation {
+            return;
+        }
+        cache.retain(|_, v| !v.is_expired());
+        cache.insert(
+            key,
+            RulesCacheEntry {
+                exists,
+                inserted_at: Instant::now(),
+            },
+        );
     }
 
     /// Validate that `principal_id` names an existing principal of the declared
@@ -1002,6 +1033,7 @@ impl PermissionService {
         debug!(%user_id, target_type, %target_id, "permission cache miss, querying database");
 
         // Cache miss or expired -- query the database.
+        let generation = self.generation();
         let actions = self.query_actions(user_id, target_type, target_id).await?;
 
         if actions.is_empty() {
@@ -1013,32 +1045,7 @@ impl PermissionService {
             );
         }
 
-        // Populate cache. Evict stale entries while we hold the write lock
-        // to keep memory bounded over time.
-        match self.cache.write() {
-            Ok(mut cache) => {
-                cache.retain(|_, v| !v.is_expired());
-                cache.insert(
-                    key,
-                    CacheEntry {
-                        actions: actions.clone(),
-                        inserted_at: Instant::now(),
-                    },
-                );
-            }
-            Err(poisoned) => {
-                error!("permission cache write lock poisoned, recovering to update cache");
-                let mut cache = poisoned.into_inner();
-                cache.retain(|_, v| !v.is_expired());
-                cache.insert(
-                    key,
-                    CacheEntry {
-                        actions: actions.clone(),
-                        inserted_at: Instant::now(),
-                    },
-                );
-            }
-        }
+        self.store_actions(key, actions.clone(), generation);
 
         Ok(actions)
     }
@@ -2227,6 +2234,37 @@ mod tests {
         let service = lazy_service();
         assert!(service.cache.read().unwrap().is_empty());
         assert!(service.rules_cache.read().unwrap().is_empty());
+    }
+
+    /// A lookup that read the database before a change must not put its result
+    /// into the cache after the invalidation of that change. A lookup that
+    /// started later is cached.
+    #[tokio::test]
+    async fn test_lookup_from_before_an_invalidation_is_not_cached() {
+        let service = lazy_service();
+        let (user_id, target_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let store = |generation| {
+            service.store_actions(
+                CacheKey::new(user_id, "repository", target_id),
+                vec!["read".to_string()],
+                generation,
+            );
+            service.store_rules_exist(
+                RulesCacheKey::new("repository", target_id),
+                false,
+                generation,
+            );
+        };
+
+        let before = service.generation();
+        service.invalidate_cache();
+        store(before);
+        assert!(service.cache.read().unwrap().is_empty());
+        assert!(service.rules_cache.read().unwrap().is_empty());
+
+        store(service.generation());
+        assert_eq!(service.cache.read().unwrap().len(), 1);
+        assert_eq!(service.rules_cache.read().unwrap().len(), 1);
     }
 
     // -----------------------------------------------------------------------
