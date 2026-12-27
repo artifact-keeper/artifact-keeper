@@ -3,7 +3,8 @@
 These options affect only the Artifact Keeper → Dependency-Track integration.
 They require Dependency-Track 4.14.x for automatic collections. Enable the
 integration separately with `DEPENDENCY_TRACK_ENABLED=true`, its API URL and key.
-For the bundled deployment, also start the `dtrack` Compose profile.
+For the bundled deployment, also set `DEPENDENCY_TRACK_ADMIN_PASSWORD` and start
+the `dtrack` Compose profile. Its API is published on `127.0.0.1:8092` only.
 
 ```dotenv
 # Backward-compatible defaults

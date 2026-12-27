@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
-use crate::api::middleware::auth::AuthExtension;
+use crate::api::middleware::auth::{ticket_minter, AuthExtension};
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::services::audit_service::{
@@ -1018,6 +1018,7 @@ fn clear_auth_cookies(headers: &mut HeaderMap, client_is_https: bool) {
     responses(
         (status = 200, description = "API token revoked"),
         (status = 401, description = "Not authenticated", body = super::super::openapi::ErrorResponse),
+        (status = 403, description = "The presenting token may revoke only itself", body = super::super::openapi::ErrorResponse),
         (status = 404, description = "Token not found", body = super::super::openapi::ErrorResponse),
     )
 )]
@@ -1026,6 +1027,7 @@ pub async fn revoke_api_token(
     Extension(auth): Extension<AuthExtension>,
     axum::extract::Path(token_id): axum::extract::Path<Uuid>,
 ) -> Result<()> {
+    auth.require_token_revocation(token_id)?;
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
 
     // The root's API_TOKEN_REVOKED row is written by the call that revokes
@@ -1222,10 +1224,12 @@ pub async fn create_download_ticket(
 
     // The ticket carries the minting credential's repository restriction,
     // and redemption restores it (GHSA-2mfv-xg68-gq4p).
+    // It also ends with that credential (GHSA-232w-gqv5-g79g).
     let ticket = AuthConfigService::create_download_ticket(
         &state.db,
         auth.user_id,
         &auth.allowed_repo_ids,
+        &ticket_minter(&auth)?,
         &payload.purpose,
         normalized_path.as_deref(),
     )
@@ -4580,7 +4584,7 @@ mod child_token_bound_tests {
 
         fn session(&self, user: &User) -> String {
             self.auth
-                .generate_tokens(user)
+                .generate_session_tokens(user)
                 .expect("session")
                 .access_token
         }

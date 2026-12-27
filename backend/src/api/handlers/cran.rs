@@ -32,6 +32,7 @@ use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::cran::CranHandler;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
+use crate::util::bounded_archive;
 
 // ---------------------------------------------------------------------------
 // Router
@@ -148,13 +149,8 @@ async fn build_source_index_document(
     let local = build_source_index(&state.db, repo.id).await?;
 
     if repo.repo_type == RepositoryType::Remote {
-        match build_remote_source_index(state, repo).await {
-            Ok(upstream) => {
-                return Ok((
-                    merge_upstream_source_index(&local, &upstream),
-                    proxy_helpers::PartialMerge::default(),
-                ))
-            }
+        match build_remote_source_index(state, repo, &local).await {
+            Ok(merged) => return Ok((merged, proxy_helpers::PartialMerge::default())),
             // Upstream is unreachable or unparseable. With nothing held
             // locally there is no honest index to serve: an empty document is
             // indistinguishable from "upstream publishes no packages", which
@@ -206,13 +202,16 @@ async fn package_index_gz(
     let repo = resolve_cran_repo(&state.db, &repo_key).await?;
     let (index, partial) = build_source_index_document(&state, auth.as_ref(), &repo).await?;
 
-    let compressed = gzip_compress(index.as_bytes()).map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Compression error: {}", e),
-        )
-            .into_response()
-    })?;
+    let compressed = tokio::task::spawn_blocking(move || gzip_compress(index.as_bytes()))
+        .await
+        .map_err(index_task_failed)?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Compression error: {}", e),
+            )
+                .into_response()
+        })?;
 
     let mut response = Response::builder()
         .status(StatusCode::OK)
@@ -389,8 +388,10 @@ async fn upload_package(
 
     proxy_helpers::ensure_unique_artifact_path(
         &state.db,
+        crate::models::repository::RepositoryFormat::Cran,
         repo.id,
         &artifact_path,
+        &computed_sha256,
         "Package version already exists",
     )
     .await?;
@@ -558,19 +559,11 @@ async fn build_source_index(db: &PgPool, repo_id: uuid::Uuid) -> Result<String, 
 // Remote (proxy) upstream index
 // ---------------------------------------------------------------------------
 
-/// One parsed DCF record from a `PACKAGES` document: the exact text of the
-/// record (with its terminator normalised to a single trailing newline) and the
-/// `(Package, Version)` identity an R client reconstructs the download filename
-/// from.
-#[derive(Debug)]
-struct UpstreamDcfRecord {
-    package: String,
-    version: String,
-    text: String,
-}
-
-/// Parse a CRAN `PACKAGES` DCF document into records, keeping each record's
-/// text verbatim.
+/// Read a CRAN `PACKAGES` DCF document record by record: `record` gets the
+/// package, the version and the record's text without a final newline.
+///
+/// Records are handed over one at a time, not collected: a document of tiny
+/// records would take many times its own size as a list.
 ///
 /// The upstream document carries far more than `Package`/`Version` — `Depends`,
 /// `Imports`, `LinkingTo`, `License`, `MD5sum` and more — and R resolves a
@@ -582,49 +575,44 @@ struct UpstreamDcfRecord {
 ///
 /// DCF records are separated by one or more blank lines; a continuation line
 /// (leading whitespace) belongs to the field above it and is preserved as-is.
-fn parse_upstream_dcf(document: &str) -> Vec<UpstreamDcfRecord> {
-    let normalised = document.replace("\r\n", "\n").replace('\r', "\n");
-    let mut records = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
+fn for_each_dcf_record(document: &str, mut record: impl FnMut(String, String, &str)) {
+    let mut text = String::new();
+    // The value of the FIRST `Package:` and `Version:` line of the record.
+    let mut package: Option<String> = None;
+    let mut version: Option<String> = None;
 
-    let flush = |lines: &mut Vec<&str>, out: &mut Vec<UpstreamDcfRecord>| {
-        if lines.is_empty() {
-            return;
-        }
-        let text = lines.join("\n");
-        // Identity: the FIRST `Package:` and `Version:` value, ignoring the
-        // leading whitespace DCF continuation lines carry.
-        let field = |name: &str| {
-            lines
-                .iter()
-                .find_map(|line| line.strip_prefix(name).map(|v| v.trim().to_string()))
-                .filter(|v| !v.is_empty())
-        };
-        if let (Some(package), Some(version)) = (field("Package:"), field("Version:")) {
-            out.push(UpstreamDcfRecord {
-                package,
-                version,
-                text,
-            });
-        }
-        lines.clear();
-    };
+    // `\r\n`, `\n` and a lone `\r` all end a line. Splitting here instead of
+    // rewriting the document first avoids a second full copy of it.
+    let lines = document
+        .split('\n')
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'));
 
-    for line in normalised.split('\n') {
-        if line.trim().is_empty() {
-            flush(&mut current, &mut records);
-        } else {
-            current.push(line);
+    // The empty line at the end closes a last record that has none of its own.
+    for line in lines.chain(std::iter::once("")) {
+        if !line.trim().is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line);
+            if package.is_none() {
+                package = line.strip_prefix("Package:").map(|v| v.trim().to_string());
+            }
+            if version.is_none() {
+                version = line.strip_prefix("Version:").map(|v| v.trim().to_string());
+            }
+            continue;
         }
+        if let (Some(package), Some(version)) = (package.take(), version.take()) {
+            if !package.is_empty() && !version.is_empty() {
+                record(package, version, &text);
+            }
+        }
+        text.clear();
     }
-    flush(&mut current, &mut records);
-
-    records
 }
 
-/// Fetch and parse a Remote repository's upstream `src/contrib/PACKAGES`,
-/// returning the DCF document an index response should merge over the local
-/// rows.
+/// Fetch a Remote repository's upstream `src/contrib/PACKAGES` and merge it
+/// over `local`, the document of the locally-held rows.
 ///
 /// The document is the discovery half of a CRAN install — `install.packages()`
 /// reads it to learn which `(Package, Version)` pairs exist before requesting
@@ -646,10 +634,13 @@ fn parse_upstream_dcf(document: &str) -> Vec<UpstreamDcfRecord> {
 /// Upstreams that publish only the gzipped index are handled: the plain
 /// `PACKAGES` is tried first (what CRAN and its mirrors serve unsigned and
 /// unsurprising), and a `404` there falls back to `PACKAGES.gz`, which is
-/// gunzipped in-process. Both are the same document in two codings.
+/// gunzipped in-process. Both are the same document in two codings, and the
+/// same ceiling applies to the document itself in both: a `PACKAGES.gz` that
+/// inflates past it is refused with `502`, like an oversized `PACKAGES`.
 async fn build_remote_source_index(
     state: &SharedState,
     repo: &RepoInfo,
+    local: &str,
 ) -> Result<String, Response> {
     let Some(upstream_url) = repo.upstream_url.as_deref() else {
         return Err((
@@ -671,86 +662,83 @@ async fn build_remote_source_index(
     // larger ceiling applies, exactly as it does for the helm index and the
     // PyPI simple index.
     let cap = proxy_helpers::LARGE_METADATA_MAX_BYTES;
-    let plain = proxy_helpers::proxy_fetch_capped_budgeted(
-        proxy,
-        repo.id,
-        &repo.key,
-        upstream_url,
-        "src/contrib/PACKAGES",
-        cap,
-        RepositoryFormat::Cran,
-    )
-    .await;
+    let fetch = |path: &'static str| {
+        proxy_helpers::proxy_fetch_capped_budgeted(
+            proxy,
+            repo.id,
+            &repo.key,
+            upstream_url,
+            path,
+            cap,
+            RepositoryFormat::Cran,
+        )
+    };
 
-    let document = match plain {
-        Ok((bytes, _content_type, _budget_permit)) => {
-            String::from_utf8(bytes.to_vec()).map_err(|_| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    "Invalid UTF-8 in upstream PACKAGES",
-                )
-                    .into_response()
-            })?
-        }
+    let (bytes, gzipped, budget_permit) = match fetch("src/contrib/PACKAGES").await {
+        Ok((bytes, _content_type, permit)) => (bytes, false, permit),
         // A `404` on the plain document may mean this upstream ships only the
         // gzipped index; anything else is a real failure the caller handles.
         Err(response) if response.status() == StatusCode::NOT_FOUND => {
-            match fetch_upstream_gzip_index(proxy, repo, upstream_url, cap).await {
-                Ok(Some(document)) => document,
+            match fetch("src/contrib/PACKAGES.gz").await {
+                Ok((bytes, _content_type, permit)) => (bytes, true, permit),
                 // No gzipped index either: the upstream publishes no PACKAGES.
-                Ok(None) => return Ok(String::new()),
+                Err(response) if response.status() == StatusCode::NOT_FOUND => {
+                    return Ok(local.to_string())
+                }
                 Err(response) => return Err(response),
             }
         }
         Err(response) => return Err(response),
     };
 
-    // Re-render each record as PACKAGES text: records are already
-    // blank-line separated, so a record's own trailing `\n\n` is the separator.
-    let mut index = String::new();
-    for record in parse_upstream_dcf(&document) {
-        index.push_str(&record.text);
-        index.push_str("\n\n");
-    }
-
-    Ok(index)
+    // This is a read, so it takes a slot of the read-path budget. The ingest
+    // slots are for uploads.
+    let extraction_permit = if gzipped {
+        Some(bounded_archive::acquire_registry_extraction().map_err(|e| e.into_response())?)
+    } else {
+        None
+    };
+    let local = local.to_string();
+    // Inflating and merging never yield, so they run off the async runtime. The
+    // permits go along: a cancelled request does not stop the blocking work.
+    tokio::task::spawn_blocking(move || {
+        let _permits = (budget_permit, extraction_permit);
+        merge_fetched_index(&local, &bytes, gzipped, cap as u64)
+    })
+    .await
+    .map_err(index_task_failed)?
+    .map_err(|message| (StatusCode::BAD_GATEWAY, message).into_response())
 }
 
-/// Fetch and gunzip `src/contrib/PACKAGES.gz`. `Ok(None)` means the upstream
-/// answered `404` for it too, i.e. it publishes no CRAN index at all.
-async fn fetch_upstream_gzip_index(
-    proxy: &crate::services::proxy_service::ProxyService,
-    repo: &RepoInfo,
-    upstream_url: &str,
-    cap: usize,
-) -> Result<Option<String>, Response> {
-    let (bytes, _content_type, _budget_permit) = match proxy_helpers::proxy_fetch_capped_budgeted(
-        proxy,
-        repo.id,
-        &repo.key,
-        upstream_url,
-        "src/contrib/PACKAGES.gz",
-        cap,
-        RepositoryFormat::Cran,
-    )
-    .await
-    {
-        Ok(triple) => triple,
-        Err(response) if response.status() == StatusCode::NOT_FOUND => return Ok(None),
-        Err(response) => return Err(response),
+/// Merge a fetched upstream index over `local`, gunzipping it first when
+/// `gzipped`. `max` bounds the inflated size.
+fn merge_fetched_index(
+    local: &str,
+    bytes: &[u8],
+    gzipped: bool,
+    max: u64,
+) -> Result<String, String> {
+    let inflated;
+    let raw = if gzipped {
+        inflated = bounded_archive::decompress_gz_capped(bytes, max, "upstream PACKAGES.gz")
+            .map_err(|e| e.to_string())?;
+        &inflated[..]
+    } else {
+        bytes
     };
+    let document =
+        std::str::from_utf8(raw).map_err(|_| "Invalid UTF-8 in upstream PACKAGES".to_string())?;
+    Ok(merge_upstream_source_index(local, document))
+}
 
-    let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
-    let mut document = String::new();
-    use std::io::Read as _;
-    decoder.read_to_string(&mut document).map_err(|_| {
-        (
-            StatusCode::BAD_GATEWAY,
-            "Invalid gzip in upstream PACKAGES.gz",
-        )
-            .into_response()
-    })?;
-    Ok(Some(document))
+/// A blocking index task panicked or was cancelled by shutdown.
+fn index_task_failed(error: tokio::task::JoinError) -> Response {
+    tracing::error!(%error, "CRAN index task failed");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Failed to build the package index",
+    )
+        .into_response()
 }
 
 /// Merge an upstream `PACKAGES` document over the locally-built index.
@@ -768,15 +756,15 @@ fn merge_upstream_source_index(local: &str, upstream_index: &str) -> String {
         return local.to_string();
     }
 
-    let held: std::collections::HashSet<(String, String)> = parse_upstream_dcf(local)
-        .into_iter()
-        .map(|r| (r.package, r.version))
-        .collect();
+    let mut held = std::collections::HashSet::new();
+    for_each_dcf_record(local, |package, version, _| {
+        held.insert((package, version));
+    });
 
     let mut merged = local.to_string();
-    for record in parse_upstream_dcf(upstream_index) {
-        if held.contains(&(record.package, record.version)) {
-            continue;
+    for_each_dcf_record(upstream_index, |package, version, text| {
+        if held.contains(&(package, version)) {
+            return;
         }
         // DCF needs a blank line between records. `build_source_index` always
         // terminates a record with one, but a caller handing over a truncated
@@ -789,9 +777,9 @@ fn merge_upstream_source_index(local: &str, upstream_index: &str) -> String {
                 merged.push_str("\n\n");
             }
         }
-        merged.push_str(&record.text);
+        merged.push_str(text);
         merged.push_str("\n\n");
-    }
+    });
     merged
 }
 
@@ -808,6 +796,25 @@ mod tests {
     use bytes::Bytes;
     use flate2::read::GzDecoder;
     use std::io::Read;
+
+    #[derive(Debug)]
+    struct UpstreamDcfRecord {
+        package: String,
+        version: String,
+        text: String,
+    }
+
+    fn parse_upstream_dcf(document: &str) -> Vec<UpstreamDcfRecord> {
+        let mut records = Vec::new();
+        for_each_dcf_record(document, |package, version, text| {
+            records.push(UpstreamDcfRecord {
+                package,
+                version,
+                text: text.to_string(),
+            });
+        });
+        records
+    }
 
     // -----------------------------------------------------------------------
     // extract_credentials — Bearer token
@@ -1694,6 +1701,76 @@ License: MIT + file LICENSE
             text.contains("Package: ggplot2"),
             "a gzip-only upstream must still be proxied (#4877): {text}"
         );
+    }
+
+    /// GHSA-g97x-7wv2-cq2v: the size limit of the plain index also holds for
+    /// the document inside `PACKAGES.gz`.
+    #[tokio::test]
+    async fn test_cran_remote_gz_index_is_capped_like_the_plain_index() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let Some(f) = tdh::Fixture::setup("remote", "cran").await else {
+            return;
+        };
+        let too_large = proxy_helpers::LARGE_METADATA_MAX_BYTES as u64 + 1;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        std::io::copy(&mut std::io::repeat(b'\n').take(too_large), &mut encoder)
+            .expect("gzip fixture");
+        let gz = encoder.finish().expect("gzip fixture");
+        assert!(gz.len() < 4 * 1024 * 1024, "the fixture compresses well");
+
+        let (server, _ssrf_guard) = tdh::non_loopback_mock_server().await;
+        // No `/src/contrib/PACKAGES` mock at all: wiremock answers 404 for it.
+        Mock::given(method("GET"))
+            .and(path("/src/contrib/PACKAGES.gz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(gz))
+            .mount(&server)
+            .await;
+        let (state, _cache_dir) = tdh::rewire_remote_proxy(&f, &server.uri()).await;
+
+        let mut statuses = Vec::new();
+        for index in ["PACKAGES", "PACKAGES.gz"] {
+            let app = tdh::router_anon(super::router(), state.clone());
+            let uri = format!("/{}/src/contrib/{index}", f.repo_key);
+            statuses.push(tdh::send(app, tdh::get(uri)).await.0);
+        }
+        f.teardown().await;
+
+        assert_eq!(statuses, [StatusCode::BAD_GATEWAY; 2]);
+    }
+
+    #[test]
+    fn test_merge_fetched_index_bounds_the_inflated_size() {
+        let size = UPSTREAM_PACKAGES.len() as u64;
+        let gz = gzip_compress(UPSTREAM_PACKAGES.as_bytes()).expect("gzip fixture");
+
+        let from_gz = merge_fetched_index("", &gz, true, size).expect("exactly at the limit");
+        let from_plain =
+            merge_fetched_index("", UPSTREAM_PACKAGES.as_bytes(), false, size).unwrap();
+        assert_eq!(from_gz, from_plain);
+        assert!(from_gz.contains("Package: dplyr"), "{from_gz}");
+
+        let err = merge_fetched_index("", &gz, true, size - 1).unwrap_err();
+        assert!(err.contains("exceeds the maximum allowed size"), "{err}");
+        assert!(merge_fetched_index("", b"not gzip", true, size).is_err());
+        assert!(merge_fetched_index("", b"Package: \xff", false, size).is_err());
+    }
+
+    /// Every line ending gives the same records and the same record text.
+    #[test]
+    fn test_parse_upstream_dcf_line_endings_agree() {
+        let unix = "Package: a\nVersion: 1.0\nDepends: x,\n  y\n\n\nVersion: 2.0\nPackage: b\nPackage: c\n";
+        for ending in ["\n", "\r\n", "\r"] {
+            let records = parse_upstream_dcf(&unix.replace('\n', ending));
+            assert_eq!(records.len(), 2, "{ending:?}");
+            assert_eq!(
+                records[0].text,
+                "Package: a\nVersion: 1.0\nDepends: x,\n  y"
+            );
+            assert_eq!(records[1].package, "b", "the first field wins");
+            assert_eq!(records[1].text, "Version: 2.0\nPackage: b\nPackage: c");
+        }
     }
 
     /// A locally-held package is served from storage before upstream is

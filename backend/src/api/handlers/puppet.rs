@@ -28,6 +28,7 @@ use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::puppet::PuppetHandler;
 use crate::models::repository::RepositoryType;
+use crate::services::quarantine_service::HeldRows;
 
 // ---------------------------------------------------------------------------
 // Router
@@ -219,6 +220,7 @@ async fn module_info(
         &state.db,
         repo.id,
         &format!("{}-{}", owner, name),
+        HeldRows::LeftOut,
     )
     .await?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "Module not found").into_response())?;
@@ -250,7 +252,7 @@ async fn release_list(
 ) -> Result<Response, Response> {
     let repo = resolve_puppet_repo(&state.db, &repo_key).await?;
     let (owner, name) = parse_owner_name(&owner_name)?;
-    let releases = hosted_releases(&state.db, repo.id, &owner, &name).await?;
+    let releases = hosted_releases(&state.db, repo.id, &owner, &name, HeldRows::LeftOut).await?;
     let query = ReleasesQuery::default();
     Ok(super::json_response(&paginate_releases(
         releases, &query, &owner, &name,
@@ -381,17 +383,19 @@ fn paginate_releases(
 }
 
 /// Every stored release of `owner-name` in one hosted repository, newest
-/// published first, in the Forge release shape.
+/// published first, in the Forge release shape, with or without the `held`.
 async fn hosted_releases(
     db: &PgPool,
     repo_id: uuid::Uuid,
     owner: &str,
     name: &str,
+    held: HeldRows,
 ) -> Result<Vec<serde_json::Value>, Response> {
     let artifacts = proxy_helpers::list_artifacts_by_name_lowercase(
         db,
         repo_id,
         &format!("{}-{}", owner, name),
+        held,
     )
     .await?;
     Ok(artifacts
@@ -493,7 +497,8 @@ async fn list_releases(
     let (owner, name) = parse_owner_name(&module.replace('/', "-"))?;
 
     if repo.repo_type != RepositoryType::Virtual {
-        let releases = hosted_releases(&state.db, repo.id, &owner, &name).await?;
+        let releases =
+            hosted_releases(&state.db, repo.id, &owner, &name, HeldRows::LeftOut).await?;
         return Ok(super::json_response(&paginate_releases(
             releases, &query, &owner, &name,
         )));
@@ -506,7 +511,8 @@ async fn list_releases(
         .iter()
         .filter(|m| m.repo_type != RepositoryType::Remote)
     {
-        releases.extend(hosted_releases(&state.db, member.id, &owner, &name).await?);
+        releases
+            .extend(hosted_releases(&state.db, member.id, &owner, &name, HeldRows::Listed).await?);
     }
     let upstream_path = format!(
         "v3/releases?module={}&limit={}&sort_by=version&exclude_fields={}",
@@ -707,8 +713,10 @@ async fn publish_module(
 
     proxy_helpers::ensure_unique_artifact_path(
         &state.db,
+        crate::models::repository::RepositoryFormat::Puppet,
         repo.id,
         &artifact_path,
+        &computed_sha256,
         "Module version already exists",
     )
     .await?;
