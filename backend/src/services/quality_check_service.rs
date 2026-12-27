@@ -573,7 +573,7 @@ impl QualityCheckService {
         // nobody graded, or an archive the scan did not fully read, would weigh
         // in as a perfect one. It has no security component until a scan grades it.
         let latest_completed = crate::services::scan_state::latest_completed_per_scan_type(
-            &self.db,
+            &mut **tx,
             artifact_id,
             None,
         )
