@@ -621,25 +621,28 @@ pub async fn warn_kubernetes_api_server_audiences(db: &PgPool) {
     }
 }
 
-fn collect_claim_filter_globs(value: &serde_json::Value, path: &str, out: &mut Vec<String>) {
-    match value {
-        serde_json::Value::String(s) if is_claim_glob(s) => out.push(format!("{path}={s}")),
-        serde_json::Value::Array(items) => {
-            for (idx, item) in items.iter().enumerate() {
-                collect_claim_filter_globs(item, &format!("{path}[{idx}]"), out);
+/// Collect the claim filter values whose matching semantics changed in #6387.
+///
+/// Only top-level strings and strings directly inside a top-level array are
+/// compiled as globs; nested arrays and objects are compared exactly.
+fn collect_claim_filter_globs(claim_filters: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(map) = claim_filters.as_object() else {
+        return;
+    };
+    for (key, expected) in map {
+        match expected {
+            serde_json::Value::String(s) if is_claim_glob(s) => out.push(format!("{key}={s}")),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let serde_json::Value::String(s) = item {
+                        if is_claim_glob(s) {
+                            out.push(format!("{key}={s}"));
+                        }
+                    }
+                }
             }
+            _ => {}
         }
-        serde_json::Value::Object(map) => {
-            for (k, v) in map {
-                let child = if path.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{path}.{k}")
-                };
-                collect_claim_filter_globs(v, &child, out);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -663,7 +666,7 @@ pub async fn warn_glob_claim_filters(db: &PgPool) {
 
     for (id, provider_id, name, claim_filters) in rows {
         let mut globs = Vec::new();
-        collect_claim_filter_globs(&claim_filters, "", &mut globs);
+        collect_claim_filter_globs(&claim_filters, &mut globs);
         if globs.is_empty() {
             continue;
         }
@@ -2943,6 +2946,33 @@ mod tests {
         ] {
             super::validate_claim_filters(&ok).expect("valid filters pass");
         }
+    }
+
+    #[test]
+    fn collect_claim_filter_globs_reports_only_glob_matched_values() {
+        let filters = json!({
+            "ref": "refs/heads/*",
+            "sub": "ci:example",
+            "job_workflow_ref": [
+                "octo-org/*@refs/tags/*",
+                "octo-org/shared-workflows/.github/workflows/deploy.yml@refs/tags/v1",
+                ["nested*"],
+                {"nested": "object*"}
+            ],
+            "/kubernetes.io/namespace": "payments-?",
+            "kubernetes.io": {"namespace": "nested-object*"}
+        });
+        let mut globs = Vec::new();
+        super::collect_claim_filter_globs(&filters, &mut globs);
+        globs.sort();
+        assert_eq!(
+            globs,
+            [
+                "/kubernetes.io/namespace=payments-?",
+                "job_workflow_ref=octo-org/*@refs/tags/*",
+                "ref=refs/heads/*"
+            ]
+        );
     }
 
     #[tokio::test]
