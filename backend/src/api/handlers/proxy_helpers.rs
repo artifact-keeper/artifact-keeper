@@ -8603,6 +8603,24 @@ pub(crate) async fn gated_member_row<K: crate::api::handlers::proxy_scan_archive
 /// the reversed string so Postgres recognises it as an escape; doing
 /// it the other way puts the `\` on the wrong side and the special
 /// char would still be treated as a wildcard.
+/// The `reverse(path)` range of every path ending in `/<path_suffix>`, for
+/// `reverse(path) ~>=~ $low AND reverse(path) ~<~ $high` (#7406). Unlike
+/// `LIKE $2 || '%'`, the range is an index condition on
+/// `idx_artifacts_repo_reverse_path` under a generic plan too, where the
+/// planner cannot read a prefix out of a bound pattern. `low` ends in `/`, and
+/// `high` is `low` with that `/` raised to the next byte, `0`.
+pub(crate) fn reverse_suffix_range(path_suffix: &str) -> (String, String) {
+    let low: String = path_suffix
+        .chars()
+        .rev()
+        .chain(std::iter::once('/'))
+        .collect();
+    let mut high = low.clone();
+    high.pop();
+    high.push('0');
+    (low, high)
+}
+
 pub(super) fn reverse_suffix_for_like(path_suffix: &str) -> String {
     let mut with_slash = String::with_capacity(path_suffix.len() + 1);
     with_slash.push('/');
@@ -8643,22 +8661,27 @@ pub struct ResolvedLocalArtifact {
 /// `core-metadata: true` for every `.whl`, pip and uv treat that 404 on an
 /// advertised sidecar as a hard install failure rather than falling back to
 /// the wheel. Route new callers here instead of re-deriving the rule.
+///
+/// #7406: when several rows end in the same name, the first stored answers, so
+/// a later upload under another directory is never served in place of it.
 pub async fn resolve_local_artifact_by_suffix(
     db: &PgPool,
     repository_id: Uuid,
     path_suffix: &str,
 ) -> Result<Option<ResolvedLocalArtifact>, Response> {
     use sqlx::Row;
-    let reversed_pattern = reverse_suffix_for_like(path_suffix);
+    let (low, high) = reverse_suffix_range(path_suffix);
     let row = sqlx::query(
         "SELECT id, path, storage_key, size_bytes FROM artifacts \
          WHERE repository_id = $1 \
            AND is_deleted = false \
-           AND reverse(path) LIKE $2 || '%' ESCAPE '\\' \
+           AND reverse(path) ~>=~ $2 AND reverse(path) ~<~ $3 \
+         ORDER BY created_at, id \
          LIMIT 1",
     )
     .bind(repository_id)
-    .bind(&reversed_pattern)
+    .bind(&low)
+    .bind(&high)
     .fetch_optional(db)
     .await
     .map_err(|e| internal_error("Database", e))?;

@@ -21,6 +21,18 @@ use crate::models::repository::RepositoryFormat;
 /// the upload-time consistency check into an unbounded read.
 const MAX_PKG_INFO_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Entry-count ceiling for locating a wheel's METADATA (#3886).
+///
+/// The shared ingest entry cap (`MAX_INGEST_ARCHIVE_ENTRIES`, 10,000 by
+/// default) is sized for walks that inflate or inspect every entry. Real wheels exceed it: `torch 2.12.0+cpu`
+/// ships 12,704 entries, so every PEP 658 sidecar for it answered "Metadata not
+/// available" (404) while the wheel itself downloaded fine. This lookup
+/// inflates exactly ONE entry, still capped at `MAX_INGEST_METADATA_ENTRY_BYTES`,
+/// and the walk reads only the central directory, so the count bounds a name
+/// comparison per entry. The upload readers take the same ceiling (#7406). The
+/// ceiling stays finite so a crafted archive cannot make the walk unbounded.
+pub const MAX_WHEEL_METADATA_LOOKUP_ENTRIES: u64 = 1_000_000;
+
 /// Validation message for an sdist whose decoded stream breached the shared
 /// ingest budget (#3672). Distinct from a merely corrupt tarball so
 /// [`PypiHandler::validate_upload_file`] can refuse to store it while still
@@ -417,41 +429,22 @@ impl PypiHandler {
     /// this reads a bounded amount regardless of the (up to 10 GiB) body size
     /// (#3107). The `METADATA` read is capped at [`MAX_PKG_INFO_BYTES`].
     pub fn extract_wheel_metadata_reader<R: Read + Seek>(reader: R) -> Result<PkgInfo> {
-        let mut archive = zip::ZipArchive::new(reader)
-            .map_err(|e| AppError::Validation(format!("Invalid wheel file: {}", e)))?;
-
-        for i in 0..archive.len() {
-            let file = archive
-                .by_index(i)
-                .map_err(|e| AppError::Validation(format!("Failed to read wheel entry: {}", e)))?;
-
-            let name = file
-                .name()
-                .map_err(|e| {
-                    AppError::Validation(format!("Failed to read wheel entry name: {}", e))
-                })?
-                .into_owned();
-
-            // The ROOT `{name}-{version}.dist-info/METADATA` only (#3886): the
-            // same predicate the `.metadata` sidecar serves by, so a vendored
-            // decoy earlier in the archive cannot be what upload validates.
-            if is_wheel_core_metadata_entry(&name) {
-                let mut content = Vec::new();
-                file.take(MAX_PKG_INFO_BYTES)
-                    .read_to_end(&mut content)
-                    .map_err(|e| AppError::Validation(format!("Failed to read METADATA: {}", e)))?;
-
-                return Self::parse_pkg_info(&String::from_utf8_lossy(&content));
-            }
-        }
-
-        Err(AppError::Validation(
-            "METADATA not found in wheel file".to_string(),
-        ))
+        // The ROOT `{name}-{version}.dist-info/METADATA` only (#3886): the same
+        // predicate the `.metadata` sidecar serves by, so a vendored decoy earlier
+        // in the archive cannot be what upload validates. The entry count is
+        // checked before the central directory is parsed (#5526).
+        let content = crate::util::bounded_archive::read_metadata_from_zip_limited(
+            reader,
+            is_wheel_core_metadata_entry,
+            MAX_WHEEL_METADATA_LOOKUP_ENTRIES,
+            crate::util::bounded_archive::MAX_INGEST_METADATA_ENTRY_BYTES,
+        )?
+        .ok_or_else(|| AppError::Validation("METADATA not found in wheel file".to_string()))?;
+        Self::parse_pkg_info(&String::from_utf8_lossy(&content))
     }
 
     /// Enforce that a distribution's embedded `METADATA`/`PKG-INFO` agrees with
-    /// the name (and, for wheels, version) it is being published under.
+    /// the name and version it is being published under.
     ///
     /// Shared by [`FormatHandler::validate`] (buffered) and
     /// [`Self::validate_upload_file`] (streaming) so the two entry points can
@@ -510,12 +503,10 @@ impl PypiHandler {
     /// buffered — so the trait's `&Bytes` signature cannot be the literal call
     /// site. Both paths funnel through [`Self::enforce_declared_identity`].
     ///
-    /// A body that does not parse as the declared archive type carries no
-    /// metadata to contradict its declared identity, so it is passed through
-    /// here: malformed content is the scan/quarantine pipeline's concern, and
-    /// rejecting it is a separate policy from this name/version-consistency
-    /// gate. Only a distribution that *does* carry metadata and disagrees with
-    /// its declared name/version is rejected.
+    /// The file name has to name the declared project and version
+    /// ([`Self::check_upload_filename`]), and a body that does not open as the
+    /// archive its name says, or carries no metadata, is refused: the index
+    /// would list a file pip cannot install (#7406).
     ///
     /// Specs: wheel filename + `.dist-info/METADATA` (PEP 427), sdist filename +
     /// `PKG-INFO` (PEP 625 / PEP 643), name normalization (PEP 503), version
@@ -532,41 +523,160 @@ impl PypiHandler {
         filename: &str,
         reader: R,
     ) -> Result<Option<PkgInfo>> {
-        if filename.ends_with(".whl") {
-            match Self::extract_wheel_metadata_reader(reader) {
-                Ok(pkg_info) => {
-                    Self::enforce_declared_identity(
-                        Some(expected_name),
-                        Some(expected_version),
-                        &pkg_info,
-                    )?;
-                    Ok(Some(pkg_info))
-                }
-                // Unparseable / metadata-less wheel: nothing to contradict.
-                Err(_) => Ok(None),
-            }
+        Self::check_upload_filename(expected_name, expected_version, filename)?;
+        let parsed = if filename.ends_with(".whl") {
+            Self::extract_wheel_metadata_reader(reader)
         } else if filename.ends_with(".tar.gz") {
-            match Self::extract_sdist_metadata_reader(reader) {
-                // Sdist filenames do not carry a build/python tag, but the
-                // PKG-INFO version is authoritative; the name is the field a
-                // confusion upload gets wrong, so — matching the historical
-                // `validate()` behaviour — the sdist path checks the name.
-                Ok(pkg_info) => {
-                    Self::enforce_declared_identity(Some(expected_name), None, &pkg_info)?;
-                    Ok(Some(pkg_info))
+            Self::extract_sdist_metadata_reader(reader)
+        } else {
+            Self::extract_zip_sdist_metadata_reader(reader)
+        };
+        let pkg_info = parsed.map_err(|e| match e {
+            // A decompression-budget breach keeps its own message (#3672).
+            AppError::Validation(msg) if msg == SDIST_DECOMPRESSION_BUDGET_MSG => {
+                AppError::Validation(msg)
+            }
+            other => AppError::Validation(format!("Unreadable distribution: {other}")),
+        })?;
+        Self::enforce_declared_identity(Some(expected_name), Some(expected_version), &pkg_info)?;
+        Ok(Some(pkg_info))
+    }
+
+    /// The upload's file name has to be a wheel (PEP 427) or sdist (PEP 625, or a
+    /// legacy `.zip`) name of the project and version it is uploaded as, and the
+    /// version a PEP 440 one (#7406). pip resolves a file by its name, so a name
+    /// that spells another project or version would be installed as that one. The
+    /// name part keeps to `[A-Za-z0-9._]` (and `-` in a legacy sdist name) and
+    /// starts and ends with a letter or digit, as Warehouse requires.
+    pub fn check_upload_filename(
+        expected_name: &str,
+        expected_version: &str,
+        filename: &str,
+    ) -> Result<()> {
+        if Self::canonical_version(expected_version).is_none() {
+            return Err(AppError::Validation(
+                "Invalid version: a PyPI version must be a PEP 440 version".to_string(),
+            ));
+        }
+        let matches = if filename.ends_with(".whl") {
+            Self::wheel_identity(filename).is_some_and(|w| {
+                w.project == expected_name && Self::versions_match(&w.version, expected_version)
+            })
+        } else if Self::sdist_stem(filename).is_some() {
+            Self::is_sdist_of(filename, expected_name, expected_version)
+        } else {
+            return Err(AppError::Validation(
+                "Unsupported distribution: a PyPI upload must be a wheel (.whl) or a \
+                 source distribution (.tar.gz or .zip)"
+                    .to_string(),
+            ));
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(AppError::Validation(
+                "Filename mismatch: the file name must name the project and version it is \
+                 uploaded as"
+                    .to_string(),
+            ))
+        }
+    }
+
+    /// The name part of a distribution file name, as Warehouse accepts it.
+    fn valid_filename_name(name: &str, hyphens: bool) -> bool {
+        let bytes = name.as_bytes();
+        !bytes.is_empty()
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes.iter().all(|&b| {
+                b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || (hyphens && b == b'-')
+            })
+    }
+
+    fn sdist_stem(filename: &str) -> Option<&str> {
+        filename
+            .strip_suffix(".tar.gz")
+            .or_else(|| filename.strip_suffix(".zip"))
+    }
+
+    /// Whether `filename` is an sdist of `project` (PEP 503 normalised) at a
+    /// version PEP 440 equal to `version`. Older sdist names keep the project's own
+    /// hyphens, so every split is tried.
+    pub fn is_sdist_of(filename: &str, project: &str, version: &str) -> bool {
+        Self::sdist_stem(filename).is_some_and(|stem| {
+            stem.match_indices('-').any(|(i, _)| {
+                let name = &stem[..i];
+                Self::valid_filename_name(name, true)
+                    && Self::normalize_name(name) == project
+                    && Self::versions_match(&stem[i + 1..], version)
+            })
+        })
+    }
+
+    /// A wheel file name read as PEP 427 fields, with the project normalised, the
+    /// version canonical and the build and tags lowercased, so two spellings of
+    /// one wheel compare equal (#7406).
+    pub fn wheel_identity(filename: &str) -> Option<WheelIdentity> {
+        let stem = filename.strip_suffix(".whl")?;
+        let parts: Vec<&str> = stem.split('-').collect();
+        let (name, version, build, tags) = match parts.as_slice() {
+            [n, v, py, abi, plat] => (*n, *v, None, [*py, *abi, *plat]),
+            [n, v, b, py, abi, plat] => (*n, *v, Some(*b), [*py, *abi, *plat]),
+            _ => return None,
+        };
+        if !Self::valid_filename_name(name, false) {
+            return None;
+        }
+        let canonical = Self::canonical_version(version)?;
+        Some(WheelIdentity {
+            project: Self::normalize_name(name),
+            version: version.to_string(),
+            canonical_version: canonical,
+            build: build.map(str::to_ascii_lowercase),
+            tags: tags.map(str::to_ascii_lowercase).join("-"),
+        })
+    }
+
+    /// Whether two file names are the same file of one release under the rules
+    /// Warehouse keeps (#7406): the release's one sdist, or a wheel with the same
+    /// build and tags. `project` and `version` are the release of `filename`.
+    pub fn same_release_file(filename: &str, project: &str, version: &str, other: &str) -> bool {
+        if filename == other {
+            return true;
+        }
+        if filename.ends_with(".whl") {
+            match (Self::wheel_identity(filename), Self::wheel_identity(other)) {
+                (Some(a), Some(b)) => {
+                    a.project == b.project
+                        && a.canonical_version == b.canonical_version
+                        && a.build == b.build
+                        && a.tags == b.tags
                 }
-                // A decompression-budget breach is not "no metadata": the
-                // archive is a suspected bomb, and storing it would make every
-                // later walk (serve, scan, `parse_metadata`) pay the budget
-                // again (#3672). Refuse it; other parse failures stay lenient.
-                Err(AppError::Validation(msg)) if msg == SDIST_DECOMPRESSION_BUDGET_MSG => {
-                    Err(AppError::Validation(msg))
-                }
-                Err(_) => Ok(None),
+                _ => false,
             }
         } else {
-            Ok(None)
+            Self::sdist_stem(filename).is_some() && Self::is_sdist_of(other, project, version)
         }
+    }
+
+    /// `PKG-INFO` of a legacy `.zip` sdist: the one at `<dir>/PKG-INFO`.
+    pub fn extract_zip_sdist_metadata_reader<R: Read + Seek>(reader: R) -> Result<PkgInfo> {
+        let content = crate::util::bounded_archive::read_metadata_from_zip_limited(
+            reader,
+            |name| {
+                let mut parts = name.split('/');
+                matches!(
+                    (parts.next(), parts.next(), parts.next()),
+                    (Some(dir), Some("PKG-INFO"), None) if !dir.is_empty()
+                )
+            },
+            MAX_WHEEL_METADATA_LOOKUP_ENTRIES,
+            crate::util::bounded_archive::MAX_INGEST_METADATA_ENTRY_BYTES,
+        )?
+        .ok_or_else(|| {
+            AppError::Validation("PKG-INFO not found in source distribution".to_string())
+        })?;
+        Self::parse_pkg_info(&String::from_utf8_lossy(&content))
     }
 
     /// Parse PKG-INFO or METADATA content (RFC 822 format). The headers end at the
@@ -693,6 +803,16 @@ impl PypiHandler {
         html.push_str("</body>\n</html>\n");
         html
     }
+}
+
+/// A wheel file name's PEP 427 fields, see [`PypiHandler::wheel_identity`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WheelIdentity {
+    pub project: String,
+    pub version: String,
+    pub canonical_version: String,
+    pub build: Option<String>,
+    pub tags: String,
 }
 
 /// The pre-release position of a version, ordered `dev < pre < final`.
@@ -932,17 +1052,19 @@ impl FormatHandler for PypiHandler {
 
         // Validate package files
         if let Some(filename) = info.filename.as_ref().filter(|_| !content.is_empty()) {
-            // Wheels carry a name and a version to check; sdists carry a name.
-            if filename.ends_with(".whl") {
-                let pkg_info = Self::extract_wheel_metadata(content)?;
+            let pkg_info = if filename.ends_with(".whl") {
+                Some(Self::extract_wheel_metadata(content)?)
+            } else if filename.ends_with(".tar.gz") {
+                Some(Self::extract_sdist_metadata(content)?)
+            } else {
+                None
+            };
+            if let Some(pkg_info) = pkg_info {
                 Self::enforce_declared_identity(
                     info.name.as_deref(),
                     info.version.as_deref(),
                     &pkg_info,
                 )?;
-            } else if filename.ends_with(".tar.gz") {
-                let pkg_info = Self::extract_sdist_metadata(content)?;
-                Self::enforce_declared_identity(info.name.as_deref(), None, &pkg_info)?;
             }
         }
 
@@ -2069,15 +2191,65 @@ Project-URL: Documentation, https://docs.example.com
         .unwrap_err();
         assert_budget_refused("upload gate", err);
 
-        // Lenient path unchanged: a body that is not a tarball at all carries
-        // no metadata and is passed through.
-        PypiHandler::validate_upload_file(
+        // #7406: a body that is not a tarball at all is refused too, with its
+        // own message.
+        let err = PypiHandler::validate_upload_file(
             "pkg",
             "1.0",
             "pkg-1.0.tar.gz",
             std::io::Cursor::new(b"not a gzip stream".to_vec()),
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(err.to_string().contains("Unreadable distribution"), "{err}");
+    }
+
+    #[test]
+    fn release_file_identity_follows_warehouse_7406() {
+        let same = |a: &str, b: &str| PypiHandler::same_release_file(a, "proj", "6.0", b);
+        // One sdist per release, whatever its spelling.
+        for other in [
+            "proj-6.0.tar.gz",
+            "PROJ-6.0.tar.gz",
+            "proj-06.0.tar.gz",
+            "proj-6.0.0.tar.gz",
+            "proj-6.0.zip",
+        ] {
+            assert!(same("proj-6.0.tar.gz", other), "{other}");
+        }
+        assert!(!same("proj-6.0.tar.gz", "proj-6.1.tar.gz"));
+        assert!(!same("proj-6.0.tar.gz", "proj-6.0-py3-none-any.whl"));
+        // A wheel is its build and tags.
+        assert!(same(
+            "proj-6.0-py3-none-any.whl",
+            "Proj-06.0-PY3-none-ANY.whl"
+        ));
+        assert!(!same(
+            "proj-6.0-py3-none-any.whl",
+            "proj-6.0-1-py3-none-any.whl"
+        ));
+        assert!(!same(
+            "proj-6.0-py3-none-any.whl",
+            "proj-6.0-cp312-cp312-win_amd64.whl"
+        ));
+        // Legacy hyphenated sdist names still read as their project.
+        assert!(PypiHandler::is_sdist_of(
+            "foo-bar-1.0.tar.gz",
+            "foo-bar",
+            "1.0"
+        ));
+        assert!(PypiHandler::check_upload_filename("foo-bar", "1.0", "foo-bar-1.0.tar.gz").is_ok());
+        // The name part keeps to Warehouse's characters.
+        for bad in [
+            ".proj-6.0.tar.gz",
+            "proj!-6.0.tar.gz",
+            "proj--6.0.tar.gz",
+            "pr-oj-6.0-py3-none-any.whl",
+        ] {
+            assert!(
+                PypiHandler::check_upload_filename("proj", "6.0", bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// Control: the budget bounds extension records, it does not reject them.
