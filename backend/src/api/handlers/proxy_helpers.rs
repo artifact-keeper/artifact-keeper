@@ -37836,7 +37836,7 @@ mod verify_sha1_before_serve_6767 {
 
 /// #7320: [`MemberCommitDigestFn`] in the shared Virtual download walk.
 #[allow(clippy::disallowed_methods)]
-// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+// streaming-invariant: test module exempt: buffering response bodies in test assertions is not an artifact path (#1608)
 #[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod virtual_member_digest_7320 {

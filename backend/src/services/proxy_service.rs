@@ -4630,7 +4630,7 @@ impl CachePersister {
             }
             None => None,
         };
-        // #3982: a deferred digest (Maven's `.sha1` sidecar) is only needed at
+        // #3982: a deferred digest (a Maven `.sha1`, a Virtual member's) is only needed at
         // commit time, but it must RESOLVE concurrently with the body stream
         // rather than after it — drive the shared future now so the sidecar
         // fetch overlaps the upstream body. Reaching `tee_stream` at all means

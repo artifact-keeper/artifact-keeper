@@ -1772,6 +1772,9 @@ fn npm_member_digest(
                 .flatten()
                 .and_then(|body| {
                     let (content, _ct, _encoding) = body.into_parts();
+                    if content.len() > proxy_helpers::LARGE_METADATA_MAX_BYTES {
+                        return None;
+                    }
                     let packument = parse_npm_packument_dists(&content)?;
                     npm_integrity_for_filename_on_upstream(
                         &packument,
@@ -27607,7 +27610,7 @@ mod hosted_serve_verification_4989_tests {
 /// #7320: a Virtual's Remote member tarball is gated on the integrity that
 /// member's own packument publishes, as a direct pull of the member is.
 #[allow(clippy::disallowed_methods)]
-// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+// streaming-invariant: test module exempt: buffering response bodies in test assertions is not an artifact path (#1608)
 #[cfg(ak_test_shard = "handlers-3")]
 #[cfg(test)]
 mod virtual_member_digest_7320 {
