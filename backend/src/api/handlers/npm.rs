@@ -826,15 +826,16 @@ async fn get_package_metadata_cached(
     };
     let Some(cache) = state.npm_packument_cache.clone().filter(|_| cache_eligible) else {
         // Uncached path: the merge is narrowed to the members THIS caller may
-        // read (#3323).
-        let response = get_package_metadata(
+        // read (#3323). Boxed so the merge's future is not held inline next to
+        // the cached path's, which overflowed a debug test thread's stack.
+        let response = Box::pin(get_package_metadata(
             state,
             auth,
             repo_key,
             package_name,
             base_url,
             want_abbreviated,
-        )
+        ))
         .await?;
         return packument_response_with_cache_headers(response, headers).await;
     };
@@ -1008,7 +1009,7 @@ async fn compute_and_store_packument(
     // packument resolves no members and is caller-independent; a virtual one
     // is computed from exactly the authorized member list its key names
     // (#4240), never from a caller.
-    let (computed, gate_release) = packument_cache::with_gate_release(async {
+    let (computed, gate_release) = packument_cache::with_gate_release(Box::pin(async {
         match (&scope.members, scope.virtual_repo) {
             (Some((members, _)), Some(virtual_repo)) => {
                 virtual_packument_response(
@@ -1034,7 +1035,7 @@ async fn compute_and_store_packument(
                 .await
             }
         }
-    })
+    }))
     .await;
     let response = match computed {
         Ok(response) => response,
@@ -4389,9 +4390,16 @@ async fn get_package_metadata(
     // member carried that version. Each Remote member's contribution is
     // still filtered with that member's own age-gate params before merging.
     if repo.repo_type == RepositoryType::Virtual {
-        let merged =
-            collect_virtual_packument(state, auth, &repo, repo_key, package_name, base_url, true)
-                .await?;
+        let merged = Box::pin(collect_virtual_packument(
+            state,
+            auth,
+            &repo,
+            repo_key,
+            package_name,
+            base_url,
+            true,
+        ))
+        .await?;
         return Ok(respond_with_packument(merged, want_abbreviated));
     }
 
@@ -4969,7 +4977,7 @@ async fn merge_virtual_member_packuments(
     let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
     for batch in members.chunks(packument_member_fanout()) {
         let contributions = futures::future::join_all(batch.iter().map(|member| {
-            virtual_member_packument_contribution(
+            Box::pin(virtual_member_packument_contribution(
                 state,
                 member,
                 scope_policies.get(&member.id),
@@ -4977,7 +4985,7 @@ async fn merge_virtual_member_packuments(
                 base_url,
                 repo_key,
                 apply_age_gate,
-            )
+            ))
         }))
         .await;
         for contribution in contributions {
