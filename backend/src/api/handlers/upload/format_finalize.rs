@@ -1085,14 +1085,12 @@ pub(crate) async fn record(
                     )
                     .await;
             }
-            crate::api::handlers::maven::invalidate_maven_metadata_cache(
+            crate::api::handlers::maven::invalidate_maven_caches_after_delete(
+                &state.db,
                 context.repository_id,
-                &coords.group_id,
-                &coords.artifact_id,
+                &[(coords.group_id.clone(), coords.artifact_id.clone())],
             )
             .await;
-            crate::api::handlers::maven::invalidate_maven_prefixes_cache(context.repository_id)
-                .await;
             Ok(())
         }
         StagedNativeFinalize::Npm(npm) => {
