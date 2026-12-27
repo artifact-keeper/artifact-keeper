@@ -17,8 +17,8 @@ use super::wasm_bindings::{
     WitMetadataV2, WitRepoContext,
 };
 use super::wasm_runtime::{
-    CompiledPlugin, PluginContext, WasmError, WasmIndexFile, WasmMetadata, WasmResult, WasmRuntime,
-    WasmValidationError,
+    execute_with_timeout, CompiledPlugin, PluginContext, WasmError, WasmIndexFile, WasmMetadata,
+    WasmResult, WasmRuntime, WasmValidationError,
 };
 
 /// The most memory a wasm32 guest can address: 65536 pages of 64 KiB.
@@ -212,6 +212,8 @@ impl PluginRegistry {
                 );
             }
 
+            // A plugin serves one key: drop one it was registered under before.
+            by_format.retain(|key, active| active.id != id || *key == format_key);
             by_format.insert(format_key, plugin.clone());
             by_id.insert(id, plugin);
         }
@@ -234,7 +236,8 @@ impl PluginRegistry {
 
         let plugin = by_id.remove(&id);
         if let Some(plugin) = plugin {
-            by_format.remove(&plugin.format_key);
+            // Only this plugin's entries: a key is not proof of ownership.
+            by_format.retain(|_, active| active.id != id);
             info!("Unregistered plugin {} ({})", plugin.name, id);
             Ok(())
         } else {
@@ -348,7 +351,7 @@ impl PluginRegistry {
         &self,
         plugin: &ActivePlugin,
     ) -> WasmResult<(wasmtime::Store<PluginContext>, FormatPlugin)> {
-        let mut store = self.runtime.create_store(
+        let mut store = self.runtime.create_yielding_store(
             &plugin.compiled,
             &plugin.id.to_string(),
             &plugin.format_key,
@@ -390,12 +393,13 @@ impl PluginRegistry {
             plugin.name, path
         );
 
-        let (mut store, instance) = self.instantiate_v1(&plugin).await?;
-        let handler = instance.artifact_keeper_format_handler();
-        let result = handler
-            .call_parse_metadata(&mut store, path, data)
-            .await
-            .map_err(WasmError::from_call)?;
+        let result = execute_with_timeout(plugin.limits.timeout_secs, async {
+            let (mut store, instance) = self.instantiate_v1(&plugin).await?;
+            let handler = instance.artifact_keeper_format_handler();
+            let result = handler.call_parse_metadata(&mut store, path, data).await;
+            result.map_err(WasmError::from_call)
+        })
+        .await?;
 
         match result {
             Ok(metadata) => Ok(WasmMetadata::from(metadata)),
@@ -424,12 +428,13 @@ impl PluginRegistry {
             plugin.name, path
         );
 
-        let (mut store, instance) = self.instantiate_v1(&plugin).await?;
-        let handler = instance.artifact_keeper_format_handler();
-        let result = handler
-            .call_validate(&mut store, path, data)
-            .await
-            .map_err(WasmError::from_call)?;
+        let result = execute_with_timeout(plugin.limits.timeout_secs, async {
+            let (mut store, instance) = self.instantiate_v1(&plugin).await?;
+            let handler = instance.artifact_keeper_format_handler();
+            let result = handler.call_validate(&mut store, path, data).await;
+            result.map_err(WasmError::from_call)
+        })
+        .await?;
 
         match result {
             Ok(()) => Ok(Ok(())),
@@ -461,15 +466,18 @@ impl PluginRegistry {
             artifacts.len()
         );
 
-        let (mut store, instance) = self.instantiate_v1(&plugin).await?;
         let wit_artifacts: Vec<super::wasm_bindings::WitMetadata> =
             artifacts.iter().map(Into::into).collect();
 
-        let handler = instance.artifact_keeper_format_handler();
-        let result = handler
-            .call_generate_index(&mut store, &wit_artifacts)
-            .await
-            .map_err(WasmError::from_call)?;
+        let result = execute_with_timeout(plugin.limits.timeout_secs, async {
+            let (mut store, instance) = self.instantiate_v1(&plugin).await?;
+            let handler = instance.artifact_keeper_format_handler();
+            let result = handler
+                .call_generate_index(&mut store, &wit_artifacts)
+                .await;
+            result.map_err(WasmError::from_call)
+        })
+        .await?;
 
         match result {
             Ok(Some(files)) => Ok(Some(super::wasm_bindings::index_files_from_wit(files))),
@@ -513,7 +521,7 @@ impl PluginRegistry {
             plugin.name, request.method, request.path
         );
 
-        let mut store = self.runtime.create_store(
+        let mut store = self.runtime.create_yielding_store(
             compiled_v2,
             &plugin.id.to_string(),
             &plugin.format_key,
@@ -525,19 +533,22 @@ impl PluginRegistry {
         let wit_context: WitRepoContext = context.into();
         let wit_artifacts: Vec<WitMetadataV2> = artifacts.iter().map(Into::into).collect();
 
-        let instance = super::wasm_bindings::v2::FormatPluginV2::instantiate_async(
-            &mut store,
-            compiled_v2.component(),
-            compiled_v2.linker(),
-        )
-        .await
-        .map_err(|e| WasmError::InstantiationFailed(e.to_string()))?;
-
-        let req_handler = instance.artifact_keeper_format_request_handler();
-        let result = req_handler
-            .call_handle_request(&mut store, &wit_request, &wit_context, &wit_artifacts)
+        let result = execute_with_timeout(plugin.limits.timeout_secs, async {
+            let instance = super::wasm_bindings::v2::FormatPluginV2::instantiate_async(
+                &mut store,
+                compiled_v2.component(),
+                compiled_v2.linker(),
+            )
             .await
-            .map_err(WasmError::from_call)?;
+            .map_err(|e| WasmError::InstantiationFailed(e.to_string()))?;
+
+            let req_handler = instance.artifact_keeper_format_request_handler();
+            let result = req_handler
+                .call_handle_request(&mut store, &wit_request, &wit_context, &wit_artifacts)
+                .await;
+            result.map_err(WasmError::from_call)
+        })
+        .await?;
 
         match result {
             Ok(response) => Ok(WasmHttpResponse::from(response)),
@@ -1202,6 +1213,154 @@ mod tests {
         assert!(debug_str.contains("debug-test"));
         assert!(debug_str.contains("debug-fmt"));
         assert!(debug_str.contains("0.1.0"));
+    }
+
+    /// Registering a plugin again under another format key drops the old key,
+    /// and unregistering it leaves none. Control: another plugin keeps its key.
+    #[tokio::test]
+    async fn test_a_plugin_is_reachable_only_under_its_current_format_key() {
+        let registry = PluginRegistry::new().unwrap();
+        let (id, other) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, key) in [(other, "other-fmt"), (id, "old-fmt"), (id, "new-fmt")] {
+            registry
+                .register(
+                    id,
+                    format!("plugin-{id}"),
+                    key.to_string(),
+                    "1.0.0".to_string(),
+                    MINIMAL_COMPONENT,
+                    PluginCapabilities::default(),
+                    PluginResourceLimits::default(),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(!registry.has_format("old-fmt").await);
+        assert!(registry.has_format("new-fmt").await);
+
+        registry.unregister(id).await.unwrap();
+        assert_eq!(registry.list_formats().await, ["other-fmt"]);
+    }
+
+    /// A registry with `component` registered under `slow-fmt`, allowed one
+    /// second and the fuel that goes with it.
+    async fn registry_with_one_second_plugin(component: &str) -> PluginRegistry {
+        let registry = PluginRegistry::new().unwrap();
+        registry
+            .register(
+                Uuid::new_v4(),
+                "slow-test".to_string(),
+                "slow-fmt".to_string(),
+                "1.0.0".to_string(),
+                component.as_bytes(),
+                PluginCapabilities::default(),
+                PluginResourceLimits {
+                    memory_mb: 16,
+                    timeout_secs: 1,
+                    fuel: 100_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        registry
+    }
+
+    /// A plugin that waits in a host call uses no fuel, so only the deadline
+    /// ends it. Control: the same plugin with a short wait accepts.
+    #[tokio::test]
+    async fn test_a_waiting_plugin_is_stopped_at_its_timeout() {
+        use crate::services::wasm_runtime::test_component;
+        let short = registry_with_one_second_plugin(&test_component::waiting(1_000_000)).await;
+        let accepted = short.execute_validate("slow-fmt", "a.bin", b"x").await;
+        assert!(matches!(accepted, Ok(Ok(()))), "control: {accepted:?}");
+
+        let long = registry_with_one_second_plugin(&test_component::waiting(10_000_000_000)).await;
+        let stopped = long.execute_validate("slow-fmt", "a.bin", b"x").await;
+        assert!(matches!(stopped, Err(WasmError::Timeout(1))), "{stopped:?}");
+    }
+
+    /// A plugin that spends its time in short synchronous host calls uses
+    /// next to no fuel, and is stopped at its timeout as well. The call runs on
+    /// a thread of its own: where it does not yield, no timeout of this test's
+    /// runtime could end it either, and the test would hang instead of fail.
+    #[test]
+    fn test_a_plugin_looping_on_host_calls_is_stopped_at_its_timeout() {
+        use crate::services::wasm_runtime::test_component;
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let stopped = runtime.block_on(async {
+                // 6 GiB of random bytes in all: far more than the timeout allows.
+                let component = test_component::drawing_random(100_000, 64 * 1024);
+                let registry = registry_with_one_second_plugin(&component).await;
+                registry.execute_validate("slow-fmt", "a.bin", b"x").await
+            });
+            let _ = done.send(stopped);
+        });
+        let stopped = result
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the call must end soon after its timeout of one second");
+        assert!(matches!(stopped, Err(WasmError::Timeout(1))), "{stopped:?}");
+    }
+
+    /// One host call cannot be made to run long: more random bytes than the
+    /// limit are refused. Control: the limit itself is allowed.
+    #[tokio::test]
+    async fn test_a_plugin_cannot_draw_many_random_bytes_in_one_call() {
+        use crate::services::wasm_runtime::test_component;
+        for (bytes, allowed) in [(64 * 1024, true), (64 * 1024 + 1, false)] {
+            let component = test_component::drawing_random(1, bytes);
+            let registry = registry_with_one_second_plugin(&component).await;
+            let result = registry.execute_validate("slow-fmt", "a.bin", b"x").await;
+            assert_eq!(matches!(result, Ok(Ok(()))), allowed, "{bytes}: {result:?}");
+        }
+    }
+
+    /// A plugin that only computes lets other tasks of its thread run. This
+    /// test has a single thread, so the other task gets a turn before the call
+    /// ends only if the call yields. The guest never returns and has fuel for
+    /// far longer than one epoch tick; fuel or the timeout ends it.
+    #[tokio::test]
+    async fn test_a_computing_plugin_does_not_hold_its_thread() {
+        use crate::services::wasm_runtime::test_component;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let registry = PluginRegistry::new().unwrap();
+        registry
+            .register(
+                Uuid::new_v4(),
+                "slow-test".to_string(),
+                "slow-fmt".to_string(),
+                "1.0.0".to_string(),
+                test_component::spinning().as_bytes(),
+                PluginCapabilities::default(),
+                PluginResourceLimits {
+                    memory_mb: 16,
+                    timeout_secs: 1,
+                    fuel: 2_000_000_000,
+                },
+            )
+            .await
+            .unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        let other = tokio::spawn({
+            let ran = ran.clone();
+            async move { ran.store(true, Ordering::SeqCst) }
+        });
+        let result = registry.execute_validate("slow-fmt", "a.bin", b"x").await;
+        let ran_during_the_call = ran.load(Ordering::SeqCst);
+        other.await.unwrap();
+
+        assert!(
+            matches!(
+                result,
+                Err(WasmError::FuelExhausted | WasmError::Timeout(1))
+            ),
+            "control: {result:?}"
+        );
+        assert!(ran_during_the_call, "the call must yield while it computes");
     }
 
     #[tokio::test]

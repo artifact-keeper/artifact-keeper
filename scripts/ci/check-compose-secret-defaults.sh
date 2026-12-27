@@ -13,14 +13,22 @@
 # Invariants:
 #   docker-compose.yml, backend service:
 #     - JWT_SECRET has no non-empty default (`${JWT_SECRET:-}` or `${JWT_SECRET}`)
+#     - MIGRATION_ENCRYPTION_KEY is passed through with an empty default: the
+#       service lists its environment by name, so without the line a key in
+#       .env never reaches the backend
 #     - AK_WEBHOOK_SECRET_KEY has no value at all, so compose passes it through
 #       only when the operator defines it (an empty string is "set but
 #       invalid" and stops the backend, an unset key only warns)
+#   docker-compose.yml, dtrack-init service:
+#     - DEPENDENCY_TRACK_ADMIN_PASSWORD has no non-empty default. `:?` is no
+#       option: compose interpolates every service, so it would also stop the
+#       default stack, which does not run Dependency-Track
 #   .env.example:
 #     - JWT_SECRET is present and empty
 #     - AK_WEBHOOK_SECRET_KEY is not set to anything uncommented
 #   scripts/install.sh:
 #     - writes AK_WEBHOOK_SECRET_KEY into the generated .env (#4313)
+#     - writes MIGRATION_ENCRYPTION_KEY into the generated .env
 #
 # Usage: check-compose-secret-defaults.sh [compose-file] [env-example] [install.sh]
 
@@ -54,11 +62,28 @@ if jwt is not None and not re.fullmatch(r"\$\{JWT_SECRET(:?-)?\}", str(jwt)):
         "own error instead of a placeholder the backend rejects"
     )
 
+migration_key = env.get("MIGRATION_ENCRYPTION_KEY")
+if migration_key != "${MIGRATION_ENCRYPTION_KEY:-}":
+    errors.append(
+        f"{compose_path}: backend MIGRATION_ENCRYPTION_KEY is {migration_key!r}; "
+        "use ${MIGRATION_ENCRYPTION_KEY:-} so a key set in .env reaches the "
+        "backend and no key is shipped"
+    )
+
 if "AK_WEBHOOK_SECRET_KEY" in env and env["AK_WEBHOOK_SECRET_KEY"] is not None:
     errors.append(
         f"{compose_path}: backend AK_WEBHOOK_SECRET_KEY is "
         f"{env['AK_WEBHOOK_SECRET_KEY']!r}; declare it with no value so it is "
         "passed through only when set (a placeholder or empty string stops the backend)"
+    )
+
+dtrack_env = (compose.get("services", {}).get("dtrack-init", {}) or {}).get("environment", {}) or {}
+dtrack_password = dtrack_env.get("DEPENDENCY_TRACK_ADMIN_PASSWORD")
+if dtrack_password != "${DEPENDENCY_TRACK_ADMIN_PASSWORD:-}":
+    errors.append(
+        f"{compose_path}: dtrack-init DEPENDENCY_TRACK_ADMIN_PASSWORD is "
+        f"{dtrack_password!r}; use ${{DEPENDENCY_TRACK_ADMIN_PASSWORD:-}} so a "
+        "fresh install without one is refused by docker/init-dtrack.sh"
     )
 
 jwt_lines = []
@@ -88,6 +113,11 @@ with open(installer_path, encoding="utf-8") as f:
 if not re.search(r"^AK_WEBHOOK_SECRET_KEY=\$\{AK_WEBHOOK_SECRET_KEY\}$", installer, re.M):
     errors.append(
         f"{installer_path}: the generated .env does not set AK_WEBHOOK_SECRET_KEY (#4313)"
+    )
+
+if not re.search(r"^MIGRATION_ENCRYPTION_KEY=\$\{MIGRATION_ENCRYPTION_KEY\}$", installer, re.M):
+    errors.append(
+        f"{installer_path}: the generated .env does not set MIGRATION_ENCRYPTION_KEY"
     )
 
 if errors:

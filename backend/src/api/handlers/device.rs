@@ -965,6 +965,11 @@ async fn redeem(state: &SharedState, session: DeviceSession, ip: Option<IpAddr>)
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
     let tokens = match mint_device_tokens(&auth_service, &user, granted.clone()).await {
         Ok(tokens) => tokens,
+        // The approver's account changed since it was loaded above.
+        Err(AppError::Authentication(_)) => {
+            audit_token_rejected(state, &session, ip, "approver_credential_changed").await;
+            return invalid_grant();
+        }
         Err(error) => return oauth_server_error("mint device tokens", &error),
     };
 
@@ -1013,7 +1018,7 @@ pub(crate) async fn mint_device_tokens(
 ) -> Result<TokenPair> {
     let tokens = auth_service.generate_tokens_with_scope(user, Some(scopes), None)?;
     auth_service
-        .persist_refresh_jti_from_pair(&tokens, user.id)
+        .persist_session_refresh_jti(&tokens, user)
         .await?;
     Ok(tokens)
 }

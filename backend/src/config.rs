@@ -1284,6 +1284,15 @@ pub struct Config {
     /// unaffected — only the install/reload ingress paths are gated.
     pub plugins_require_signed: bool,
 
+    /// When true, a WASM plugin must also ship a release signature
+    /// (`plugin.release.sig`), which covers `plugin.toml` together with the
+    /// module; `plugin.wasm.sig`, which covers the module alone, is then not
+    /// accepted. Off by default so plugins signed before release signatures
+    /// existed keep installing and reloading. Has no effect when
+    /// `plugins_require_signed` is false. Env:
+    /// `PLUGINS_REQUIRE_SIGNED_MANIFEST`.
+    pub plugins_require_signed_manifest: bool,
+
     /// Base64-encoded Ed25519 public key (32 raw bytes) used to verify plugin
     /// signatures. `None` when unset. Never exposed in API responses or logs.
     pub plugins_trusted_pubkey: Option<String>,
@@ -2237,6 +2246,7 @@ redacted_debug!(Config {
     show plugins_enabled,
     show terraform_default_repo,
     show plugins_require_signed,
+    show plugins_require_signed_manifest,
     redact_option plugins_trusted_pubkey,
     show conda_attestation_require_verified,
     show conda_attestation_issuers,
@@ -2413,6 +2423,7 @@ impl Default for Config {
             plugins_enabled: true,
             terraform_default_repo: None,
             plugins_require_signed: true,
+            plugins_require_signed_manifest: false,
             plugins_trusted_pubkey: None,
             conda_attestation_require_verified: true,
             conda_attestation_issuers: Vec::new(),
@@ -2732,6 +2743,9 @@ impl Config {
             // insensitive) opts out; unset/empty/garbage keeps it required.
             plugins_require_signed: parse_opt_out_flag(
                 env::var("PLUGINS_REQUIRE_SIGNED").ok().as_deref(),
+            ),
+            plugins_require_signed_manifest: parse_opt_in_flag(
+                env::var("PLUGINS_REQUIRE_SIGNED_MANIFEST").ok().as_deref(),
             ),
             plugins_trusted_pubkey: env::var("PLUGINS_TRUSTED_PUBKEY")
                 .ok()
@@ -7888,6 +7902,35 @@ mod tests {
                  from .env (#6160). Offending block:\n{backend}"
             );
         }
+    }
+
+    /// GHSA-r287-7f6f-qxxf: `development` drops `Secure` from the session
+    /// cookies and widens credentialed CORS, so neither the shipped compose
+    /// file nor a copied `.env.example` may select it for the operator.
+    #[test]
+    fn compose_and_env_example_do_not_default_to_development() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("backend crate has a parent directory (repo root)");
+
+        let compose = read_compose(repo_root, "docker-compose.yml");
+        let backend = compose_service_block(&compose, "backend");
+        let has_line = |text: &str, wanted: &str| text.lines().any(|l| l.trim() == wanted);
+        assert!(
+            has_line(&backend, "ENVIRONMENT: ${ENVIRONMENT:-production}"),
+            "docker-compose.yml's backend must default ENVIRONMENT to production"
+        );
+        assert!(
+            has_line(&backend, "AK_ENFORCE_HTTPS: ${AK_ENFORCE_HTTPS:-false}"),
+            "docker-compose.yml's backend must forward AK_ENFORCE_HTTPS from .env"
+        );
+
+        let env_example =
+            std::fs::read_to_string(repo_root.join(".env.example")).expect("read .env.example");
+        assert!(
+            has_line(&env_example, "ENVIRONMENT=production"),
+            ".env.example must set ENVIRONMENT=production"
+        );
     }
 
     // -----------------------------------------------------------------------

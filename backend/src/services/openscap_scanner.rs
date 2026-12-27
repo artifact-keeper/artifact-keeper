@@ -32,7 +32,7 @@ use crate::models::security::{RawFinding, Severity};
 use crate::services::oci_rootfs::{NotUnpackable, OciRootfsExtractor};
 use crate::services::scanner_service::{
     cached_cli_version, fail_scan, is_oci_image_artifact, oci_target_is_scannable_image,
-    ScanOutput, ScanTarget, ScanWorkspace, Scanner, VersionCache,
+    target_is_oci_manifest, ScanOutput, ScanTarget, ScanWorkspace, Scanner, VersionCache,
 };
 
 /// The profile evaluated when `OPENSCAP_PROFILE` is unset: CIS Level 1 -
@@ -362,7 +362,7 @@ impl Scanner for OpenScapScanner {
     /// Helm chart, signature or SBOM stored as an OCI artifact is recorded
     /// not applicable instead of failing to unpack (#1971's gate).
     fn is_applicable_for_target(&self, target: &ScanTarget<'_>) -> bool {
-        Self::is_applicable(target.artifact) && oci_target_is_scannable_image(target)
+        target_is_oci_manifest(target) && oci_target_is_scannable_image(target)
     }
 
     /// Probe the wrapper sidecar's `/health` endpoint once and cache the

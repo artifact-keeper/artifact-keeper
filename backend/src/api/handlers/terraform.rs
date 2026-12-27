@@ -62,7 +62,7 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
-use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
+use crate::api::middleware::auth::{require_auth_basic_scope, ticket_minter, AuthExtension};
 use crate::api::validation::validate_outbound_url;
 use crate::api::SharedState;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
@@ -1217,21 +1217,23 @@ async fn fetch_upstream_module_archive(
 /// Identify an upstream archive whose location names no type by reading its
 /// bytes. The archive is read to the end, through the proxy cache, so the
 /// client's `/archive` request that follows is served from the cache rather
-/// than abandoning a half-written cache entry here. Any failure is `None`:
-/// the caller then hands the client the upstream location unchanged.
+/// than abandoning a half-written cache entry here. `None` is an archive this
+/// server read and may serve, but of no type it knows.
+///
+/// A failure is the caller's answer, never a reason to name the upstream
+/// location: a hold on the archive (Package Age Policy) is one of them, and a
+/// client sent to the upstream would fetch the held file there.
 async fn sniff_upstream_module_archive(
     remote: &RemoteModuleUpstream<'_>,
     coords: &ModuleCoords<'_>,
     fetch_url: &str,
-) -> Option<ModuleArchiveType> {
-    let result = fetch_upstream_module_archive(remote, coords, fetch_url)
-        .await
-        .ok()?;
+) -> Result<Option<ModuleArchiveType>, Response> {
+    let result = fetch_upstream_module_archive(remote, coords, fetch_url).await?;
     let (archive, mut body) = peek_module_archive(result.body).await;
     while let Some(chunk) = body.next().await {
-        chunk.ok()?;
+        chunk.map_err(|e| proxy_helpers::map_proxy_error(&remote.repo.key, fetch_url, e))?;
     }
-    archive
+    Ok(archive)
 }
 
 /// `GET .../download` on a remote repository: the `204` + `X-Terraform-Get`
@@ -1257,8 +1259,10 @@ fn module_location_response(location: String) -> Response {
 
 /// Where a remote's module version is to be fetched from: `advertise_key`'s
 /// own `/archive` with the archive hint when the upstream archive is one we
-/// serve, or the upstream's own location when it is not. `advertise_key` is
-/// the remote itself, or the virtual a client reached it through (#4598).
+/// serve, or the upstream's own location when it is not. An archive this
+/// server had to read and could not, or may not serve, is an error.
+/// `advertise_key` is the remote itself, or the virtual a client reached it
+/// through (#4598).
 async fn remote_module_location(
     remote: &RemoteModuleUpstream<'_>,
     coords: &ModuleCoords<'_>,
@@ -1274,7 +1278,7 @@ async fn remote_module_location(
         } => {
             let archive = match archive {
                 Some(archive) => Some(archive),
-                None => sniff_upstream_module_archive(remote, coords, &fetch_url).await,
+                None => sniff_upstream_module_archive(remote, coords, &fetch_url).await?,
             };
             match archive {
                 Some(archive) if archive != ModuleArchiveType::Tar => {
@@ -1413,6 +1417,10 @@ async fn virtual_module_download(
         match remote_module_location(&remote, coords, &repo.key).await {
             Ok(location) => return Ok(module_location_response(location)),
             Err(resp) if resp.status() == StatusCode::NOT_FOUND => {}
+            // A member that holds the archive has it and refuses it: final (#3220).
+            Err(resp) if proxy_helpers::is_member_policy_block_response(&resp) => {
+                return Err(resp);
+            }
             Err(resp)
                 if fallback.is_strict() && proxy_helpers::is_member_unavailable_response(&resp) =>
             {
@@ -1479,6 +1487,10 @@ async fn virtual_module_archive(
         match remote_module_archive(state, &remote, coords, ctx).await {
             Ok(response) => return Ok(response),
             Err(resp) if resp.status() == StatusCode::NOT_FOUND => {}
+            // A member that holds the archive has it and refuses it: final (#3220).
+            Err(resp) if proxy_helpers::is_member_policy_block_response(&resp) => {
+                return Err(resp);
+            }
             Err(resp)
                 if fallback.is_strict() && proxy_helpers::is_member_unavailable_response(&resp) =>
             {
@@ -1723,7 +1735,15 @@ async fn upload_module(
     crate::services::upload_service::validate_artifact_path(&artifact_path)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
+    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
+    super::purge_tombstone_for_republish(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Terraform,
+        repo.id,
+        &artifact_path,
+        &checksum,
+    )
+    .await?;
 
     // Store the file, from local scratch or by copying the object the
     // repository's backend already staged. `put_staged_body` runs the
@@ -2054,6 +2074,12 @@ async fn download_provider(
             return Err(not_found);
         }
     };
+
+    // The same gate as the archive this document points at: no document (and
+    // no download ticket) for a package the `binary` route refuses.
+    crate::services::quarantine_service::check_artifact_download(&state.db, artifact.id)
+        .await
+        .map_err(|e| e.into_response())?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
@@ -2460,8 +2486,6 @@ async fn upload_provider(
             .into_response());
     }
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
-
     // Stream the request body to the repository's backend when it supports
     // native streaming, else to local scratch, computing the content digests in
     // one pass — never buffering the provider archive in memory (#2517, #4990).
@@ -2472,6 +2496,16 @@ async fn upload_provider(
     )
     .await?;
     let checksum = digests.sha256.clone();
+
+    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
+    super::purge_tombstone_for_republish(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Terraform,
+        repo.id,
+        &artifact_path,
+        &checksum,
+    )
+    .await?;
     let size_bytes = staged.size_bytes();
 
     // Header wins; otherwise the registry manifest shipped inside the archive
@@ -3373,8 +3407,8 @@ async fn mint_mirror_archive_tickets(
 }
 
 /// Mint one single-use download ticket bound to exactly `resource_path` for
-/// the authenticated caller, or `None` for an anonymous caller or when minting
-/// fails (the URL then behaves exactly as it would without a ticket).
+/// the authenticated caller, or `None` for an anonymous caller, for one that
+/// authenticated with a download ticket, or when minting fails (the URL then behaves exactly as it would without a ticket).
 async fn mint_path_ticket(
     state: &SharedState,
     auth: Option<&AuthExtension>,
@@ -3382,12 +3416,16 @@ async fn mint_path_ticket(
     purpose: &str,
 ) -> Option<String> {
     let auth = auth?;
+    // A caller that is itself a download ticket gets no further tickets, and
+    // the ticket of any other ends with its credential (GHSA-232w-gqv5-g79g).
+    let minter = ticket_minter(auth).ok()?;
     // The ticket carries the caller's repository restriction
     // (GHSA-2mfv-xg68-gq4p).
     match crate::services::auth_config_service::AuthConfigService::create_download_ticket_with_ttl(
         &state.db,
         auth.user_id,
         &auth.allowed_repo_ids,
+        &minter,
         purpose,
         Some(resource_path),
         MIRROR_TICKET_TTL_SECS,
@@ -4133,6 +4171,61 @@ mod tests {
         );
         // A named type needs no sniffing fetch of the archive.
         assert_eq!(requests.len(), 1, "only the location document is fetched");
+    }
+
+    /// A `..` in a module coordinate cannot move the download request to
+    /// another path of the upstream: `400`, and nothing is asked. The router
+    /// decodes `%2e%2e` once, so it arrives as `..`. The stub answers every
+    /// path with a signed-looking location that names no archive type, which
+    /// is handed to the client unchanged, so without the check the location
+    /// is served.
+    #[tokio::test]
+    async fn a_dot_segment_does_not_move_a_module_download() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "terraform").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let location = format!("{}/blob/7f3a?X-Amz-Signature=abc123", server.uri());
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(204).insert_header("X-Terraform-Get", location.as_str()),
+            )
+            .mount(&server)
+            .await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+        let get = |rel: &str| {
+            tdh::send_with_headers(
+                tdh::router_anon(super::router(), state.clone()),
+                tdh::get(format!("/{}/v1/modules/{rel}", fx.repo_key)),
+            )
+        };
+
+        let mut refused = Vec::new();
+        for rel in [
+            "%2e%2e/%2e%2e/private/1.0.0/download",
+            "acme/%2E%2E/aws/1.0.0/download",
+            "acme/net/aws/%2e/download",
+            "%2e%2e/%2e%2e/private/1.0.0/archive",
+        ] {
+            refused.push((rel, get(rel).await));
+        }
+        let hits_refused = server.received_requests().await.unwrap_or_default().len();
+        let (status, _, headers) = get("acme/net..x/aws/1.0.0/download").await;
+        let hits_plain = server.received_requests().await.unwrap_or_default().len();
+        fx.teardown().await;
+
+        for (rel, (status, _, headers)) in refused {
+            assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{rel}");
+            assert!(headers.get("X-Terraform-Get").is_none(), "{rel}");
+        }
+        assert_eq!(hits_refused, 0, "nothing reached the upstream");
+        assert_eq!(status, axum::http::StatusCode::NO_CONTENT);
+        assert_eq!(headers["X-Terraform-Get"], location.as_str());
+        assert!(hits_plain > 0, "an ordinary module reaches the upstream");
     }
 
     /// #4590: a source AK does not proxy (a `git::` address) goes to the client
@@ -6224,6 +6317,46 @@ mod tests {
         status
     }
 
+    /// GHSA-2f3m-rx6c-qp6f: a trashed module or provider version is not
+    /// uploaded again with other bytes, and the refused upload leaves the
+    /// trashed object untouched. The provider check runs after staging, so
+    /// it sees the digest of the bytes it would store.
+    #[tokio::test]
+    async fn upload_of_trashed_module_or_provider_with_different_bytes_is_refused() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        for (what, path, original, swapped) in [
+            (
+                "module",
+                "modules/acme/trashed/aws/1.0.0",
+                b"PK\x03\x04original-module-bytes".as_slice(),
+                b"PK\x03\x04swapped-module-bytes!".as_slice(),
+            ),
+            (
+                "provider",
+                "providers/acme/trashed/1.0.0/linux/arm64",
+                b"PK\x03\x04original-provider-bytes".as_slice(),
+                b"PK\x03\x04swapped-provider-bytes!".as_slice(),
+            ),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("local", "terraform").await else {
+                return;
+            };
+            let uri = format!("{}/{}/v1/{path}", MOUNT_PREFIX, fx.repo_key);
+            let outcome = tdh::republish_over_trashed_release(
+                &fx,
+                mounted_router,
+                &|body| tdh::put(uri.clone(), Bytes::copy_from_slice(body)),
+                original,
+                swapped,
+            )
+            .await;
+            fx.teardown().await;
+            eprintln!("{what}: {outcome:?}");
+            outcome.assert_refused_untouched();
+        }
+    }
+
     /// #4725: a hosted module upload must queue a push sync task for a
     /// subscribed push peer, and an upload arriving as peer replication must
     /// not be fanned back out. Fails on `main` (nothing queued).
@@ -7129,6 +7262,53 @@ mod tests {
         assert_eq!(after_body.as_ref(), zip, "negative control: bytes restored");
     }
 
+    /// The package document (`download/{os}/{arch}`) names the archive, its
+    /// SHA-256 and a download URL, so it is refused whenever the archive is.
+    #[tokio::test]
+    async fn test_held_provider_document_is_refused() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "terraform").await else {
+            return;
+        };
+        let zip: &[u8] = b"PK\x03\x04 provider archive to hold";
+        let published = publish_provider_version(&fx, "1.0.0", zip).await;
+        let get = |route: &str| {
+            tdh::send(
+                fx.router_anon(mounted_router()),
+                tdh::get(format!(
+                    "{MOUNT_PREFIX}/{}/v1/providers/dtf/marker/1.0.0/{route}/linux/arm64",
+                    fx.repo_key
+                )),
+            )
+        };
+        let before = get("download").await;
+        let mut held = Vec::new();
+        for (status, want) in [
+            ("quarantined", StatusCode::CONFLICT),
+            ("rejected", StatusCode::FORBIDDEN),
+        ] {
+            sqlx::query("UPDATE artifacts SET quarantine_status = $2 WHERE repository_id = $1")
+                .bind(fx.repo_id)
+                .bind(status)
+                .execute(&fx.pool)
+                .await
+                .expect("hold the provider");
+            held.push((get("binary").await.0, get("download").await, want));
+        }
+        fx.teardown().await;
+
+        assert_eq!(published, StatusCode::CREATED);
+        assert_eq!(before.0, StatusCode::OK, "control: served before the hold");
+        for (binary, (document, body), want) in held {
+            let body = String::from_utf8_lossy(&body).into_owned();
+            assert_eq!(binary, want, "control: the archive is refused");
+            assert_eq!(document, want, "{body}");
+            assert!(!body.contains("shasum"), "{body}");
+        }
+    }
+
     /// A package under a quarantine hold must not appear in the metadata
     /// surface — the registry `versions` list, the mirror `index.json`, or the
     /// mirror `<version>.json` (which would publish its `zh:` SHA-256) — while
@@ -7751,6 +7931,140 @@ mod virtual_module_download_4598 {
 
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert_eq!(headers["x-terraform-get"], git);
+    }
+
+    /// `/download` of `acme/{module}/aws/1.0.0`: the status and the location.
+    async fn location_of(
+        state: &SharedState,
+        repo_key: &str,
+        module: &str,
+    ) -> (StatusCode, Option<String>) {
+        let (status, _, headers) = tdh::send_with_headers(
+            tdh::router_anon(mounted_router(), state.clone()),
+            tdh::get(format!(
+                "{MOUNT_PREFIX}/{repo_key}/v1/modules/acme/{module}/aws/1.0.0/download"
+            )),
+        )
+        .await;
+        let location = headers
+            .get("x-terraform-get")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        (status, location)
+    }
+
+    /// An archive this server has to read before it can advertise it is held by
+    /// the Package Age Policy, missing, or failing upstream: `/download` answers
+    /// with that, and never with the upstream's own location. The same module
+    /// with no policy is the control, through the Remote and through a Virtual.
+    #[tokio::test]
+    async fn an_archive_that_cannot_be_served_is_not_advertised_upstream() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        for (module, file) in [
+            (
+                "clean",
+                ResponseTemplate::new(200).set_body_bytes(zip_module()),
+            ),
+            (
+                "held",
+                ResponseTemplate::new(200).set_body_bytes(zip_module()),
+            ),
+            ("gone", ResponseTemplate::new(404)),
+            ("failing", ResponseTemplate::new(500)),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/v1/modules/acme/{module}/aws/1.0.0/download"
+                )))
+                .respond_with(
+                    ResponseTemplate::new(204)
+                        .insert_header("X-Terraform-Get", format!("/files/{module}").as_str()),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/files/{module}")))
+                .respond_with(file)
+                .mount(&server)
+                .await;
+        }
+        let (remote_id, remote_key, virtual_id, virtual_key) =
+            tdh::create_remote_and_virtual(&pool, "terraform", &server.uri()).await;
+        tdh::publish_repo(&pool, remote_id).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        let cache = tempfile::tempdir().unwrap();
+        let storage = cache.path().to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), storage);
+        let state = tdh::build_state_with_proxy(pool.clone(), storage, proxy);
+
+        let mut answers = Vec::new();
+        for key in [&remote_key, &virtual_key] {
+            for module in ["clean", "gone"] {
+                answers.push((key, module, location_of(&state, key, module).await));
+            }
+        }
+        tdh::enable_proxy_quarantine(&pool, remote_id, 60).await;
+        for key in [&remote_key, &virtual_key] {
+            answers.push((key, "held", location_of(&state, key, "held").await));
+        }
+        // A member ranked below, with no policy, does not serve what the first holds.
+        let (second_id, _, second_dir) =
+            tdh::attach_remote_member(&pool, virtual_id, "terraform", &server.uri(), 100).await;
+        answers.push((
+            &virtual_key,
+            "held",
+            location_of(&state, &virtual_key, "held").await,
+        ));
+        let (held_archive, _, _) = tdh::send_with_headers(
+            tdh::router_anon(mounted_router(), state.clone()),
+            tdh::get(format!(
+                "{MOUNT_PREFIX}/{virtual_key}/v1/modules/acme/held/aws/1.0.0/archive?archive=zip"
+            )),
+        )
+        .await;
+        tdh::cleanup_member_repo(&pool, second_id, &second_dir).await;
+        // Last: an upstream that fails can open the Remote's breaker.
+        for key in [&remote_key, &virtual_key] {
+            answers.push((key, "failing", location_of(&state, key, "failing").await));
+        }
+
+        for sql in [
+            "DELETE FROM repository_config WHERE repository_id = $1",
+            "DELETE FROM proxy_cache_artifacts WHERE repository_id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(remote_id).execute(&pool).await;
+        }
+        crate::services::quarantine_service::invalidate_config_cache(remote_id);
+        tdh::cleanup_member_repo(&pool, remote_id, cache.path()).await;
+        tdh::cleanup_member_repo(&pool, virtual_id, cache.path()).await;
+
+        assert_eq!(held_archive, StatusCode::CONFLICT);
+        for (key, module, (status, location)) in answers {
+            let case = format!("{key} {module}: {status} {location:?}");
+            match module {
+                "clean" => {
+                    assert_eq!(status, StatusCode::NO_CONTENT, "{case}");
+                    assert_eq!(
+                        location.as_deref(),
+                        Some(
+                            format!(
+                                "/terraform/{key}/v1/modules/acme/clean/aws/1.0.0/archive?archive=zip"
+                            )
+                            .as_str()
+                        ),
+                        "{case}"
+                    );
+                    continue;
+                }
+                "held" => assert_eq!(status, StatusCode::CONFLICT, "{case}"),
+                "gone" => assert_eq!(status, StatusCode::NOT_FOUND, "{case}"),
+                _ => assert!(status.is_server_error(), "{case}"),
+            }
+            assert_eq!(location, None, "{case}");
+        }
     }
 }
 
@@ -8420,6 +8734,61 @@ mod origin_registry_tests {
             );
             assert_eq!(anon[*field], *path, "anonymous {field} carries no ticket");
         }
+    }
+
+    /// GHSA-232w-gqv5-g79g: a caller that authenticated with a download ticket
+    /// reads the package document, but gets no tickets of its own: they would
+    /// live longer than the one it spent, and no credential would end them. An
+    /// API token still gets them.
+    #[tokio::test]
+    async fn a_download_ticket_does_not_mint_archive_tickets() {
+        use crate::api::middleware::request_span::{record_api_token, with_request_span};
+        let Some(fx) = tdh::Fixture::setup("local", "terraform").await else {
+            return;
+        };
+        assert!(upload(&fx, "2.1.0", "linux/amd64", b"PK chain", None)
+            .await
+            .is_success());
+        let doc_path = format!(
+            "{}/{}/v1/providers/ns/ty/2.1.0/download/linux/amd64",
+            MOUNT_PREFIX, fx.repo_key
+        );
+        // The principal `try_resolve_ticket_auth` builds; an API token of the
+        // same scope differs only in the token id recorded for the request.
+        let principal = AuthExtension {
+            is_api_token: true,
+            scopes: Some(vec!["read:artifacts".to_string()]),
+            ..tdh::make_auth(fx.user_id, &fx.username)
+        };
+        let mut urls = Vec::new();
+        for token in [None, Some(uuid::Uuid::new_v4())] {
+            let app = tdh::router_with_auth(mounted(), fx.state.clone(), principal.clone());
+            let request = tdh::get(doc_path.clone());
+            let (status, body) = with_request_span(tracing::Span::none(), async move {
+                if let Some(id) = token {
+                    record_api_token(id);
+                }
+                tdh::send(app, request).await
+            })
+            .await;
+            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            urls.push((
+                status,
+                doc["download_url"].as_str().unwrap_or("").to_string(),
+            ));
+        }
+        fx.teardown().await;
+
+        let [by_ticket, by_token] = &urls[..] else {
+            panic!("two requests");
+        };
+        assert_eq!(by_ticket.0, StatusCode::OK);
+        assert!(
+            by_ticket.1.ends_with("/binary/linux/amd64"),
+            "{by_ticket:?}"
+        );
+        assert_eq!(by_token.0, StatusCode::OK);
+        assert!(by_token.1.contains("?ticket="), "{by_token:?}");
     }
 
     /// A `SHA256SUMS.sig` is reused per (key, checksum list) instead of

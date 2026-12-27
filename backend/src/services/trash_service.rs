@@ -537,6 +537,14 @@ impl TrashService {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        // An admin's purge frees the path, a release storage GC recorded
+        // there before included (GHSA-2f3m-rx6c-qp6f).
+        crate::services::release_ledger::free(
+            &mut *tx,
+            candidate.row.repository_id,
+            &candidate.row.path,
+        )
+        .await?;
         if let Err(e) = crate::services::package_service::prune_catalog_for_purged_artifact(
             &mut tx,
             candidate.row.repository_id,

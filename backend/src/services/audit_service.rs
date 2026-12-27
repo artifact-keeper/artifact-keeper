@@ -1928,7 +1928,7 @@ async fn write_proxy_scan_blocked(
         "path": event.path,
         "checksum_sha256": event.checksum_sha256,
         "verdict": ctx.verdict.as_deref().unwrap_or("vulnerable"),
-        "max_severity": ctx.max_severity,
+        "max_severity": crate::services::proxy_scan_service::shown_severity(ctx.max_severity),
         "findings_count": ctx.findings_count,
         "scanned_at": ctx.scanned_at,
         "principal": principal.username,

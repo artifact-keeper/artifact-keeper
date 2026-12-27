@@ -491,6 +491,14 @@ async fn serve_download(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
+    let stream = crate::api::handlers::proxy_helpers::verify_opened_row(
+        &state.db,
+        &repo,
+        artifact.id,
+        false,
+        stream,
+    )
+    .await?;
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
     Ok(response.body(Body::from_stream(stream)).unwrap())
 }
