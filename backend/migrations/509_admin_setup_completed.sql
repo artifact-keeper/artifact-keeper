@@ -1,4 +1,4 @@
--- 492_admin_setup_completed.sql
+-- 509_admin_setup_completed.sql
 -- First-boot admin setup completion marker (#7430).
 --
 -- `users.must_change_password` is also set long after setup by admin password

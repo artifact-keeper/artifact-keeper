@@ -10,7 +10,7 @@ use crate::error::{AppError, Result};
 /// Whether first-boot admin setup has already completed.
 ///
 /// The singleton marker is written once when setup finishes (or backfilled by
-/// migration 492 on existing installations). A built-in admin whose password
+/// migration 509 on existing installations). A built-in admin whose password
 /// was changed after account creation also proves setup completed, which keeps
 /// a restored backup without the marker from re-arming the gate (#7430).
 pub async fn is_setup_completed(db: impl sqlx::PgExecutor<'_>) -> Result<bool> {
