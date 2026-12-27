@@ -47,7 +47,9 @@ use crate::error::{AppError, Result};
 use crate::formats::maven::MavenHandler;
 use crate::models::repository::{Repository, RepositoryFormat};
 use crate::services::cluster_lock::{lease_object_id, ClusterLock, PgAdvisoryLock};
-use crate::storage::{ListedKey, StorageBackend, StorageKeyScheme, StorageRegistry};
+use crate::storage::{
+    ListedKey, StorageBackend, StorageKeyScheme, StorageLocation, StorageRegistry,
+};
 
 /// Advisory-lock class for the per-repository reindex.
 pub const STORAGE_REINDEX_LOCK_CLASS: i32 = 0x1570;
@@ -197,9 +199,8 @@ impl StorageReindexService {
                             .into(),
                     )
                 })?;
-        let storage = self
-            .storage_registry
-            .backend_for(&repo.storage_location())?;
+        let location = repo.storage_location();
+        let storage = self.storage_registry.backend_for(&location)?;
         let keys = storage.list_keys(&prefix).await?.ok_or_else(|| {
             AppError::UnprocessableEntity(format!(
                 "storage backend '{}' cannot enumerate objects",
@@ -220,6 +221,7 @@ impl StorageReindexService {
             .reindex_keys(
                 repo.id,
                 storage.as_ref(),
+                &location,
                 &prefix,
                 keys,
                 dry_run,
@@ -237,6 +239,7 @@ impl StorageReindexService {
         &self,
         repo_id: Uuid,
         storage: &dyn StorageBackend,
+        location: &StorageLocation,
         prefix: &str,
         keys: Vec<ListedKey>,
         dry_run: bool,
@@ -300,7 +303,10 @@ impl StorageReindexService {
                 push_sample(&mut result.registered_paths, &path);
                 continue;
             }
-            match self.register(repo_id, storage, &key, &path, actor).await {
+            match self
+                .register(repo_id, storage, location, &key, &path, actor)
+                .await
+            {
                 Ok(true) => {
                     result.registered += 1;
                     push_sample(&mut result.registered_paths, &path);
@@ -318,10 +324,12 @@ impl StorageReindexService {
 
     /// Hash the object and insert its row. `Ok(false)` when a row appeared
     /// meanwhile (concurrent upload won) or the object vanished.
+    #[allow(clippy::too_many_arguments)]
     async fn register(
         &self,
         repo_id: Uuid,
         storage: &dyn StorageBackend,
+        location: &StorageLocation,
         key: &str,
         path: &str,
         actor: Option<Uuid>,
@@ -346,17 +354,8 @@ impl StorageReindexService {
         // #6969 RX2: GC may delete the object after we read it but before the
         // row commits. Hold the upload commit guard across the insert so GC's
         // re-check sees the new row and keeps the object.
-        let repo = sqlx::query_as::<_, crate::models::repository::Repository>(
-            "SELECT * FROM repositories WHERE id = $1",
-        )
-        .bind(repo_id)
-        .fetch_optional(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        .ok_or_else(|| AppError::NotFound(format!("Repository {repo_id} not found")))?;
-        let location = repo.storage_location();
         let mut tx = match crate::services::artifact_service::begin_guarded_cas_commit(
-            &self.db, storage, &location, key,
+            &self.db, storage, location, key,
         )
         .await?
         {
@@ -680,6 +679,10 @@ mod db_tests {
             .reindex_keys(
                 fx.repo_id,
                 storage.as_ref(),
+                &StorageLocation {
+                    backend: "filesystem".into(),
+                    path: fx.storage_dir.to_string_lossy().into_owned(),
+                },
                 "maven/",
                 vec![ListedKey {
                     key: key.clone(),
