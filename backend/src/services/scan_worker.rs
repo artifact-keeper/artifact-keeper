@@ -606,7 +606,7 @@ async fn scan_proxy_file(state: &SharedState, job: &ScanJob) -> Result<(), JobFa
     )
     .await
     .map(|_| ())
-    .map_err(classify_inconclusive)
+    .or_else(classify_inconclusive)
 }
 
 /// Run a hosted-artifact scan against placeholders the API already committed.
@@ -789,12 +789,15 @@ async fn rescan_tick(state: &SharedState) {
 }
 
 /// `NoScanner` is instance-level and the next two per-attempt, so those retry.
-/// `RequestPinned` names a coordinate a job cannot carry, retrying can't help
+/// `RequestPinned` names a coordinate a job cannot carry, retrying can't help.
+/// `Superseded` is a finished job: a verdict is stored, and a retry would
+/// replace it.
 fn classify_inconclusive(
     reason: crate::api::handlers::proxy_helpers::ProxyScanInconclusive,
-) -> JobFailure {
+) -> Result<(), JobFailure> {
     use crate::api::handlers::proxy_helpers::ProxyScanInconclusive;
-    match reason {
+    Err(match reason {
+        ProxyScanInconclusive::Superseded => return Ok(()),
         ProxyScanInconclusive::NoScanner => {
             JobFailure::Retryable("no scanner configured on this instance".to_string())
         }
@@ -807,7 +810,7 @@ fn classify_inconclusive(
         ProxyScanInconclusive::RequestPinned => JobFailure::Terminal(
             "verdict is pinned to the requested coordinate, a pull re-grades it".to_string(),
         ),
-    }
+    })
 }
 
 const QUEUE_KINDS: [ScanJobKind; 5] = ScanJobKind::ALL;
@@ -1500,12 +1503,13 @@ mod tests {
         ] {
             assert!(matches!(
                 classify_inconclusive(reason),
-                JobFailure::Retryable(_)
+                Err(JobFailure::Retryable(_))
             ));
         }
         assert!(matches!(
             classify_inconclusive(ProxyScanInconclusive::RequestPinned),
-            JobFailure::Terminal(_)
+            Err(JobFailure::Terminal(_))
         ));
+        assert!(classify_inconclusive(ProxyScanInconclusive::Superseded).is_ok());
     }
 }

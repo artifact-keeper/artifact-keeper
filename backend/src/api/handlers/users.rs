@@ -563,13 +563,6 @@ pub async fn update_user(
     if matches!(payload.is_active, Some(false)) {
         invalidate_user_token_cache_entries(id);
         invalidate_user_tokens(id);
-
-        // DB-backed refresh-token family revocation (#1174 / PR #1190 review):
-        // a deactivated user must lose every refresh token on every replica.
-        let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
-        if let Err(e) = auth_service.revoke_all_refresh_token_families(id).await {
-            tracing::warn!(user_id = %id, error = %e, "Failed to revoke refresh-token families on deactivation");
-        }
     }
 
     // #1821: an admin demotion/promotion is a privilege change. `is_admin` is
@@ -623,6 +616,16 @@ pub async fn update_user(
     // Marking again now that the change is committed does.
     if privilege_changed || matches!(payload.is_active, Some(false)) {
         invalidate_user_token_cache_entries(id);
+    }
+    if matches!(payload.is_active, Some(false)) {
+        // DB-backed refresh-token family revocation (#1174 / PR #1190 review):
+        // a deactivated user must lose every refresh token on every replica.
+        // After the UPDATE: a sign-in that still read the account as active is
+        // either swept here or refused (`persist_session_refresh_jti`).
+        let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+        if let Err(e) = auth_service.revoke_all_refresh_token_families(id).await {
+            tracing::warn!(user_id = %id, error = %e, "Failed to revoke refresh-token families on deactivation");
+        }
     }
 
     // #3723: the setup gate is latched off at runtime once the ACTIVE built-in
@@ -1341,7 +1344,7 @@ async fn create_api_token_inner(
     ),
     responses(
         (status = 200, description = "API token revoked successfully"),
-        (status = 403, description = "Cannot revoke other users' tokens"),
+        (status = 403, description = "Cannot revoke other users' tokens, or the presenting token may revoke only itself"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1365,6 +1368,7 @@ async fn revoke_api_token_inner(
     user_id: Uuid,
     token_id: Uuid,
 ) -> Result<()> {
+    auth.require_token_revocation(token_id)?;
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
     // The root's API_TOKEN_REVOKED row is written by the call that revokes
     // it, before the cascade, so a cascade error and the retry it invites
@@ -1988,6 +1992,7 @@ pub async fn create_current_user_api_token(
     ),
     responses(
         (status = 200, description = "API token revoked successfully"),
+        (status = 403, description = "The presenting token may revoke only itself"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -4903,7 +4908,7 @@ mod token_list_restriction_tests_6943 {
                 .await
                 .expect("fetch user");
         let session = auth_service
-            .generate_tokens(&user)
+            .generate_session_tokens(&user)
             .expect("mint session")
             .access_token;
 
