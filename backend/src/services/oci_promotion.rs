@@ -198,6 +198,9 @@ pub(crate) async fn prepare(
         .map(crate::services::oci_manifests::AliasRow::gate_row)
         .collect();
     crate::services::quarantine_service::enforce_hold_gate_rows(db, &gate).await?;
+    // GHSA-xw69-gwpx-fgm4: a platform manifest of a held index is held too.
+    crate::services::oci_manifests::enforce_parent_hold_gate(db, source_repo_id, &root_digest)
+        .await?;
 
     for m in &manifests {
         copy_object_if_missing(

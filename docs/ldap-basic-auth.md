@@ -100,12 +100,16 @@ password; the directory is not consulted.
   not counted as a failed password.
 - **No plaintext credential cache.** Success and failure entries are hashed
   with a per-process random HMAC key over a domain-separated,
-  length-prefixed `username || password` input. Only the tags and user IDs are
-  kept; the password is never stored. The caches are bounded.
+  length-prefixed `username || password` input. Only the tags, user IDs
+  and the provider's ID and edit time are kept; the password is never stored. The caches are bounded.
 - **Five-minute success window.** A successful credential is reused for five
   minutes so a CI job doing many downloads does not bind on every request. A
   changed AD password works immediately (the new password is a new cache key);
   the old password stops working within five minutes.
+- **Provider changes win immediately.** Every cache hit also checks that the
+  provider that accepted the credential is still enabled and unedited. A
+  credential of a disabled or deleted provider is refused; after an edit the
+  next request binds against the directory again.
 - **Deactivation wins immediately.** Every cache hit re-reads
   `users.is_active` from the database. Admin deactivation and the periodic
   LDAP reconcile clear both the success and failure entries for the user. Web

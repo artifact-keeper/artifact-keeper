@@ -12,7 +12,7 @@
     )
 )]
 
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
@@ -880,11 +880,22 @@ impl PolicyService {
         Self { db }
     }
 
+    /// One pool connection for an evaluation's reads.
+    async fn acquire(&self) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+        self.db
+            .acquire()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))
+    }
+
     /// The policies that apply to one repository: its own, plus every global
     /// (`repository_id IS NULL`) policy. Shared by the download gate and by
     /// [`PolicyService::evaluate_predicates`], so the two cannot drift about
     /// which policies are in scope.
-    async fn load_applicable_policies(&self, repository_id: Uuid) -> Result<Vec<ScanPolicy>> {
+    async fn load_applicable_policies(
+        conn: &mut PgConnection,
+        repository_id: Uuid,
+    ) -> Result<Vec<ScanPolicy>> {
         sqlx::query_as(
             r#"
             SELECT id, name, repository_id, max_severity, block_unscanned,
@@ -897,7 +908,7 @@ impl PolicyService {
             "#,
         )
         .bind(repository_id)
-        .fetch_all(&self.db)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))
     }
@@ -960,7 +971,8 @@ impl PolicyService {
         repository_key: &str,
         upstream_url: Option<&str>,
     ) -> Result<Vec<String>> {
-        let policies = self.load_applicable_policies(repository_id).await?;
+        let mut conn = self.acquire().await?;
+        let policies = Self::load_applicable_policies(&mut conn, repository_id).await?;
         Ok(proxy_origin_violations(
             &policies,
             repository_key,
@@ -975,30 +987,30 @@ impl PolicyService {
         artifact_id: Uuid,
         repository_id: Uuid,
     ) -> Result<PredicateOutcome> {
-        let policies = self.load_applicable_policies(repository_id).await?;
+        let mut conn = self.acquire().await?;
+        let policies = Self::load_applicable_policies(&mut conn, repository_id).await?;
         if policies.is_empty() {
             return Ok(PredicateOutcome::default());
         }
         let applicable: Vec<&ScanPolicy> = policies.iter().collect();
-        self.predicate_outcome(artifact_id, &applicable).await
+        Self::predicate_outcome(&mut conn, artifact_id, &applicable).await
     }
 
     /// Load the predicate fact sets (lazily, only for the fact families some
     /// applicable policy actually configures) and evaluate every policy's
     /// predicate blocks against them.
     async fn predicate_violations(
-        &self,
+        conn: &mut PgConnection,
         artifact_id: Uuid,
         policies: &[&ScanPolicy],
     ) -> Result<Vec<String>> {
-        Ok(self
-            .predicate_outcome(artifact_id, policies)
+        Ok(Self::predicate_outcome(conn, artifact_id, policies)
             .await?
             .violations)
     }
 
     async fn predicate_outcome(
-        &self,
+        conn: &mut PgConnection,
         artifact_id: Uuid,
         policies: &[&ScanPolicy],
     ) -> Result<PredicateOutcome> {
@@ -1009,7 +1021,7 @@ impl PolicyService {
             .iter()
             .any(|p| !parse_policy_predicates(&p.predicates).conda.is_inert())
         {
-            Some(self.load_conda_facts(artifact_id).await?)
+            Some(Self::load_conda_facts(&mut *conn, artifact_id).await?)
         } else {
             None
         };
@@ -1021,7 +1033,7 @@ impl PolicyService {
             .iter()
             .any(|p| !parse_policy_predicates(&p.predicates).origin.is_inert())
         {
-            Some(self.load_origin_facts(artifact_id).await?)
+            Some(Self::load_origin_facts(&mut *conn, artifact_id).await?)
         } else {
             None
         };
@@ -1064,8 +1076,42 @@ impl PolicyService {
         artifact_id: Uuid,
         repository_id: Uuid,
     ) -> Result<PolicyResult> {
+        self.evaluate_artifact_for_bytes(artifact_id, repository_id, None)
+            .await
+    }
+
+    /// [`Self::evaluate_artifact`] on the scans of the bytes `checksum`
+    /// (sha256 hex as the scan recorded it) under the artifact row, or of the
+    /// bytes the row holds now when `None` (GHSA-g5cx-gp8x-3whr). A scan that
+    /// decides a verdict passes the bytes it read: the row may hold other
+    /// bytes by then (an OCI tag moved to another image, a path overwritten),
+    /// and the verdict is about the scanned ones.
+    pub async fn evaluate_artifact_for_bytes(
+        &self,
+        artifact_id: Uuid,
+        repository_id: Uuid,
+        checksum: Option<&str>,
+    ) -> Result<PolicyResult> {
+        let mut conn = self.acquire().await?;
+        Self::evaluate_artifact_on(&mut conn, artifact_id, repository_id, checksum).await
+    }
+
+    /// [`Self::evaluate_artifact_for_bytes`] on a connection the caller holds
+    /// (GHSA-mqh5-628r-f48r): a scan grading evaluates on the connection that
+    /// holds its artifact row lock, so it needs no second pool connection
+    /// while it holds the lock. Every read is a plain statement, so under
+    /// READ COMMITTED it sees what committed before it ran, as on the pool.
+    pub async fn evaluate_artifact_on(
+        conn: &mut PgConnection,
+        artifact_id: Uuid,
+        repository_id: Uuid,
+        checksum: Option<&str>,
+    ) -> Result<PolicyResult> {
+        // Recorded checksums are lowercase hex; compare in the same form.
+        let checksum = checksum.map(|c| c.trim().to_ascii_lowercase());
+        let checksum = checksum.as_deref();
         // Find applicable policies: repo-specific + global (repository_id IS NULL)
-        let policies = self.load_applicable_policies(repository_id).await?;
+        let policies = Self::load_applicable_policies(&mut *conn, repository_id).await?;
 
         if policies.is_empty() {
             return Ok(PolicyResult {
@@ -1090,22 +1136,22 @@ impl PolicyService {
             SELECT
                 EXISTS (
                     SELECT 1
-                      FROM scan_results
-                     WHERE artifact_id = $1
-                       AND status = 'completed'
+                      FROM artifact_scan_results($1, $2)
+                     WHERE status = 'completed'
                 ) AS has_completed_scan,
                 EXISTS (
                     SELECT 1
                       FROM scan_findings_effective
                      WHERE artifact_id = $1
                        AND scan_result_id IN
-                           (SELECT scan_result_id FROM artifact_current_scan_ids($1))
+                           (SELECT scan_result_id FROM artifact_scan_ids_for($1, $2))
                        AND NOT is_acknowledged
                 ) AS has_unacknowledged_findings
             "#,
         )
         .bind(artifact_id)
-        .fetch_one(&self.db)
+        .bind(checksum)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -1115,7 +1161,8 @@ impl PolicyService {
         let latest_per_scan_type: Vec<crate::services::scan_state::ScanStateRow> =
             sqlx::query_as(crate::services::scan_state::LATEST_PER_SCAN_TYPE_SQL)
                 .bind(artifact_id)
-                .fetch_all(&self.db)
+                .bind(checksum)
+                .fetch_all(&mut *conn)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -1136,14 +1183,18 @@ impl PolicyService {
         let scan_state_rows: Vec<crate::services::scan_state::ScanStateRow> =
             sqlx::query_as(crate::services::scan_state::SCAN_STATE_SQL)
                 .bind(artifact_id)
-                .fetch_all(&self.db)
+                .bind(checksum)
+                .fetch_all(&mut *conn)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
         // What each scanner last concluded, not its latest row: a rescan that
         // crashed has not graded a package the scan before it could not grade.
-        let latest_completed =
-            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
-                .await?;
+        let latest_completed = crate::services::scan_state::latest_completed_per_scan_type(
+            &mut *conn,
+            artifact_id,
+            checksum,
+        )
+        .await?;
         let scan_state = crate::services::scan_state::classify_gated_scan_state(
             &scan_state_rows,
             &latest_completed,
@@ -1151,7 +1202,8 @@ impl PolicyService {
 
         // #4994: read only when some applicable policy sets `block_uncataloged`.
         let uncataloged = if policies.iter().any(|p| p.block_uncataloged) {
-            crate::services::scan_state::any_latest_uncataloged(&self.db, artifact_id).await?
+            crate::services::scan_state::any_latest_uncataloged(&mut *conn, artifact_id, checksum)
+                .await?
         } else {
             false
         };
@@ -1203,7 +1255,7 @@ impl PolicyService {
                     FROM scan_findings_effective
                     WHERE artifact_id = $1
                       AND scan_result_id IN
-                          (SELECT scan_result_id FROM artifact_current_scan_ids($1))
+                          (SELECT scan_result_id FROM artifact_scan_ids_for($1, $3))
                       AND NOT is_acknowledged
                       AND severity IN (
                           SELECT unnest(CASE $2
@@ -1225,7 +1277,8 @@ impl PolicyService {
                 )
                 .bind(artifact_id)
                 .bind(&policy.max_severity)
-                .fetch_one(&self.db)
+                .bind(checksum)
+                .fetch_one(&mut *conn)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -1245,8 +1298,7 @@ impl PolicyService {
         // Shared with the promotion gate (#4147) so both evaluate the same
         // predicates from the same policy rows.
         violations.extend(
-            self.predicate_violations(artifact_id, &predicate_policies)
-                .await?,
+            Self::predicate_violations(&mut *conn, artifact_id, &predicate_policies).await?,
         );
 
         Ok(PolicyResult {
@@ -1270,7 +1322,7 @@ impl PolicyService {
     /// WEAKEST state on record (`failed` < `unverified` < `verified`): a
     /// policy that requires verification must not be satisfied by one verified
     /// build while a sibling build of the same name/version failed.
-    async fn load_conda_facts(&self, artifact_id: Uuid) -> Result<CondaFacts> {
+    async fn load_conda_facts(conn: &mut PgConnection, artifact_id: Uuid) -> Result<CondaFacts> {
         #[derive(sqlx::FromRow)]
         struct ArtifactFactRow {
             repo_format: String,
@@ -1290,7 +1342,7 @@ impl PolicyService {
             "#,
         )
         .bind(artifact_id)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -1345,7 +1397,7 @@ impl PolicyService {
             "#,
         )
         .bind(artifact_id)
-        .fetch_one(&self.db)
+        .fetch_one(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -1366,7 +1418,7 @@ impl PolicyService {
             "#,
         )
         .bind(artifact_id)
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
@@ -1405,11 +1457,11 @@ impl PolicyService {
     /// or an unparseable document degrades to "origin unknown", which the
     /// allowlist predicates fail closed on — never a panic on the download
     /// path.
-    async fn load_origin_facts(&self, artifact_id: Uuid) -> Result<OriginFacts> {
+    async fn load_origin_facts(conn: &mut PgConnection, artifact_id: Uuid) -> Result<OriginFacts> {
         let origin: Option<serde_json::Value> =
             sqlx::query_scalar("SELECT origin FROM artifacts WHERE id = $1")
                 .bind(artifact_id)
-                .fetch_optional(&self.db)
+                .fetch_optional(&mut *conn)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?
                 .flatten();
@@ -2113,13 +2165,14 @@ mod tests {
             INSERT INTO scan_results (
                 id, artifact_id, repository_id, scan_type, status,
                 findings_count, critical_count, high_count, medium_count, low_count, info_count,
-                completed_at, created_at
+                completed_at, created_at, checksum_sha256
             )
             VALUES ($1, $2, $3, $4, $5, 0, 0, 0, 0, 0, 0,
                     CASE WHEN $5 IN ('completed', 'failed', 'not_applicable')
                          THEN NOW() - make_interval(secs => $6::double precision)
                     END,
-                    NOW() - make_interval(secs => $6::double precision))
+                    NOW() - make_interval(secs => $6::double precision),
+                    (SELECT checksum_sha256 FROM artifacts WHERE id = $2))
             "#,
         )
         .bind(Uuid::new_v4())
@@ -2131,6 +2184,100 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert scan_result");
+    }
+
+    /// GHSA-g5cx-gp8x-3whr with GHSA-x3mh: "what each scanner last
+    /// concluded" is read over the scans of the bytes being graded. The row
+    /// holds bytes C, whose last grype scan could not grade the package (no
+    /// distribution release); a later grype scan graded other bytes X. C is
+    /// still ungraded, so `block_unscanned` refuses it, and X, named by the
+    /// scan that read it (in any case), is graded.
+    #[tokio::test]
+    async fn test_os_package_grading_reads_the_graded_bytes_scans() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'critical', true, false, true)",
+        )
+        .bind(format!("x3mh-bytes-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert policy");
+        let path = "pool/main/c/c/c_1-1_amd64.deb";
+        let artifact = tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            path,
+            path,
+            "c",
+            "1.0.0",
+            "application/octet-stream",
+            bytes::Bytes::from_static(b"payload"),
+            fx.user_id,
+        )
+        .await;
+        let other = format!("{:064x}", Uuid::new_v4().as_u128());
+        for (checksum, reason, age) in [
+            (
+                None,
+                Some(crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON),
+                7200,
+            ),
+            (Some(other.as_str()), None, 3600),
+        ] {
+            sqlx::query(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                     scan_completeness, scan_completeness_reason, findings_count, \
+                     completed_at, created_at, checksum_sha256) \
+                 VALUES ($1, $2, 'grype', 'completed', \
+                         CASE WHEN $3::text IS NULL THEN 'complete' ELSE 'partial' END, $3, 0, \
+                         NOW() - make_interval(secs => $4::double precision), \
+                         NOW() - make_interval(secs => $4::double precision), \
+                         COALESCE($5, (SELECT checksum_sha256 FROM artifacts WHERE id = $1)))",
+            )
+            .bind(artifact)
+            .bind(fx.repo_id)
+            .bind(reason)
+            .bind(age as f64)
+            .bind(checksum)
+            .execute(&fx.pool)
+            .await
+            .expect("insert scan");
+        }
+        let svc = PolicyService::new(fx.pool.clone());
+        let current = svc
+            .evaluate_artifact(artifact, fx.repo_id)
+            .await
+            .expect("evaluate the current bytes");
+        let scanned = svc
+            .evaluate_artifact_for_bytes(
+                artifact,
+                fx.repo_id,
+                Some(&format!(" {} ", other.to_ascii_uppercase())),
+            )
+            .await
+            .expect("evaluate the scanned bytes");
+        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert!(
+            !current.allowed,
+            "the ungraded bytes were served on another bytes' graded scan"
+        );
+        assert!(
+            scanned.allowed,
+            "the graded bytes were refused: {:?}",
+            scanned.violations
+        );
     }
 
     /// Migration 483 confined to one repository's scans. The migration walks
@@ -5410,5 +5557,212 @@ mod tests {
         );
         delete_repo_policies_4058(&fx.pool, fx.repo_id).await;
         fx.teardown().await;
+    }
+}
+
+/// GHSA-g5cx-gp8x-3whr: the policy grades the scans of the bytes the artifact
+/// row holds now. A write of other bytes under the same row keeps the row id,
+/// so scans of earlier bytes are still filed under it; they must not speak for
+/// the current bytes, in either direction.
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod byte_binding_tests {
+    use super::PolicyService;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use sqlx::PgPool;
+    use uuid::Uuid;
+
+    fn checksum() -> String {
+        format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+    }
+
+    async fn artifact(fx: &tdh::Fixture, sum: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO artifacts (id, repository_id, name, path, size_bytes, checksum_sha256, \
+                                    content_type, storage_key) \
+             VALUES ($1, $2, 'tool.bin', $3, 4, $4, 'application/octet-stream', $3)",
+        )
+        .bind(id)
+        .bind(fx.repo_id)
+        .bind(format!("bound/{id}/tool.bin"))
+        .bind(sum)
+        .execute(&fx.pool)
+        .await
+        .expect("insert artifact");
+        id
+    }
+
+    /// The bytes `sum` written over the row, as an overwrite leaves it.
+    async fn overwrite(pool: &PgPool, id: Uuid, sum: &str) {
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2, updated_at = NOW() WHERE id = $1")
+            .bind(id)
+            .bind(sum)
+            .execute(pool)
+            .await
+            .expect("overwrite");
+    }
+
+    /// A completed scan of the bytes `sum`, created `age_secs` ago, with one
+    /// critical finding when `critical`.
+    async fn scan(fx: &tdh::Fixture, id: Uuid, sum: &str, age_secs: i64, critical: bool) {
+        let scan_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                       findings_count, critical_count, checksum_sha256, \
+                                       started_at, completed_at, created_at) \
+             VALUES ($1, $2, 'dependency', 'completed', $3, $3, $4, \
+                     NOW() - make_interval(secs => $5), NOW() - make_interval(secs => $5), \
+                     NOW() - make_interval(secs => $5)) \
+             RETURNING id",
+        )
+        .bind(id)
+        .bind(fx.repo_id)
+        .bind(i32::from(critical))
+        .bind(sum)
+        .bind(age_secs as f64)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("insert scan");
+        if critical {
+            sqlx::query(
+                "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, cve_id) \
+                 VALUES ($1, $2, 'critical', 'bound finding', 'CVE-2026-0001')",
+            )
+            .bind(scan_id)
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .expect("insert finding");
+        }
+    }
+
+    async fn policy(fx: &tdh::Fixture, block_unscanned: bool) {
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'high', $3, false, true)",
+        )
+        .bind(format!("bound-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .bind(block_unscanned)
+        .execute(&fx.pool)
+        .await
+        .expect("insert policy");
+    }
+
+    async fn allowed(fx: &tdh::Fixture, id: Uuid) -> bool {
+        PolicyService::new(fx.pool.clone())
+            .evaluate_artifact(id, fx.repo_id)
+            .await
+            .expect("evaluate")
+            .allowed
+    }
+
+    async fn teardown(fx: tdh::Fixture) {
+        for sql in [
+            "DELETE FROM scan_policies WHERE repository_id = $1",
+            "DELETE FROM scan_results WHERE repository_id = $1",
+        ] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(fx.repo_id)
+                .execute(&fx.pool)
+                .await;
+        }
+        fx.teardown().await;
+    }
+
+    /// Bytes X are scanned and found critical; a scan of the bytes X replaced
+    /// creates its row later (two scans overlapped). The late clean row is
+    /// about other bytes and must not hide X's finding.
+    #[tokio::test]
+    async fn a_late_scan_of_replaced_bytes_does_not_hide_the_current_findings() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        policy(&fx, true).await;
+        let (old, x) = (checksum(), checksum());
+        let id = artifact(&fx, &x).await;
+        scan(&fx, id, &x, 120, true).await;
+        let before_late = allowed(&fx, id).await;
+        scan(&fx, id, &old, 0, false).await;
+        let after_late = allowed(&fx, id).await;
+        teardown(fx).await;
+
+        assert!(!before_late, "control: X's critical finding refuses X");
+        assert!(
+            !after_late,
+            "a late clean scan of the replaced bytes hid X's critical finding"
+        );
+    }
+
+    /// X is scanned with a critical finding, clean bytes C replace it and are
+    /// scanned clean, then X is written again. The scan dedup reuses X's
+    /// verdict and writes no new row, so C's clean row is the newest. X must
+    /// still be graded on its own finding.
+    #[tokio::test]
+    async fn bytes_written_back_are_graded_on_their_own_scan() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        policy(&fx, true).await;
+        let (x, c) = (checksum(), checksum());
+        let id = artifact(&fx, &x).await;
+        scan(&fx, id, &x, 120, true).await;
+        let x_first = allowed(&fx, id).await;
+        overwrite(&fx.pool, id, &c).await;
+        let c_unscanned = allowed(&fx, id).await;
+        scan(&fx, id, &c, 60, false).await;
+        let c_scanned = allowed(&fx, id).await;
+        overwrite(&fx.pool, id, &x).await;
+        let x_again = allowed(&fx, id).await;
+        teardown(fx).await;
+
+        assert!(!x_first, "control: X's critical finding refuses X");
+        assert!(
+            !c_unscanned,
+            "C was served under block_unscanned on X's scan, before any scan of C"
+        );
+        assert!(c_scanned, "control: C's own clean scan allows C");
+        assert!(
+            !x_again,
+            "X written back was allowed on C's clean scan despite its own critical finding"
+        );
+    }
+
+    /// A scan row written without a checksum (an external submission) names
+    /// the bytes the artifact holds when it is written, so it counts for
+    /// those bytes and for no others.
+    #[tokio::test]
+    async fn a_scan_written_without_a_checksum_names_the_current_bytes() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        policy(&fx, true).await;
+        let (first, second) = (checksum(), checksum());
+        let id = artifact(&fx, &first).await;
+        let row = crate::services::scan_result_service::ScanResultService::new(fx.pool.clone())
+            .create_completed_scan_with_findings(id, fx.repo_id, "external", [0; 5], None, &[])
+            .await
+            .expect("external submission");
+        let stamped: Option<String> =
+            sqlx::query_scalar("SELECT TRIM(checksum_sha256) FROM scan_results WHERE id = $1")
+                .bind(row.id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("read scan row");
+        let first_allowed = allowed(&fx, id).await;
+        overwrite(&fx.pool, id, &second).await;
+        let second_allowed = allowed(&fx, id).await;
+        teardown(fx).await;
+
+        assert_eq!(stamped.as_deref(), Some(first.as_str()));
+        assert!(
+            first_allowed,
+            "control: the submitted clean verdict allows its bytes"
+        );
+        assert!(
+            !second_allowed,
+            "bytes written after the submission were allowed on its verdict"
+        );
     }
 }

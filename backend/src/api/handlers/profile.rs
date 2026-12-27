@@ -137,6 +137,7 @@ async fn revoke_access_token(
     Extension(auth): Extension<AuthExtension>,
     Path(token_id): Path<Uuid>,
 ) -> Result<()> {
+    auth.require_token_revocation(token_id)?;
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
     // The root's API_TOKEN_REVOKED row is written by the call that revokes
     // it, before the cascade, so a cascade error and the retry it invites

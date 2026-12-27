@@ -31,6 +31,7 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::curation_service::version_compare;
+use crate::services::quarantine_service::HeldRows;
 use crate::storage::StorageLocation;
 
 // ---------------------------------------------------------------------------
@@ -128,6 +129,11 @@ async fn effective_local_repo_ids(
         .map(|m| m.id)
         .collect();
     Ok((local_ids, members))
+}
+
+/// What the indexes of `repo` do with the rows on hold.
+fn held_rows(repo: &RepoInfo) -> HeldRows {
+    HeldRows::in_index_of(repo.repo_type == RepositoryType::Virtual)
 }
 
 /// Caller-authorized form of [`effective_local_repo_ids`] for BYTE-serving
@@ -1272,7 +1278,12 @@ async fn local_autocomplete_data(
     db: &PgPool,
     repo_ids: &[uuid::Uuid],
     params: &AutocompleteQuery,
+    held: HeldRows,
 ) -> Result<(Vec<String>, i64), Response> {
+    let refused = held
+        .left_out(db, repo_ids, params.id.as_deref())
+        .await
+        .map_err(IntoResponse::into_response)?;
     if let Some(package_id) = params.id.as_deref() {
         let mut versions: Vec<String> = sqlx::query_scalar(
             r#"
@@ -1280,12 +1291,14 @@ async fn local_autocomplete_data(
             FROM artifacts
             WHERE repository_id = ANY($1::uuid[])
               AND is_deleted = false
+              AND id <> ALL($3)
               AND LOWER(name) = LOWER($2)
               AND version IS NOT NULL
             "#,
         )
         .bind(repo_ids)
         .bind(package_id)
+        .bind(&refused)
         .fetch_all(db)
         .await
         .map_err(crate::api::handlers::db_err)?;
@@ -1305,6 +1318,7 @@ async fn local_autocomplete_data(
         FROM artifacts
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
+          AND id <> ALL($5)
           AND LOWER(name) LIKE $2 ESCAPE '\'
         GROUP BY LOWER(name)
         ORDER BY LOWER(name)
@@ -1315,6 +1329,7 @@ async fn local_autocomplete_data(
     .bind(&pattern)
     .bind(take)
     .bind(skip)
+    .bind(&refused)
     .fetch_all(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -1324,11 +1339,13 @@ async fn local_autocomplete_data(
         FROM artifacts
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
+          AND id <> ALL($3)
           AND LOWER(name) LIKE $2 ESCAPE '\'
         "#,
     )
     .bind(repo_ids)
     .bind(&pattern)
+    .bind(&refused)
     .fetch_one(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -2571,7 +2588,8 @@ impl crate::api::handlers::proxy_scan_archive::ArchiveKind for StoredNupkg<'_> {
         match nupkg_identity(filename, self.id_lower, self.version, bytes) {
             proxy_helpers::ProxyScanIdentity::Established(pin) => ArchiveIdentity::Pinned(pin),
             proxy_helpers::ProxyScanIdentity::NotApplicable => ArchiveIdentity::ContentGraded,
-            proxy_helpers::ProxyScanIdentity::Unestablished => ArchiveIdentity::Disagrees(
+            proxy_helpers::ProxyScanIdentity::Unestablished
+            | proxy_helpers::ProxyScanIdentity::Misnamed => ArchiveIdentity::Disagrees(
                 "the package's .nuspec does not declare the requested id and version".to_string(),
             ),
         }
@@ -3136,6 +3154,11 @@ async fn search_packages(
     // otherwise query the repo itself.
     let (repo_ids, members) = effective_local_repo_ids(&state.db, auth.as_ref(), &repo).await?;
 
+    let refused = held_rows(&repo)
+        .left_out(&state.db, &repo_ids, None)
+        .await
+        .map_err(IntoResponse::into_response)?;
+
     // Pull the latest-by-created_at description per package via a LATERAL
     // join so the search payload carries the package summary instead of a
     // hardcoded empty string.
@@ -3149,6 +3172,7 @@ async fn search_packages(
                    LEFT JOIN artifact_metadata am ON am.artifact_id = a2.id
                    WHERE a2.repository_id = ANY($1::uuid[])
                      AND a2.is_deleted = false
+                     AND a2.id <> ALL($5)
                      AND LOWER(a2.name) = LOWER(a.name)
                    ORDER BY a2.created_at DESC
                    LIMIT 1
@@ -3157,6 +3181,7 @@ async fn search_packages(
         WHERE a.repository_id = ANY($1::uuid[])
           AND a.is_deleted = false
           AND a.version IS NOT NULL
+          AND a.id <> ALL($5)
           AND LOWER(a.name) LIKE $2 ESCAPE '\'
         GROUP BY LOWER(a.name), a.name
         ORDER BY LOWER(a.name)
@@ -3167,6 +3192,7 @@ async fn search_packages(
     .bind(&search_pattern)
     .bind(take)
     .bind(skip)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -3179,11 +3205,13 @@ async fn search_packages(
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
           AND version IS NOT NULL
+          AND id <> ALL($3)
           AND LOWER(name) LIKE $2 ESCAPE '\'
         "#,
     )
     .bind(&repo_ids)
     .bind(&search_pattern)
+    .bind(&refused)
     .fetch_one(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -3380,7 +3408,7 @@ async fn autocomplete_packages(
     }
 
     let (mut data, mut total_hits) =
-        local_autocomplete_data(&state.db, &local_repo_ids, &params).await?;
+        local_autocomplete_data(&state.db, &local_repo_ids, &params, held_rows(&repo)).await?;
 
     // A virtual repository merges each remote member's answer into the local
     // one, deduped case-insensitively with local entries winning. As in
@@ -3654,6 +3682,15 @@ async fn registration_index(
         }
     }
 
+    let refused = held_rows(&repo)
+        .left_out(&state.db, &repo_ids, Some(&package_id_lower))
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let artifacts: Vec<_> = artifacts
+        .into_iter()
+        .filter(|a| !refused.contains(&a.id))
+        .collect();
+
     // A virtual repository merges its remote members' registrations with its
     // hosted members' rows, rather than serving whichever half answered first:
     // a package id published by one hosted member used to hide every upstream
@@ -3917,18 +3954,24 @@ async fn flatcontainer_versions(
     // local/staging members for a virtual repo.
     let (repo_ids, members) = effective_local_repo_ids(&state.db, auth.as_ref(), &repo).await?;
 
+    let refused = held_rows(&repo)
+        .left_out(&state.db, &repo_ids, Some(&package_id_lower))
+        .await
+        .map_err(IntoResponse::into_response)?;
     let mut versions: Vec<String> = sqlx::query_scalar(
         r#"
         SELECT DISTINCT version
         FROM artifacts
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
+          AND id <> ALL($3)
           AND LOWER(name) = $2
           AND version IS NOT NULL
         "#,
     )
     .bind(&repo_ids)
     .bind(&package_id_lower)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -4112,6 +4155,16 @@ async fn virtual_member_download(
     if members.is_empty() {
         return Err(proxy_helpers::no_accessible_members_response());
     }
+    // GHSA-hm87-38mh-69vr: both routes read the Virtual's own curation only;
+    // each Remote member's rules decide whether it serves.
+    let members = proxy_helpers::curation_allowed_members(
+        &state.db,
+        members,
+        package_id_lower,
+        Some(version),
+    )
+    .await
+    .map_err(|block| block.into_rest_response())?;
     let db = state.db.clone();
     let sub_path = flatcontainer_package_sub_path(package_id_lower, version, filename);
     let upstream_path = flatcontainer_cache_path(&sub_path);
@@ -4524,18 +4577,9 @@ async fn flatcontainer_download(
     let body: futures::stream::BoxStream<'static, crate::error::Result<bytes::Bytes>> =
         match storage.get_stream(&artifact.storage_key).await {
             Ok(stream) => {
-                // #4989: the stored object is verified against the row (#4323).
-                let stream = crate::storage::verify::verify_row_serve(
-                    stream,
-                    &artifact.checksum_sha256,
-                    &filename,
-                    artifact.size_bytes,
-                    ctx.is_head,
-                    || format!("{repo_key}/{package_id_lower}/{version}/{filename}"),
-                )
-                .await?;
                 // #5076: a row a scanning Remote holds goes through the scan
-                // gate, graded as the proxied package would be. The repair
+                // gate, graded as the proxied package would be. The bytes are
+                // verified against the row there (#4989, #4323). The repair
                 // arms below gate (or digest-pin) their own bytes.
                 let gate_name = stored_nupkg_gate_name(&filename, &package_id_lower, &version);
                 let gated = proxy_helpers::gate_opened_stored_row(
@@ -4544,8 +4588,10 @@ async fn flatcontainer_download(
                     &proxy_helpers::StoredRow {
                         repo: &repo,
                         filename: &gate_name,
+                        artifact_id: artifact.id,
                         storage_key: &artifact.storage_key,
                         size_bytes: artifact.size_bytes,
+                        is_head: ctx.is_head,
                     },
                     StoredNupkg {
                         id_lower: &package_id_lower,
@@ -4609,17 +4655,26 @@ async fn flatcontainer_download(
                         // exactly that digest is known before any fetch. A
                         // scanning repository refuses it rather than serve
                         // known-bad bytes (they are not otherwise scanned).
-                        if let Some((_, severity_gate)) = repair_scan {
-                            if proxy_helpers::stored_vulnerable_verdict_blocks(
+                        if let Some((action, severity_gate)) = repair_scan {
+                            use crate::services::proxy_scan_service::SeverityDecision;
+                            match proxy_helpers::stored_vulnerable_verdict_decision(
                                 &state.db,
                                 &expected,
                                 severity_gate,
                             )
                             .await
                             {
-                                return Err(proxy_helpers::audited_scan_blocked_response(
-                                    &state.db, repo.id, &filename, &expected,
-                                ));
+                                Some(SeverityDecision::Blocks) => {
+                                    return Err(proxy_helpers::audited_scan_blocked_response(
+                                        &state.db, repo.id, &filename, &expected,
+                                    ));
+                                }
+                                Some(SeverityDecision::Inconclusive) if action.is_fail_closed() => {
+                                    return Err(proxy_helpers::scan_pending_locked_response(
+                                        &filename,
+                                    ));
+                                }
+                                _ => {}
                             }
                         }
 
@@ -5181,6 +5236,16 @@ fn bounded_cache_segment(raw: &str) -> String {
     )
 }
 
+/// One hosted row of a V2 feed ([`load_hosted_v2_entries`]).
+#[derive(sqlx::FromRow)]
+struct HostedV2Row {
+    name: String,
+    version: Option<String>,
+    size_bytes: i64,
+    checksum_sha256: Option<String>,
+    metadata: Option<serde_json::Value>,
+}
+
 /// Load hosted V2 feed entries for a repo, optionally filtered by package
 /// id/version. Federates over virtual local members like the V3 handlers.
 async fn load_hosted_v2_entries(
@@ -5192,11 +5257,13 @@ async fn load_hosted_v2_entries(
 ) -> Result<Vec<V2Entry>, Response> {
     let (repo_ids, _members) = effective_local_repo_ids(&state.db, auth, repo).await?;
     let id_lower = id_filter.map(|s| s.to_lowercase());
-    let rows = sqlx::query!(
+    let refused = held_rows(repo)
+        .left_out(&state.db, &repo_ids, id_filter)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let rows: Vec<HostedV2Row> = sqlx::query_as(
         r#"
-        SELECT a.name AS name, a.version AS "version?", a.size_bytes AS size_bytes,
-               a.checksum_sha256 AS "checksum_sha256?",
-               am.metadata AS "metadata?"
+        SELECT a.name, a.version, a.size_bytes, a.checksum_sha256, am.metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = ANY($1::uuid[])
@@ -5204,13 +5271,15 @@ async fn load_hosted_v2_entries(
           AND a.version IS NOT NULL
           AND ($2::text IS NULL OR LOWER(a.name) = $2)
           AND ($3::text IS NULL OR a.version = $3)
+          AND a.id <> ALL($4)
         ORDER BY a.name ASC, a.created_at ASC
         LIMIT 500
         "#,
-        &repo_ids,
-        id_lower.as_deref(),
-        version_filter,
     )
+    .bind(&repo_ids)
+    .bind(id_lower.as_deref())
+    .bind(version_filter)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -5369,19 +5438,10 @@ async fn v2_download(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
-    // #4989: the stored object is verified against the row (#4323).
-    let stream = crate::storage::verify::verify_row_serve(
-        stream,
-        &artifact.checksum_sha256,
-        &filename,
-        artifact.size_bytes,
-        ctx.is_head,
-        || format!("{}/{filename}", artifact.repository_id),
-    )
-    .await?;
     // #5076: a row of a scanning Remote (one with no upstream to proxy, the
     // only Remote that reaches this lookup) goes through the scan gate. A
-    // Virtual's ids are its hosted members, which are never gated.
+    // Virtual's ids are its hosted members, which are never gated. The bytes
+    // are verified against the row there (#4989, #4323).
     let proxy_helpers::StoredRowBody { body: stream, scan } =
         proxy_helpers::gate_opened_stored_row(
             state,
@@ -5389,8 +5449,10 @@ async fn v2_download(
             &proxy_helpers::StoredRow {
                 repo,
                 filename: &filename,
+                artifact_id: artifact.id,
                 storage_key: &artifact.storage_key,
                 size_bytes: artifact.size_bytes,
+                is_head: ctx.is_head,
             },
             StoredNupkg {
                 id_lower: &id_lower,
@@ -15459,5 +15521,41 @@ mod age_policy_listing_7232_tests {
         teardown(fx).await;
 
         assert_eq!(statuses, vec![StatusCode::BAD_REQUEST; 3]);
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod curation_version_order_tests {
+    use crate::api::handlers::test_db_helpers::assert_block_rule_covers_prerelease;
+
+    #[tokio::test]
+    async fn a_block_rule_below_a_release_covers_its_prereleases_v3() {
+        assert_block_rule_covers_prerelease(
+            "nuget",
+            super::router,
+            "acme.widget",
+            |key, version| {
+                format!("/{key}/v3/flatcontainer/acme.widget/{version}/acme.widget.{version}.nupkg")
+            },
+            "2.0.0",
+            "2.0.0-beta1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_block_rule_below_a_release_covers_its_prereleases_v2() {
+        for format in ["nuget", "chocolatey", "powershell"] {
+            assert_block_rule_covers_prerelease(
+                format,
+                super::router,
+                "acme.widget",
+                |key, version| format!("/{key}/v2/package/Acme.Widget/{version}"),
+                "2.0.0",
+                "2.0.0-beta1",
+            )
+            .await;
+        }
     }
 }

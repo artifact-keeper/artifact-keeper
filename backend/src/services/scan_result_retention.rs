@@ -12,8 +12,11 @@
 //!   running scan and its placeholder row are never touched;
 //! * it is not an `external` submission: those never supersede one another
 //!   (one vendor's cannot be told from another's rescan), so every one counts;
-//! * a complete scan of the same artifact and scan type is newer, and the row
-//!   is outside what both readers of "the current scans" use:
+//! * a complete scan of the same artifact and scan type is newer, of the same
+//!   bytes when the row is a scan of the bytes the artifact holds now
+//!   (GHSA-g5cx-gp8x-3whr: the gates read the scans of those bytes only, so
+//!   bytes written back keep the scan they had), and the row is outside what
+//!   both readers of "the current scans" use:
 //!   the download gate's window (`artifact_current_scan_ids`, migration 316:
 //!   the latest complete scan and every row created after it), the counts'
 //!   `latest_scans` (`open_findings`: the latest completed scan) and the
@@ -95,6 +98,7 @@ pub(crate) const PRUNE_SUPERSEDED_BATCH_SQL: &str = r#"
 WITH doomed AS (
     SELECT sr.id
     FROM scan_results sr
+    LEFT JOIN artifacts a ON a.id = sr.artifact_id
     CROSS JOIN LATERAL (
         SELECT b.id, b.created_at, b.completed_at
         FROM scan_results b
@@ -102,6 +106,12 @@ WITH doomed AS (
           AND b.scan_type = sr.scan_type
           AND b.status = 'completed'
           AND COALESCE(b.scan_completeness, 'complete') = 'complete'
+          -- A scan of the bytes the row holds now is superseded only by a
+          -- newer scan of those bytes, the window the gates read
+          -- (`artifact_scan_ids_for`, GHSA-g5cx-gp8x-3whr): bytes written
+          -- back after other bytes keep their own scan.
+          AND (LOWER(sr.checksum_sha256) IS DISTINCT FROM LOWER(a.checksum_sha256)
+               OR LOWER(b.checksum_sha256) = LOWER(sr.checksum_sha256))
         ORDER BY b.completed_at DESC NULLS LAST, b.created_at DESC
         LIMIT 1
     ) base
@@ -199,6 +209,8 @@ mod tests {
         assert!(sql.contains("COALESCE(b.scan_completeness, 'complete') = 'complete'"));
         assert!(sql.contains("ORDER BY b.completed_at DESC NULLS LAST, b.created_at DESC"));
         assert!(sql.contains("sr.created_at < base.created_at"));
+        // GHSA-g5cx-gp8x-3whr: the current bytes' baseline is their own.
+        assert!(sql.contains("OR LOWER(b.checksum_sha256) = LOWER(sr.checksum_sha256)"));
     }
 
     // -------------------------------------------------------------------
@@ -382,6 +394,110 @@ mod tests {
             assert!(left.contains(&kept), "{kept} must be kept");
         }
         assert_eq!(findings, 9, "the deleted scans' findings go with them");
+    }
+
+    /// GHSA-g5cx-gp8x-3whr: bytes X were scanned (a finding), overwritten by
+    /// C (scanned clean) and written back. The same-artifact dedup writes no
+    /// new row for X, so X's old scan is its only one, and it must survive a
+    /// pass even though C's scan is newer: otherwise X reads as never
+    /// scanned and a `max_severity` policy lets it through with its finding.
+    /// The control: while the row holds C, X's scan is superseded and goes.
+    #[tokio::test]
+    async fn prune_keeps_the_baseline_of_bytes_written_back() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _serial = serial(&pool).await;
+        let back = Fixture::new(pool.clone()).await;
+        let moved_on = Fixture::new(pool.clone()).await;
+        let other = format!("{:064x}", Uuid::new_v4().as_u128());
+        let mut ids = Vec::new();
+        for f in [&back, &moved_on] {
+            let x = f.scan("image", "completed", "complete", 5000).await;
+            let c = f.scan("image", "completed", "complete", 4900).await;
+            // X's scan names X's bytes (the artifact's checksum now).
+            sqlx::query(
+                "UPDATE scan_results sr SET checksum_sha256 = a.checksum_sha256 \
+                 FROM artifacts a WHERE sr.id = $1 AND a.id = sr.artifact_id",
+            )
+            .bind(x)
+            .execute(&pool)
+            .await
+            .expect("stamp X");
+            // C's scan is clean and names C's bytes.
+            sqlx::query(
+                "UPDATE scan_results SET checksum_sha256 = $2, findings_count = 0 WHERE id = $1",
+            )
+            .bind(c)
+            .bind(&other)
+            .execute(&pool)
+            .await
+            .expect("stamp C");
+            sqlx::query("DELETE FROM scan_findings WHERE scan_result_id = $1")
+                .bind(c)
+                .execute(&pool)
+                .await
+                .expect("C is clean");
+            ids.push((x, c));
+        }
+        // `moved_on` still holds C; `back` holds X again.
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
+            .bind(moved_on.artifact_id)
+            .bind(&other)
+            .execute(&pool)
+            .await
+            .expect("moved_on holds C");
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'high', false, false, true)",
+        )
+        .bind(format!("retention-back-{}", back.repo_id))
+        .bind(back.repo_id)
+        .execute(&pool)
+        .await
+        .expect("policy");
+
+        prune_superseded_scan_results(&pool, 3650, 100, None)
+            .await
+            .expect("prune");
+        let back_left = back.left().await;
+        let moved_on_left = moved_on.left().await;
+        let x_allowed = crate::services::policy_service::PolicyService::new(pool.clone())
+            .evaluate_artifact(back.artifact_id, back.repo_id)
+            .await
+            .expect("evaluate X")
+            .allowed;
+        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+            .bind(back.repo_id)
+            .execute(&pool)
+            .await;
+        back.cleanup().await;
+        moved_on.cleanup().await;
+
+        let ((back_x, back_c), (moved_x, moved_c)) = (ids[0], ids[1]);
+        eprintln!(
+            "after the pass: written back kept X = {}, C = {}; X allowed = {x_allowed}; \
+             moved on kept X = {}, C = {}",
+            back_left.contains(&back_x),
+            back_left.contains(&back_c),
+            moved_on_left.contains(&moved_x),
+            moved_on_left.contains(&moved_c)
+        );
+        assert!(
+            !moved_on_left.contains(&moved_x) && moved_on_left.contains(&moved_c),
+            "control: a scan of bytes the row no longer holds is superseded: {moved_on_left:?}"
+        );
+        let mut failures = Vec::new();
+        if !(back_left.contains(&back_x) && back_left.contains(&back_c)) {
+            failures.push(format!(
+                "the scan of the bytes written back was deleted: {back_left:?}"
+            ));
+        }
+        if x_allowed {
+            failures.push("X is served with its finding after the pass".to_string());
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// Nothing younger than the period is deleted, superseded or not.

@@ -304,24 +304,44 @@ async fn mint_backup_codes() -> Result<(Vec<String>, String)> {
 /// Flip `users` into the TOTP-enabled state with the given backup codes and
 /// credential-change watermark. Guarded on `totp_enabled = false` so two
 /// racing enables cannot both mint backup codes.
+///
+/// Refused when `password_changed_at` is no longer the value the caller read
+/// before it checked the code. Hashing the backup codes takes long enough for a
+/// password reset to land in between, and an authenticator that rests on the
+/// old password must not end up on the account (GHSA-6xq2-hhr6-v5wg).
 async fn mark_totp_enabled(
     db: &sqlx::PgPool,
     user_id: uuid::Uuid,
     hashed_json: &str,
     verified_ts: DateTime<Utc>,
+    password_changed_at: DateTime<Utc>,
 ) -> Result<()> {
-    let updated = sqlx::query!(
+    let updated = sqlx::query(
         "UPDATE users SET totp_enabled = true, totp_backup_codes = $2, totp_verified_at = $3 \
-         WHERE id = $1 AND totp_enabled = false",
-        user_id,
-        hashed_json,
-        verified_ts
+         WHERE id = $1 AND totp_enabled = false AND password_changed_at = $4",
     )
+    .bind(user_id)
+    .bind(hashed_json)
+    .bind(verified_ts)
+    .bind(password_changed_at)
     .execute(db)
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-    if updated.rows_affected() == 0 {
-        return Err(totp_already_enabled());
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .rows_affected();
+    if updated == 0 {
+        // Either another enable was first, or the password changed meanwhile.
+        let enabled: Option<bool> =
+            sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        if enabled == Some(true) {
+            return Err(totp_already_enabled());
+        }
+        return Err(AppError::Authentication(
+            "Token invalidated by credential change".to_string(),
+        ));
     }
     Ok(())
 }
@@ -425,6 +445,12 @@ pub async fn enable_totp(
     Json(payload): Json<TotpCodeRequest>,
 ) -> Result<Json<TotpEnableResponse>> {
     auth.require_interactive_session(session.is_some(), "Enabling TOTP")?;
+    let password_changed_at: DateTime<Utc> =
+        sqlx::query_scalar("SELECT password_changed_at FROM users WHERE id = $1")
+            .bind(auth.user_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
     check_provisioned_totp_code(&state.db, auth.user_id, &payload.code).await?;
     let (backup_codes, hashed_json) = mint_backup_codes().await?;
 
@@ -448,7 +474,14 @@ pub async fn enable_totp(
         })?,
         None => Utc::now(),
     };
-    mark_totp_enabled(&state.db, auth.user_id, &hashed_json, verified_ts).await?;
+    mark_totp_enabled(
+        &state.db,
+        auth.user_id,
+        &hashed_json,
+        verified_ts,
+        password_changed_at,
+    )
+    .await?;
 
     // Enabling 2FA is a credential change: invalidate every JWT issued before
     // this point so existing sessions cannot keep operating under the old
@@ -703,7 +736,7 @@ pub async fn verify_totp(
         "totp"
     };
     let (user, tokens) =
-        issue_session_after_totp(&state, &auth_service, claims.sub, method_label).await?;
+        issue_session_after_totp(&state, &auth_service, &claims, method_label).await?;
 
     let body = super::auth::LoginResponse {
         access_token: tokens.access_token.clone(),
@@ -738,13 +771,14 @@ pub async fn verify_totp(
 async fn issue_session_after_totp(
     state: &SharedState,
     auth_service: &AuthService,
-    user_id: uuid::Uuid,
+    ticket: &crate::services::auth_service::Claims,
     method_label: &str,
 ) -> Result<(
     crate::models::user::User,
     crate::services::auth_service::TokenPair,
 )> {
     use crate::models::user::{AuthProvider, User};
+    let user_id = ticket.sub;
     let user = sqlx::query_as!(
         User,
         r#"
@@ -763,6 +797,8 @@ async fn issue_session_after_totp(
     .fetch_one(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+    // The ticket stands for the password it was issued on.
+    AuthService::reject_if_password_changed_since(&user, ticket)?;
 
     // Update last login. Throttled to at most once per 5 minutes per user:
     // last_login_at is display-only, and package managers re-auth per request,
@@ -779,12 +815,12 @@ async fn issue_session_after_totp(
 
     let tokens = auth_service.generate_session_tokens(&user)?;
     // Persist the refresh `jti` exactly like the password login path
-    // (authenticate -> persist_refresh_jti_from_pair). Without this the
+    // (authenticate -> persist_session_refresh_jti). Without this the
     // RFC 6819 reuse/replay check has no backing row for 2FA sessions, so
     // stolen refresh tokens of 2FA users are infinitely replayable and the
     // token family is never revoked (#1819).
     auth_service
-        .persist_refresh_jti_from_pair(&tokens, user.id)
+        .persist_session_refresh_jti(&tokens, &user)
         .await?;
 
     // A completed second factor IS a login: record it so 2FA users' logins are
@@ -817,29 +853,26 @@ async fn issue_session_after_totp(
 /// *second* secret over an already-active one (which would silently invalidate
 /// the authenticator the user just registered), and can never be used against an
 /// account that has since been deactivated.
+///
+/// The ticket stands for the password it was issued on, so it is also refused
+/// once that password changed. Returns the `password_changed_at` it was checked
+/// against, for the write that completes the enrollment.
 async fn resolve_enrollment_ticket(
-    state: &SharedState,
     auth_service: &AuthService,
     ticket: &str,
-) -> Result<crate::services::auth_service::Claims> {
+) -> Result<(crate::services::auth_service::Claims, DateTime<Utc>)> {
     let claims = auth_service.validate_totp_enrollment_token(ticket)?;
-    let row = sqlx::query!(
-        "SELECT totp_enabled FROM users WHERE id = $1 AND is_active = true",
-        claims.sub
-    )
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?
-    .ok_or_else(|| AppError::Authentication("User not found".to_string()))?;
+    let user = auth_service.load_active_user(claims.sub).await?;
+    AuthService::reject_if_password_changed_since(&user, &claims)?;
 
-    if row.totp_enabled {
+    if user.totp_enabled {
         // Already enrolled: the correct next step is the ordinary challenge, not
         // a second enrollment. Say so rather than clobbering the live secret.
         return Err(AppError::Validation(
             "TOTP is already enabled for this account. Sign in again and enter a code.".to_string(),
         ));
     }
-    Ok(claims)
+    Ok((claims, user.password_changed_at))
 }
 
 /// Request body carrying an enrollment ticket issued by `POST /auth/login`.
@@ -898,7 +931,7 @@ pub async fn enroll_setup(
     // to ask for a fresh QR code without starting the login over. Only
     // `/enroll/complete` consumes it, so the ticket still yields exactly one
     // session.
-    let claims = resolve_enrollment_ticket(&state, &auth_service, &payload.totp_token).await?;
+    let (claims, _) = resolve_enrollment_ticket(&auth_service, &payload.totp_token).await?;
     Ok(Json(provision_totp_secret(&state.db, claims.sub).await?))
 }
 
@@ -922,7 +955,8 @@ pub async fn enroll_complete(
 ) -> Result<Response> {
     let client_is_https = request_scheme_is_https(&headers);
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
-    let claims = resolve_enrollment_ticket(&state, &auth_service, &payload.totp_token).await?;
+    let (claims, password_changed_at) =
+        resolve_enrollment_ticket(&auth_service, &payload.totp_token).await?;
 
     // Single-use, claimed BEFORE the code is checked — the same ordering
     // `/verify` uses (#1820). Otherwise one stolen ticket could be replayed to
@@ -954,7 +988,14 @@ pub async fn enroll_complete(
     // session to preserve here — the whole point is that none was issued — and
     // any JWT predating enrollment was minted before the account satisfied the
     // policy, so invalidating all of them is correct.
-    mark_totp_enabled(&state.db, claims.sub, &hashed_json, Utc::now()).await?;
+    mark_totp_enabled(
+        &state.db,
+        claims.sub,
+        &hashed_json,
+        Utc::now(),
+        password_changed_at,
+    )
+    .await?;
     invalidate_other_sessions(claims.sub, None);
     if let Err(e) = auth_service
         .revoke_all_refresh_token_families(claims.sub)
@@ -968,7 +1009,7 @@ pub async fn enroll_complete(
     }
 
     let (user, tokens) =
-        issue_session_after_totp(&state, &auth_service, claims.sub, "totp_enrollment").await?;
+        issue_session_after_totp(&state, &auth_service, &claims, "totp_enrollment").await?;
 
     audit_fire_and_forget(
         state.db.clone(),
@@ -2074,6 +2115,44 @@ mod totp_verify_hardening_tests {
         );
     }
 
+    /// A ticket issued before a password reset ends in no session.
+    #[tokio::test]
+    async fn verify_refuses_a_ticket_from_before_a_password_change() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user, state, secret_bytes, pending, dir) = setup_totp_user(&pool, &[]).await;
+        let user_id = user.id;
+        // Past the clock-skew tolerance of the comparison.
+        sqlx::query(
+            "UPDATE users SET password_changed_at = NOW() + INTERVAL '10 seconds' WHERE id = $1",
+        )
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("change the password");
+        let totp = build_totp(secret_bytes, format!("test-{user_id}")).expect("build totp");
+        let result = verify_totp(
+            State(state),
+            HeaderMap::new(),
+            Json(TotpVerifyRequest {
+                totp_token: pending,
+                code: totp.generate_current().expect("code"),
+            }),
+        )
+        .await;
+        let sessions: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count jti");
+        cleanup(&pool, user_id, &dir).await;
+
+        assert!(matches!(result, Err(AppError::Authentication(_))));
+        assert_eq!(sessions, 0);
+    }
+
     /// #6505: TOTP verify issues a browser session, so like every other
     /// completed sign-in it removes an OIDC logout hint an earlier sign-in in
     /// this browser left behind.
@@ -2664,6 +2743,150 @@ mod totp_audit_tests {
         assert!(first.is_ok() && second.is_ok(), "setup must be repeatable");
     }
 
+    /// A ticket from before a password change is refused by both enrollment
+    /// routes before it changes the account, its sessions or itself.
+    #[tokio::test]
+    async fn enrollment_ticket_from_before_a_password_change_changes_nothing() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, state, ticket, storage_dir) = enrollment_fixture(&pool).await;
+        let svc = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+        let setup = |ticket: String| {
+            enroll_setup(
+                State(state.clone()),
+                Json(TotpEnrollSetupRequest { totp_token: ticket }),
+            )
+        };
+        // Control: the ticket works before the change.
+        let secret = setup(ticket.clone()).await.expect("fresh ticket").0.secret;
+
+        // Past the clock-skew tolerance of the comparison.
+        sqlx::query(
+            "UPDATE users SET password_changed_at = NOW() + INTERVAL '10 seconds' WHERE id = $1",
+        )
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("change the password");
+        let user = svc.load_active_user(user_id).await.expect("user");
+        let session = svc.generate_tokens(&user).expect("mint");
+        svc.persist_refresh_jti_from_pair(&session, user_id)
+            .await
+            .expect("a session of the owner");
+
+        let again = setup(ticket.clone()).await;
+        let code = build_totp(
+            decode_secret(&secret).expect("decode secret"),
+            format!("test-{user_id}"),
+        )
+        .expect("totp")
+        .generate_current()
+        .expect("code");
+        let complete = enroll_complete(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(TotpEnrollCompleteRequest {
+                totp_token: ticket,
+                code,
+            }),
+        )
+        .await;
+
+        let after = svc.load_active_user(user_id).await.expect("user");
+        let (live, used): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM refresh_token_jti \
+                     WHERE user_id = $1 AND revoked_at IS NULL), \
+                    (SELECT COUNT(*) FROM totp_pending_jti WHERE user_id = $1)",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+        tdh::cleanup_user(&pool, user_id).await;
+        let _ = std::fs::remove_dir_all(&storage_dir);
+
+        assert!(matches!(again, Err(AppError::Authentication(_))));
+        assert!(matches!(complete, Err(AppError::Authentication(_))));
+        assert!(!after.totp_enabled, "no authenticator was enrolled");
+        assert_eq!(after.totp_secret, Some(secret), "the secret is unchanged");
+        assert_eq!((live, used), (1, 0), "live sessions, used tickets");
+    }
+
+    /// GHSA-6xq2-hhr6-v5wg: a password change that commits after the ticket and
+    /// the code were checked still stops the enrollment. The change holds the
+    /// user row, so the enrollment reads the old value and then waits to write.
+    #[tokio::test]
+    async fn enrollment_refuses_a_password_change_that_lands_while_it_runs() {
+        let Some(pool) = crate::testing::try_pool_with(6).await else {
+            return;
+        };
+        let (user_id, state, ticket, storage_dir) = enrollment_fixture(&pool).await;
+        let setup = enroll_setup(
+            State(state.clone()),
+            Json(TotpEnrollSetupRequest {
+                totp_token: ticket.clone(),
+            }),
+        )
+        .await
+        .expect("enroll setup");
+        let code = build_totp(
+            decode_secret(&setup.0.secret).expect("decode secret"),
+            format!("test-{user_id}"),
+        )
+        .expect("totp")
+        .generate_current()
+        .expect("code");
+
+        let mut change = pool.begin().await.expect("begin");
+        let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *change)
+            .await
+            .expect("backend pid");
+        sqlx::query("UPDATE users SET password_changed_at = NOW() WHERE id = $1")
+            .bind(user_id)
+            .execute(&mut *change)
+            .await
+            .expect("change the password");
+        let enrollment = tokio::spawn(enroll_complete(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(TotpEnrollCompleteRequest {
+                totp_token: ticket,
+                code,
+            }),
+        ));
+        // Ten bcrypt hashes come first, so allow a minute.
+        let mut waits = false;
+        for _ in 0..600 {
+            waits = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(holder)
+            .fetch_one(&pool)
+            .await
+            .expect("read lock waits");
+            if waits || enrollment.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        change.commit().await.expect("commit the change");
+        let result = enrollment.await.expect("enrollment task").map(|_| ());
+        let enabled: bool = sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read totp_enabled");
+        tdh::cleanup_user(&pool, user_id).await;
+        let _ = std::fs::remove_dir_all(&storage_dir);
+
+        assert!(waits, "the enrollment should wait for the user row");
+        assert!(matches!(result, Err(AppError::Authentication(_))));
+        assert!(!enabled, "the old password's authenticator was enrolled");
+    }
+
     /// Enforcement that only bites at the next login is not enforcement: a user
     /// the policy covers must not be able to turn 2FA off on the current
     /// session.
@@ -3141,6 +3364,44 @@ mod totp_management_credential_tests {
         assert!(still_enabled, "a refused disable must leave TOTP enabled");
         assert_eq!(session_status, StatusCode::OK);
         assert_eq!(setup_status, StatusCode::OK);
+    }
+
+    /// A session from before the `session` claim must sign in again: a refresh
+    /// does not open the TOTP routes to it (GHSA-6fww-xrgr-9gpp).
+    #[tokio::test]
+    async fn a_refresh_does_not_let_an_old_session_manage_totp() {
+        let Some(rig) = Rig::without_totp().await else {
+            return;
+        };
+        let auth = rig.auth_service();
+        // `generate_tokens` omits the claim, as every sign-in did before.
+        let old = auth
+            .generate_tokens(&rig.user().await)
+            .expect("old session");
+        auth.persist_refresh_jti_from_pair(&old, rig.user_id)
+            .await
+            .expect("store the refresh token");
+        let (_, renewed) = auth
+            .refresh_tokens(&old.refresh_token)
+            .await
+            .expect("the old session still refreshes");
+        let jwt = renewed.access_token;
+
+        let refused = [
+            rig.setup(&jwt).await.0,
+            rig.enable(&jwt, &rig.original_secret).await.0,
+            rig.disable(&jwt).await,
+        ];
+        let stored = rig.stored().await;
+        let (signed_in, _) = rig.setup(&rig.session().await).await;
+        rig.cleanup().await;
+        assert_eq!(
+            refused,
+            [StatusCode::FORBIDDEN; 3],
+            "setup, enable, disable"
+        );
+        assert_eq!(stored, (None, false, None), "nothing was stored");
+        assert_eq!(signed_in, StatusCode::OK, "control: a new sign-in");
     }
 
     /// A password login at `POST /auth/login` is an interactive session.
