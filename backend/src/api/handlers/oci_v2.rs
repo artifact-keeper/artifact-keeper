@@ -53403,7 +53403,7 @@ mod remote_pull_through_cache_tests {
                 assert!(body.contains("MANIFEST_UNKNOWN"), "{name}: {body}");
                 assert_eq!(security_warns(&logs), 0, "{name}: {logs}");
                 assert!(
-                    logs.contains("refused an anonymous manifest request")
+                    logs.contains("refused an anonymous request")
                         || logs.contains("anonymous bearer token"),
                     "{name}: {logs}"
                 );
@@ -60993,6 +60993,86 @@ mod upstream_failure_status_7437 {
                 (StatusCode::NOT_FOUND, false),
                 (StatusCode::NOT_FOUND, false),
             ]
+        );
+    }
+
+    /// A blob the registry redirects to another origin (a CDN or object
+    /// store) that answers `403` stays a miss for a credentialed Remote:
+    /// reqwest drops `Authorization` across origins, so the refusal says
+    /// nothing about the Remote's credentials and must not become `502
+    /// DENIED` with a `security` warning. A `403` from the registry itself
+    /// is still `502 DENIED`.
+    ///
+    /// FAILS BEFORE THE FIX (18baf35dc): the redirected blob answered `502
+    /// DENIED`.
+    #[tokio::test]
+    async fn a_refusal_from_a_redirect_to_another_origin_stays_a_miss_7437() {
+        use crate::services::upstream_auth::{
+            build_credentials_json, save_upstream_auth, UpstreamAuthType,
+        };
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        // Each redirect hop goes through the SSRF guard, which refuses
+        // loopback, so both origins sit on the allowlisted LAN address.
+        let (registry, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&registry);
+        let listener = std::net::TcpListener::bind((registry.address().ip(), 0)).expect("bind cdn");
+        let cdn = MockServer::builder().listener(listener).start().await;
+        Mock::given(path_regex(r"^/layer$"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&cdn)
+            .await;
+        Mock::given(path_regex(r"^/v2/redirected/blobs/"))
+            .respond_with(
+                ResponseTemplate::new(307)
+                    .insert_header("location", format!("{}/layer", cdn.uri())),
+            )
+            .mount(&registry)
+            .await;
+        Mock::given(path_regex(r"^/v2/refused/blobs/"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&registry)
+            .await;
+
+        let mut env = Env::new(pool, None).await;
+        let (remote, key) = env.repo("remote", Some(&registry.uri())).await;
+        save_upstream_auth(
+            &env.pool,
+            remote,
+            "basic",
+            &build_credentials_json(&UpstreamAuthType::Basic {
+                username: "svc-7437".to_string(),
+                password: Uuid::new_v4().simple().to_string(),
+            }),
+        )
+        .await
+        .expect("save upstream credentials");
+
+        let mut got = Vec::new();
+        for image in ["redirected", "refused"] {
+            for method in ["GET", "HEAD"] {
+                let (status, _headers, body) = env
+                    .send(method, &format!("/{key}/{image}/blobs/{DIGEST}"))
+                    .await;
+                got.push((image, status, method == "GET" && body.contains("DENIED")));
+            }
+        }
+        let cdn_asked = cdn.received_requests().await.unwrap_or_default().len();
+
+        env.cleanup().await;
+        assert_eq!(
+            got,
+            vec![
+                ("redirected", StatusCode::NOT_FOUND, false),
+                ("redirected", StatusCode::NOT_FOUND, false),
+                ("refused", StatusCode::BAD_GATEWAY, true),
+                ("refused", StatusCode::BAD_GATEWAY, false),
+            ]
+        );
+        assert!(
+            cdn_asked > 0,
+            "the redirect was followed to the other origin"
         );
     }
 
