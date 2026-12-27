@@ -16,7 +16,9 @@ A scan result is superseded when a newer complete scan of the same artifact
 and scan type exists and the result is outside both sets the server reads as
 "the current scans": the download gate's window (the latest complete scan and
 every scan created after it) and the latest completed scan the security
-counts use. Queued and running scans and `external` submissions are never
+counts use. When the result is a scan of the bytes the artifact holds now,
+the newer scan must be of the same bytes too: after other bytes were stored
+and the first ones written back, their own scan is still the current one. Queued and running scans and `external` submissions are never
 deleted. A dedup copy of a deleted scan keeps its own findings, and a
 `cve_history` entry that names it keeps its content; both lose only the link
 to it.

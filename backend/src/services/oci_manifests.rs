@@ -136,7 +136,9 @@ where
 // for a digest is therefore taken over EVERY live alias in the repository
 // (any refusal refuses; repository-wide rather than per image name, so it
 // fails closed), and a tag move carries a hold on the rewritten row over to
-// the bytes it named instead of handing it to the new digest.
+// the bytes it named instead of handing it to the new digest. An alias that
+// was deleted under a hold still counts (GHSA-x3pm-8w29-7whr,
+// `trashed_hold_sql`): the hold was decided on the bytes, not on the tag.
 
 /// The hold strength of the row aliased `$t`: rejected or a status this build
 /// does not recognise (4) over a permanent quarantine (3) over an explicit
@@ -164,6 +166,34 @@ macro_rules! hold_rank_sql {
             ".quarantine_status = 'quarantined' AND ",
             $t,
             ".quarantine_until > NOW() THEN 1 ELSE 0 END)"
+        )
+    };
+}
+
+/// Whether the `artifacts` row aliased `$t` is refused by a rejection: its
+/// own, or for an OCI manifest that of any alias of the same digest in the
+/// repository ([`alias_rows`], the rows the download gate evaluates): a live
+/// one, or in an OCI repository a deleted one, whose rejection still counts
+/// (`trashed_hold_sql`). A rejection is final, so replication treats such a
+/// row as withdrawn. The inner rows are aliased `rej` and `hr`, which a caller
+/// must not use for its own.
+macro_rules! rejected_row_sql {
+    ($t:literal) => {
+        concat!(
+            "(",
+            $t,
+            ".quarantine_status IS NOT DISTINCT FROM 'rejected' OR (",
+            $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!($t),
+            " AND EXISTS (SELECT 1 FROM artifacts rej \
+                 WHERE rej.repository_id = ",
+            $t,
+            ".repository_id AND rej.checksum_sha256 = ",
+            $t,
+            ".checksum_sha256 AND (rej.is_deleted = false OR ",
+            $crate::services::oci_manifests::oci_repository_sql!("rej"),
+            ") AND rej.quarantine_status = 'rejected' AND ",
+            $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("rej"),
+            ")))"
         )
     };
 }
@@ -227,6 +257,12 @@ macro_rules! stronger_hold_column_sql {
 /// passes a row with none) would otherwise lift it with the findings still
 /// open. An administrator releases it.
 ///
+/// A deleted tag's row is reused in place too, and its hold still counts
+/// (`trashed_hold_sql`). It is kept on a row that stays in the trash with the
+/// original `deleted_at`, at `<tag path>@<digest>`: no push can write that path
+/// (a tag has no `@`), and it is not the digest path, whose trashed row is the
+/// mark of a delete by digest (#4450).
+///
 /// One statement with the upsert, so the carry commits or rolls back with it.
 /// The upsert must read `carried` before it writes (`WHERE (SELECT COUNT(*)
 /// FROM carried) >= 0`): that runs the carry first, so `locked` locks the row
@@ -253,7 +289,7 @@ macro_rules! carry_moved_hold_cte {
             "WITH locked AS ( \
                  SELECT a.size_bytes, a.checksum_sha256, a.content_type, a.storage_key, \
                         a.uploaded_by, a.quarantine_status, a.quarantine_until, \
-                        a.quarantine_reason, a.quarantine_source, a.is_deleted \
+                        a.quarantine_reason, a.quarantine_source, a.is_deleted, a.deleted_at \
                  FROM artifacts a \
                  WHERE a.repository_id = $1 AND a.path = $2 \
                  FOR UPDATE \
@@ -263,10 +299,12 @@ macro_rules! carry_moved_hold_cte {
                         a.quarantine_reason, \
                         CASE WHEN a.quarantine_source = 'scan_policy' THEN 'admin' \
                              ELSE a.quarantine_source END AS quarantine_source, \
-                        'sha256:' || a.checksum_sha256 AS digest \
+                        'sha256:' || a.checksum_sha256 AS digest, a.is_deleted, a.deleted_at, \
+                        CASE WHEN a.is_deleted THEN $2::text || '@sha256:' \
+                             ELSE 'v2/' || $11::text || '/manifests/sha256:' END \
+                            || a.checksum_sha256 AS path \
                  FROM locked a \
-                 WHERE a.is_deleted = false \
-                   AND a.checksum_sha256 <> $6::bpchar \
+                 WHERE a.checksum_sha256 <> $6::bpchar \
                    AND ",
             $crate::services::oci_manifests::hold_rank_sql!("a"),
             " IN (1, 3, 4) \
@@ -274,21 +312,22 @@ macro_rules! carry_moved_hold_cte {
                  INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                                         checksum_sha256, content_type, storage_key, uploaded_by, \
                                         quarantine_status, quarantine_until, quarantine_reason, \
-                                        quarantine_source) \
-                 SELECT $1, 'v2/' || $11::text || '/manifests/' || m.digest, \
+                                        quarantine_source, is_deleted, deleted_at) \
+                 SELECT $1, m.path, \
                         $11::text || ':' || m.digest, m.digest, m.size_bytes, m.checksum_sha256, \
                         m.content_type, m.storage_key, m.uploaded_by, m.quarantine_status, \
-                        m.quarantine_until, m.quarantine_reason, m.quarantine_source \
+                        m.quarantine_until, m.quarantine_reason, m.quarantine_source, \
+                        m.is_deleted, m.deleted_at \
                  FROM moved m \
-                 WHERE 'v2/' || $11::text || '/manifests/' || m.digest <> $2 \
+                 WHERE m.path <> $2 \
                  ON CONFLICT (repository_id, path) DO UPDATE SET ",
             $crate::services::oci_manifests::stronger_hold_column_sql!("quarantine_status"),
             $crate::services::oci_manifests::stronger_hold_column_sql!("quarantine_until"),
             $crate::services::oci_manifests::stronger_hold_column_sql!("quarantine_reason"),
             $crate::services::oci_manifests::stronger_hold_column_sql!("quarantine_source"),
-            "is_deleted = false, \
+            "is_deleted = artifacts.is_deleted AND EXCLUDED.is_deleted, \
                      updated_at = NOW() \
-                 WHERE artifacts.is_deleted OR ",
+                 WHERE (artifacts.is_deleted AND NOT EXCLUDED.is_deleted) OR ",
             $crate::services::oci_manifests::carried_is_stronger_sql!(),
             " RETURNING artifacts.id \
              ) "
@@ -298,10 +337,85 @@ macro_rules! carry_moved_hold_cte {
 pub(crate) use carried_is_stronger_sql;
 pub(crate) use carry_moved_hold_cte;
 pub(crate) use hold_rank_sql;
+pub(crate) use rejected_row_sql;
 pub(crate) use stronger_hold_column_sql;
 
-/// One live `artifacts` row naming a manifest digest: a tag-path or a
-/// digest-path alias of the same stored manifest (#5457).
+/// Whether the `artifacts` row aliased `$t` (`a` when not given) belongs to an
+/// OCI repository. Other formats store ordinary files under the manifest path
+/// shapes.
+macro_rules! oci_repository_sql {
+    () => {
+        $crate::services::oci_manifests::oci_repository_sql!("a")
+    };
+    ($t:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM repositories hr WHERE hr.id = ",
+            $t,
+            ".repository_id \
+                 AND hr.format IN ('docker', 'podman', 'buildx', 'oras', \
+                                   'wasm_oci', 'helm_oci'))"
+        )
+    };
+}
+pub(crate) use oci_repository_sql;
+
+/// Whether `artifacts` row `a` is a deleted OCI manifest row whose hold still
+/// counts for its bytes (GHSA-x3pm-8w29-7whr). Deleting the reference a hold
+/// was made through must not lift it: the bytes stay reachable under their
+/// other tags, by digest while an index references them, and by a new push.
+///
+/// A rejection, a permanent quarantine and a status this build does not
+/// recognise count. A timed upload hold counts, until it expires, only while
+/// no live row names the bytes: a live row had an upload hold of its own.
+/// The reader adds the manifest path shape for `a`.
+macro_rules! trashed_hold_sql {
+    () => {
+        concat!(
+            "(a.is_deleted = true AND ",
+            $crate::services::oci_manifests::hold_rank_sql!("a"),
+            " IN (1, 3, 4) AND ",
+            $crate::services::oci_manifests::oci_repository_sql!(),
+            " AND (",
+            $crate::services::oci_manifests::hold_rank_sql!("a"),
+            " <> 1 OR NOT EXISTS ( \
+                   SELECT 1 FROM artifacts l \
+                    WHERE l.repository_id = a.repository_id \
+                      AND l.checksum_sha256 = a.checksum_sha256 \
+                      AND l.is_deleted = false AND ",
+            $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("l"),
+            ")))"
+        )
+    };
+}
+pub(crate) use trashed_hold_sql;
+
+/// The ids of the deleted rows that name the same image as the OCI manifest
+/// row `$1`, for a release to free with it (GHSA-x3pm-8w29-7whr): a hold on one
+/// of them counts for the image, and nobody can reach the row to release it.
+/// None when `$1` is itself rejected. The reader says which holds it lifts.
+macro_rules! deleted_alias_ids_sql {
+    () => {
+        concat!(
+            "(SELECT a.id FROM artifacts n JOIN artifacts a \
+                  ON a.repository_id = n.repository_id \
+                 AND a.checksum_sha256 = n.checksum_sha256 \
+               WHERE n.id = $1 AND ",
+            $crate::services::oci_manifests::hold_rank_sql!("n"),
+            " < 4 AND ",
+            $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("n"),
+            " AND ",
+            $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+            " AND a.is_deleted = true AND ",
+            $crate::services::oci_manifests::oci_repository_sql!(),
+            ")"
+        )
+    };
+}
+pub(crate) use deleted_alias_ids_sql;
+
+/// One `artifacts` row the gate of a manifest digest reads: a live tag-path or
+/// digest-path alias of the stored manifest (#5457), or one deleted under a
+/// hold that still counts (`trashed_hold_sql`).
 #[derive(Debug, Clone)]
 pub(crate) struct AliasRow {
     pub id: Uuid,
@@ -341,7 +455,9 @@ macro_rules! alias_rows_sql {
             "SELECT a.id, a.repository_id, a.checksum_sha256::text, a.created_at, \
                     a.quarantine_status, a.quarantine_until ",
             $from_where,
-            " AND a.is_deleted = false AND ",
+            " AND (a.is_deleted = false OR ",
+            $crate::services::oci_manifests::trashed_hold_sql!(),
+            ") AND ",
             crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
             " ORDER BY CASE a.quarantine_status WHEN 'rejected' THEN 0 \
                        WHEN 'quarantined' THEN 1 ELSE 2 END, a.path"
@@ -361,7 +477,8 @@ fn alias_row(t: AliasRowTuple) -> AliasRow {
 }
 
 /// Every live manifest-shaped `artifacts` row of `repo_id` carrying one of
-/// `digests`, whatever path (tag or digest) it sits at. The rows the native
+/// `digests`, whatever path (tag or digest) it sits at, and every one deleted
+/// under a hold that still counts (`trashed_hold_sql`). The rows the native
 /// manifest gate and the MCP backing gate both evaluate (#5457): the decision
 /// follows the stored bytes, not one alias. The checksum is compared as
 /// `bpchar` so `idx_artifacts_checksum` serves the lookup (#4426).
@@ -433,6 +550,27 @@ pub(crate) async fn manifest_checksum(
     .await
 }
 
+/// The checksum of a live row a tag push writes (`v2/<name>/manifests/<ref>`
+/// in an OCI repository): what an administrator's action without a digest
+/// binds to, because the tag can move. `None` for every other row, also one
+/// [`manifest_checksum`] matches by its path: `app/manifest.json` is an
+/// ordinary file in any repository, as the generic upload route can write it
+/// into an OCI one too (GHSA-qj5p-g25j-f7cx).
+pub(crate) async fn oci_manifest_checksum(
+    db: impl sqlx::PgExecutor<'_>,
+    artifact_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT TRIM(a.checksum_sha256) FROM artifacts a \
+         WHERE a.id = $1 AND a.is_deleted = false \
+           AND a.path LIKE 'v2/%/manifests/%' AND ",
+        oci_repository_sql!()
+    ))
+    .bind(artifact_id)
+    .fetch_optional(db)
+    .await
+}
+
 /// The image name of a tag- or digest-path manifest row
 /// (`v2/<name>/manifests/<ref>`), or `None` for another layout.
 fn manifest_row_image(path: &str) -> Option<&str> {
@@ -450,8 +588,11 @@ fn manifest_row_image(path: &str) -> Option<&str> {
 /// digest-path row is created from the registry's record of the manifest, as
 /// a tag move creates it for a held tag; a digest deleted by digest (its
 /// soft-deleted digest row remains) or no longer recorded is [`HoldTarget::Gone`].
+///
+/// On a connection: a scan grading resolves the target on the connection
+/// that holds its lock (GHSA-mqh5-628r-f48r).
 pub(crate) async fn hold_target(
-    db: &PgPool,
+    db: &mut sqlx::PgConnection,
     artifact_id: Uuid,
     seen: &str,
 ) -> Result<HoldTarget, sqlx::Error> {
@@ -463,7 +604,7 @@ pub(crate) async fn hold_target(
 /// to release, and creating one would leave a new row behind a refused
 /// request.
 pub(crate) async fn hold_target_with(
-    db: &PgPool,
+    db: &mut sqlx::PgConnection,
     artifact_id: Uuid,
     seen: &str,
     create: bool,
@@ -474,7 +615,7 @@ pub(crate) async fn hold_target_with(
         crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!()
     ))
     .bind(artifact_id)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
     let Some((repo_id, path, checksum)) = current else {
         return Ok(HoldTarget::Same);
@@ -496,7 +637,7 @@ pub(crate) async fn hold_target_with(
     .bind(repo_id)
     .bind(seen)
     .bind(digest_path.as_deref())
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
     let created = match (alias, image, digest_path.as_deref()) {
         (Some(id), _, _) => Some(id),
@@ -517,7 +658,7 @@ pub(crate) async fn hold_target_with(
                 &held_digest,
             ))
             .bind(&held_digest)
-            .fetch_optional(db)
+            .fetch_optional(&mut *db)
             .await?
         }
         _ => None,
@@ -546,7 +687,8 @@ pub(crate) fn is_manifest_path(path: &str) -> bool {
 /// The download gate of the live artifact at `(repository_id, path)`, for a
 /// route that addresses an artifact by path (the generic download, the tree
 /// content read). An OCI manifest row is gated with every alias of its
-/// digest, as the native pull is (#5457); anything else, or a path with no
+/// digest, as the native pull is (#5457), and by the indexes that reference it
+/// ([`enforce_parent_hold_gate`]); anything else, or a path with no
 /// live row, is [`enforce_download_gate`] of that row as before.
 ///
 /// [`enforce_download_gate`]: crate::services::quarantine_service::enforce_download_gate
@@ -569,12 +711,120 @@ pub(crate) async fn enforce_path_download_gate(
         let rows: Vec<AliasRow> = rows.into_iter().map(alias_row).collect();
         if rows.iter().any(|r| r.id == artifact_id) {
             let gate: Vec<_> = rows.iter().map(AliasRow::gate_row).collect();
-            return qs::enforce_download_gate_rows(db, &gate)
+            qs::enforce_download_gate_rows(db, &gate)
                 .await
-                .map_err(|(_, e)| e);
+                .map_err(|(_, e)| e)?;
+            let digest = format!("sha256:{}", rows[0].checksum.trim());
+            return enforce_parent_hold_gate(db, rows[0].repository_id, &digest).await;
         }
     }
     qs::enforce_download_gate(db, artifact_id).await
+}
+
+/// Every `(child, parent)` index edge at or above digest `$2` in repository
+/// `$1`. `UNION` drops repeated edges, so a cycle ends the recursion.
+const PARENT_EDGES_SQL: &str = r#"
+    WITH RECURSIVE up(child, parent) AS (
+        SELECT child_digest, parent_digest
+          FROM oci_manifest_refs
+         WHERE repository_id = $1 AND child_digest = $2
+        UNION
+        SELECT r.child_digest, r.parent_digest
+          FROM up
+          JOIN oci_manifest_refs r
+            ON r.repository_id = $1 AND r.child_digest = up.parent
+    )
+    SELECT child, parent FROM up
+"#;
+
+/// Which of digests `$2` a tag names in repository `$1`. A push by digest
+/// records the digest itself as the tag, which does not count.
+const TAGGED_DIGESTS_SQL: &str = "SELECT DISTINCT manifest_digest FROM oci_tags \
+     WHERE repository_id = $1 AND manifest_digest = ANY($2) AND tag <> manifest_digest";
+
+/// Refuse a platform manifest that is reachable only through held indexes
+/// (GHSA-xw69-gwpx-fgm4).
+///
+/// A hold on a multi-platform image is recorded on the row of its index, while
+/// the manifests a client runs are the index's children, with rows of their
+/// own. The caller has already gated `digest` itself. This adds the holds of
+/// the indexes above it: a manifest that at least one index references is
+/// served when a tag names it, or when one of those indexes is not held and is
+/// itself served by the same rule. A manifest no index references passes.
+///
+/// Holds only: the scan policy is decided on the row being pulled, and an
+/// index has no scan result of its own to decide on. An error refuses.
+pub(crate) async fn enforce_parent_hold_gate(
+    db: &PgPool,
+    repo_id: Uuid,
+    digest: &str,
+) -> crate::error::Result<()> {
+    use crate::error::AppError;
+    use crate::services::quarantine_service as qs;
+    let database = |e: sqlx::Error| AppError::Database(e.to_string());
+
+    let edges: Vec<(String, String)> = sqlx::query_as(PARENT_EDGES_SQL)
+        .bind(repo_id)
+        .bind(digest)
+        .fetch_all(db)
+        .await
+        .map_err(database)?;
+    if edges.is_empty() {
+        return Ok(());
+    }
+    let parents: Vec<&str> = edges.iter().map(|(_, parent)| parent.as_str()).collect();
+    let now = chrono::Utc::now();
+    let mut held = alias_rows(db, repo_id, &parents).await.map_err(database)?;
+    held.retain(|row| {
+        qs::check_download_allowed(row.quarantine_status.as_deref(), row.quarantine_until, now)
+            .is_err()
+    });
+    if held.is_empty() {
+        return Ok(());
+    }
+    let mut digests = parents;
+    digests.push(digest);
+    let tagged: Vec<String> = sqlx::query_scalar(TAGGED_DIGESTS_SQL)
+        .bind(repo_id)
+        .bind(&digests)
+        .fetch_all(db)
+        .await
+        .map_err(database)?;
+    let is_tagged = |d: &str| tagged.iter().any(|t| t == d);
+    let is_held = |d: &str| {
+        held.iter()
+            .any(|row| d.strip_prefix("sha256:") == Some(row.checksum.trim()))
+    };
+    if served_through_an_index(digest, &edges, is_tagged, is_held) {
+        return Ok(());
+    }
+    let gate: Vec<_> = held.iter().map(AliasRow::gate_row).collect();
+    qs::enforce_hold_gate_rows(db, &gate).await
+}
+
+/// The decision of [`enforce_parent_hold_gate`] over the `(child, parent)`
+/// edges above `digest`: whether a chain of indexes that are not held leads
+/// from it to a manifest that is tagged or that no index references.
+fn served_through_an_index(
+    digest: &str,
+    edges: &[(String, String)],
+    is_tagged: impl Fn(&str) -> bool,
+    is_held: impl Fn(&str) -> bool,
+) -> bool {
+    let mut seen = std::collections::HashSet::from([digest]);
+    let mut open = vec![digest];
+    while let Some(current) = open.pop() {
+        let mut parents = edges
+            .iter()
+            .filter(|(child, _)| child == current)
+            .map(|(_, parent)| parent.as_str())
+            .peekable();
+        if is_tagged(current) || parents.peek().is_none() {
+            return true;
+        }
+        open.extend(parents.filter(|p| !is_held(p) && seen.insert(*p)));
+    }
+    false
 }
 
 /// Whether a manifest delete that has just removed the digest's last tag also

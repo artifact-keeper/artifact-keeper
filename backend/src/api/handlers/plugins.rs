@@ -385,25 +385,45 @@ pub async fn get_plugin(
 }
 
 /// Uninstall plugin
+///
+/// A WASM plugin goes with its format key and its module. While repositories
+/// use its format this is refused unless `force` is set.
 #[utoipa::path(
     delete,
     path = "/{id}",
     context_path = "/api/v1/plugins",
     tag = "plugins",
     params(
-        ("id" = Uuid, Path, description = "Plugin ID")
+        ("id" = Uuid, Path, description = "Plugin ID"),
+        UninstallQuery,
     ),
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Plugin uninstalled successfully"),
         (status = 404, description = "Plugin not found"),
+        (status = 409, description = "Repositories use the plugin's format"),
     )
 )]
 pub async fn uninstall_plugin(
     State(state): State<SharedState>,
     Extension(_auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
+    Query(query): Query<UninstallQuery>,
 ) -> Result<()> {
+    // Records made by `POST /plugins` have source type `core` and no module.
+    let is_wasm: bool =
+        sqlx::query_scalar("SELECT source_type <> 'core' FROM plugins WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .ok_or_else(|| AppError::NotFound("Plugin not found".to_string()))?;
+    if is_wasm {
+        return wasm_service(&state)?
+            .uninstall_plugin(id, query.force.unwrap_or(false))
+            .await;
+    }
+
     let result = sqlx::query!("DELETE FROM plugins WHERE id = $1", id)
         .execute(&state.db)
         .await
@@ -693,6 +713,9 @@ pub struct PluginInstallResponse {
 }
 
 /// Install a plugin from a Git repository (T021)
+///
+/// When the plugin is installed already and keeps its format key, this
+/// version replaces it.
 #[utoipa::path(
     post,
     path = "/install/git",
@@ -718,11 +741,18 @@ pub async fn install_from_git(
         name: result.name,
         version: result.version,
         format_key: result.format_key,
-        message: "Plugin installed successfully".to_string(),
+        message: if result.updated {
+            "Plugin updated successfully".to_string()
+        } else {
+            "Plugin installed successfully".to_string()
+        },
     }))
 }
 
 /// Install a plugin from a ZIP file (T034)
+///
+/// When the plugin is installed already and keeps its format key, this
+/// version replaces it.
 #[utoipa::path(
     post,
     path = "/install/zip",
@@ -771,7 +801,11 @@ pub async fn install_from_zip(
         name: result.name,
         version: result.version,
         format_key: result.format_key,
-        message: "Plugin installed successfully from ZIP".to_string(),
+        message: if result.updated {
+            "Plugin updated successfully from ZIP".to_string()
+        } else {
+            "Plugin installed successfully from ZIP".to_string()
+        },
     }))
 }
 
@@ -813,21 +847,34 @@ pub struct EventsQuery {
     context_path = "/api/v1/plugins",
     tag = "plugins",
     params(
-        ("id" = Uuid, Path, description = "Plugin ID")
+        ("id" = Uuid, Path, description = "Plugin ID"),
+        ReloadQuery,
     ),
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Plugin reloaded successfully", body = WasmPluginResponse),
+        (status = 409, description = "The source holds a lower version and signing is required"),
     )
 )]
 pub async fn reload_plugin(
     State(state): State<SharedState>,
     Extension(_auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
+    Query(query): Query<ReloadQuery>,
 ) -> Result<Json<WasmPluginResponse>> {
-    let plugin = wasm_service(&state)?.reload_plugin(id).await?;
+    let plugin = wasm_service(&state)?
+        .reload_plugin_with(id, query.allow_downgrade.unwrap_or(false))
+        .await?;
 
     Ok(Json(WasmPluginResponse::from(plugin)))
+}
+
+/// Options for reloading a plugin
+#[derive(Debug, Deserialize, IntoParams, ToSchema)]
+pub struct ReloadQuery {
+    /// Accept a version lower than the installed one. Without it such a
+    /// reload is refused when plugin signing is required.
+    pub allow_downgrade: Option<bool>,
 }
 
 /// Request for uninstalling a plugin
@@ -875,7 +922,10 @@ impl From<crate::models::plugin::Plugin> for WasmPluginResponse {
             status: format!("{:?}", p.status).to_lowercase(),
             plugin_type: format!("{:?}", p.plugin_type).to_lowercase(),
             source_type: format!("{:?}", p.source_type).to_lowercase(),
-            source_url: p.source_url,
+            source_url: p
+                .source_url
+                .as_deref()
+                .map(crate::services::wasm_plugin_service::redact_plugin_source),
             source_ref: p.source_ref,
             capabilities: p.capabilities,
             resource_limits: p.resource_limits,
@@ -1192,6 +1242,7 @@ pub async fn install_from_local(
         PluginInstallResponse,
         EventsQuery,
         WasmPluginResponse,
+        ReloadQuery,
         UninstallQuery,
         ListFormatsQuery,
         TestFormatRequest,
@@ -1959,6 +2010,131 @@ mod tests {
         // Free-form config with no callback URLs is unaffected.
         let cfg = serde_json::json!({ "rules": { "max_size_bytes": 1024 } });
         assert!(validate_plugin_config_urls(&cfg).is_ok());
+    }
+
+    /// `DELETE /plugins/{id}` removes a WASM plugin with the format key it
+    /// owns, refuses while a repository uses that format unless forced, and
+    /// never removes a key the plugin does not own. Control: a record without
+    /// a module is deleted as before.
+    #[tokio::test]
+    async fn test_delete_plugin_removes_its_format_key() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::plugin_registry::PluginRegistry;
+        use axum::http::StatusCode;
+        use std::sync::Arc;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = tdh::build_state(pool.clone(), &dir.path().to_string_lossy());
+        Arc::get_mut(&mut state)
+            .expect("fresh state")
+            .wasm_plugin_service = Some(Arc::new(WasmPluginService::new(
+            pool.clone(),
+            Arc::new(PluginRegistry::new().expect("registry")),
+            dir.path().to_path_buf(),
+            false,
+            None,
+        )));
+        let auth = tdh::admin_auth(Uuid::new_v4(), "admin");
+        let delete = |id: Uuid, query: &'static str| {
+            let app = tdh::router_with_auth_ext(admin_router(), state.clone(), auth.clone());
+            let req = axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!("/{id}{query}"))
+                .body(axum::body::Body::empty())
+                .expect("request");
+            async move { tdh::send(app, req).await.0 }
+        };
+        // A plugin row of `source_type` naming format key `key`.
+        let insert = |source_type: &'static str, key: String| {
+            let pool = pool.clone();
+            async move {
+                let id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO plugins (id, name, version, display_name, status, plugin_type, \
+                                          source_type, manifest) \
+                     VALUES ($1, $2, '1.0.0', 'Delete test', 'active', 'format_handler', \
+                             $3::plugin_source_type, $4)",
+                )
+                .bind(id)
+                .bind(format!("del-{}", id.simple()))
+                .bind(source_type)
+                .bind(serde_json::json!({ "format": { "key": key } }))
+                .execute(&pool)
+                .await
+                .expect("insert plugin");
+                id
+            }
+        };
+        let key_exists = |key: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM format_handlers WHERE format_key = $1)",
+                )
+                .bind(key)
+                .fetch_one(&pool)
+                .await
+                .expect("format key")
+            }
+        };
+
+        let key = format!("del-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let owner = insert("wasm_zip", key.clone()).await;
+        sqlx::query(
+            "INSERT INTO format_handlers (format_key, plugin_id, handler_type, display_name) \
+             VALUES ($1, $2, 'wasm', 'Delete test')",
+        )
+        .bind(&key)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .expect("insert format key");
+        let (repo_id, _, repo_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        sqlx::query("UPDATE repositories SET format_key = $2 WHERE id = $1")
+            .bind(repo_id)
+            .bind(&key)
+            .execute(&pool)
+            .await
+            .expect("repository of the plugin's format");
+        let stray = insert("wasm_zip", "npm".to_string()).await;
+        let record = insert("core", key.clone()).await;
+
+        let stray_deleted = delete(stray, "").await;
+        let npm_kept = key_exists("npm".to_string()).await;
+        let record_deleted = delete(record, "").await;
+        let key_kept = key_exists(key.clone()).await;
+        let in_use = delete(owner, "").await;
+        let forced = delete(owner, "?force=true").await;
+        let key_left = key_exists(key.clone()).await;
+        let missing = delete(owner, "").await;
+
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("clean up repository");
+        sqlx::query("DELETE FROM plugins WHERE id = ANY($1)")
+            .bind(vec![owner, stray, record])
+            .execute(&pool)
+            .await
+            .expect("clean up plugins");
+        sqlx::query("DELETE FROM format_handlers WHERE format_key = $1")
+            .bind(&key)
+            .execute(&pool)
+            .await
+            .expect("clean up key");
+        let _ = std::fs::remove_dir_all(repo_dir);
+
+        assert_eq!(stray_deleted, StatusCode::OK);
+        assert!(npm_kept, "a key the plugin does not own is kept");
+        assert_eq!(record_deleted, StatusCode::OK, "control");
+        assert!(key_kept, "control: a record without a module owns no key");
+        assert_eq!(in_use, StatusCode::CONFLICT, "a repository uses the format");
+        assert_eq!(forced, StatusCode::OK);
+        assert!(!key_left, "the plugin's format key goes with it");
+        assert_eq!(missing, StatusCode::NOT_FOUND);
     }
 
     /// #4671: the unimplemented local-path install answered 500 (an alerting

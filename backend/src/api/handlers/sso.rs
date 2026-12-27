@@ -294,6 +294,26 @@ async fn fetch_oidc_discovery(issuer_url: &str) -> Result<serde_json::Value> {
         .map_err(|e| AppError::Internal(format!("Failed to parse OIDC discovery: {e}")))
 }
 
+/// Send the token request `form`, which carries the client secret, to
+/// `token_endpoint` and return its JSON answer. A redirect to another origin is
+/// not followed ([`credentialed_sso_client`]) and fails with its status.
+///
+/// [`credentialed_sso_client`]: crate::services::http_client::credentialed_sso_client
+async fn request_oidc_tokens(
+    token_endpoint: &str,
+    form: &[(&str, &str)],
+) -> Result<serde_json::Value> {
+    let response = crate::services::http_client::credentialed_sso_client()
+        .post(token_endpoint)
+        .form(form)
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("Token exchange failed: {e}")))?;
+    crate::services::http_client::read_idp_token_response(response, "OIDC token endpoint")
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to parse token response: {e}")))
+}
+
 /// Build the [`SamlService`] for a stored config with the ACS URL the caller
 /// resolved for *this* request.
 ///
@@ -789,18 +809,7 @@ async fn oidc_callback_inner(
     if let Some(verifier) = pkce_code_verifier.as_deref() {
         form.push(("code_verifier", verifier));
     }
-    let token_exchange_response = http_client
-        .post(token_endpoint)
-        .form(&form)
-        .send()
-        .await
-        .map_err(|e| AppError::Internal(format!("Token exchange failed: {e}")))?;
-    let token_response: serde_json::Value = crate::services::http_client::read_idp_token_response(
-        token_exchange_response,
-        "OIDC token endpoint",
-    )
-    .await
-    .map_err(|e| AppError::Internal(format!("Failed to parse token response: {e}")))?;
+    let token_response = request_oidc_tokens(token_endpoint, &form).await?;
 
     let id_token = token_response["id_token"]
         .as_str()
@@ -4848,6 +4857,52 @@ mod tests {
         assert!(userinfo_groups_enabled(
             &serde_json::json!({ "fetch_userinfo_groups": "yes" })
         ));
+    }
+
+    /// The client secret stays on the token endpoint's origin, also on a 307
+    /// or 308, which repeat the form body.
+    #[tokio::test]
+    async fn test_token_request_does_not_follow_a_redirect_to_another_origin() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let (idp, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&idp);
+        for status in [307, 308] {
+            let (moved, renamed) = (format!("/moved-{status}"), format!("/renamed-{status}"));
+            let other = tdh::mount_redirects(&idp, status, &moved, &renamed, "/token").await;
+            for server in [&idp, &other] {
+                wiremock::Mock::given(wiremock::matchers::path("/token"))
+                    .respond_with(
+                        wiremock::ResponseTemplate::new(200)
+                            .set_body_json(serde_json::json!({"id_token": "t"})),
+                    )
+                    .mount(server)
+                    .await;
+            }
+            let form = [("client_id", "ak"), ("client_secret", "s3cret")];
+            let refused = request_oidc_tokens(&format!("{}{moved}", idp.uri()), &form).await;
+            let followed = request_oidc_tokens(&format!("{}{renamed}", idp.uri()), &form).await;
+
+            let at_other = other.received_requests().await.unwrap_or_default();
+            assert!(
+                at_other.is_empty(),
+                "{status} repeated the form: {at_other:?}"
+            );
+            assert!(refused.is_err(), "{status}: {refused:?}");
+            assert_eq!(
+                followed.expect("control: a redirect on the same origin")["id_token"],
+                "t"
+            );
+        }
+        let sent = idp.received_requests().await.unwrap_or_default();
+        assert_eq!(
+            sent.iter()
+                .filter(|r| r.url.path() == "/token"
+                    && String::from_utf8_lossy(&r.body).contains("client_secret=s3cret"))
+                .count(),
+            2,
+            "control: the same origin gets the form again"
+        );
     }
 
     // -----------------------------------------------------------------------

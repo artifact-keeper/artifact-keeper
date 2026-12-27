@@ -143,61 +143,50 @@ pub(crate) async fn queue_push_sync_tasks_now(
         .await;
 }
 
-/// Remove any soft-deleted artifact at the given `(repository_id, path)` so
-/// that a subsequent INSERT won't violate the UNIQUE constraint.  This is a
-/// fire-and-forget cleanup: if the DELETE fails or finds nothing we just
-/// continue with the INSERT.
-pub async fn cleanup_soft_deleted_artifact(
-    db: &sqlx::PgPool,
-    repository_id: uuid::Uuid,
-    path: &str,
-) {
-    let _ = sqlx::query(
-        "DELETE FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = true",
-    )
-    .bind(repository_id)
-    .bind(path)
-    .execute(db)
-    .await;
-}
-
-/// [`cleanup_soft_deleted_artifact`] for a write whose new row stores its
-/// bytes under `new_storage_key` (#5675): a purged row that named another
-/// key (a Git LFS object stored under the legacy flat key before #5672,
+/// Remove any soft-deleted artifact at `(repository_id, path)`, so that a
+/// subsequent INSERT won't violate the UNIQUE constraint, for a write whose
+/// new row stores its bytes under `new_storage_key` (#5675): a purged row that
+/// named another key (a Git LFS object stored under the legacy flat key before #5672,
 /// re-pushed under its repository-scoped key) hands that key to the storage
 /// GC as a candidate, the way a conditional replace does
 /// (`record_replaced_object_gc_candidate`). Without it the old object was an
 /// orphan the row-driven GC no longer saw. The candidate sweep deletes the
-/// object only if nothing else references the key. Fire-and-forget like the
-/// plain cleanup: a failure only leaves the old object where it was.
+/// object only if nothing else references the key. A purged release is recorded
+/// in [`crate::services::release_ledger`] in the same transaction, and a
+/// failure fails the write (GHSA-2f3m-rx6c-qp6f).
 pub async fn cleanup_soft_deleted_artifact_reclaiming(
     db: &sqlx::PgPool,
     repository_id: uuid::Uuid,
     location: &crate::storage::StorageLocation,
     path: &str,
     new_storage_key: &str,
-) {
+) -> crate::error::Result<()> {
+    use crate::error::AppError;
     let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(location);
-    if let Err(e) = sqlx::query(
-        "WITH purged AS ( \
-             DELETE FROM artifacts \
-              WHERE repository_id = $1 AND path = $2 AND is_deleted = true \
-             RETURNING storage_key) \
-         INSERT INTO oci_gc_candidates \
-             (storage_key, storage_backend, storage_path, source_repository_id) \
-         SELECT DISTINCT storage_key, $3, $4, $1 FROM purged WHERE storage_key <> $5 \
-         ON CONFLICT (storage_backend, storage_path, storage_key) DO NOTHING",
-    )
-    .bind(repository_id)
-    .bind(path)
-    .bind(&scope.backend)
-    .bind(&scope.path)
-    .bind(new_storage_key)
-    .execute(db)
-    .await
-    {
-        tracing::warn!(%repository_id, path, error = %e, "soft-deleted artifact cleanup failed");
+    let mut tx = db.begin().await.map_err(AppError::from)?;
+    // The row lock before the candidate slot, the order storage GC takes them.
+    let old_key = crate::services::release_ledger::lock_deleted_row(&mut tx, repository_id, path)
+        .await
+        .map_err(AppError::from)?;
+    if let Some(old_key) = old_key.filter(|key| key != new_storage_key) {
+        sqlx::query(
+            "INSERT INTO oci_gc_candidates \
+                 (storage_key, storage_backend, storage_path, source_repository_id) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (storage_backend, storage_path, storage_key) DO NOTHING",
+        )
+        .bind(&old_key)
+        .bind(&scope.backend)
+        .bind(&scope.path)
+        .bind(repository_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(AppError::from)?;
     }
+    crate::services::release_ledger::purge_deleted_row(&mut tx, None, repository_id, path)
+        .await
+        .map_err(AppError::from)?;
+    tx.commit().await.map_err(AppError::from)
 }
 
 /// Remove any soft-deleted artifact at `(repository_id, path)` so a subsequent
@@ -218,7 +207,52 @@ pub async fn cleanup_soft_deleted_artifact_reclaiming(
 /// too. Re-uploading the IDENTICAL bytes (idempotent republish / undelete) and
 /// genuine mutable index files are always allowed — the purge proceeds as
 /// before.
+///
+/// The purge commits before the caller has stored anything, so a purged
+/// release is recorded in [`crate::services::release_ledger`] in the same
+/// transaction: a publish that fails afterwards (a quota, a storage error)
+/// leaves the version reserved for its own bytes, not free for others
+/// (GHSA-2f3m-rx6c-qp6f). An error here fails the publish.
 pub async fn cleanup_soft_deleted_artifact_checked(
+    db: &sqlx::PgPool,
+    format: &crate::models::repository::RepositoryFormat,
+    repository_id: uuid::Uuid,
+    path: &str,
+    new_checksum_sha256: &str,
+) -> crate::error::Result<()> {
+    refuse_trashed_release_swap(db, format, repository_id, path, new_checksum_sha256).await?;
+    use crate::error::AppError;
+    use crate::services::release_ledger;
+    let mut tx = db.begin().await.map_err(AppError::from)?;
+    let purged = release_ledger::purge_deleted_row(&mut tx, Some(format), repository_id, path)
+        .await
+        .map_err(AppError::from)?;
+    // Decided again on the row removed: one trashed since the check above is
+    // put back by the rollback.
+    if purged.is_some_and(|row| {
+        release_ledger::is_release_row(format, path, row.version.as_deref())
+            && !row
+                .checksum_sha256
+                .trim()
+                .eq_ignore_ascii_case(new_checksum_sha256)
+    }) {
+        return Err(AppError::Conflict(
+            "Artifact version already exists and is immutable".to_string(),
+        ));
+    }
+    tx.commit().await.map_err(AppError::from)
+}
+
+/// The check half of [`cleanup_soft_deleted_artifact_checked`], purging
+/// nothing: `Conflict` when a trashed *released* row sits at
+/// `(repository_id, path)` with a checksum other than `new_checksum_sha256`,
+/// or, once storage GC has removed the trashed row, when the release it
+/// recorded there has other bytes ([`crate::services::release_ledger`]).
+/// A copy that writes its object before it may clear the tombstone (a
+/// promotion re-uses the source's storage key, which on a per-repository
+/// filesystem backend is the trashed row's key) runs this before the write
+/// (GHSA-2f3m-rx6c-qp6f).
+pub async fn refuse_trashed_release_swap(
     db: &sqlx::PgPool,
     format: &crate::models::repository::RepositoryFormat,
     repository_id: uuid::Uuid,
@@ -242,24 +276,346 @@ pub async fn cleanup_soft_deleted_artifact_checked(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        if let Some(prior) = prior {
+        match prior {
             // Released = versioned coordinate or structurally immutable path.
-            let is_released =
-                prior.version.is_some() || cache_classifier::classify(format, path).is_immutable();
-            if is_released
-                && !prior
-                    .checksum_sha256
-                    .eq_ignore_ascii_case(new_checksum_sha256)
-            {
-                return Err(AppError::Conflict(
-                    "Artifact version already exists and is immutable".to_string(),
-                ));
+            Some(prior) => {
+                let is_released = crate::services::release_ledger::is_release_row(
+                    format,
+                    path,
+                    prior.version.as_deref(),
+                );
+                if is_released
+                    && !prior
+                        .checksum_sha256
+                        .eq_ignore_ascii_case(new_checksum_sha256)
+                {
+                    return Err(AppError::Conflict(
+                        "Artifact version already exists and is immutable".to_string(),
+                    ));
+                }
+            }
+            // Storage GC removed the trash row: the release it recorded
+            // keeps the coordinate.
+            None => {
+                crate::services::release_ledger::refuse_other_bytes(
+                    db,
+                    repository_id,
+                    path,
+                    new_checksum_sha256,
+                )
+                .await?
             }
         }
     }
-
-    cleanup_soft_deleted_artifact(db, repository_id, path).await;
     Ok(())
+}
+
+/// How a format decides that two version strings name one release, for the
+/// checks keyed on name and version rather than path (GHSA-2f3m-rx6c-qp6f).
+/// Each compares the way the format's clients resolve a version, so a
+/// spelling the client treats as the same release is the same release here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionIdentity {
+    /// The version string as stored (Chef, CocoaPods, JetBrains, Pub,
+    /// Swift, VS Code): their downloads match the version exactly, and only
+    /// the name case-insensitively.
+    Exact,
+    /// Composer's `VersionParser::normalize`: a leading `v`, missing numeric
+    /// parts and the separator before a stability suffix do not count, so
+    /// `v1.0`, `1.0.0` and `1.0.0.0` are one release. Branch versions
+    /// (`dev-*`, `*-dev`) are pointers, not releases: [`Self::is_release`]
+    /// is false for them, as Maven's `-SNAPSHOT` stays rewritable.
+    Composer,
+    /// SemVer with build metadata ignored (`1.0.0+x` is `1.0.0`), as Cargo
+    /// and crates.io match versions.
+    SemverIgnoringBuild,
+}
+
+impl VersionIdentity {
+    /// The identity of the formats whose release is a name and a version
+    /// rather than a path; `None` for the path-keyed ones.
+    pub fn of_format(format: &crate::models::repository::RepositoryFormat) -> Option<Self> {
+        use crate::models::repository::RepositoryFormat as F;
+        match format {
+            F::Chef | F::Cocoapods | F::Jetbrains | F::Pub | F::Swift | F::Vscode => {
+                Some(Self::Exact)
+            }
+            F::Composer => Some(Self::Composer),
+            F::Cargo => Some(Self::SemverIgnoringBuild),
+            _ => None,
+        }
+    }
+
+    /// The comparison key of `version`.
+    pub fn key(self, version: &str) -> String {
+        let version = version.trim();
+        match self {
+            Self::Exact => version.to_string(),
+            Self::SemverIgnoringBuild => match version.split_once('+') {
+                Some((release, _)) => release.to_string(),
+                None => version.to_string(),
+            },
+            // A branch version keeps its spelling: `1.x-dev` and `1.0.x-dev`,
+            // or `dev-Feature` and `dev-feature`, are different branches.
+            Self::Composer if !self.is_release(version) => version.to_string(),
+            Self::Composer => composer_version_key(&version.to_ascii_lowercase()),
+        }
+    }
+
+    /// Whether `version` names a release, which a trashed copy keeps
+    /// immutable. Composer branch versions do not.
+    pub fn is_release(self, version: &str) -> bool {
+        let lower = version.trim().to_ascii_lowercase();
+        !(self == Self::Composer && (lower.starts_with("dev-") || lower.ends_with("-dev")))
+    }
+}
+
+/// Composer's normal form of a lowercased version (`VersionParser::normalize`
+/// for the forms a package can publish): drop `+build` metadata, strip a
+/// leading `v` before a digit, pad the numeric part to four components, and
+/// spell a stability suffix one way (`b1`, `-beta.1` and `beta1` are all
+/// `-beta1`; `-stable` is no suffix). Anything else is compared as given.
+fn composer_version_key(lower: &str) -> String {
+    let lower = lower.split_once('+').map_or(lower, |(release, _)| release);
+    let unprefixed = lower
+        .strip_prefix('v')
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(lower);
+    let end = unprefixed
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(unprefixed.len());
+    let (numeric, suffix) = unprefixed.split_at(end);
+    let mut parts: Vec<&str> = numeric.trim_end_matches('.').split('.').collect();
+    if parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
+        return lower.to_string();
+    }
+    parts.resize(4, "0");
+    let suffix = suffix.trim_start_matches(['-', '_', '.']);
+    let word_end = suffix
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(suffix.len());
+    let (word, number) = suffix.split_at(word_end);
+    let word = match word {
+        "b" => "beta",
+        "a" => "alpha",
+        "p" | "pl" => "patch",
+        "stable" => "",
+        other => other,
+    };
+    let number: String = number.chars().filter(|c| !matches!(c, '.' | '-')).collect();
+    if word.is_empty() && number.is_empty() {
+        parts.join(".")
+    } else {
+        format!("{}-{word}{number}", parts.join("."))
+    }
+}
+
+/// A row of the same release that a name-and-version check found at a path
+/// other than the publish's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionTaken {
+    /// A live row: the format's usual "already exists" 409.
+    Live,
+    /// Only trashed rows: [`TRASHED_VERSION_MESSAGE`].
+    Trashed,
+    /// No row, but the release was recorded when its trash row was removed,
+    /// at this path: [`crate::services::release_ledger::reserved_release_message`].
+    Reserved(String),
+}
+
+impl VersionTaken {
+    /// The 409 of a release that is not live: trashed or reserved.
+    fn refusal(&self) -> Option<crate::error::AppError> {
+        let message = match self {
+            Self::Live => return None,
+            Self::Trashed => TRASHED_VERSION_MESSAGE.to_string(),
+            Self::Reserved(path) => crate::services::release_ledger::reserved_release_message(path),
+        };
+        Some(crate::error::AppError::Conflict(message))
+    }
+}
+
+/// The rows of a release by name and version at a path other than `$3`:
+/// `artifacts` rows (kind 0 live, 1 trashed) and the releases storage GC
+/// recorded at a path that has no row (kind 2), most binding first.
+/// `$version_match` narrows the `version` column of both.
+macro_rules! release_rows_sql {
+    ($version_match:literal) => {
+        concat!(
+            "SELECT version, CASE WHEN is_deleted THEN 1 ELSE 0 END AS kind, path FROM artifacts \
+             WHERE repository_id = $1 AND LOWER(name) = LOWER($2) AND path <> $3 AND ",
+            $version_match,
+            " UNION ALL SELECT l.version, 2, l.path FROM released_artifact_ledger l \
+             WHERE l.repository_id = $1 AND LOWER(l.name) = LOWER($2) AND l.path <> $3 \
+               AND NOT EXISTS (SELECT 1 FROM artifacts a \
+                               WHERE a.repository_id = l.repository_id AND a.path = l.path) \
+               AND ",
+            $version_match,
+            " ORDER BY kind"
+        )
+    };
+}
+
+/// The rows of the release `(name, version)` under `identity` at a path
+/// other than `path` (GHSA-2f3m-rx6c-qp6f), live first. The name is compared
+/// case-insensitively.
+///
+/// The path-keyed checks cannot see such a row: a Composer path carries the
+/// sha256, so other bytes land at another path; a Chef, CocoaPods,
+/// JetBrains, Pub, Swift or VS Code path keeps the case it was published
+/// with, while downloads resolve the name (and version) case-insensitively;
+/// and a version spelling the client treats as the same release (`v1.0`
+/// for Composer's `1.0.0`, `1.0.0+x` for Cargo's `1.0.0`) has its own path.
+/// Publishing there would put a second copy of the release live beside the
+/// first, or beside its tombstone, and a restore would give it two live
+/// rows. A version that is not a release ([`VersionIdentity::is_release`],
+/// a Composer branch) has no normalized identity: it matches only a live
+/// branch row of the same spelling. One statement reads
+/// both kinds, so a restore cannot slip between a live and a trashed check.
+/// It also reads the releases storage GC recorded when it removed their
+/// trash rows ([`VersionTaken::Reserved`]), so a deleted release stays taken
+/// after GC until an admin frees it.
+pub async fn version_taken_at_other_path(
+    db: &sqlx::PgPool,
+    repository_id: uuid::Uuid,
+    (name, version, path): (&str, &str, &str),
+    identity: VersionIdentity,
+) -> Result<Option<VersionTaken>, sqlx::Error> {
+    // Narrow in SQL where the key is a plain string function; a Composer
+    // key needs its parser, so every version of the name is read.
+    let sql = match identity {
+        VersionIdentity::Exact => release_rows_sql!("version = $4"),
+        VersionIdentity::SemverIgnoringBuild => {
+            release_rows_sql!("split_part(version, '+', 1) = split_part($4, '+', 1)")
+        }
+        VersionIdentity::Composer => {
+            release_rows_sql!("version IS NOT NULL AND $4::text IS NOT NULL")
+        }
+    };
+    let rows: Vec<(String, i32, String)> = sqlx::query_as(sql)
+        .bind(repository_id)
+        .bind(name)
+        .bind(path)
+        .bind(version)
+        .fetch_all(db)
+        .await?;
+    // A branch version (Composer `dev-*`, `*-dev`) is a pointer, not a
+    // release: it has no normalized identity, so it matches only a row of
+    // the same spelling (`key` keeps a branch's spelling) that is a branch
+    // too, and only while that row is live. A trashed or reserved branch
+    // never counts, as a trashed `-SNAPSHOT` does not.
+    let branch = !identity.is_release(version);
+    let wanted = identity.key(version);
+    // Rows come most binding first, so the first match is the answer.
+    Ok(rows
+        .into_iter()
+        .find(|(row_version, kind, _)| {
+            identity.is_release(row_version) != branch
+                && identity.key(row_version) == wanted
+                && (!branch || *kind == 0)
+        })
+        .map(|(_, kind, row_path)| match kind {
+            0 => VersionTaken::Live,
+            1 => VersionTaken::Trashed,
+            _ => VersionTaken::Reserved(row_path),
+        }))
+}
+
+/// [`version_taken_at_other_path`] for a release that is not live only:
+/// `Conflict` with [`TRASHED_VERSION_MESSAGE`] for a trashed row, or the
+/// reserved-release message for one storage GC recorded. The caller answers
+/// 409; the way out is to restore the trashed version or purge it from the
+/// trash (an admin's permanent delete frees a reserved one).
+pub async fn refuse_trashed_version_at_other_path(
+    db: &sqlx::PgPool,
+    repository_id: uuid::Uuid,
+    (name, version, path): (&str, &str, &str),
+    identity: VersionIdentity,
+) -> crate::error::Result<()> {
+    let taken = version_taken_at_other_path(db, repository_id, (name, version, path), identity)
+        .await
+        .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    match taken.as_ref().and_then(VersionTaken::refusal) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
+/// The name-and-version check of a promotion or approval copy into a
+/// repository of `format` (GHSA-2f3m-rx6c-qp6f): `Conflict` when the target
+/// holds the same release at another path, live or trashed, for the formats
+/// whose release is a name and a version ([`VersionIdentity::of_format`]).
+/// The path-keyed [`refuse_trashed_release_swap`] cannot see it, so the copy
+/// would put a second copy of the release live beside the first or its
+/// tombstone. Path-keyed formats, and an artifact without a version, pass.
+pub async fn refuse_copy_of_version_at_other_path(
+    db: &sqlx::PgPool,
+    format: &crate::models::repository::RepositoryFormat,
+    repository_id: uuid::Uuid,
+    (name, version, path): (&str, Option<&str>, &str),
+) -> crate::error::Result<()> {
+    let (Some(identity), Some(version)) = (VersionIdentity::of_format(format), version) else {
+        return Ok(());
+    };
+    let taken = version_taken_at_other_path(db, repository_id, (name, version, path), identity)
+        .await
+        .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    if let Some(refusal) = taken.as_ref().and_then(VersionTaken::refusal) {
+        return Err(refusal);
+    }
+    if taken == Some(VersionTaken::Live) {
+        return Err(crate::error::AppError::Conflict(format!(
+            "Version {version} of {name} already exists in the target repository"
+        )));
+    }
+    Ok(())
+}
+
+/// [`version_taken_at_other_path`] for a publish handler: a live row of the
+/// release gets `live_conflict()` (the format's "already exists"), a trashed
+/// one the 409 of [`TRASHED_VERSION_MESSAGE`]. Call it right after the
+/// handler's own duplicate check, before anything is written.
+#[allow(clippy::result_large_err)]
+pub async fn refuse_version_at_other_path(
+    db: &sqlx::PgPool,
+    repository_id: uuid::Uuid,
+    release: (&str, &str, &str),
+    identity: VersionIdentity,
+    live_conflict: impl FnOnce() -> axum::response::Response,
+) -> Result<(), axum::response::Response> {
+    use axum::response::IntoResponse;
+    let taken = version_taken_at_other_path(db, repository_id, release, identity)
+        .await
+        .map_err(db_err)?;
+    if let Some(refusal) = taken.as_ref().and_then(VersionTaken::refusal) {
+        return Err(refusal.into_response());
+    }
+    if taken == Some(VersionTaken::Live) {
+        return Err(live_conflict());
+    }
+    Ok(())
+}
+
+/// The refusal [`refuse_trashed_version_at_other_path`] answers with.
+pub const TRASHED_VERSION_MESSAGE: &str = "This version is in the trash and is immutable: \
+     restore it, or purge it from the trash, before publishing it again";
+
+/// [`cleanup_soft_deleted_artifact_checked`] for a handler that answers with
+/// a [`axum::response::Response`]: a refused swap is the 409 the error maps
+/// to. Call it before the object is written (GHSA-2f3m-rx6c-qp6f): on a
+/// path-derived storage key the write would otherwise overwrite the trashed
+/// release's bytes before the check refuses it.
+#[allow(clippy::result_large_err)]
+pub async fn purge_tombstone_for_republish(
+    db: &sqlx::PgPool,
+    format: crate::models::repository::RepositoryFormat,
+    repository_id: uuid::Uuid,
+    path: &str,
+    new_checksum_sha256: &str,
+) -> Result<(), axum::response::Response> {
+    cleanup_soft_deleted_artifact_checked(db, &format, repository_id, path, new_checksum_sha256)
+        .await
+        .map_err(axum::response::IntoResponse::into_response)
 }
 
 /// Escape SQL `LIKE` wildcards (`%`, `_`) and the escape character (`\`) in
@@ -582,10 +938,76 @@ mod credential_scope_tests;
 #[cfg(test)]
 mod credential_scope_router_tests;
 
+/// GHSA-448r-gfhx-96g2: router-level tests that an API token revokes only
+/// itself unless it may manage the account's tokens.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod token_revocation_scope_tests;
+
+/// GHSA-mfpm-mr8c-8jfc: router-level tests that a token without a write or
+/// delete scope cannot change environments, warm jobs or proxy scan verdicts.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod repo_write_scope_tests;
+
+/// GHSA-vp6w-f6jv-g8pc: router-level tests that a repository-restricted token
+/// reaches only the upload sessions of its own repositories.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod upload_session_scope_tests;
+
+/// GHSA-34wp-89ww-mq7v: router-level tests that the remote-instance relay sends
+/// nothing outside its path allow-list.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod relay_path_tests;
+
+/// GHSA-9g9h-4hm3-qrq5: router-level tests that an image build's push
+/// credential keeps the restriction of the credential that started it.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod image_build_credential_tests;
+
+/// GHSA-232w-gqv5-g79g: router-level tests that a download ticket ends with
+/// the credential that minted it.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod ticket_credential_tests;
+
+/// GHSA-v8qm-gcx3-v24j: router-level tests that an open event stream follows
+/// the state of the credential that opened it.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod event_stream_credential_tests;
+
+/// GHSA-vjh7-jmh2-45xr: router-level tests that a registry-login JWT cannot mint
+/// an API token.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod exchanged_jwt_mint_tests;
+
+/// GHSA-6xq2-hhr6-v5wg: a password change also ends the logins, rotations and
+/// second-factor tickets that are in flight.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod login_reset_fence_tests;
+
+/// GHSA-2f3m-rx6c-qp6f: tests that a name-and-version release is one
+/// release however the client spells the name or the version.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod trashed_release_identity_tests;
+
 /// #4559: router-level tests for tokens scoped to a virtual repository.
 #[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod virtual_token_scope_tests;
+
+/// GHSA-hm87-38mh-69vr: router-level tests that a virtual applies each Remote
+/// member's own curation rules on npm, Cargo, OCI, Maven, NuGet and VS Code.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod virtual_member_curation_tests;
 
 /// #4690: router-level tests that a virtual's REST listings explain an empty
 /// result to a caller granted the virtual but none of its members.
@@ -599,6 +1021,12 @@ mod virtual_members_notice_tests;
 #[cfg(test)]
 mod repo_read_existence_tests;
 
+/// Router-level tests that a signing key the caller may not see answers
+/// exactly like a missing one, and that the key list leaves it out.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod signing_key_visibility_tests;
+
 /// GHSA-cq62-w9h8-9q63: router-level tests that a token with neither
 /// `read:artifacts` nor `write:artifacts` reads only what an anonymous caller
 /// reads.
@@ -611,6 +1039,12 @@ mod read_scope_ceiling_tests;
 #[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod active_content_headers_tests;
+
+/// Router-level tests that an unreadable artifact, repository or catalog row
+/// answers exactly like a missing one on the by-id routes that told them apart.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod artifact_existence_tests;
 
 /// #4570: router-level tests that a Git LFS batch download action can be
 /// followed on a private repository.
@@ -664,6 +1098,7 @@ pub mod environments;
 pub mod events;
 pub mod general;
 pub mod generic_query_forwarding;
+pub(crate) mod generic_route_gate;
 pub mod gitlfs;
 pub mod goproxy;
 pub mod groups;
@@ -1318,6 +1753,145 @@ mod tests {
         .expect("insert tombstone");
     }
 
+    /// The checksum the release ledger holds for `path`, if any.
+    async fn ledger_entry(pool: &sqlx::PgPool, repo: uuid::Uuid, path: &str) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT checksum_sha256 FROM released_artifact_ledger \
+             WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo)
+        .bind(path)
+        .fetch_optional(pool)
+        .await
+        .expect("ledger entry")
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: each helper that purges the trash row for a
+    /// republish leaves the release recorded, so the publish may still fail
+    /// without freeing the version. The original bytes pass again; others do
+    /// not, and purge nothing.
+    #[tokio::test]
+    async fn a_republish_purge_records_the_release() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let repo = make_repo(&pool, "helm").await;
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let mut seen = Vec::new();
+        for path in ["checked/1.0.0", "tombstone/1.0.0", "unique/1.0.0"] {
+            insert_tombstone(&pool, repo, path, &a).await;
+            let mut accepted = Vec::new();
+            for sha in [&b, &a, &b, &a] {
+                let ok = match path {
+                    "checked/1.0.0" => cleanup_soft_deleted_artifact_checked(
+                        &pool,
+                        &RepositoryFormat::Helm,
+                        repo,
+                        path,
+                        sha,
+                    )
+                    .await
+                    .is_ok(),
+                    "tombstone/1.0.0" => purge_tombstone_for_republish(
+                        &pool,
+                        RepositoryFormat::Helm,
+                        repo,
+                        path,
+                        sha,
+                    )
+                    .await
+                    .is_ok(),
+                    _ => proxy_helpers::ensure_unique_artifact_path(
+                        &pool,
+                        RepositoryFormat::Helm,
+                        repo,
+                        path,
+                        sha,
+                        "exists",
+                    )
+                    .await
+                    .is_ok(),
+                };
+                accepted.push(ok);
+            }
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
+            )
+            .bind(repo)
+            .bind(path)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+            seen.push((path, accepted, rows, ledger_entry(&pool, repo, path).await));
+        }
+        cleanup_repo(&pool, repo).await;
+        for (path, accepted, rows, entry) in seen {
+            assert_eq!(accepted, [false, true, false, true], "{path}: B, A, B, A");
+            assert_eq!(rows, 0, "{path}: the trash row is purged");
+            assert_eq!(entry.as_deref(), Some(a.as_str()), "{path}: recorded");
+        }
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: when the release cannot be recorded, the trash row
+    /// stays and the publish fails.
+    #[tokio::test]
+    async fn a_purge_that_cannot_be_recorded_fails_the_publish() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = make_repo(&pool, "helm").await;
+        let a = "a".repeat(64);
+        let path = format!("fault-{repo}/1.0.0");
+        insert_tombstone(&pool, repo, &path, &a).await;
+        let fault =
+            tdh::install_write_fault(&pool, "released_artifact_ledger", "path", &path).await;
+        let refused =
+            cleanup_soft_deleted_artifact_checked(&pool, &RepositoryFormat::Helm, repo, &path, &a)
+                .await;
+        fault.remove().await;
+        let kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM artifacts \
+             WHERE repository_id = $1 AND path = $2 AND is_deleted",
+        )
+        .bind(repo)
+        .bind(&path)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+        cleanup_repo(&pool, repo).await;
+        assert!(refused.is_err(), "the error reaches the publish");
+        assert_eq!(kept, 1, "the trash row is kept");
+    }
+
+    /// The last release removed from a path is the one the ledger holds.
+    #[tokio::test]
+    async fn the_ledger_holds_the_last_release_of_a_path() {
+        use crate::services::release_ledger::{record_reclaimed, reserved_checksum, ReclaimedRow};
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let repo = make_repo(&pool, "generic").await;
+        let mut conn = pool.acquire().await.expect("connection");
+        for sha in ["a".repeat(64), "b".repeat(64)] {
+            let row = ReclaimedRow {
+                repository_id: repo,
+                path: "p/1.0.0".into(),
+                name: "p".into(),
+                version: Some("1.0.0".into()),
+                checksum_sha256: sha,
+                format: RepositoryFormat::Generic,
+            };
+            record_reclaimed(&mut conn, &[row]).await.expect("record");
+        }
+        drop(conn);
+        let held = reserved_checksum(&pool, repo, "p/1.0.0")
+            .await
+            .expect("read");
+        cleanup_repo(&pool, repo).await;
+        assert_eq!(held, Some("b".repeat(64)));
+    }
+
     /// #5675: purging a tombstone whose key differs from the new row's
     /// journals the old key as a storage GC candidate; the same key (or no
     /// tombstone) journals nothing.
@@ -1362,14 +1936,17 @@ mod tests {
         };
         // Same key: purged, nothing journaled.
         insert_tombstone(&pool, repo, "lfs/same", &sha).await;
-        cleanup_soft_deleted_artifact_reclaiming(&pool, repo, &location, "lfs/same", &flat).await;
+        cleanup_soft_deleted_artifact_reclaiming(&pool, repo, &location, "lfs/same", &flat)
+            .await
+            .expect("cleanup");
         assert_eq!(tombstones("lfs/same").await, 0);
         assert_eq!(journaled(flat.clone()).await, 0);
         // Another key: purged and the old key journaled.
         insert_tombstone(&pool, repo, "lfs/moved", &sha).await;
         let scoped = format!("lfs/{repo}/{sha}");
         cleanup_soft_deleted_artifact_reclaiming(&pool, repo, &location, "lfs/moved", &scoped)
-            .await;
+            .await
+            .expect("cleanup");
         assert_eq!(tombstones("lfs/moved").await, 0);
         assert_eq!(journaled(flat.clone()).await, 1);
         assert_eq!(journaled(scoped).await, 0);
@@ -1429,6 +2006,45 @@ mod tests {
         assert_eq!(remaining, 1, "immutable tombstone must not be purged");
 
         cleanup_repo(&pool, repo).await;
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: the hosted cargo and npm layouts carry no
+    /// `crates/` or `/-/` segment; a trashed release there is still guarded.
+    #[tokio::test]
+    async fn checked_cleanup_blocks_hosted_layout_swap() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        for (format, literal, path) in [
+            (
+                RepositoryFormat::Cargo,
+                "cargo",
+                "serde/1.0.0/serde-1.0.0.crate",
+            ),
+            (
+                RepositoryFormat::Npm,
+                "npm",
+                "left-pad/1.3.0/left-pad-1.3.0.tgz",
+            ),
+        ] {
+            let repo = make_repo(&pool, literal).await;
+            insert_tombstone(&pool, repo, path, &"a".repeat(64)).await;
+            let res =
+                cleanup_soft_deleted_artifact_checked(&pool, &format, repo, path, &"b".repeat(64))
+                    .await;
+            let remaining: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(repo)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            cleanup_repo(&pool, repo).await;
+            assert!(
+                matches!(res, Err(crate::error::AppError::Conflict(_))),
+                "{literal}: {res:?}"
+            );
+            assert_eq!(remaining, 1, "{literal}: tombstone kept");
+        }
     }
 
     #[tokio::test]
@@ -3385,7 +4001,7 @@ mod replication_peer_identity_gate_5455 {
 
     /// `(file, fn)` of every replication exemption: each must decide through
     /// the shared helper, directly or through `mcp_generic_mutation_refusal`
-    /// (itself pinned here). `delete_artifact`'s immutability guard needs
+    /// (itself pinned here). `delete_artifact_if`'s immutability guard needs
     /// none: the helper implies an admin, who is exempt anyway.
     const EXEMPTION_SITES: &[(&str, &str)] = &[
         ("api/handlers/upload.rs", "create_session"),
@@ -3398,7 +4014,7 @@ mod replication_peer_identity_gate_5455 {
             "api/handlers/repositories.rs",
             "mcp_generic_mutation_refusal",
         ),
-        ("api/handlers/repositories.rs", "delete_artifact"),
+        ("api/handlers/repositories.rs", "delete_artifact_if"),
     ];
 
     fn relative(path: &std::path::Path) -> String {

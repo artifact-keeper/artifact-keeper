@@ -547,8 +547,14 @@ where
         index_digest = Some(manifest_digest.to_string());
         platforms = choice.platforms;
         attestation_digest = match choice.attestation_digest {
-            Some(att) if child_in_repository(att.clone()).await? => Some(att),
-            _ => None,
+            Some(att) => match child_in_repository(att.clone()).await {
+                Ok(true) => Some(att),
+                // A refused attestation costs the provenance, not the answer:
+                // the image itself is still served.
+                Ok(false) | Err(AppError::Conflict(_) | AppError::Authorization(_)) => None,
+                Err(e) => return Err(e),
+            },
+            None => None,
         };
         let bytes = read_capped(
             storage,
