@@ -450,10 +450,22 @@ pub fn is_explicitly_mutable_index(format: &RepositoryFormat, path: &str) -> boo
     match format {
         // Formats with a real classifier: anything they do NOT mark immutable is,
         // by construction of `classify_*`, a recognised mutable index/pointer.
-        RepositoryFormat::Maven
-        | RepositoryFormat::Gradle
-        | RepositoryFormat::Sbt
-        | RepositoryFormat::Pypi
+        // `classify_stored` (not `classify`) so a hosted release stored outside
+        // the proxy layout (cargo `<crate>/<ver>/<crate>-<ver>.crate`, npm
+        // `<pkg>/<ver>/<pkg>-<ver>.tgz`) is a release coordinate, not an index.
+        //
+        // Maven, Gradle and sbt are the inverse (GHSA-2f3m-rx6c-qp6f): only
+        // `maven-metadata.xml*` and files under a `-SNAPSHOT` directory are
+        // rewritten in place, so every other file is a release coordinate,
+        // whatever its extension. `classify_maven` calls an unlisted extension
+        // (`.hpi`, a CycloneDX `.json`, an Ivy `.xml`) mutable so the proxy
+        // revalidates it, and inheriting that here let a trashed release file
+        // come back with other bytes. The same rule as the hosted PUT path's
+        // [`maven_coordinate_is_republishable`].
+        RepositoryFormat::Maven | RepositoryFormat::Gradle | RepositoryFormat::Sbt => {
+            maven_coordinate_is_republishable(&lower)
+        }
+        RepositoryFormat::Pypi
         | RepositoryFormat::Poetry
         | RepositoryFormat::Conda
         | RepositoryFormat::Jupyter
@@ -469,7 +481,7 @@ pub fn is_explicitly_mutable_index(format: &RepositoryFormat, path: &str) -> boo
         | RepositoryFormat::HelmOci
         | RepositoryFormat::Cargo
         | RepositoryFormat::Debian
-        | RepositoryFormat::Rpm => !classify(format, &lower).is_immutable(),
+        | RepositoryFormat::Rpm => !classify_stored(format, &lower).is_immutable(),
 
         // Conan revision-file coordinates
         // (`.../revisions/{rev}/files/{file}`) are legitimately rewritten in
@@ -1815,6 +1827,28 @@ mod tests {
             &Maven,
             "com/x/app/1.0.0/app-1.0.0.jar"
         ));
+        // GHSA-2f3m-rx6c-qp6f: an extension the cache classifier does not
+        // list is still a release file under a release version.
+        for path in [
+            "com/x/app/1.0/app-1.0.hpi",
+            "com/x/app/1.0/app-1.0-cyclonedx.json",
+            "com/x/app/1.0/app-1.0.xml",
+        ] {
+            assert!(!is_explicitly_mutable_index(&Maven, path), "{path}");
+            assert!(!is_explicitly_mutable_index(&Gradle, path), "{path}");
+        }
+        assert!(!is_explicitly_mutable_index(
+            &Sbt,
+            "com.example/lib_2.13/1.0.0/ivy-1.0.0.xml"
+        ));
+        assert!(is_explicitly_mutable_index(
+            &Sbt,
+            "com.example/lib_2.13/1.0.0-SNAPSHOT/ivy-1.0.0-SNAPSHOT.xml"
+        ));
+        assert!(is_explicitly_mutable_index(
+            &Maven,
+            "com/x/app/maven-metadata.xml.sha1"
+        ));
         assert!(!is_explicitly_mutable_index(
             &Npm,
             "left-pad/-/left-pad-1.0.0.tgz"
@@ -2823,6 +2857,38 @@ mod tests {
             classify(&Rpm, "centos/9/repodata/deadbeef12-primary.xml.gz"),
             Mutability::Immutable
         );
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: a hosted release stored outside the proxy layout
+    /// is a release coordinate to the immutability guard, while the proxy
+    /// cache classification of every path is unchanged.
+    #[test]
+    fn hosted_release_layouts_are_not_mutable_indexes() {
+        use RepositoryFormat::{Cargo, Npm};
+        // Hosted layouts: release coordinates.
+        assert!(!is_explicitly_mutable_index(
+            &Cargo,
+            "serde/1.0.0/serde-1.0.0.crate"
+        ));
+        assert!(!is_explicitly_mutable_index(
+            &Npm,
+            "left-pad/1.3.0/left-pad-1.3.0.tgz"
+        ));
+        assert!(!is_explicitly_mutable_index(
+            &Npm,
+            "@scope/pkg/2.0.0/pkg-2.0.0.tgz"
+        ));
+        // Genuine indexes stay mutable.
+        assert!(is_explicitly_mutable_index(&Cargo, "config.json"));
+        assert!(is_explicitly_mutable_index(&Cargo, "se/rd/serde"));
+        assert!(is_explicitly_mutable_index(&Npm, "left-pad"));
+        // A stray `.crate` that is not `<name>/<ver>/<name>-<ver>.crate`.
+        assert!(is_explicitly_mutable_index(&Cargo, "misc/other.crate"));
+        // Proxy cache classification unchanged.
+        assert!(classify(&Cargo, "crates/serde/serde-1.0.0.crate").is_immutable());
+        assert!(!classify(&Cargo, "serde/1.0.0/serde-1.0.0.crate").is_immutable());
+        assert!(!classify(&Cargo, "se/rd/serde").is_immutable());
+        assert!(classify(&Npm, "left-pad/-/left-pad-1.3.0.tgz").is_immutable());
     }
 
     #[test]

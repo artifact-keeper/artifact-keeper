@@ -84,6 +84,7 @@ fn test_config(storage_path: &str) -> Config {
         terraform_module_codeload_url:
             artifact_keeper_backend::config::DEFAULT_TERRAFORM_MODULE_CODELOAD_URL.into(),
         plugins_require_signed: true,
+        plugins_require_signed_manifest: false,
         plugins_trusted_pubkey: None,
         conda_attestation_require_verified: true,
         conda_attestation_issuers: Vec::new(),

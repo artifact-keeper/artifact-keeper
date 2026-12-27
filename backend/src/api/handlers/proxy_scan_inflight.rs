@@ -518,6 +518,7 @@ mod tests {
             medium_count: 0,
             low_count: 0,
             max_severity: None,
+            archive_unread: false,
             scanner_version: None,
             packages: Vec::new(),
             scan_completeness: None,

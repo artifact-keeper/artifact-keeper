@@ -1568,11 +1568,21 @@ async fn recipe_revision_exists_for_repo(
     .await
 }
 
-/// Storage key of the newest stored `conaninfo.txt` of each package id of a
-/// recipe revision. Backs the configuration in [`hosted_package_search`]
-/// (#4334).
+/// The newest stored `conaninfo.txt` of one package id, with the quarantine
+/// fields the download decision needs.
+#[derive(sqlx::FromRow)]
+struct ConanInfoRow {
+    package_id: String,
+    artifact_id: uuid::Uuid,
+    storage_key: String,
+    quarantine_status: Option<String>,
+    quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The newest stored `conaninfo.txt` of each package id of a recipe revision.
+/// Backs the configuration in [`hosted_package_search`] (#4334).
 #[allow(clippy::too_many_arguments)]
-async fn conaninfo_keys_for_recipe_revision(
+async fn conaninfo_rows_for_recipe_revision(
     db: &PgPool,
     repository_id: uuid::Uuid,
     name: &str,
@@ -1580,11 +1590,12 @@ async fn conaninfo_keys_for_recipe_revision(
     user: &str,
     channel: &str,
     revision: &str,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as::<_, (String, String)>(
+) -> Result<Vec<ConanInfoRow>, sqlx::Error> {
+    sqlx::query_as::<_, ConanInfoRow>(
         r#"
         SELECT DISTINCT ON (am.metadata->>'packageId')
-               am.metadata->>'packageId', a.storage_key
+               am.metadata->>'packageId' AS package_id, a.id AS artifact_id,
+               a.storage_key, a.quarantine_status, a.quarantine_until
         FROM artifacts a
         JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
@@ -1622,8 +1633,9 @@ async fn conaninfo_keys_for_recipe_revision(
 /// settings and options (`conan list -p "os=Linux"`, `conan download -p ...`).
 /// An empty object here made every such filter match nothing (#4334).
 /// `list_only` (the client's own flag, for callers that only want the ids)
-/// skips reading the files. A `conaninfo.txt` that cannot be read leaves that
-/// id's object empty rather than failing the search.
+/// skips reading the files. A `conaninfo.txt` that cannot be read, or whose own
+/// download is refused (a hold, a rejection, the scan policy), leaves that id's
+/// object empty rather than failing the search.
 #[allow(clippy::too_many_arguments)]
 async fn hosted_package_search(
     state: &SharedState,
@@ -1663,7 +1675,7 @@ async fn hosted_package_search(
         return Ok((packages, true));
     }
 
-    let keys = conaninfo_keys_for_recipe_revision(
+    let rows = conaninfo_rows_for_recipe_revision(
         db,
         repository_id,
         name,
@@ -1677,11 +1689,28 @@ async fn hosted_package_search(
     let storage = state
         .storage_for_repo(location)
         .map_err(|e| e.into_response())?;
-    for (package_id, storage_key) in keys {
-        let Some(entry) = packages.get_mut(&package_id) else {
+    // Stored file content, so the decision is the file route's own, uncached.
+    let candidates: Vec<crate::services::quarantine_service::ListingCandidate<'_>> = rows
+        .iter()
+        .map(|r| crate::services::quarantine_service::ListingCandidate {
+            artifact_id: r.artifact_id,
+            quarantine_status: r.quarantine_status.as_deref(),
+            quarantine_until: r.quarantine_until,
+        })
+        .collect();
+    let refused =
+        crate::services::quarantine_service::listing_refusals_fresh(db, repository_id, &candidates)
+            .await
+            .map_err(|e| e.into_response())?;
+    for row in &rows {
+        if refused.contains(&row.artifact_id) {
+            continue;
+        }
+        let package_id = &row.package_id;
+        let Some(entry) = packages.get_mut(package_id) else {
             continue;
         };
-        match storage.get(&storage_key).await {
+        match storage.get(&row.storage_key).await {
             Ok(bytes) => {
                 *entry = serde_json::json!({
                     "content": String::from_utf8_lossy(&bytes),
@@ -2225,8 +2254,10 @@ async fn serve_stored_conan_file(
             &proxy_helpers::StoredRow {
                 repo,
                 filename,
+                artifact_id: file.artifact_id,
                 storage_key: file.storage_key,
                 size_bytes: file.size_bytes,
+                is_head: ctx.is_head,
             },
             ConanArchive {
                 reference: Some((name.to_string(), version.to_string())),
@@ -2234,11 +2265,19 @@ async fn serve_stored_conan_file(
         )
         .await?
     } else {
+        let body = storage
+            .get_stream(file.storage_key)
+            .await
+            .map_err(map_storage_err)?;
         proxy_helpers::StoredRowBody {
-            body: storage
-                .get_stream(file.storage_key)
-                .await
-                .map_err(map_storage_err)?,
+            body: proxy_helpers::verify_opened_row(
+                &state.db,
+                repo,
+                file.artifact_id,
+                ctx.is_head,
+                body,
+            )
+            .await?,
             scan: None,
         }
     };
@@ -4068,6 +4107,12 @@ async fn conan_remove(
         )
             .into_response());
     }
+    // A release repository's content leaves it through an approver, as for the
+    // REST artifact delete.
+    proxy_helpers::reject_direct_delete_if_promotion_only(
+        repo.promotion_only,
+        ext.is_admin || ext.is_service_account,
+    )?;
 
     let removed = soft_delete_conan_artifacts(state, repo.id, &target)
         .await
@@ -5534,6 +5579,7 @@ mod tests {
                 terraform_module_codeload_url: crate::config::DEFAULT_TERRAFORM_MODULE_CODELOAD_URL
                     .into(),
                 plugins_require_signed: true,
+                plugins_require_signed_manifest: false,
                 plugins_trusted_pubkey: None,
                 conda_attestation_require_verified: true,
                 conda_attestation_issuers: Vec::new(),
@@ -8500,8 +8546,8 @@ mod tests {
         // HIGH-bug regression (commit c4fc666): uploading to the same
         // (repo, path) twice must succeed. Before c4fc666, the second upload
         // collided with the soft-deleted row on UNIQUE(repository_id, path)
-        // and returned 500 because cleanup_soft_deleted_artifact was not
-        // called between the UPDATE (soft-delete) and the INSERT.
+        // and returned 500 because the soft-deleted row was not
+        // removed between the UPDATE (soft-delete) and the INSERT.
         // ------------------------------------------------------------------
         #[tokio::test]
         async fn package_file_upload_reupload_same_path_succeeds() {
@@ -12567,6 +12613,53 @@ mod package_search_settings_4334 {
         assert_eq!(keys, ["pid_linux", "pid_macos", "pid_windows"]);
     }
 
+    /// The search returns the content of a stored file, so a `conaninfo.txt`
+    /// whose own download is refused contributes no content; the other
+    /// binaries of the recipe revision keep theirs.
+    #[tokio::test]
+    async fn hosted_search_leaves_out_the_conaninfo_of_a_held_binary() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (user_id, _u, _p) = create_user(&pool).await;
+        let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
+        let state = build_state(pool.clone(), dir.to_str().unwrap());
+        let auth = make_auth(user_id, "u");
+        publish(&state, &auth, &repo_key).await;
+        for (pid, status) in [("pid_linux", "quarantined"), ("pid_macos", "rejected")] {
+            let held = sqlx::query(
+                "UPDATE artifacts a SET quarantine_status = $3 FROM artifact_metadata am \
+                 WHERE am.artifact_id = a.id AND a.repository_id = $1 \
+                   AND am.metadata->>'packageId' = $2",
+            )
+            .bind(repo_id)
+            .bind(pid)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .expect("hold the binary");
+            assert_eq!(held.rows_affected(), 3, "{pid}");
+        }
+
+        let app = router_with_auth(state, auth);
+        let (status, body) = send(
+            app,
+            tdh::get(format!(
+                "/{repo_key}/v2/conans/osq/1.0/_/_/revisions/rr1/search?list_only=False"
+            )),
+        )
+        .await;
+        cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["pid_linux"]["content"].is_null(), "quarantined: {v}");
+        assert!(v["pid_macos"]["content"].is_null(), "rejected: {v}");
+        let kept = v["pid_windows"]["content"].as_str().unwrap_or_default();
+        assert!(kept.contains("os=Windows"), "control: {v}");
+    }
+
     /// A virtual repository's search carries its hosted member's configuration
     /// too.
     #[tokio::test]
@@ -12908,6 +13001,64 @@ mod remove_4333 {
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(score, (0, 0));
+    }
+
+    /// On a `promotion_only` repository every `conan remove` route refuses an
+    /// ordinary principal, as the REST artifact delete does; an administrator
+    /// may still retract a release.
+    #[tokio::test]
+    async fn remove_from_a_promotion_only_repository_needs_an_admin() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (user_id, _u, _p) = create_user(&pool).await;
+        let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
+        let state = build_state(pool.clone(), dir.to_str().unwrap());
+        let auth = make_auth(user_id, "u");
+        publish(&state, &auth, &repo_key, "rrA", &["pidA"]).await;
+        let flag = |on: bool| {
+            sqlx::query("UPDATE repositories SET promotion_only = $2 WHERE id = $1")
+                .bind(repo_id)
+                .bind(on)
+                .execute(&pool)
+        };
+        flag(true).await.expect("set promotion_only");
+        let recipe = format!("/{repo_key}/v2/conans/rmme/1.0/_/_");
+
+        let member = router_with_auth(state.clone(), auth.clone());
+        let mut refused = Vec::new();
+        for route in [
+            "",
+            "/revisions/rrA",
+            "/revisions/rrA/packages",
+            "/revisions/rrA/packages/pidA/revisions/prev1",
+        ] {
+            let (status, _) = send(member.clone(), delete(format!("{recipe}{route}"))).await;
+            refused.push((route, status));
+        }
+        let kept = live_rows(&pool, repo_id).await;
+
+        let mut admin = auth.clone();
+        admin.is_admin = true;
+        let (by_admin, _) = send(
+            router_with_auth(state.clone(), admin),
+            delete(format!("{recipe}/revisions/rrA/packages")),
+        )
+        .await;
+        let after_admin = live_rows(&pool, repo_id).await;
+
+        flag(false).await.expect("clear promotion_only");
+        let (unflagged, _) = send(router_with_auth(state, auth), delete(recipe)).await;
+        cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (route, status) in refused {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{route:?}");
+        }
+        assert_eq!(kept, 5, "nothing removed by the member");
+        assert_eq!(by_admin, StatusCode::OK, "control: an admin may retract");
+        assert_eq!(after_admin, 2, "the recipe files stay");
+        assert_eq!(unflagged, StatusCode::OK, "control: no flag, no refusal");
     }
 
     /// Removal needs the `delete:artifacts` scope, and is refused on a remote.
@@ -13469,6 +13620,16 @@ mod repo_scoped_keys_4694 {
         mem.put(&legacy_key, bytes::Bytes::from_static(b"legacy recipe"))
             .await
             .expect("seed legacy object");
+        // The download is verified against the row, so it records these bytes.
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2, size_bytes = $3 WHERE id = $1")
+            .bind(artifact_id)
+            .bind(
+                crate::services::storage_service::StorageService::calculate_hash(b"legacy recipe"),
+            )
+            .bind(b"legacy recipe".len() as i64)
+            .execute(&pool)
+            .await
+            .expect("record legacy object");
 
         let before = download(&state, recipe_uri(&repo_key, "conanfile.py")).await;
         let reupload = upload_recipe_file(

@@ -1438,6 +1438,7 @@ pub(crate) mod tests {
             terraform_module_codeload_url: crate::config::DEFAULT_TERRAFORM_MODULE_CODELOAD_URL
                 .into(),
             plugins_require_signed: true,
+            plugins_require_signed_manifest: false,
             plugins_trusted_pubkey: None,
             conda_attestation_require_verified: true,
             conda_attestation_issuers: Vec::new(),
