@@ -1196,6 +1196,45 @@ pub async fn stored_revision(
     }))
 }
 
+/// The revision `root` of `repo_id` served before its current one, while
+/// the GC keeps it (#6975): a client that read its `repomd.xml` just before
+/// a swap fetches the documents it names from here. `repomd_xml` is left
+/// empty, it is read from storage only when needed.
+pub async fn previous_revision(
+    db: &PgPool,
+    repo_id: Uuid,
+    root: &str,
+) -> Result<Option<StoredRepodata>> {
+    let sql = format!(
+        "SELECT rr.previous_revision, \
+                COALESCE(rv.storage_backend, rr.storage_backend), \
+                COALESCE(rv.storage_path, rr.storage_path) \
+           FROM rpm_repodata_roots rr JOIN repositories r ON r.id = rr.repository_id \
+           LEFT JOIN rpm_repodata_revisions rv \
+             ON rv.repository_id = rr.repository_id AND rv.root = rr.root \
+            AND rv.revision = rr.previous_revision \
+          WHERE rr.repository_id = $1 AND rr.root = $2 \
+            AND rr.built_revision IS NOT NULL AND rr.previous_revision IS NOT NULL \
+            AND {PRECOMPUTED_REPO_SQL}"
+    );
+    let row: Option<(i64, Option<String>, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(repo_id)
+            .bind(root)
+            .fetch_optional(db)
+            .await?;
+    let Some((revision, Some(backend), Some(path))) = row else {
+        return Ok(None);
+    };
+    Ok(Some(StoredRepodata {
+        revision,
+        repomd_xml: Bytes::new(),
+        location: StorageLocation { backend, path },
+        key_prefix: revision_prefix(repo_id, root, revision),
+        sizes: HashMap::new(),
+    }))
+}
+
 /// Mark `root` dirty (a stored document was unreadable): the next tick
 /// rebuilds it.
 pub async fn mark_dirty(db: &PgPool, repo_id: Uuid, root: &str) -> Result<()> {
