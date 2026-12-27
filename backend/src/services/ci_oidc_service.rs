@@ -2512,24 +2512,20 @@ impl CiOidcService {
     fn compiled_claim_filters(
         mapping: &CiOidcIdentityMapping,
     ) -> Result<Vec<(String, CompiledClaimFilter)>> {
-        static CACHE: OnceLock<
-            std::sync::RwLock<
-                HashMap<
-                    Uuid,
-                    (
-                        chrono::DateTime<chrono::Utc>,
-                        serde_json::Value,
-                        Vec<(String, CompiledClaimFilter)>,
-                    ),
-                >,
-            >,
-        > = OnceLock::new();
+        struct CachedClaimFilters {
+            updated_at: chrono::DateTime<chrono::Utc>,
+            source: serde_json::Value,
+            compiled: Vec<(String, CompiledClaimFilter)>,
+        }
+
+        static CACHE: OnceLock<std::sync::RwLock<HashMap<Uuid, CachedClaimFilters>>> =
+            OnceLock::new();
         let cache = CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
 
         if let Ok(read) = cache.read() {
-            if let Some((updated_at, filters, compiled)) = read.get(&mapping.id) {
-                if *updated_at == mapping.updated_at && *filters == mapping.claim_filters {
-                    return Ok(compiled.clone());
+            if let Some(entry) = read.get(&mapping.id) {
+                if entry.updated_at == mapping.updated_at && entry.source == mapping.claim_filters {
+                    return Ok(entry.compiled.clone());
                 }
             }
         }
@@ -2551,11 +2547,11 @@ impl CiOidcService {
         if let Ok(mut write) = cache.write() {
             write.insert(
                 mapping.id,
-                (
-                    mapping.updated_at,
-                    mapping.claim_filters.clone(),
-                    compiled.clone(),
-                ),
+                CachedClaimFilters {
+                    updated_at: mapping.updated_at,
+                    source: mapping.claim_filters.clone(),
+                    compiled: compiled.clone(),
+                },
             );
         }
         Ok(compiled)
