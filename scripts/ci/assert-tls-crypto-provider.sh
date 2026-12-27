@@ -16,8 +16,8 @@
 #
 # Usage: assert-tls-crypto-provider.sh BASE_URL PROVIDER [PQ] [KX_GROUPS]
 #   PROVIDER   aws-lc-rs | ring
-#   PQ         on | off              (optional)
-#   KX_GROUPS  e.g. X25519MLKEM768,X25519,secp256r1,secp384r1 (optional)
+#   PQ         on | off | required   (optional)
+#   KX_GROUPS  e.g. X25519MLKEM768,secp384r1,X25519,secp256r1 (optional)
 # Env: ADMIN_USER (default admin), ADMIN_PASS (required unless METRICS_FILE),
 #      METRICS_FILE: read the exposition from this file instead (self-test).
 # Exit: 0 match, 1 mismatch or metric missing, 2 usage or fetch error.
@@ -28,7 +28,7 @@ usage(){ sed -n '/^# Usage:/,/^# Exit:/p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 
 [ $# -ge 2 ] && [ $# -le 4 ] || usage
 BASE="${1%/}"; WANT_P="$2"; WANT_PQ="${3:-}"; WANT_G="${4:-}"
 case "$WANT_P" in aws-lc-rs|ring) ;; *) echo "PROVIDER must be aws-lc-rs or ring" >&2; exit 2 ;; esac
-case "$WANT_PQ" in ""|on|off) ;; *) echo "PQ must be on or off" >&2; exit 2 ;; esac
+case "$WANT_PQ" in ""|on|off|required) ;; *) echo "PQ must be on, off or required" >&2; exit 2 ;; esac
 
 if [ -n "${METRICS_FILE:-}" ]; then
   body="$(cat "$METRICS_FILE" 2>/dev/null)" || { echo "cannot read ${METRICS_FILE}" >&2; exit 2; }

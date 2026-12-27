@@ -27,9 +27,9 @@ $env:PGPASSWORD = 'root'
 
 $admin = 'SmokeRunner!2026secure'
 $modes = @(
-  @{ Name = 'default'; Provider = '';     Pq = '';    WantP = 'aws-lc-rs'; WantPq = 'on';  WantG = 'X25519MLKEM768,X25519,secp256r1,secp384r1' },
-  @{ Name = 'pq-off';  Provider = '';     Pq = 'off'; WantP = 'aws-lc-rs'; WantPq = 'off'; WantG = 'X25519,secp256r1,secp384r1' },
-  @{ Name = 'ring';    Provider = 'ring'; Pq = '';    WantP = 'ring';      WantPq = 'off'; WantG = 'X25519,secp256r1,secp384r1' }
+  @{ Name = 'default'; Provider = '';     Pq = '';    WantP = 'aws-lc-rs'; WantPq = 'on';  WantG = 'X25519MLKEM768,secp384r1,X25519,secp256r1' },
+  @{ Name = 'pq-off';  Provider = '';     Pq = 'off'; WantP = 'aws-lc-rs'; WantPq = 'off'; WantG = 'secp384r1,X25519,secp256r1' },
+  @{ Name = 'ring';    Provider = 'ring'; Pq = '';    WantP = 'ring';      WantPq = 'off'; WantG = 'secp384r1,X25519,secp256r1' }
 )
 $base = 'http://127.0.0.1:8080'
 

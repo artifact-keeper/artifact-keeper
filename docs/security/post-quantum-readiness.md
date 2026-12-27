@@ -22,16 +22,20 @@ own.
 
 | Path | Used by | Hybrid key exchange | Controlled by |
 |---|---|---|---|
-| rustls, process-default provider | Redis, sigstore/TUF | **Yes, by default.** The default provider is `aws-lc-rs` with X25519MLKEM768 offered first. Opt out with `AK_TLS_PQ=off` (aws-lc-rs, classical groups) or `AK_TLS_PROVIDER=ring` (the pre-1.13.0 provider, classical) | `AK_TLS_PROVIDER`, `AK_TLS_PQ` ([TLS crypto provider](../operations/tls-crypto-provider.md)) |
+| rustls, process-default provider | Redis, sigstore/TUF | **Yes, by default.** The default provider is `aws-lc-rs` with X25519MLKEM768 offered first. Opt out with `AK_TLS_PQ=off` (aws-lc-rs, classical groups) or `AK_TLS_PROVIDER=ring` (the pre-1.13.0 provider, classical), or refuse classical peers with `AK_TLS_PQ=required` | `AK_TLS_PROVIDER`, `AK_TLS_PQ` ([TLS crypto provider](../operations/tls-crypto-provider.md)) |
 | native-tls (OpenSSL on Linux) | Outbound HTTP in every mode (upstream proxy fetches, peer sync, webhooks, SSO), object storage (S3, Azure, GCS), OpenSearch, LDAP, SMTP | Offered first when the linked OpenSSL is 3.5 or later and its configuration lists the group | The image's OpenSSL and `OPENSSL_CONF` ([outbound TLS key exchange](outbound-tls-key-exchange.md)) |
 | Postgres (sqlx) | The database connection | **No.** sqlx builds its own rustls configuration on the ring provider, which has no ML-KEM group. Classical in 1.13.0. | Not configurable in 1.13.0 |
 
 Inbound TLS (clients, package managers and browsers connecting to Artifact
 Keeper) is not terminated by the backend at all; see below.
 
-The other side has to support the hybrid group too. A peer that does not gets a
-classical group in the same handshake, with no extra round trip, because the
-client sends both an X25519MLKEM768 and an X25519 key share.
+The other side has to support the hybrid group too. On the rustls path a peer
+that does not gets a classical group, P-384 first (#6806), after one
+HelloRetryRequest round trip: the client sends the X25519MLKEM768 key share
+alone, so a classical share cannot pull the peer onto X25519. On the
+native-tls path OpenSSL 3.5's default list sends an X25519 share beside the
+hybrid, so a classical peer settles on X25519 in the same handshake. `AK_TLS_PQ=required`
+refuses a rustls peer without the hybrid instead.
 
 ### Known gaps
 
@@ -132,7 +136,7 @@ listener inside the process. The Postgres entry is sqlx's provider.
 "crypto": {
   "rustls": {
     "library": "aws-lc-rs",
-    "kx_groups": ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"],
+    "kx_groups": ["X25519MLKEM768", "secp384r1", "X25519", "secp256r1"],
     "post_quantum": true,
     "used_by": ["redis", "sigstore/TUF"]
   },
