@@ -34,7 +34,7 @@
 //! [`CiOidcService::resolve_service_account`].
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
@@ -2511,11 +2511,11 @@ impl CiOidcService {
 
     fn compiled_claim_filters(
         mapping: &CiOidcIdentityMapping,
-    ) -> Result<Vec<(String, CompiledClaimFilter)>> {
+    ) -> Result<Arc<Vec<(String, CompiledClaimFilter)>>> {
         struct CachedClaimFilters {
             updated_at: chrono::DateTime<chrono::Utc>,
             source: serde_json::Value,
-            compiled: Vec<(String, CompiledClaimFilter)>,
+            compiled: Arc<Vec<(String, CompiledClaimFilter)>>,
         }
 
         static CACHE: OnceLock<std::sync::RwLock<HashMap<Uuid, CachedClaimFilters>>> =
@@ -2525,7 +2525,7 @@ impl CiOidcService {
         if let Ok(read) = cache.read() {
             if let Some(entry) = read.get(&mapping.id) {
                 if entry.updated_at == mapping.updated_at && entry.source == mapping.claim_filters {
-                    return Ok(entry.compiled.clone());
+                    return Ok(Arc::clone(&entry.compiled));
                 }
             }
         }
@@ -2544,13 +2544,14 @@ impl CiOidcService {
             compiled.push((key.clone(), filter));
         }
 
+        let compiled = Arc::new(compiled);
         if let Ok(mut write) = cache.write() {
             write.insert(
                 mapping.id,
                 CachedClaimFilters {
                     updated_at: mapping.updated_at,
                     source: mapping.claim_filters.clone(),
-                    compiled: compiled.clone(),
+                    compiled: Arc::clone(&compiled),
                 },
             );
         }
@@ -2577,7 +2578,7 @@ impl CiOidcService {
     ) -> Result<()> {
         let compiled = Self::compiled_claim_filters(mapping)?;
 
-        for (key, expected) in &compiled {
+        for (key, expected) in compiled.iter() {
             let actual = claim_value(claims, key).unwrap_or(&serde_json::Value::Null);
             if !expected.is_match(actual) {
                 tracing::debug!(
