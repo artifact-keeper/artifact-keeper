@@ -1960,8 +1960,11 @@ fn gallery_age_gate_memo_allows(key: &GalleryAgeGateMemoKey) -> bool {
         .is_some_and(|stored| stored.elapsed() < GALLERY_AGE_GATE_MEMO_TTL)
 }
 
-/// Record an ALLOW decision, sweeping expired entries to bound memory.
-fn gallery_age_gate_memo_allow(key: GalleryAgeGateMemoKey) {
+/// Record an ALLOW decision, sweeping expired entries to bound memory. Not
+/// kept when a decision was invalidated since `epoch` was noted: the ALLOW may
+/// rest on the state from before it. The invalidation moves the epoch before
+/// it takes this lock, so the check under the lock misses none.
+fn gallery_age_gate_memo_allow(key: GalleryAgeGateMemoKey, epoch: u64) {
     let mut memo = match gallery_age_gate_memo().write() {
         Ok(guard) => guard,
         Err(poisoned) => {
@@ -1969,6 +1972,9 @@ fn gallery_age_gate_memo_allow(key: GalleryAgeGateMemoKey) {
             poisoned.into_inner()
         }
     };
+    if crate::services::age_gate_service::decision_epoch() != epoch {
+        return;
+    }
     memo.retain(|_, stored| stored.elapsed() < GALLERY_AGE_GATE_MEMO_TTL);
     if memo.len() >= GALLERY_AGE_GATE_MEMO_CAPACITY {
         memo.clear();
@@ -1976,18 +1982,20 @@ fn gallery_age_gate_memo_allow(key: GalleryAgeGateMemoKey) {
     memo.insert(key, std::time::Instant::now());
 }
 
-/// Drop every memoised ALLOW for a repository.
+/// Drop every memoised ALLOW for a repository, or for all of them when `None`
+/// (the cache-invalidation listener may have missed a decision).
 ///
 /// Called from [`crate::services::age_gate_service`] on each write that can
 /// change an exact-version outcome — the policy update and every review
 /// decision. The memo lives here, beside the only reader, but the writes that
 /// invalidate it belong to the service, so the service owns the call.
-pub(crate) fn invalidate_gallery_age_gate_memo(repository_id: uuid::Uuid) {
-    match gallery_age_gate_memo().write() {
-        Ok(mut memo) => memo.retain(|(repo, _, _), _| *repo != repository_id),
-        Err(poisoned) => poisoned
-            .into_inner()
-            .retain(|(repo, _, _), _| *repo != repository_id),
+pub(crate) fn invalidate_gallery_age_gate_memo(repository_id: Option<uuid::Uuid>) {
+    let mut memo = gallery_age_gate_memo()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match repository_id {
+        Some(id) => memo.retain(|(repo, _, _), _| *repo != id),
+        None => memo.clear(),
     }
 }
 
@@ -2171,6 +2179,9 @@ async fn enforce_gallery_age_gate(
     version: &str,
     target_platform: &str,
 ) -> Result<(), Response> {
+    // Before the policy and the gate state are read, see
+    // `gallery_age_gate_memo_allow`.
+    let epoch = crate::services::age_gate_service::decision_epoch();
     let Some((params, service)) =
         gallery_age_gate_seam(state, repo, GALLERY_ASSET_GATE_SURFACE).await?
     else {
@@ -2228,7 +2239,7 @@ async fn enforce_gallery_age_gate(
     {
         return Err(blocked.blocked_response(&package, &coordinate, params.age_gate_min_age_days));
     }
-    gallery_age_gate_memo_allow(memo_key);
+    gallery_age_gate_memo_allow(memo_key, epoch);
     Ok(())
 }
 
@@ -3535,6 +3546,28 @@ async fn hosted_gallery_extensions(
     Ok(hosted_extensions(rows))
 }
 
+/// The extensions (casefolded ids) of a hosted repository that no gallery page
+/// lists because the download gate refuses every version of them.
+async fn hosted_gallery_withheld(db: &PgPool, repo: &RepoInfo) -> Result<Vec<String>, Response> {
+    sqlx::query_scalar(concat!(
+        r#"
+        SELECT LOWER(a.name)
+        FROM artifacts a
+        WHERE a.repository_id = $1
+          AND a.is_deleted = false
+          AND COALESCE(a.version, '') <> ''
+        GROUP BY LOWER(a.name)
+        HAVING NOT COALESCE(BOOL_OR("#,
+        hosted_gallery_listed!(),
+        r#"), false)
+        "#
+    ))
+    .bind(repo.id)
+    .fetch_all(db)
+    .await
+    .map_err(crate::api::handlers::db_err)
+}
+
 async fn serve_hosted_gallery_query(
     state: &SharedState,
     repo: &RepoInfo,
@@ -3590,10 +3623,15 @@ const VIRTUAL_GALLERY_MEMBER_CAP: usize = 8;
 struct VirtualGalleryPage {
     extensions: Vec<serde_json::Value>,
     total: u64,
+    /// Casefolded ids the member has, but only in versions the download gate
+    /// refuses ([`hosted_gallery_withheld`]).
+    withheld: Vec<String>,
 }
 
 /// Keep the first member, by priority, that knows an extension. An entry with
-/// no readable identity is dropped rather than left to shadow a usable one.
+/// no readable identity is dropped rather than left to shadow a usable one. A
+/// member also knows an extension it withholds: another member's extension of
+/// that name must not take its place.
 fn merge_virtual_gallery_extensions(
     pages: Vec<VirtualGalleryPage>,
 ) -> (Vec<serde_json::Value>, u64) {
@@ -3602,6 +3640,7 @@ fn merge_virtual_gallery_extensions(
     let mut total = 0u64;
     for page in pages {
         total = total.saturating_add(page.total);
+        seen.extend(page.withheld);
         for extension in page.extensions {
             let Some((_, _, package)) = gallery_extension_identity(&extension) else {
                 continue;
@@ -3724,6 +3763,7 @@ async fn virtual_gallery_page(
             // member is upstream, so page 2 does not repeat page 1's hits.
             let (page, total) = hosted_gallery_search(&state.db, &member_repo, &query).await?;
             pages.push(VirtualGalleryPage {
+                withheld: hosted_gallery_withheld(&state.db, &member_repo).await?,
                 total: u64::try_from(total).unwrap_or(0),
                 extensions: page
                     .iter()
@@ -3769,6 +3809,7 @@ async fn virtual_gallery_page(
             .map(std::mem::take)
             .unwrap_or_default();
         pages.push(VirtualGalleryPage {
+            withheld: Vec::new(),
             total: total.unwrap_or(extensions.len() as u64),
             extensions,
         });
@@ -3819,44 +3860,42 @@ async fn query_extensions(
 ) -> Result<Response, Response> {
     let repo = resolve_vscode_repo(&state.db, &repo_key).await?;
 
-    let artifacts = sqlx::query!(
+    let artifacts: Vec<(String, String, Option<serde_json::Value>)> = sqlx::query_as(concat!(
         r#"
-        SELECT DISTINCT ON (LOWER(a.name)) a.name, a.version, am.metadata as "metadata?"
+        SELECT DISTINCT ON (LOWER(a.name)) a.name, a.version, am.metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
+        WHERE "#,
+        hosted_gallery_listed!(),
+        r#"
         ORDER BY LOWER(a.name), a.created_at DESC
-        "#,
-        repo.id
-    )
+        "#
+    ))
+    .bind(repo.id)
     .fetch_all(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
 
     let extensions: Vec<serde_json::Value> = artifacts
         .iter()
-        .map(|a| {
-            let publisher = a
-                .metadata
+        .map(|(name, version, metadata)| {
+            let publisher = metadata
                 .as_ref()
                 .and_then(|m| m.get("publisher"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            let ext_name = a
-                .metadata
+            let ext_name = metadata
                 .as_ref()
                 .and_then(|m| m.get("extension_name"))
                 .and_then(|v| v.as_str())
-                .unwrap_or(&a.name);
-            let version = a.version.clone().unwrap_or_default();
+                .unwrap_or(name);
 
             serde_json::json!({
                 "publisher": { "publisherName": publisher },
                 "extensionName": ext_name,
                 "versions": [{
                     "version": version,
-                    "assetUri": build_vscode_download_url(&repo_key, publisher, ext_name, &version),
+                    "assetUri": build_vscode_download_url(&repo_key, publisher, ext_name, version),
                 }],
             })
         })
@@ -3966,10 +4005,92 @@ async fn serve_scanned_legacy_vsix(
     proxy_helpers::serve_scanned_proxy_file(state, proxy, &req, &package).await
 }
 
+/// The legacy route's Virtual serve (GHSA-3v2m-86mv-qqpx).
+///
+/// The route cannot evaluate a publish-age gate, so a Remote member whose gate
+/// is on is left out of the walk, scanned or not, as
+/// [`reject_ungateable_legacy_pull_through`] refuses it when it is named
+/// directly. The other members serve as before. When none of them has the
+/// extension, the answer is the gated member's own refusal rather than a 404.
+async fn serve_legacy_virtual_vsix(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
+    virtual_id: uuid::Uuid,
+    legacy: &LegacyVsixRequest<'_>,
+    extension_id: &str,
+    version: &str,
+) -> Result<Response, Response> {
+    let mut gate_refusal = None;
+    let mut members = Vec::new();
+    for member in proxy_helpers::authorized_virtual_members(&state.db, auth, virtual_id).await? {
+        match reject_ungateable_legacy_pull_through(&proxy_helpers::repo_info_from_member(&member))
+        {
+            Ok(()) => members.push(member),
+            Err(refusal) => {
+                gate_refusal.get_or_insert(refusal);
+            }
+        }
+    }
+    // GHSA-hm87-38mh-69vr: `download_vsix` read the Virtual's own curation
+    // only; each Remote member's rules decide whether it serves.
+    let members = proxy_helpers::curation_allowed_members(
+        &state.db,
+        members,
+        // The spelling `vscode_age_gate_package` gives the URL's own gate.
+        &extension_id.to_ascii_lowercase(),
+        Some(version),
+    )
+    .await
+    .map_err(|block| block.into_rest_response())?;
+    let served = match serve_scanned_legacy_virtual_vsix(
+        state,
+        members.clone(),
+        virtual_id,
+        legacy,
+        extension_id,
+        version,
+    )
+    .await
+    {
+        Some(scanned) => scanned,
+        None => {
+            let fallback = proxy_helpers::virtual_member_fallback(&state.db, virtual_id).await;
+            proxy_helpers::resolve_virtual_download_from_members(
+                members,
+                fallback,
+                state.proxy_service.as_deref(),
+                legacy.upstream_path,
+                Some(legacy.ctx),
+                |member_id, location| async move {
+                    proxy_helpers::local_fetch_by_name_version(
+                        &state.db,
+                        state,
+                        member_id,
+                        &location,
+                        extension_id,
+                        version,
+                    )
+                    .await
+                },
+            )
+            .await
+            .and_then(|result| {
+                proxy_helpers::stream_fetch_result(result, "application/octet-stream", None)
+            })
+        }
+    };
+    match (served, gate_refusal) {
+        (Err(miss), Some(refusal)) if miss.status() == StatusCode::NOT_FOUND => Err(refusal),
+        (served, _) => served,
+    }
+}
+
 /// The legacy route's Virtual walk with scan-on-proxy (#4099).
 ///
-/// `None` when no member the caller may read has scanning enabled under the
-/// stricter-of-two policy: the caller then takes the untouched resolver.
+/// `members` are the ones the caller may read and that may serve this route
+/// ([`serve_legacy_virtual_vsix`]). `None` when none of them has scanning
+/// enabled under the stricter-of-two policy: the caller then takes the
+/// untouched resolver.
 /// Otherwise members are walked in strict priority order. Runs of members
 /// that do not scan (hosted members, unscanned remotes) go through the shared
 /// resolver exactly as before; each scanning Remote member is served through
@@ -3980,18 +4101,13 @@ async fn serve_scanned_legacy_vsix(
 /// a scanning member's bytes.
 async fn serve_scanned_legacy_virtual_vsix(
     state: &SharedState,
-    auth: Option<&AuthExtension>,
+    members: Vec<crate::models::repository::Repository>,
     virtual_id: uuid::Uuid,
     legacy: &LegacyVsixRequest<'_>,
     extension_id: &str,
     version: &str,
 ) -> Option<Result<Response, Response>> {
     let proxy = state.proxy_service.as_deref()?;
-    let members = match proxy_helpers::authorized_virtual_members(&state.db, auth, virtual_id).await
-    {
-        Ok(members) => members,
-        Err(resp) => return Some(Err(resp)),
-    };
     // One batched read for the virtual and its Remote members; an unreadable
     // config fails the walk closed with a 503 (#4365 item 5).
     let policies =
@@ -4118,6 +4234,30 @@ async fn resolve_legacy_vsix_unscanned(
     }
 }
 
+/// The VS Code rule for a stored VSIX row of a scanning Remote: graded on its
+/// contents, as [`VscodeScannedPackage`] grades a proxied one.
+struct StoredVsix<'a> {
+    extension_id: &'a str,
+    version: &'a str,
+}
+
+impl crate::api::handlers::proxy_scan_archive::ArchiveKind for StoredVsix<'_> {
+    const LABEL: &'static str = "vsix";
+    const CONTENT_TYPE: &'static str = "application/vsix";
+
+    fn requested(&self) -> String {
+        format!("{}@{}", self.extension_id, self.version)
+    }
+
+    fn identity(
+        &self,
+        _filename: &str,
+        _bytes: &Bytes,
+    ) -> crate::api::handlers::proxy_scan_archive::ArchiveIdentity {
+        crate::api::handlers::proxy_scan_archive::ArchiveIdentity::ContentGraded
+    }
+}
+
 async fn download_vsix(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
@@ -4127,6 +4267,16 @@ async fn download_vsix(
     let repo = resolve_vscode_repo(&state.db, &repo_key).await?;
 
     let extension_id = build_extension_id(&publisher, &name);
+
+    // Before the row lookup: the rules also cover a row the Remote holds
+    // itself. No-op for a hosted repository.
+    proxy_helpers::enforce_curation(
+        &state.db,
+        &repo,
+        &vscode_age_gate_package(&publisher, &name),
+        Some(&version),
+    )
+    .await?;
 
     let artifact = sqlx::query!(
         r#"
@@ -4169,13 +4319,6 @@ async fn download_vsix(
             // the gate governs proxy pull-through only.
             reject_ungateable_legacy_pull_through(&repo)?;
             let upstream_path = legacy_download_upstream_path(&publisher, &name, &version)?;
-            proxy_helpers::enforce_curation(
-                &state.db,
-                &repo,
-                &vscode_age_gate_package(&publisher, &name),
-                Some(&version),
-            )
-            .await?;
             if repo.repo_type == RepositoryType::Remote {
                 if let (Some(ref upstream_url), Some(ref proxy)) =
                     (&repo.upstream_url, &state.proxy_service)
@@ -4242,7 +4385,7 @@ async fn download_vsix(
                     filename: &filename,
                     ctx: &ctx,
                 };
-                if let Some(scanned) = serve_scanned_legacy_virtual_vsix(
+                return serve_legacy_virtual_vsix(
                     &state,
                     auth.as_ref(),
                     repo.id,
@@ -4250,40 +4393,7 @@ async fn download_vsix(
                     &extension_id,
                     &version,
                 )
-                .await
-                {
-                    return scanned;
-                }
-                let db = state.db.clone();
-                let vname = extension_id.clone();
-                let vversion = version.clone();
-                let result = proxy_helpers::resolve_virtual_download(
-                    &state.db,
-                    auth.as_ref(),
-                    state.proxy_service.as_deref(),
-                    repo.id,
-                    &upstream_path,
-                    Some(&ctx),
-                    |member_id, location| {
-                        let db = db.clone();
-                        let state = state.clone();
-                        let vname = vname.clone();
-                        let vversion = vversion.clone();
-                        async move {
-                            proxy_helpers::local_fetch_by_name_version(
-                                &db, &state, member_id, &location, &vname, &vversion,
-                            )
-                            .await
-                        }
-                    },
-                )
-                .await?;
-
-                return proxy_helpers::stream_fetch_result(
-                    result,
-                    "application/octet-stream",
-                    None,
-                );
+                .await;
             }
             return Err(not_found);
         }
@@ -4302,20 +4412,44 @@ async fn download_vsix(
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
 
+    let filename = build_vsix_download_filename(&publisher, &name, &version);
+    // A row a scanning Remote holds goes through the scan gate, as the same
+    // extension proxied does. No-op for a hosted repository.
+    let proxy_helpers::StoredRowBody { body: stream, scan } =
+        proxy_helpers::gate_opened_stored_row(
+            &state,
+            storage.as_ref(),
+            &proxy_helpers::StoredRow {
+                repo: &repo,
+                filename: &filename,
+                artifact_id: artifact.id,
+                storage_key: &artifact.storage_key,
+                size_bytes: artifact.size_bytes,
+                is_head: ctx.is_head,
+            },
+            StoredVsix {
+                extension_id: &extension_id,
+                version: &version,
+            },
+            stream,
+        )
+        .await?;
+
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
 
-    let filename = build_vsix_download_filename(&publisher, &name, &version);
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "application/vsix")
-        .header(
-            "Content-Disposition",
-            format!("attachment; filename=\"{}\"", filename),
-        )
-        .header(CONTENT_LENGTH, artifact.size_bytes.to_string())
-        .body(Body::from_stream(stream))
-        .unwrap())
+    Ok(proxy_helpers::StoredRowBody::stamp(
+        scan,
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/vsix")
+            .header(
+                "Content-Disposition",
+                format!("attachment; filename=\"{}\"", filename),
+            )
+            .header(CONTENT_LENGTH, artifact.size_bytes.to_string())
+            .body(Body::from_stream(stream))
+            .unwrap(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -4405,12 +4539,18 @@ async fn publish_extension(
 
     let artifact_path = build_vscode_artifact_path(&publisher, &ext_name, &ext_version);
 
-    // Check for duplicate
-    let existing = sqlx::query_scalar!(
-        "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
-        repo.id,
-        artifact_path
+    // Check for duplicate. GHSA-2f3m-rx6c-qp6f: extension ids are
+    // case-insensitive (`latest` and the gallery group by `LOWER(name)`), so
+    // a case variant of a live version is the same version; by path it was
+    // published beside the original and `latest` pointed at it.
+    let existing: Option<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false \
+         AND (path = $2 OR (LOWER(name) = LOWER($3) AND version = $4)) LIMIT 1",
     )
+    .bind(repo.id)
+    .bind(&artifact_path)
+    .bind(&extension_id)
+    .bind(&ext_version)
     .fetch_optional(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -4418,6 +4558,14 @@ async fn publish_extension(
     if existing.is_some() {
         return Err((StatusCode::CONFLICT, "Extension version already exists").into_response());
     }
+    super::refuse_trashed_version_at_other_path(
+        &state.db,
+        repo.id,
+        (&extension_id, &ext_version, &artifact_path),
+        super::VersionIdentity::Exact,
+    )
+    .await
+    .map_err(|e| e.into_response())?;
 
     // Refuse an over-quota upload before a soft-deleted row at this path is
     // purged (#4422).
@@ -4429,7 +4577,15 @@ async fn publish_extension(
     )
     .await?;
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
+    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
+    super::purge_tombstone_for_republish(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Vscode,
+        repo.id,
+        &artifact_path,
+        &computed_sha256,
+    )
+    .await?;
 
     // Store the file
     let storage_key = build_vscode_storage_key(
@@ -4575,34 +4731,31 @@ async fn latest_version(
 
     let extension_id = build_extension_id(&publisher, &name);
 
-    let artifact = sqlx::query!(
+    let (version, size_bytes, checksum_sha256): (String, i64, String) = sqlx::query_as(concat!(
         r#"
-        SELECT a.name, a.version, a.size_bytes, a.checksum_sha256,
-               am.metadata as "metadata?"
+        SELECT a.version, a.size_bytes, a.checksum_sha256
         FROM artifacts a
-        LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
+        WHERE "#,
+        hosted_gallery_listed!(),
+        r#"
           AND LOWER(a.name) = LOWER($2)
         ORDER BY a.created_at DESC
         LIMIT 1
-        "#,
-        repo.id,
-        extension_id
-    )
+        "#
+    ))
+    .bind(repo.id)
+    .bind(&extension_id)
     .fetch_optional(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "Extension not found").into_response())?;
 
-    let version = artifact.version.clone().unwrap_or_default();
-
     let json = serde_json::json!({
         "publisher": publisher,
         "name": name,
         "version": version,
-        "sha256": artifact.checksum_sha256,
-        "size": artifact.size_bytes,
+        "sha256": checksum_sha256,
+        "size": size_bytes,
         "downloadUrl": build_vscode_download_url(&repo_key, &publisher, &name, &version),
     });
 
@@ -4992,21 +5145,22 @@ mod tests {
         );
 
         assert!(!gallery_age_gate_memo_allows(&key));
-        gallery_age_gate_memo_allow(key.clone());
-        gallery_age_gate_memo_allow(elsewhere.clone());
+        let epoch = crate::services::age_gate_service::decision_epoch();
+        gallery_age_gate_memo_allow(key.clone(), epoch);
+        gallery_age_gate_memo_allow(elsewhere.clone(), epoch);
         assert!(gallery_age_gate_memo_allows(&key));
         assert!(
             !gallery_age_gate_memo_allows(&sibling),
             "a platform variant is an independent coordinate"
         );
 
-        invalidate_gallery_age_gate_memo(repo);
+        invalidate_gallery_age_gate_memo(Some(repo));
         assert!(!gallery_age_gate_memo_allows(&key));
         assert!(
             gallery_age_gate_memo_allows(&elsewhere),
             "another repository's decisions are untouched"
         );
-        invalidate_gallery_age_gate_memo(other_repo);
+        invalidate_gallery_age_gate_memo(Some(other_repo));
     }
 
     async fn rewire_remote_gallery_with_age_gate(
@@ -7104,6 +7258,82 @@ mod tests {
         fx.teardown().await;
     }
 
+    /// A virtual gallery shows the hosted extension, and while every version of
+    /// it is held or rejected, none: not the remote member's extension of the
+    /// same name. The remote's other extension is the control.
+    #[tokio::test]
+    async fn a_withheld_hosted_extension_is_not_replaced_by_a_remote_one() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "vscode").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        super::virtual_gallery_db_tests::hosted_member(&fx, "acme", "demo", "hosted", true, 1)
+            .await;
+        let (server, _ssrf_allowlist) = tdh::non_loopback_mock_server().await;
+        let version = [("9.0.0", "universal", "2024-06-01T00:00:00Z")];
+        let mut upstream = detail_query_response("Acme", "Demo", &version);
+        let mut other = detail_query_response("other", "tool", &version);
+        upstream["results"][0]["extensions"]
+            .as_array_mut()
+            .expect("extensions")
+            .push(other["results"][0]["extensions"][0].take());
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(upstream))
+            .mount(&server)
+            .await;
+        let gallery_root = format!("{}/vscode/gallery", server.uri());
+        let (_, state, _cache) =
+            super::virtual_gallery_db_tests::remote_member(&fx, &gallery_root, 2).await;
+
+        let mut seen = Vec::new();
+        for held in [
+            None,
+            Some("quarantined"),
+            Some("rejected"),
+            Some("released"),
+        ] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2 WHERE repository_id IN \
+                 (SELECT member_repo_id FROM virtual_repo_members WHERE virtual_repo_id = $1)",
+            )
+            .bind(fx.repo_id)
+            .bind(held)
+            .execute(&fx.pool)
+            .await
+            .expect("set the hold");
+            let (_, json) = super::virtual_gallery_db_tests::query_via(
+                tdh::router_anon(super::router(), state.clone()),
+                &fx.repo_key,
+                super::virtual_gallery_db_tests::page_body(1, 10),
+            )
+            .await;
+            let names: Vec<String> = json["results"][0]["extensions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|extension| extension["displayName"].as_str().unwrap_or("").to_string())
+                .collect();
+            seen.push(names);
+        }
+        drop(server);
+        fx.teardown().await;
+
+        assert_eq!(
+            seen,
+            [
+                vec!["hosted", "tool"],
+                vec!["tool"],
+                vec!["tool"],
+                vec!["hosted", "tool"],
+            ],
+            "no hold, held, rejected, released"
+        );
+    }
+
     /// V2 (#3962): a virtual repository's remote member gets the composed
     /// query a direct remote builds, not the client's raw update check, which
     /// Open VSX answers with the full history and the ceiling would drop.
@@ -7834,6 +8064,92 @@ mod tests {
         fx.teardown().await;
     }
 
+    /// A row a curated Remote holds itself is refused by its rules like the
+    /// same extension proxied. A row the rules allow is served, and a hosted
+    /// repository's own rows are never curated.
+    #[tokio::test]
+    async fn legacy_download_honors_curation_for_a_stored_row() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::MockServer;
+
+        async fn seed(fx: &tdh::Fixture, state: &SharedState, extension_id: &str) {
+            let repo = proxy_helpers::resolve_repo_by_key(
+                &fx.pool,
+                &fx.repo_key,
+                &["vscode"],
+                "a VS Code",
+            )
+            .await
+            .unwrap_or_else(|_| panic!("resolve the vscode repository"));
+            let body = Bytes::from(format!("stored {extension_id}"));
+            let digest = crate::services::storage_service::StorageService::calculate_hash(&body);
+            tdh::seed_artifact_with_checksum(
+                state,
+                &fx.pool,
+                &repo,
+                &format!("curated-rows/{}", uuid::Uuid::new_v4()),
+                &format!("{extension_id}/1.0.0/{extension_id}-1.0.0.vsix"),
+                extension_id,
+                "1.0.0",
+                "application/vsix",
+                body,
+                fx.user_id,
+                &digest,
+            )
+            .await;
+        }
+        let pull = |fx: &tdh::Fixture, state: &SharedState, publisher: &str| {
+            tdh::send(
+                tdh::router_anon(super::router(), state.clone()),
+                tdh::get(format!(
+                    "/{}/extensions/{publisher}/extension/1.0.0/download",
+                    fx.repo_key
+                )),
+            )
+        };
+
+        let Some(remote) = tdh::Fixture::setup("remote", "vscode").await else {
+            return;
+        };
+        let Some(hosted) = tdh::Fixture::setup("local", "vscode").await else {
+            remote.teardown().await;
+            return;
+        };
+        // No mock is mounted: an answer other than the row's own is a 404.
+        let server = MockServer::start().await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&remote, &server.uri()).await;
+        seed(&remote, &state, "blocked.extension").await;
+        seed(&remote, &state, "other.extension").await;
+        seed(&hosted, &hosted.state, "blocked.extension").await;
+        enable_curation_block(&remote, "blocked.extension").await;
+        enable_curation_block(&hosted, "blocked.extension").await;
+
+        let (blocked, blocked_body) = pull(&remote, &state, "Blocked").await;
+        let (allowed, allowed_body) = pull(&remote, &state, "other").await;
+        let (own, own_body) = pull(&hosted, &hosted.state, "blocked").await;
+        let fetches = server.received_requests().await.unwrap_or_default().len();
+
+        for fx in [remote, hosted] {
+            drop_curation_rules(&fx).await;
+            fx.teardown().await;
+        }
+
+        assert_eq!(
+            blocked,
+            StatusCode::FORBIDDEN,
+            "{}",
+            String::from_utf8_lossy(&blocked_body)
+        );
+        let refusal: serde_json::Value = serde_json::from_slice(&blocked_body).unwrap();
+        assert_eq!(refusal["error"], "curation_blocked");
+        assert_eq!(refusal["package"], "blocked.extension");
+        assert_eq!(allowed, StatusCode::OK);
+        assert_eq!(&allowed_body[..], b"stored other.extension");
+        assert_eq!(own, StatusCode::OK, "a hosted repository is not curated");
+        assert_eq!(&own_body[..], b"stored blocked.extension");
+        assert_eq!(fetches, 0, "every answer came from the stored row");
+    }
+
     /// Seed a vulnerable verdict for `bytes` (#4099 legacy-route tests).
     async fn seed_vulnerable_verdict(
         pool: &sqlx::PgPool,
@@ -8276,6 +8592,159 @@ mod tests {
         );
         drop(server);
         fx.teardown().await;
+    }
+
+    /// Turn the 30-day publish-age gate on for a repository.
+    async fn enable_age_gate(pool: &sqlx::PgPool, repo_id: uuid::Uuid) {
+        sqlx::query(
+            "UPDATE repositories SET age_gate_enabled = true, \
+             age_gate_mode = 'upstream_publish_time', age_gate_min_age_days = 30 WHERE id = $1",
+        )
+        .bind(repo_id)
+        .execute(pool)
+        .await
+        .expect("enable the age gate");
+    }
+
+    /// GHSA-3v2m-86mv-qqpx: the legacy route refuses a gated Remote through a
+    /// Virtual as it does when the Remote is named directly, for GET and HEAD
+    /// and whether or not the member scans. With the gate off the Virtual
+    /// serves as before, and once it is on the cached copy is not served.
+    #[tokio::test]
+    async fn legacy_virtual_download_refuses_a_member_whose_age_gate_is_enabled() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path_regex;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "vscode").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        let vsix = b"gated-member-vsix";
+        Mock::given(path_regex("^/extensions/.*/download$"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vsix))
+            .mount(&server)
+            .await;
+        let (member, member_key, member_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "vscode", &server.uri(), 1).await;
+        let storage = fx.storage_dir.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage);
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage, proxy);
+        let uri = |key: &str, name: &str| format!("/{key}/extensions/acme/{name}/1.0.0/download");
+        let send = |request| tdh::send(tdh::router_anon(super::router(), state.clone()), request);
+
+        let open = send(tdh::get(uri(&fx.repo_key, "warm"))).await;
+        enable_age_gate(&fx.pool, member).await;
+        let before = server.received_requests().await.unwrap().len();
+        let direct = send(tdh::get(uri(&member_key, "cold"))).await;
+        let mut gated = Vec::new();
+        for scanning in [false, true] {
+            if scanning {
+                tdh::enable_proxy_scan(&fx.pool, member, "fail_open").await;
+            }
+            for name in ["warm", "cold"] {
+                let (status, body) = send(tdh::get(uri(&fx.repo_key, name))).await;
+                gated.push((
+                    format!("GET {name} scanning={scanning}"),
+                    status,
+                    Some(body),
+                ));
+                let (status, _) = send(tdh::head(uri(&fx.repo_key, name))).await;
+                gated.push((format!("HEAD {name} scanning={scanning}"), status, None));
+            }
+        }
+        let after = server.received_requests().await.unwrap().len();
+        tdh::cleanup_member_repo(&fx.pool, member, &member_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(open.0, StatusCode::OK, "control: gate off");
+        assert_eq!(&open.1[..], vsix, "control: gate off");
+        assert_eq!(direct.0, StatusCode::SERVICE_UNAVAILABLE, "control: direct");
+        for (what, status, body) in gated {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}");
+            if let Some(body) = body {
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"], "age_gate_unavailable", "{what}");
+            }
+        }
+        assert_eq!(after, before, "the gated member's upstream is not asked");
+    }
+
+    /// A gated member is left out of the walk, not the whole Virtual refused:
+    /// an ungated Remote or a hosted member below it still serves its own copy.
+    #[tokio::test]
+    async fn legacy_virtual_download_serves_members_beside_a_gated_one() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "vscode").await else {
+            return;
+        };
+        let gated_up = MockServer::start().await;
+        let open_up = MockServer::start().await;
+        for name in ["mirrored", "hosted"] {
+            Mock::given(path(format!("/extensions/acme/{name}/1.0.0/download")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(b"gated-copy"))
+                .expect(0)
+                .mount(&gated_up)
+                .await;
+        }
+        Mock::given(path("/extensions/acme/mirrored/1.0.0/download"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"open-copy"))
+            .mount(&open_up)
+            .await;
+        let (gated, _, gated_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "vscode", &gated_up.uri(), 1).await;
+        let (open, _, open_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "vscode", &open_up.uri(), 2).await;
+        enable_age_gate(&fx.pool, gated).await;
+        let storage = fx.storage_dir.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage);
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage, proxy);
+        let (local, local_key, local_dir) = tdh::create_repo(&fx.pool, "local", "vscode").await;
+        tdh::publish_repo(&fx.pool, local).await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, local, 3).await;
+        let hosted = Bytes::from_static(b"hosted-copy");
+        tdh::seed_artifact_with_checksum(
+            &state,
+            &fx.pool,
+            &tdh::make_repo_info(local, &local_key, &local_dir, "local", None),
+            "acme/hosted/1.0.0/acme.hosted-1.0.0.vsix",
+            "acme/hosted/1.0.0/acme.hosted-1.0.0.vsix",
+            "acme.hosted",
+            "1.0.0",
+            "application/vsix",
+            hosted.clone(),
+            fx.user_id,
+            &proxy_helpers::sha256_hex(&hosted),
+        )
+        .await;
+
+        let mut served = Vec::new();
+        for scanning in [false, true] {
+            if scanning {
+                tdh::enable_proxy_scan(&fx.pool, open, "fail_open").await;
+            }
+            for name in ["mirrored", "hosted"] {
+                let request = tdh::get(format!(
+                    "/{}/extensions/acme/{name}/1.0.0/download",
+                    fx.repo_key
+                ));
+                let (status, body) =
+                    tdh::send(tdh::router_anon(super::router(), state.clone()), request).await;
+                served.push((status, String::from_utf8_lossy(&body).into_owned()));
+            }
+        }
+        for (id, dir) in [(gated, gated_dir), (open, open_dir), (local, local_dir)] {
+            tdh::cleanup_member_repo(&fx.pool, id, &dir).await;
+        }
+        fx.teardown().await;
+
+        let expected = ["open-copy", "hosted-copy", "open-copy", "hosted-copy"]
+            .map(|body| (StatusCode::OK, body.to_string()));
+        assert_eq!(served, expected);
+        gated_up.verify().await;
     }
 
     /// #4365 item 4: every known asset type is matched ignoring ASCII case and
@@ -9443,13 +9912,16 @@ mod virtual_gallery_tests {
             VirtualGalleryPage {
                 extensions: vec![extension("acme", "demo", "hosted")],
                 total: 1,
+                withheld: vec!["acme.held".to_string()],
             },
             VirtualGalleryPage {
                 extensions: vec![
                     extension("ACME", "Demo", "upstream"),
+                    extension("Acme", "Held", "upstream"),
                     extension("other", "tool", "upstream"),
                 ],
                 total: 40,
+                withheld: Vec::new(),
             },
         ]);
         assert_eq!(merged.len(), 2);
@@ -9470,6 +9942,7 @@ mod virtual_gallery_tests {
                 extension("acme", "demo", "hosted"),
             ],
             total: 2,
+            withheld: Vec::new(),
         }]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0]["extensionName"], "demo");
@@ -9483,7 +9956,7 @@ mod virtual_gallery_db_tests {
     use axum::http::StatusCode;
 
     /// A hosted member holding one extension, at `priority`.
-    async fn hosted_member(
+    pub(super) async fn hosted_member(
         fx: &tdh::Fixture,
         publisher: &str,
         name: &str,
@@ -10271,6 +10744,119 @@ mod db_cov_tests {
 mod catalog_registration_tests {
     use crate::api::handlers::test_db_helpers as tdh;
 
+    fn publish_request(
+        key: &str,
+        publisher: &str,
+        body: &'static str,
+    ) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/{key}/api/extensions"))
+            .header("x-publisher", publisher)
+            .header("x-extension-name", "prooftool")
+            .header("x-extension-version", "1.0.0")
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: extension ids are case-insensitive, so a case
+    /// variant of a live version with other bytes is refused, and latest and
+    /// the download keep serving the original. Before, it got 201 and a second
+    /// live row, and latest pointed at the variant.
+    #[tokio::test]
+    async fn case_variant_of_live_version_is_refused() {
+        use sha2::Digest;
+        let fx = tdh::Fixture::setup("local", "vscode")
+            .await
+            .expect("database required");
+        const A: &str = "original vsix bytes A";
+        const B: &str = "case-variant vsix bytes B!";
+        let k = fx.repo_key.clone();
+        let (s1, r1) = tdh::send(
+            fx.router_with_auth(super::router()),
+            publish_request(&k, "Acme", A),
+        )
+        .await;
+        assert!(
+            s1.is_success(),
+            "first publish: {s1} {}",
+            String::from_utf8_lossy(&r1)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (s2, r2) = tdh::send(
+            fx.router_with_auth(super::router()),
+            publish_request(&k, "acme", B),
+        )
+        .await;
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND NOT is_deleted \
+             AND LOWER(name) = 'acme.prooftool' AND version = '1.0.0'",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        let (sl, latest) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::get(format!("/{k}/api/extensions/Acme/prooftool/latest")),
+        )
+        .await;
+        let (sd, dl) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::get(format!("/{k}/extensions/Acme/prooftool/1.0.0/download")),
+        )
+        .await;
+        fx.teardown().await;
+        let latest_json: serde_json::Value = serde_json::from_slice(&latest).unwrap_or_default();
+        let latest_sha = latest_json["sha256"].as_str().unwrap_or("").to_string();
+        assert_eq!(
+            s2,
+            axum::http::StatusCode::CONFLICT,
+            "case-variant republish must be refused: {}",
+            String::from_utf8_lossy(&r2)
+        );
+        assert_eq!(live, 1, "one live row per version");
+        assert_eq!(sl, axum::http::StatusCode::OK, "latest still resolves");
+        assert_eq!(
+            sd,
+            axum::http::StatusCode::OK,
+            "the original still downloads"
+        );
+        assert_eq!(dl.as_ref(), A.as_bytes(), "the original bytes are served");
+        assert_eq!(
+            latest_sha,
+            format!("{:x}", sha2::Sha256::digest(A.as_bytes())),
+            "latest resolves to the original bytes"
+        );
+        assert_ne!(
+            dl.as_ref(),
+            B.as_bytes(),
+            "download must not serve the case-variant bytes"
+        );
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f round 2: a trashed version published again with
+    /// its own bytes under its own id comes back (the restore-by-republish
+    /// path the other-path check leaves open).
+    #[tokio::test]
+    async fn trashed_version_with_own_bytes_republishes() {
+        let fx = tdh::Fixture::setup("local", "vscode")
+            .await
+            .expect("database required");
+        let k = fx.repo_key.clone();
+        const A: &str = "original vsix bytes A";
+        let outcome = tdh::republish_over_trashed_release(
+            &fx,
+            super::router,
+            &|_| publish_request(&k, "Acme", A),
+            A.as_bytes(),
+            A.as_bytes(),
+        )
+        .await;
+        fx.teardown().await;
+        assert!(outcome.status.is_success(), "{outcome:?}");
+    }
+
     /// An extension publish must register the catalog row under the
     /// `publisher.name` extension id and its version.
     #[tokio::test]
@@ -10774,5 +11360,124 @@ mod serve_key_4365_tests {
             leaf("microsoft.visualstudio.services.vsixpackage"),
             leaf(GALLERY_VSIX_ASSET_TYPE)
         );
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod curation_version_order_tests {
+    use crate::api::handlers::test_db_helpers::assert_block_rule_covers_prerelease;
+
+    #[tokio::test]
+    async fn a_block_rule_below_a_release_covers_its_prereleases() {
+        assert_block_rule_covers_prerelease(
+            "vscode",
+            super::router,
+            "acme.widget",
+            |key, version| format!("/{key}/extensions/acme/widget/{version}/download"),
+            "2.0.0",
+            "2.0.0-beta.1",
+        )
+        .await;
+    }
+}
+
+/// A VSIX row the scanning Remote holds itself passes the scan gate.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod stored_row_scan_tests {
+    use crate::api::handlers::proxy_scan_archive::test_support::{
+        stored_row_is_gated, ArchiveCase, StoredRowSeed,
+    };
+
+    const PATH: &str = "extensions/acme/storedrow/1.0.0/download";
+    const FILE: &str = "acme.storedrow-1.0.0.vsix";
+
+    fn case(_mock: &str) -> ArchiveCase {
+        ArchiveCase {
+            format: "vscode",
+            router: super::router,
+            uri: Box::new(|key| format!("/{key}/{PATH}")),
+            package_path: format!("/{PATH}"),
+            extra: Vec::new(),
+            // Random, so every fixture's digest is unique.
+            body: format!("stored-vsix-{}", uuid::Uuid::new_v4()).into_bytes(),
+            recorded_path: PATH.to_string(),
+            file: FILE.to_string(),
+            pin: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_row_of_a_scanning_remote_is_gated() {
+        stored_row_is_gated(
+            case,
+            StoredRowSeed {
+                path: format!("acme.storedrow/1.0.0/{FILE}"),
+                name: "acme.storedrow".to_string(),
+                version: "1.0.0".to_string(),
+            },
+        )
+        .await;
+    }
+
+    /// A stored VSIX that is no longer the one its row records is refused before
+    /// the scan gate decides, so a scan that lets files through on error does not
+    /// let this one through. The intact row shows that the gate is on: it is
+    /// served while its verdict is pending, and withheld under `fail_closed`.
+    #[tokio::test]
+    async fn a_changed_object_of_a_scanning_remote_is_not_served() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        // Random, so no other test's verdict applies. The two differ in one byte.
+        let id = uuid::Uuid::new_v4();
+        let recorded: &'static [u8] = Box::leak(format!("vsix-{id}-a").into_boxed_str()).as_bytes();
+        let changed: &'static [u8] = Box::leak(format!("vsix-{id}-b").into_boxed_str()).as_bytes();
+        let Some(fx) = tdh::Fixture::setup("remote", "vscode").await else {
+            return;
+        };
+        for (name, stored) in [("intact", recorded), ("changed", changed)] {
+            tdh::seed_corrupt_artifact(
+                &fx,
+                &format!("acme.{name}/1.0.0/acme.{name}-1.0.0.vsix"),
+                &format!("acme.{name}"),
+                "1.0.0",
+                "application/vsix",
+                recorded,
+                stored,
+            )
+            .await;
+        }
+        tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_open").await;
+        let get = |name: &str| {
+            tdh::send(
+                fx.router_with_auth(super::router()),
+                tdh::get(format!(
+                    "/{}/extensions/acme/{name}/1.0.0/download",
+                    fx.repo_key
+                )),
+            )
+        };
+        let open = (get("intact").await, get("changed").await);
+        sqlx::query(
+            "UPDATE scan_configs SET proxy_scan_action = 'fail_closed' WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("fail closed");
+        let closed = (get("intact").await, get("changed").await);
+        let digests = [recorded, changed]
+            .map(|object| super::proxy_helpers::sha256_hex(&bytes::Bytes::from_static(object)));
+        tdh::drop_proxy_verdicts(&fx.pool, &digests).await;
+        fx.teardown().await;
+
+        assert_eq!(open.0 .0, StatusCode::OK, "control: the intact row");
+        assert_eq!(&open.0 .1[..], recorded, "control: the intact row");
+        assert_eq!(closed.0 .0, StatusCode::LOCKED, "control: scanning is on");
+        for (status, body) in [open.1, closed.1] {
+            tdh::assert_integrity_refusal(status, &body, changed);
+        }
     }
 }

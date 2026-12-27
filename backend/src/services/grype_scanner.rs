@@ -35,10 +35,10 @@ use crate::models::user::User;
 use crate::services::auth_service::AuthService;
 use crate::services::scanner_service::{
     cached_cli_version, capture_cli_version, fail_scan, format_grype_version,
-    is_oci_image_artifact, join_oci_image_ref, parse_grype_db_status, parse_oci_manifest_path,
-    resolve_scan_reference, validate_trivy_purl, CatalogedComponent, ScanOutput,
-    ScanReferenceResolution, ScanTarget, ScanWorkspace, Scanner, VersionCache, WorkspaceGuard,
-    VERSION_CACHE_MISS_TTL,
+    is_oci_image_artifact, is_oci_manifest, join_oci_image_ref, own_scan_digest,
+    parse_grype_db_status, parse_oci_manifest_path, resolve_scan_reference, target_is_oci_manifest,
+    validate_trivy_purl, CatalogedComponent, ScanOutput, ScanReferenceResolution, ScanTarget,
+    ScanWorkspace, Scanner, VersionCache, WorkspaceGuard, VERSION_CACHE_MISS_TTL,
 };
 use crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX;
 use crate::storage::StorageBackend;
@@ -608,6 +608,13 @@ fn completeness_for(truncated: bool) -> crate::services::scanner_service::ScanCo
     } else {
         crate::services::scanner_service::ScanCompleteness::Complete
     }
+}
+
+fn is_java_archive(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    [".jar", ".war", ".ear"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
 }
 
 fn parse_grype_output(
@@ -1269,16 +1276,19 @@ impl GrypeScanner {
     /// `body` is the in-hand manifest body for the artifact (the orchestrator
     /// loads it and threads it through `scan`). For a multi-arch image index it
     /// is used to resolve a concrete scannable child-platform digest before the
-    /// host/name qualification and join (#1971); for single-arch / malformed /
-    /// absent bodies the reference is unchanged (passthrough). Applicability
-    /// gates have no body at gate time and pass `None`, which resolves to
-    /// passthrough — gating stays on the PATH only, never on the index body.
+    /// host/name qualification and join (#1971); any other body is addressed by
+    /// the artifact's own digest ([`own_scan_digest`]). Applicability gates have
+    /// no body at gate time and pass `None`, which keeps the path's reference:
+    /// gating stays on the PATH only, and nothing is scanned with that ref.
     pub(crate) fn build_registry_image_ref(
         artifact: &Artifact,
         body: Option<&[u8]>,
     ) -> Option<String> {
         let (name, reference) = parse_oci_manifest_path(&artifact.path)?;
-        let resolved = resolve_scan_reference(body.unwrap_or_default(), reference).into_reference();
+        let resolved = match body {
+            Some(body) => own_scan_digest(body, &artifact.checksum_sha256),
+            None => reference.to_string(),
+        };
         let host = resolve_registry_host();
         let qualified_name = format!("{}/{}", host, name);
         Some(join_oci_image_ref(&qualified_name, &resolved))
@@ -1301,7 +1311,10 @@ impl GrypeScanner {
         body: Option<&[u8]>,
     ) -> Option<String> {
         let (name, reference) = parse_oci_manifest_path(&artifact.path)?;
-        let resolved = resolve_scan_reference(body.unwrap_or_default(), reference).into_reference();
+        let resolved = match body {
+            Some(body) => own_scan_digest(body, &artifact.checksum_sha256),
+            None => reference.to_string(),
+        };
         let host = resolve_registry_host();
         let qualified_name = format!("{}/{}/{}", host, repository_key, name);
         Some(join_oci_image_ref(&qualified_name, &resolved))
@@ -2187,7 +2200,7 @@ impl Scanner for GrypeScanner {
 
     fn is_applicable_for_target(&self, target: &ScanTarget<'_>) -> bool {
         let artifact = target.artifact;
-        if is_oci_image_artifact(artifact) {
+        if target_is_oci_manifest(target) {
             // Production OCI applicability is repository-aware: stored
             // artifact paths omit the routing key, so Grype must validate that
             // a ref can be built with the owning repository key restored.
@@ -2202,7 +2215,9 @@ impl Scanner for GrypeScanner {
             return crate::services::scanner_service::oci_target_is_scannable_image(target)
                 && Self::oci_registry_target(artifact, target, None).is_some();
         }
-        self.is_applicable(artifact)
+        // Any other file. Not `is_applicable`: it has only the path and the
+        // content type, and refuses a file that merely looks like a manifest.
+        true
     }
 
     /// Probe `grype --version` once and cache the parsed version string,
@@ -2296,7 +2311,7 @@ impl Scanner for GrypeScanner {
         // would see only the manifest JSON and return 0 findings (the #966
         // regression). `is_applicable` already filtered out OCI paths Grype
         // cannot build a ref for.
-        if is_oci_image_artifact(artifact) {
+        if is_oci_manifest(artifact, None, Some(content)) {
             // #1971: pass the in-hand manifest body so a multi-arch image index
             // is resolved to a concrete scannable child digest before grype
             // sees it (otherwise grype's default platform pick can catalog zero
@@ -2354,6 +2369,12 @@ impl GrypeScanner {
         let findings = Self::convert_findings(&run.report);
         let (packages, truncated) =
             merge_inventory(run.inventory, Self::convert_packages(&run.report));
+        // Grype opens a Java archive itself, so the raw file is a real scan.
+        let scan_completeness = if workspace.archive_unread() && !is_java_archive(&artifact.path) {
+            crate::services::scanner_service::ScanCompleteness::ArchiveUnread
+        } else {
+            completeness_for(truncated)
+        };
 
         info!(
             "Grype scan complete for {}: {} vulnerabilities, {} components, {} cataloged",
@@ -2379,7 +2400,7 @@ impl GrypeScanner {
         let mut output = ScanOutput {
             findings,
             packages,
-            scan_completeness: completeness_for(truncated),
+            scan_completeness,
             cataloged,
             vuln_db: None,
         };
@@ -2396,7 +2417,7 @@ impl GrypeScanner {
         content: &Bytes,
     ) -> Result<ScanOutput> {
         let artifact = target.artifact;
-        if is_oci_image_artifact(artifact) {
+        if target_is_oci_manifest(target) {
             if let Some(output) = self.scan_oci_layout_dir(artifact, target, content).await? {
                 return Ok(output);
             }
@@ -3516,36 +3537,80 @@ mod tests {
         );
     }
 
-    /// #1971 regression: a single-arch image body threaded into the builder
-    /// leaves the tag ref unchanged (passthrough) — identical to the no-body
-    /// path the existing tests assert.
-    #[test]
-    fn test_build_registry_image_ref_for_repo_single_arch_body_is_unchanged() {
-        let _env = EnvGuard::new();
-        let single_arch = br#"{"schemaVersion":2,"config":{"digest":"sha256:cfg"},"layers":[]}"#;
-        let a = make_test_artifact(
-            "nginx",
-            "application/vnd.oci.image.manifest.v1+json",
-            "v2/library/nginx/manifests/latest",
+    /// What grype is asked to scan, with no layers in local storage: the
+    /// digest of the stored bytes, whatever the path names, or an index's
+    /// child. A registry without that digest fails the scan.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grype_is_asked_for_the_stored_bytes_and_not_for_the_path() {
+        // Only the path part is compared, so the registry host does not matter.
+        let own = "a".repeat(64);
+        let other = format!("sha256:{}", "b".repeat(64));
+        let child = format!("sha256:{}", "c".repeat(64));
+        let image = r#"{"schemaVersion":2,"config":{
+            "mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:cfg","size":7},
+            "layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip",
+                       "digest":"sha256:l1","size":9}]}"#
+            .to_string();
+        let index = format!(
+            r#"{{"schemaVersion":2,"manifests":[{{"digest":"{child}",
+                "platform":{{"os":"linux","architecture":"amd64"}}}}]}}"#
         );
-        let with_body = GrypeScanner::build_registry_image_ref_for_repo(
-            &a,
-            "docker-local",
-            "local",
-            Some(single_arch),
-        )
-        .expect("ref must build");
-        let without_body =
-            GrypeScanner::build_registry_image_ref_for_repo(&a, "docker-local", "local", None)
-                .expect("ref must build");
-        assert_eq!(
-            with_body,
-            "localhost:8080/docker-local/library/nginx:latest"
+        let dir = tempfile::tempdir().expect("tempdir");
+        let asked = dir.path().join("asked");
+        let fake = dir.path().join("grype");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in registry:*) echo \"$1\" >> '{}' ;; *) exit 0 ;; esac\n\
+                 echo 'manifest unknown' >&2\n\
+                 exit 1\n",
+                asked.display()
+            ),
         );
-        assert_eq!(
-            with_body, without_body,
-            "single-arch body must be byte-for-byte identical to the no-body path"
-        );
+        let scanner = GrypeScanner::new(dir.path().to_string_lossy().into_owned())
+            .with_binary(Some(fake.clone()));
+
+        for (case, reference, body, wanted) in [
+            (
+                "another digest",
+                other.as_str(),
+                &image,
+                format!("sha256:{own}"),
+            ),
+            ("a tag", "1.0", &image, format!("sha256:{own}")),
+            ("an index", "1.0", &index, child.clone()),
+        ] {
+            let mut artifact = make_test_artifact(
+                "app",
+                "application/vnd.oci.image.manifest.v1+json",
+                &format!("v2/app/manifests/{reference}"),
+            );
+            artifact.checksum_sha256 = own.clone();
+            let body = Bytes::from(body.clone());
+            let target = ScanTarget {
+                artifact: &artifact,
+                repository_key: "docker-local",
+                repository_type: "local",
+                db: None,
+                storage: None,
+                manifest_body: Some(&body),
+                expected_component: None,
+                require_nonempty_catalog: false,
+                repository_format: Some("docker"),
+            };
+            let _ = std::fs::remove_file(&asked);
+            let result = scanner.scan_target(&target, None, &body).await;
+            let asked = std::fs::read_to_string(&asked).expect("grype was asked");
+            assert!(
+                asked
+                    .lines()
+                    .all(|line| line.ends_with(&format!("/docker-local/app@{wanted}"))),
+                "{case}: {asked}"
+            );
+            assert!(result.is_err(), "{case}: an unknown digest fails the scan");
+        }
     }
 
     /// Regression test for issue #1903 ("Cannot run Grype OCI scan on images

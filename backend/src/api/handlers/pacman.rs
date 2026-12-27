@@ -757,15 +757,17 @@ async fn store_package(
     }
 
     let artifact_path = package_artifact_path(&info.arch, filename);
+    let sha256 = format!("{:x}", Sha256::digest(&body));
     proxy_helpers::ensure_unique_artifact_path(
         &state.db,
+        crate::models::repository::RepositoryFormat::Pacman,
         repo.id,
         &artifact_path,
+        &sha256,
         "Package already exists",
     )
     .await?;
 
-    let sha256 = format!("{:x}", Sha256::digest(&body));
     let size_bytes = body.len() as i64;
     let key = storage_key(repo.id, &artifact_path);
     proxy_helpers::put_artifact_bytes(state, repo, &key, body).await?;
@@ -1740,17 +1742,23 @@ mod db_tests {
         assert_eq!(deleted, signed);
         assert_eq!(renders(), 3);
 
-        // Re-uploading the same version with different content is a new
-        // artifact (the soft-deleted row and its list are swept first), so it
-        // renders again and lists the new file.
-        let (again_file, again_pkg) =
+        // The trashed version is immutable (GHSA-2f3m-rx6c-qp6f): uploading it
+        // again with different content is refused. A new release is a new
+        // artifact, so it renders again and lists the new file.
+        let (swapped_file, swapped_pkg) =
             build_package_with("tool", "1.0-1", "x86_64", "usr/bin/tool2");
-        assert_eq!(again_file, tool_file);
+        assert_eq!(swapped_file, tool_file);
+        assert_eq!(
+            put(&fx, &swapped_file, swapped_pkg).await,
+            StatusCode::CONFLICT
+        );
+        let (again_file, again_pkg) =
+            build_package_with("tool", "1.0-2", "x86_64", "usr/bin/tool2");
         assert_eq!(put(&fx, &again_file, again_pkg).await, StatusCode::CREATED);
         let (_, reuploaded) = get(&fx, "x86_64/myrepo.files").await;
         let tool = db_members(&reuploaded)
             .into_iter()
-            .find(|(p, _)| p == "tool-1.0-1/files")
+            .find(|(p, _)| p == "tool-1.0-2/files")
             .expect("re-uploaded package listed");
         assert_eq!(tool.1, "%FILES%\nusr/bin/tool2\n");
         assert_eq!(renders(), 4);

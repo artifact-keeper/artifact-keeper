@@ -2947,6 +2947,11 @@ mod tests {
         assert_eq!(children[1].platform, "linux/arm64/v8");
         let gate = gate_digest_for(&bytes, &d('f'));
         assert!(gate == d('a') || gate == d('b'));
+        // A config without layers does not make it an image.
+        let mut with_config = body.clone();
+        with_config["config"] = serde_json::json!({"digest": d('e')});
+        let with_config = serde_json::to_vec(&with_config).unwrap();
+        assert_eq!(gate_digest_for(&with_config, &d('f')), gate);
         assert_eq!(gate_digest_for(b"{}", "sha256:x"), "sha256:x");
         assert!(index_children(b"not json").is_empty());
         assert!(index_children(b"{}").is_empty());

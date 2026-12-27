@@ -149,7 +149,7 @@ async fn package_counts(db: &PgPool, artifact_ids: &[Uuid]) -> Result<(bool, Sev
     }
     let row: (bool, i64, i64, i64, i64, i64) = sqlx::query_as(
         "SELECT \
-           EXISTS (SELECT 1 FROM scan_results s WHERE s.artifact_id = ANY($1) \
+           EXISTS (SELECT 1 FROM current_scan_results s WHERE s.artifact_id = ANY($1) \
                      AND s.status = 'completed'), \
            COUNT(*) FILTER (WHERE f.severity = 'critical'), \
            COUNT(*) FILTER (WHERE f.severity = 'high'), \
