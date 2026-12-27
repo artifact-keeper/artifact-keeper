@@ -11,6 +11,8 @@
 #   - DEPENDENCY_TRACK_ENABLED=true only together with COMPOSE_PROFILES=dtrack
 #     (the integration flag without the profile pointed the backend at a
 #     service that never starts);
+#   - DEPENDENCY_TRACK_ADMIN_PASSWORD is generated on every install, with or
+#     without AK_DTRACK=1, so turning the profile on later also has one;
 #   - AK_ADMIN_PASSWORD given to `bash` lands in ADMIN_PASSWORD;
 #   - a docker CLI whose daemon is unreachable falls back to Podman.
 #
@@ -71,7 +73,12 @@ for name in default dtrack; do
      && ! grep -q '^COMPOSE_PROFILES=.*dtrack' "$WORK/$name/.env"; then
     fail "$name: DEPENDENCY_TRACK_ENABLED=true without COMPOSE_PROFILES=dtrack"
   fi
+  dt_password="$(envval "$name" DEPENDENCY_TRACK_ADMIN_PASSWORD)"
+  [ "${#dt_password}" -ge 16 ] || fail "$name: no generated DEPENDENCY_TRACK_ADMIN_PASSWORD (got '$dt_password')"
+  [ "$dt_password" != "$(envval "$name" ADMIN_PASSWORD)" ] || fail "$name: DEPENDENCY_TRACK_ADMIN_PASSWORD reuses ADMIN_PASSWORD"
 done
+[ "$(envval default DEPENDENCY_TRACK_ADMIN_PASSWORD)" != "$(envval dtrack DEPENDENCY_TRACK_ADMIN_PASSWORD)" ] \
+  || fail "two installs got the same DEPENDENCY_TRACK_ADMIN_PASSWORD"
 [ "$(envval dtrack DEPENDENCY_TRACK_ENABLED)" = "true" ] || fail "AK_DTRACK=1 did not enable Dependency-Track"
 
 run preset AK_ADMIN_PASSWORD='Preset-4313-Passw0rd'

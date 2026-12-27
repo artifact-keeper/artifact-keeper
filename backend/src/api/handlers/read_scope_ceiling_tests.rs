@@ -244,7 +244,13 @@ mod tests {
                 }
                 None => Body::empty(),
             };
-            tdh::send(app, req.body(body).expect("request")).await
+            // In a request scope, as `correlation_id_middleware` gives every
+            // production request: a ticket is bound to the token recorded there.
+            crate::api::middleware::request_span::with_request_span(
+                tracing::Span::none(),
+                tdh::send(app, req.body(body).expect("request")),
+            )
+            .await
         }
 
         /// A further API token for `user`.

@@ -41,7 +41,7 @@ use bytes::Bytes;
 use metrics_exporter_prometheus::PrometheusHandle;
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{RwLock, Semaphore};
@@ -130,8 +130,39 @@ pub async fn invalidate_repo_key(
     repo_miss_cache: &RepoMissCache,
     key: &str,
 ) {
+    REPO_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
     repo_cache.write().await.remove(key);
     repo_miss_cache.write().await.remove(key);
+}
+
+/// Drop every entry of both repository caches: the cache-invalidation
+/// listener may have missed a change.
+pub async fn flush_repo_caches(repo_cache: &RepoCache, repo_miss_cache: &RepoMissCache) {
+    REPO_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    repo_cache.write().await.clear();
+    repo_miss_cache.write().await.clear();
+}
+
+/// Counts the invalidations of the repository caches. Moved before the entries
+/// are removed, so a lookup that stores under a cache's lock either still sees
+/// the old count and is removed after, or sees the new one and does not store.
+static REPO_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The epoch to note before reading a repository row for [`store_repo`] or
+/// the negative cache.
+pub fn repo_cache_epoch() -> u64 {
+    REPO_CACHE_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Cache `entry` under `key` and evict expired entries. A repository cache
+/// invalidated since `epoch` was noted keeps nothing: the row may have been
+/// read before the change, for example while the repository was still public.
+pub async fn store_repo(repo_cache: &RepoCache, key: &str, entry: CachedRepo, epoch: u64) {
+    let mut cache = repo_cache.write().await;
+    cache.retain(|_, (_, at)| at.elapsed().as_secs() < REPO_CACHE_TTL_SECS);
+    if repo_cache_epoch() == epoch {
+        cache.insert(key.to_string(), (entry, Instant::now()));
+    }
 }
 
 /// Thread-safe in-process cache for rendered cargo sparse-index entries.
