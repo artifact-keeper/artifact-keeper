@@ -2874,6 +2874,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claim_filter_question_mark_does_not_cross_separators() {
+        assert!(matches(
+            json!({"ref": "refs/heads/release?x"}),
+            &json!({"ref": "refs/heads/release1x"})
+        ));
+        assert!(!matches(
+            json!({"ref": "refs/heads/release?x"}),
+            &json!({"ref": "refs/heads/release/x"})
+        ));
+        assert!(!matches(
+            json!({"ref": "refs/heads/release?x"}),
+            &json!({"ref": "refs/heads/release@x"})
+        ));
+    }
+
+    #[tokio::test]
     async fn claim_filters_without_wildcards_stay_exact() {
         let claims = json!({"ref": "[main]", "sub": "ci:example"});
         assert!(matches(json!({"ref": "[main]"}), &claims));
