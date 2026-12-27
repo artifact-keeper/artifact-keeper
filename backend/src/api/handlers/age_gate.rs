@@ -87,6 +87,8 @@ pub struct AgeGateReviewResponse {
     pub repository_key: String,
     pub package_name: String,
     pub package_version: String,
+    /// When the newest file recorded for this version was published. Send it back
+    /// unchanged when approving, so that a file recorded since is not approved unseen.
     pub upstream_published_at: Option<chrono::DateTime<chrono::Utc>>,
     pub status: String,
     pub requested_at: chrono::DateTime<chrono::Utc>,
@@ -103,7 +105,15 @@ pub struct AgeGateReviewResponse {
     /// An instance administrator has decided this review, so a repository
     /// administrator may reject it but not approve or reopen it (#4238).
     pub instance_locked: bool,
+    /// The version is approved, and a file uploaded after that approval is
+    /// withheld until the version is approved again or the file is old enough.
+    /// Such a review is also listed under `status=pending`.
+    pub newer_file_waiting: bool,
     pub reviewed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// An administrator's approval covers the files published up to this time. A
+    /// file published later needs a new approval. Null when no administrator has
+    /// approved the version.
+    pub approved_through: Option<chrono::DateTime<chrono::Utc>>,
     pub review_reason: Option<String>,
     pub request_count: i32,
     pub last_requested_at: chrono::DateTime<chrono::Utc>,
@@ -118,6 +128,17 @@ pub struct AgeGateReviewListResponse {
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct ReviewActionRequest {
     pub reason: Option<String>,
+    /// For an approval: the `upstream_published_at` of the review as it was shown,
+    /// unchanged, or `null` if it was null. If a newer file has been recorded since,
+    /// the answer is `409 AGE_GATE_REVIEW_MOVED_ON` and nothing is approved. When it
+    /// is left out, the approval covers what the review records now. Rejecting and
+    /// reopening ignore it.
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<chrono::DateTime<chrono::Utc>>)]
+    pub upstream_published_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -151,6 +172,7 @@ pub struct UpdateAgeGateConfigRequest {
 }
 
 fn review_to_response(review: AgeGateReview) -> AgeGateReviewResponse {
+    let approved_through = review.covers_through();
     AgeGateReviewResponse {
         id: review.id,
         repository_key: review.repository_key.unwrap_or_default(),
@@ -163,7 +185,9 @@ fn review_to_response(review: AgeGateReview) -> AgeGateReviewResponse {
         reviewed_by_username: review.reviewed_by_username,
         reviewed_by_is_service_account: review.reviewed_by_is_service_account,
         instance_locked: review.instance_locked,
+        newer_file_waiting: review.newer_file_waiting,
         reviewed_at: review.reviewed_at,
+        approved_through,
         review_reason: review.review_reason,
         request_count: review.request_count,
         last_requested_at: review.last_requested_at,
@@ -394,9 +418,10 @@ async fn apply_review_decision(
     auth: &AuthExtension,
     id: Uuid,
     decision: ReviewDecision,
-    reason: Option<&str>,
+    request: &ReviewActionRequest,
     scope: Option<Uuid>,
 ) -> Result<Json<AgeGateReviewResponse>> {
+    let reason = request.reason.as_deref();
     let svc = age_gate_service(state)?;
     let was_locked = load_review_in_scope(&svc, id, scope).await?.instance_locked;
 
@@ -407,7 +432,10 @@ async fn apply_review_decision(
     let tier = ActorTier::of(auth.is_admin);
     let (review, mut details) = match decision {
         ReviewDecision::Approve => {
-            let review = svc.approve_as(id, auth.user_id, tier, reason).await?;
+            let shown = request.upstream_published_at;
+            let review = svc
+                .approve_as(id, auth.user_id, tier, reason, shown)
+                .await?;
             let details = build_review_audit_details(&review, reason);
             (review, details)
         }
@@ -540,7 +568,10 @@ pub async fn get_review(
     tag = "age-gate",
     security(("bearer_auth" = [])),
     request_body = ReviewActionRequest,
-    responses((status = 200, body = AgeGateReviewResponse))
+    responses(
+        (status = 200, body = AgeGateReviewResponse),
+        (status = 409, description = "The review changed since it was shown; nothing was approved"),
+    )
 )]
 pub async fn approve_review(
     State(state): State<SharedState>,
@@ -549,15 +580,7 @@ pub async fn approve_review(
     Json(body): Json<ReviewActionRequest>,
 ) -> Result<Json<AgeGateReviewResponse>> {
     auth.require_admin()?;
-    apply_review_decision(
-        &state,
-        &auth,
-        id,
-        ReviewDecision::Approve,
-        body.reason.as_deref(),
-        None,
-    )
-    .await
+    apply_review_decision(&state, &auth, id, ReviewDecision::Approve, &body, None).await
 }
 
 #[utoipa::path(
@@ -576,15 +599,7 @@ pub async fn reject_review(
     Json(body): Json<ReviewActionRequest>,
 ) -> Result<Json<AgeGateReviewResponse>> {
     auth.require_admin()?;
-    apply_review_decision(
-        &state,
-        &auth,
-        id,
-        ReviewDecision::Reject,
-        body.reason.as_deref(),
-        None,
-    )
-    .await
+    apply_review_decision(&state, &auth, id, ReviewDecision::Reject, &body, None).await
 }
 
 #[utoipa::path(
@@ -603,15 +618,7 @@ pub async fn reopen_review(
     Json(body): Json<ReviewActionRequest>,
 ) -> Result<Json<AgeGateReviewResponse>> {
     auth.require_admin()?;
-    apply_review_decision(
-        &state,
-        &auth,
-        id,
-        ReviewDecision::Reopen,
-        body.reason.as_deref(),
-        None,
-    )
-    .await
+    apply_review_decision(&state, &auth, id, ReviewDecision::Reopen, &body, None).await
 }
 
 #[utoipa::path(
@@ -870,6 +877,7 @@ pub async fn get_repo_review(
         (status = 400, description = "Unknown decision"),
         (status = 403, description = "Repository admin required"),
         (status = 404, description = "Repository or review not found"),
+        (status = 409, description = "The review changed since it was shown; nothing was decided"),
     )
 )]
 /// Approve, reject or reopen one review on a repository the caller administers.
@@ -886,15 +894,7 @@ pub async fn decide_repo_review(
     let auth = require_auth(auth)?;
     auth.require_scope("write:repositories")?;
     let repo = authorize_repo_age_gate(&state, &auth, &key).await?;
-    apply_review_decision(
-        &state,
-        &auth,
-        id,
-        decision,
-        body.reason.as_deref(),
-        Some(repo.id),
-    )
-    .await
+    apply_review_decision(&state, &auth, id, decision, &body, Some(repo.id)).await
 }
 
 #[derive(OpenApi)]
@@ -1040,6 +1040,7 @@ mod tests {
             requested_at: now,
             reviewed_by: None,
             reviewed_at: None,
+            approved_through: None,
             review_reason: None,
             request_count: 1,
             last_requested_at: now,
@@ -1049,7 +1050,43 @@ mod tests {
             reviewed_by_username: None,
             reviewed_by_is_service_account: None,
             instance_locked: false,
+            newer_file_waiting: false,
         }
+    }
+
+    /// A missing time, a null and a value are three different requests.
+    #[test]
+    fn an_approval_request_tells_a_null_time_from_a_missing_one() {
+        let parse = |body: serde_json::Value| {
+            serde_json::from_value::<ReviewActionRequest>(body)
+                .expect("request")
+                .upstream_published_at
+        };
+        let shown = "2026-11-03T10:20:30.123456Z";
+        assert_eq!(parse(serde_json::json!({ "reason": "ok" })), None);
+        assert_eq!(
+            parse(serde_json::json!({ "upstream_published_at": null })),
+            Some(None)
+        );
+        let sent = parse(serde_json::json!({ "upstream_published_at": shown }))
+            .flatten()
+            .expect("time");
+        assert_eq!(serde_json::json!(sent), shown, "the value round-trips");
+    }
+
+    /// An approval from before the column covers up to when it was made, and only an
+    /// administrator's approval covers anything.
+    #[test]
+    fn the_response_says_what_an_approval_covers() {
+        let made = Utc::now();
+        let based_on = made - chrono::Duration::hours(3);
+        let mut review = sample_review("gated", "1.0.0", "approved");
+        review.reviewed_at = Some(made);
+        assert_eq!(review.covers_through(), None, "automatic");
+        review.reviewed_by = Some(Uuid::new_v4());
+        assert_eq!(review.covers_through(), Some(made), "before the column");
+        review.approved_through = Some(based_on);
+        assert_eq!(review_to_response(review).approved_through, Some(based_on));
     }
 
     #[test]

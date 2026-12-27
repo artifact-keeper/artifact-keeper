@@ -42,7 +42,7 @@ use uuid::Uuid;
 use crate::api::handlers::conda;
 use crate::api::handlers::proxy_helpers;
 use crate::api::handlers::repositories::{
-    hide_write_denial_from_non_readers, require_repo_action, require_visible,
+    hide_write_denial_from_non_readers, require_repo_grant, require_visible,
 };
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
@@ -80,7 +80,10 @@ pub struct ListWarmsQuery {
 // ---------------------------------------------------------------------------
 
 /// `{repo}` for a warm endpoint: a conda Remote or Virtual on which the caller
-/// may write (a caller who cannot read it gets the unknown-key 404).
+/// may write (a caller who cannot read it gets the unknown-key 404). This is
+/// the owner's grant; [`start_warm`] and [`cancel_warm`] also require the
+/// `write:artifacts` scope of the credential (GHSA-mfpm-mr8c-8jfc), while the
+/// two listings stay readable with a read-only token.
 async fn authorized_repo(
     state: &SharedState,
     auth: &AuthExtension,
@@ -88,7 +91,7 @@ async fn authorized_repo(
 ) -> Result<Repository> {
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(key).await?;
-    let gate = require_repo_action(auth, repo.id, "write", &state.permission_service).await;
+    let gate = require_repo_grant(auth, repo.id, "write", &state.permission_service).await;
     hide_write_denial_from_non_readers(gate, auth, &repo, &repo_service).await?;
     if repo.format != RepositoryFormat::Conda {
         return Err(AppError::Validation(format!(
@@ -155,6 +158,7 @@ async fn start_warm(
     Path(key): Path<String>,
     Json(body): Json<StartWarmRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>)> {
+    auth.require_scope("write:artifacts")?;
     let repo = authorized_repo(&state, &auth, &key).await?;
     let (remotes, _) = warm_targets(&state, &repo).await.map_err(response_error)?;
     if remotes.is_empty() {
@@ -294,6 +298,7 @@ async fn cancel_warm(
     Extension(auth): Extension<AuthExtension>,
     Path((key, id)): Path<(String, Uuid)>,
 ) -> Result<StatusCode> {
+    auth.require_scope("write:artifacts")?;
     let repo = authorized_repo(&state, &auth, &key).await?;
     let svc = WarmService::new(state.db.clone());
     let job = svc.get(repo.id, id).await?;

@@ -656,7 +656,8 @@ async fn upload_object(
         &artifact_path,
         &storage_key,
     )
-    .await;
+    .await
+    .map_err(IntoResponse::into_response)?;
 
     // Insert artifact record
     let mut tx = super::publish_quota::begin_admitted_publish(
@@ -884,6 +885,9 @@ async fn download_object(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_response(&e, lfs_error_response))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
+            .await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
