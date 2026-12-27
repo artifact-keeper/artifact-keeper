@@ -452,8 +452,11 @@ A `423 scan_pending` therefore means what its body says: retry shortly. A retry
 to the same backend while the scan runs joins it, and one after the scan ends gets
 its verdict: the file is served, or `403` if the verdict blocks it. A
 `fail_closed` repository still serves no byte without a verdict. If another verdict
-is recorded for the same bytes while a scan runs, that one stands, and requests
-waiting on the scan get `423`, then that verdict on their retry.
+is recorded for the same bytes while a scan runs, the scan replaces it only when it
+found something at least as severe (more severe, if only this scan could not read the
+whole archive), or when that verdict does not block. Otherwise
+that verdict stands, and requests waiting on the scan get `423`, then that verdict on
+their retry. Two scans that say the same both count.
 
 #### Clients that do not retry a `423`
 
@@ -480,9 +483,9 @@ formats' routes are unchanged.
 
 The table of scans belongs to one backend process:
 
-- A retry that reaches another replica starts a second scan there. Both record a
-  verdict for the digest, and whichever finishes second gets `423` and reads the
-  first one's verdict on retry.
+- A retry that reaches another replica starts a second scan there. The one
+  that finishes second compares its verdict with the first one's, as described above:
+  it answers with its own verdict, or with `423` when the first one is stricter.
 - A restart loses whatever was queued or running, and the next pull starts it
   again. Scans do not hold up a shutdown; a request still waiting on one does, for
   as long as its wait lasts, as any in-flight request does.

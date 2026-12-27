@@ -229,54 +229,36 @@ fn harbor_report_to_trivy(report: &HarborScanReport, target: &str) -> TrivyRepor
     }
 }
 
-/// How the adapter should address the artifact: by tag or by digest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AdapterReference {
-    Tag(String),
-    Digest(String),
-}
-
 /// A resolved Harbor scan target: the registry-relative repository path and
-/// the tag/digest reference. Produced by [`build_adapter_scan_artifact`].
+/// the digest. Produced by [`build_adapter_scan_artifact`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AdapterScanArtifact {
     /// `<repo_key>/<name>` (or bare `<name>` for the legacy keyless path).
     pub repository: String,
-    pub reference: AdapterReference,
+    pub digest: String,
 }
 
-/// Build the Harbor `artifact` target from the stored OCI manifest path.
+/// Build the Harbor `artifact` target for a stored OCI manifest.
 ///
-/// Reuses `parse_oci_manifest_path` to split `(name, reference)` and
-/// `resolve_scan_reference` to (a) resolve a multi-arch image index to a
-/// concrete child-platform digest (#1971) and (b) keep digest-pinned refs
-/// (#1483) as digests. The owning `repository_key` is prepended so the adapter
-/// pulls Artifact Keeper's own stored image rather than a same-named public
-/// image. Pure fn: no network, fully unit-testable.
+/// The image name comes from the path, the digest from the stored bytes
+/// ([`own_scan_digest`](crate::services::scanner_service::own_scan_digest)): a
+/// multi-arch index resolves to a concrete child platform (#1971), anything
+/// else to the artifact's own digest. The owning `repository_key` is prepended
+/// so the adapter pulls Artifact Keeper's own stored image rather than a
+/// same-named public image. Pure fn: no network, fully unit-testable.
 pub(crate) fn build_adapter_scan_artifact(
-    artifact_path: &str,
+    artifact: &Artifact,
     repository_key: Option<&str>,
     body: &[u8],
 ) -> Option<AdapterScanArtifact> {
-    let (name, reference) =
-        crate::services::scanner_service::parse_oci_manifest_path(artifact_path)?;
-    let resolved =
-        crate::services::scanner_service::resolve_scan_reference(body, reference).into_reference();
-
+    let (name, _) = crate::services::scanner_service::parse_oci_manifest_path(&artifact.path)?;
     let repository = match repository_key {
         Some(key) => format!("{}/{}", key, name),
         None => name.to_string(),
     };
-
-    let reference = if crate::services::scanner_service::is_oci_digest_reference(&resolved) {
-        AdapterReference::Digest(resolved)
-    } else {
-        AdapterReference::Tag(resolved)
-    };
-
     Some(AdapterScanArtifact {
         repository,
-        reference,
+        digest: crate::services::scanner_service::own_scan_digest(body, &artifact.checksum_sha256),
     })
 }
 
@@ -658,22 +640,13 @@ impl ImageScanner {
             registry["authorization"] = serde_json::Value::String(auth.to_string());
         }
 
-        let mut artifact_obj = serde_json::json!({
-            "repository": artifact.repository,
-            "mime_type": mime_type,
-        });
-        match &artifact.reference {
-            AdapterReference::Tag(t) => {
-                artifact_obj["tag"] = serde_json::Value::String(t.clone());
-            }
-            AdapterReference::Digest(d) => {
-                artifact_obj["digest"] = serde_json::Value::String(d.clone());
-            }
-        }
-
         let mut body = serde_json::json!({
             "registry": registry,
-            "artifact": artifact_obj,
+            "artifact": {
+                "repository": artifact.repository,
+                "digest": artifact.digest,
+                "mime_type": mime_type,
+            },
         });
         // #5947: a DB-update rescan asks the adapter for its background band.
         if crate::services::scan_queue::in_background_band() {
@@ -918,10 +891,7 @@ impl ImageScanner {
         let body =
             Self::build_scan_request(&registry_url, authorization.as_deref(), artifact, mime_type);
 
-        let reference_label = match &artifact.reference {
-            AdapterReference::Tag(t) => format!("{}:{}", artifact.repository, t),
-            AdapterReference::Digest(d) => format!("{}@{}", artifact.repository, d),
-        };
+        let reference_label = format!("{}@{}", artifact.repository, artifact.digest);
         info!("Starting adapter image scan for {}", reference_label);
 
         // Readiness gate, submit, poll -- repeated with the same request when
@@ -997,7 +967,7 @@ impl Scanner for ImageScanner {
         Self::is_container_image(artifact)
     }
 
-    /// an OCI manifest artifact passes `is_container_image` purely on its
+    /// an OCI manifest artifact passes `target_is_oci_manifest` purely on its
     /// manifest mediaType, which is byte-identical between a real image and a
     /// Helm chart / cosign signature / SBOM / WASM module. When the
     /// orchestrator supplies the manifest body, additionally require that the
@@ -1005,7 +975,7 @@ impl Scanner for ImageScanner {
     /// signature layers, or an image index). Bodyless callers (tests, legacy)
     /// keep the path-only decision (#1971).
     fn is_applicable_for_target(&self, target: &ScanTarget<'_>) -> bool {
-        Self::is_container_image(target.artifact)
+        crate::services::scanner_service::target_is_oci_manifest(target)
             && crate::services::scanner_service::oci_target_is_scannable_image(target)
     }
 
@@ -1034,7 +1004,7 @@ impl Scanner for ImageScanner {
         // callers. A malformed path is a real error, not "not applicable":
         // surface it so the operator sees a failed scan rather than a silent
         // completed-with-zero-findings row (#994).
-        let target = match build_adapter_scan_artifact(&artifact.path, None, content) {
+        let target = match build_adapter_scan_artifact(artifact, None, content) {
             Some(t) => t,
             None => {
                 return Err(AppError::Internal(format!(
@@ -1062,17 +1032,14 @@ impl Scanner for ImageScanner {
             Self::is_container_image(target.artifact),
             "ImageScanner::scan_target called on a non-container artifact; the orchestrator must gate on is_applicable first"
         );
-        let scan_target = build_adapter_scan_artifact(
-            &target.artifact.path,
-            Some(target.repository_key),
-            content,
-        )
-        .ok_or_else(|| {
-            AppError::Internal(format!(
-                "Could not extract image reference from artifact path: {}",
-                target.artifact.path
-            ))
-        })?;
+        let scan_target =
+            build_adapter_scan_artifact(target.artifact, Some(target.repository_key), content)
+                .ok_or_else(|| {
+                    AppError::Internal(format!(
+                        "Could not extract image reference from artifact path: {}",
+                        target.artifact.path
+                    ))
+                })?;
         let mime = Self::manifest_mime_type(&target.artifact.content_type);
         // Repository-aware path: mint a pull token scoped to this repository.
         self.run_image_scan(&scan_target, &mime, Some(target.repository_key))
@@ -1160,74 +1127,91 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // build_adapter_scan_artifact: ref + tag-vs-digest resolution (pure fn)
+    // build_adapter_scan_artifact: name and digest (pure fn)
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_build_adapter_artifact_keyless_tag() {
-        let a = build_adapter_scan_artifact("v2/myapp/manifests/v1.0.0", None, &[])
-            .expect("valid OCI manifest path");
-        assert_eq!(a.repository, "myapp");
-        assert_eq!(a.reference, AdapterReference::Tag("v1.0.0".to_string()));
+    fn test_build_adapter_artifact_name_and_repository_key() {
+        let a = make_test_artifact("v2/library/nginx/manifests/latest", "");
+        for (key, wanted) in [
+            (None, "library/nginx"),
+            (Some("docker-local"), "docker-local/library/nginx"),
+        ] {
+            let built = build_adapter_scan_artifact(&a, key, &[]).expect("valid OCI manifest path");
+            assert_eq!(built.repository, wanted);
+        }
+        let a = make_test_artifact("some/random/path", "");
+        assert_eq!(build_adapter_scan_artifact(&a, Some("k"), &[]), None);
     }
 
-    #[test]
-    fn test_build_adapter_artifact_prepends_repository_key() {
-        let a = build_adapter_scan_artifact(
-            "v2/library/nginx/manifests/latest",
-            Some("docker-local"),
-            &[],
-        )
-        .expect("valid OCI manifest path");
-        assert_eq!(a.repository, "docker-local/library/nginx");
-        assert_eq!(a.reference, AdapterReference::Tag("latest".to_string()));
-    }
-
-    /// Regression for #1483: a digest-pinned manifest (written by every
-    /// `docker buildx push`) must be addressed by DIGEST, never as a tag. The
-    /// `@`-separator decision lives in `is_oci_digest_reference`; here we prove
-    /// the adapter target carries it as `AdapterReference::Digest`.
-    #[test]
-    fn test_build_adapter_artifact_digest_uses_digest_reference() {
-        let digest = "sha256:cf4501fe4ed427dfc7c81f68be661271ffd164bb2e774caf0e3aa8eac775eb6b";
-        let a = build_adapter_scan_artifact(
-            &format!("v2/org/app/manifests/{}", digest),
-            Some("oci-prod"),
-            &[],
-        )
-        .expect("valid digest-pinned manifest path");
-        assert_eq!(a.repository, "oci-prod/org/app");
-        assert_eq!(a.reference, AdapterReference::Digest(digest.to_string()));
-    }
-
-    /// #1971: a multi-arch image index body resolves to a concrete child
-    /// platform digest, addressed by digest.
-    #[test]
-    fn test_build_adapter_artifact_resolves_index_to_child_digest() {
-        let child = match crate::services::scanner_service::runner_arch() {
-            "arm64" => "sha256:2222222222222222222222222222222222222222222222222222222222222222",
-            _ => "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-        };
-        let index_body = r#"{"manifests":[
-             {"digest":"sha256:1111111111111111111111111111111111111111111111111111111111111111","platform":{"os":"linux","architecture":"amd64"}},
-             {"digest":"sha256:2222222222222222222222222222222222222222222222222222222222222222","platform":{"os":"linux","architecture":"arm64"}}
-           ]}"#;
-        let a = build_adapter_scan_artifact(
-            "v2/library/nginx/manifests/latest",
-            Some("docker-local"),
-            index_body.as_bytes(),
-        )
-        .expect("valid OCI index path");
-        assert_eq!(a.repository, "docker-local/library/nginx");
-        assert_eq!(a.reference, AdapterReference::Digest(child.to_string()));
-    }
-
-    #[test]
-    fn test_build_adapter_artifact_invalid_path() {
-        assert_eq!(
-            build_adapter_scan_artifact("some/random/path", Some("k"), &[]),
-            None
+    /// What the adapter is asked to scan: the digest of the stored bytes,
+    /// whatever the path names, or an index's child. Never a tag, which could
+    /// move before the adapter pulls it.
+    #[tokio::test]
+    async fn the_adapter_is_asked_for_the_stored_bytes_and_not_for_the_path() {
+        let own = "a".repeat(64);
+        let other = format!("sha256:{}", "b".repeat(64));
+        let child = format!("sha256:{}", "c".repeat(64));
+        let image = r#"{"schemaVersion":2,"config":{"digest":"sha256:cfg"},"layers":[]}"#;
+        let index = format!(
+            r#"{{"schemaVersion":2,"manifests":[{{"digest":"{child}",
+                "platform":{{"os":"linux","architecture":"amd64"}}}}]}}"#
         );
+        for (case, reference, body, wanted) in [
+            (
+                "another digest",
+                other.as_str(),
+                image,
+                format!("sha256:{own}"),
+            ),
+            ("a tag", "1.0", image, format!("sha256:{own}")),
+            ("an index", "1.0", index.as_str(), child.clone()),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::path("/probe/ready"))
+                .respond_with(wiremock::ResponseTemplate::new(200))
+                .mount(&server)
+                .await;
+            // The adapter cannot pull the digest.
+            wiremock::Mock::given(wiremock::matchers::path("/api/v1/scan"))
+                .respond_with(wiremock::ResponseTemplate::new(400))
+                .mount(&server)
+                .await;
+            let mut artifact = make_test_artifact(
+                &format!("v2/app/manifests/{reference}"),
+                "application/vnd.oci.image.manifest.v1+json",
+            );
+            artifact.checksum_sha256 = own.clone();
+            let target = ScanTarget {
+                artifact: &artifact,
+                repository_key: "docker-local",
+                repository_type: "local",
+                db: None,
+                storage: None,
+                manifest_body: Some(body.as_bytes()),
+                expected_component: None,
+                require_nonempty_catalog: false,
+                repository_format: Some("docker"),
+            };
+            let result = ImageScanner::new(server.uri())
+                .scan_target(&target, None, &Bytes::copy_from_slice(body.as_bytes()))
+                .await;
+            let sent: Vec<serde_json::Value> = server
+                .received_requests()
+                .await
+                .expect("recorded requests")
+                .iter()
+                .filter(|r| r.url.path() == "/api/v1/scan")
+                .map(|r| r.body_json().expect("a JSON body"))
+                .collect();
+            assert!(!sent.is_empty(), "{case}: nothing was submitted");
+            for body in &sent {
+                assert_eq!(body["artifact"]["repository"], "docker-local/app", "{case}");
+                assert_eq!(body["artifact"]["digest"], wanted.as_str(), "{case}");
+                assert!(body["artifact"].get("tag").is_none(), "{case}");
+            }
+            assert!(result.is_err(), "{case}: an unknown digest fails the scan");
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2314,7 +2298,7 @@ mod tests {
     async fn test_build_scan_request_priority_only_in_the_background_band() {
         let artifact = AdapterScanArtifact {
             repository: "docker-local/library/nginx".to_string(),
-            reference: AdapterReference::Tag("latest".to_string()),
+            digest: "sha256:feed".to_string(),
         };
         let build = || {
             ImageScanner::build_scan_request(
@@ -2337,7 +2321,7 @@ mod tests {
     fn test_build_scan_request_shape_and_authorization() {
         let artifact = AdapterScanArtifact {
             repository: "docker-local/library/nginx".to_string(),
-            reference: AdapterReference::Tag("latest".to_string()),
+            digest: "sha256:feed".to_string(),
         };
         let body = ImageScanner::build_scan_request(
             "http://localhost:8080",
@@ -2348,13 +2332,12 @@ mod tests {
         assert_eq!(body["registry"]["url"], "http://localhost:8080");
         assert_eq!(body["registry"]["authorization"], "Bearer test-jwt");
         assert_eq!(body["artifact"]["repository"], "docker-local/library/nginx");
-        assert_eq!(body["artifact"]["tag"], "latest");
-        assert!(body["artifact"].get("digest").is_none());
+        assert_eq!(body["artifact"]["digest"], "sha256:feed");
+        assert!(body["artifact"].get("tag").is_none());
 
-        // Digest target uses `digest`, not `tag`.
         let dref = AdapterScanArtifact {
             repository: "oci-prod/org/app".to_string(),
-            reference: AdapterReference::Digest("sha256:deadbeef".to_string()),
+            digest: "sha256:deadbeef".to_string(),
         };
         let dbody = ImageScanner::build_scan_request(
             "http://localhost:8080",

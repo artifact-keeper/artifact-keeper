@@ -125,14 +125,35 @@ fn warn_on_env_proxy_posture(
 /// proxy would have carried; a caller with its own routing should start from
 /// [`base_client_builder_without_env_proxy`] instead.
 pub fn base_client_builder() -> ClientBuilder {
+    upstream_client_builder(upstream_env_guard())
+}
+
+/// [`base_client_builder`] for a client that sends a credential in a header
+/// `reqwest` does not know to be one (`X-JFrog-Art-Api`, `X-Api-Key`), or in
+/// the body, which a 307 or 308 repeats.
+///
+/// `reqwest` drops `Authorization` and cookies when a redirect leaves the
+/// origin, but it repeats every other header. This client therefore follows a
+/// redirect only on the same origin (see [`leaves_origin`]). Any other hop is
+/// not followed: the caller gets the 3xx response and can request the new
+/// location itself, without the credential
+/// ([`redirect_to_another_origin`]).
+pub fn credentialed_client_builder() -> ClientBuilder {
+    let guard = upstream_env_guard();
+    upstream_client_builder(guard.clone())
+        .redirect(upstream_redirect_policy(guard, RedirectScope::SameOrigin))
+}
+
+/// The environment proxy of the upstream clients, or `None` with
+/// `AK_UPSTREAM_ENV_PROXY=ignore`.
+fn upstream_env_guard() -> Option<EnvProxyGuard> {
     use crate::services::env_proxy_guard::{upstream_env_proxy_mode, UpstreamEnvProxyMode};
-    let guard = match upstream_env_proxy_mode() {
+    match upstream_env_proxy_mode() {
         UpstreamEnvProxyMode::Check => Some(EnvProxyGuard::from_env(
             crate::api::validation::OutboundUrlContext::Upstream,
         )),
         UpstreamEnvProxyMode::Ignore => None,
-    };
-    upstream_client_builder(guard)
+    }
 }
 
 /// [`base_client_builder`] that never uses the environment proxy, for a
@@ -233,12 +254,23 @@ pub(crate) fn upstream_client_builder(guard: Option<EnvProxyGuard>) -> ClientBui
 /// URLs, webhooks, plugins) — those keep using [`base_client_builder`], which
 /// stays fail-closed.
 pub fn internal_service_client_builder() -> ClientBuilder {
+    scoped_internal_service_client_builder(RedirectScope::AnyOrigin)
+}
+
+/// [`internal_service_client_builder`] for a client that sends a credential in
+/// a header `reqwest` does not know to be one (`X-Api-Key`). It follows a
+/// redirect only on the same origin, see [`credentialed_client_builder`].
+pub fn credentialed_internal_service_client_builder() -> ClientBuilder {
+    scoped_internal_service_client_builder(RedirectScope::SameOrigin)
+}
+
+fn scoped_internal_service_client_builder(scope: RedirectScope) -> ClientBuilder {
     log_proxy_env();
 
     let guard =
         EnvProxyGuard::from_env(crate::api::validation::OutboundUrlContext::TrustedInternal);
     let builder =
-        plain_client_builder().redirect(ssrf_internal_redirect_policy(Some(guard.clone())));
+        plain_client_builder().redirect(ssrf_internal_redirect_policy(Some(guard.clone()), scope));
     let builder = with_guarded_env_proxy(
         builder,
         &guard,
@@ -258,6 +290,10 @@ pub fn internal_service_client_builder() -> ClientBuilder {
 /// identical to [`base_client_builder`] (fail-closed), and cloud-metadata,
 /// loopback and link-local addresses stay hard-blocked at connect time and
 /// across redirects regardless of any toggle.
+///
+/// A redirect to another origin is not followed: the delivery ends with the
+/// 3xx status. The request carries the webhook's custom headers, which are
+/// credentials for the configured receiver, and on a 307 or 308 the payload.
 pub fn webhook_client_builder() -> ClientBuilder {
     log_proxy_env();
 
@@ -310,10 +346,15 @@ pub fn webhook_client() -> reqwest::Client {
 /// per-request `RequestBuilder::timeout` still overrides the total for the
 /// callers that want a tighter bound.
 pub fn sso_client_builder() -> ClientBuilder {
+    scoped_sso_client_builder(RedirectScope::AnyOrigin)
+}
+
+fn scoped_sso_client_builder(scope: RedirectScope) -> ClientBuilder {
     log_proxy_env();
 
     let guard = EnvProxyGuard::from_env(crate::api::validation::OutboundUrlContext::SsoDiscovery);
-    let builder = plain_client_builder().redirect(ssrf_sso_redirect_policy(Some(guard.clone())));
+    let builder =
+        plain_client_builder().redirect(ssrf_sso_redirect_policy(Some(guard.clone()), scope));
     let builder = without_idle_plain_http_proxy_connections(
         with_guarded_env_proxy(
             builder,
@@ -349,6 +390,17 @@ pub fn sso_client() -> reqwest::Client {
     sso_client_builder()
         .build()
         .expect("failed to build SSO HTTP client")
+}
+
+/// [`sso_client`] for the token request, which carries the client secret and
+/// the authorization code in its body. A 307 or 308 repeats the body, so a
+/// redirect is followed only on the same origin.
+///
+/// Panics if the client cannot be built (should not happen in practice).
+pub fn credentialed_sso_client() -> reqwest::Client {
+    scoped_sso_client_builder(RedirectScope::SameOrigin)
+        .build()
+        .expect("failed to build SSO token HTTP client")
 }
 
 /// Maximum bytes accepted from an OIDC/SSO identity-provider JSON response
@@ -565,8 +617,12 @@ pub fn large_object_client_builder(allow_http: bool) -> ClientBuilder {
 /// that takes longer, even though the service is still working. This builder
 /// sets no read timeout. The caller MUST bound each request with
 /// [`reqwest::RequestBuilder::timeout`], sized to the bytes being copied.
+///
+/// The copy names its source with a credential in `x-ms-copy-source` or
+/// `x-ms-copy-source-authorization`, so a redirect is followed only on the
+/// same origin ([`credentialed_client_builder`]).
 pub fn server_side_copy_client_builder(allow_http: bool) -> ClientBuilder {
-    base_client_builder()
+    credentialed_client_builder()
         .connect_timeout(Duration::from_secs(10))
         .https_only(!allow_http)
 }
@@ -656,11 +712,17 @@ fn without_idle_plain_http_proxy_connections(
 /// otherwise defeat the entry-point validator. Caps at
 /// [`MAX_REDIRECTS`] hops so a redirect loop cannot tie up a worker.
 fn ssrf_redirect_policy(guard: Option<EnvProxyGuard>) -> Policy {
-    ssrf_redirect_policy_with(
+    upstream_redirect_policy(guard, RedirectScope::AnyOrigin)
+}
+
+/// [`ssrf_redirect_policy`], following redirects only within `scope`.
+fn upstream_redirect_policy(guard: Option<EnvProxyGuard>, scope: RedirectScope) -> Policy {
+    scoped_ssrf_redirect_policy(
         crate::api::validation::is_blocked_url,
         guard,
         "http-client redirect",
         "upstream",
+        scope,
     )
 }
 
@@ -668,13 +730,14 @@ fn ssrf_redirect_policy(guard: Option<EnvProxyGuard>) -> Policy {
 /// per-hop SSRF re-check as [`ssrf_redirect_policy`], but uses the
 /// trusted-internal block-list so a redirect to a private address is allowed
 /// while a redirect that pivots to a cloud-metadata / loopback / link-local
-/// target is still refused.
-fn ssrf_internal_redirect_policy(guard: Option<EnvProxyGuard>) -> Policy {
-    ssrf_redirect_policy_with(
+/// target is still refused. Follows redirects only within `scope`.
+fn ssrf_internal_redirect_policy(guard: Option<EnvProxyGuard>, scope: RedirectScope) -> Policy {
+    scoped_ssrf_redirect_policy(
         crate::api::validation::is_blocked_url_internal,
         guard,
         "internal-service redirect",
         "internal",
+        scope,
     )
 }
 
@@ -684,11 +747,12 @@ fn ssrf_internal_redirect_policy(guard: Option<EnvProxyGuard>) -> Policy {
 /// `AK_SSRF_ALLOW_PRIVATE_CIDRS` while metadata / loopback / link-local
 /// pivots are still refused.
 fn ssrf_webhook_redirect_policy(guard: Option<EnvProxyGuard>) -> Policy {
-    ssrf_redirect_policy_with(
+    scoped_ssrf_redirect_policy(
         crate::api::validation::is_blocked_url_webhook,
         guard,
         "webhook redirect",
         "webhook",
+        RedirectScope::SameOrigin,
     )
 }
 
@@ -696,14 +760,58 @@ fn ssrf_webhook_redirect_policy(guard: Option<EnvProxyGuard>) -> Policy {
 /// re-check as [`ssrf_redirect_policy`], but in the SSO trust class so a
 /// redirect hop honors `SSO_ALLOW_PRIVATE_IPS` /
 /// `AK_SSRF_ALLOW_PRIVATE_CIDRS` while metadata / loopback / link-local
-/// pivots are still refused.
-fn ssrf_sso_redirect_policy(guard: Option<EnvProxyGuard>) -> Policy {
-    ssrf_redirect_policy_with(
+/// pivots are still refused. Follows redirects only within `scope`.
+fn ssrf_sso_redirect_policy(guard: Option<EnvProxyGuard>, scope: RedirectScope) -> Policy {
+    scoped_ssrf_redirect_policy(
         crate::api::validation::is_blocked_url_sso,
         guard,
         "sso redirect",
         "sso",
+        scope,
     )
+}
+
+/// The address check a redirect policy runs on each hop. The function selects
+/// the trust class.
+type BlockCheck = fn(&reqwest::Url) -> Option<crate::api::validation::BlockReason>;
+
+/// Which redirects a client follows, once the address policy admits them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectScope {
+    /// Any allowed address.
+    AnyOrigin,
+    /// Only hops that stay on the origin (see [`leaves_origin`]). Any other
+    /// hop ends the request with the 3xx response.
+    SameOrigin,
+}
+
+/// Whether a redirect from `from` to `to` leaves the origin a credential was
+/// sent to: another scheme, host or port. The one exception is the same host
+/// moving from `http` to `https` on the default ports, the usual upgrade
+/// redirect.
+pub(crate) fn leaves_origin(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    if from.host_str() != to.host_str() {
+        return true;
+    }
+    let upgrade = from.scheme() == "http"
+        && to.scheme() == "https"
+        && from.port().is_none()
+        && to.port().is_none();
+    !upgrade
+        && (from.scheme() != to.scheme()
+            || from.port_or_known_default() != to.port_or_known_default())
+}
+
+/// The location `response` redirects to when that is another origin: the hop
+/// a [`credentialed_client_builder`] client does not follow. `None` for any
+/// other response.
+pub(crate) fn redirect_to_another_origin(response: &reqwest::Response) -> Option<reqwest::Url> {
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    let location = response.headers().get(reqwest::header::LOCATION)?;
+    let next = response.url().join(location.to_str().ok()?).ok()?;
+    leaves_origin(response.url(), &next).then_some(next)
 }
 
 /// Shared redirect-policy body: re-run `is_blocked` on every hop and refuse
@@ -711,12 +819,14 @@ fn ssrf_sso_redirect_policy(guard: Option<EnvProxyGuard>) -> Policy {
 /// The `is_blocked` fn selects the trust class (upstream vs trusted-internal).
 /// A hop the environment proxy behind `guard` would carry is checked in the
 /// guard's trust class with a lookup failure refused, since the proxy
-/// resolves the host on its own (#5459).
-fn ssrf_redirect_policy_with(
-    is_blocked: fn(&reqwest::Url) -> Option<crate::api::validation::BlockReason>,
+/// resolves the host on its own (#5459). An allowed hop outside `scope` is
+/// not followed.
+fn scoped_ssrf_redirect_policy(
+    is_blocked: BlockCheck,
     guard: Option<EnvProxyGuard>,
     context_label: &'static str,
     surface: &'static str,
+    scope: RedirectScope,
 ) -> Policy {
     Policy::custom(move |attempt| {
         let blocked = match &guard {
@@ -745,6 +855,29 @@ fn ssrf_redirect_policy_with(
         }
         if attempt.previous().len() >= MAX_REDIRECTS {
             return attempt.error("too many redirects");
+        }
+        if scope == RedirectScope::SameOrigin
+            && attempt
+                .previous()
+                .last()
+                .is_none_or(|from| leaves_origin(from, attempt.url()))
+        {
+            // The origin only: a path or query can hold a token.
+            let target = attempt.url().origin().ascii_serialization();
+            if surface == "webhook" {
+                tracing::warn!(
+                    context = context_label,
+                    %target,
+                    "not following a redirect to another origin; set the webhook to its final URL"
+                );
+            } else {
+                tracing::debug!(
+                    context = context_label,
+                    %target,
+                    "not following a redirect to another origin"
+                );
+            }
+            return attempt.stop();
         }
         attempt.follow()
     })
@@ -974,7 +1107,7 @@ mod tests {
     ///
     /// The production policy hard-blocks loopback redirect hops (Upstream
     /// trust class), so this test builds its client via
-    /// `ssrf_redirect_policy_with` with a no-block stub: the subject here is
+    /// `scoped_ssrf_redirect_policy` with a no-block stub: the subject here is
     /// header handling on a FOLLOWED hop, not hop admission. The two
     /// listeners bind different ports, which reqwest treats as a different
     /// origin — the same trigger as the github.com → S3 host change.
@@ -1025,7 +1158,13 @@ mod tests {
         });
 
         let client = loopback_client_from(reqwest::Client::builder().redirect(
-            super::ssrf_redirect_policy_with(|_| None, None, "test redirect", "upstream"),
+            super::scoped_ssrf_redirect_policy(
+                |_| None,
+                None,
+                "test redirect",
+                "upstream",
+                super::RedirectScope::AnyOrigin,
+            ),
         ));
         let response = client
             .get(format!("http://127.0.0.1:{entry_port}/start"))
@@ -2940,5 +3079,34 @@ mod tests {
         assert!(snippet.ends_with("xxx"), "{snippet}");
         assert!(!snippet.chars().any(char::is_control), "{snippet}");
         assert!(!snippet.contains(['\u{2028}', '\u{202E}']), "{snippet}");
+    }
+
+    /// A credential may follow a redirect on the same origin and the plain
+    /// `http` to `https` upgrade of the same host, nothing else.
+    #[test]
+    fn test_leaves_origin() {
+        let leaves = |from: &str, to: &str| {
+            super::leaves_origin(
+                &reqwest::Url::parse(from).expect("from"),
+                &reqwest::Url::parse(to).expect("to"),
+            )
+        };
+        for (from, to) in [
+            ("https://a.example/x", "https://a.example/y"),
+            ("https://a.example/x", "https://a.example:443/y"),
+            ("http://a.example/x", "https://a.example/x"),
+        ] {
+            assert!(!leaves(from, to), "{from} -> {to}");
+        }
+        for (from, to) in [
+            ("https://a.example/x", "https://b.example/x"),
+            ("https://a.example/x", "https://a.example.b.example/x"),
+            ("https://a.example/x", "https://a.example:8443/x"),
+            ("https://a.example/x", "http://a.example/x"),
+            ("http://a.example:8080/x", "https://a.example/x"),
+            ("http://a.example/x", "https://a.example:8443/x"),
+        ] {
+            assert!(leaves(from, to), "{from} -> {to}");
+        }
     }
 }

@@ -72,6 +72,11 @@ pub const READ_ARTIFACTS_SCOPE: &str = "read:artifacts";
 /// with this scope alone, so it implies [`READ_ARTIFACTS_SCOPE`] for reads.
 pub const WRITE_ARTIFACTS_SCOPE: &str = "write:artifacts";
 
+/// The account-management scope (admin-only to mint). A credential with a
+/// ceiling needs it to revoke an API token other than itself
+/// ([`AuthExtension::require_token_revocation`]).
+pub const WRITE_USERS_SCOPE: &str = "write:users";
+
 /// The principal a READ is decided for (GHSA-cq62-w9h8-9q63): `auth` when its
 /// credential may read artifacts ([`AuthExtension::reads_artifacts`]),
 /// otherwise `None`, i.e. anonymous.
@@ -382,7 +387,11 @@ impl AuthExtension {
     /// The per-scope decision is delegated to `has_scope` →
     /// `scopes_grant_access`, so the wildcard (`*`/`admin`) and bare-parent
     /// coverage semantics stay in the one canonical helper (#1316).
+    ///
+    /// Also refuses a JWT from a credential exchange: see
+    /// [`refuse_exchanged_jwt`](Self::refuse_exchanged_jwt).
     pub fn enforce_mint_ceiling(&self, requested: &[String]) -> crate::error::Result<()> {
+        self.refuse_exchanged_jwt()?;
         if self.is_admin {
             return Ok(());
         }
@@ -393,6 +402,63 @@ impl AuthExtension {
                      presenting credential",
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Gate for revoking API token `token_id` of this principal's own account
+    /// (GHSA-448r-gfhx-96g2), the revocation counterpart of
+    /// [`enforce_mint_ceiling`](Self::enforce_mint_ceiling). Ownership is the
+    /// caller's check; this one asks what the presenting credential may do.
+    ///
+    /// Allowed:
+    /// - a credential with no ceiling at all (`scopes: None` and no repository
+    ///   restriction: an interactive session or a username and password);
+    /// - a credential whose scopes grant [`WRITE_USERS_SCOPE`] (account
+    ///   management, which `admin` and `*` include) and that is not restricted
+    ///   to some repositories;
+    /// - an API token revoking itself, so a job can retire its own credential.
+    ///   The id is the one `AuthService::validate_api_token` recorded for this
+    ///   request; without one (a JWT, or no request scope) this arm refuses.
+    ///
+    /// Everything else is a 403 before the token is looked up, so the answer
+    /// does not say whether `token_id` exists.
+    pub fn require_token_revocation(&self, token_id: Uuid) -> crate::error::Result<()> {
+        let unrestricted = matches!(self.allowed_repo_ids, AccessScope::Admin);
+        if unrestricted && self.has_scope(WRITE_USERS_SCOPE) {
+            return Ok(());
+        }
+        let own = self.is_api_token
+            && crate::api::middleware::request_span::recorded_api_token() == Some(token_id);
+        if own {
+            return Ok(());
+        }
+        Err(AppError::Authorization(format!(
+            "This credential may not revoke that API token. Revoke it from the web UI, or \
+             after signing in with a password or SSO (`ak auth login --password`). An API \
+             token can revoke itself, and one with the {WRITE_USERS_SCOPE} scope and no \
+             repository restriction can revoke the others"
+        )))
+    }
+
+    /// Lifetime ceiling for token minting (GHSA-vjh7-jmh2-45xr): a short-lived
+    /// JWT that a password, a session or a stored registry refresh token was
+    /// exchanged for (OCI `/v2/token`, Conan) may not mint an API token, which
+    /// can outlive all of them. It has the shape of a login session, so only
+    /// the `session` claim tells them apart. Every mint route reaches this
+    /// through one of the two ceilings below and above. A JWT exchanged from an
+    /// API token carries scopes and is bounded by those instead.
+    ///
+    /// Reads a request-scoped value, so outside a request scope it refuses
+    /// nothing. `create_router` puts every route inside one.
+    fn refuse_exchanged_jwt(&self) -> crate::error::Result<()> {
+        if crate::api::middleware::request_span::presented_exchanged_jwt() {
+            return Err(AppError::Authorization(
+                "This sign-in cannot create API tokens or approve devices. Sign out and sign \
+                 in again in the web UI, or sign in at /api/v1/auth/login. Tokens from a \
+                 registry or package-client login are always refused here."
+                    .to_string(),
+            ));
         }
         Ok(())
     }
@@ -419,6 +485,7 @@ impl AuthExtension {
         &self,
         requests_restriction: bool,
     ) -> crate::error::Result<Option<Vec<Uuid>>> {
+        self.refuse_exchanged_jwt()?;
         match &self.allowed_repo_ids {
             AccessScope::Admin => Ok(None),
             AccessScope::Restricted(_) if requests_restriction => Err(AppError::Authorization(
@@ -523,6 +590,11 @@ impl From<Claims> for AuthExtension {
         // principal carries `iat_ms` uniformly (#1394). Computed before the
         // partial move of `claims.allowed_repo_ids` below.
         let iat_ms = Some(claims.effective_iat_ms());
+        // For the download tickets this request may mint ([`ticket_minter`]).
+        crate::api::middleware::request_span::record_session_families(claims.session_families());
+        if claims.scopes.is_none() && !claims.session {
+            crate::api::middleware::request_span::record_exchanged_jwt();
+        }
         Self {
             user_id: claims.sub,
             username: claims.username,
@@ -557,6 +629,37 @@ impl From<User> for AuthExtension {
             // Basic username/password auth carries no JWT `iat`.
             iat_ms: None,
         }
+    }
+}
+
+/// The credential of the request in flight, for the download ticket it is about
+/// to mint (GHSA-232w-gqv5-g79g).
+///
+/// Refuses a principal that is token-shaped but presented no API token: that
+/// is a download ticket ([`DownloadTicketAuth`]). A ticket is single-use and
+/// short-lived, so it must not mint further, longer-lived ones, and there would
+/// be no credential to bind them to.
+pub(crate) fn ticket_minter(
+    auth: &AuthExtension,
+) -> Result<crate::services::auth_config_service::TicketMinter, AppError> {
+    use crate::api::middleware::request_span::{recorded_api_token, recorded_session_families};
+    use crate::services::auth_config_service::TicketMinter;
+
+    if !auth.is_api_token {
+        return Ok(TicketMinter {
+            api_token_id: None,
+            session_family_ids: recorded_session_families(),
+            credential_iat_ms: auth.iat_ms,
+        });
+    }
+    match recorded_api_token() {
+        Some(token_id) => Ok(TicketMinter {
+            api_token_id: Some(token_id),
+            ..TicketMinter::default()
+        }),
+        None => Err(AppError::Authorization(
+            "This credential cannot mint a download ticket".to_string(),
+        )),
     }
 }
 
@@ -984,16 +1087,16 @@ fn is_state_changing_method(method: &Method) -> bool {
 /// origin make a credentialed request. In production (`main.rs`) it honours
 /// only `CORS_ORIGINS` and never sets `Access-Control-Allow-Credentials`, so
 /// no cross-origin page gets a credentialed preflighted request through. With
-/// `ENVIRONMENT=development`, which is the default of the shipped
-/// `docker-compose.yml`, it DOES allow credentials, for `CORS_ORIGINS` and for
-/// any private-network or loopback origin, so dev mode trusts every such
-/// origin. A page there that also gets the `SameSite=Strict` cookie is
-/// same-site to the instance (another port on the same host), and where its
-/// browser stamps `Sec-Fetch-Site` (HTTPS, or `localhost`) the first rule
-/// refuses it. The remaining dev-mode gap: an instance served over plain HTTP
-/// on a private-network address, where the browser sends no Fetch Metadata,
-/// accepts a preflighted cookie mutation (JSON `POST`, `PUT`, `DELETE`) from a
-/// page on another port of the same host.
+/// `ENVIRONMENT=development`, which the shipped `docker-compose.yml` selected
+/// by default before GHSA-r287-7f6f-qxxf, it DOES allow credentials, for
+/// `CORS_ORIGINS` and for any private-network or loopback origin, so dev mode
+/// trusts every such origin. A page there that also gets the
+/// `SameSite=Strict` cookie is same-site to the instance (another port on the
+/// same host), and where its browser stamps `Sec-Fetch-Site` (HTTPS, or
+/// `localhost`) the first rule refuses it. The remaining dev-mode gap: an
+/// instance served over plain HTTP on a private-network address, where the
+/// browser sends no Fetch Metadata, accepts a preflighted cookie mutation
+/// (JSON `POST`, `PUT`, `DELETE`) from a page on another port of the same host.
 ///
 /// Whether the request *looks* like a browser ([`is_browser_request`]) is
 /// deliberately not read: a forged cookie-riding request can look like any
@@ -1592,6 +1695,29 @@ async fn refuse_session_that_must_change(
             AuthOutcome::Overloaded
         }
     }
+}
+
+/// Resolve again the header credential of a response that outlives its request,
+/// such as an event stream (GHSA-v8qm-gcx3-v24j).
+///
+/// The rules of [`auth_middleware`] at this moment: expiry, revocation,
+/// sign-out, password change, deactivation, the owner's live `is_admin` and a
+/// pending forced password change. Anything but `Resolved` means the credential
+/// no longer admits the caller, except the transient `Overloaded` and
+/// `RateLimited`. A request admitted by a download ticket presents no header
+/// credential (`NoCredential`): the ticket is spent and cannot admit it again.
+pub(crate) async fn recheck_credential(
+    auth_service: &AuthService,
+    headers: &HeaderMap,
+) -> AuthOutcome {
+    let outcome =
+        try_resolve_auth_outcome(auth_service, resolve_credential(headers).1, false).await;
+    if let AuthOutcome::Resolved(ext) = &outcome {
+        if principal_must_change_password(auth_service.db(), ext.user_id).await {
+            return AuthOutcome::InvalidCredential;
+        }
+    }
+    outcome
 }
 
 /// Authentication middleware function - requires valid token
@@ -4445,6 +4571,7 @@ pub async fn repo_visibility_middleware(
             // handlers.  Uses sqlx::query() (not the macro) so no new entry
             // in the sqlx offline-query cache is required.
             use sqlx::Row;
+            let epoch = crate::api::repo_cache_epoch();
             let row = sqlx::query(
                 "SELECT id, format::text as format, repo_type::text as repo_type, \
                  upstream_url, storage_backend, storage_path, visibility, \
@@ -4501,11 +4628,8 @@ pub async fn repo_visibility_middleware(
                     curation_default_action: r.get("curation_default_action"),
                 };
                 // Populate the shared cache; evict stale entries on write.
-                {
-                    let mut cache = vis_state.repo_cache.write().await;
-                    cache.retain(|_, (_, at)| at.elapsed().as_secs() < REPO_CACHE_TTL_SECS);
-                    cache.insert(repo_key.to_string(), (entry.clone(), Instant::now()));
-                }
+                crate::api::store_repo(&vis_state.repo_cache, &repo_key, entry.clone(), epoch)
+                    .await;
                 Some(entry)
             } else {
                 // #3750: remember a confirmed miss for the same TTL, so the
@@ -4529,7 +4653,9 @@ pub async fn repo_visibility_middleware(
                     if miss_cache.len() > REPO_MISS_CACHE_MAX_ENTRIES {
                         miss_cache.clear();
                     }
-                    if query_succeeded {
+                    // Nor when a repository was created meanwhile: its
+                    // invalidation has already run.
+                    if query_succeeded && crate::api::repo_cache_epoch() == epoch {
                         miss_cache.insert(repo_key.to_string(), Instant::now());
                     }
                 }
@@ -12429,6 +12555,35 @@ mod tests {
         );
     }
 
+    /// A row read before a change must not enter the cache after the
+    /// invalidation of that change, or a repository just made private would
+    /// stay readable for the cache lifetime. A row read later is cached.
+    #[tokio::test]
+    async fn test_repo_row_from_before_an_invalidation_is_not_cached() {
+        let state = make_vis_state(None).await;
+        let store = |epoch| {
+            crate::api::store_repo(
+                &state.repo_cache,
+                "k",
+                make_cached_repo(/* is_public */ true),
+                epoch,
+            )
+        };
+
+        let before = crate::api::repo_cache_epoch();
+        crate::api::invalidate_repo_key(&state.repo_cache, &state.repo_miss_cache, "k").await;
+        store(before).await;
+        assert!(state.repo_cache.read().await.is_empty(), "after a change");
+
+        let before = crate::api::repo_cache_epoch();
+        crate::api::flush_repo_caches(&state.repo_cache, &state.repo_miss_cache).await;
+        store(before).await;
+        assert!(state.repo_cache.read().await.is_empty(), "after a flush");
+
+        store(crate::api::repo_cache_epoch()).await;
+        assert!(state.repo_cache.read().await.contains_key("k"), "control");
+    }
+
     #[tokio::test]
     async fn test_repo_visibility_percent_encoded_key_resolves_same_repo() {
         // GHSA-fv45-mwhh-q23r: `/pypi/privat%65/simple/` must be evaluated
@@ -17732,6 +17887,7 @@ mod tests {
                     &rig.pool,
                     rig.user,
                     &crate::models::access_scope::AccessScope::Admin,
+                    &crate::services::auth_config_service::TicketMinter::default(),
                     "download",
                     Some(path.as_str()),
                 )

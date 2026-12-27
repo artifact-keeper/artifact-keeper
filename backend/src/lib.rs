@@ -2,6 +2,10 @@
 //!
 //! Open-source artifact registry supporting 13+ package formats.
 
+// Optimised builds compute the layout of every nested async fn, and the
+// longest proxy call chains nest deeper than the default limit of 128
+// ("queries overflow the depth limit"). Debug and test builds do not reach it.
+#![recursion_limit = "256"]
 // A CI test-shard build (`--features test-shard-<name>`, see
 // scripts/ci/test-shards.py) compiles only that shard's inline test modules,
 // so `#[cfg(test)]` helpers and imports shared between shards are

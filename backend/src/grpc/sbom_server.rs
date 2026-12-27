@@ -13,10 +13,10 @@ use uuid::Uuid;
 // Every gRPC service method below authorizes the caller's token action-scope
 // ceiling against the required scope in this map via `authorize_grpc_scope`,
 // exactly as the REST handlers do via `AuthExtension::require_scope`
-// (api/middleware/auth.rs). The interceptor already enforces authentication and
-// the admin floor; this adds the same per-scope ceiling REST enforces, so a
-// scoped token is constrained identically on both planes. A full/interactive
-// token (`scopes = None`) and admin-minted `*`/`admin` tokens pass everywhere.
+// (api/middleware/auth.rs). This is a second line only: the admin interceptor
+// admits just effective administrators, so a token with narrower scopes or a
+// repository restriction is refused before any method runs. What it admits
+// carries no scope limit, `*` or `admin`, and passes every check below.
 //
 // SBOM & CVE data are artifact-security metadata -> `*:artifacts`; license
 // policy is repository-level config -> `*:repositories`.

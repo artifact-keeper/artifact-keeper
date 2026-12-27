@@ -111,6 +111,14 @@ fn authorize_label_write(auth: Option<AuthExtension>) -> Result<AuthExtension> {
 /// visibility gate, then the repository `write` action through the canonical
 /// deny-by-default [`require_repo_action`] choke-point.
 ///
+/// The visibility gate asks `read`, so a caller who may not read the
+/// artifact's repository (a grant-less user, or a token scoped to another
+/// repository) gets the missing-artifact 404, as on the label read. Asked
+/// `write`, it refused an out-of-scope token with a `403` where a missing id
+/// answered `404`, which told the token the artifact exists (#5458's rule on
+/// the artifact-id routes). A caller who can read keeps the `403`, from
+/// [`require_repo_action`], which applies the token repository scope first.
+///
 /// [`check_artifact_visibility`] answers READ visibility whatever `action` it
 /// is given: it lets any signed-in caller through on a public repository and
 /// asks only for `read` on a private one. Label changes re-evaluate sync
@@ -126,7 +134,7 @@ async fn authorize_label_mutation(
     auth: &AuthExtension,
     artifact_id: Uuid,
 ) -> Result<()> {
-    check_artifact_visibility(&Some(auth.clone()), artifact_id, &state.db, "write").await?;
+    check_artifact_visibility(&Some(auth.clone()), artifact_id, &state.db, "read").await?;
     let repository_id = live_artifact_repository_id(&state.db, artifact_id).await?;
     require_repo_action(auth, repository_id, "write", &state.permission_service).await
 }
@@ -191,7 +199,7 @@ async fn list_labels(
     live_artifact_repository_id(&state.db, id).await?;
     // #5253: a held MCP server version answers as a missing artifact.
     if !super::artifacts::mcp_servable(&state, auth.as_ref(), id).await? {
-        return Err(AppError::NotFound(format!("Artifact {id} not found")));
+        return Err(artifact_not_found());
     }
 
     let label_service = ArtifactLabelService::new(state.db.clone());
@@ -313,6 +321,13 @@ async fn delete_label(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+/// The 404 for an artifact id that names no live artifact. The same body as
+/// [`check_artifact_visibility`]'s existence-hiding refusal: naming the id
+/// here only made a missing artifact distinguishable from a hidden one.
+fn artifact_not_found() -> AppError {
+    AppError::NotFound("Artifact not found".to_string())
+}
+
 /// Resolve the repository of a live (not deleted) artifact, answering 404 when
 /// the artifact does not exist or has been deleted.
 async fn live_artifact_repository_id(db: &sqlx::PgPool, artifact_id: Uuid) -> Result<Uuid> {
@@ -324,7 +339,7 @@ async fn live_artifact_repository_id(db: &sqlx::PgPool, artifact_id: Uuid) -> Re
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    repository_id.ok_or_else(|| AppError::NotFound(format!("Artifact {artifact_id} not found")))
+    repository_id.ok_or_else(artifact_not_found)
 }
 
 #[cfg(ak_test_shard = "handlers-1")]
