@@ -5361,6 +5361,7 @@ where
         local_fetch,
         None,
         None,
+        None,
     )
     .await
     .and_then(|(download, _origin)| download.into_stream())
