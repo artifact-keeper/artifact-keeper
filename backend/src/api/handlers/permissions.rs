@@ -372,7 +372,11 @@ pub async fn list_permissions(
     }))
 }
 
+/// Body of a permission create or update. Unknown fields are refused (400)
+/// rather than dropped (#7398): a misplaced restriction, such as a top-level
+/// `path_pattern`, would otherwise store a wider grant than the caller asked for.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreatePermissionRequest {
     pub principal_type: String,
     pub principal_id: Uuid,
@@ -500,7 +504,7 @@ async fn lock_rule_target(
     request_body = CreatePermissionRequest,
     responses(
         (status = 200, description = "Permission created successfully", body = PermissionResponse),
-        (status = 400, description = "Invalid payload, or a principal or target that does not exist"),
+        (status = 400, description = "Invalid payload, a field this endpoint does not know, or a principal or target that does not exist"),
         (status = 409, description = "Permission already exists"),
         (status = 500, description = "Internal server error")
     ),
@@ -704,7 +708,7 @@ pub async fn get_permission(
     request_body = CreatePermissionRequest,
     responses(
         (status = 200, description = "Permission updated successfully", body = PermissionResponse),
-        (status = 400, description = "Invalid payload, or a principal or target that does not exist"),
+        (status = 400, description = "Invalid payload, a field this endpoint does not know, or a principal or target that does not exist"),
         (status = 404, description = "Permission not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -2430,6 +2434,92 @@ mod tests {
             .await;
         tdh::cleanup_user(&pool, user_id).await;
         tdh::cleanup(&pool, repo_id, admin_id).await;
+    }
+
+    /// #7398: an unknown top-level field is refused with a 400 naming it. A
+    /// dropped `path_pattern` stored a wider grant than the caller asked for.
+    #[tokio::test]
+    async fn unknown_field_is_refused_on_create_and_update_7398() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _repo_name, _dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let auth = tdh::admin_auth(admin_id, &admin_name);
+
+        let rule = json!({
+            "principal_type": "user",
+            "principal_id": user_id,
+            "target_type": "repository",
+            "target_id": repo_id,
+            "actions": ["read"]
+        });
+        let mut narrowed = rule.clone();
+        narrowed["actions"] = json!(["read", "write"]);
+        narrowed["path_pattern"] = json!("lodash/**");
+        let narrowed = Bytes::from(narrowed.to_string());
+
+        let (create_status, create_body) = tdh::send(
+            permission_app(state.clone(), auth.clone()),
+            tdh::post("/".to_string(), "application/json", narrowed.clone()),
+        )
+        .await;
+        let persisted: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM permissions WHERE principal_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("count permissions");
+
+        // Start the update from a clean rule, whatever the create above did.
+        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        let created = response_json(
+            state.clone(),
+            auth.clone(),
+            tdh::post(
+                "/".to_string(),
+                "application/json",
+                Bytes::from(rule.to_string()),
+            ),
+        )
+        .await;
+        let id = created["id"].as_str().expect("id").to_string();
+        let (update_status, update_body) = tdh::send(
+            permission_app(state.clone(), auth.clone()),
+            tdh::put_json(format!("/{id}"), narrowed),
+        )
+        .await;
+        let after = response_json(state, auth, tdh::get(format!("/{id}"))).await;
+
+        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup_user(&pool, user_id).await;
+        tdh::cleanup(&pool, repo_id, admin_id).await;
+
+        for (call, status, body) in [
+            ("create", create_status, create_body),
+            ("update", update_status, update_body),
+        ] {
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{call}: {body}");
+            assert!(
+                body.contains("path_pattern"),
+                "{call} must name the field: {body}"
+            );
+        }
+        assert_eq!(persisted, 0, "a refused create stores nothing");
+        assert_eq!(
+            after["actions"],
+            json!(["read"]),
+            "a refused update changes nothing"
+        );
     }
 
     /// Invalid conditions — an unparseable CIDR, an empty list, an unknown

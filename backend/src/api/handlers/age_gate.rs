@@ -154,7 +154,11 @@ pub struct AgeGateConfigResponse {
     pub instance_locked: bool,
 }
 
+/// Body of `PUT /api/v1/repositories/{key}/age-gate`. Unknown fields are
+/// refused (400) rather than dropped (#7398): a caller sending `dry_run` must
+/// learn that the gate would enforce.
 #[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateAgeGateConfigRequest {
     pub enabled: bool,
     pub min_age_days: i32,
@@ -666,13 +670,17 @@ pub async fn get_repo_age_gate(
     tag = "age-gate",
     security(("bearer_auth" = [])),
     request_body = UpdateAgeGateConfigRequest,
-    responses((status = 200, body = AgeGateConfigResponse))
+    responses(
+        (status = 200, body = AgeGateConfigResponse),
+        (status = 400, description = "Invalid policy, or a field this endpoint does not know")
+    )
 )]
 pub async fn update_repo_age_gate(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(key): Path<String>,
-    Json(body): Json<UpdateAgeGateConfigRequest>,
+    // 400, not axum's 422, for a refused unknown field (#7398).
+    crate::api::extractors::Json(body): crate::api::extractors::Json<UpdateAgeGateConfigRequest>,
 ) -> Result<Json<AgeGateConfigResponse>> {
     let auth = require_auth(auth)?;
     auth.require_scope("write:repositories")?;
@@ -1394,6 +1402,44 @@ mod tests {
 
         tdh::cleanup(&pool, repo_id, user_id).await;
         tdh::cleanup_user(&pool, user_id).await;
+    }
+
+    /// #7398: an unknown field is refused with a 400 naming it, and the policy
+    /// stays as it was. `dry_run` was dropped and the gate enforced anyway.
+    #[tokio::test]
+    async fn unknown_field_is_refused_and_keeps_the_policy_7398() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, key, dir) = tdh::create_repo(&pool, "remote", "npm").await;
+        let state = gated_state(pool.clone(), &dir);
+        let caller = tdh::admin_auth(user_id, &username);
+
+        let body = serde_json::json!({
+            "enabled": true, "min_age_days": 7, "mode": "first_seen", "dry_run": true
+        });
+        let (status, body) = tdh::send(
+            config_app(state, caller),
+            tdh::put_json(
+                format!("/{key}/age-gate"),
+                bytes::Bytes::from(body.to_string()),
+            ),
+        )
+        .await;
+        let enabled: bool =
+            sqlx::query_scalar("SELECT age_gate_enabled FROM repositories WHERE id = $1")
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read age gate");
+
+        tdh::cleanup(&pool, repo_id, user_id).await;
+
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("dry_run"), "must name the field: {body}");
+        assert!(!enabled, "a refused write leaves the gate as it was");
     }
 
     /// Operating the gate is repository CONFIGURATION, not publishing: a
