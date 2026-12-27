@@ -1644,6 +1644,52 @@ async fn complete_session_commit(
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
     };
+    // #7406: a PyPI distribution (a natively finalized one, or a trusted peer's
+    // copy of one) keeps one set of bytes per release file, as on the twine
+    // upload. Other files of the repository are not distributions. Refused like
+    // the upsert's own 409 above.
+    let pypi_release = (repo.format == crate::models::repository::RepositoryFormat::Pypi
+        && (native_target.is_some() || replicated_metadata)
+        && crate::formats::pypi::PypiHandler::parse_filename(
+            session
+                .artifact_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&session.artifact_path),
+        )
+        .is_ok())
+    .then_some(())
+    .and(artifact_version);
+    if let Some(release_version) = pypi_release {
+        match crate::services::artifact_service::claim_pypi_file(
+            &mut tx,
+            session.repository_id,
+            artifact_id,
+            &session.artifact_path,
+            &crate::formats::pypi::PypiHandler::normalize_name(artifact_name),
+            release_version,
+            &session.checksum_sha256,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(crate::error::AppError::Conflict(message)) => {
+                drop(tx);
+                if !content_exists {
+                    state
+                        .create_artifact_service(storage.clone())
+                        .journal_unreferenced_upload_object(session.repository_id, &storage_key)
+                        .await;
+                }
+                UploadService::release_commit_lease(&state.db, &session).await;
+                return Err(crate::error::AppError::Conflict(message).into_response());
+            }
+            Err(e) => {
+                drop(tx);
+                return Err(release_after_precommit_failure(&state.db, &session, e).await);
+            }
+        }
+    }
     // #4989: an `If-Match` replace on a repository without revision history
     // leaves the old object with no row; storage GC's candidate sweep
     // re-checks every reference before deleting it (as on the whole-body PUT).

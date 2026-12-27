@@ -1819,6 +1819,9 @@ enum PromotedInsertError {
     /// Storage GC or a repository delete removed the copied object, or is
     /// about to ([`guard_promoted_object`]): a retryable 503.
     ObjectUnavailable(AppError),
+    /// The target PyPI repository already holds this release file with other
+    /// bytes, or holds it live (#7406): the upload's 409.
+    ReleaseFileTaken(AppError),
 }
 
 impl From<sqlx::Error> for PromotedInsertError {
@@ -1969,6 +1972,30 @@ async fn insert_promoted_artifact_row(
     )
     .execute(&mut *tx)
     .await?;
+
+    // #7406: a PyPI release file keeps one set of bytes in the target, as on
+    // an upload into it.
+    if let Some(version) = artifact.version.as_deref() {
+        let filename = artifact.path.rsplit('/').next().unwrap_or(&artifact.path);
+        let target_is_pypi: bool =
+            sqlx::query_scalar("SELECT format::text = 'pypi' FROM repositories WHERE id = $1")
+                .bind(target_repo_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if target_is_pypi && crate::formats::pypi::PypiHandler::parse_filename(filename).is_ok() {
+            crate::services::artifact_service::claim_pypi_file(
+                &mut tx,
+                target_repo_id,
+                new_artifact_id,
+                &artifact.path,
+                &crate::formats::pypi::PypiHandler::normalize_name(&artifact.name),
+                version,
+                &artifact.checksum_sha256,
+            )
+            .await
+            .map_err(PromotedInsertError::ReleaseFileTaken)?;
+        }
+    }
 
     // Carry the format metadata document across (F9). The copy is a new
     // artifact row, and everything format handlers serve about it is read
@@ -2642,7 +2669,8 @@ pub async fn promote_artifact(
                 PromotedInsertError::name_case_conflict(&artifact.name, existing)
             }
             PromotedInsertError::ApprovalNotConsumable(error)
-            | PromotedInsertError::ObjectUnavailable(error) => error,
+            | PromotedInsertError::ObjectUnavailable(error)
+            | PromotedInsertError::ReleaseFileTaken(error) => error,
             PromotedInsertError::Held(error) => {
                 let refusal = failed_response(
                     build_promotion_source_display(&repo_key, &artifact.path),
@@ -3271,7 +3299,8 @@ pub async fn promote_artifacts_bulk(
                     false,
                 ),
                 PromotedInsertError::Held(error) => (error.to_string(), true),
-                PromotedInsertError::ApprovalNotConsumable(error) => (error.to_string(), false),
+                PromotedInsertError::ApprovalNotConsumable(error)
+                | PromotedInsertError::ReleaseFileTaken(error) => (error.to_string(), false),
                 PromotedInsertError::ObjectUnavailable(error @ AppError::ServiceUnavailable(_)) => {
                     (error.to_string(), false)
                 }
@@ -11949,6 +11978,57 @@ mod promote_target_overwrite_tests {
         assert!(
             dl == a,
             "[{what}] target download must serve A; it serves {served}"
+        );
+    }
+
+    /// #7406: a staging row of other bytes for a release file the target PyPI
+    /// repository holds, under another version spelling, is not promoted, so the
+    /// target keeps one row for the file name.
+    #[tokio::test]
+    async fn promote_refuses_another_copy_of_a_stored_pypi_file_7406() {
+        let Some(env) = Env::setup("pypi").await else {
+            return;
+        };
+        let file = "proj7406-6.0.tar.gz";
+        let (a, b) = (b"release-A".to_vec(), b"staging-B".to_vec());
+        let seed =
+            |repo: (Uuid, String, std::path::PathBuf), version: &'static str, bytes: Vec<u8>| {
+                let env = &env;
+                async move {
+                    let info = tdh::make_repo_info(repo.0, &repo.1, &repo.2, "local", None);
+                    tdh::seed_artifact_with_checksum(
+                        &env.state,
+                        &env.pool,
+                        &info,
+                        &format!("rows/{}", Uuid::new_v4()),
+                        &format!("proj7406/{version}/{file}"),
+                        "proj7406",
+                        version,
+                        "application/gzip",
+                        Bytes::from(bytes.clone()),
+                        env.admin,
+                        &sha(&bytes),
+                    )
+                    .await
+                }
+            };
+        seed(env.tgt.clone(), "6.0", a.clone()).await;
+        let staged = seed(env.src.clone(), "6.0.0", b.clone()).await;
+        let (status, body) = env.promote_single(admin_ext(env.admin), staged).await;
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 \
+             AND path LIKE '%/proj7406-6.0.tar.gz'",
+        )
+        .bind(env.tgt.0)
+        .fetch_one(&env.pool)
+        .await
+        .expect("count target rows");
+        env.teardown().await;
+        assert_eq!(
+            (status, rows),
+            (StatusCode::CONFLICT, 1),
+            "promotion of other bytes for {file}: {}",
+            String::from_utf8_lossy(&body)
         );
     }
 
