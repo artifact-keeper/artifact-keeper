@@ -46,14 +46,20 @@ pub struct SsrfGuardResolver {
     /// egress-proxy host(s), read once at construction from the proxy env
     /// (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, whichever of the upper/lower
     /// case variables the environment matcher would use). A host in
-    /// this set skips the SSRF filter entirely — the proxy's own (often
-    /// private) address must be reachable or every outbound fetch fails closed
-    /// with a 502/500 (issue #2570). The set is EMPTY when the environment
+    /// this set is held to [`Self::exempt_policy`] instead of `mode`, because
+    /// the proxy's own (often private) address must be reachable or every
+    /// outbound fetch fails closed with a 502/500 (issue #2570). The set is EMPTY when the environment
     /// proxy is not in effect, in which case the resolver is byte-for-byte the
     /// pre-existing fail-closed guard. Matching is exact full-host equality
     /// only; it never relaxes any other target and never does
     /// subdomain/suffix/prefix matching.
     exempt_proxy_hosts: HashSet<String>,
+    /// The policy applied to the resolved addresses of an exempt proxy host.
+    /// `None` (the environment proxy, set by whoever runs the process) applies
+    /// no filter, so a proxy on loopback keeps working. A per-repository proxy
+    /// is set through the API and is held to [`ResolverMode::TrustedInternal`],
+    /// the same class its URL is validated in.
+    exempt_policy: Option<ResolverMode>,
 }
 
 impl Default for SsrfGuardResolver {
@@ -61,6 +67,7 @@ impl Default for SsrfGuardResolver {
         Self {
             mode: ResolverMode::Upstream,
             exempt_proxy_hosts: HashSet::new(),
+            exempt_policy: None,
         }
     }
 }
@@ -76,6 +83,7 @@ impl SsrfGuardResolver {
         Self {
             mode,
             exempt_proxy_hosts: configured_proxy_hosts(),
+            exempt_policy: None,
         }
     }
 
@@ -225,10 +233,14 @@ pub fn ssrf_guard_resolver() -> Arc<dyn Resolve> {
 /// hosts would be wrong — the set must name exactly that repository's proxy
 /// host (or be empty, for a repository pinned to direct egress).
 ///
-/// The exemption semantics are unchanged from [`ssrf_guard_resolver`]: exact,
-/// case-insensitive, full-host equality only (see [`host_is_exempt`]), applied
-/// solely so the proxy's own — usually private — address is dialable. Every
-/// other target still goes through the fail-closed upstream filter.
+/// The match is the one [`ssrf_guard_resolver`] uses: exact, case-insensitive,
+/// full-host equality only (see [`host_is_exempt`]), so the proxy's own
+/// (usually private) address is dialable. Unlike the environment proxy, the
+/// host is not trusted with every address: its answers go through the
+/// [`ResolverMode::TrustedInternal`] filter on each lookup, so a name that
+/// passed validation when it was saved cannot be pointed at loopback,
+/// link-local or a metadata endpoint later. Every other target still goes
+/// through the fail-closed upstream filter.
 pub fn ssrf_guard_resolver_exempting(exempt_proxy_hosts: HashSet<String>) -> Arc<dyn Resolve> {
     Arc::new(SsrfGuardResolver {
         mode: ResolverMode::Upstream,
@@ -236,6 +248,7 @@ pub fn ssrf_guard_resolver_exempting(exempt_proxy_hosts: HashSet<String>) -> Arc
             .into_iter()
             .map(|h| h.to_ascii_lowercase())
             .collect(),
+        exempt_policy: Some(ResolverMode::TrustedInternal),
     })
 }
 
@@ -335,21 +348,25 @@ impl Resolve for SsrfGuardResolver {
         // Exempt the configured egress-proxy host (issue #2570): matched by
         // EXACT full-host equality BEFORE the mode-specific filter. Computed
         // here (sync, outside the future) so no reference into `self` is held.
-        let exempt = self.is_exempt_proxy_host(name.as_str());
+        let policy = if self.is_exempt_proxy_host(name.as_str()) {
+            self.exempt_policy
+        } else {
+            Some(mode)
+        };
         Box::pin(async move {
             let host = name.as_str().to_string();
             // Port 0 is a placeholder; reqwest substitutes the real port.
             let resolved = tokio::net::lookup_host((host.as_str(), 0)).await?;
-            if exempt {
-                // Operator-configured egress proxy: return every resolved
+            let Some(policy) = policy else {
+                // The environment's egress proxy: return every resolved
                 // address UNFILTERED so the proxy's own (often private)
                 // address is reachable. This is keyed on the exact proxy
                 // host token only and never widens the guard for any other
                 // target.
                 let addrs: Addrs = Box::new(resolved.collect::<Vec<SocketAddr>>().into_iter());
                 return Ok(addrs);
-            }
-            let allowed: Vec<SocketAddr> = filter_allowed(mode, resolved);
+            };
+            let allowed: Vec<SocketAddr> = filter_allowed(policy, resolved);
             if allowed.is_empty() {
                 // Previously invisible: an outbound fetch that fails closed
                 // here surfaces to the caller as an opaque connect error.
@@ -358,7 +375,7 @@ impl Resolve for SsrfGuardResolver {
                 tracing::warn!(
                     target: "security",
                     host = %host,
-                    mode = ?mode,
+                    mode = ?policy,
                     "SSRF DNS guard blocked all resolved addresses for host"
                 );
                 crate::services::metrics_service::record_ssrf_block(mode.ssrf_surface());
@@ -499,6 +516,7 @@ mod tests {
                 let resolver = SsrfGuardResolver {
                     mode,
                     exempt_proxy_hosts: exempt_set(&[REFUSED_DESTINATION_PROXY_HOST]),
+                    exempt_policy: None,
                 };
                 let name: Name = REFUSED_DESTINATION_PROXY_HOST
                     .to_ascii_uppercase()
@@ -1077,6 +1095,7 @@ mod tests {
         let resolver = SsrfGuardResolver {
             mode: ResolverMode::Upstream,
             exempt_proxy_hosts: exempt_set(&["10.0.0.5"]),
+            exempt_policy: None,
         };
         let mut addrs = resolver
             .resolve(name)
@@ -1105,6 +1124,59 @@ mod tests {
         );
     }
 
+    /// A per-repository proxy host keeps its private address but is still held
+    /// to the trusted-internal policy: loopback, link-local and metadata
+    /// answers are refused on every lookup, not only when the URL was saved.
+    #[tokio::test]
+    async fn per_repository_proxy_host_is_filtered_as_trusted_internal() {
+        let lookup = |host: &'static str| async move {
+            let name: Name = host.parse().expect("valid dns name");
+            ssrf_guard_resolver_exempting(exempt_set(&[host]))
+                .resolve(name)
+                .await
+                .map(|addrs| addrs.count())
+        };
+        for host in ["10.0.0.5", "172.16.4.9", "100.64.0.7"] {
+            assert!(
+                lookup(host).await.is_ok_and(|n| n > 0),
+                "a proxy at the private address {host} must stay reachable"
+            );
+        }
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "169.254.169.254",
+            "169.254.1.1",
+            "0.0.0.0",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fd00:ec2::254",
+        ] {
+            let err = match lookup(host).await {
+                Ok(_) => panic!("a proxy host answering {host} was let through"),
+                Err(e) => e,
+            };
+            assert!(
+                crate::services::ssrf_refusal::is_ssrf_refusal_error(err.as_ref()),
+                "{host}: {err}"
+            );
+        }
+    }
+
+    /// The environment proxy is process configuration and stays unfiltered: a
+    /// proxy listening on loopback next to the backend keeps working.
+    #[tokio::test]
+    async fn environment_proxy_host_on_loopback_stays_reachable() {
+        let resolver = with_proxy_env(&[("HTTP_PROXY", "http://localhost:3128")], || {
+            SsrfGuardResolver::with_mode(ResolverMode::Upstream)
+        });
+        let name: Name = "localhost".parse().expect("valid dns name");
+        assert!(
+            resolver.resolve(name).await.is_ok(),
+            "the environment proxy on loopback must stay reachable"
+        );
+    }
+
     /// Direct-target-still-blocked: a proxy at `proxy.corp` is exempt, but a
     /// DIFFERENT private upstream (`10.0.0.5`, e.g. a NO_PROXY direct target)
     /// must STILL be refused even while the proxy is configured.
@@ -1114,6 +1186,7 @@ mod tests {
         let resolver = SsrfGuardResolver {
             mode: ResolverMode::Upstream,
             exempt_proxy_hosts: exempt_set(&["proxy.corp"]),
+            exempt_policy: None,
         };
         let result = resolver.resolve(name).await;
         assert!(

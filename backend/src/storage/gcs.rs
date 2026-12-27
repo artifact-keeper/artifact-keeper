@@ -404,12 +404,17 @@ impl GcsTokenProvider {
         let signature = signer.sign(unsigned.as_bytes());
         let jwt = format!("{}.{}", unsigned, BASE64_URL.encode(signature.to_bytes()));
 
+        self.exchange_assertion(GOOGLE_TOKEN_URL, &jwt).await
+    }
+
+    /// Exchange a signed JWT assertion for an access token at `token_url`.
+    async fn exchange_assertion(&self, token_url: &str, jwt: &str) -> Result<(String, u64)> {
         let response = self
             .client
-            .post(GOOGLE_TOKEN_URL)
+            .post(token_url)
             .form(&[
                 ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-                ("assertion", &jwt),
+                ("assertion", jwt),
             ])
             .send()
             .await
@@ -472,6 +477,15 @@ fn metadata_server_client() -> Result<reqwest::Client> {
                 e
             ))
         })
+}
+
+/// Client for the service-account token exchange. It posts a signed assertion,
+/// which a 307 or 308 repeats, so a redirect is followed only on the same
+/// origin.
+fn token_exchange_client_builder(connect_timeout: Duration) -> reqwest::ClientBuilder {
+    crate::services::http_client::credentialed_client_builder()
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(connect_timeout)
 }
 
 // ---------------------------------------------------------------------------
@@ -658,10 +672,10 @@ struct GcsListResponse {
 /// Google Cloud Storage backend.
 pub struct GcsBackend {
     config: GcsConfig,
-    /// Control-plane client (get/put/exists/delete/metadata/list, and JWT
-    /// token exchange in service-account-key mode). Short 30 s timeout so a
-    /// stuck control op fails fast. ADC / Workload Identity token fetches use
-    /// the dedicated [`metadata_server_client`] instead — this client's
+    /// Control-plane client (get/put/exists/delete/metadata/list). Short 30 s
+    /// timeout so a stuck control op fails fast. The JWT token exchange has its
+    /// own client ([`token_exchange_client_builder`]). ADC / Workload Identity
+    /// token fetches use [`metadata_server_client`] instead: this client's
     /// SSRF-guard resolver blocks the metadata server's link-local address.
     client: reqwest::Client,
     /// Long-timeout client used only for the streaming GET (`get_stream`) and
@@ -685,9 +699,8 @@ impl GcsBackend {
     /// Create a new GCS backend.
     pub async fn new(config: GcsConfig) -> Result<Self> {
         // Control-plane client: 30 s is plenty for metadata, list, delete, and
-        // single-shot puts of single-MB OCI layers. JWT token exchange
-        // (service-account-key mode) rides this client too; ADC metadata
-        // token fetches do NOT (see metadata_server_client).
+        // single-shot puts of single-MB OCI layers. Token fetches have their
+        // own clients (token_exchange_client_builder, metadata_server_client).
         // #5649: one connection attempt is bounded by
         // STORAGE_CONNECT_TIMEOUT_SECS on both clients, so a stopped endpoint
         // is reported unavailable instead of stalling for the whole timeout.
@@ -726,7 +739,11 @@ impl GcsBackend {
                     service_account_email: email,
                     signing_key: Box::new(signing_key.clone()),
                 },
-                client.clone(),
+                token_exchange_client_builder(connect_timeout)
+                    .build()
+                    .map_err(|e| {
+                        AppError::Storage(format!("Failed to create token HTTP client: {}", e))
+                    })?,
             );
 
             GcsAuthMode::ServiceAccountKey {
@@ -3196,6 +3213,46 @@ mod tests {
     }
 
     // ---- Metadata-server token fetch (ADC / Workload Identity, #2611) ----
+
+    /// The signed assertion stays on the token endpoint's origin, also on a
+    /// 307, which repeats the form body.
+    #[tokio::test]
+    async fn test_token_exchange_does_not_follow_a_redirect_to_another_origin() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let (google, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&google);
+        let other = tdh::mount_redirects(&google, 307, "/moved", "/renamed", "/token").await;
+        for server in [&google, &other] {
+            wiremock::Mock::given(wiremock::matchers::path("/token"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({"access_token": "at", "expires_in": 3600}),
+                    ),
+                )
+                .mount(server)
+                .await;
+        }
+        let provider = GcsTokenProvider::new(
+            TokenSource::Static {
+                token: "unused".to_string(),
+            },
+            token_exchange_client_builder(Duration::from_secs(10))
+                .build()
+                .expect("build token client"),
+        );
+        let moved = provider
+            .exchange_assertion(&format!("{}/moved", google.uri()), "signed-jwt")
+            .await;
+        let renamed = provider
+            .exchange_assertion(&format!("{}/renamed", google.uri()), "signed-jwt")
+            .await;
+
+        let at_other = other.received_requests().await.unwrap_or_default();
+        assert!(at_other.is_empty(), "the form was repeated: {at_other:?}");
+        assert!(moved.is_err());
+        assert!(renamed.is_ok(), "control: a redirect on the same origin");
+    }
 
     /// Serve a mock metadata token endpoint that only matches requests
     /// carrying the mandatory `Metadata-Flavor: Google` header (the GCE

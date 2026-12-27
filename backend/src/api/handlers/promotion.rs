@@ -170,6 +170,8 @@ pub struct PromotionHistoryEntry {
     pub rejection_reason: Option<String>,
     pub promoted_by: Option<Uuid>,
     pub promoted_by_username: Option<String>,
+    /// Null when the caller cannot read the target repository, for which it
+    /// was evaluated.
     #[schema(value_type = Option<Object>)]
     pub policy_result: Option<serde_json::Value>,
     pub notes: Option<String>,
@@ -908,6 +910,10 @@ pub(crate) struct SourceHoldScope {
     checksum_sha256: String,
     /// Bare sha256 hex of every manifest digest in scope.
     manifest_hexes: Vec<String>,
+    /// The promotion policy gate this promotion ran before the copy, run
+    /// again where the copy is recorded; `None` when it was skipped
+    /// (`skip_policy_check`).
+    promotion_policy: Option<crate::services::promotion_policy_service::PromotionGateContext>,
 }
 
 impl SourceHoldScope {
@@ -929,7 +935,19 @@ impl SourceHoldScope {
             repository_id,
             checksum_sha256: checksum_sha256.trim().to_string(),
             manifest_hexes,
+            promotion_policy: None,
         }
+    }
+
+    /// This scope with the promotion policy gate the promotion ran before
+    /// the copy (`None`: it was skipped), so the commit runs it again
+    /// ([`refuse_held_source_in_tx`]).
+    pub(crate) fn with_promotion_policy(
+        mut self,
+        gate: Option<crate::services::promotion_policy_service::PromotionGateContext>,
+    ) -> Self {
+        self.promotion_policy = gate;
+        self
     }
 
     /// This scope with every manifest digest of `image` (the root and the
@@ -964,15 +982,17 @@ fn is_manifest_shaped_path(path: &str) -> bool {
 }
 
 /// The rows of a [`SourceHoldScope`], rejected first, then held, so the
-/// refusal is the strongest one.
+/// refusal is the strongest one. A manifest row deleted under a hold counts, as
+/// in the download gate (GHSA-x3pm-8w29-7whr).
 macro_rules! source_hold_rows_sql {
     () => {
         concat!(
             "SELECT a.id, a.repository_id, a.quarantine_status, a.quarantine_until, \
                     a.checksum_sha256 \
                FROM artifacts a \
-              WHERE a.repository_id = $1 AND a.is_deleted = false \
-                AND (a.id = $2 OR (a.checksum_sha256 = ANY($3::bpchar[]) AND ",
+              WHERE a.repository_id = $1 AND (a.is_deleted = false OR ",
+            crate::services::oci_manifests::trashed_hold_sql!(),
+            ") AND (a.id = $2 OR (a.checksum_sha256 = ANY($3::bpchar[]) AND ",
             crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
             ")) ORDER BY CASE a.quarantine_status WHEN 'rejected' THEN 0 \
                      WHEN 'quarantined' THEN 1 ELSE 2 END, a.path"
@@ -1035,6 +1055,12 @@ pub(crate) async fn refuse_held_source(db: &sqlx::PgPool, scope: &SourceHoldScop
 /// promotion copied ([`source_bytes_refusal`]): a source trashed while it
 /// was copied (after a rejection, say) returns no row here, and one
 /// overwritten in place returns other bytes, and neither is promoted.
+///
+/// Then the promotion policy the promotion ran before the copy runs again
+/// over those bytes (GHSA-3637-345m-6f46): a scan that completed with a
+/// finding while the bytes were copied refuses the promotion here, as it
+/// would have before the copy. Unless the policy was skipped
+/// (`skip_policy_check`), as the pre-copy check was.
 pub(crate) async fn refuse_held_source_in_tx(
     conn: &mut sqlx::PgConnection,
     db: &sqlx::PgPool,
@@ -1050,7 +1076,37 @@ pub(crate) async fn refuse_held_source_in_tx(
     if let Some(refusal) = source_bytes_refusal(scope, &rows) {
         return Err(refusal);
     }
-    refuse_held_rows(db, &rows).await
+    refuse_held_rows(db, &rows).await?;
+    if let Some(gate) = scope.promotion_policy {
+        let policy = PromotionPolicyService::new(db.clone())
+            .evaluate_promotion(scope.artifact_id, scope.repository_id, Some(gate))
+            .await?;
+        if let Some(refusal) = promotion_policy_refusal_at_commit(&policy) {
+            return Err(refusal);
+        }
+    }
+    Ok(())
+}
+
+/// The 409 for a promotion whose policy, run again where the copy is
+/// recorded, now blocks it (refused on the condition the pre-copy check
+/// refuses on); `None` when it still passes or only warns. Pure.
+fn promotion_policy_refusal_at_commit(
+    policy: &crate::services::promotion_policy_service::PolicyEvaluationResult,
+) -> Option<AppError> {
+    if policy.passed || policy.action != PolicyAction::Block {
+        return None;
+    }
+    let detail = policy
+        .violations
+        .iter()
+        .map(|v| v.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(AppError::Conflict(format!(
+        "The source artifact's promotion policy refused it while it was being promoted \
+         ({detail}). Nothing was promoted."
+    )))
 }
 
 /// The 409 for a promotion whose source row, read where the copy is
@@ -1100,7 +1156,8 @@ pub(crate) fn source_bytes_refusal_for_test(
     )
 }
 
-/// Audit an approval's execution refused by a hold on its source
+/// Audit an approval's execution refused by a hold on its source, or because
+/// the source was deleted during the copy
 /// (`PROMOTION_REFUSED`, as the single and bulk routes record it).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn audit_hold_refusal(
@@ -1140,7 +1197,9 @@ pub(crate) fn is_hold_refusal(error: &AppError) -> bool {
 /// not record (the insert was refused or failed) as storage GC candidates.
 /// The sweep keeps any object something still references after its grace
 /// window: the source's own object on a shared backend, or the same bytes a
-/// concurrent promotion did record. Best effort: a failure is logged.
+/// concurrent promotion did record. A delete lease on the key is neither
+/// created nor renewed, so a retry is not refused because of this entry. Best
+/// effort: a failure is logged.
 pub(crate) async fn journal_unrecorded_copy(
     db: &sqlx::PgPool,
     target_repo: &crate::models::repository::Repository,
@@ -1156,7 +1215,7 @@ pub(crate) async fn journal_unrecorded_copy(
     let journalled = async {
         let mut tx = db.begin().await.map_err(AppError::from)?;
         for key in &keys {
-            crate::services::artifact_service::record_replaced_object_gc_candidate(
+            crate::services::artifact_service::record_unrecorded_copy_gc_candidate(
                 &mut tx,
                 target_repo,
                 key,
@@ -1185,6 +1244,9 @@ pub(crate) enum TargetTaken {
     /// names the object the copy would write, or it is a released version
     /// (`cleanup_soft_deleted_artifact_checked`'s rule).
     TrashedPath,
+    /// The path has no row, but a deleted release with other bytes is
+    /// reserved there ([`crate::services::release_ledger`]).
+    Reserved,
     /// Another row (live or deleted) names the object the copy would write,
     /// with other bytes.
     StorageKey,
@@ -1199,6 +1261,7 @@ impl TargetTaken {
                 "A deleted version with other content is kept in the target repository at {}",
                 path
             ),
+            Self::Reserved => crate::services::release_ledger::reserved_release_message(path),
             Self::StorageKey => format!(
                 "Another artifact in the target repository is stored at {}",
                 storage_key
@@ -1243,8 +1306,9 @@ const PROMOTION_LOCK_WAIT: &str = "10s";
 pub(crate) const PROMOTION_BUSY_MESSAGE: &str =
     "Another promotion or publish of this artifact is in progress, retry shortly";
 
-/// The `(path taken, deleted row at the path must survive, key taken)`
-/// decision of [`reserve_promotion_target`], read through `conn`.
+/// The `(path taken, deleted row at the path must survive, release reserved
+/// at the path, key taken)` decision of [`reserve_promotion_target`], read
+/// through `conn`.
 async fn target_taken<'e>(
     conn: impl sqlx::PgExecutor<'e>,
     target_repo: &crate::models::repository::Repository,
@@ -1257,8 +1321,9 @@ async fn target_taken<'e>(
     let index =
         crate::services::cache_classifier::is_explicitly_mutable_index(&target_repo.format, path);
     let immutable_path =
-        crate::services::cache_classifier::classify(&target_repo.format, path).is_immutable();
-    let (path_taken, trashed_kept, key_taken): (bool, bool, bool) = sqlx::query_as(
+        crate::services::cache_classifier::classify_stored(&target_repo.format, path)
+            .is_immutable();
+    let (path_taken, trashed_kept, reserved, key_taken): (bool, bool, bool, bool) = sqlx::query_as(
         "SELECT \
              EXISTS (SELECT 1 FROM artifacts \
                       WHERE repository_id = $1 AND path = $2 AND is_deleted = false), \
@@ -1267,6 +1332,11 @@ async fn target_taken<'e>(
                         AND LOWER(TRIM(checksum_sha256)) <> LOWER(TRIM($4)) \
                         AND (storage_key = $3 \
                              OR (NOT $6 AND (version IS NOT NULL OR $7)))), \
+             EXISTS (SELECT 1 FROM released_artifact_ledger l \
+                      WHERE l.repository_id = $1 AND l.path = $2 AND NOT $6 \
+                        AND LOWER(TRIM(l.checksum_sha256)) <> LOWER(TRIM($4)) \
+                        AND NOT EXISTS (SELECT 1 FROM artifacts a \
+                                         WHERE a.repository_id = $1 AND a.path = $2)), \
              EXISTS (SELECT 1 FROM artifacts \
                       WHERE storage_key = $3 \
                         AND NOT (repository_id = $1 AND path = $2) \
@@ -1288,6 +1358,8 @@ async fn target_taken<'e>(
         Some(TargetTaken::Path)
     } else if trashed_kept {
         Some(TargetTaken::TrashedPath)
+    } else if reserved {
+        Some(TargetTaken::Reserved)
     } else if key_taken {
         Some(TargetTaken::StorageKey)
     } else {
@@ -1315,6 +1387,9 @@ async fn target_taken<'e>(
 ///   `cleanup_soft_deleted_artifact_checked`); a deleted row the copy may
 ///   replace is purged here, in the reserved transaction, so a promotion
 ///   refused or failed later restores it;
+/// * the path has no row and a deleted release with other bytes is reserved
+///   there (storage GC may have removed its deleted row since the unlocked
+///   checks, GHSA-2f3m-rx6c-qp6f);
 /// * another row, live or deleted, names the object with other bytes: in the
 ///   target on a repo-isolated backend, anywhere on a shared namespace (as
 ///   [`super::publish_lock::object_still_published`] counts, deleted rows
@@ -1709,6 +1784,9 @@ enum PromotedInsertError {
     /// The approval this promotion requires was spent (or withdrawn) while
     /// the bytes were copied: the approval gate's 409.
     ApprovalNotConsumable(AppError),
+    /// Storage GC or a repository delete removed the copied object, or is
+    /// about to ([`guard_promoted_object`]): a retryable 503.
+    ObjectUnavailable(AppError),
 }
 
 impl From<sqlx::Error> for PromotedInsertError {
@@ -1732,6 +1810,43 @@ impl PromotedInsertError {
     }
 }
 
+/// Take the storage GC slot of the object a promotion copied, in the
+/// transaction that records the copy, and refuse when the object is gone or is
+/// being deleted
+/// ([`guard_cas_key_for_commit`](crate::services::artifact_service::guard_cas_key_for_commit)).
+///
+/// The copy keeps the source's storage key, so on shared storage it is the
+/// source's own object; on separate storage a promotion that failed earlier may
+/// have journalled the same key in the target for storage GC. Whoever deletes
+/// the object checks for references with the slot held, right before the delete:
+/// it either waits for this transaction and then finds the copy, or has the
+/// slot first and is seen here.
+///
+/// Lock order: call it after the source rows are locked (a repository delete
+/// locks the rows and then the slot) and before the copy is inserted (an upload
+/// takes the slot and then the target's rows). A caller that already holds a
+/// row at the target path, such as a deleted one it cleared in the same
+/// transaction, can deadlock with an upload of the same content to that path.
+/// Postgres then aborts one of the two, and nothing half recorded remains.
+pub(crate) async fn guard_promoted_object(
+    conn: &mut sqlx::PgConnection,
+    target: &dyn crate::storage::StorageBackend,
+    location: &crate::storage::StorageLocation,
+    storage_key: &str,
+) -> Result<()> {
+    use crate::services::artifact_service::{guard_cas_key_for_commit, CasKeyGuard};
+    match guard_cas_key_for_commit(conn, target, location, storage_key).await? {
+        CasKeyGuard::Clear => Ok(()),
+        CasKeyGuard::Collecting | CasKeyGuard::Missing => Err(AppError::ServiceUnavailable(
+            "The content of this artifact was removed from storage while it was promoted; \
+             retry the promotion"
+                .to_string(),
+        )),
+    }
+}
+
+/// `stored` is the target storage the object was copied into, for
+/// [`guard_promoted_object`].
 #[allow(clippy::too_many_arguments)]
 async fn insert_promoted_artifact_row(
     mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
@@ -1745,6 +1860,10 @@ async fn insert_promoted_artifact_row(
     mcp_server_name: Option<&str>,
     hold_scope: Option<&SourceHoldScope>,
     consume_approval: bool,
+    stored: Option<(
+        &dyn crate::storage::StorageBackend,
+        &crate::storage::StorageLocation,
+    )>,
 ) -> std::result::Result<(), PromotedInsertError> {
     // The row, its metadata and (for a Docker/OCI manifest) the rows that make
     // the image pullable commit together (#4578), in the transaction of
@@ -1768,6 +1887,11 @@ async fn insert_promoted_artifact_row(
         )
         .await
         .map_err(PromotedInsertError::ApprovalNotConsumable)?;
+    }
+    if let Some((target, location)) = stored {
+        guard_promoted_object(&mut tx, target, location, &artifact.storage_key)
+            .await
+            .map_err(PromotedInsertError::ObjectUnavailable)?;
     }
     // #5435: an MCP server version copied into a hosted registry obeys the
     // publish rule against case-only name twins (#5434), under the same
@@ -2109,24 +2233,27 @@ pub async fn promote_artifact(
         serde_json::json!({"passed": true, "violations": []})
     };
 
-    if !req.skip_policy_check {
+    // The promotion policy gate, run here and again where the copy is
+    // recorded (`SourceHoldScope::with_promotion_policy`).
+    let promotion_policy = if req.skip_policy_check {
+        None
+    } else {
+        Some(
+            crate::services::promotion_policy_service::PromotionGateContext {
+                target_repository_id: target_repo.id,
+                promoter_may_acknowledge: promoter_may_acknowledge(
+                    &state.db,
+                    &auth,
+                    target_repo.id,
+                )
+                .await,
+            },
+        )
+    };
+    if let Some(gate) = promotion_policy {
         let policy_service = PromotionPolicyService::new(state.db.clone());
         let eval_result = policy_service
-            .evaluate_promotion(
-                artifact_id,
-                source_repo.id,
-                Some(
-                    crate::services::promotion_policy_service::PromotionGateContext {
-                        target_repository_id: target_repo.id,
-                        promoter_may_acknowledge: promoter_may_acknowledge(
-                            &state.db,
-                            &auth,
-                            target_repo.id,
-                        )
-                        .await,
-                    },
-                ),
-            )
+            .evaluate_promotion(artifact_id, source_repo.id, Some(gate))
             .await?;
 
         policy_violations = eval_result
@@ -2268,6 +2395,26 @@ pub async fn promote_artifact(
         });
     }
 
+    // GHSA-2f3m-rx6c-qp6f: the copy writes the source's storage key, which
+    // can be the trashed target release's own key; refuse a swap before it.
+    super::refuse_trashed_release_swap(
+        &state.db,
+        &target_repo.format,
+        target_repo.id,
+        &artifact.path,
+        artifact.checksum_sha256.trim(),
+    )
+    .await?;
+    // GHSA-2f3m-rx6c-qp6f: and the same release at another path (a Composer
+    // sha path, a case variant, a version spelling the client resolves alike).
+    super::refuse_copy_of_version_at_other_path(
+        &state.db,
+        &target_repo.format,
+        target_repo.id,
+        (&artifact.name, artifact.version.as_deref(), &artifact.path),
+    )
+    .await?;
+
     // GHSA-6vhh-x2pp-j3q8: the target must be able to take the copy BEFORE
     // it is written, under the target's publish lock for the object, held
     // until the copy's row commits in this transaction.
@@ -2365,8 +2512,14 @@ pub async fn promote_artifact(
         source_origin,
         oci_image.as_ref(),
         mcp_server_name,
-        Some(&hold_scope.clone().with_image(oci_image.as_ref())),
+        Some(
+            &hold_scope
+                .clone()
+                .with_image(oci_image.as_ref())
+                .with_promotion_policy(promotion_policy),
+        ),
         approval_required,
+        Some((&*target_storage, &target_repo.storage_location())),
     )
     .await;
     if let Err(e) = inserted {
@@ -2381,7 +2534,8 @@ pub async fn promote_artifact(
             PromotedInsertError::NameCaseConflict(existing) => {
                 PromotedInsertError::name_case_conflict(&artifact.name, existing)
             }
-            PromotedInsertError::ApprovalNotConsumable(error) => error,
+            PromotedInsertError::ApprovalNotConsumable(error)
+            | PromotedInsertError::ObjectUnavailable(error) => error,
             PromotedInsertError::Held(error) => {
                 let refusal = failed_response(
                     build_promotion_source_display(&repo_key, &artifact.path),
@@ -2652,29 +2806,31 @@ pub async fn promote_artifacts_bulk(
 
         // CVE / licence policy, per item. Not queried for a gate-blocked item:
         // the gate refusal wins, so the evaluation would be discarded.
-        let policy = if req.skip_policy_check || matches!(gate_outcome, GateOutcome::Block(_)) {
+        // The promotion policy gate, run here and again where the copy is
+        // recorded (`SourceHoldScope::with_promotion_policy`).
+        let promotion_policy = if req.skip_policy_check {
             None
         } else {
             Some(
-                PromotionPolicyService::new(state.db.clone())
-                    .evaluate_promotion(
-                        *artifact_id,
-                        source_repo.id,
-                        Some(
-                            crate::services::promotion_policy_service::PromotionGateContext {
-                                target_repository_id: target_repo.id,
-                                promoter_may_acknowledge: promoter_may_acknowledge(
-                                    &state.db,
-                                    &auth,
-                                    target_repo.id,
-                                )
-                                .await,
-                            },
-                        ),
+                crate::services::promotion_policy_service::PromotionGateContext {
+                    target_repository_id: target_repo.id,
+                    promoter_may_acknowledge: promoter_may_acknowledge(
+                        &state.db,
+                        &auth,
+                        target_repo.id,
                     )
+                    .await,
+                },
+            )
+        };
+        let policy = match promotion_policy {
+            Some(gate) if !matches!(gate_outcome, GateOutcome::Block(_)) => Some(
+                PromotionPolicyService::new(state.db.clone())
+                    .evaluate_promotion(*artifact_id, source_repo.id, Some(gate))
                     .await
                     .map_err(|e| crate::api::handlers::db_err_message(&e)),
-            )
+            ),
+            _ => None,
         };
 
         let (item_violations, screening_policy_result, item_gate_results) =
@@ -2829,6 +2985,37 @@ pub async fn promote_artifacts_bulk(
             continue;
         }
 
+        // GHSA-2f3m-rx6c-qp6f: as on the single-promote path, before the copy.
+        let refused = match super::refuse_trashed_release_swap(
+            &state.db,
+            &target_repo.format,
+            target_repo.id,
+            &artifact.path,
+            artifact.checksum_sha256.trim(),
+        )
+        .await
+        {
+            Ok(()) => {
+                super::refuse_copy_of_version_at_other_path(
+                    &state.db,
+                    &target_repo.format,
+                    target_repo.id,
+                    (&artifact.name, artifact.version.as_deref(), &artifact.path),
+                )
+                .await
+            }
+            refused => refused,
+        };
+        if let Err(e) = refused {
+            failed += 1;
+            results.push(failed_response(
+                source_display,
+                target_display,
+                e.to_string(),
+            ));
+            continue;
+        }
+
         // GHSA-6vhh-x2pp-j3q8: checked before the copy is written, under the
         // target's publish lock, held until this item's row commits. See
         // `reserve_promotion_target`.
@@ -2956,8 +3143,14 @@ pub async fn promote_artifacts_bulk(
             source_origin,
             oci_image.as_ref(),
             mcp_server_name,
-            Some(&hold_scope.clone().with_image(oci_image.as_ref())),
+            Some(
+                &hold_scope
+                    .clone()
+                    .with_image(oci_image.as_ref())
+                    .with_promotion_policy(promotion_policy),
+            ),
             approval_required,
+            Some((&*target_storage, &target_repo.storage_location())),
         )
         .await;
 
@@ -2977,6 +3170,14 @@ pub async fn promote_artifacts_bulk(
                 ),
                 PromotedInsertError::Held(error) => (error.to_string(), true),
                 PromotedInsertError::ApprovalNotConsumable(error) => (error.to_string(), false),
+                PromotedInsertError::ObjectUnavailable(error @ AppError::ServiceUnavailable(_)) => {
+                    (error.to_string(), false)
+                }
+                PromotedInsertError::ObjectUnavailable(error) => (
+                    crate::api::handlers::internal_err_message("Failed to record the copy", &error)
+                        .to_string(),
+                    false,
+                ),
                 PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
                     ("Artifact already exists in target".to_string(), false)
                 }
@@ -3205,7 +3406,7 @@ pub async fn reject_artifact(
         ("status" = Option<String>, Query, description = "Filter by status (promoted, rejected, pending_approval)"),
     ),
     responses(
-        (status = 200, description = "Promotion history for repository. The key of a counterpart repository the caller cannot read is returned as an empty string.", body = PromotionHistoryResponse),
+        (status = 200, description = "Promotion history for repository. The key of a counterpart repository the caller cannot read is returned as an empty string. `policy_result` is null when the caller cannot read the target repository.", body = PromotionHistoryResponse),
         (status = 404, description = "Repository not found, or not readable by the caller", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -3307,8 +3508,10 @@ pub async fn promotion_history(
     // The other side of each row (the release target of a staging repo's
     // history, or the staging source of a release repo's) may be a repository
     // the caller cannot read; its key is blanked exactly as the per-artifact
-    // `last_promotion` state redacts it (#4384, #4418). The requested
-    // repository passed `require_visible` above.
+    // `last_promotion` state redacts it (#4384, #4418). The policy result was
+    // evaluated for the target and counts the findings still open there, so it
+    // is left out with the target's key, as on the approval routes. The
+    // requested repository passed `require_visible` above.
     let mut readable = super::last_promotion::readable_repo_ids(
         &state.db,
         rows.iter().flat_map(|r| {
@@ -3336,7 +3539,9 @@ pub async fn promotion_history(
             rejection_reason: row.rejection_reason,
             promoted_by: row.promoted_by,
             promoted_by_username: row.promoted_by_username,
-            policy_result: row.policy_result,
+            policy_result: row
+                .policy_result
+                .filter(|_| row.target_repo_id.is_some_and(|id| readable.contains(&id))),
             notes: row.notes,
             created_at: row.created_at,
         })
@@ -3877,6 +4082,7 @@ mod tests {
             Some(twin.name.as_str()),
             None,
             false,
+            None,
         )
         .await
         .expect_err("a case-only twin is refused");
@@ -3913,6 +4119,7 @@ mod tests {
             Some(same.name.as_str()),
             None,
             false,
+            None,
         )
         .await
         .expect("the recorded spelling is not a twin of itself");
@@ -3932,6 +4139,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .await
         .expect("a replication path stores the twin");
@@ -4725,6 +4933,31 @@ mod tests {
             "the approval consume must run after the gate-block early return and \
              after the check_approval_required lookup"
         );
+    }
+
+    /// GHSA-3637-345m-6f46 item 3: every path that records a promoted copy
+    /// hands the commit the promotion policy it ran before the copy, so the
+    /// commit runs it again (`refuse_held_source_in_tx`).
+    #[test]
+    fn test_every_promote_path_runs_the_promotion_policy_again_at_commit() {
+        let src = include_str!("promotion.rs");
+        for handler in [
+            "pub async fn promote_artifact(",
+            "pub async fn promote_artifacts_bulk(",
+        ] {
+            assert!(
+                handler_source_body(src, handler)
+                    .contains(".with_promotion_policy(promotion_policy)"),
+                "{handler} does not hand its promotion policy to the commit"
+            );
+        }
+        let approval = include_str!("approval.rs");
+        assert!(
+            approval.contains(".with_promotion_policy(promotion_policy)"),
+            "approve-execute does not hand its promotion policy to the commit"
+        );
+        let in_tx = handler_source_body(src, "pub(crate) async fn refuse_held_source_in_tx(");
+        assert!(in_tx.contains("evaluate_promotion("));
     }
 
     /// promotion-approval-gate-bypass: the bulk promote path must also consume an
@@ -7111,6 +7344,7 @@ mod tests {
                     None,
                     Some(&scope),
                     false,
+                    None,
                 )
                 .await;
                 if !matches!(
@@ -7137,6 +7371,159 @@ mod tests {
                         .await;
                 }
             }
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
+
+        /// GHSA-3637-345m-6f46 item 3: the promotion policy the promotion ran
+        /// before the copy runs again where the copy is recorded, after the
+        /// source rows are read `FOR SHARE`. A critical finding on the copied
+        /// bytes that lands while they are copied refuses the promotion, and
+        /// nothing reaches the target. Controls: with no new finding the copy
+        /// is recorded, and with the policy skipped (`skip_policy_check`) the
+        /// commit-time check is skipped too, as the pre-copy one is.
+        #[tokio::test]
+        async fn test_a_finding_that_lands_during_the_copy_refuses_the_promotion() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-tpol-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-tpol-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "tpol-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "tpol-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "tpol").await;
+            sqlx::query(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                            block_on_fail, is_enabled) \
+                 VALUES ($1, $2, 'high', true, false, true)",
+            )
+            .bind(format!("tpol-{src}"))
+            .bind(src)
+            .execute(&pool)
+            .await
+            .expect("source policy");
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let gate = crate::services::promotion_policy_service::PromotionGateContext {
+                target_repository_id: tgt,
+                promoter_may_acknowledge: false,
+            };
+            let mut failures = Vec::new();
+            for (case, finding_lands, policy_runs) in [
+                ("a critical finding lands", true, true),
+                ("nothing lands (control)", false, true),
+                ("policy skipped (control)", true, false),
+            ] {
+                let id = make_artifact(&pool, src, &storage, "tpol").await;
+                // The clean scan the pre-copy gate passed on.
+                sqlx::query(
+                    "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                               findings_count, completed_at, checksum_sha256) \
+                     SELECT $1, $2, 'dependency', 'completed', 0, NOW() - interval '1 minute', \
+                            checksum_sha256 \
+                     FROM artifacts WHERE id = $1",
+                )
+                .bind(id)
+                .bind(src)
+                .execute(&pool)
+                .await
+                .expect("clean scan");
+                let captured = fetch_source_artifact(&pool, id, src)
+                    .await
+                    .expect("read source")
+                    .expect("live source");
+                let before = PromotionPolicyService::new(pool.clone())
+                    .evaluate_promotion(id, src, Some(gate))
+                    .await
+                    .expect("pre-copy policy");
+                if !before.passed {
+                    failures.push(format!(
+                        "{case}: control: the pre-copy policy refused {:?}",
+                        before.violations
+                    ));
+                }
+                let scope = SourceHoldScope::new(
+                    captured.id,
+                    captured.repository_id,
+                    &captured.path,
+                    &captured.checksum_sha256,
+                )
+                .with_promotion_policy(policy_runs.then_some(gate));
+                // Meanwhile, during the copy: a rescan of the same bytes
+                // completes with a critical finding.
+                if finding_lands {
+                    let scan: Uuid = sqlx::query_scalar(
+                        "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                                   findings_count, critical_count, completed_at, \
+                                                   checksum_sha256) \
+                         SELECT $1, $2, 'dependency', 'completed', 1, 1, NOW(), checksum_sha256 \
+                         FROM artifacts WHERE id = $1 RETURNING id",
+                    )
+                    .bind(id)
+                    .bind(src)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("critical scan");
+                    sqlx::query(
+                        "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, \
+                                                    cve_id, affected_component, affected_version) \
+                         VALUES ($1, $2, 'critical', 'landed', 'CVE-2031-3637', 'libx', '1')",
+                    )
+                    .bind(scan)
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .expect("critical finding");
+                }
+                let recorded = insert_promoted_artifact_row(
+                    pool.begin().await.expect("begin"),
+                    &pool,
+                    Uuid::new_v4(),
+                    tgt,
+                    &captured,
+                    user,
+                    None,
+                    None,
+                    None,
+                    Some(&scope),
+                    false,
+                    None,
+                )
+                .await;
+                let copies: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                        .bind(tgt)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("copies");
+                let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .execute(&pool)
+                    .await;
+                eprintln!("{case}: insert -> {recorded:?}, copies in the target = {copies}");
+                let refused = matches!(recorded, Err(PromotedInsertError::Held(_)));
+                let should_refuse = finding_lands && policy_runs;
+                if should_refuse && (!refused || copies != 0) {
+                    failures.push(format!(
+                        "{case}: the promotion was recorded with a critical finding on the \
+                         copied bytes ({recorded:?}, {copies} copies)"
+                    ));
+                }
+                if !should_refuse && (recorded.is_err() || copies != 1) {
+                    failures.push(format!(
+                        "{case}: control: expected the copy recorded, got {recorded:?}, \
+                         {copies} copies"
+                    ));
+                }
+            }
+            let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+                .bind(src)
+                .execute(&pool)
+                .await;
             cleanup(&pool, &[src, tgt], user).await;
             let _ = std::fs::remove_dir_all(&sdir);
             let _ = std::fs::remove_dir_all(&tdir);
@@ -8422,6 +8809,103 @@ mod tests {
             .fetch_optional(pool)
             .await
             .expect("query target metadata")
+        }
+
+        /// GHSA-2f3m-rx6c-qp6f: a trashed release in the target repository is
+        /// not replaced by a promotion of other bytes (single or bulk), and
+        /// the refused promotion never writes: the trashed row's object sits
+        /// under the very key the copy would write, and must keep its bytes.
+        /// A promotion of the same bytes revives it.
+        #[tokio::test]
+        async fn promotion_over_trashed_target_release_keeps_it_immutable() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let (src, src_key, sdir) = tdh::create_repo(&pool, "staging", "generic").await;
+            let (tgt, tgt_key, tdir) = tdh::create_repo(&pool, "local", "generic").await;
+            let user = make_admin(&pool, "trashadmin").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let target_storage = storage_for(&state, &pool, tgt).await;
+            let single = make_artifact(&pool, src, &storage, "trashed-single").await;
+            let bulk = make_artifact(&pool, src, &storage, "trashed-bulk").await;
+            let same = make_artifact(&pool, src, &storage, "trashed-same").await;
+            const TRASHED: &[u8] = b"trashed-release-original-bytes";
+            let single_key =
+                tdh::seed_trashed_twin(&pool, tgt, &target_storage, single, TRASHED).await;
+            let bulk_key = tdh::seed_trashed_twin(&pool, tgt, &target_storage, bulk, TRASHED).await;
+            tdh::seed_trashed_twin(
+                &pool,
+                tgt,
+                &target_storage,
+                same,
+                b"pr1940-artifact-content",
+            )
+            .await;
+            let promote = |id: Uuid| {
+                promote_artifact(
+                    State(state.clone()),
+                    Extension(admin_ext(user)),
+                    Path((src_key.clone(), id)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: Some(tgt_key.clone()),
+                        skip_policy_check: true,
+                        notes: None,
+                    }),
+                )
+            };
+
+            let single_res = promote(single).await;
+            let bulk_res = promote_artifacts_bulk(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(src_key.clone()),
+                Json(BulkPromoteRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    artifact_ids: vec![bulk],
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await
+            .expect("bulk promote");
+            let same_res = promote(same).await;
+            let single_bytes = tdh::stored_bytes(&target_storage, &single_key).await;
+            let bulk_bytes = tdh::stored_bytes(&target_storage, &bulk_key).await;
+            let rows: Vec<(String, bool)> = sqlx::query_as(
+                "SELECT name, is_deleted FROM artifacts WHERE repository_id = $1 ORDER BY name",
+            )
+            .bind(tgt)
+            .fetch_all(&pool)
+            .await
+            .expect("target rows");
+
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(
+                matches!(single_res, Err(crate::error::AppError::Conflict(_))),
+                "single promote over a trashed release must be refused: {:?}",
+                single_res.map(|r| r.0.promoted)
+            );
+            assert_eq!(bulk_res.0.promoted, 0, "{:?}", bulk_res.0.results);
+            assert_eq!(
+                &single_bytes[..],
+                TRASHED,
+                "single: trashed object untouched"
+            );
+            assert_eq!(&bulk_bytes[..], TRASHED, "bulk: trashed object untouched");
+            assert!(same_res.expect("same bytes revive").0.promoted);
+            assert_eq!(
+                rows,
+                vec![
+                    ("trashed-bulk".to_string(), true),
+                    ("trashed-same".to_string(), false),
+                    ("trashed-single".to_string(), true),
+                ],
+                "refused promotions keep their tombstones; the same bytes revive"
+            );
         }
 
         /// F9: a promoted conda package keeps its `depends`, `md5` and
@@ -10018,12 +10502,13 @@ mod tests {
                 .expect("seed artifact");
                 sqlx::query(
                     "INSERT INTO promotion_history \
-                     (artifact_id, source_repo_id, target_repo_id, status) \
-                     VALUES ($1, $2, $3, 'promoted')",
+                     (artifact_id, source_repo_id, target_repo_id, status, policy_result) \
+                     VALUES ($1, $2, $3, 'promoted', $4)",
                 )
                 .bind(artifact)
                 .bind(s_id)
                 .bind(r_id)
+                .bind(policy_result())
                 .execute(&pool)
                 .await
                 .expect("seed promotion history");
@@ -10101,6 +10586,11 @@ mod tests {
             }
         }
 
+        /// The policy result recorded with the fixture's promotion.
+        fn policy_result() -> serde_json::Value {
+            serde_json::json!({"passed": true, "cve_summary": {"open": 3}})
+        }
+
         fn keys(json: &serde_json::Value) -> (String, String) {
             let item = &json["items"][0];
             (
@@ -10139,7 +10629,8 @@ mod tests {
         }
 
         /// A member of the staging repository reads its history, but the
-        /// release repository it cannot read is not named.
+        /// release repository it cannot read is not named and the policy
+        /// result evaluated for it is left out.
         #[tokio::test]
         async fn member_reads_history_with_unreadable_target_redacted() {
             let Some(f) = HistoryFixture::setup().await else {
@@ -10150,12 +10641,14 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{json}");
             assert_eq!(json["pagination"]["total"], 1, "{json}");
             assert_eq!(keys(&json), (f.staging.1.clone(), String::new()));
+            assert!(json["items"][0]["policy_result"].is_null(), "{json}");
 
-            // Readable on both sides: both keys are shown.
+            // Readable on both sides: both keys and the result are shown.
             tdh::grant_repo_access(&f.pool, f.release.0, f.user).await;
             let (status, json) = f.history(&f.staging.1, f.member()).await;
             assert_eq!(status, StatusCode::OK, "{json}");
             assert_eq!(keys(&json), (f.staging.1.clone(), f.release.1.clone()));
+            assert_eq!(json["items"][0]["policy_result"], policy_result(), "{json}");
             f.teardown().await;
         }
 
@@ -10183,6 +10676,11 @@ mod tests {
                     (String::new(), f.release.1.clone()),
                     "{visibility}: the private staging source stays redacted"
                 );
+                assert_eq!(
+                    json["items"][0]["policy_result"],
+                    policy_result(),
+                    "{visibility}: a reader of the target sees the result"
+                );
             }
             let admin = AuthExtension {
                 is_admin: true,
@@ -10191,6 +10689,7 @@ mod tests {
             let (status, json) = f.history(&f.staging.1, admin).await;
             assert_eq!(status, StatusCode::OK, "{json}");
             assert_eq!(keys(&json), (f.staging.1.clone(), f.release.1.clone()));
+            assert_eq!(json["items"][0]["policy_result"], policy_result(), "{json}");
             f.teardown().await;
         }
 
@@ -11432,6 +11931,27 @@ mod promote_target_overwrite_tests {
             );
             let r = reserve(&env, "fresh/1.0/x.bin", "k/fresh", &b).await;
             assert_eq!(taken(&r), None);
+            drop(r);
+            // GHSA-2f3m-rx6c-qp6f: no row, but storage GC recorded a release.
+            sqlx::query(
+                "INSERT INTO released_artifact_ledger \
+                     (repository_id, path, name, version, checksum_sha256) \
+                 VALUES ($1, 'gone/1.0/x.bin', 'pto', '1.0', $2)",
+            )
+            .bind(env.tgt.0)
+            .bind(&a)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+            let r = reserve(&env, "gone/1.0/x.bin", "k/gone", &b).await;
+            assert_eq!(
+                taken(&r),
+                Some(super::TargetTaken::Reserved),
+                "other bytes over a reserved release"
+            );
+            drop(r);
+            let r = reserve(&env, "gone/1.0/x.bin", "k/gone", &a).await;
+            assert_eq!(taken(&r), None, "the reserved release's own bytes");
             drop(r);
             assert_eq!(
                 super::TargetTaken::Path

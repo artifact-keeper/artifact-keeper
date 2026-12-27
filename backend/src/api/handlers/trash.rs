@@ -231,6 +231,32 @@ pub(crate) async fn audit_purge(
     audit_fire_and_forget(state.db.clone(), entry).await;
 }
 
+/// Audit an admin's permanent delete of a path with no artifact left, which
+/// freed the release storage GC kept reserved there (GHSA-2f3m-rx6c-qp6f).
+/// Recorded as a purge: it ends the deleted release as a purge does.
+pub(crate) async fn audit_release_freed(
+    state: &SharedState,
+    auth: &AuthExtension,
+    repository_id: uuid::Uuid,
+    path: &str,
+    freed: &crate::services::release_ledger::FreedRelease,
+) {
+    let entry = AuditEntry::new(AuditAction::ArtifactPurged, ResourceType::Artifact)
+        .user(auth.user_id)
+        .actor_name(&auth.username)
+        .resource_name(path.to_string())
+        .details_typed(crate::services::audit_export::details::ArtifactDetails {
+            repository_id,
+            path: path.to_string(),
+            name: freed.name.clone(),
+            version: freed.version.clone(),
+            size_bytes: None,
+            digest: Some(format!("sha256:{}", freed.checksum_sha256.trim())),
+            uploaded_by: None,
+        });
+    audit_fire_and_forget(state.db.clone(), entry).await;
+}
+
 /// A restored npm version is back in its packument, so the cached one, and
 /// that of every Virtual serving the repository, has to go (#5779)
 async fn invalidate_restored_packument(state: &SharedState, restored: &TrashedArtifact) {

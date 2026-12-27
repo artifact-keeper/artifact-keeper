@@ -570,13 +570,17 @@ impl QualityCheckService {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         // That score only subtracts for findings, so an operating-system package
-        // nobody graded would weigh in as a perfect one. It has no security
-        // component until a scan grades it.
-        let latest_completed =
-            crate::services::scan_state::latest_completed_per_scan_type(&mut **tx, artifact_id)
-                .await?;
+        // nobody graded, or an archive the scan did not fully read, would weigh
+        // in as a perfect one. It has no security component until a scan grades it.
+        let latest_completed = crate::services::scan_state::latest_completed_per_scan_type(
+            &self.db,
+            artifact_id,
+            None,
+        )
+        .await?;
         let ungraded =
-            crate::services::scan_state::any_scanner_left_os_package_ungraded(&latest_completed);
+            crate::services::scan_state::any_scanner_left_os_package_ungraded(&latest_completed)
+                || crate::services::scan_state::any_scanner_left_archive_unread(&latest_completed);
         let security_score = security_score.filter(|_| !ungraded);
 
         // 3. Compute component scores
@@ -859,18 +863,28 @@ impl QualityCheckService {
         }
         // A security score only subtracts for findings, so a package nobody graded
         // would read as a perfect one. It cannot meet a minimum.
-        let latest_completed =
-            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
-                .await?;
-        if crate::services::scan_state::any_scanner_left_os_package_ungraded(&latest_completed) {
+        let latest_completed = crate::services::scan_state::latest_completed_per_scan_type(
+            &self.db,
+            artifact_id,
+            None,
+        )
+        .await?;
+        let not_graded = if crate::services::scan_state::any_scanner_left_os_package_ungraded(
+            &latest_completed,
+        ) {
+            Some("this operating-system package has not been graded against a distribution release")
+        } else if crate::services::scan_state::any_scanner_left_archive_unread(&latest_completed) {
+            Some("the last scan could not read the whole archive")
+        } else {
+            None
+        };
+        if let Some(why) = not_graded {
             if let Some(min) = gate.min_security_score {
                 violations.push(QualityGateViolation {
                     rule: "min_security_score".to_string(),
                     expected: format!(">= {min}"),
                     actual: "not graded".to_string(),
-                    message: "Security score: this operating-system package has not been \
-                              graded against a distribution release"
-                        .to_string(),
+                    message: format!("Security score: {why}"),
                 });
             }
         } else {
@@ -1853,12 +1867,14 @@ mod tests {
     }
 
     /// A rescan refreshes a health row that exists and creates none. An ungraded
-    /// operating-system package cannot meet `min_security_score`, whatever its stored
-    /// score says; a graded one and another format's incomplete scan judge the score.
+    /// operating-system package, or an archive that was not fully read, cannot meet
+    /// `min_security_score`, whatever its stored score says; a graded one and another
+    /// format's incomplete scan judge the score.
     #[tokio::test]
     async fn test_an_ungraded_os_package_cannot_meet_a_security_minimum() {
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::services::scan_state::{
+            ARCHIVE_UNREAD_IN_GENERIC_REASON as UNREAD_GENERIC, ARCHIVE_UNREAD_REASON as UNREAD,
             OS_PACKAGE_IN_GENERIC_REASON as GENERIC, OS_PACKAGE_NOT_REGRADED_REASON as OLD,
             OS_RELEASE_DISAGREES_REASON as DIS, OS_RELEASE_UNKNOWN_REASON as UNK,
         };
@@ -1880,7 +1896,9 @@ mod tests {
         .await
         .expect("gate");
         let svc = QualityCheckService::new(fx.pool.clone());
-        let cases: [(Option<&str>, bool); 6] = [
+        let cases: [(Option<&str>, bool); 8] = [
+            (Some(UNREAD), false),
+            (Some(UNREAD_GENERIC), false),
             (Some(UNK), false),
             (Some(DIS), false),
             (Some(OLD), false),
@@ -2014,10 +2032,12 @@ mod tests {
         for (status, reason, age) in scans {
             sqlx::query(
                 "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
-                     scan_completeness, scan_completeness_reason, completed_at, created_at) \
+                     scan_completeness, scan_completeness_reason, completed_at, created_at, \
+                     checksum_sha256) \
                  VALUES ($1, $2, $3, 'grype', $4, 'partial', $5, \
                          NOW() - make_interval(secs => $6::double precision), \
-                         NOW() - make_interval(secs => $6::double precision))",
+                         NOW() - make_interval(secs => $6::double precision), \
+                         (SELECT checksum_sha256 FROM artifacts WHERE id = $2))",
             )
             .bind(Uuid::new_v4())
             .bind(artifact)
@@ -2104,10 +2124,12 @@ mod tests {
         for (status, reason, age) in scans {
             sqlx::query(
                 "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
-                     scan_completeness, scan_completeness_reason, completed_at, created_at) \
+                     scan_completeness, scan_completeness_reason, completed_at, created_at, \
+                     checksum_sha256) \
                  VALUES ($1, $2, $3, 'grype', $4, 'partial', $5, \
                          NOW() - make_interval(secs => $6::double precision), \
-                         NOW() - make_interval(secs => $6::double precision))",
+                         NOW() - make_interval(secs => $6::double precision), \
+                         (SELECT checksum_sha256 FROM artifacts WHERE id = $2))",
             )
             .bind(Uuid::new_v4())
             .bind(artifact)
