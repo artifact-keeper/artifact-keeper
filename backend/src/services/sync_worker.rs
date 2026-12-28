@@ -11287,9 +11287,13 @@ mod tests {
             let mut tags = Vec::new();
             for (task, tag) in f.task_ids.iter().zip(["latest", "v1"]) {
                 let artifact = delivered(&f, *task, 3, &hex).await;
-                sqlx::query("UPDATE artifacts SET path = $2 WHERE id = $1")
+                // Tags of one digest share its storage key, as pushed images
+                // do. With a key of its own, storage GC in another test
+                // removes the deleted tag's row, and the rejection with it.
+                sqlx::query("UPDATE artifacts SET path = $2, storage_key = $3 WHERE id = $1")
                     .bind(artifact)
                     .bind(format!("v2/img/manifests/{tag}"))
+                    .bind(format!("oci-manifests/sha256:{hex}"))
                     .execute(&f.pool)
                     .await
                     .expect("manifest row");
