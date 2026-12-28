@@ -16485,13 +16485,13 @@ fn upstream_referrers_failure(error: Response) -> UpstreamReferrersFailure {
     }
 }
 
-/// The query of the upstream's next referrers page, from its `Link` header.
-/// Only a `next` link whose path ends in the same referrers `route`
-/// (`v2/<image>/referrers/<digest>`) is followed, never one to another
-/// repository; only its query is used, re-encoded, on a request to this
-/// Remote's own upstream, so a link to another host is never fetched.
-fn upstream_referrers_next_query(link: &str, route: &str) -> Option<String> {
-    let (path, query) = next_link_target(link)?.split_once('?')?;
+/// The query of the upstream's next referrers page, from the `target` of its
+/// `next` link ([`next_link_target`]). Only a target whose path ends in the
+/// same referrers `route` (`v2/<image>/referrers/<digest>`) is followed, never
+/// one to another repository; only its query is used, re-encoded, on a request
+/// to this Remote's own upstream, so a link to another host is never fetched.
+fn upstream_referrers_next_query(target: &str, route: &str) -> Option<String> {
+    let (path, query) = target.split_once('?')?;
     if !path.ends_with(&format!("/{route}")) {
         return None;
     }
@@ -16542,13 +16542,19 @@ async fn upstream_referrer_rows(
             invalid()
         })?;
         rows.extend(index.manifests.into_iter().map(ReferrerRow::from));
-        let next = page
-            .link
-            .as_deref()
-            .and_then(|link| upstream_referrers_next_query(link, &route));
-        match next {
+        let Some(target) = page.link.as_deref().and_then(next_link_target) else {
+            return Ok(rows);
+        };
+        match upstream_referrers_next_query(target, &route) {
             Some(next) if query.as_deref() != Some(next.as_str()) => query = Some(next),
-            _ => return Ok(rows),
+            _ => {
+                warn!(
+                    "Not following the next link of the upstream referrers of {}@{}: \
+                     it is not a further page of the same list, which may be incomplete",
+                    image, digest
+                );
+                return Ok(rows);
+            }
         }
     }
     warn!(
@@ -55134,10 +55140,10 @@ mod oci_read_authz_tests {
     }
 
     /// #7213: `GET /v2/<remote>/<image>/referrers/<digest>` answered `200` with
-    /// an empty index, read from the local `oci_manifest_subjects` table a
-    /// Remote never fills. An upstream without a Referrers API (ghcr.io
-    /// answers `404`) keeps signatures under the referrers tag schema, and a
-    /// client only falls back to it on a `404` (distribution-spec 1.1,
+    /// an empty index, read only from the local `oci_manifest_subjects` table,
+    /// where a Remote has just the referrers it proxied. An upstream without a
+    /// Referrers API (ghcr.io answers `404`) keeps signatures under the
+    /// referrers tag schema, and a client only falls back to it on a `404` (distribution-spec 1.1,
     /// "Unavailable Referrers API"), so cosign reported "no signatures found"
     /// for images signed upstream. The Remote now forwards the upstream's
     /// `404`. Control: a hosted repository, which supports the Referrers API,
