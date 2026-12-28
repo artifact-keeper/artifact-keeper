@@ -2035,7 +2035,7 @@ impl ScanWorkspace {
         }
 
         if let Some(pin) = pin {
-            Self::write_component_pin(workspace, &extract_root, pin).await?;
+            Self::write_component_pin(workspace, &extract_root, pin, unread).await?;
         }
 
         Ok(unread)
@@ -2054,13 +2054,18 @@ impl ScanWorkspace {
     /// the caller a zero-finding "clean" scan of nothing, which is the exact
     /// failure this closes. (The caller's assessment gate would also catch it,
     /// but failing here keeps the reason precise.)
+    ///
+    /// `archive_unread`: part of the archive is missing from `extract_root`.
     async fn write_component_pin(
         workspace: &Path,
         extract_root: &Path,
         pin: &ExpectedComponent,
+        archive_unread: bool,
     ) -> Result<()> {
         match pin.ecosystem {
-            ComponentEcosystem::Npm => Self::write_npm_lock_pin(workspace, extract_root, pin).await,
+            ComponentEcosystem::Npm => {
+                Self::write_npm_lock_pin(workspace, extract_root, pin, archive_unread).await
+            }
             // Python: syft catalogs `*.dist-info/METADATA` and
             // `*.egg-info/PKG-INFO`, but NOT the root `PKG-INFO` an sdist
             // ships — which is why an ordinary vulnerable sdist graded clean
@@ -2260,11 +2265,17 @@ impl ScanWorkspace {
         workspace: &Path,
         extract_root: &Path,
         pin: &ExpectedComponent,
+        archive_unread: bool,
     ) -> Result<()> {
         Self::stage_shrinkwraps_for_grading(workspace, extract_root).await?;
         // After staging: a shipped `npm-shrinkwrap.json` is never dropped, and
-        // its staged copy lives outside the archive namespace anyway.
-        Self::drop_npm_bundled_lockfiles(extract_root, pin).await;
+        // its staged copy lives outside the archive namespace anyway. When part
+        // of the archive was not unpacked, an install script can be in that
+        // part, so nothing shows that the lockfiles go unused: they stay graded
+        // (GHSA-66xj-rrf9-ww99).
+        if !archive_unread {
+            Self::drop_npm_bundled_lockfiles(extract_root, pin).await;
+        }
 
         // The pin lives in its own directory, so it never collides with a
         // shipped lockfile and never has to displace one.
@@ -2435,7 +2446,8 @@ impl ScanWorkspace {
     /// * anything, when the package runs code at install time
     ///   ([`npm_package_runs_code_at_install`]): an install script could
     ///   install from a bundled lockfile. The same holds when its manifest
-    ///   cannot be read or does not match the pin.
+    ///   cannot be read or does not match the pin, and the caller does not
+    ///   call this at all when part of the archive was not unpacked.
     /// * bundled `node_modules` (`bundleDependencies`): those packages ARE
     ///   installed, and they are cataloged from their own `package.json`, not
     ///   from a lockfile, so no name on the list removes them.
@@ -20645,6 +20657,45 @@ mod tests {
         }
     }
 
+    /// #7414 with GHSA-66xj-rrf9-ww99: when part of the archive was not
+    /// unpacked, the install code that would keep the lockfiles can be in that
+    /// part, so every lockfile stays graded. The control is the same archive
+    /// with an ordinary entry in place of the refused one.
+    #[tokio::test]
+    async fn test_prepare_pinned_keeps_lockfiles_of_an_archive_not_fully_read_7414() {
+        for (extra, unread) in [
+            ("foo/C:/npm-shrinkwrap.json", true),
+            ("package/README.md", false),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let workspace = prepare_pinned_npm(
+                tmp.path(),
+                br#"{"name":"widget","version":"1.0.0"}"#,
+                &[
+                    ("package/yarn.lock", BUNDLED_YARN_LOCK),
+                    ("package/x/package-lock.json", BUNDLED_PACKAGE_LOCK),
+                    (extra, b"{}"),
+                ],
+                "widget",
+                "1.0.0",
+            )
+            .await;
+            assert_eq!(workspace.archive_unread(), unread, "{extra}");
+            let archive = workspace.join(SCAN_ARCHIVE_SUBDIR);
+            for lockfile in ["package/yarn.lock", "package/x/package-lock.json"] {
+                assert_eq!(
+                    archive.join(lockfile).exists(),
+                    unread,
+                    "{extra}: {lockfile}"
+                );
+            }
+            assert!(
+                workspace_pins_component(&workspace, "widget", "1.0.0").await,
+                "{extra}: the served identity is pinned either way"
+            );
+        }
+    }
+
     /// #7414: `npm-shrinkwrap.json` is honored by npm for a dependency, so it
     /// is never removed and is still staged for grading, while the lockfiles
     /// npm ignores go.
@@ -23452,7 +23503,9 @@ echo "{\"matches\":[$matches]}"
     }
 
     /// A finding too minor to block must not turn "not fully read" back into a
-    /// verdict that serves, now or from the stored row.
+    /// verdict that serves, now or from the stored row. The finding is in a
+    /// bundled lockfile, which stays graded when the archive was not fully read
+    /// (#7414 removes it otherwise, so the controls carry it in a shrinkwrap).
     #[cfg(unix)]
     #[tokio::test]
     async fn scan_gap_2_minor_finding_does_not_clear_an_unread_archive() {
@@ -23463,8 +23516,13 @@ echo "{\"matches\":[$matches]}"
             let lock = format!(
                 r#"{{"lockfileVersion":3,"packages":{{"node_modules/minor-{severity}":{{"version":"0.9.0"}}}}}}"#
             );
+            let carrier = if unread {
+                "package/x/package-lock.json"
+            } else {
+                "package/npm-shrinkwrap.json"
+            };
             let mut entries: Vec<(&str, &[u8], tar::EntryType)> =
-                vec![("package/x/package-lock.json", lock.as_bytes(), Regular)];
+                vec![(carrier, lock.as_bytes(), Regular)];
             if unread {
                 entries.push(("foo/C:/npm-shrinkwrap.json", SCAN_GAP_SHRINKWRAP, Regular));
             }
