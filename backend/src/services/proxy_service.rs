@@ -3951,11 +3951,20 @@ impl CacheStore {
     async fn load_metadata(&self, metadata_key: &str) -> Result<Option<CacheMetadata>> {
         match self.storage.get(metadata_key).await {
             Ok(data) => {
-                let mut metadata: CacheMetadata = serde_json::from_slice(&data)?;
-                if let Some(db) = &self.db {
-                    apply_recorded_revalidation(db, metadata_key, &mut metadata).await;
-                }
-                Ok(Some(metadata))
+                let metadata: CacheMetadata = serde_json::from_slice(&data)?;
+                let Some(db) = &self.db else {
+                    return Ok(Some(metadata));
+                };
+                // Boxed with the sidecar it updates: held across this await,
+                // the sidecar would grow every future that reads the cache
+                Ok(Some(
+                    Box::pin(async move {
+                        let mut metadata = metadata;
+                        apply_recorded_revalidation(db, metadata_key, &mut metadata).await;
+                        metadata
+                    })
+                    .await,
+                ))
             }
             Err(AppError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
@@ -4588,23 +4597,25 @@ impl CachePersister {
         };
 
         // #7443: upstream sent the bytes already cached, nothing to rewrite.
-        if refill_matches_cache(
+        // Boxed: held inline, these futures overflowed a debug test thread's
+        // stack on the deepest Virtual fetch paths
+        if Box::pin(refill_matches_cache(
             &self.db,
             &self.storage,
             cache_key,
             metadata_key,
             &metadata,
             ttl_secs,
-        )
+        ))
         .await
         {
-            attribute_fill_downloads(
+            Box::pin(attribute_fill_downloads(
                 &self.db,
                 repository_id,
                 artifact_path,
                 &metadata.checksum_sha256,
                 fill_started,
-            )
+            ))
             .await;
             return Ok(());
         }
@@ -9304,8 +9315,13 @@ impl ProxyService {
                             return Ok(body);
                         }
                     }
-                    self.write_negative_cache(repo.id, cache_key, metadata_key, cache_path)
-                        .await;
+                    Box::pin(self.write_negative_cache(
+                        repo.id,
+                        cache_key,
+                        metadata_key,
+                        cache_path,
+                    ))
+                    .await;
                     return Err(upstream_err);
                 }
                 self.stale_if_error(repo, full_url, cache_key, metadata_key, upstream_err)
@@ -10643,8 +10659,7 @@ impl ProxyService {
                     return Ok(handle);
                 }
             }
-            self.write_negative_cache(repo.id, cache_key, metadata_key, path)
-                .await;
+            Box::pin(self.write_negative_cache(repo.id, cache_key, metadata_key, path)).await;
             return Err(upstream_err);
         }
 
@@ -11697,7 +11712,15 @@ impl ProxyService {
     ) -> Result<()> {
         let metadata_key = Self::cache_metadata_key(&self.cache_scope, repo_key, path)?;
         if let Some(mut metadata) = self.load_cache_metadata(&metadata_key).await? {
-            if record_revalidation(&self.db, &metadata_key, &metadata, ttl_secs, false).await {
+            if Box::pin(record_revalidation(
+                &self.db,
+                &metadata_key,
+                &metadata,
+                ttl_secs,
+                false,
+            ))
+            .await
+            {
                 return Ok(());
             }
             let now = Utc::now();
@@ -13209,7 +13232,15 @@ impl ProxyService {
         metadata: &CacheMetadata,
         ttl_secs: i64,
     ) {
-        if record_revalidation(&self.db, metadata_key, metadata, ttl_secs, false).await {
+        if Box::pin(record_revalidation(
+            &self.db,
+            metadata_key,
+            metadata,
+            ttl_secs,
+            false,
+        ))
+        .await
+        {
             return;
         }
         let mut extended = metadata.clone();
@@ -13305,8 +13336,18 @@ impl ProxyService {
             let _ = self.storage.delete(cache_key).await;
         }
 
-        let existing = self.load_cache_metadata(metadata_key).await.ok().flatten();
-        if record_negative_renewal(&self.db, metadata_key, repository_id, existing.as_ref()).await {
+        let existing = Box::pin(self.load_cache_metadata(metadata_key))
+            .await
+            .ok()
+            .flatten();
+        if Box::pin(record_negative_renewal(
+            &self.db,
+            metadata_key,
+            repository_id,
+            existing.as_ref(),
+        ))
+        .await
+        {
             return;
         }
 
@@ -13635,22 +13676,21 @@ impl ProxyService {
         artifact_path: &str,
         quarantine_until: Option<DateTime<Utc>>,
     ) -> Result<()> {
-        self.cache_persister
-            .write_buffered(
-                cache_key,
-                metadata_key,
-                content,
-                content_type,
-                etag,
-                last_modified,
-                content_encoding,
-                commit_sha,
-                ttl_secs,
-                repository_id,
-                artifact_path,
-                quarantine_until,
-            )
-            .await
+        Box::pin(self.cache_persister.write_buffered(
+            cache_key,
+            metadata_key,
+            content,
+            content_type,
+            etag,
+            last_modified,
+            content_encoding,
+            commit_sha,
+            ttl_secs,
+            repository_id,
+            artifact_path,
+            quarantine_until,
+        ))
+        .await
     }
 
     /// Cache `body` at `path` for repository `repository_id` holding
