@@ -1679,6 +1679,7 @@ pub async fn list_cve_findings(
         ProxyBlastRadius,
         AffectedRepo,
         BlastDownloader,
+        AffectedArtifact,
         AccessibleUsersResponse,
         RepoExposure,
         AccessibleUser,
@@ -2362,6 +2363,30 @@ mod tests {
         assert_eq!(resp.affected_repos.len(), 1);
         assert_eq!(resp.affected_repos[0].repository_id, repo_id);
         assert_eq!(resp.affected_repos[0].access_scope, "restricted_roles");
+        // Both downloaded versions are named, with their own attribution.
+        assert_eq!(resp.total_affected_artifacts, 2);
+        assert_eq!(resp.affected_artifacts.len(), 2);
+        assert_eq!(resp.artifact_page, 1);
+        assert_eq!(resp.artifact_per_page, 20);
+        let art_v1 = resp
+            .affected_artifacts
+            .iter()
+            .find(|a| a.artifact_id == v1)
+            .expect("v1 in affected_artifacts");
+        assert_eq!(art_v1.version.as_deref(), Some("1.0.0"));
+        assert_eq!(art_v1.download_count, 3);
+        assert_eq!(art_v1.downloader_user_count, 1);
+        assert!(art_v1.anonymous_download_present);
+        assert_eq!(art_v1.downloader_usernames, vec![name1.clone()]);
+        assert_eq!(art_v1.repository_key, resp.affected_repos[0].repository_key);
+        let art_v2 = resp
+            .affected_artifacts
+            .iter()
+            .find(|a| a.artifact_id == v2)
+            .expect("v2 in affected_artifacts");
+        assert_eq!(art_v2.download_count, 1);
+        assert_eq!(art_v2.downloader_user_count, 1);
+        assert!(!art_v2.anonymous_download_present);
 
         // per_page=1 -> one row per page, total unchanged.
         let paged = blast_radius_core(
@@ -2397,6 +2422,8 @@ mod tests {
         assert_eq!(windowed.summary.total_download_count, 0);
         assert!(!windowed.summary.anonymous_download_present);
         assert_eq!(windowed.affected_repos.len(), 1);
+        assert!(windowed.affected_artifacts.is_empty());
+        assert_eq!(windowed.total_affected_artifacts, 0);
 
         // Artifact scope: only v1's downloads (user1 x2 + anonymous).
         let scoped = blast_radius_core(
@@ -2410,6 +2437,9 @@ mod tests {
         assert_eq!(scoped.summary.affected_artifact_count, 1);
         assert_eq!(scoped.summary.total_download_count, 3);
         assert_eq!(scoped.total_downloaders, 2);
+        assert_eq!(scoped.total_affected_artifacts, 1);
+        assert_eq!(scoped.affected_artifacts.len(), 1);
+        assert_eq!(scoped.affected_artifacts[0].artifact_id, v1);
 
         // Malformed time bound -> validation error.
         let err = blast_radius_core(
@@ -2426,6 +2456,216 @@ mod tests {
 
         tdh::cleanup(&pool, repo_id, user1).await;
         tdh::cleanup_user(&pool, user2).await;
+    }
+
+    /// #5494: the blast-radius report must name the affected artifacts that
+    /// were downloaded, filterable by repository / downloading user and
+    /// sortable, rather than only showing repositories and downloaders.
+    /// Driven through the HTTP route so the JSON contract itself is asserted.
+    #[tokio::test]
+    async fn test_blast_radius_report_includes_affected_artifacts_5494_db() {
+        use axum::http::StatusCode;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-5494-{}", &Uuid::new_v4().to_string()[..8]);
+        let (user1, name1) = tdh::create_user(&pool).await;
+        let (user2, name2) = tdh::create_user(&pool).await;
+        let (repo_a, key_a, dir_a) = tdh::create_repo(&pool, "local", "generic").await;
+        let (repo_b, key_b, dir_b) = tdh::create_repo(&pool, "local", "generic").await;
+
+        let a_v1 = seed_artifact_version(&pool, repo_a, "1.0.0").await;
+        let a_v2 = seed_artifact_version(&pool, repo_a, "2.0.0").await;
+        let b_v1 = seed_artifact_version(&pool, repo_b, "1.0.0").await;
+        let undownloaded = seed_artifact_version(&pool, repo_b, "9.9.9").await;
+        for (repo, art) in [
+            (repo_a, a_v1),
+            (repo_a, a_v2),
+            (repo_b, b_v1),
+            (repo_b, undownloaded),
+        ] {
+            seed_cve_finding(&pool, repo, art, &cve).await;
+        }
+        // a_v1: user1 x2 + anonymous; a_v2: user2; b_v1: user1; 9.9.9: none.
+        seed_download(&pool, a_v1, Some(user1), "203.0.113.40").await;
+        seed_download(&pool, a_v1, Some(user1), "203.0.113.41").await;
+        seed_download(&pool, a_v1, None, "203.0.113.42").await;
+        seed_download(&pool, a_v2, Some(user2), "203.0.113.43").await;
+        seed_download(&pool, b_v1, Some(user1), "203.0.113.44").await;
+
+        let mut admin = tdh::make_auth(user1, &name1);
+        admin.is_admin = true;
+        let app =
+            tdh::router_with_auth_ext(router(), tdh::build_state(pool.clone(), "/tmp"), admin);
+        let fetch = |qs: String| {
+            let app = app.clone();
+            let cve = cve.clone();
+            async move {
+                let (status, body) =
+                    tdh::send(app, tdh::get(format!("/cve/{cve}/blast-radius{qs}"))).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "body: {}",
+                    String::from_utf8_lossy(&body)
+                );
+                serde_json::from_slice::<serde_json::Value>(&body).expect("json body")
+            }
+        };
+
+        let report = fetch(String::new()).await;
+        assert_eq!(report["summary"]["affected_artifact_count"], 3);
+        assert_eq!(report["total_affected_artifacts"], 3);
+        assert_eq!(report["artifact_page"], 1);
+        assert_eq!(report["artifact_per_page"], 20);
+        let items = report["affected_artifacts"]
+            .as_array()
+            .expect("affected_artifacts array");
+        assert_eq!(items.len(), 3, "only downloaded affected artifacts appear");
+        assert!(
+            !items.iter().any(|i| i["version"] == "9.9.9"),
+            "an affected but undownloaded artifact is not in the downloaded list"
+        );
+        // Default `repository` order is (repository_key, name, version, path).
+        let keys: Vec<(&str, &str)> = items
+            .iter()
+            .map(|i| {
+                (
+                    i["repository_key"].as_str().unwrap(),
+                    i["version"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted);
+        let find = |items: &[serde_json::Value], key: &str, version: &str| {
+            items
+                .iter()
+                .find(|i| i["repository_key"] == key && i["version"] == version)
+                .expect("affected artifact row")
+                .clone()
+        };
+        let row_a1 = find(items, &key_a, "1.0.0");
+        assert_eq!(row_a1["artifact_id"], a_v1.to_string());
+        assert_eq!(row_a1["repository_id"], repo_a.to_string());
+        assert_eq!(row_a1["name"], "blast-radius");
+        assert!(row_a1["path"].as_str().unwrap().contains("1.0.0"));
+        assert_eq!(row_a1["download_count"], 3);
+        assert_eq!(row_a1["downloader_user_count"], 1);
+        assert_eq!(row_a1["anonymous_download_present"], true);
+        assert_eq!(row_a1["downloader_usernames"], serde_json::json!([name1]));
+        assert!(row_a1["first_download"].is_string());
+        assert!(row_a1["last_download"].is_string());
+        assert_eq!(find(items, &key_a, "2.0.0")["download_count"], 1);
+        assert_eq!(
+            find(items, &key_a, "2.0.0")["downloader_usernames"],
+            serde_json::json!([name2])
+        );
+        assert_eq!(find(items, &key_b, "1.0.0")["download_count"], 1);
+
+        // Filter by repository.
+        let by_repo = fetch(format!("?repository_id={repo_a}")).await;
+        assert_eq!(by_repo["total_affected_artifacts"], 2);
+        assert_eq!(by_repo["affected_artifacts"].as_array().unwrap().len(), 2);
+        assert!(by_repo["affected_artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["repository_key"] == key_a));
+        // The target-wide summary, repos and downloaders are unchanged.
+        assert_eq!(by_repo["summary"]["affected_artifact_count"], 3);
+        assert_eq!(by_repo["affected_repos"].as_array().unwrap().len(), 2);
+
+        // Filter by downloading user: only their downloads are attributed.
+        let by_user = fetch(format!("?user_id={user1}")).await;
+        assert_eq!(by_user["total_affected_artifacts"], 2);
+        let user_items = by_user["affected_artifacts"].as_array().unwrap();
+        assert_eq!(find(user_items, &key_a, "1.0.0")["download_count"], 2);
+        assert_eq!(
+            find(user_items, &key_a, "1.0.0")["downloader_user_count"],
+            1
+        );
+        assert_eq!(
+            find(user_items, &key_a, "1.0.0")["anonymous_download_present"],
+            false
+        );
+        assert_eq!(
+            find(user_items, &key_a, "1.0.0")["downloader_usernames"],
+            serde_json::json!([name1])
+        );
+        assert_eq!(find(user_items, &key_b, "1.0.0")["download_count"], 1);
+        assert_eq!(by_user["summary"]["total_download_count"], 5);
+
+        // Both filters combine.
+        let both = fetch(format!("?repository_id={repo_a}&user_id={user1}")).await;
+        assert_eq!(both["total_affected_artifacts"], 1);
+        assert_eq!(both["affected_artifacts"][0]["version"], "1.0.0");
+        assert_eq!(both["affected_artifacts"][0]["download_count"], 2);
+
+        // Sort and paginate the affected-artifacts list independently of
+        // `downloaders` (`page` / `per_page`).
+        let sorted_downloads = fetch("?sort_by=downloads&sort_order=desc".into()).await;
+        let counts: Vec<i64> = sorted_downloads["affected_artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["download_count"].as_i64().unwrap())
+            .collect();
+        assert_eq!(counts, vec![3, 1, 1]);
+        let paged = fetch(
+            "?sort_by=downloads&sort_order=desc&artifact_page=2&artifact_per_page=1&per_page=5"
+                .into(),
+        )
+        .await;
+        assert_eq!(paged["total_affected_artifacts"], 3);
+        assert_eq!(paged["artifact_page"], 2);
+        assert_eq!(paged["artifact_per_page"], 1);
+        assert_eq!(paged["downloaders"].as_array().unwrap().len(), 3);
+        assert_eq!(paged["affected_artifacts"].as_array().unwrap().len(), 1);
+        assert_eq!(paged["affected_artifacts"][0]["download_count"], 1);
+
+        // The download window applies to the list, while exposure stays.
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let windowed = fetch(format!("?from={}", urlencoding::encode(&future))).await;
+        assert_eq!(windowed["total_affected_artifacts"], 0);
+        assert!(windowed["affected_artifacts"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(windowed["affected_repos"].as_array().unwrap().len(), 2);
+
+        // Invalid sort values are rejected rather than silently ignored.
+        let (status, _) = tdh::send(
+            app.clone(),
+            tdh::get(format!("/cve/{cve}/blast-radius?sort_by=nope")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = tdh::send(
+            app.clone(),
+            tdh::get(format!("/cve/{cve}/blast-radius?sort_order=up")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // The artifact-target endpoint reports the same shape for one artifact.
+        let (status, body) =
+            tdh::send(app, tdh::get(format!("/artifact/{a_v1}/blast-radius"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let single: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(single["total_affected_artifacts"], 1);
+        assert_eq!(
+            single["affected_artifacts"][0]["artifact_id"],
+            a_v1.to_string()
+        );
+        assert_eq!(single["affected_artifacts"][0]["download_count"], 3);
+
+        tdh::cleanup(&pool, repo_a, user1).await;
+        tdh::cleanup(&pool, repo_b, user2).await;
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     /// #6794: downloads written by one INSERT share `downloaded_at`, so the
