@@ -404,7 +404,7 @@ impl PromotionRuleService {
         // first, and `os_release_unknown` is a violation whatever the counts say.
         if let Some(ref max_severity) = rule.max_cve_severity {
             let state = self.get_scan_state(artifact_id).await?;
-            if state == ScanState::Inconclusive {
+            if matches!(state, ScanState::Inconclusive | ScanState::ArchiveUnread) {
                 violations.extend(check_scan_state_for_cve_rule(state));
             } else if let Some(scan) = self
                 .get_latest_scan(artifact_id, rule.target_repo_id, promoter_may_acknowledge)
@@ -605,12 +605,16 @@ impl PromotionRuleService {
     async fn get_scan_state(&self, artifact_id: Uuid) -> Result<ScanState> {
         let rows: Vec<ScanStateRow> = sqlx::query_as(SCAN_STATE_SQL)
             .bind(artifact_id)
+            .bind(Option::<&str>::None)
             .fetch_all(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-        let latest_completed =
-            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
-                .await?;
+        let latest_completed = crate::services::scan_state::latest_completed_per_scan_type(
+            &self.db,
+            artifact_id,
+            None,
+        )
+        .await?;
 
         Ok(crate::services::scan_state::classify_gated_scan_state(
             &rows,
@@ -699,15 +703,20 @@ impl PromotionRuleService {
         }
         // #2535: require the signing key to still be active so a signature from
         // a revoked or rotated-away key does not satisfy the gate.
+        // GHSA-g5cx-gp8x-3whr: and require the marker to name the bytes the
+        // row holds now. Bytes written over a signed artifact under the same
+        // row were never signed.
         let signed: bool = sqlx::query_scalar::<_, bool>(
             r#"
             SELECT EXISTS(
                 SELECT 1 FROM signing_key_audit ska
                 JOIN signing_keys sk ON sk.id = ska.signing_key_id
+                JOIN artifacts a ON a.id = $1
                 WHERE sk.repository_id = $2
                   AND sk.is_active = true
                   AND ska.action = 'used_for_signing'
                   AND ska.details->>'artifact_id' = $1::TEXT
+                  AND ska.details->>'checksum_sha256' = LOWER(TRIM(a.checksum_sha256))
             )
             "#,
         )
@@ -1180,10 +1189,11 @@ mod tests {
                 "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
                      findings_count, critical_count, high_count, medium_count, low_count, \
                      info_count, scan_completeness, scan_completeness_reason, completed_at, \
-                     created_at) \
+                     created_at, checksum_sha256) \
                  VALUES ($1, $2, $3, 'grype', $6, 0, 0, 0, 0, 0, 0, 'partial', $4, \
                          NOW() - make_interval(secs => $5::double precision), \
-                         NOW() - make_interval(secs => $5::double precision))",
+                         NOW() - make_interval(secs => $5::double precision), \
+                         (SELECT checksum_sha256 FROM artifacts WHERE id = $2))",
             )
             .bind(Uuid::new_v4())
             .bind(artifact)

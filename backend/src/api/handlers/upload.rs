@@ -197,11 +197,11 @@ async fn create_session(
     .fetch_optional(&state.db)
     .await
     .map_err(|e| map_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    // The same answer `require_repo_write_access` below gives for a repository
+    // the caller may not see, so the two cannot be told apart.
     .ok_or_else(|| {
-        map_err(
-            StatusCode::NOT_FOUND,
-            format!("Repository '{}' not found", req.repository_key),
-        )
+        crate::error::AppError::NotFound(super::repositories::REPOSITORY_NOT_FOUND.to_string())
+            .into_response()
     })?;
     let repo_id = repo.0;
     let repo_promotion_only = repo.1;
@@ -400,6 +400,7 @@ async fn upload_chunk(
     // write and must require `write:artifacts`, matching the direct-write path.
     auth.require_scope("write:artifacts")
         .map_err(IntoResponse::into_response)?;
+    require_session_in_token_scope(&state.db, &auth, session_id).await?;
 
     let user_id = auth.user_id;
 
@@ -434,6 +435,7 @@ async fn upload_chunk(
     )
     .await
     .map_err(IntoResponse::into_response)?;
+    require_session_accepts_direct_upload(&state.db, session.repository_id, auth.is_admin).await?;
 
     let chunk_index = (start / session.chunk_size as i64) as i32;
 
@@ -522,6 +524,7 @@ async fn get_session_status(
     Path(session_id): Path<Uuid>,
 ) -> Result<Response, Response> {
     let user_id = auth.user_id;
+    require_session_in_token_scope(&state.db, &auth, session_id).await?;
 
     // C3: Verify user owns this session
     let session = UploadService::get_session(&state.db, session_id, Some(user_id))
@@ -535,6 +538,42 @@ async fn get_session_status(
 
     let status = session.status.clone();
     Ok(Json(session_status_response(&state.db, &session, &status).await).into_response())
+}
+
+/// Refuse a session whose repository is outside the presenting credential's
+/// repository restriction (GHSA-vp6w-f6jv-g8pc).
+///
+/// A session belongs to a user, and the user's restricted token must not reach
+/// one opened in a repository the token was not minted for: not its status
+/// document (repository key, path, artifact id), not a chunk, not a cancel, and
+/// not the completion lease. The answer is the unknown-session 404, whatever
+/// state the session is in, so the token does not learn that it exists.
+///
+/// Runs before any other read or write of the session. A credential without a
+/// repository restriction costs no query.
+async fn require_session_in_token_scope(
+    db: &sqlx::PgPool,
+    auth: &AuthExtension,
+    session_id: Uuid,
+) -> Result<(), Response> {
+    if matches!(
+        auth.allowed_repo_ids,
+        crate::models::access_scope::AccessScope::Admin
+    ) {
+        return Ok(());
+    }
+    let repository_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT repository_id FROM upload_sessions WHERE id = $1 AND user_id = $2",
+    )
+    .bind(session_id)
+    .bind(auth.user_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| map_upload_err(UploadError::from(e)))?;
+    match repository_id {
+        Some(repository_id) if auth.can_access_repo(repository_id) => Ok(()),
+        _ => Err(map_upload_err(UploadError::NotFound)),
+    }
 }
 
 /// The status document of `session`, reporting `status`. A completed
@@ -623,6 +662,9 @@ async fn complete(
     // the direct-write path.
     auth.require_scope("write:artifacts")
         .map_err(IntoResponse::into_response)?;
+    // Before the lease and before the `respond-async` status document: the
+    // repository gate in `complete_session_commit` runs after both.
+    require_session_in_token_scope(&state.db, &auth, session_id).await?;
 
     // C3: Verify user owns this session.
     //
@@ -750,6 +792,15 @@ async fn complete_session_commit(
     {
         UploadService::release_commit_lease(&state.db, &session).await;
         return Err(e.into_response());
+    }
+    // The promotion-only gate `create_session` applies, re-read here: the
+    // flag may have been set after the session was opened. The lease is
+    // released, as for a revoked grant above.
+    if let Err(rejection) =
+        require_session_accepts_direct_upload(&state.db, session.repository_id, auth.is_admin).await
+    {
+        UploadService::release_commit_lease(&state.db, &session).await;
+        return Err(rejection);
     }
 
     // #4989: the `If-Match` / `If-None-Match` preconditions of the completing
@@ -1389,6 +1440,17 @@ async fn complete_session_commit(
         &repo.format,
         repo.versioning_enabled,
     );
+    // GHSA-2f3m-rx6c-qp6f: check 2 of the gate, applied again here as
+    // `finalize_upload` does: a released row trashed since the gate comes back
+    // with its own bytes only.
+    let guard_released_tombstone = !versioning_active
+        && !crate::services::cache_classifier::is_explicitly_mutable_index(
+            &repo.format,
+            &session.artifact_path,
+        );
+    let released_path =
+        crate::services::cache_classifier::classify_stored(&repo.format, &session.artifact_path)
+            .is_immutable();
     let mut attempt = 0;
     let (inserted_artifact_id, replaced) = loop {
         attempt += 1;
@@ -1418,12 +1480,14 @@ async fn complete_session_commit(
             }
             None => LockedPreconditionGate::default(),
         };
-        let inserted = sqlx::query_scalar::<_, Uuid>(
+        let inserted = sqlx::query_scalar::<_, Uuid>(concat!(
             r#"
             INSERT INTO artifacts (repository_id, path, name, version, size_bytes,
                                    checksum_sha256, content_type, storage_key, uploaded_by)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            ON CONFLICT (repository_id, path) DO UPDATE SET
+            ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+            crate::services::quarantine_service::upsert_hold_reset_sql!(),
+            r#"
                 name = $3, version = $4, size_bytes = $5, checksum_sha256 = $6,
                 content_type = $7, storage_key = $8, uploaded_by = $9,
                 updated_at = NOW(), is_deleted = false,
@@ -1438,9 +1502,13 @@ async fn complete_session_commit(
                 OR $12
                 OR $13)
               AND (NOT $14 OR artifacts.is_deleted)
+              AND (NOT artifacts.is_deleted
+                OR NOT $15
+                OR (artifacts.version IS NULL AND NOT $16)
+                OR LOWER(artifacts.checksum_sha256) = LOWER(EXCLUDED.checksum_sha256))
             RETURNING id
             "#,
-        )
+        ))
         .bind(session.repository_id)
         .bind(&session.artifact_path)
         .bind(artifact_name)
@@ -1455,12 +1523,38 @@ async fn complete_session_commit(
         .bind(mutable_replication)
         .bind(gate.replaces_current)
         .bind(gate.expect_absent)
+        .bind(guard_released_tombstone)
+        .bind(released_path)
         .fetch_optional(&mut *tx)
         .await;
         match inserted {
             Ok(None) if gate.expect_absent && attempt == 1 => continue,
             other => break (other, gate.replaced_key),
         }
+    };
+    // Storage GC may have removed the trashed row and recorded the release
+    // since the gate; the upsert waited for it, so the entry is visible now.
+    let mut refusal = "Artifact version already exists and is immutable".to_string();
+    let inserted_artifact_id = match inserted_artifact_id {
+        // A replay of the live row's own bytes changes no release.
+        Ok(Some(id)) if guard_released_tombstone && !identical_replay => {
+            match crate::services::release_ledger::refuse_other_bytes_after_write(
+                &mut tx,
+                session.repository_id,
+                &session.artifact_path,
+                &session.checksum_sha256,
+            )
+            .await
+            {
+                Ok(()) => Ok(Some(id)),
+                Err(crate::error::AppError::Conflict(message)) => {
+                    refusal = message;
+                    Ok(None)
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        other => other.map_err(|e| e.to_string()),
     };
     let artifact_id: Uuid = match inserted_artifact_id {
         Ok(Some(id)) => id,
@@ -1478,10 +1572,7 @@ async fn complete_session_commit(
                     .await;
             }
             UploadService::release_commit_lease(&state.db, &session).await;
-            return Err(crate::error::AppError::Conflict(
-                "Artifact version already exists and is immutable".to_string(),
-            )
-            .into_response());
+            return Err(crate::error::AppError::Conflict(refusal).into_response());
         }
         Err(e) => {
             drop(tx);
@@ -1510,6 +1601,22 @@ async fn complete_session_commit(
             drop(tx);
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
+    }
+    // The upload-time quarantine hold every native upload route applies, so
+    // an artifact pushed through the chunked flow is held exactly as one
+    // pushed through its format's own route. In the row's own transaction
+    // (GHSA-7jgx-44vm-93pr), after the upsert above cleared the hold state of
+    // any earlier bytes at the path. Chunked uploads only reach hosted
+    // repositories.
+    if let Err(e) = crate::services::quarantine_service::apply_upload_hold_hosted(
+        &mut tx,
+        session.repository_id,
+        artifact_id,
+    )
+    .await
+    {
+        drop(tx);
+        return Err(release_after_precommit_failure(&state.db, &session, e).await);
     }
     // #6527: a trusted peer's replication carries when the source row entered
     // its index; keep it, in the row's own transaction, so this peer serves
@@ -1668,17 +1775,6 @@ async fn complete_session_commit(
         .await;
         return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
     }
-
-    // The upload-time quarantine hold every native upload route applies
-    // (`finalize_upload`, Maven, npm), so an artifact pushed through the
-    // chunked flow is held exactly as one pushed through its format's own
-    // route. Chunked uploads only reach hosted repositories.
-    crate::services::quarantine_service::apply_upload_hold_hosted(
-        &state.db,
-        session.repository_id,
-        artifact_id,
-    )
-    .await;
 
     // #4424: the pacman file list is an auxiliary table, written after the
     // artifact transaction that stored the document without it. A failure is
@@ -2050,6 +2146,7 @@ async fn cancel(
         .map_err(IntoResponse::into_response)?;
 
     let user_id = auth.user_id;
+    require_session_in_token_scope(&state.db, &auth, session_id).await?;
 
     // C3: Verify user owns this session
     let cancelled = UploadService::cancel_session(&state.db, session_id, user_id)
@@ -2225,6 +2322,26 @@ fn reject_session_if_promotion_only(promotion_only: bool, is_admin: bool) -> Opt
         ))
     } else {
         None
+    }
+}
+
+/// [`reject_session_if_promotion_only`] for a session that is already open,
+/// against the repository's current flag.
+async fn require_session_accepts_direct_upload(
+    db: &sqlx::PgPool,
+    repository_id: Uuid,
+    is_admin: bool,
+) -> Result<(), Response> {
+    let promotion_only: bool =
+        sqlx::query_scalar("SELECT promotion_only FROM repositories WHERE id = $1")
+            .bind(repository_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| map_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .ok_or_else(|| map_err(StatusCode::NOT_FOUND, "Repository not found"))?;
+    match reject_session_if_promotion_only(promotion_only, is_admin) {
+        Some(rejection) => Err(rejection),
+        None => Ok(()),
     }
 }
 
@@ -4530,9 +4647,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_session_returns_404_for_unknown_repo() {
-        // Drives the `ok_or_else(|| map_err(NOT_FOUND, ...))` branch at
-        // lines 139-144. Before #1168 this branch was never reached because
-        // the SQL itself errored on the phantom column.
+        // Drives the `ok_or_else` branch of the repository lookup. Before
+        // #1168 this branch was never reached because the SQL itself errored
+        // on the phantom column.
         let Some(f) = tdh::Fixture::setup("local", "generic").await else {
             return;
         };
@@ -4548,13 +4665,39 @@ mod tests {
         let (status, body) = tdh::send(app, req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let err_msg = json["error"].as_str().unwrap_or_default();
-        assert!(
-            err_msg.contains("this-repo-does-not-exist-1168"),
-            "error must echo the missing key, got: {}",
-            err_msg
-        );
         f.teardown().await;
+        assert_eq!(json["code"], "NOT_FOUND");
+        assert_eq!(json["message"], "Repository not found");
+    }
+
+    /// Opening a session on a private repository the caller may not see
+    /// answers exactly what an unknown key does.
+    #[tokio::test]
+    async fn create_session_answers_a_hidden_and_an_unknown_key_alike() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        // `create_repo` makes a private repository; this user has no role on it.
+        let (outsider, outsider_name) = tdh::create_user(&f.pool).await;
+        let unknown = format!("unknown-{}", Uuid::new_v4().simple());
+        let mut answers = Vec::new();
+        for key in [f.repo_key.as_str(), unknown.as_str()] {
+            let app =
+                upload_router_with_auth(f.state.clone(), tdh::make_auth(outsider, &outsider_name));
+            let req = create_session_req(&serde_json::json!({
+                "repository_key": key,
+                "artifact_path": "a/b.bin",
+                "total_size": 3_i64,
+                "checksum_sha256": "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+            }));
+            let (status, body) = tdh::send(app, req).await;
+            answers.push((status, String::from_utf8_lossy(&body).into_owned()));
+        }
+        tdh::cleanup_user(&f.pool, outsider).await;
+        f.teardown().await;
+
+        assert_eq!(answers[0].0, StatusCode::NOT_FOUND, "{answers:?}");
+        assert_eq!(answers[0], answers[1], "hidden and unknown must match");
     }
 
     /// Insert a fine-grained permission rule granting `principal_id` the given
@@ -5651,6 +5794,65 @@ mod tests {
         cleanup_staged_session(&f, first_session, &first_temp).await;
         cleanup_staged_session(&f, second_session, &second_temp).await;
         f.teardown().await;
+    }
+
+    /// GHSA-7jgx-44vm-93pr: a chunked upload that revives a deleted path with
+    /// new bytes starts a fresh upload hold. The deleted row's hold had
+    /// lapsed, and the revived row used to keep it, so the new bytes were
+    /// served at once.
+    #[tokio::test]
+    async fn complete_over_a_deleted_path_starts_a_fresh_hold() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        tdh::enable_proxy_quarantine(&f.pool, f.repo_id, 60).await;
+        let path = "held/reuploaded.bin";
+
+        let (first_session, first_temp) =
+            stage_completable_session_at(&f, b"chunked hold first bytes", path).await;
+        let app = upload_router_with_auth(f.state.clone(), tdh::make_auth(f.user_id, &f.username));
+        let (first, _) = tdh::send(app, complete_req(first_session)).await;
+        let (id, first_status, _) = tdh::live_hold_at(&f.pool, f.repo_id, path)
+            .await
+            .expect("first completion stored");
+        // The first bytes' hold has lapsed; then the artifact is deleted.
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_until = NOW() - INTERVAL '1 minute', \
+             is_deleted = true WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .expect("lapse and delete");
+
+        let (second_session, second_temp) =
+            stage_completable_session_at(&f, b"chunked hold OTHER bytes", path).await;
+        let app = upload_router_with_auth(f.state.clone(), tdh::make_auth(f.user_id, &f.username));
+        let (second, body) = tdh::send(app, complete_req(second_session)).await;
+        let revived = tdh::live_hold_at(&f.pool, f.repo_id, path).await;
+        cleanup_staged_session(&f, first_session, &first_temp).await;
+        cleanup_staged_session(&f, second_session, &second_temp).await;
+        f.teardown().await;
+
+        assert_eq!(first, StatusCode::OK);
+        assert_eq!(
+            first_status.as_deref(),
+            Some("quarantined"),
+            "control: held"
+        );
+        assert_eq!(
+            second,
+            StatusCode::OK,
+            "revive: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let (revived_id, status, until) = revived.expect("the revived row");
+        assert_eq!(revived_id, id, "the tombstone row is revived");
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(
+            tdh::is_fresh_hour_hold(until),
+            "new bytes must start a fresh hold, got {until:?}"
+        );
     }
 
     /// #3924's literal reproduction: the *same* content re-completed onto the
@@ -8171,5 +8373,82 @@ mod tests {
         );
         assert_eq!(artifacts, 0, "the refused commit stored nothing");
         assert_eq!(error.as_deref(), Some(MCP_SESSION_ERROR));
+    }
+
+    /// A repository made promotion-only while a session is open takes neither
+    /// another chunk nor the completion. The session stays completable, so
+    /// clearing the flag lets the same upload finish.
+    #[tokio::test]
+    async fn open_session_follows_the_promotion_only_flag() {
+        use sha2::{Digest, Sha256};
+
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let payload = b"promotion-only while open".to_vec();
+        let auth = tdh::make_auth(f.user_id, &f.username);
+        let app = || upload_router_with_auth(f.state.clone(), auth.clone());
+        let create = serde_json::json!({
+            "repository_key": f.repo_key,
+            "artifact_path": "app/1.0/app.bin",
+            "total_size": payload.len() as i64,
+            "checksum_sha256": hex::encode(Sha256::digest(&payload)),
+            "chunk_size": 1024 * 1024_i64,
+        });
+        let (created, body) = tdh::send(
+            app(),
+            tdh::post(
+                "/".to_string(),
+                "application/json",
+                Bytes::from(serde_json::to_vec(&create).unwrap()),
+            ),
+        )
+        .await;
+        assert_eq!(
+            created,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let session: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let session: Uuid = session["session_id"].as_str().unwrap().parse().unwrap();
+        let chunk = || {
+            axum::http::Request::builder()
+                .method("PATCH")
+                .uri(format!("/{session}"))
+                .header(
+                    "content-range",
+                    format!("bytes 0-{}/{}", payload.len() - 1, payload.len()),
+                )
+                .body(axum::body::Body::from(payload.clone()))
+                .unwrap()
+        };
+
+        f.set_promotion_only(true).await;
+        let (chunk_refused, _) = tdh::send(app(), chunk()).await;
+        f.set_promotion_only(false).await;
+        let (chunk_taken, _) = tdh::send(app(), chunk()).await;
+        f.set_promotion_only(true).await;
+        let (complete_refused, _) = tdh::send(app(), complete_req(session)).await;
+        let (artifacts_refused, _) = repo_row_counts(&f).await;
+        f.set_promotion_only(false).await;
+        let (completed, body) = tdh::send(app(), complete_req(session)).await;
+        let (artifacts_completed, _) = repo_row_counts(&f).await;
+        f.teardown().await;
+
+        assert_eq!(chunk_refused, StatusCode::FORBIDDEN);
+        assert_eq!(chunk_taken, StatusCode::OK);
+        assert_eq!(complete_refused, StatusCode::FORBIDDEN);
+        assert_eq!(
+            artifacts_refused, 0,
+            "the refused completion stored nothing"
+        );
+        assert_eq!(
+            completed,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(artifacts_completed, 1);
     }
 }

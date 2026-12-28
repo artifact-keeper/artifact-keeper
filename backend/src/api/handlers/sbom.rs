@@ -841,17 +841,23 @@ async fn generate_sbom(
     // Cross-repo authorization (#2439): generating/regenerating an SBOM is a
     // write against a specific artifact, so gate FIRST on the canonical
     // artifact-visibility check (token scope + admin bypass + private-repo
-    // membership, existence-hiding 404) BEFORE any write lands. This is the
-    // READ half of the decision only: its action parameter selects the denial
-    // shape and never runs the per-action permission check (GHSA-ww52-pmcg-f53c),
-    // so the repository `write` action is enforced separately below.
-    check_artifact_visibility(&Some(auth.clone()), body.artifact_id, &state.db, "write").await?;
+    // membership) BEFORE any write lands. It asks `read` and refuses with the
+    // SAME 404 as an id that names no artifact (`SBOM_NOT_AVAILABLE_MSG`,
+    // below): asked `write` it answered an out-of-scope token `403`, and its
+    // own `Artifact not found` differed from the missing-id body, so either
+    // told a caller who may not read the artifact that it exists. This is the
+    // READ half of the decision only (GHSA-ww52-pmcg-f53c): the token scope and
+    // the repository `write` action are enforced by `require_repo_action` below.
+    check_artifact_visibility(&Some(auth.clone()), body.artifact_id, &state.db, "read")
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) => AppError::NotFound(SBOM_NOT_AVAILABLE_MSG.into()),
+            other => other,
+        })?;
 
-    let service = SbomService::new(state.db.clone());
-    let format = SbomFormat::parse(&body.format)
-        .ok_or_else(|| AppError::Validation(format!("Unknown format: {}", body.format)))?;
-
-    // Get artifact and repository
+    // Get artifact and repository. Before the format is validated, so an
+    // unknown format is not a `422` for a missing id and a `404` for a hidden
+    // one.
     let (_, repository_id): (Uuid, Uuid) =
         sqlx::query_as("SELECT id, repository_id FROM artifacts WHERE id = $1")
             .bind(body.artifact_id)
@@ -859,6 +865,10 @@ async fn generate_sbom(
             .await
             .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?
             .ok_or_else(|| AppError::NotFound(SBOM_NOT_AVAILABLE_MSG.into()))?;
+
+    let service = SbomService::new(state.db.clone());
+    let format = SbomFormat::parse(&body.format)
+        .ok_or_else(|| AppError::Validation(format!("Unknown format: {}", body.format)))?;
 
     // GHSA-ww52-pmcg-f53c: read visibility must not authorize a mutation.
     // Generation writes an attestation row and force_regenerate deletes the

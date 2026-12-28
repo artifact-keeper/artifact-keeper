@@ -613,6 +613,7 @@ pub const CONCURRENT_INDEX_MIGRATIONS: &[(i64, &str)] = &[
     (484, "idx_scan_results_source_scan_id"),
     (485, "idx_cve_history_scan_result_id"),
     (486, "idx_sbom_components_sbom_name_id"),
+    (503, "idx_sync_tasks_content_sha256"),
 ];
 
 /// The index names from `table` whose migration version is not in

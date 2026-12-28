@@ -23,6 +23,7 @@
 )]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::Instant;
 
@@ -49,9 +50,10 @@ type RepoQuarantineSettings = (Option<bool>, Option<i64>);
 /// `resolve_config` runs on every proxy fetch and upload; the per-repo
 /// `repository_config` SELECT it makes returns nothing for the common case (no
 /// override). Caching the resolved tuple for a short TTL skips that query on
-/// the hot path. `invalidate_config_cache` (called by the settings-update
-/// handler) makes changes take effect immediately; the TTL only bounds
-/// staleness for edits made out of process.
+/// the hot path. `invalidate_config_cache` makes changes take effect
+/// immediately: the settings-update handler calls it on the writing replica,
+/// and the cache invalidation listener on every replica (migration 504). The
+/// TTL bounds staleness when a notification is missed.
 fn config_cache() -> &'static RwLock<HashMap<Uuid, (Instant, RepoQuarantineSettings)>> {
     static CACHE: OnceLock<RwLock<HashMap<Uuid, (Instant, RepoQuarantineSettings)>>> =
         OnceLock::new();
@@ -65,10 +67,19 @@ fn cached_repo_settings(repository_id: Uuid) -> Option<RepoQuarantineSettings> {
     (inserted.elapsed() < QUARANTINE_CONFIG_TTL).then_some(*settings)
 }
 
+/// Moved by every invalidation before it clears the cache.
+static CONFIG_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn config_epoch() -> u64 {
+    CONFIG_EPOCH.load(Ordering::SeqCst)
+}
+
 /// Record a repo's override tuple, evicting expired entries to bound memory.
+/// `epoch` is [`config_epoch`] from before the settings were read: when an
+/// invalidation ran since, they may be the old ones and are not stored.
 /// Recovers from a poisoned lock (mirroring `permission_service`) so a poisoned
 /// write cannot silently turn the cache into a permanent no-op.
-fn store_repo_settings(repository_id: Uuid, settings: RepoQuarantineSettings) {
+fn store_repo_settings(repository_id: Uuid, settings: RepoQuarantineSettings, epoch: u64) {
     let mut cache = match config_cache().write() {
         Ok(guard) => guard,
         Err(poisoned) => {
@@ -77,12 +88,15 @@ fn store_repo_settings(repository_id: Uuid, settings: RepoQuarantineSettings) {
         }
     };
     cache.retain(|_, (inserted, _)| inserted.elapsed() < QUARANTINE_CONFIG_TTL);
-    cache.insert(repository_id, (Instant::now(), settings));
+    if config_epoch() == epoch {
+        cache.insert(repository_id, (Instant::now(), settings));
+    }
 }
 
 /// Drop a repo's cached quarantine settings after they change. Recovers from a
 /// poisoned lock so a stale entry can never outlive a settings update.
 pub fn invalidate_config_cache(repository_id: Uuid) {
+    CONFIG_EPOCH.fetch_add(1, Ordering::SeqCst);
     match config_cache().write() {
         Ok(mut cache) => {
             cache.remove(&repository_id);
@@ -92,6 +106,16 @@ pub fn invalidate_config_cache(repository_id: Uuid) {
             poisoned.into_inner().remove(&repository_id);
         }
     }
+}
+
+/// Drop every repository's cached quarantine settings. For the cache
+/// invalidation listener, when it may have missed a change.
+pub fn flush_config_cache() {
+    CONFIG_EPOCH.fetch_add(1, Ordering::SeqCst);
+    config_cache()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 /// Default quarantine duration in minutes when not configured.
@@ -542,6 +566,15 @@ pub fn status_after_scan(has_findings: bool) -> QuarantineStatus {
 /// back to clients (#1770 B). A failed read is an error, never "nothing
 /// stored": [`resolve_config`] holds on it (#6824).
 pub async fn repo_settings(db: &PgPool, repository_id: Uuid) -> Result<RepoQuarantineSettings> {
+    repo_settings_on(db, repository_id).await
+}
+
+/// [`repo_settings`] on any executor, so an upload's own transaction reads
+/// the settings its hold is decided on.
+async fn repo_settings_on<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    repository_id: Uuid,
+) -> Result<RepoQuarantineSettings> {
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT key, value FROM repository_config \
          WHERE repository_id = $1 AND key IN ('quarantine_enabled', 'quarantine_duration_minutes')",
@@ -592,6 +625,14 @@ pub fn globally_enabled() -> bool {
 /// leaves young versions out rather than serving them on a setting nobody
 /// read. A failed read is never cached; the next call reads again (#6824).
 pub async fn resolve_config(db: &PgPool, repository_id: Uuid) -> QuarantineConfig {
+    resolve_config_on(db, repository_id).await
+}
+
+/// [`resolve_config`] on any executor (an upload's own transaction).
+async fn resolve_config_on<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    repository_id: Uuid,
+) -> QuarantineConfig {
     let global_enabled = globally_enabled();
     let global_duration: i64 = std::env::var("QUARANTINE_DURATION_MINUTES")
         .ok()
@@ -600,18 +641,20 @@ pub async fn resolve_config(db: &PgPool, repository_id: Uuid) -> QuarantineConfi
 
     // Per-repo overrides from repository_config take precedence. Cached for a
     // short TTL (invalidated on write) so this stays off the DB on the hot path.
+    let epoch = config_epoch();
     let (enabled, duration) = match cached_repo_settings(repository_id) {
         Some(cached) => cached,
-        None => match repo_settings(db, repository_id).await {
+        None => match repo_settings_on(db, repository_id).await {
             Ok(settings) => {
-                store_repo_settings(repository_id, settings);
+                store_repo_settings(repository_id, settings, epoch);
                 settings
             }
             Err(e) => {
                 tracing::warn!(
                     %repository_id,
                     error = %e,
-                    "quarantine settings could not be read; holding as if quarantine were enabled"
+                    "quarantine settings could not be read; treating quarantine as enabled \
+                     (inside an upload's transaction the failed read aborts it, so the upload fails)"
                 );
                 (Some(true), None)
             }
@@ -638,6 +681,90 @@ macro_rules! carries_no_hold_sql {
     };
 }
 pub(crate) use carries_no_hold_sql;
+
+/// The leading `SET` assignment of a write that stores bytes on an existing
+/// `artifacts` row (an `INSERT ... ON CONFLICT (repository_id, path) DO UPDATE
+/// SET` upsert, or an in-place `UPDATE artifacts SET`): it clears a lapsable
+/// quarantine state when the write stores other bytes than the row held, or
+/// revives a deleted row, so the upload hold applied after it in the same
+/// transaction lands instead of being refused as "already quarantined" or
+/// inheriting the old bytes' window (GHSA-7jgx-44vm-93pr).
+///
+/// `$new` is the SQL expression for the checksum being written
+/// (`EXCLUDED.checksum_sha256` in an upsert, a bind in an `UPDATE`); the
+/// `artifacts.` columns read the row as it was before the write.
+///
+/// Only NULL, `released` and the upload period's timed hold (`quarantined`
+/// with an expiry, and source `upload` or none recorded) are cleared. An
+/// administrator's or a scan policy's hold is kept whatever its expiry (those
+/// holds are written without one). A rejection and a permanent quarantine (no
+/// expiry) are never cleared, whatever the bytes: new bytes must not turn
+/// either into a timed hold that then lapses into servable. An identical
+/// republish over a live row keeps whatever state it had, a timed hold whose
+/// window has passed included, so bytes that were being served stay served.
+///
+/// NULL, `released` and a timed hold whose window had already passed before
+/// this transaction (the bytes were being served) clear to NULL: the
+/// sub-selects yield no row. A timed hold that is still running is cleared by
+/// lapsing it in place: it stays `quarantined` with `quarantine_until =
+/// NOW()` and source `upload`, so the download gate no longer holds it and
+/// [`set_quarantine`] lands the fresh hold on it (see
+/// [`hold_lapsed_by_reset_sql`]), but the status never passes through NULL.
+/// A release is bound to the bytes the row held when it last entered
+/// `quarantined` (`artifacts.quarantine_checksum_sha256`, stamped by a
+/// trigger on that status change, GHSA-qj5p-g25j-f7cx): taking a running
+/// hold out and back in would restamp it onto the new bytes, and an
+/// administrator's release of what they reviewed would then free bytes
+/// nobody reviewed. A hold whose window had passed protected nothing, so its
+/// new hold is stamped with the new bytes. Ends with a comma, so it goes
+/// before the other assignments.
+///
+/// The caller must apply the upload hold ([`apply_upload_hold`],
+/// [`renew_hold_lapsed_by_reset`]) on the SAME transaction as this write:
+/// the hold recognises the lapsed row by `quarantine_until = NOW()`, the
+/// transaction's start time, so a hold applied in a later transaction does
+/// not land and the new bytes are served unheld. [`apply_upload_hold`] logs
+/// a warning when it finds a row reset that way.
+/// `ArtifactService::upload`'s compile-checked statement carries an inline
+/// copy, pinned by `upload_statement_carries_the_hold_reset`.
+macro_rules! hold_reset_on_new_bytes_sql {
+    ($new:literal) => {
+        concat!(
+            "(quarantine_status, quarantine_until, quarantine_reason, quarantine_source) = \
+             (SELECT artifacts.quarantine_status, artifacts.quarantine_until, \
+                     artifacts.quarantine_reason, artifacts.quarantine_source \
+               WHERE NOT (artifacts.quarantine_status IS NULL \
+                          OR artifacts.quarantine_status = 'released' \
+                          OR (artifacts.quarantine_status = 'quarantined' \
+                              AND artifacts.quarantine_until IS NOT NULL \
+                              AND COALESCE(artifacts.quarantine_source, 'upload') = 'upload')) \
+                  OR (LOWER(artifacts.checksum_sha256) = LOWER(",
+            $new,
+            ") AND NOT artifacts.is_deleted) \
+              UNION ALL \
+              SELECT artifacts.quarantine_status, NOW(), NULL, 'upload' \
+               WHERE artifacts.quarantine_status = 'quarantined' \
+                 AND artifacts.quarantine_until >= NOW() \
+                 AND COALESCE(artifacts.quarantine_source, 'upload') = 'upload' \
+                 AND NOT (LOWER(artifacts.checksum_sha256) = LOWER(",
+            $new,
+            ") AND NOT artifacts.is_deleted)), "
+        )
+    };
+}
+pub(crate) use hold_reset_on_new_bytes_sql;
+
+/// [`hold_reset_on_new_bytes_sql`] for an `artifacts` upsert: the bytes
+/// written are `EXCLUDED.checksum_sha256`. Apply the upload hold on the same
+/// transaction as the upsert, or a running hold it lapsed is served.
+macro_rules! upsert_hold_reset_sql {
+    () => {
+        $crate::services::quarantine_service::hold_reset_on_new_bytes_sql!(
+            "EXCLUDED.checksum_sha256"
+        )
+    };
+}
+pub(crate) use upsert_hold_reset_sql;
 
 /// Whether a write of `quarantined` may land on the row: anything but a
 /// rejection, an unrecognised status included. A block landing is always safe,
@@ -670,6 +797,23 @@ macro_rules! scan_status_write_allowed_sql {
 }
 pub(crate) use scan_status_write_allowed_sql;
 
+/// A running upload-period hold that [`hold_reset_on_new_bytes_sql`] lapsed
+/// in this transaction because new bytes were written over it: `quarantined`
+/// with `quarantine_until = NOW()` (the transaction's start time, the value
+/// the reset wrote) and source `upload`. The upload hold applied after the
+/// reset, in the same transaction, replaces it. A hold whose window passed in
+/// an earlier transaction never matches, so an identical republish over it
+/// (which the reset leaves alone) does not block bytes that were being
+/// served; new bytes over it were already cleared to NULL by the reset. A
+/// hold with no expiry (administrator, scan policy) or any other source never
+/// matches.
+macro_rules! hold_lapsed_by_reset_sql {
+    () => {
+        "(quarantine_status = 'quarantined' AND quarantine_until = NOW() \
+          AND quarantine_source = 'upload')"
+    };
+}
+
 /// Set quarantine status and expiry on an artifact.
 ///
 /// Guarded so an upload-time hold can never *downgrade* a stronger state. The
@@ -680,12 +824,18 @@ pub(crate) use scan_status_write_allowed_sql;
 /// expiring hold that then lapses into downloadable (#2912). Mirrors the guard
 /// on the scanner's failed-scan write.
 ///
+/// A running upload hold that the upsert's reset lapsed for new bytes in this
+/// transaction ([`hold_lapsed_by_reset_sql`]) is no hold, so the guard lets
+/// the fresh one replace it, as it would a released row. The status stays
+/// `quarantined` across that write, which keeps the hold's checksum stamp on
+/// the bytes the row held when it entered `quarantined`.
+///
 /// Returns `true` when the row was updated and `false` when the guard held, so
 /// callers do not log a hold they did not actually apply.
 ///
 /// `source` is recorded in `quarantine_source` (#4510) in the same statement.
-pub async fn set_quarantine(
-    db: &PgPool,
+pub async fn set_quarantine<'e>(
+    db: impl sqlx::PgExecutor<'e>,
     artifact_id: Uuid,
     status: &str,
     until: Option<DateTime<Utc>>,
@@ -694,8 +844,11 @@ pub async fn set_quarantine(
     let result = sqlx::query(concat!(
         "UPDATE artifacts SET quarantine_status = $2, quarantine_until = $3, \
                               quarantine_source = $4 \
-         WHERE id = $1 AND is_deleted = false AND ",
+         WHERE id = $1 AND is_deleted = false AND (",
         carries_no_hold_sql!(),
+        " OR ",
+        hold_lapsed_by_reset_sql!(),
+        ")",
     ))
     .bind(artifact_id)
     .bind(status)
@@ -715,7 +868,8 @@ pub async fn upload_hold_until(db: &PgPool, repository_id: Uuid) -> Option<DateT
     should_quarantine(&config).then(|| quarantine_until(&config, Utc::now()))
 }
 
-/// Apply the upload-time quarantine hold to a freshly-uploaded artifact.
+/// Apply the upload-time quarantine hold to a freshly-written artifact row,
+/// inside the transaction that writes the row.
 ///
 /// Resolves the repository's quarantine config and, when enabled, marks the
 /// artifact `quarantined` with an expiry `duration_minutes` in the future so
@@ -724,58 +878,158 @@ pub async fn upload_hold_until(db: &PgPool, repository_id: Uuid) -> Option<DateT
 /// upload path funnels through it (directly or via [`apply_upload_hold_hosted`])
 /// so the Package Age Policy is enforced consistently rather than per-format.
 ///
-/// Best-effort: any failure to persist the hold is logged and swallowed so a
-/// transient error never fails an otherwise-successful upload. No-op when
-/// quarantine is disabled for the repository (the default), keeping existing
-/// deployments backwards-compatible.
-pub async fn apply_upload_hold(db: &PgPool, repository_id: Uuid, artifact_id: Uuid) {
-    let config = resolve_config(db, repository_id).await;
+/// Takes the upload's own connection, called before its commit
+/// (GHSA-7jgx-44vm-93pr): the row and its hold commit together, so no reader
+/// sees the new row without its hold, and an error is returned rather than
+/// logged, so the caller rolls the upload back instead of answering success
+/// for an artifact that was never held. This is a guarantee about the row,
+/// not the stored object: a format that writes an overwrite to a storage key
+/// derived from the path (Maven non-unique snapshots and other republishable
+/// coordinates, Incus images) puts the new bytes where the old row points
+/// before this transaction commits, and keeps them there if it rolls back,
+/// so until then the old row's hold decision covers them (a tracked
+/// follow-up). The row's earlier hold state for other bytes is cleared by the
+/// upsert itself ([`upsert_hold_reset_sql`]), so the guard in
+/// [`set_quarantine`] lands here.
+///
+/// Returns whether the hold was written: `false` when quarantine is off for
+/// the repository (the default) or the row already carries a stronger state.
+pub async fn apply_upload_hold(
+    conn: &mut sqlx::PgConnection,
+    repository_id: Uuid,
+    artifact_id: Uuid,
+) -> Result<bool> {
+    let config = resolve_config_on(&mut *conn, repository_id).await;
     if !should_quarantine(&config) {
-        return;
+        return Ok(false);
     }
     let until = quarantine_until(&config, Utc::now());
-    match set_quarantine(
-        db,
+    let applied = set_quarantine(
+        &mut *conn,
         artifact_id,
         QuarantineStatus::Quarantined.as_str(),
         Some(until),
         HoldSource::Upload,
     )
-    .await
-    {
-        Ok(true) => tracing::info!(
+    .await?;
+    if applied {
+        tracing::info!(
             artifact_id = %artifact_id,
             quarantine_until = %until,
             "Artifact quarantined on upload"
-        ),
+        );
+    } else {
         // The guard in `set_quarantine` held: the artifact is already under a
-        // permanent quarantine or has been rejected, and an upload hold must not
-        // weaken that.
-        Ok(false) => tracing::info!(
+        // hold (permanent, or a running timed hold an identical republish
+        // keeps) or has been rejected, which an upload hold must not weaken,
+        // or it is an identical republish of bytes whose hold window had
+        // already passed, which stay served.
+        tracing::info!(
             artifact_id = %artifact_id,
-            "Upload hold not applied; artifact is already quarantined or rejected"
-        ),
-        Err(e) => tracing::error!(
-            artifact_id = %artifact_id,
-            error = %e,
-            "Failed to set quarantine status on uploaded artifact"
-        ),
+            "Upload hold not applied; the row is already held or rejected, or \
+             republishes bytes whose hold had already lapsed"
+        );
+        if reset_in_another_transaction(&mut *conn, artifact_id).await {
+            tracing::warn!(
+                artifact_id = %artifact_id,
+                "Upload hold not applied to new bytes: the write that lapsed the \
+                 row's running upload hold committed in another transaction, so \
+                 the new bytes are served unheld; the write and its hold must \
+                 share one transaction"
+            );
+        }
+    }
+    Ok(applied)
+}
+
+/// Whether the row looks like a running upload hold that
+/// [`hold_reset_on_new_bytes_sql`] lapsed in an EARLIER transaction than the
+/// caller's: `quarantined`, source `upload`, an expiry already in the past
+/// that equals the row's `updated_at` (the reset writes the write's `NOW()`
+/// to both). A hold whose window simply ran out has an expiry later than its
+/// write. Best effort, for the warning in [`apply_upload_hold`]: a failed
+/// read is logged and answers `false`.
+async fn reset_in_another_transaction(conn: &mut sqlx::PgConnection, artifact_id: Uuid) -> bool {
+    let read = sqlx::query_scalar::<_, bool>(
+        "SELECT quarantine_status = 'quarantined' \
+                AND quarantine_source = 'upload' \
+                AND quarantine_until < NOW() \
+                AND quarantine_until = updated_at \
+           FROM artifacts WHERE id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_optional(&mut *conn)
+    .await;
+    match read {
+        Ok(Some(seen)) => seen,
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(
+                artifact_id = %artifact_id,
+                error = %e,
+                "Could not check whether another transaction lapsed the row's \
+                 upload hold"
+            );
+            false
+        }
     }
 }
 
-/// Apply the upload-time quarantine hold, but only for hosted repositories.
+/// [`apply_upload_hold`], but only for hosted repositories, in the upload's
+/// own transaction.
 ///
 /// Proxy/remote and virtual repositories cache upstream artifacts with their
 /// own sidecar quarantine state (the Package Age Policy hold is measured from
 /// the upstream release date), so a cache insert must not be re-held here. The
 /// shared insert paths (`proxy_helpers::insert_artifact` and the format upload
 /// handlers) can be reached from those cache flows, so this guard scopes the
-/// hold to hosted (`Local`/`Staging`) repositories. Best-effort like
-/// [`apply_upload_hold`].
-pub async fn apply_upload_hold_hosted(db: &PgPool, repository_id: Uuid, artifact_id: Uuid) {
-    if repo_is_hosted(db, repository_id).await {
-        apply_upload_hold(db, repository_id, artifact_id).await;
+/// hold to hosted (`Local`/`Staging`) repositories.
+pub async fn apply_upload_hold_hosted(
+    conn: &mut sqlx::PgConnection,
+    repository_id: Uuid,
+    artifact_id: Uuid,
+) -> Result<bool> {
+    if repo_is_hosted(&mut *conn, repository_id).await {
+        apply_upload_hold(conn, repository_id, artifact_id).await
+    } else {
+        Ok(false)
     }
+}
+
+/// For a writer that is not an upload but stores bytes through
+/// [`upsert_hold_reset_sql`] (a migration import): renews the upload hold
+/// only where the reset lapsed a running upload hold in this transaction
+/// ([`hold_lapsed_by_reset_sql`]), so other bytes written over bytes that
+/// were still held get a fresh window instead of being served at once. A
+/// first import, and an import over a row that carried no running hold, stay
+/// unheld, as imports always were. The status stays `quarantined`, so the
+/// hold's checksum stamp is kept. Nothing happens when the repository's
+/// quarantine is off or it is not hosted. Returns whether the hold was
+/// renewed.
+pub async fn renew_hold_lapsed_by_reset(
+    conn: &mut sqlx::PgConnection,
+    repository_id: Uuid,
+    artifact_id: Uuid,
+) -> Result<bool> {
+    if !repo_is_hosted(&mut *conn, repository_id).await {
+        return Ok(false);
+    }
+    let config = resolve_config_on(&mut *conn, repository_id).await;
+    if !should_quarantine(&config) {
+        return Ok(false);
+    }
+    let until = quarantine_until(&config, Utc::now());
+    let result = sqlx::query(concat!(
+        "UPDATE artifacts SET quarantine_until = $2 \
+         WHERE id = $1 AND is_deleted = false AND ",
+        hold_lapsed_by_reset_sql!(),
+    ))
+    .bind(artifact_id)
+    .bind(until)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Return true when the repository is hosted (`Local` or `Staging`).
@@ -785,7 +1039,7 @@ pub async fn apply_upload_hold_hosted(db: &PgPool, repository_id: Uuid, artifact
 /// than skipped on a read nobody completed (#6824). Uses a runtime query (not
 /// the compile-time-checked macro) so the guard needs no prepared-query
 /// metadata.
-async fn repo_is_hosted(db: &PgPool, repository_id: Uuid) -> bool {
+async fn repo_is_hosted<'e>(db: impl sqlx::PgExecutor<'e>, repository_id: Uuid) -> bool {
     match sqlx::query_scalar::<_, String>("SELECT repo_type::text FROM repositories WHERE id = $1")
         .bind(repository_id)
         .fetch_optional(db)
@@ -880,7 +1134,7 @@ pub async fn transition(
     // a rejection set by an admin. Release clears quarantine_reason (the hold
     // is over); reject keeps it so the reason remains visible for the
     // rejected artifact.
-    let result = if matches!(new_status, QuarantineStatus::Released) {
+    let written = if matches!(new_status, QuarantineStatus::Released) {
         sqlx::query(
             "UPDATE artifacts SET quarantine_status = $2, quarantine_until = NULL, \
              quarantine_reason = NULL, quarantine_source = NULL \
@@ -890,21 +1144,13 @@ pub async fn transition(
         .bind(new_status.as_str())
         .execute(db)
         .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .rows_affected()
     } else {
-        sqlx::query(
-            "UPDATE artifacts SET quarantine_status = $2, quarantine_until = NULL, \
-             quarantine_reason = COALESCE($3, quarantine_reason) \
-             WHERE id = $1 AND quarantine_status = 'quarantined'",
-        )
-        .bind(artifact_id)
-        .bind(new_status.as_str())
-        .bind(reason)
-        .execute(db)
-        .await
-    }
-    .map_err(|e| AppError::Database(e.to_string()))?;
+        write_rejection(db, artifact_id, reason, None).await?
+    };
 
-    if result.rows_affected() == 0 {
+    if written == 0 {
         return Err(AppError::Conflict(
             "Artifact is not in quarantined state; transition not allowed".to_string(),
         ));
@@ -913,10 +1159,472 @@ pub async fn transition(
     Ok(())
 }
 
+/// Reject the quarantined row `artifact_id` while it still holds the bytes
+/// `seen` (sha256 hex; `None` for any), and queue its retraction from
+/// the replication peers in the same transaction: a push delivered before the
+/// rejection would otherwise stay on the peer for good. Returns the rows
+/// written (0 or 1).
+///
+/// Lock order is the `artifacts` row, then its `sync_tasks` rows, as in a
+/// restore (`queue_restored_artifact_sync_tasks`) and a lifecycle page.
+async fn write_rejection(
+    db: &PgPool,
+    artifact_id: Uuid,
+    reason: Option<&str>,
+    seen: Option<String>,
+) -> Result<u64> {
+    let mut tx = db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    let written = sqlx::query(
+        "UPDATE artifacts SET quarantine_status = 'rejected', quarantine_until = NULL, \
+         quarantine_reason = COALESCE($2, quarantine_reason) \
+         WHERE id = $1 AND quarantine_status = 'quarantined' \
+           AND ($3::text IS NULL OR LOWER(TRIM(checksum_sha256)) = LOWER(TRIM($3::text)))",
+    )
+    .bind(artifact_id)
+    .bind(reason)
+    .bind(seen)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .rows_affected();
+    if written > 0 {
+        crate::services::peer_instance_service::PeerInstanceService::queue_rejected_retractions(
+            &mut tx,
+            artifact_id,
+        )
+        .await?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(written)
+}
+
+/// The path prefixes of the files released together with `artifact_id`, when
+/// its format stores one release as several rows: a Maven or Gradle version is
+/// a `.jar`, a `.pom`, a `-sources.jar` and so on, each its own row
+/// ([`MavenHandler::release_file_prefixes`]). `None` for any other format,
+/// whose administrator actions stay on the one row.
+///
+/// [`MavenHandler::release_file_prefixes`]: crate::formats::maven::MavenHandler::release_file_prefixes
+async fn release_file_prefixes(db: &PgPool, artifact_id: Uuid) -> Result<Option<Vec<String>>> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT a.path::text, r.format::text FROM artifacts a \
+         JOIN repositories r ON r.id = a.repository_id WHERE a.id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let Some((path, _)) = row.filter(|(_, format)| matches!(format.as_str(), "maven" | "gradle"))
+    else {
+        return Ok(None);
+    };
+    let prefixes = crate::formats::maven::MavenHandler::release_file_prefixes(&path);
+    if prefixes.is_empty() {
+        tracing::warn!(
+            %artifact_id,
+            path,
+            "path names no Maven version; the action applies to this file alone"
+        );
+    }
+    Ok(Some(prefixes))
+}
+
+/// The reason of an administrator's hold that states none.
+const DEFAULT_HOLD_REASON: &str = "Quarantined by administrator";
+
+/// What precedes the end of a file's upload period in the reason of the
+/// administrator hold that replaced it ([`with_upload_period`]).
+const UPLOAD_PERIOD_NOTE: &str = " (upload period until ";
+
+/// What ends the reason of a file that a release of its version kept held,
+/// because a scan found something in it ([`other_file_after`]).
+const SCAN_FOUND_NOTE: &str = "; a scan found problems in this file while it was held";
+
+/// `reason`, noting the end of the upload period the administrator's hold
+/// replaces, so that a release of the version can put the file back under it.
+fn with_upload_period(reason: &str, until: Option<DateTime<Utc>>) -> String {
+    match until {
+        Some(until) => format!("{reason}{UPLOAD_PERIOD_NOTE}{})", until.to_rfc3339()),
+        None => reason.to_string(),
+    }
+}
+
+/// The two parts of [`with_upload_period`]. A reason that does not end in a
+/// readable note is all reason.
+fn split_upload_period(reason: &str) -> (&str, Option<DateTime<Utc>>) {
+    if let Some((base, note)) = reason.rsplit_once(UPLOAD_PERIOD_NOTE) {
+        let until = note.strip_suffix(')').map(DateTime::parse_from_rfc3339);
+        if let Some(Ok(until)) = until {
+            return (base, Some(until.with_timezone(&Utc)));
+        }
+    }
+    (reason, None)
+}
+
+/// The hold columns of one file of a release.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+struct FileHold {
+    id: Uuid,
+    status: Option<QuarantineStatus>,
+    until: Option<DateTime<Utc>>,
+    reason: Option<String>,
+    source: Option<String>,
+    /// The row still holds the bytes its hold was placed on (GHSA-qj5p).
+    bytes_unchanged: bool,
+    /// A completed scan of the file's bytes has findings. One that does not say
+    /// which bytes it read counts as well.
+    scan_found: bool,
+    /// A scan of the file's bytes has completed and none is waiting or
+    /// running. A completed one that does not say which bytes it read is no scan
+    /// of these (GHSA-g5cx-gp8x-3whr); a waiting one still counts.
+    scan_done: bool,
+}
+
+impl FileHold {
+    /// Held with no expiry, whoever placed the hold.
+    fn is_permanent(&self) -> bool {
+        self.status == Some(QuarantineStatus::Quarantined) && self.until.is_none()
+    }
+
+    /// Whether both files carry the same administrator hold: placed by one
+    /// action, or with the same stated reason. The bare default reason does
+    /// not identify a hold ([`HoldAction::Hold`] writes a distinct one for a
+    /// release), so two of those are never taken for the same. Neither are two
+    /// files kept held for what a scan found in each ([`SCAN_FOUND_NOTE`]):
+    /// only an action that names such a file reaches it.
+    fn same_admin_hold(&self, other: &Self) -> bool {
+        let key = |hold: &Self| {
+            let admin =
+                hold.is_permanent() && hold.source.as_deref() == Some(HoldSource::Admin.as_str());
+            hold.reason
+                .as_deref()
+                .filter(|_| admin)
+                .map(|reason| split_upload_period(reason).0.to_string())
+                .filter(|reason| {
+                    reason != DEFAULT_HOLD_REASON && !reason.ends_with(SCAN_FOUND_NOTE)
+                })
+        };
+        key(self).is_some_and(|reason| key(other).as_ref() == Some(&reason))
+    }
+
+    /// The end, past or not, of the upload period no scan had decided when
+    /// the file was held: of its timed hold, or of the one its administrator
+    /// hold replaced.
+    fn undecided_period(&self) -> Option<DateTime<Utc>> {
+        if self.status != Some(QuarantineStatus::Quarantined) {
+            return None;
+        }
+        self.until
+            .or_else(|| split_upload_period(self.reason.as_deref()?).1)
+    }
+
+    fn held_by_admin(&self, reason: &str) -> Self {
+        Self {
+            id: self.id,
+            status: Some(QuarantineStatus::Quarantined),
+            until: None,
+            reason: Some(with_upload_period(reason, self.undecided_period())),
+            source: Some(HoldSource::Admin.as_str().to_string()),
+            bytes_unchanged: self.bytes_unchanged,
+            scan_found: self.scan_found,
+            scan_done: self.scan_done,
+        }
+    }
+}
+
+/// An administrator's action on a file and the release it belongs to.
+#[derive(Debug, Clone)]
+enum HoldAction {
+    Hold { reason: String },
+    Release,
+    Reject { reason: Option<String> },
+}
+
+/// What `action`, taken on the file `named` (as it was before), makes of
+/// `file`, another file of the same release. `None` leaves it as it is.
+///
+/// * A hold covers every file that is not blocked for good already. A scan
+///   policy's hold, another administrator hold, a rejection and a status this
+///   build does not know block it and are kept, so a release cannot lift them.
+/// * A release lifts the same administrator hold only, and puts a file whose
+///   upload period is not over back under it. A scan rejects a file with a
+///   timed hold when it finds something in it, but cannot write over an
+///   administrator's hold. So a file whose scan found something meanwhile
+///   stays held, for a reason of its own, and only an action that names it can
+///   release it. A file whose scan is not done gets its timed hold back even
+///   when the period is over: it downloads, and the scan can still reject it.
+/// * A rejection reaches only files that carry the same administrator hold.
+///   Every other file stays as it is.
+fn other_file_after(
+    action: &HoldAction,
+    named: &FileHold,
+    file: &FileHold,
+    now: DateTime<Utc>,
+) -> Option<FileHold> {
+    let same = file.same_admin_hold(named);
+    let blocked = file.is_permanent()
+        || file.status == Some(QuarantineStatus::Rejected)
+        || file.status == Some(QuarantineStatus::Unknown);
+    match action {
+        HoldAction::Hold { reason } => (same || !blocked).then(|| file.held_by_admin(reason)),
+        HoldAction::Release => (same && file.bytes_unchanged).then(|| {
+            let period = file.undecided_period();
+            if file.scan_found && period.is_some() {
+                let reason = file.reason.as_deref().unwrap_or(DEFAULT_HOLD_REASON);
+                let kept = format!("{}{SCAN_FOUND_NOTE}", split_upload_period(reason).0);
+                return FileHold {
+                    // The period stays noted: a new hold on this file replaces
+                    // the reason, and a release of the version must still keep it.
+                    reason: Some(with_upload_period(&kept, period)),
+                    ..file.clone()
+                };
+            }
+            let until = period.filter(|until| *until > now || !file.scan_done);
+            FileHold {
+                id: file.id,
+                status: Some(match until {
+                    Some(_) => QuarantineStatus::Quarantined,
+                    None => QuarantineStatus::Released,
+                }),
+                until,
+                reason: None,
+                source: until.map(|_| HoldSource::Upload.as_str().to_string()),
+                bytes_unchanged: file.bytes_unchanged,
+                scan_found: file.scan_found,
+                scan_done: file.scan_done,
+            }
+        }),
+        HoldAction::Reject { reason } => same.then(|| FileHold {
+            status: Some(QuarantineStatus::Rejected),
+            reason: reason.clone().or_else(|| {
+                let own = file.reason.as_deref()?;
+                Some(split_upload_period(own).0.to_string())
+            }),
+            ..file.clone()
+        }),
+    }
+}
+
+/// What an administrator action wrote: whether it changed the row it named,
+/// and the other files of the release (see [`HoldOutcome::release_files`]).
+#[derive(Debug, Default)]
+struct HoldWrite {
+    named: bool,
+    /// The bytes a release freed, read in the same statement.
+    released_digest: Option<String>,
+    release_files: Option<ReleaseFiles>,
+}
+
+/// Write `action` on the row `id`, bound to the bytes `seen`, and on the other
+/// files under `scope` ([`release_file_prefixes`]), in one transaction, so a
+/// release is never left half held. The rows are locked in id order first:
+/// two administrators acting on two files of one release wait for each other
+/// instead of deadlocking.
+async fn write_hold(
+    db: &PgPool,
+    id: Uuid,
+    seen: Option<String>,
+    action: &HoldAction,
+    scope: Option<&[String]>,
+) -> Result<HoldWrite> {
+    let database = |e: sqlx::Error| AppError::Database(e.to_string());
+    let mut tx = db.begin().await.map_err(database)?;
+    let files: Vec<FileHold> = match scope {
+        // A file sits directly under its prefix: `g/a/1/` is also the start
+        // of `g/a/1/foo/2.0/foo-2.0.jar`, a release of the group `g.a.1`.
+        Some(prefixes) if !prefixes.is_empty() => sqlx::query_as(
+            "SELECT s.id, s.quarantine_status AS status, s.quarantine_until AS until, \
+                    s.quarantine_reason AS reason, s.quarantine_source AS source, \
+                    COALESCE(LOWER(TRIM(s.checksum_sha256)) \
+                        = LOWER(TRIM(s.quarantine_checksum_sha256)), false) AS bytes_unchanged, \
+                    EXISTS (SELECT 1 FROM scan_results r \
+                            WHERE r.artifact_id = s.id AND r.status = 'completed' \
+                              AND r.findings_count > 0 \
+                              AND (r.checksum_sha256 IS NULL \
+                                   OR LOWER(r.checksum_sha256) = LOWER(s.checksum_sha256))) \
+                      AS scan_found, \
+                    COALESCE((SELECT BOOL_OR(r.status = 'completed' \
+                                             AND r.checksum_sha256 IS NOT NULL) \
+                                     AND NOT BOOL_OR(r.status IN ('pending', 'running')) \
+                              FROM scan_results r \
+                              WHERE r.artifact_id = s.id \
+                                AND (r.checksum_sha256 IS NULL \
+                                     OR LOWER(r.checksum_sha256) = LOWER(s.checksum_sha256))), \
+                             false) AS scan_done \
+             FROM artifacts s \
+             JOIN artifacts named ON named.repository_id = s.repository_id \
+             WHERE named.id = $1 AND (s.id = named.id OR (s.is_deleted = false \
+               AND EXISTS (SELECT 1 FROM unnest($2::text[]) AS p(prefix) \
+                           WHERE starts_with(s.path, p.prefix) \
+                             AND strpos(substr(s.path, length(p.prefix) + 1), '/') = 0))) \
+             ORDER BY s.id FOR UPDATE OF s",
+        )
+        .bind(id)
+        .bind(prefixes)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(database)?,
+        _ => Vec::new(),
+    };
+    let now = Utc::now();
+    let named = files.iter().find(|file| file.id == id);
+
+    let mut released_digest = None;
+    let written = match action {
+        // Re-check `rejected` in the statement as well: the caller's read and
+        // this write are not atomic, so a concurrent admin reject must not be
+        // downgraded.
+        HoldAction::Hold { reason } => sqlx::query(concat!(
+            "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
+             quarantine_reason = $2, quarantine_source = 'admin' \
+             WHERE id = $1 AND is_deleted = false AND ",
+            quarantine_may_land_sql!(),
+            " AND ($3::text IS NULL OR LOWER(TRIM(checksum_sha256)) = LOWER(TRIM($3::text)))",
+        ))
+        .bind(id)
+        .bind(with_upload_period(
+            reason,
+            named.and_then(FileHold::undecided_period),
+        ))
+        .bind(seen)
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?
+        .rows_affected(),
+        HoldAction::Release => {
+            // The named row, and the rows of the same OCI manifest that were
+            // deleted under a quarantine (GHSA-x3pm), each only while it holds
+            // the bytes its hold is bound to (GHSA-qj5p). The deleted rows
+            // follow the named one: when that holds other bytes, none is freed.
+            // The ids are an array so that the primary key is used.
+            // The named row is locked first, the order in which a scan's
+            // [`Grading`] locks them, so the two wait instead of deadlocking.
+            lock_for_grading(&mut tx, id).await?;
+            let freed: Vec<String> = sqlx::query_scalar(concat!(
+                "UPDATE artifacts SET quarantine_status = 'released', quarantine_until = NULL, \
+                 quarantine_reason = NULL, quarantine_source = NULL \
+                 WHERE quarantine_status = 'quarantined' \
+                   AND LOWER(TRIM(checksum_sha256)) \
+                       = LOWER(TRIM(COALESCE($2::bpchar, quarantine_checksum_sha256))) \
+                   AND EXISTS (SELECT 1 FROM artifacts named WHERE named.id = $1 \
+                         AND LOWER(TRIM(named.checksum_sha256)) \
+                             = LOWER(TRIM(COALESCE($2::bpchar, \
+                                                   named.quarantine_checksum_sha256)))) \
+                   AND id = ANY(ARRAY(SELECT $1::uuid UNION ALL ",
+                crate::services::oci_manifests::deleted_alias_ids_sql!(),
+                ")) RETURNING LOWER(TRIM(checksum_sha256))"
+            ))
+            .bind(id)
+            .bind(seen)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(database)?;
+            released_digest = freed.first().cloned();
+            freed.len() as u64
+        }
+        HoldAction::Reject { reason } => sqlx::query(
+            "UPDATE artifacts SET quarantine_status = 'rejected', quarantine_until = NULL, \
+             quarantine_reason = COALESCE($2, quarantine_reason) \
+             WHERE id = $1 AND quarantine_status = 'quarantined' \
+               AND ($3::text IS NULL OR LOWER(TRIM(checksum_sha256)) = LOWER(TRIM($3::text)))",
+        )
+        .bind(id)
+        .bind(reason.clone())
+        .bind(seen)
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?
+        .rows_affected(),
+    };
+    if written == 0 {
+        return Ok(HoldWrite::default());
+    }
+
+    let others: Vec<FileHold> = named.map_or_else(Vec::new, |named| {
+        files
+            .iter()
+            .filter(|file| file.id != id)
+            .filter_map(|file| other_file_after(action, named, file, now))
+            .collect()
+    });
+    if !others.is_empty() {
+        let column = |get: fn(&FileHold) -> Option<String>| others.iter().map(get).collect();
+        let statuses: Vec<Option<String>> = column(|f| f.status.map(|s| s.as_str().to_string()));
+        let reasons: Vec<Option<String>> = column(|f| f.reason.clone());
+        let sources: Vec<Option<String>> = column(|f| f.source.clone());
+        sqlx::query(
+            "UPDATE artifacts a SET quarantine_status = f.status, quarantine_until = f.until, \
+                    quarantine_reason = f.reason, quarantine_source = f.source \
+             FROM unnest($1::uuid[], $2::text[], $3::timestamptz[], $4::text[], $5::text[]) \
+                  AS f(id, status, until, reason, source) \
+             WHERE a.id = f.id",
+        )
+        .bind(others.iter().map(|f| f.id).collect::<Vec<Uuid>>())
+        .bind(statuses)
+        .bind(others.iter().map(|f| f.until).collect::<Vec<_>>())
+        .bind(reasons)
+        .bind(sources)
+        .execute(&mut *tx)
+        .await
+        .map_err(database)?;
+    }
+    // Every row this action rejected is taken back from the peers, the named
+    // one and the other files of the version, in the same transaction
+    // (GHSA-xw43).
+    if matches!(action, HoldAction::Reject { .. }) {
+        let rejected = others
+            .iter()
+            .filter(|f| f.status == Some(QuarantineStatus::Rejected))
+            .map(|f| f.id);
+        for rejected in std::iter::once(id).chain(rejected) {
+            crate::services::peer_instance_service::PeerInstanceService::queue_rejected_retractions(
+                &mut tx, rejected,
+            )
+            .await?;
+        }
+    }
+    tx.commit().await.map_err(database)?;
+
+    let still_held = match action {
+        HoldAction::Hold { .. } | HoldAction::Reject { .. } => Vec::new(),
+        // Not one whose timed hold is over: it downloads.
+        HoldAction::Release => others
+            .iter()
+            .filter(|f| f.status == Some(QuarantineStatus::Quarantined))
+            .filter(|f| f.until.is_none_or(|until| until > now))
+            .map(|f| f.id)
+            .collect(),
+    };
+    let changed: Vec<Uuid> = others.iter().map(|f| f.id).collect();
+    let unchanged = files
+        .iter()
+        .map(|f| f.id)
+        .filter(|file| *file != id && !changed.contains(file))
+        .collect();
+    Ok(HoldWrite {
+        named: true,
+        released_digest,
+        release_files: scope.map(|_| ReleaseFiles {
+            changed,
+            still_held,
+            unchanged,
+        }),
+    })
+}
+
 /// The admin rejection of [`transition`], bound to the bytes the
 /// administrator saw (#5646), as [`quarantine_now_bound`] is: when an OCI tag
 /// moved to another image before the write, the old image's row is rejected
 /// (it must itself be quarantined, as for any rejection), never the new one.
+///
+/// The other files of the release ([`release_file_prefixes`]) are rejected
+/// when they carry the same administrator hold, and stay as they are otherwise
+/// ([`other_file_after`]).
 pub async fn reject_bound(
     db: &PgPool,
     artifact_id: Uuid,
@@ -924,6 +1632,11 @@ pub async fn reject_bound(
     expected_digest: Option<&str>,
 ) -> Result<HoldOutcome> {
     let seen = hold_binding(db, artifact_id, expected_digest).await?;
+    let scope = release_file_prefixes(db, artifact_id).await?;
+    let scope = scope.as_deref();
+    let action = &HoldAction::Reject {
+        reason: reason.map(str::to_string),
+    };
     let not_quarantined = || {
         AppError::Conflict(
             "Artifact is not in quarantined state; transition not allowed".to_string(),
@@ -935,66 +1648,121 @@ pub async fn reject_bound(
         seen,
         "rejected",
         not_quarantined,
-        |id, seen| async move {
-            sqlx::query(
-                "UPDATE artifacts SET quarantine_status = 'rejected', quarantine_until = NULL, \
-             quarantine_reason = COALESCE($2, quarantine_reason) \
-             WHERE id = $1 AND quarantine_status = 'quarantined' \
-               AND ($3::text IS NULL OR checksum_sha256 = $3::bpchar)",
-            )
-            .bind(id)
-            .bind(reason)
-            .bind(seen)
-            .execute(db)
-            .await
-            .map(|r| r.rows_affected())
-            .map_err(|e| AppError::Database(e.to_string()))
-        },
+        |id, seen| write_hold(db, id, seen, action, scope),
     )
     .await
 }
 
 /// The admin release of [`transition`], bound to the bytes the administrator
-/// reviewed (#5766), as [`reject_bound`] is: `expected_digest`, or for an OCI
-/// manifest row the digest it names when read. When an OCI tag moved to
-/// another image before the write, the release lands on a row of the old
-/// digest (which must itself be quarantined), never on the tag row, so a
+/// reviewed (#5766, GHSA-qj5p-g25j-f7cx), as [`reject_bound`] is:
+/// `expected_digest`; for an OCI manifest row, the digest it names when read;
+/// for any other row, the bytes the hold was placed on
+/// (`artifacts.quarantine_checksum_sha256`). A row keeps its id when its bytes
+/// are overwritten, and a hold placed on B1 stays on the row when B2 is
+/// written over it, so a release without a digest frees only the bytes that
+/// were held: once other bytes are written under the row, it is refused until
+/// the administrator reviews them and sends their digest. When an OCI tag
+/// moved to another image before the write, the release lands on a row of the
+/// old digest (which must itself be quarantined), never on the tag row, so a
 /// release decided for D1 cannot clear a newer hold on D2.
+///
+/// Releasing an administrator's hold also releases the other files of the
+/// release ([`release_file_prefixes`]) that carry that hold. A file held for
+/// a reason of its own stays held, and one whose upload period is not over
+/// goes back under it ([`other_file_after`]).
+///
+/// Releasing any row of an OCI manifest also releases the rows of the same
+/// bytes that were deleted under a quarantine (GHSA-x3pm-8w29-7whr), so one
+/// release is enough when the held reference is gone. A quarantine on another
+/// live row is a decision of its own and stays.
 pub async fn release_bound(
     db: &PgPool,
     artifact_id: Uuid,
     expected_digest: Option<&str>,
 ) -> Result<HoldOutcome> {
     let seen = hold_binding(db, artifact_id, expected_digest).await?;
-    let not_quarantined = || {
-        AppError::Conflict(
-            "Artifact is not in quarantined state; transition not allowed".to_string(),
-        )
-    };
-    bound_write(
+    let scope = release_file_prefixes(db, artifact_id).await?;
+    let scope = scope.as_deref();
+    let action = &HoldAction::Release;
+    let outcome = bound_write(
         db,
         artifact_id,
-        seen,
+        seen.clone(),
         "released",
         false,
-        not_quarantined,
-        |id, seen| async move {
-            sqlx::query(
-                "UPDATE artifacts SET quarantine_status = 'released', quarantine_until = NULL, \
-                 quarantine_reason = NULL, quarantine_source = NULL \
-                 WHERE id = $1 AND quarantine_status = 'quarantined' \
-                   AND ($2::text IS NULL OR checksum_sha256 = $2::bpchar)",
-            )
-            .bind(id)
-            .bind(seen)
-            .execute(db)
-            .await
-            .map(|r| r.rows_affected())
-            .map_err(|e| AppError::Database(e.to_string()))
-        },
+        || AppError::Conflict(NOT_QUARANTINED.to_string()),
+        |id, seen| write_hold(db, id, seen, action, scope),
     )
-    .await
+    .await;
+    match outcome {
+        Err(AppError::Conflict(message)) if message == NOT_QUARANTINED => {
+            Err(release_refusal(db, artifact_id, seen.as_deref()).await?)
+        }
+        other => other,
+    }
 }
+
+const NOT_QUARANTINED: &str = "Artifact is not in quarantined state; transition not allowed";
+
+/// Why [`release_bound`] matched nothing: the row is not held, or it holds
+/// other bytes than the release was decided for.
+async fn release_refusal(db: &PgPool, artifact_id: Uuid, seen: Option<&str>) -> Result<AppError> {
+    let row: Option<(Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT quarantine_status, LOWER(TRIM(checksum_sha256)), \
+                LOWER(TRIM(quarantine_checksum_sha256)) \
+         FROM artifacts WHERE id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let Some((status, current, held)) = row else {
+        return Ok(AppError::NotFound(format!(
+            "Artifact {artifact_id} not found"
+        )));
+    };
+    Ok(AppError::Conflict(release_refusal_message(
+        status.as_deref(),
+        &current,
+        held.as_deref(),
+        seen,
+    )))
+}
+
+/// The pure half of [`release_refusal`].
+pub(crate) fn release_refusal_message(
+    status: Option<&str>,
+    current: &str,
+    held: Option<&str>,
+    seen: Option<&str>,
+) -> String {
+    if status != Some("quarantined") {
+        return NOT_QUARANTINED.to_string();
+    }
+    // The current digest comes first and each message stays within 180
+    // characters, so the web UI's toast (`API error 409: <JSON body>`, cut
+    // at 240) still shows the whole digest. The UI sends no digest for an
+    // artifact that is not an OCI image, so the messages name the CLI.
+    match seen {
+        Some(seen) if !seen.eq_ignore_ascii_case(current) => format!(
+            "Not released: now sha256:{current}, not the expected_digest. Review it and send \
+             its digest."
+        ),
+        Some(_) => NOT_QUARANTINED.to_string(),
+        None if held.is_some_and(|h| h.eq_ignore_ascii_case(current)) => {
+            NOT_QUARANTINED.to_string()
+        }
+        None if held.is_none() => format!(
+            "Not released: now sha256:{current}, hold is pre-upgrade. Review, then: {RELEASE_CLI}"
+        ),
+        None => format!(
+            "Not released: now sha256:{current}, not what was held. Review, then: {RELEASE_CLI}"
+        ),
+    }
+}
+
+/// The CLI command a refused release names: it sends `expected_digest`.
+const RELEASE_CLI: &str = "ak quarantine release <id> --expected-digest <digest>";
 
 /// Release a scan-policy hold whose policy no longer refuses the artifact (#5153).
 ///
@@ -1004,58 +1772,203 @@ pub async fn release_bound(
 /// hold, a rejection and a hold with no recorded origin (which may be an
 /// administrator's) are never released here, including one set since that
 /// evaluation. Returns whether a hold was released, and audits it.
+///
+/// The release lands only while the row still holds the bytes `seen` (sha256
+/// hex) the policy was evaluated on (#5646, GHSA-g5cx-gp8x-3whr): a verdict
+/// on one upload must not release the hold of bytes written over it since,
+/// whatever the format.
+///
+/// The write goes through the caller's [`Grading`] of the artifact
+/// (GHSA-mqh5-628r-f48r): the policy was evaluated under that lock, so no
+/// other verdict was graded in between. The audit row is written once the
+/// grading commits, so a release that rolls back is not audited.
 pub async fn release_cleared_scan_policy_hold(
-    db: &PgPool,
+    grading: &mut Grading,
     artifact_id: Uuid,
     actor: Option<Uuid>,
     released_by: &str,
-) -> Result<bool> {
-    release_cleared_scan_policy_hold_bound(db, artifact_id, actor, released_by, None).await
-}
-
-/// [`release_cleared_scan_policy_hold`] only while the row still holds the
-/// bytes `seen` (sha256 hex) the policy was evaluated on (#5646), so a rescan
-/// of an OCI image whose tag moved meanwhile cannot release the new image's
-/// hold. `None` releases unbound.
-pub async fn release_cleared_scan_policy_hold_bound(
-    db: &PgPool,
-    artifact_id: Uuid,
-    actor: Option<Uuid>,
-    released_by: &str,
-    seen: Option<&str>,
+    seen: &str,
 ) -> Result<bool> {
     let released = sqlx::query(
         "UPDATE artifacts SET quarantine_status = 'released', quarantine_until = NULL, \
              quarantine_reason = NULL, quarantine_source = NULL \
          WHERE id = $1 AND quarantine_status = 'quarantined' \
            AND quarantine_until IS NULL AND quarantine_source = 'scan_policy' \
-           AND ($2::text IS NULL OR checksum_sha256 = $2::bpchar)",
+           AND LOWER(TRIM(checksum_sha256)) = LOWER(TRIM($2::text))",
     )
     .bind(artifact_id)
-    .bind(seen)
-    .execute(db)
+    .bind(seen.trim().to_ascii_lowercase())
+    .execute(grading.conn())
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
     .rows_affected()
         == 1;
     if released {
-        let mut entry = crate::services::audit_service::AuditEntry::new(
-            crate::services::audit_service::AuditAction::QuarantineReleased,
-            crate::services::audit_service::ResourceType::Artifact,
-        )
-        .resource(artifact_id)
-        .details(serde_json::json!({
-            "artifact_id": artifact_id,
-            "previous_status": "quarantined",
-            "released_by": released_by,
-        }));
-        if let Some(actor) = actor {
-            entry = entry.user(actor);
-        }
-        crate::services::audit_service::audit_fire_and_forget(db.clone(), entry).await;
-        tracing::info!(%artifact_id, released_by, "Scan-policy hold released: the policy no longer refuses the artifact");
+        audit_scan_policy_release(grading, artifact_id, actor, released_by);
     }
     Ok(released)
+}
+
+/// The scan-policy holds of the deleted rows of the OCI image `artifact_id`
+/// names, released when the policy allows a new scan of the same bytes `seen`
+/// (GHSA-x3pm-8w29-7whr): they still count for the image, and no new scan runs on
+/// a deleted row to clear them. An administrator's hold on one stays. An
+/// acknowledgement does not use this: it evaluates each deleted row itself.
+///
+/// The write goes through the caller's [`Grading`] (GHSA-mqh5-628r-f48r). The
+/// graded row can itself be deleted: on another connection this would wait for
+/// the lock its own caller holds, which PostgreSQL cannot see as a deadlock.
+/// The graded row is left to [`release_cleared_scan_policy_hold`]. The others
+/// are locked in id order.
+pub async fn release_deleted_scan_policy_holds(
+    grading: &mut Grading,
+    artifact_id: Uuid,
+    released_by: &str,
+    seen: &str,
+) -> Result<()> {
+    let released: Vec<Uuid> = sqlx::query_scalar(concat!(
+        "UPDATE artifacts SET quarantine_status = 'released', quarantine_until = NULL, \
+             quarantine_reason = NULL, quarantine_source = NULL \
+         WHERE id = ANY(ARRAY(SELECT id FROM artifacts \
+             WHERE quarantine_status = 'quarantined' \
+               AND quarantine_until IS NULL AND quarantine_source = 'scan_policy' \
+               AND LOWER(TRIM(checksum_sha256)) = LOWER(TRIM($2::text)) \
+               AND id <> $1 AND id IN ",
+        crate::services::oci_manifests::deleted_alias_ids_sql!(),
+        " ORDER BY id FOR NO KEY UPDATE)) RETURNING id"
+    ))
+    .bind(artifact_id)
+    .bind(seen)
+    .fetch_all(grading.conn())
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    for deleted_id in released {
+        audit_scan_policy_release(grading, deleted_id, None, released_by);
+    }
+    Ok(())
+}
+
+/// Record a release of [`Grading`]: its audit row is written when it commits.
+fn audit_scan_policy_release(
+    grading: &mut Grading,
+    artifact_id: Uuid,
+    actor: Option<Uuid>,
+    released_by: &str,
+) {
+    let mut entry = crate::services::audit_service::AuditEntry::new(
+        crate::services::audit_service::AuditAction::QuarantineReleased,
+        crate::services::audit_service::ResourceType::Artifact,
+    )
+    .resource(artifact_id)
+    .details(serde_json::json!({
+        "artifact_id": artifact_id,
+        "previous_status": "quarantined",
+        "released_by": released_by,
+    }));
+    if let Some(actor) = actor {
+        entry = entry.user(actor);
+    }
+    grading.audit_after_commit(entry);
+    tracing::info!(%artifact_id, released_by, "Scan-policy hold released: the policy no longer refuses the artifact");
+}
+
+/// `FOR NO KEY UPDATE` on `artifact_id`: conflicts with another grading and
+/// with an upload's upsert of the row, not with the `FOR KEY SHARE` that
+/// scan-row and finding inserts take. [`Grading::begin`] takes it on the
+/// graded row; a grading whose verdict lands on a second row (the scanned
+/// digest's row after an OCI tag moved during the scan, #5646) takes it on
+/// that row too, after the first, which is the order a tag move locks the
+/// two in (`carry_moved_hold_cte`: the tag row, then the digest row).
+pub(crate) async fn lock_for_grading(
+    conn: &mut sqlx::PgConnection,
+    artifact_id: Uuid,
+) -> Result<()> {
+    sqlx::query("SELECT 1 FROM artifacts WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(artifact_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// A transaction holding the row lock that serialises the decisions graded
+/// from an artifact's scan verdicts (GHSA-mqh5-628r-f48r).
+///
+/// Grading reads the artifact's quarantine state, evaluates the scan policy
+/// over the stored verdicts, and then releases a hold or writes a status. Two
+/// gradings of one artifact that overlapped (an upload scan and a rescan, a
+/// scan and an acknowledgement) could interleave those steps, so a release
+/// decided on one verdict landed after a newer verdict refused the artifact,
+/// or a status written on an older verdict replaced a newer one. Every
+/// grading now takes `FOR NO KEY UPDATE` on the artifact row first and writes
+/// through this transaction, so it reads the state, the verdicts and the
+/// policy after every grading before it has finished. A verdict is committed
+/// before its grading starts, so the last grading of an artifact evaluates
+/// its newest verdict. Uploads and administrator actions on the row wait for
+/// the grading to finish. Row inserts that reference the artifact (scan
+/// rows) do not.
+///
+/// A grading needs one pool connection: its reads, the policy evaluation
+/// ([`crate::services::policy_service::PolicyService::evaluate_artifact_on`])
+/// and its writes all run on the locked connection, so gradings that hold
+/// their locks never wait on the pool for a second one. Audit rows are
+/// written after the commit.
+pub struct Grading {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    db: PgPool,
+    audits: Vec<crate::services::audit_service::AuditEntry>,
+}
+
+impl Grading {
+    /// Lock `artifact_id` for grading. A row that no longer exists is not
+    /// locked, and grading then finds nothing to write.
+    pub async fn begin(db: &PgPool, artifact_id: Uuid) -> Result<Self> {
+        let mut tx = db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        lock_for_grading(&mut tx, artifact_id).await?;
+        Ok(Self {
+            tx,
+            db: db.clone(),
+            audits: Vec::new(),
+        })
+    }
+
+    /// Write `entry` once the grading has committed.
+    pub fn audit_after_commit(&mut self, entry: crate::services::audit_service::AuditEntry) {
+        self.audits.push(entry);
+    }
+
+    /// The locked connection, for the grading's reads of the row and its
+    /// writes.
+    pub fn conn(&mut self) -> &mut sqlx::PgConnection {
+        &mut self.tx
+    }
+
+    /// End the grading: commit its writes when `result` is `Ok`, roll them
+    /// back otherwise. Either way the lock is released.
+    pub async fn finish<T>(self, result: Result<T>) -> Result<T> {
+        match result {
+            Ok(value) => {
+                self.tx
+                    .commit()
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+                for entry in self.audits {
+                    crate::services::audit_service::audit_fire_and_forget(self.db.clone(), entry)
+                        .await;
+                }
+                Ok(value)
+            }
+            Err(e) => {
+                if let Err(rollback) = self.tx.rollback().await {
+                    tracing::warn!(error = %rollback, "grading rollback failed");
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Pure legality check for the admin quarantine-now action (#2912).
@@ -1105,6 +2018,25 @@ pub async fn quarantine_now(
 pub struct HoldOutcome {
     pub status: &'static str,
     pub moved: Option<MovedHold>,
+    /// The sha256 hex of the bytes a release freed (set by [`release_bound`]
+    /// only), for the audit record.
+    pub released_digest: Option<String>,
+    /// The other files of the same release (a Maven or Gradle version is
+    /// several rows). `None` for a format that stores a release as one row.
+    pub release_files: Option<ReleaseFiles>,
+}
+
+/// What an administrator action did to the other files of a release.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReleaseFiles {
+    /// Every other file whose hold the action changed.
+    pub changed: Vec<Uuid>,
+    /// Those of `changed` a release left on a hold: back in their upload
+    /// period, or held because a scan found problems meanwhile.
+    pub still_held: Vec<Uuid>,
+    /// The files the action left as they were: they are blocked for a reason
+    /// of their own, or, on a release or a rejection, never carried this hold.
+    pub unchanged: Vec<Uuid>,
 }
 
 /// The hold landed on the image the tag named when it was read, not on the
@@ -1120,7 +2052,10 @@ pub struct MovedHold {
 
 /// The sha256 hex a hold on `artifact_id` binds to (#5646): the operator's
 /// `expected_digest` (`sha256:<hex>`) when given, else the checksum of a live
-/// OCI manifest row as read now. `None` (no binding) for any other row.
+/// OCI manifest row as read now. `None` (no binding) for any other row, a file
+/// at a manifest-like path that no tag push writes included: a release of it
+/// must compare with the bytes that were held, not with those the row holds by
+/// now (GHSA-qj5p-g25j-f7cx).
 async fn hold_binding(
     db: &PgPool,
     artifact_id: Uuid,
@@ -1137,7 +2072,7 @@ async fn hold_binding(
             })?;
         return Ok(Some(hex.to_ascii_lowercase()));
     }
-    crate::services::oci_manifests::manifest_checksum(db, artifact_id)
+    crate::services::oci_manifests::oci_manifest_checksum(db, artifact_id)
         .await
         .map_err(|e| AppError::Database(e.to_string()))
 }
@@ -1159,7 +2094,7 @@ async fn bound_hold_write<F, Fut>(
 ) -> Result<HoldOutcome>
 where
     F: Fn(Uuid, Option<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<u64>>,
+    Fut: std::future::Future<Output = Result<HoldWrite>>,
 {
     bound_write(db, artifact_id, seen, status, true, refused, write).await
 }
@@ -1179,22 +2114,39 @@ async fn bound_write<F, Fut>(
 ) -> Result<HoldOutcome>
 where
     F: Fn(Uuid, Option<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<u64>>,
+    Fut: std::future::Future<Output = Result<HoldWrite>>,
 {
-    if write(artifact_id, seen.clone()).await? > 0 {
+    let written = write(artifact_id, seen.clone()).await?;
+    if written.named {
         return Ok(HoldOutcome {
             status,
             moved: None,
+            released_digest: written.released_digest,
+            release_files: written.release_files,
         });
     }
     let Some(seen) = seen else {
         return Err(refused());
     };
-    use crate::services::oci_manifests::{hold_target_with, HoldTarget};
-    match hold_target_with(db, artifact_id, &seen, create_old_row)
+    use crate::services::oci_manifests::{hold_target_with, oci_manifest_checksum, HoldTarget};
+    let mut conn = db
+        .acquire()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    // Only an OCI tag moves. Any other file at a manifest-like path was
+    // overwritten; the action must not land on another file instead.
+    if oci_manifest_checksum(&mut *conn, artifact_id)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
+        .is_none()
     {
+        return Err(refused());
+    }
+    let target = hold_target_with(&mut conn, artifact_id, &seen, create_old_row)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    drop(conn);
+    match target {
         HoldTarget::Same => Err(refused()),
         HoldTarget::Gone {
             held_digest,
@@ -1208,7 +2160,8 @@ where
             held_digest,
             moved_to,
         } => {
-            if write(target, Some(seen)).await? == 0 {
+            let written = write(target, Some(seen)).await?;
+            if !written.named {
                 return Err(refused());
             }
             tracing::warn!(
@@ -1226,6 +2179,8 @@ where
                     held_digest,
                     moved_to,
                 }),
+                released_digest: written.released_digest,
+                release_files: written.release_files,
             })
         }
     }
@@ -1236,6 +2191,10 @@ where
 /// read. When an OCI tag moved to another image before the write, the old
 /// image is quarantined (through a row of its digest) and the new one is
 /// left alone; [`HoldOutcome::moved`] names both digests.
+///
+/// The hold covers the whole release: its other files
+/// ([`release_file_prefixes`]) are held with the same reason, except one that
+/// is already blocked for good for a reason of its own ([`other_file_after`]).
 pub async fn quarantine_now_bound(
     db: &PgPool,
     artifact_id: Uuid,
@@ -1255,35 +2214,26 @@ pub async fn quarantine_now_bound(
     if !admin_quarantine_allowed(QuarantineStatus::from_column(status.as_deref())) {
         return Err(rejected());
     }
-    let reason = reason.unwrap_or_else(|| "Quarantined by administrator".to_string());
     let seen = hold_binding(db, artifact_id, expected_digest).await?;
-    // Re-check `rejected` in the statement as well: the read above and this write
-    // are not atomic, so a concurrent admin reject must not be downgraded.
+    let scope = release_file_prefixes(db, artifact_id).await?;
+    let scope = scope.as_deref();
+    // A hold on a release is found again by its reason, so one without a
+    // reason gets a name of its own (see `FileHold::same_admin_hold`).
+    let reason = reason.unwrap_or_else(|| match scope {
+        Some(_) => {
+            let hold = Uuid::new_v4().simple().to_string();
+            format!("{DEFAULT_HOLD_REASON} (hold {})", &hold[..8])
+        }
+        None => DEFAULT_HOLD_REASON.to_string(),
+    });
+    let action = &HoldAction::Hold { reason };
     bound_hold_write(
         db,
         artifact_id,
         seen,
         "quarantined",
         rejected,
-        |id, seen| {
-            let reason = reason.clone();
-            async move {
-                sqlx::query(concat!(
-                "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_until = NULL, \
-                 quarantine_reason = $2, quarantine_source = 'admin' \
-                 WHERE id = $1 AND is_deleted = false AND ",
-                quarantine_may_land_sql!(),
-                " AND ($3::text IS NULL OR checksum_sha256 = $3::bpchar)",
-            ))
-                .bind(id)
-                .bind(reason)
-                .bind(seen)
-                .execute(db)
-                .await
-                .map(|r| r.rows_affected())
-                .map_err(|e| AppError::Database(e.to_string()))
-            }
-        },
+        |id, seen| write_hold(db, id, seen, action, scope),
     )
     .await
 }
@@ -1358,6 +2308,24 @@ pub async fn get_status(
     Ok((status, until))
 }
 
+/// The quarantine status an administrator's release starts from: the row's, live
+/// or a deleted OCI manifest row, whose hold still counts for its bytes
+/// (GHSA-x3pm-8w29-7whr) and may be the only one left to release.
+pub async fn releasable_status(db: &PgPool, artifact_id: Uuid) -> Result<Option<String>> {
+    sqlx::query_scalar(concat!(
+        "SELECT a.quarantine_status FROM artifacts a WHERE a.id = $1 AND (a.is_deleted = false OR (",
+        crate::services::oci_manifests::trashed_hold_sql!(),
+        " AND ",
+        crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+        "))"
+    ))
+    .bind(artifact_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .ok_or_else(|| AppError::NotFound("Artifact not found".to_string()))
+}
+
 /// Quarantine state for the status endpoint: status, expiry, reason, and the
 /// owning repository (needed to enforce visibility before disclosing the reason).
 pub struct QuarantineStatusRow {
@@ -1365,6 +2333,13 @@ pub struct QuarantineStatusRow {
     pub quarantine_until: Option<DateTime<Utc>>,
     pub quarantine_reason: Option<String>,
     pub repository_id: Uuid,
+    /// The sha256 hex of the bytes the artifact holds now (GHSA-qj5p-g25j-f7cx).
+    pub checksum_sha256: String,
+    /// The sha256 hex of the bytes the row held when it last entered
+    /// `quarantined` (`quarantine_checksum_sha256`); a hold renewed over new
+    /// bytes without leaving `quarantined` keeps it. `None` when the row is
+    /// not held or the hold predates recording it.
+    pub quarantined_checksum_sha256: Option<String>,
 }
 
 /// Fetch quarantine status along with the artifact's repository_id.
@@ -1380,10 +2355,14 @@ pub async fn get_status_with_repo(db: &PgPool, artifact_id: Uuid) -> Result<Quar
         quarantine_until: Option<DateTime<Utc>>,
         quarantine_reason: Option<String>,
         repository_id: Uuid,
+        checksum_sha256: String,
+        quarantined_checksum_sha256: Option<String>,
     }
 
     let row = sqlx::query_as::<_, Row>(
-        "SELECT quarantine_status, quarantine_until, quarantine_reason, repository_id \
+        "SELECT quarantine_status, quarantine_until, quarantine_reason, repository_id, \
+                LOWER(TRIM(checksum_sha256)) AS checksum_sha256, \
+                LOWER(TRIM(quarantine_checksum_sha256)) AS quarantined_checksum_sha256 \
          FROM artifacts WHERE id = $1 AND is_deleted = false",
     )
     .bind(artifact_id)
@@ -1397,6 +2376,8 @@ pub async fn get_status_with_repo(db: &PgPool, artifact_id: Uuid) -> Result<Quar
         quarantine_until: row.quarantine_until,
         quarantine_reason: row.quarantine_reason,
         repository_id: row.repository_id,
+        checksum_sha256: row.checksum_sha256,
+        quarantined_checksum_sha256: row.quarantined_checksum_sha256,
     })
 }
 
@@ -1858,6 +2839,81 @@ pub async fn listing_refusals_fresh(
     listing_refusals_with(db, repository_id, candidates, false).await
 }
 
+/// The live artifacts of `repository_ids` whose hold the download gate
+/// refuses now (quarantined and not expired, rejected, or a status this build
+/// does not know): what a generated index leaves out. The query of an index
+/// that aggregates or pages excludes them there (`AND a.id <> ALL($n)`).
+/// `name` narrows the answer to one package, compared case-insensitively.
+///
+/// One query, over rows that carry a hold. The gate's scan-policy half is not
+/// consulted: it evaluates one artifact at a time, and these indexes cover a
+/// whole repository for any reader. A policy that refuses an artifact when its
+/// scan finishes places a hold, which is seen here. One added or tightened
+/// after the scan refuses the download but places no hold until the next scan,
+/// so such an artifact is still listed.
+pub async fn held_listing_ids(
+    db: &PgPool,
+    repository_ids: &[Uuid],
+    name: Option<&str>,
+) -> Result<Vec<Uuid>> {
+    type HoldRow = (Uuid, Option<String>, Option<DateTime<Utc>>);
+    let rows: Vec<HoldRow> = sqlx::query_as(concat!(
+        "SELECT a.id, a.quarantine_status, a.quarantine_until FROM artifacts a \
+         WHERE a.repository_id = ANY($1) AND a.is_deleted = false \
+           AND ($2::text IS NULL OR LOWER(a.name) = LOWER($2)) AND ",
+        crate::services::index_time::pending_row_held_sql!("a"),
+    ))
+    .bind(repository_ids)
+    .bind(name)
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let now = Utc::now();
+    Ok(rows
+        .into_iter()
+        .filter(|(_, status, until)| {
+            check_download_allowed(status.as_deref(), *until, now).is_err()
+        })
+        .map(|(id, ..)| id)
+        .collect())
+}
+
+/// What an index does with the rows on hold.
+///
+/// A hosted repository leaves them out. A virtual repository lists them, and
+/// the download refuses: a client that no longer sees the held version would
+/// take another member's version in its place, which can be a stranger's
+/// package of the same name. A virtual index may still leave them out where
+/// the first member that has the package answers for all of its versions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldRows {
+    LeftOut,
+    Listed,
+}
+
+impl HeldRows {
+    pub fn in_index_of(virtual_repository: bool) -> Self {
+        if virtual_repository {
+            Self::Listed
+        } else {
+            Self::LeftOut
+        }
+    }
+
+    /// The rows the index leaves out: [`held_listing_ids`], or none.
+    pub async fn left_out(
+        self,
+        db: &PgPool,
+        repository_ids: &[Uuid],
+        name: Option<&str>,
+    ) -> Result<Vec<Uuid>> {
+        match self {
+            Self::LeftOut => held_listing_ids(db, repository_ids, name).await,
+            Self::Listed => Ok(Vec::new()),
+        }
+    }
+}
+
 async fn listing_refusals_with(
     db: &PgPool,
     repository_id: Uuid,
@@ -1961,6 +3017,49 @@ mod tests {
         );
         assert_eq!(message(&[]), neutral);
         assert!(policy_gate_refusal(&[], true).is_ok());
+    }
+
+    /// GHSA-qj5p-g25j-f7cx: a refused release says why, and a refusal
+    /// because of the content names the current digest first, so it survives
+    /// the web UI's toast (`API error 409: <JSON body>`, cut at 240
+    /// characters), and names the CLI command that sends a digest.
+    #[test]
+    fn release_refusal_names_the_changed_content() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        assert_eq!(
+            release_refusal_message(Some("released"), &b, None, None),
+            NOT_QUARANTINED
+        );
+        assert_eq!(
+            release_refusal_message(Some("quarantined"), &b, Some(&b), None),
+            NOT_QUARANTINED
+        );
+        assert_eq!(
+            release_refusal_message(Some("quarantined"), &b, None, Some(&b.to_uppercase())),
+            NOT_QUARANTINED
+        );
+        let changed = release_refusal_message(Some("quarantined"), &b, Some(&a), None);
+        let unstamped = release_refusal_message(Some("quarantined"), &b, None, None);
+        let other = release_refusal_message(Some("quarantined"), &b, Some(&b), Some(&a));
+        let cli = "ak quarantine release <id> --expected-digest <digest>";
+        assert!(changed.contains("not what was held"), "{changed}");
+        assert!(unstamped.contains("pre-upgrade"), "{unstamped}");
+        assert!(other.contains("expected_digest"), "{other}");
+        for message in [&changed, &unstamped, &other] {
+            assert!(
+                message.starts_with(&format!("Not released: now sha256:{b}")),
+                "the current digest comes first: {message}"
+            );
+            assert!(message.len() <= 180, "{} chars: {message}", message.len());
+            let toast = format!(
+                "API error 409: {}",
+                serde_json::json!({"code": "CONFLICT", "message": message})
+            );
+            assert!(toast.len() <= 240, "{} chars in the toast", toast.len());
+        }
+        for message in [&changed, &unstamped] {
+            assert!(message.contains(cli), "{message}");
+        }
     }
 
     /// [`admin_quarantine_allowed`] on a column value given as text.
@@ -3024,10 +4123,23 @@ mod tests {
     fn test_config_cache_store_and_invalidate() {
         let id = Uuid::new_v4();
         assert!(cached_repo_settings(id).is_none());
-        store_repo_settings(id, (Some(true), Some(15)));
+        store_repo_settings(id, (Some(true), Some(15)), config_epoch());
         assert_eq!(cached_repo_settings(id), Some((Some(true), Some(15))));
         invalidate_config_cache(id);
         assert!(cached_repo_settings(id).is_none());
+    }
+
+    /// Settings read before a change are not stored after its invalidation.
+    #[test]
+    fn settings_from_before_an_invalidation_are_not_cached() {
+        let both: [fn(Uuid); 2] = [invalidate_config_cache, |_| flush_config_cache()];
+        for invalidate in both {
+            let id = Uuid::new_v4();
+            let epoch = config_epoch();
+            invalidate(id);
+            store_repo_settings(id, (Some(false), None), epoch);
+            assert!(cached_repo_settings(id).is_none());
+        }
     }
 
     // DATABASE_URL-gated: covers resolve_config's cache-miss (query + populate)
@@ -3050,7 +4162,7 @@ mod tests {
         );
         // Seed a sentinel override; resolve_config must serve it from the cache
         // rather than the DB (which has no override for this repo).
-        store_repo_settings(fx.repo_id, (Some(true), Some(15)));
+        store_repo_settings(fx.repo_id, (Some(true), Some(15)), config_epoch());
         let cfg = resolve_config(&fx.pool, fx.repo_id).await;
         assert!(cfg.enabled, "cached override should be read");
         assert_eq!(cfg.duration_minutes, 15, "cached duration should be served");
@@ -3217,7 +4329,13 @@ mod tests {
 
         enable_quarantine(&fx.pool, fx.repo_id, 120).await;
         let before = Utc::now();
-        apply_upload_hold(&fx.pool, fx.repo_id, aid).await;
+        apply_upload_hold(
+            &mut fx.pool.acquire().await.expect("connection"),
+            fx.repo_id,
+            aid,
+        )
+        .await
+        .expect("hold write");
 
         let (status, until) = get_status(&fx.pool, aid).await.expect("status");
         assert_eq!(status.as_deref(), Some("quarantined"));
@@ -3233,7 +4351,13 @@ mod tests {
             return;
         };
         let aid = seed_row(&fx, "local", "com/example/b/1.0/b-1.0.jar").await;
-        apply_upload_hold(&fx.pool, fx.repo_id, aid).await;
+        apply_upload_hold(
+            &mut fx.pool.acquire().await.expect("connection"),
+            fx.repo_id,
+            aid,
+        )
+        .await
+        .expect("hold write");
         let (status, until) = get_status(&fx.pool, aid).await.expect("status");
         assert_eq!(
             status, None,
@@ -3273,7 +4397,13 @@ mod tests {
         // hosted-scoped call must also skip it.
         enable_quarantine(&fx.pool, fx.repo_id, 60).await;
         let aid = seed_row(&fx, "remote", "com/example/d/1.0/d-1.0.jar").await;
-        apply_upload_hold_hosted(&fx.pool, fx.repo_id, aid).await;
+        apply_upload_hold_hosted(
+            &mut fx.pool.acquire().await.expect("connection"),
+            fx.repo_id,
+            aid,
+        )
+        .await
+        .expect("hold write");
         let (status, until) = get_status(&fx.pool, aid).await.expect("status");
         assert_eq!(
             status, None,
@@ -3406,13 +4536,14 @@ mod tests {
             INSERT INTO scan_results (
                 id, artifact_id, repository_id, scan_type, status,
                 findings_count, critical_count, high_count, medium_count, low_count, info_count,
-                completed_at, created_at
+                completed_at, created_at, checksum_sha256
             )
             VALUES ($1, $2, $3, $4, $5, $6, $6, 0, 0, 0, 0,
                     CASE WHEN $5 = 'completed'
                          THEN NOW() - make_interval(secs => $7::double precision)
                     END,
-                    NOW() - make_interval(secs => $7::double precision))
+                    NOW() - make_interval(secs => $7::double precision),
+                    (SELECT checksum_sha256 FROM artifacts WHERE id = $2))
             "#,
         )
         .bind(scan_id)
@@ -3589,6 +4720,221 @@ mod tests {
     }
 }
 
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod release_file_hold_tests {
+    use super::*;
+
+    fn file(status: Option<QuarantineStatus>, source: Option<&str>, reason: &str) -> FileHold {
+        FileHold {
+            id: Uuid::new_v4(),
+            status,
+            until: None,
+            reason: Some(reason.to_string()),
+            source: source.map(str::to_string),
+            bytes_unchanged: true,
+            scan_found: false,
+            scan_done: true,
+        }
+    }
+
+    fn admin(reason: &str) -> FileHold {
+        file(Some(QuarantineStatus::Quarantined), Some("admin"), reason)
+    }
+
+    #[test]
+    fn upload_period_survives_a_hold_and_its_release() {
+        let now = Utc::now();
+        let until = now + Duration::minutes(30);
+        let uploaded = FileHold {
+            until: Some(until),
+            ..file(Some(QuarantineStatus::Quarantined), Some("upload"), "x")
+        };
+        let hold = HoldAction::Hold {
+            reason: "incident".to_string(),
+        };
+        let clean = file(None, None, "");
+        let held = other_file_after(&hold, &clean, &uploaded, now).expect("held");
+        assert!(held.is_permanent());
+        assert_eq!(held.source.as_deref(), Some("admin"));
+
+        // Held again for another reason, then released: before the period
+        // ends the file is back in it, afterwards it is free.
+        let again = HoldAction::Hold {
+            reason: "second look".to_string(),
+        };
+        let held = other_file_after(&again, &admin("incident"), &held, now).expect("held");
+        let named = admin("second look");
+        let back = other_file_after(&HoldAction::Release, &named, &held, now).expect("changed");
+        assert_eq!(back.until, Some(until));
+        assert_eq!(back.status, Some(QuarantineStatus::Quarantined));
+        assert_eq!(back.source.as_deref(), Some("upload"));
+        let free = other_file_after(&HoldAction::Release, &named, &held, until).expect("changed");
+        assert_eq!(free.status, Some(QuarantineStatus::Released));
+        assert_eq!(free.until, None);
+    }
+
+    /// A scan that outlasts both the upload period and the hold can still
+    /// reject the file, because the release restores the timed hold it had.
+    /// That hold is over, so the file downloads meanwhile, as without the
+    /// administrator's hold. A file whose period was decided is freed.
+    #[test]
+    fn a_release_leaves_a_running_scan_its_timed_hold() {
+        let now = Utc::now();
+        let ended = now - Duration::minutes(5);
+        let uploaded = FileHold {
+            until: Some(ended),
+            scan_done: false,
+            ..file(Some(QuarantineStatus::Quarantined), Some("upload"), "x")
+        };
+        let hold = HoldAction::Hold {
+            reason: "incident".to_string(),
+        };
+        let named = admin("incident");
+        let held = other_file_after(&hold, &file(None, None, ""), &uploaded, now).expect("held");
+        let release = |file: &FileHold| {
+            other_file_after(&HoldAction::Release, &named, file, now).expect("changed")
+        };
+        let back = release(&held);
+        assert_eq!(back.until, Some(ended));
+        assert_eq!(back.source.as_deref(), Some("upload"));
+        assert!(check_download_allowed(back.status.map(|s| s.as_str()), back.until, now).is_ok());
+
+        let never_timed = FileHold {
+            scan_done: false,
+            ..admin("incident")
+        };
+        let scanned = FileHold {
+            scan_done: true,
+            ..held
+        };
+        for freed in [never_timed, scanned] {
+            let freed = release(&freed);
+            assert_eq!(freed.status, Some(QuarantineStatus::Released));
+            assert_eq!(freed.until, None);
+        }
+    }
+
+    /// On its own, a file whose scan finds something in its upload period is
+    /// rejected. Under an administrator's hold the scan writes nothing, so the
+    /// release of the version must not free it, also after the period and
+    /// after a second hold. A file held once its scan had decided is freed.
+    #[test]
+    fn a_release_keeps_a_file_whose_scan_found_something_under_the_hold() {
+        let now = Utc::now();
+        let hold = |reason: &str| HoldAction::Hold {
+            reason: reason.to_string(),
+        };
+        let uploaded = FileHold {
+            until: Some(now + Duration::minutes(30)),
+            ..file(Some(QuarantineStatus::Quarantined), Some("upload"), "x")
+        };
+        let later = now + Duration::hours(1);
+        let held = other_file_after(&hold("one"), &file(None, None, ""), &uploaded, now)
+            .and_then(|held| other_file_after(&hold("two"), &admin("one"), &held, later))
+            .expect("held twice");
+        let found = FileHold {
+            scan_found: true,
+            ..held.clone()
+        };
+        let named = admin("two");
+        let kept = other_file_after(&HoldAction::Release, &named, &found, later).expect("kept");
+        assert!(kept.is_permanent());
+        assert!(
+            !kept.same_admin_hold(&named),
+            "not released with the version"
+        );
+        assert_eq!(
+            other_file_after(&HoldAction::Release, &named, &kept, later),
+            None
+        );
+        // A second file kept for its own findings has the same reason. An
+        // action that names one of the two leaves the other as it is.
+        let sibling = FileHold {
+            id: Uuid::new_v4(),
+            ..kept.clone()
+        };
+        for action in [HoldAction::Release, HoldAction::Reject { reason: None }] {
+            assert_eq!(
+                other_file_after(&action, &sibling, &kept, later),
+                None,
+                "{action:?}"
+            );
+        }
+        // Held again by name, it is under the hold of the version once more,
+        // and the next release of the version still keeps it.
+        let again = kept.held_by_admin("two");
+        assert!(again.same_admin_hold(&named));
+        let kept = other_file_after(&HoldAction::Release, &named, &again, later).expect("kept");
+        assert!(kept.is_permanent());
+        assert!(!kept.same_admin_hold(&named));
+
+        let decided = FileHold {
+            scan_found: true,
+            ..admin("two")
+        };
+        for free in [held, decided] {
+            let free = other_file_after(&HoldAction::Release, &named, &free, later);
+            let status = free.expect("changed").status;
+            assert_eq!(status, Some(QuarantineStatus::Released));
+        }
+    }
+
+    #[test]
+    fn other_files_keep_a_block_of_their_own() {
+        let now = Utc::now();
+        let quarantined = Some(QuarantineStatus::Quarantined);
+        let named = admin("incident");
+        let actions = [
+            HoldAction::Hold {
+                reason: "incident".to_string(),
+            },
+            HoldAction::Release,
+            HoldAction::Reject { reason: None },
+        ];
+        for own in [
+            file(quarantined, Some("scan_policy"), "incident"),
+            file(quarantined, None, "incident"),
+            admin("licence review"),
+            file(Some(QuarantineStatus::Rejected), Some("admin"), "incident"),
+            file(Some(QuarantineStatus::Unknown), Some("admin"), "incident"),
+        ] {
+            for action in &actions {
+                assert_eq!(
+                    other_file_after(action, &named, &own, now),
+                    None,
+                    "{action:?} {own:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_default_reason_does_not_pair_two_holds() {
+        let named = admin(DEFAULT_HOLD_REASON);
+        assert!(!admin(DEFAULT_HOLD_REASON).same_admin_hold(&named));
+        assert!(admin("incident").same_admin_hold(&admin("incident")));
+        let numbered = format!("{DEFAULT_HOLD_REASON} (hold 0a1b2c3d)");
+        assert!(admin(&numbered).same_admin_hold(&admin(&numbered)));
+    }
+
+    #[test]
+    fn a_rejection_reaches_only_the_files_under_the_same_hold() {
+        let now = Utc::now();
+        let reject = HoldAction::Reject {
+            reason: Some("malware".to_string()),
+        };
+        let named = admin("incident");
+        let same = other_file_after(&reject, &named, &admin("incident"), now).expect("changed");
+        assert_eq!(same.status, Some(QuarantineStatus::Rejected));
+        assert_eq!(same.reason.as_deref(), Some("malware"));
+        for status in [None, Some(QuarantineStatus::Released)] {
+            let other = file(status, None, "");
+            assert_eq!(other_file_after(&reject, &named, &other, now), None);
+        }
+    }
+}
+
 /// #4510: where a hold came from, and the 403 a scan-policy hold answers.
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
@@ -3751,7 +5097,13 @@ mod hold_source_4510_tests {
         .await
         .expect("enable quarantine");
         invalidate_config_cache(fx.repo_id);
-        apply_upload_hold(&fx.pool, fx.repo_id, upload).await;
+        apply_upload_hold(
+            &mut fx.pool.acquire().await.expect("connection"),
+            fx.repo_id,
+            upload,
+        )
+        .await
+        .expect("hold write");
         quarantine_now(&fx.pool, admin, Some("incident".into()))
             .await
             .expect("quarantine now");
@@ -4036,5 +5388,309 @@ mod listing_refusals_4288_tests {
             "a direct policy delete is not seen while cached"
         );
         assert!(after_label.is_empty(), "the label write dropped the cache");
+    }
+}
+
+/// GHSA-7jgx-44vm-93pr: the reset that lapses a running upload hold and the
+/// hold that replaces it must share one transaction. Split across two, the
+/// hold does not land; `apply_upload_hold` then warns.
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod reset_and_hold_share_one_transaction_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers::{enable_proxy_quarantine, Fixture};
+
+    /// A row under a running upload hold, or one whose window ran out an
+    /// hour after it was written.
+    async fn held_row(fx: &Fixture, path: &str, lapsed: bool) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key, quarantine_status, quarantine_until, \
+             quarantine_source, updated_at) \
+             VALUES ($1, $2, 'pkg', 1, repeat('a', 64), 'application/octet-stream', $2, \
+                     'quarantined', \
+                     CASE WHEN $3 THEN NOW() - INTERVAL '1 hour' ELSE NOW() + INTERVAL '1 hour' END, \
+                     'upload', NOW() - INTERVAL '2 hours') \
+             RETURNING id",
+        )
+        .bind(fx.repo_id)
+        .bind(path)
+        .bind(lapsed)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("held row")
+    }
+
+    /// Write other bytes over the row through the reset, as an upsert does.
+    async fn overwrite(conn: &mut sqlx::PgConnection, id: Uuid) {
+        sqlx::query(concat!(
+            "UPDATE artifacts SET ",
+            hold_reset_on_new_bytes_sql!("$2"),
+            "checksum_sha256 = $2, updated_at = NOW() WHERE id = $1"
+        ))
+        .bind(id)
+        .bind("b".repeat(64))
+        .execute(&mut *conn)
+        .await
+        .expect("overwrite");
+    }
+
+    #[tokio::test]
+    async fn a_hold_applied_in_another_transaction_is_detected() {
+        let Some(fx) = Fixture::setup("local", "generic").await else {
+            return;
+        };
+        enable_proxy_quarantine(&fx.pool, fx.repo_id, 60).await;
+        let same = held_row(&fx, "same/1.0/x.bin", false).await;
+        let split = held_row(&fx, "split/1.0/x.bin", false).await;
+        let lapsed = held_row(&fx, "lapsed/1.0/x.bin", true).await;
+
+        let mut tx = fx.pool.begin().await.unwrap();
+        overwrite(&mut tx, same).await;
+        let same_applied = apply_upload_hold(&mut tx, fx.repo_id, same).await.unwrap();
+        tx.commit().await.unwrap();
+
+        let mut tx = fx.pool.begin().await.unwrap();
+        overwrite(&mut tx, split).await;
+        tx.commit().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let mut tx = fx.pool.begin().await.unwrap();
+        let split_applied = apply_upload_hold(&mut tx, fx.repo_id, split).await.unwrap();
+        let split_seen = reset_in_another_transaction(&mut tx, split).await;
+        let lapsed_seen = reset_in_another_transaction(&mut tx, lapsed).await;
+        let same_seen = reset_in_another_transaction(&mut tx, same).await;
+        tx.rollback().await.unwrap();
+        fx.teardown().await;
+
+        assert!(same_applied, "one transaction: the fresh hold lands");
+        assert!(!same_seen, "a freshly held row is not a split reset");
+        assert!(
+            !split_applied,
+            "split across transactions the hold does not land"
+        );
+        assert!(split_seen, "and the split is recognised for the warning");
+        assert!(
+            !lapsed_seen,
+            "a window that simply ran out is not a split reset"
+        );
+    }
+}
+
+/// GHSA-qj5p-g25j-f7cx: every digest-bound hold write compares the stored
+/// checksum case-insensitively, as `release_bound` does: a row whose checksum
+/// was stored in uppercase is matched by the lowercase digest a client sends.
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod bound_writes_ignore_checksum_case_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers::Fixture;
+
+    const UPPER: &str = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+
+    async fn row(fx: &Fixture, path: &str, status: Option<&str>, source: Option<&str>) -> Uuid {
+        sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key, quarantine_status, quarantine_source) \
+             VALUES ($1, $2, 'pkg', 1, $3, 'application/octet-stream', $2, $4, $5) \
+             RETURNING id",
+        )
+        .bind(fx.repo_id)
+        .bind(path)
+        .bind(UPPER)
+        .bind(status)
+        .bind(source)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("row")
+    }
+
+    async fn status(fx: &Fixture, id: Uuid) -> Option<String> {
+        sqlx::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
+            .bind(id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("status")
+    }
+
+    #[tokio::test]
+    async fn reject_quarantine_now_and_ack_release_match_an_uppercase_checksum() {
+        let Some(fx) = Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let lower = UPPER.to_ascii_lowercase();
+        let digest = format!("sha256:{lower}");
+        let held = row(&fx, "a/1.0/a.bin", Some("quarantined"), Some("admin")).await;
+        let open = row(&fx, "b/1.0/b.bin", None, None).await;
+        let policy = row(&fx, "c/1.0/c.bin", Some("quarantined"), Some("scan_policy")).await;
+
+        let rejected = reject_bound(&fx.pool, held, None, Some(&digest)).await;
+        let quarantined = quarantine_now_bound(&fx.pool, open, None, Some(&digest)).await;
+        let mut grading = Grading::begin(&fx.pool, policy).await.expect("grading");
+        let released =
+            release_cleared_scan_policy_hold(&mut grading, policy, None, "test", &lower).await;
+        let released = grading.finish(released).await;
+        let after = (
+            status(&fx, held).await,
+            status(&fx, open).await,
+            status(&fx, policy).await,
+        );
+        fx.teardown().await;
+
+        assert!(rejected.is_ok(), "reject: {rejected:?}");
+        assert!(quarantined.is_ok(), "quarantine now: {quarantined:?}");
+        assert!(matches!(released, Ok(true)), "ack release: {released:?}");
+        assert_eq!(after.0.as_deref(), Some("rejected"));
+        assert_eq!(after.1.as_deref(), Some("quarantined"));
+        assert_eq!(after.2.as_deref(), Some("released"));
+    }
+}
+
+/// GHSA-qj5p-g25j-f7cx: an action without a digest binds to the bytes read
+/// now only at the path a tag push writes in an OCI repository, in every
+/// format the OCI handler serves. Any other row is an ordinary file.
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod manifest_path_binding_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers::Fixture;
+    use crate::models::repository::RepositoryFormat;
+
+    /// A row held over `a…` whose bytes were then replaced by `b…`.
+    async fn swapped_row(fx: &Fixture, path: &str) -> Uuid {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+             content_type, storage_key, quarantine_status, quarantine_source) \
+             VALUES ($1, $2, 'pkg', 1, repeat('a', 64), 'application/octet-stream', $2, \
+                     'quarantined', 'admin') \
+             RETURNING id",
+        )
+        .bind(fx.repo_id)
+        .bind(path)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("held row");
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = repeat('b', 64) WHERE id = $1")
+            .bind(id)
+            .execute(&fx.pool)
+            .await
+            .expect("swap the bytes");
+        id
+    }
+
+    async fn status(fx: &Fixture, id: Uuid) -> Option<String> {
+        sqlx::query_scalar("SELECT quarantine_status FROM artifacts WHERE id = $1")
+            .bind(id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("status")
+    }
+
+    #[tokio::test]
+    async fn only_a_pushed_oci_manifest_binds_to_the_bytes_read_now() {
+        let Some(fx) = Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let mut failures = Vec::new();
+        for format in RepositoryFormat::ALL {
+            let key = format.as_key();
+            sqlx::query("UPDATE repositories SET format = $2::repository_format WHERE id = $1")
+                .bind(fx.repo_id)
+                .bind(key)
+                .execute(&fx.pool)
+                .await
+                .expect("set the format");
+            let oci = format.handler_key() == "oci";
+            for (path, pushed) in [
+                (format!("v2/{key}/manifests/1.0"), oci),
+                (format!("{key}/manifests/1.0"), false),
+                (format!("{key}/1.0/manifest.json"), false),
+                (format!("{key}/1.0/list.manifest.json"), false),
+            ] {
+                let id = swapped_row(&fx, &path).await;
+                let bound = hold_binding(&fx.pool, id, None).await.expect("binding");
+                if bound != pushed.then(|| "b".repeat(64)) {
+                    failures.push(format!("{key} {path}: bound to {bound:?}"));
+                }
+                let released = release_bound(&fx.pool, id, None).await;
+                if released.is_ok() != pushed {
+                    failures.push(format!("{key} {path}: release answered {released:?}"));
+                }
+            }
+        }
+        fx.teardown().await;
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Blocking needs no binding: without a digest, a rejection and a
+    /// quarantine land on the file whatever bytes it holds by then. The
+    /// renewed hold keeps the digest it was first placed on, so a release
+    /// without a digest still does not free the new bytes.
+    #[tokio::test]
+    async fn reject_and_quarantine_now_still_block_a_swapped_file() {
+        let Some(fx) = Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let rejected_id = swapped_row(&fx, "a/manifest.json").await;
+        let held_id = swapped_row(&fx, "b/manifest.json").await;
+        let rejected = reject_bound(&fx.pool, rejected_id, None, None).await;
+        let held = quarantine_now_bound(&fx.pool, held_id, None, None).await;
+        let released = release_bound(&fx.pool, held_id, None).await;
+        let after = (status(&fx, rejected_id).await, status(&fx, held_id).await);
+        fx.teardown().await;
+
+        assert!(rejected.is_ok(), "reject: {rejected:?}");
+        assert!(held.is_ok(), "quarantine now: {held:?}");
+        assert!(
+            matches!(released, Err(AppError::Conflict(_))),
+            "release without a digest: {released:?}"
+        );
+        assert_eq!(after.0.as_deref(), Some("rejected"));
+        assert_eq!(after.1.as_deref(), Some("quarantined"));
+    }
+    /// With a digest the swapped file no longer holds, the action is refused.
+    /// It must not move on to another file that holds those bytes, as it does
+    /// for an OCI tag that moved.
+    #[tokio::test]
+    async fn an_action_with_a_digest_stays_on_the_file_it_names() {
+        let Some(fx) = Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let named = swapped_row(&fx, "a/manifest.json").await;
+        let copy = swapped_row(&fx, "b/manifest.json").await;
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = repeat('a', 64) WHERE id = $1")
+            .bind(copy)
+            .execute(&fx.pool)
+            .await
+            .expect("a second file with the first bytes");
+        let digest = format!("sha256:{}", "a".repeat(64));
+
+        let released = release_bound(&fx.pool, named, Some(&digest)).await;
+        let after_release = status(&fx, copy).await;
+        let rejected = reject_bound(&fx.pool, named, None, Some(&digest)).await;
+        let after_reject = status(&fx, copy).await;
+        sqlx::query("UPDATE artifacts SET quarantine_status = NULL WHERE id = $1")
+            .bind(copy)
+            .execute(&fx.pool)
+            .await
+            .expect("lift the hold of the second file");
+        let held = quarantine_now_bound(&fx.pool, named, None, Some(&digest)).await;
+        let after_hold = status(&fx, copy).await;
+        let named_after = status(&fx, named).await;
+        fx.teardown().await;
+
+        for (action, outcome) in [
+            ("release", &released),
+            ("reject", &rejected),
+            ("quarantine", &held),
+        ] {
+            assert!(
+                matches!(outcome, Err(AppError::Conflict(_))),
+                "{action}: {outcome:?}"
+            );
+        }
+        assert_eq!(after_release.as_deref(), Some("quarantined"));
+        assert_eq!(after_reject.as_deref(), Some("quarantined"));
+        assert_eq!(after_hold, None);
+        assert_eq!(named_after.as_deref(), Some("quarantined"));
     }
 }

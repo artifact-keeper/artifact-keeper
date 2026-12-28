@@ -40,11 +40,9 @@ const QUEUE_RESTORED_PUSH_SQL: &str = r#"
         claimed_by = NULL,
         claim_token = NULL,
         claim_expires_at = NULL
-    -- An in-flight push is left alone: it is already delivering the artifact.
-    -- Known gap: if a delete for the same peer is also in flight, the push and
-    -- the delete race and their order on the peer is not guaranteed. That
-    -- needs three overlapping operations (in-flight push, in-flight delete and
-    -- the restore), so it is not handled here.
+    -- An in-flight push is left alone: it is already delivering the artifact,
+    -- and no delete of it is in flight beside it (the sync worker's claim
+    -- sends the two one after the other).
     WHERE sync_tasks.status <> 'in_progress'
     "#;
 
@@ -74,6 +72,231 @@ const CANCEL_SUPERSEDED_DELETE_TASKS_SQL: &str = r#"
       AND artifact_id = $1
     "#;
 
+/// The `sync_tasks.task_type` of the removal of a rejected artifact from a
+/// peer. Not `'delete'`, which addresses the peer copy by path alone: this one
+/// names the rejected sha256 and the peer compares it.
+///
+/// An older replica takes every task that is no `'delete'` for a push, so it
+/// never sends this one as a delete by path. With the fix of
+/// GHSA-rphp-f8hv-jhq3 (1.13.2, 1.12.8, 1.11.16) it holds the task back while
+/// the artifact is rejected. An older one pushes the artifact and marks the
+/// retraction completed.
+pub(crate) const RETRACT_TASK: &str = "retract";
+
+/// Queue a [`RETRACT_TASK`] at the push/mirror subscribers of a repository that
+/// this instance sent the bytes of a rejected artifact to. `$hit` narrows the
+/// rejected rows (`hit`), `$rest` the result: `sent` is one delivery of the
+/// rejected bytes (`peer_instance_id`, `artifact_id`, `sha256` and the push's
+/// `completed_at`), `a` its artifact.
+///
+/// What was sent is read from the push (`content_sha256`), not from the
+/// artifact, which can have other bytes by now: an OCI tag that moved, a
+/// versioned path uploaded again. The retraction carries that sha256. For an
+/// OCI manifest every row of the repository that sent the digest counts, as
+/// the download gate refuses all of them. They are refused also when the
+/// rejected row itself is in the trash (GHSA-x3pm-8w29-7whr), so it counts here
+/// too; only live rows get a task. The push of an index that lists the
+/// manifest counts too (`in_index`): it delivers the manifest by digest under
+/// the index's image, also when the manifest has no push of its own, and can
+/// deliver it again after a retraction it was running beside. A manifest that
+/// has only a tag here has no row at the path the index delivered it to; the
+/// rejected row then stands for it, and the worker names that path too
+/// (`retraction_paths`). Not when that row's own push is on record with other
+/// bytes: one task holds one sha256, and the two would replace each other on
+/// every pass.
+///
+/// A push from before the column has none. Then bytes must have been sent
+/// (`bytes_transferred`, 0 when the peer had the artifact already) and the
+/// artifact stands for them, unless its row was written after the push and may
+/// have other bytes since. That says nothing for an `.rpm` in a repository with
+/// a `repodata_depth`, where the trigger of migration 247 stamps the row on any
+/// update, the rejection included. And it says nothing about the
+/// children of an index: 1.11 sent an index as a single file. A peer without
+/// either record is left alone.
+///
+/// The worker claims the higher priority first. A retraction gets 200, above an
+/// upload (0) and a whole-repository pass (100), so a fresh rejection does not
+/// wait for a steady stream of pushes. `$backlog` is the priority for pushes
+/// without a recorded sha256: below all pushes for the sweep, whose first
+/// passes after the upgrade queue every old rejection. A pending task is only
+/// ever raised.
+macro_rules! queue_retractions_sql {
+    ($hit:literal, $backlog:literal, $rest:literal) => {
+        concat!(
+            r#"
+    INSERT INTO sync_tasks (
+        peer_instance_id, artifact_id, task_type, status, priority,
+        target_repository_id, target_repository_key, target_path, content_sha256
+    )
+    WITH rejected AS (
+        SELECT hit.id, hit.repository_id, hit.checksum_sha256 AS sha256,
+               "#,
+            crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("hit"),
+            r#" AS is_manifest
+        FROM artifacts hit
+        WHERE hit.quarantine_status = 'rejected'
+          AND (hit.is_deleted = false OR ("#,
+            crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("hit"),
+            " AND ",
+            crate::services::oci_manifests::oci_repository_sql!("hit"),
+            r#"))
+          AND "#,
+            $hit,
+            r#"
+    ),
+    wanted AS (
+        SELECT rejected.*, rejected.sha256 AS pushed_sha256, false AS in_index
+        FROM rejected
+        UNION ALL
+        SELECT rejected.*, SUBSTRING(omr.parent_digest FROM 8)::bpchar, true
+        FROM rejected
+        JOIN oci_manifest_refs omr
+          ON omr.repository_id = rejected.repository_id
+         AND omr.child_digest = 'sha256:' || rejected.sha256
+        WHERE rejected.is_manifest
+    ),
+    pushed AS (
+        SELECT w.id, w.repository_id, w.sha256, w.is_manifest, w.in_index,
+               s.id AS source_id, s.path AS source_path,
+               p.peer_instance_id, p.completed_at, true AS recorded
+        FROM wanted w
+        JOIN sync_tasks p
+          ON p.content_sha256 = w.pushed_sha256
+         AND p.task_type = 'push'
+        JOIN artifacts s
+          ON s.id = p.artifact_id
+         AND s.repository_id = w.repository_id
+        UNION ALL
+        SELECT w.id, w.repository_id, w.sha256, w.is_manifest, w.in_index,
+               s.id, s.path,
+               p.peer_instance_id, p.completed_at, false
+        FROM wanted w
+        JOIN artifacts s
+          ON s.repository_id = w.repository_id
+         AND s.checksum_sha256 = w.pushed_sha256
+        JOIN sync_tasks p
+          ON p.artifact_id = s.id
+         AND p.task_type = 'push'
+         AND p.content_sha256 IS NULL
+         AND p.bytes_transferred > 0
+        WHERE NOT w.in_index
+          AND (
+              s.updated_at <= p.completed_at
+              OR (s.path LIKE '%.rpm' AND ak_rpm_repodata_depth(s.repository_id) > 0)
+          )
+    ),
+    sent AS (
+        SELECT pushed.peer_instance_id, pushed.completed_at, pushed.sha256, pushed.recorded,
+               CASE WHEN pushed.in_index THEN COALESCE((
+                   SELECT child.id
+                   FROM artifacts child
+                   WHERE child.repository_id = pushed.repository_id
+                     AND child.path = split_part(pushed.source_path, '/manifests/', 1)
+                                      || '/manifests/sha256:' || pushed.sha256
+               ), CASE WHEN pushed.source_path LIKE 'v2/%/manifests/%' AND NOT EXISTS (
+                   SELECT 1
+                   FROM sync_tasks own
+                   WHERE own.peer_instance_id = pushed.peer_instance_id
+                     AND own.artifact_id = pushed.id
+                     AND own.task_type = 'push'
+                     AND own.content_sha256 <> pushed.sha256
+               ) THEN pushed.id END) ELSE pushed.source_id END AS artifact_id
+        FROM pushed
+        JOIN artifacts s ON s.id = pushed.source_id
+        WHERE pushed.source_id = pushed.id
+           OR (pushed.is_manifest AND "#,
+            crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("s"),
+            r#")
+    )
+    SELECT DISTINCT ON (sent.peer_instance_id, sent.artifact_id)
+           sent.peer_instance_id, sent.artifact_id, 'retract', 'pending'::sync_status,
+           CASE WHEN sent.recorded THEN 200 ELSE "#,
+            $backlog,
+            r#" END,
+           r.id, r.key, a.path, sent.sha256
+    FROM sent
+    JOIN artifacts a ON a.id = sent.artifact_id AND a.is_deleted = false
+    JOIN repositories r ON r.id = a.repository_id
+    JOIN peer_instances pi ON pi.id = sent.peer_instance_id
+    JOIN peer_repo_subscriptions prs
+      ON prs.peer_instance_id = sent.peer_instance_id
+     AND prs.repository_id = a.repository_id
+    WHERE pi.is_local = false
+      AND prs.sync_enabled = true
+      AND prs.replication_mode::text IN ('push', 'mirror')
+      AND "#,
+            $rest,
+            r#"
+    ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
+        status = 'pending',
+        retry_count = 0,
+        redrive_count = 0,
+        redrive_after = NULL,
+        unreachable_since = NULL,
+        error_message = NULL,
+        started_at = NULL,
+        completed_at = NULL,
+        claimed_by = NULL,
+        claim_token = NULL,
+        claim_expires_at = NULL,
+        target_repository_id = EXCLUDED.target_repository_id,
+        target_repository_key = EXCLUDED.target_repository_key,
+        target_path = EXCLUDED.target_path,
+        content_sha256 = EXCLUDED.content_sha256,
+        priority = CASE WHEN sync_tasks.status = 'pending'
+                        THEN GREATEST(sync_tasks.priority, EXCLUDED.priority)
+                        ELSE EXCLUDED.priority END
+    WHERE sync_tasks.status <> 'in_progress'
+    RETURNING peer_instance_id, target_repository_key, target_path
+    "#
+        )
+    };
+}
+
+/// A retraction queued for a rejected artifact.
+#[derive(Debug, sqlx::FromRow)]
+pub struct QueuedRetraction {
+    pub peer_instance_id: Uuid,
+    pub target_repository_key: Option<String>,
+    pub target_path: Option<String>,
+}
+
+/// The retractions of the artifact `$1` that was just rejected.
+const QUEUE_REJECTED_RETRACTIONS_SQL: &str = queue_retractions_sql!(
+    "hit.id = $1",
+    "200",
+    "true ORDER BY sent.peer_instance_id, sent.artifact_id, sent.completed_at DESC"
+);
+
+/// The retractions no rejection queued, at most `$1` per pass: the rejected
+/// bytes were sent to the peer, and no retraction of them has been queued or
+/// has finished since. That is a push that was already being sent when the
+/// rejection was written, a rejection written by a release that did not
+/// retract, and one that found the task in flight for other bytes. A finished
+/// retraction is newer than the push, so the next pass leaves it alone; a
+/// failed one is the retry and re-drive passes' to handle.
+const QUEUE_MISSED_RETRACTIONS_SQL: &str = queue_retractions_sql!(
+    "true",
+    "-1",
+    r#"NOT EXISTS (
+          SELECT 1
+          FROM sync_tasks d
+          WHERE d.peer_instance_id = sent.peer_instance_id
+            AND d.artifact_id = sent.artifact_id
+            AND d.task_type = 'retract'
+            AND d.content_sha256 = sent.sha256
+            AND d.status <> 'cancelled'
+            AND (
+                d.status IN ('pending', 'in_progress')
+                OR d.completed_at IS NULL
+                OR sent.completed_at IS NULL
+                OR d.completed_at >= sent.completed_at
+            )
+      )
+    ORDER BY sent.peer_instance_id, sent.artifact_id, sent.completed_at DESC
+    LIMIT $1"#
+);
+
 /// Fill in the peer address of the delete tasks already queued for the
 /// artifacts `$1` of repository `$2` (key `$3`) that do not carry one yet (a
 /// task queued before migration 340, or by an older replica), so they still
@@ -95,7 +318,8 @@ const ADDRESS_QUEUED_DELETE_TASKS_SQL: &str = r#"
 /// Queue an addressed delete for every artifact `$1` of repository `$2` (key
 /// `$3`) to every push/mirror subscriber, before the rows are hard-deleted
 /// (#5624). A finished delete of a trashed artifact is kept (the peer already
-/// removed it); any other delete that is not in flight is re-armed.
+/// removed it) unless a push of it is still being sent; any other delete that
+/// is not in flight is re-armed.
 const QUEUE_REMOVAL_DELETE_TASKS_SQL: &str = r#"
     INSERT INTO sync_tasks (
         peer_instance_id, artifact_id, task_type, status, priority,
@@ -132,7 +356,49 @@ const QUEUE_REMOVAL_DELETE_TASKS_SQL: &str = r#"
               SELECT 1 FROM artifacts x
               WHERE x.id = sync_tasks.artifact_id AND x.is_deleted = false
           )
+          OR EXISTS (
+              SELECT 1 FROM sync_tasks p
+              WHERE p.peer_instance_id = sync_tasks.peer_instance_id
+                AND p.artifact_id = sync_tasks.artifact_id
+                AND p.task_type = 'push'
+                AND p.status = 'in_progress'
+          )
       )
+    "#;
+
+/// Queue an addressed delete of artifact `$2` to peer `$1`, which a push has
+/// just reached, when the artifact is trashed here. A delete that is still to
+/// be sent, or is being retried, is left as it is; a finished or cancelled one
+/// is older than the push and is sent again. The row is locked (`FOR SHARE`)
+/// so a restore in progress is waited for: the restore queues its own push,
+/// and this must not follow it with a delete.
+const QUEUE_DELETE_OF_TRASHED_PUSH_SQL: &str = r#"
+    INSERT INTO sync_tasks (
+        peer_instance_id, artifact_id, task_type, status, priority,
+        target_repository_id, target_repository_key, target_path
+    )
+    SELECT $1, a.id, 'delete', 'pending', 0, r.id, r.key, a.path
+    FROM artifacts a
+    JOIN repositories r ON r.id = a.repository_id
+    WHERE a.id = $2
+      AND a.is_deleted = true
+    FOR SHARE OF a
+    ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
+        status = 'pending',
+        retry_count = 0,
+        redrive_count = 0,
+        redrive_after = NULL,
+        unreachable_since = NULL,
+        error_message = NULL,
+        started_at = NULL,
+        completed_at = NULL,
+        claimed_by = NULL,
+        claim_token = NULL,
+        claim_expires_at = NULL,
+        target_repository_id = EXCLUDED.target_repository_id,
+        target_repository_key = EXCLUDED.target_repository_key,
+        target_path = EXCLUDED.target_path
+    WHERE sync_tasks.status IN ('completed', 'cancelled')
     "#;
 
 /// Queue one pending sync task per artifact of repository `$2` for peer `$1`,
@@ -256,7 +522,11 @@ pub struct PublishedArtifact<'a> {
     pub created_at: DateTime<Utc>,
 }
 
-const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
+/// Never the push of an artifact rejected here: it would be withheld, and a
+/// push left `completed` is what [`QUEUE_MISSED_RETRACTIONS_SQL`]
+/// finds when it landed after the retraction.
+const REARM_SUPERSEDED_PUSH_SQL: &str = concat!(
+    r#"
     UPDATE sync_tasks st
     SET status = 'pending',
         retry_count = 0,
@@ -276,6 +546,9 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
       AND st.status IN ('completed', 'failed', 'cancelled')
       AND a.id = st.artifact_id
       AND a.is_deleted = false
+      AND NOT "#,
+    crate::services::oci_manifests::rejected_row_sql!("a"),
+    r#"
       AND (
           (
               r.versioning_enabled
@@ -287,7 +560,9 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
               FROM sync_tasks d
               WHERE d.peer_instance_id = st.peer_instance_id
                 AND d.artifact_id = st.artifact_id
-                AND d.task_type = 'delete'
+                -- A retraction removed the bytes an earlier push delivered:
+                -- an OCI tag that has moved since must be pushed again.
+                AND d.task_type IN ('delete', 'retract')
                 AND (
                     d.status IN ('pending', 'in_progress')
                     OR (d.status <> 'cancelled' AND d.completed_at > st.completed_at)
@@ -347,7 +622,8 @@ const REARM_SUPERSEDED_PUSH_SQL: &str = r#"
               AND a.updated_at > COALESCE(st.completed_at, st.created_at)
           )
       )
-"#;
+"#
+);
 
 /// Peer instance status
 #[derive(Debug, Clone, Copy, PartialEq, sqlx::Type)]
@@ -1404,6 +1680,76 @@ impl PeerInstanceService {
         Ok(queued)
     }
 
+    /// Take an artifact that was just rejected here back from the peers this
+    /// instance sent it to: queue a [`RETRACT_TASK`] for the row and, for an
+    /// OCI manifest, for every live row that sent its digest, also a tag that
+    /// has moved since. Runs on the connection
+    /// that wrote the rejection, so the two commit together. The peer removes
+    /// its copy only while that has the rejected sha256. Returns the tasks
+    /// queued or re-armed.
+    pub async fn queue_rejected_retractions(
+        conn: &mut sqlx::PgConnection,
+        artifact_id: Uuid,
+    ) -> Result<u64> {
+        sqlx::query(QUEUE_REJECTED_RETRACTIONS_SQL)
+            .bind(artifact_id)
+            .execute(conn)
+            .await
+            .map(|r| r.rows_affected())
+            .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Queue the retractions no rejection queued
+    /// ([`QUEUE_MISSED_RETRACTIONS_SQL`]), at most `limit` of them, and return
+    /// them.
+    pub async fn queue_missed_retractions(&self, limit: i64) -> Result<Vec<QueuedRetraction>> {
+        sqlx::query_as(QUEUE_MISSED_RETRACTIONS_SQL)
+            .bind(limit)
+            .fetch_all(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Queue the delete a push to `peer_instance_id` needs behind it because
+    /// `artifact_id` was trashed meanwhile
+    /// ([`QUEUE_DELETE_OF_TRASHED_PUSH_SQL`]). Returns whether one was queued.
+    pub async fn queue_delete_of_trashed_push(
+        &self,
+        peer_instance_id: Uuid,
+        artifact_id: Uuid,
+    ) -> Result<bool> {
+        sqlx::query(QUEUE_DELETE_OF_TRASHED_PUSH_SQL)
+            .bind(peer_instance_id)
+            .bind(artifact_id)
+            .execute(&self.db)
+            .await
+            .map(|r| r.rows_affected() == 1)
+            .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Push an artifact again to a peer that just removed the bytes an earlier
+    /// push delivered, when it has other bytes here now (a moved OCI tag). Not
+    /// while it is rejected here ([`REARM_SUPERSEDED_PUSH_SQL`]).
+    pub async fn rearm_push_after_retraction(
+        &self,
+        peer_instance_id: Uuid,
+        artifact_id: Uuid,
+    ) -> Result<bool> {
+        let push: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM sync_tasks \
+             WHERE peer_instance_id = $1 AND artifact_id = $2 AND task_type = 'push'",
+        )
+        .bind(peer_instance_id)
+        .bind(artifact_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        match push {
+            Some(id) => self.rearm_superseded_push(id, None, None).await,
+            None => Ok(false),
+        }
+    }
+
     /// Put a finished push task back to `pending` when the artifact it
     /// delivered has since changed. `sent_checksum` and `sent_metadata`
     /// describe what the finished push carried (its content checksum and
@@ -2116,6 +2462,15 @@ mod tests {
             (
                 "QUEUE_REMOVAL_DELETE_TASKS_SQL",
                 QUEUE_REMOVAL_DELETE_TASKS_SQL,
+            ),
+            (
+                "QUEUE_REJECTED_RETRACTIONS_SQL",
+                QUEUE_REJECTED_RETRACTIONS_SQL,
+            ),
+            ("QUEUE_MISSED_RETRACTIONS_SQL", QUEUE_MISSED_RETRACTIONS_SQL),
+            (
+                "QUEUE_DELETE_OF_TRASHED_PUSH_SQL",
+                QUEUE_DELETE_OF_TRASHED_PUSH_SQL,
             ),
             ("REARM_SUPERSEDED_PUSH_SQL", REARM_SUPERSEDED_PUSH_SQL),
             (

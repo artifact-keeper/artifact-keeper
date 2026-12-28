@@ -366,6 +366,9 @@ async fn download_cookbook(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
+            .await?;
 
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
 
@@ -506,8 +509,27 @@ async fn upload_cookbook(
     if existing.is_some() {
         return Err((StatusCode::CONFLICT, "Cookbook version already exists").into_response());
     }
+    // GHSA-2f3m-rx6c-qp6f: the path keeps the name's case while downloads
+    // match it case-insensitively, so a case variant of a live or trashed
+    // version is the same release at another path.
+    super::refuse_version_at_other_path(
+        &state.db,
+        repo.id,
+        (&cookbook_name, &cookbook_version, &artifact_path),
+        super::VersionIdentity::Exact,
+        || (StatusCode::CONFLICT, "Cookbook version already exists").into_response(),
+    )
+    .await?;
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
+    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
+    super::purge_tombstone_for_republish(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Chef,
+        repo.id,
+        &artifact_path,
+        &digests.sha256,
+    )
+    .await?;
 
     // Stream the staged tarball into the repo's StorageBackend, from local
     // scratch or by copying the object the backend already staged (#4990).
@@ -577,10 +599,11 @@ async fn upload_cookbook(
     .fetch_one(&mut *tx)
     .await
     .map_err(crate::api::handlers::db_err)?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(axum::response::IntoResponse::into_response)?;
     tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),

@@ -7,7 +7,8 @@ proxy cache beforehand, so the fleet is served from the cache.
 
 ## 1. Store the environment
 
-Ingest the lockfile once (`pixi.lock` or `conda-lock.yml`):
+Ingest the lockfile once (`pixi.lock` or `conda-lock.yml`). An API token needs
+the `write:artifacts` scope:
 
 ```bash
 curl -X POST "$AK/api/v1/repositories/conda-internal/environments?filename=pixi.lock&name=ci-env" \
@@ -19,6 +20,8 @@ The stored environment records each package's URL and sha256. An environment
 ingested before 1.13.0 has neither: ingest it again before warming from it.
 
 ## 2. Start the warm
+
+An API token needs `write:artifacts` here too, and to cancel a warm:
 
 ```bash
 curl -X POST "$AK/api/v1/conda/conda/warm" \
