@@ -1,5 +1,5 @@
 -- no-transaction
--- 486_sbom_components_sbom_name_id_index.sql
+-- 509_sbom_components_sbom_name_id_index.sql
 -- Serves the paged component listing (`WHERE sbom_id = $1 ORDER BY name, id
 -- LIMIT/OFFSET`): the existing `idx_sbom_components_sbom_id` forces a sort of
 -- every component of the SBOM for each page, this one returns them in order.
