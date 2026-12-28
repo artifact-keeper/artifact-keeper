@@ -2,8 +2,9 @@
 //!
 //! Given a CVE id (or a single artifact), report **who is exposed**: the
 //! users — or anonymous clients — that downloaded an affected artifact,
-//! plus a bounded per-repository classification of how widely each affected
-//! repository is reachable. Read-only; joins the existing CVE seam
+//! **which** affected artifacts were downloaded (#5494), and a bounded
+//! per-repository classification of how widely each affected repository is
+//! reachable. Read-only; joins the existing CVE seam
 //! (`scan_findings.cve_id` / `scan_findings.artifact_id`) to the per-user
 //! download attribution shipped in #2365 (`download_statistics.user_id` /
 //! `ip_address`).
@@ -178,6 +179,9 @@ const MAX_IPS_PER_DOWNLOADER: u32 = 50;
 /// Cap on the `affected_repos` block. `summary.affected_repo_count` remains
 /// the true total even when the list is truncated.
 const MAX_AFFECTED_REPOS: u32 = 200;
+/// Cap on distinct usernames sampled per affected artifact (#5494). The
+/// download and downloader counts stay exact.
+const MAX_DOWNLOADERS_PER_ARTIFACT: u32 = 20;
 /// Fraction of active users (the same population the enumeration draws from —
 /// including admins and service accounts) at/above which a restricted repo's
 /// accessible set is treated as "effectively everyone" — the page body is
@@ -288,6 +292,144 @@ fn push_download_window(
     }
 }
 
+/// Append the joins and filters shared by the affected-artifacts list and its
+/// pagination total (#5494). Joining `download_statistics` makes the list
+/// "artifacts that carry the finding and have been downloaded"; a user filter
+/// narrows both which artifacts appear and the counts attributed to them.
+fn push_affected_artifacts_downloads(
+    builder: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    from: Option<chrono::DateTime<chrono::Utc>>,
+    to: Option<chrono::DateTime<chrono::Utc>>,
+    repository_id: Option<Uuid>,
+    user_id: Option<Uuid>,
+) {
+    builder.push(
+        " JOIN artifacts a ON a.id = f.artifact_id \
+         JOIN repositories r ON r.id = a.repository_id \
+         JOIN download_statistics d ON d.artifact_id = f.artifact_id \
+         LEFT JOIN users u ON u.id = d.user_id WHERE TRUE",
+    );
+    push_download_window(builder, from, to);
+    if let Some(repository_id) = repository_id {
+        builder
+            .push(" AND a.repository_id = ")
+            .push_bind(repository_id);
+    }
+    if let Some(user_id) = user_id {
+        builder.push(" AND d.user_id = ").push_bind(user_id);
+    }
+}
+
+/// `ORDER BY` for the affected-artifacts page (#5494), validated against a
+/// fixed allowlist so no request text reaches SQL. `a.id` is the unique last
+/// sort key, keeping pages disjoint when rows tie (#6794).
+fn affected_artifacts_order(sort_by: Option<&str>, sort_order: Option<&str>) -> Result<String> {
+    let column = match sort_by {
+        None | Some("repository") => "r.key, a.name, a.version, a.path",
+        Some("name") => "a.name, a.version, r.key, a.path",
+        Some("downloads") => "download_count",
+        Some("last_download") => "last_download",
+        Some(other) => {
+            return Err(AppError::Validation(format!(
+                "invalid sort_by '{other}': expected repository, name, downloads or last_download"
+            )));
+        }
+    };
+    let direction = match sort_order {
+        None | Some("asc") => "ASC",
+        Some("desc") => "DESC",
+        Some(other) => {
+            return Err(AppError::Validation(format!(
+                "invalid sort_order '{other}': expected asc or desc"
+            )));
+        }
+    };
+    Ok(format!("{column} {direction} NULLS LAST, a.id {direction}"))
+}
+
+/// One page of affected artifacts and the exact total matching the filters
+/// (#5494).
+async fn affected_artifacts_page(
+    db: &sqlx::PgPool,
+    target: &BlastRadiusTarget,
+    query: &BlastRadiusQuery,
+    order: &str,
+    from: Option<chrono::DateTime<chrono::Utc>>,
+    to: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(Vec<AffectedArtifact>, i64, u32, u32)> {
+    let (offset, limit, page, per_page) =
+        blast_page_bounds(query.artifact_page, query.artifact_per_page);
+
+    let mut count_builder = sqlx::QueryBuilder::new("SELECT COUNT(DISTINCT a.id) FROM ");
+    push_affected_artifacts(&mut count_builder, target);
+    push_affected_artifacts_downloads(
+        &mut count_builder,
+        from,
+        to,
+        query.repository_id,
+        query.user_id,
+    );
+    let total: i64 = count_builder
+        .build_query_scalar()
+        .fetch_one(db)
+        .await
+        .map_err(db_err)?;
+
+    // One row per affected artifact: the DISTINCT findings CTE prevents
+    // multiple findings for the same CVE from multiplying its downloads.
+    let mut page_builder = sqlx::QueryBuilder::new(format!(
+        "SELECT a.id AS artifact_id, a.repository_id, r.key AS repository_key, \
+         a.name, a.version, a.path, COUNT(*) AS download_count, \
+         COUNT(DISTINCT d.user_id) AS downloader_user_count, \
+         bool_or(d.user_id IS NULL) AS anonymous_download_present, \
+         (COALESCE(ARRAY_AGG(DISTINCT u.username) \
+          FILTER (WHERE u.username IS NOT NULL), ARRAY[]::varchar[]))[1:{}] \
+          AS downloader_usernames, \
+         MIN(d.downloaded_at) AS first_download, \
+         MAX(d.downloaded_at) AS last_download FROM ",
+        MAX_DOWNLOADERS_PER_ARTIFACT
+    ));
+    push_affected_artifacts(&mut page_builder, target);
+    push_affected_artifacts_downloads(
+        &mut page_builder,
+        from,
+        to,
+        query.repository_id,
+        query.user_id,
+    );
+    page_builder
+        .push(" GROUP BY a.id, a.repository_id, r.key, a.name, a.version, a.path ORDER BY ")
+        .push(order)
+        .push(" LIMIT ")
+        .push_bind(limit)
+        .push(" OFFSET ")
+        .push_bind(offset);
+    let rows: Vec<BlastArtifactRow> = page_builder
+        .build_query_as()
+        .fetch_all(db)
+        .await
+        .map_err(db_err)?;
+
+    let items = rows
+        .into_iter()
+        .map(|r| AffectedArtifact {
+            artifact_id: r.artifact_id,
+            repository_id: r.repository_id,
+            repository_key: r.repository_key,
+            name: r.name,
+            version: r.version,
+            path: r.path,
+            download_count: r.download_count,
+            downloader_user_count: r.downloader_user_count,
+            anonymous_download_present: r.anonymous_download_present.unwrap_or(false),
+            downloader_usernames: r.downloader_usernames,
+            first_download: r.first_download,
+            last_download: r.last_download,
+        })
+        .collect();
+    Ok((items, total, page, per_page))
+}
+
 /// Query parameters shared by the blast-radius endpoints.
 #[derive(Debug, Default, Deserialize, IntoParams)]
 pub struct BlastRadiusQuery {
@@ -299,6 +441,20 @@ pub struct BlastRadiusQuery {
     pub page: Option<u32>,
     /// Downloaders per page (1..=100, default 20).
     pub per_page: Option<u32>,
+    /// Restrict `affected_artifacts` to one repository (#5494).
+    pub repository_id: Option<Uuid>,
+    /// Restrict `affected_artifacts` to artifacts downloaded by this user, and
+    /// count only that user's downloads for them (#5494).
+    pub user_id: Option<Uuid>,
+    /// Order of `affected_artifacts`: `repository` (default), `name`,
+    /// `downloads` or `last_download` (#5494). Unknown values answer 400.
+    pub sort_by: Option<String>,
+    /// `asc` (default) or `desc` (#5494). Unknown values answer 400.
+    pub sort_order: Option<String>,
+    /// 1-based page over the affected-artifacts list (#5494).
+    pub artifact_page: Option<u32>,
+    /// Affected artifacts per page (1..=100, default 20; #5494).
+    pub artifact_per_page: Option<u32>,
 }
 
 /// Echo of what the blast radius was computed for.
@@ -377,6 +533,47 @@ pub struct BlastDownloader {
     pub last_download: chrono::DateTime<chrono::Utc>,
     /// Sample of distinct client IPs (bounded; counts stay exact).
     pub ip_addresses: Vec<String>,
+}
+
+/// One affected artifact and its download exposure in the requested window
+/// (#5494): the artifact list the blast-radius report was missing.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AffectedArtifact {
+    pub artifact_id: Uuid,
+    pub repository_id: Uuid,
+    pub repository_key: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub path: String,
+    /// Download events in the window (or of the filtered user).
+    pub download_count: i64,
+    /// Distinct authenticated users who downloaded it in the window.
+    pub downloader_user_count: i64,
+    /// Whether any download in the window was anonymous.
+    pub anonymous_download_present: bool,
+    /// Sample of distinct usernames who downloaded it (bounded; counts stay
+    /// exact). `None` users (anonymous or deleted) are omitted.
+    pub downloader_usernames: Vec<String>,
+    pub first_download: chrono::DateTime<chrono::Utc>,
+    pub last_download: chrono::DateTime<chrono::Utc>,
+}
+
+/// Internal row shape for the affected-artifacts query. `bool_or` yields NULL
+/// over an empty set, exactly as in [`SummaryRow`].
+#[derive(sqlx::FromRow)]
+struct BlastArtifactRow {
+    artifact_id: Uuid,
+    repository_id: Uuid,
+    repository_key: String,
+    name: String,
+    version: Option<String>,
+    path: String,
+    download_count: i64,
+    downloader_user_count: i64,
+    anonymous_download_present: Option<bool>,
+    downloader_usernames: Vec<String>,
+    first_download: chrono::DateTime<chrono::Utc>,
+    last_download: chrono::DateTime<chrono::Utc>,
 }
 
 /// Coverage token: proxy-cached content WAS searched for this target.
@@ -464,6 +661,16 @@ pub struct BlastRadiusResponse {
     pub total_downloaders: i64,
     pub page: u32,
     pub per_page: u32,
+    /// Affected artifacts that were downloaded in the window, with their
+    /// per-artifact download attribution (#5494). Ordered by `sort_by` /
+    /// `sort_order`; `repository_id` and `user_id` filter this list without
+    /// changing the target-wide summary, `affected_repos` or `downloaders`.
+    pub affected_artifacts: Vec<AffectedArtifact>,
+    /// Total affected artifacts matching the filters and window — the
+    /// pagination total for `affected_artifacts`.
+    pub total_affected_artifacts: i64,
+    pub artifact_page: u32,
+    pub artifact_per_page: u32,
 }
 
 fn require_admin(auth: &AuthExtension) -> Result<()> {
@@ -589,6 +796,8 @@ async fn blast_radius_core(
     let (offset, limit, page, per_page) = blast_page_bounds(query.page, query.per_page);
     let from = parse_rfc3339_bound(query.from.as_deref(), "from")?;
     let to = parse_rfc3339_bound(query.to.as_deref(), "to")?;
+    let artifact_order =
+        affected_artifacts_order(query.sort_by.as_deref(), query.sort_order.as_deref())?;
 
     // Aggregate exposure counts over the (deduped artifacts × downloads)
     // join. Single bounded aggregate; acceptable for an admin-only report.
@@ -687,6 +896,8 @@ async fn blast_radius_core(
         .collect();
 
     let proxy_exposure = proxy_blast_radius(db, &target, from, to).await?;
+    let (affected_artifacts, total_affected_artifacts, artifact_page, artifact_per_page) =
+        affected_artifacts_page(db, &target, query, &artifact_order, from, to).await?;
 
     Ok(BlastRadiusResponse {
         target: BlastRadiusTargetInfo {
@@ -707,6 +918,10 @@ async fn blast_radius_core(
         total_downloaders,
         page,
         per_page,
+        affected_artifacts,
+        total_affected_artifacts,
+        artifact_page,
+        artifact_per_page,
     })
 }
 
