@@ -610,8 +610,10 @@ async fn download_archive(
         &proxy_helpers::StoredRow {
             repo: &repo,
             filename: &filename,
+            artifact_id: artifact.id,
             storage_key: &artifact.storage_key,
             size_bytes: artifact.size_bytes,
+            is_head: ctx.is_head,
         },
         PubArchive {
             name: pkg_name,
@@ -770,8 +772,40 @@ async fn upload_package(
             "Package version already exists",
         ));
     }
+    // GHSA-2f3m-rx6c-qp6f: the path keeps the name's case while downloads
+    // match it case-insensitively, so a case variant of a live or trashed
+    // version is the same release at another path.
+    let taken = super::version_taken_at_other_path(
+        &state.db,
+        repo.id,
+        (pkg_name, pkg_version, &artifact_path),
+        super::VersionIdentity::Exact,
+    )
+    .await
+    .map_err(crate::api::handlers::db_err)?;
+    if let Some(taken) = taken {
+        return Err(pub_error_response(
+            StatusCode::CONFLICT,
+            "CONFLICT",
+            &match taken {
+                super::VersionTaken::Live => "Package version already exists".to_string(),
+                super::VersionTaken::Trashed => super::TRASHED_VERSION_MESSAGE.to_string(),
+                super::VersionTaken::Reserved(path) => {
+                    crate::services::release_ledger::reserved_release_message(&path)
+                }
+            },
+        ));
+    }
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
+    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
+    super::purge_tombstone_for_republish(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Pub,
+        repo.id,
+        &artifact_path,
+        &digests.sha256,
+    )
+    .await?;
 
     // Stream the staged archive into the repo's StorageBackend, from local
     // scratch or by copying the object the backend already staged (#4990).
@@ -2787,6 +2821,8 @@ mod scan_on_proxy_4107 {
             for uri in [
                 format!("/{key}/packages/{NAME}/versions/1.0.0%3Fx.tar.gz"),
                 format!("/{key}/packages/{NAME}%3B/versions/1.0.0.tar.gz"),
+                // Encoded twice: the upstream would decode what is left.
+                format!("/{key}/packages/{NAME}/versions/1%252e0.0.tar.gz"),
             ] {
                 let (status, _, _) = crate::api::handlers::test_db_helpers::send_with_headers(
                     crate::api::handlers::test_db_helpers::router_anon(

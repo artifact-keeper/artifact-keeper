@@ -265,6 +265,9 @@ async fn download_plugin(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
+            .await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
@@ -438,8 +441,27 @@ async fn upload_plugin(
     if existing.is_some() {
         return Err((StatusCode::CONFLICT, "Plugin version already exists").into_response());
     }
+    // GHSA-2f3m-rx6c-qp6f: the path keeps the name's case while downloads
+    // match it case-insensitively, so a case variant of a live or trashed
+    // version is the same release at another path.
+    super::refuse_version_at_other_path(
+        &state.db,
+        repo.id,
+        (&plugin_name, &plugin_version, &artifact_path),
+        super::VersionIdentity::Exact,
+        || (StatusCode::CONFLICT, "Plugin version already exists").into_response(),
+    )
+    .await?;
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
+    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
+    super::purge_tombstone_for_republish(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Jetbrains,
+        repo.id,
+        &artifact_path,
+        &computed_sha256,
+    )
+    .await?;
 
     // Store the file — from local scratch or by copying the object the
     // repository's backend already staged (#4990). `put_staged_body` performs

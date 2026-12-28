@@ -1847,8 +1847,11 @@ pub async fn record_lint_findings(
             .await
             .map_err(dberr)?
             .ok_or_else(|| AppError::NotFound("artifact not found".to_string()))?;
+    // The lint of the bytes the row holds now (GHSA-g5cx-gp8x-3whr): after an
+    // overwrite, the previous bytes' lint is neither carried onto the new
+    // bytes nor taken as their unchanged lint.
     let previous: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM scan_results WHERE artifact_id = $1 AND scan_type = $2 \
+        "SELECT id FROM current_scan_results WHERE artifact_id = $1 AND scan_type = $2 \
            AND status = 'completed' \
          ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 1",
     )
@@ -2034,11 +2037,12 @@ pub fn summarise(findings: Vec<RecordedFinding>) -> LintSummary {
     }
 }
 
-/// The current lint verdict (acknowledgements applied).
+/// The current lint verdict (acknowledgements applied), of the bytes the row
+/// holds now.
 pub async fn lint_summary(db: &PgPool, artifact_id: Uuid) -> Result<LintSummary> {
     let dberr = |e: sqlx::Error| AppError::Database(e.to_string());
     let current: Option<(Uuid, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
-        "SELECT id, completed_at FROM scan_results WHERE artifact_id = $1 AND scan_type = $2 \
+        "SELECT id, completed_at FROM current_scan_results WHERE artifact_id = $1 AND scan_type = $2 \
            AND status = 'completed' \
          ORDER BY completed_at DESC NULLS LAST, created_at DESC LIMIT 1",
     )

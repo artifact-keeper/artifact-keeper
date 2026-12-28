@@ -1881,6 +1881,9 @@ async fn upload_chunk(
     // user who started it.
     let repo = resolve_incus_repo(&state.db, &repo_key).await?;
     let session = get_owned_session(&state.db, session_id, repo.id, user_id).await?;
+    // The gate `start_chunked_upload` applies: the flag may have been set
+    // after the session was started.
+    repo.reject_if_promotion_only(false)?;
     let temp_path = PathBuf::from(&session.storage_temp_path);
     let prefix = mount_prefix_from_uri(&original_uri);
 
@@ -2373,6 +2376,9 @@ async fn complete_chunked_upload(
     // the user who started it.
     let repo = resolve_incus_repo(&state.db, &repo_key).await?;
     let session = get_owned_session(&state.db, session_id, repo.id, user_id).await?;
+    // The gate `start_chunked_upload` applies: the flag may have been set
+    // after the session was started.
+    repo.reject_if_promotion_only(false)?;
     // A shared-staging session (#4302) is assembled in THIS replica's staging
     // root, whichever replica started it; an earlier version's session keeps
     // the local file it recorded.
@@ -4973,6 +4979,42 @@ mod cross_repo_session_regression_tests {
 
         cleanup_second_repo(&f.pool, repo_b_id).await;
         f.teardown().await;
+    }
+
+    /// A repository made promotion-only while a session is open takes neither
+    /// another chunk nor the completion; the session can still be cancelled.
+    #[tokio::test]
+    async fn open_session_follows_the_promotion_only_flag() {
+        let Some(f) = tdh::Fixture::setup("local", "incus").await else {
+            return;
+        };
+        let session_id = start_session(&f).await;
+        let send = |method: &'static str, body: &'static [u8]| {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(format!("/{}/uploads/{}", f.repo_key, session_id))
+                .body(Body::from(body))
+                .expect("build session request");
+            tdh::send(f.router_with_auth(router()), req)
+        };
+        let (chunk_open, _) = send("PATCH", b"chunk").await;
+        f.set_promotion_only(true).await;
+        let (chunk_refused, _) = send("PATCH", b"chunk").await;
+        let (complete_refused, _) = send("PUT", b"").await;
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM incus_upload_sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("session status");
+        let (cancelled, _) = send("DELETE", b"").await;
+        f.teardown().await;
+
+        assert_eq!(chunk_open, StatusCode::ACCEPTED);
+        assert_eq!(chunk_refused, StatusCode::CONFLICT);
+        assert_eq!(complete_refused, StatusCode::CONFLICT);
+        assert_eq!(status, "receiving", "no finalize was claimed");
+        assert!(cancelled.is_success(), "{cancelled}");
     }
 
     /// #5244: deleting a scanned image takes its findings out of the

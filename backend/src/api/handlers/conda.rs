@@ -7383,13 +7383,48 @@ async fn download_package(
     .await
     .map_err(|e| e.into_response())?;
 
-    // #4579: a matching conditional request is answered before the storage
-    // read, with the validators the 200 would carry.
     let validator = PackageValidator {
         sha256: artifact.checksum_sha256.clone(),
         size_bytes: None,
         last_modified: Some(artifact.updated_at),
     };
+    // A row a scanning Remote holds goes through the scan gate, as a package
+    // it proxies does: before a validator is answered, and whole, since the
+    // route applies the client's range to the response it returns.
+    if serve_key.scannable
+        && proxy_helpers::stored_row_scan_policy(&state, &repo)
+            .await?
+            .is_some()
+    {
+        let proxy_helpers::StoredRowBody { body, scan } = proxy_helpers::open_stored_row(
+            &state,
+            storage.as_ref(),
+            &proxy_helpers::StoredRow {
+                repo: &repo,
+                filename: &filename,
+                artifact_id: artifact.id,
+                storage_key: &artifact.storage_key,
+                size_bytes: artifact.size_bytes,
+                is_head: ctx.is_head,
+            },
+            StoredCondaPackage,
+        )
+        .await?;
+        let response = proxy_helpers::StoredRowBody::stamp(
+            scan,
+            stored_package_response(&artifact, &filename, Body::from_stream(body)),
+        );
+        let response = finish_package_response(&request_headers, response, Some(&validator), true);
+        if response.status() == StatusCode::OK
+            && range_counts_as_download(&request_headers, ctx.is_head)
+        {
+            crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+        }
+        return Ok(response);
+    }
+
+    // #4579: a matching conditional request is answered before the storage
+    // read, with the validators the 200 would carry.
     let unread = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_LENGTH, artifact.size_bytes.to_string())
@@ -7444,27 +7479,35 @@ async fn download_package(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
+            .await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
 
-    let response = Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, conda_package_content_type(&filename))
-        .header(
-            "Content-Disposition",
-            format!("attachment; filename=\"{}\"", filename),
-        )
-        .header(CONTENT_LENGTH, artifact.size_bytes.to_string())
-        .header("X-Checksum-SHA256", &artifact.checksum_sha256)
-        .body(Body::from_stream(stream))
-        .unwrap();
+    let response = stored_package_response(&artifact, &filename, Body::from_stream(stream));
     Ok(finish_package_response(
         &request_headers,
         response,
         Some(&validator),
         false,
     ))
+}
+
+/// The whole-file 200 for a package served from its `artifacts` row.
+fn stored_package_response(artifact: &HostedPackageRow, filename: &str, body: Body) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, conda_package_content_type(filename))
+        .header(
+            "Content-Disposition",
+            format!("attachment; filename=\"{}\"", filename),
+        )
+        .header(CONTENT_LENGTH, artifact.size_bytes.to_string())
+        .header("X-Checksum-SHA256", &artifact.checksum_sha256)
+        .body(body)
+        .unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -7482,13 +7525,17 @@ async fn download_package(
 /// package route (#4365 item 1), cached under `{subdir}/{filename}`, the key
 /// the streaming path has always used. `.conda` and `.tar.bz2` are packages;
 /// anything else the route proxies (`repodata_from_packages.json`, ...)
-/// streams as before.
+/// streams as before. A name with a `%` counts as a package: the upstream
+/// decodes it, so its ending here (`x%2econda`) does not say what it is. So
+/// does an ending in another case (`x.CONDA`), which an upstream that ignores
+/// case answers with the package.
 fn conda_package_serve_key(
     subdir: &str,
     filename: &str,
 ) -> crate::services::proxy_service::ProxyServeKey {
     crate::services::proxy_service::proxy_serve_key(&format!("{subdir}/{filename}"), |file| {
-        is_conda_package(file)
+        file.contains('%')
+            || crate::services::proxy_service::path_names_package(file, &[".conda", ".tar.bz2"])
     })
 }
 
@@ -7722,12 +7769,8 @@ impl proxy_helpers::ScannedProxyFile for CondaScannedPackage<'_> {
         bytes: &Bytes,
         digest: &str,
     ) -> proxy_helpers::ProxyScanIdentity {
-        use crate::services::scanner_service::{hosted_upload_pin, pin_agrees_with_content};
-        let requested = CondaNativeHandler::parse_package_filename(req.filename).ok();
-        let pin = requested.as_ref().and_then(|(name, version, _)| {
-            hosted_upload_pin("conda", req.filename, name, Some(version))
-        });
-        match pin {
+        use crate::services::scanner_service::pin_agrees_with_content;
+        match conda_file_pin(req.filename) {
             Some(pin) if pin_agrees_with_content(bytes, &pin, req.filename) => {
                 proxy_helpers::ProxyScanIdentity::Established(pin)
             }
@@ -7772,6 +7815,44 @@ impl proxy_helpers::ScannedProxyFile for CondaScannedPackage<'_> {
         pending: bool,
     ) -> Response {
         conda_scanned_package_response(req.filename, body, pending)
+    }
+}
+
+/// The `name@version` pin a conda package's file name requests, if it parses.
+fn conda_file_pin(filename: &str) -> Option<crate::services::scanner_service::ExpectedComponent> {
+    let (name, version, _) = CondaNativeHandler::parse_package_filename(filename).ok()?;
+    crate::services::scanner_service::hosted_upload_pin("conda", filename, &name, Some(&version))
+}
+
+/// The conda rule for a stored row of a scanning Remote: the identity
+/// [`CondaScannedPackage`] gives a proxied package of the same name.
+struct StoredCondaPackage;
+
+impl crate::api::handlers::proxy_scan_archive::ArchiveKind for StoredCondaPackage {
+    const LABEL: &'static str = "conda package";
+    const CONTENT_TYPE: &'static str = "application/octet-stream";
+
+    fn requested(&self) -> String {
+        "the package its file name names".to_string()
+    }
+
+    fn identity(
+        &self,
+        filename: &str,
+        bytes: &Bytes,
+    ) -> crate::api::handlers::proxy_scan_archive::ArchiveIdentity {
+        use crate::api::handlers::proxy_scan_archive::ArchiveIdentity;
+        use crate::services::scanner_service::pin_agrees_with_content;
+        match conda_file_pin(filename) {
+            Some(pin) if pin_agrees_with_content(bytes, &pin, filename) => {
+                ArchiveIdentity::Pinned(pin)
+            }
+            _ => ArchiveIdentity::Disagrees(
+                "the package's info/index.json does not declare the name and version in its \
+                 file name"
+                    .to_string(),
+            ),
+        }
     }
 }
 
@@ -9443,6 +9524,10 @@ async fn store_attestation(
     user_id: uuid::Uuid,
     headers: &HeaderMap,
 ) -> Result<Response, Response> {
+    // An attestation is release content like the package it vouches for;
+    // promotion copies it along with the package.
+    repo.reject_if_promotion_only(false)?;
+
     // Enforce attestation-specific body size limit (H3)
     if body.len() > ATTESTATION_MAX_BODY_SIZE {
         return Err((
@@ -10196,9 +10281,9 @@ async fn fetch_attestation(
     filename: &str,
 ) -> Result<Response, Response> {
     let artifact_path = build_conda_artifact_path(subdir, filename);
-    let row: Option<(serde_json::Value,)> = sqlx::query_as(
+    let row: Option<(uuid::Uuid, serde_json::Value)> = sqlx::query_as(
         r#"
-        SELECT am.metadata
+        SELECT a.id, am.metadata
         FROM artifacts a
         JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1 AND a.path = $2 AND a.is_deleted = false
@@ -10214,10 +10299,16 @@ async fn fetch_attestation(
         (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error").into_response()
     })?;
 
-    let metadata =
+    let (artifact_id, metadata) =
         row.ok_or_else(|| (StatusCode::NOT_FOUND, "Package not found").into_response())?;
 
-    let attestation = metadata.0.get("attestation").ok_or_else(|| {
+    // The attestation follows its package, as the `.sigs` sidecar does
+    // ([`load_hosted_sidecar`]).
+    crate::services::quarantine_service::check_artifact_download(&state.db, artifact_id)
+        .await
+        .map_err(|e| e.into_response())?;
+
+    let attestation = metadata.get("attestation").ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
             "No attestation found for this package",
@@ -10752,6 +10843,14 @@ async fn store_conda_package(
         return Err((StatusCode::CONFLICT, "Package already exists").into_response());
     }
 
+    super::publish_quota::preflight_publish_quota(
+        &state.db,
+        repo.id,
+        super::publish_quota::PublishAt::Path(&artifact_path),
+        content.len() as i64,
+    )
+    .await?;
+
     super::cleanup_soft_deleted_artifact_checked(
         &state.db,
         &crate::models::repository::RepositoryFormat::Conda,
@@ -10761,14 +10860,6 @@ async fn store_conda_package(
     )
     .await
     .map_err(|e| e.into_response())?;
-
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        content.len() as i64,
-    )
-    .await?;
     // Store the file
     let storage_key = build_conda_storage_key(&repo.id, subdir, filename);
     let storage = state
@@ -20980,6 +21071,54 @@ mod attestation_verification_tests {
         .expect("read artifact_metadata")
     }
 
+    /// The `/attestation` of a package follows the package's own download
+    /// decision, as its `.sigs` sidecar does.
+    #[tokio::test]
+    async fn attestation_of_a_held_package_is_refused() {
+        let Some(fx) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        seed_wheel(&fx).await;
+        let artifact_id = seeded_artifact_id(&fx).await;
+        sqlx::query(
+            "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+             VALUES ($1, 'conda', $2)",
+        )
+        .bind(artifact_id)
+        .bind(serde_json::json!({"attestation": {"note": "attestation-marker"}}))
+        .execute(&fx.pool)
+        .await
+        .expect("store an attestation");
+        let get = || {
+            tdh::send(
+                write_router(&fx),
+                tdh::get(format!("/{}/noarch/{WHL_NAME}/attestation", fx.repo_key)),
+            )
+        };
+        let before = get().await;
+        let mut held = Vec::new();
+        for (status, want) in [
+            ("quarantined", StatusCode::CONFLICT),
+            ("rejected", StatusCode::FORBIDDEN),
+        ] {
+            sqlx::query("UPDATE artifacts SET quarantine_status = $2 WHERE id = $1")
+                .bind(artifact_id)
+                .bind(status)
+                .execute(&fx.pool)
+                .await
+                .expect("hold the package");
+            held.push((get().await, want));
+        }
+        fx.teardown().await;
+
+        assert_eq!(before.0, StatusCode::OK, "control: served before the hold");
+        for ((status, body), want) in held {
+            let body = String::from_utf8_lossy(&body).into_owned();
+            assert_eq!(status, want, "{body}");
+            assert!(!body.contains("attestation-marker"), "{body}");
+        }
+    }
+
     /// THE #4155 regression: with `CONDA_ATTESTATION_REQUIRE_VERIFIED` at its
     /// fail-closed default, the unsigned payload the old endpoint stored
     /// verbatim must now be refused — and nothing may be left behind.
@@ -21595,6 +21734,47 @@ mod attestation_verification_tests {
         assert_eq!(audit["stored"], false, "{audit}");
         assert_eq!(audit["package"]["name"], "acme-core", "{audit}");
         fx.teardown().await;
+    }
+
+    /// GHSA-qchq-8492-m8vr: a `promotion_only` repository refuses an
+    /// attestation the way it refuses the package upload, on both routes and
+    /// for an administrator too. With the flag cleared the same request is
+    /// stored.
+    #[tokio::test]
+    async fn attestation_is_refused_on_a_promotion_only_repository() {
+        let Some(fx) = key_fixture(vec![format!("acme-ci={COSIGN_PUB}")]).await else {
+            return;
+        };
+        fx.set_promotion_only(true).await;
+        let (plain, plain_body) = tdh::send(write_router(&fx), put_key_attestation(&fx)).await;
+        let mut request = put_key_attestation(&fx);
+        *request.uri_mut() = format!("/session{}", request.uri()).parse().unwrap();
+        let app = tdh::router_with_auth_ext(
+            token_router(),
+            fx.state.clone(),
+            tdh::admin_auth(fx.user_id, &fx.username),
+        );
+        let (token, token_body) = tdh::send(app, request).await;
+        let stored = stored_metadata(&fx).await;
+
+        fx.set_promotion_only(false).await;
+        let (open, open_body) = tdh::send(write_router(&fx), put_key_attestation(&fx)).await;
+        fx.teardown().await;
+
+        for (route, status, body) in [("plain", plain, &plain_body), ("token", token, &token_body)]
+        {
+            let body = String::from_utf8_lossy(body);
+            assert_eq!(status, StatusCode::CONFLICT, "{route}: {body}");
+            assert!(body.contains("publish via promotion"), "{route}: {body}");
+        }
+        let attested = stored.as_ref().and_then(|m| m.get("attestation"));
+        assert!(attested.is_none(), "nothing stored: {attested:?}");
+        assert_eq!(
+            open,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&open_body)
+        );
     }
 
     /// #4709: a body that is not JSON is refused and audited as rejected.
@@ -25481,6 +25661,38 @@ mod scan_on_proxy_tests {
         bzip2_compress(&info_tar(name, version))
     }
 
+    fn stored_row_case(
+        _mock: &str,
+    ) -> crate::api::handlers::proxy_scan_archive::test_support::ArchiveCase {
+        let file = "storedrow-1.0.0-0.conda";
+        crate::api::handlers::proxy_scan_archive::test_support::ArchiveCase {
+            format: "conda",
+            router,
+            uri: Box::new(move |key| format!("/{key}/noarch/{file}")),
+            package_path: format!("/noarch/{file}"),
+            extra: Vec::new(),
+            body: conda_v2("storedrow", "1.0.0"),
+            recorded_path: format!("noarch/{file}"),
+            file: file.to_string(),
+            pin: conda_file_pin(file),
+        }
+    }
+
+    /// A package row the scanning Remote holds itself passes the scan gate, as
+    /// a proxied package does.
+    #[tokio::test]
+    async fn a_stored_row_of_a_scanning_remote_is_gated() {
+        crate::api::handlers::proxy_scan_archive::test_support::stored_row_is_gated(
+            stored_row_case,
+            crate::api::handlers::proxy_scan_archive::test_support::StoredRowSeed {
+                path: build_conda_artifact_path("noarch", "storedrow-1.0.0-0.conda"),
+                name: "storedrow".to_string(),
+                version: "1.0.0".to_string(),
+            },
+        )
+        .await;
+    }
+
     fn digest_of(bytes: &[u8]) -> String {
         proxy_helpers::sha256_hex(&Bytes::copy_from_slice(bytes))
     }
@@ -25593,6 +25805,76 @@ mod scan_on_proxy_tests {
                 .await;
             self.fx.teardown().await;
         }
+    }
+
+    /// A package whose ending is still percent-encoded does not get past the
+    /// gate of a scanning Remote as "not a package": it is a 400 and nothing
+    /// is fetched. The plain name is held by the gate.
+    #[tokio::test]
+    async fn an_encoded_package_name_does_not_skip_the_scan_gate() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(conda_v2("x", "1.0")))
+            .mount(&server)
+            .await;
+        let Some(rig) = RemoteRig::new(&server.uri(), None).await else {
+            return;
+        };
+        configure_scan(&rig.fx.pool, rig.fx.repo_id, "fail_closed", None).await;
+
+        let mut encoded = Vec::new();
+        for rel in [
+            "noarch/x-1.0-0%252econda",
+            "noarch/x-1.0-0.cond%2561",
+            "noarch/x-1.0-0.tar%252ebz2",
+        ] {
+            encoded.push((rel, rig.get(rel).await.0));
+        }
+        let hits_encoded = server.received_requests().await.unwrap_or_default().len();
+        let (plain, _, _) = rig.get("noarch/x-1.0-0.conda").await;
+        let hits_plain = server.received_requests().await.unwrap_or_default().len();
+        rig.teardown(&[]).await;
+
+        for (rel, status) in encoded {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{rel}");
+        }
+        assert_eq!(hits_encoded, 0, "nothing reached the upstream");
+        assert_ne!(plain, StatusCode::OK, "the gate holds the plain name");
+        assert_ne!(plain, StatusCode::BAD_REQUEST, "the plain name is valid");
+        assert!(hits_plain > 0, "the plain name is fetched to be scanned");
+    }
+
+    /// `x.CONDA` is held by a `fail_closed` Remote like `x.conda`. Without the
+    /// rule it streamed as a channel document: 200. The control, a document
+    /// the package route proxies, still streams.
+    #[tokio::test]
+    async fn a_package_ending_in_another_case_does_not_skip_the_scan_gate() {
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(conda_v2("x", "1.0")))
+            .mount(&server)
+            .await;
+        let Some(rig) = RemoteRig::new(&server.uri(), None).await else {
+            return;
+        };
+        configure_scan(&rig.fx.pool, rig.fx.repo_id, "fail_closed", None).await;
+
+        let mut held = Vec::new();
+        for rel in [
+            "noarch/x-1.0-0.conda",
+            "noarch/x-1.0-0.CONDA",
+            "noarch/x-1.0-0.Tar.BZ2",
+        ] {
+            held.push((rel, rig.get(rel).await.0));
+        }
+        let (document, _, headers) = rig.get("noarch/repodata_from_packages.json").await;
+        rig.teardown(&[]).await;
+
+        for (rel, status) in held {
+            assert_eq!(status, StatusCode::LOCKED, "{rel}");
+        }
+        assert_eq!(document, StatusCode::OK);
+        assert!(headers.get("X-AK-Scan").is_none());
     }
 
     fn assert_scan_blocked(status: StatusCode, body: &[u8], headers: &HeaderMap, file: &str) {
@@ -26308,6 +26590,16 @@ mod serve_key_4365_tests {
             ("noarch", "certifi-2022.12.7-pyhd8ed1ab_0.conda", true),
             ("linux-64", "numpy-1.26.4-py312h_0.tar.bz2", true),
             ("noarch", "repodata_from_packages.json", false),
+            // Encoded: the upstream reads another name than the ending here.
+            ("noarch", "x-1.0-0%2econda", true),
+            ("noarch", "x-1.0-0.cond%61", true),
+            ("noarch", "x-1.0-0.tar%2Ebz2", true),
+            // Another case: the same file to an upstream that ignores it.
+            ("noarch", "x-1.0-0.CONDA", true),
+            ("noarch", "x-1.0-0.Tar.BZ2", true),
+            ("noarch", "repodata.json.zst", false),
+            ("noarch", "repodata_shards.msgpack.zst", false),
+            ("noarch", "current_repodata.json.bz2", false),
         ] {
             let key = conda_package_serve_key(subdir, file);
             assert_eq!(key.cache_key, format!("{subdir}/{file}"));

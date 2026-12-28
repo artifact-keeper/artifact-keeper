@@ -2150,7 +2150,7 @@ fn validate_upstream_response_status(
 /// Used by [`ProxyService::validate_cache_path`] so a doubly-encoded request
 /// cannot smuggle a dot segment past validation and have the URL parser decode it
 /// back into one afterwards.
-fn is_dot_segment(segment: &str) -> bool {
+pub(crate) fn is_dot_segment(segment: &str) -> bool {
     let lower = segment.to_ascii_lowercase();
     matches!(lower.as_str(), "." | "%2e")
         || matches!(lower.as_str(), ".." | ".%2e" | "%2e." | "%2e%2e")
@@ -3394,7 +3394,14 @@ pub(crate) fn normalize_cache_path(path: &str) -> &str {
 /// * `#` anywhere is refused.
 /// * In the path part (before the first `?`), any segment with `;`, an
 ///   ASCII control character or a `%` not followed by two hex digits is
-///   refused. Valid escapes (`%2F`, `%20`) and Go's `!` case-escaping pass.
+///   refused. Valid escapes (`%2F`, `%20`) and Go's `!` case-escaping pass,
+///   except an escape no path needs ([`has_needless_escape`]): `x%2etgz` is
+///   `x.tgz` to the upstream and another name to every check made here.
+/// * A `.` or `..` segment in the path part is refused: URL parsing folds it,
+///   so the request would leave the path that was checked, up to the
+///   upstream's root. A path that is also a cache key is refused by
+///   [`ProxyService::validate_cache_path`] already; this covers the fetches
+///   that are not cached or are cached under another key.
 /// * A `?` must start a query the handler built: non-empty and with no `/`,
 ///   so a decoded `?` inside a path (`x.jar?/../y.pom`, `x.jar?`) cannot
 ///   push the rest of the path into the query string.
@@ -3420,6 +3427,12 @@ pub(crate) fn check_upstream_fetch_path(fetch_path: &str) -> Result<()> {
     if has_ambiguous_path_chars(path) {
         return refuse("';', '\\', control characters or a '%' that is not a valid escape");
     }
+    if has_needless_escape(path) {
+        return refuse("a percent-encoded letter, digit, '-', '.', '_' or '%'");
+    }
+    if path.split('/').any(is_dot_segment) {
+        return refuse("a '.' or '..' segment");
+    }
     // URL parsing trims trailing spaces, so `x.jar ` would fetch `x.jar`.
     if query.is_none() && path.ends_with(' ') {
         return refuse("a trailing space");
@@ -3428,6 +3441,29 @@ pub(crate) fn check_upstream_fetch_path(fetch_path: &str) -> Result<()> {
         return refuse("a '?' inside the path");
     }
     Ok(())
+}
+
+/// Whether `path` holds an escape that no URL path needs: a letter, a digit,
+/// `-`, `.` or `_`, which are always written plainly, or `%25`, which is an
+/// escape encoded a second time. Such a path names the same upstream file as
+/// its plain spelling but does not look like it.
+///
+/// `%7E` is left out although `~` is as plain: older URL encoders write it,
+/// and a file link taken from an upstream's index arrives here as a relative
+/// path (PyPI, Composer).
+fn has_needless_escape(path: &str) -> bool {
+    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+    let bytes = path.as_bytes();
+    bytes.iter().enumerate().any(|(i, &b)| {
+        if b != b'%' {
+            return false;
+        }
+        match (hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            (Some(high), Some(low)) => char::from_u32(high * 16 + low)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '%')),
+            _ => false,
+        }
+    })
 }
 
 /// Refuse a CLIENT-DERIVED proxied path or path segment that is not a plain
@@ -3485,6 +3521,37 @@ pub(crate) fn proxy_serve_key(
         cache_key: cache_key.to_string(),
         scannable,
     }
+}
+
+/// `path` with its percent-escapes decoded until nothing changes, at most
+/// eight times: the name an upstream that decodes once more would read.
+pub(crate) fn fully_decoded_path(path: &str) -> String {
+    let mut name = path.as_bytes().to_vec();
+    for _ in 0..8 {
+        let next = urlencoding::decode_binary(&name).into_owned();
+        if next == name {
+            break;
+        }
+        name = next;
+    }
+    String::from_utf8_lossy(&name).into_owned()
+}
+
+/// Whether a segment of `path`, decoded and lowercased, ends in one of
+/// `extensions` (lowercase, with the dot).
+///
+/// For a format that tells packages from repository metadata by path: a name
+/// that ends like a package is a package wherever it lies and however it is
+/// spelled, so a metadata rule is asked only after this one said no. A segment
+/// before the last counts too, because an upstream may ignore what follows
+/// the file (`x.rpm/y.asc`).
+///
+/// So metadata in a directory that is itself named like a package
+/// (`dists/foo.deb/Packages`) is handled as a package.
+pub(crate) fn path_names_package(path: &str, extensions: &[&str]) -> bool {
+    let name = fully_decoded_path(path).to_ascii_lowercase();
+    name.split(['/', '\\'])
+        .any(|segment| extensions.iter().any(|ext| segment.ends_with(ext)))
 }
 
 /// [`proxy_serve_key`] for a route whose every file is a package (an npm
@@ -3816,6 +3883,48 @@ impl CacheStore {
         mutability: Option<cache_classifier::Mutability>,
         prefetched_body: Option<Result<Bytes>>,
     ) -> Result<Option<CachedBody>> {
+        let read = self
+            .read_verified(
+                cache_key,
+                metadata_key,
+                allow_stale,
+                preloaded_metadata,
+                mutability,
+                prefetched_body,
+            )
+            .await?;
+        Ok(read.map(|(body, _)| body))
+    }
+
+    /// A fresh read that also answers with the Package Age Policy hold in the sidecar
+    /// the body was verified against, which this read may have loaded itself.
+    async fn get_with_hold(
+        &self,
+        cache_key: &str,
+        metadata_key: &str,
+        preloaded_metadata: Option<CacheMetadata>,
+        mutability: Option<cache_classifier::Mutability>,
+    ) -> Result<Option<(CachedBody, Option<DateTime<Utc>>)>> {
+        self.read_verified(
+            cache_key,
+            metadata_key,
+            false,
+            preloaded_metadata,
+            mutability,
+            None,
+        )
+        .await
+    }
+
+    async fn read_verified(
+        &self,
+        cache_key: &str,
+        metadata_key: &str,
+        allow_stale: bool,
+        preloaded_metadata: Option<CacheMetadata>,
+        mutability: Option<cache_classifier::Mutability>,
+        prefetched_body: Option<Result<Bytes>>,
+    ) -> Result<Option<(CachedBody, Option<DateTime<Utc>>)>> {
         // Per-branch proxy-cache observability (#1263 follow-up / PR #1284).
         // Only the FRESH lookup (`allow_stale == false`) is counted: that is
         // the single per-request cache-read decision the original PR
@@ -3920,13 +4029,16 @@ impl CacheStore {
                 } else {
                     None
                 };
-                Ok(Some(CachedBody {
-                    content,
-                    content_type: metadata.content_type,
-                    content_encoding: metadata.content_encoding,
-                    upstream_etag: metadata.upstream_etag,
-                    stale_since,
-                }))
+                Ok(Some((
+                    CachedBody {
+                        content,
+                        content_type: metadata.content_type,
+                        content_encoding: metadata.content_encoding,
+                        upstream_etag: metadata.upstream_etag,
+                        stale_since,
+                    },
+                    metadata.quarantine_until,
+                )))
             }
             Err(AppError::NotFound(_)) => {
                 if !allow_stale {
@@ -8562,25 +8674,21 @@ impl ProxyService {
             let mutability = self.effective_mutability(repo, cache_path).await;
             let cached = self
                 .cache_store
-                .get(
+                .get_with_hold(
                     &cache_key,
                     &metadata_key,
-                    false,
                     metadata.clone(),
                     Some(mutability),
                 )
                 .await?;
-            if cached.is_some() {
+            if let Some((body, hold)) = cached {
                 // Package Age Policy (#1770): a follower re-checking the
                 // cache must not serve an entry the leader just wrote
-                // under an active hold. The sidecar load mirrors the
-                // B6-safe stance (read error -> no hold known), and the
-                // hold is evaluated against the SAME sidecar revision the
-                // body was verified against.
-                if let Some(metadata) = &metadata {
-                    check_quarantine_until(metadata.quarantine_until)?;
-                }
-                return Ok(cached);
+                // under an active hold. The hold comes from the sidecar the
+                // body was verified against, which the read above loaded
+                // itself when `metadata` is `None`.
+                check_quarantine_until(hold)?;
+                return Ok(Some(body));
             }
             // #1609: a remote cluster leader may have just recorded a
             // negative (404) sidecar while this follower was polling. Surface
@@ -8604,7 +8712,7 @@ impl ProxyService {
                     "{LEADER_FETCH_DEADLINE_MESSAGE}: {cache_key}"
                 )));
             }
-            Ok(cached)
+            Ok(None)
         };
         let on_timeout =
             || AppError::Storage(format!("{HYDRATION_WAIT_TIMEOUT_MESSAGE}: {}", cache_key));
@@ -31975,6 +32083,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A reader that remembers a sidecar as absent still re-reads it for the body, so
+    /// a hold in what it finds there applies: another replica may have just written
+    /// the entry.
+    #[tokio::test]
+    async fn a_hold_in_a_sidecar_remembered_as_absent_still_applies() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM".as_ref()))
+            .mount(&server)
+            .await;
+        let tmp = std::env::temp_dir().join(format!("ak-held-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool, tmp.to_str().unwrap());
+        let key = format!("held-{}", Uuid::new_v4());
+        let mut repo = remote_repo_for(&key, &server.uri(), tmp.to_str().unwrap());
+        repo.format = RepositoryFormat::Generic;
+        let path = "pkg/file.txt";
+        let content_key = ProxyService::cache_storage_key(&proxy.cache_scope, &key, path).unwrap();
+        let metadata_key =
+            ProxyService::cache_metadata_key(&proxy.cache_scope, &key, path).unwrap();
+
+        proxy_metadata_lru()
+            .await
+            .insert(metadata_key.clone(), None)
+            .await;
+        let body: &[u8] = b"HELD-BYTES";
+        let mut sidecar = sample_cache_metadata("held");
+        sidecar.quarantine_until = Some(Utc::now() + chrono::Duration::hours(6));
+        sidecar.checksum_sha256 = StorageService::calculate_hash(body);
+        sidecar.size_bytes = body.len() as i64;
+        proxy
+            .storage
+            .put(&content_key, Bytes::from_static(body))
+            .await
+            .unwrap();
+        proxy
+            .storage
+            .put(
+                &metadata_key,
+                Bytes::from(serde_json::to_vec(&sidecar).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        // With no sidecar passed in, as after a read error too, the read reports the
+        // hold of the sidecar it loaded for itself.
+        let (_, hold) = proxy
+            .cache_store
+            .get_with_hold(&content_key, &metadata_key, None, None)
+            .await
+            .unwrap()
+            .expect("a fresh entry");
+        assert_eq!(hold, sidecar.quarantine_until);
+
+        let result = proxy.fetch_artifact(&repo, path).await;
+        invalidate_proxy_metadata_lru(&metadata_key).await;
+        std::fs::remove_dir_all(&tmp).ok();
+        match result {
+            Err(AppError::Conflict(_)) => {}
+            Err(other) => panic!("expected the hold to surface, got {other:?}"),
+            Ok((served, _)) => panic!("served {:?} past an active hold", served),
+        }
+    }
+
     fn sample_cache_metadata(etag: &str) -> CacheMetadata {
         let now = Utc::now();
         CacheMetadata {
@@ -33651,10 +33828,16 @@ mod upstream_filter_cache_tests {
         );
         let svc = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
         let mut outcomes = Vec::new();
+        // Uncached: no cache key is checked, so only the fetch check refuses.
+        for path in ["org/../../secret", "org/./acme/w-1.0.jar"] {
+            outcomes.push((path, svc.fetch_upstream_direct(&repo, path).await.err()));
+        }
         for path in [
             "org/acme/w/1.0/w-1.0.jar;x.pom",
             "org/acme/w/1.0/w-1.0.jar%zz",
             "org/acme/w/1.0/w-1.0.jar?/../w-1.0.pom",
+            "org/acme/w/1.0/w-1.0%2ejar",
+            "org/acme/../../secret/w-1.0.jar",
         ] {
             outcomes.push((path, svc.fetch_artifact(&repo, path).await.err()));
             outcomes.push((path, svc.fetch_artifact_streaming(&repo, path).await.err()));
@@ -33924,6 +34107,20 @@ mod upstream_fetch_path_tests {
             "api/v1/crates/serde/1.0.0/download",
             "extensions/Publisher%20Name/My%20Extension/1.0.0%2Bbuild/download",
             "sha256:0123abcd",
+            // Escapes an upstream's own index links carry.
+            "whl/cpu/torch-2.12.0%2Bcpu-cp313-cp313-win_amd64.whl",
+            "packages/pkg-1.0%7Erc1.tar.gz",
+            "pool/main/f/foo/foo_1%3a2.0_amd64.deb",
+            "%40scope%2Fname",
+            "files/caf%C3%A9%20%28copy%29.txt",
+            // Only the path is checked, and an absolute URL is the upstream's.
+            "v2/conans/search?q=%7a%6C%69b%25",
+            "https://files.example/pkg%2D1.0%2Ewhl",
+            // Dots that are part of a name, and dots in a query.
+            "packages/a..b/-/a..b-1.0..tgz",
+            ".hidden/..name/...",
+            "v2/conans/search?q=..",
+            "https://charts.example/stable/../chart-1.0.0.tgz",
         ] {
             assert!(check_upstream_fetch_path(ok).is_ok(), "{ok}");
         }
@@ -33936,6 +34133,35 @@ mod upstream_fetch_path_tests {
             crate::api::handlers::oci_v2::build_remote_tags_list_path(10, None),
         ] {
             assert!(check_upstream_fetch_path(&built).is_ok(), "{built}");
+        }
+    }
+
+    #[test]
+    fn a_package_ending_counts_in_any_spelling_and_segment() {
+        let extensions = &[".rpm", ".tar.bz2"];
+        for package in [
+            "x.rpm",
+            "repodata/x.rpm",
+            "repodata/X.RPM",
+            "repodata/x%2erpm",
+            "repodata/x%252Erpm",
+            "repodata/..%2fPackages%2fx.rpm",
+            "x.rpm/y.asc",
+            "x.rpm\\y.asc",
+            "a/b.Tar.BZ2/",
+        ] {
+            assert!(path_names_package(package, extensions), "{package}");
+        }
+        for other in [
+            "",
+            "repodata/repomd.xml",
+            "x.rpm.asc",
+            "rpm/x.xml",
+            "repodata/abc-primary.xml.zst",
+            "x.tar.bz2.sig",
+            "caf%C3%A9%FF.xml",
+        ] {
+            assert!(!path_names_package(other, extensions), "{other}");
         }
     }
 
@@ -33954,6 +34180,27 @@ mod upstream_fetch_path_tests {
             "org/acme/w/1.0/w-1.0.jar?/../w-1.0.pom",
             "org/acme/w/1.0/w-1.0.jar\\..\\x.pom",
             "org/acme/w/1.0/w-1.0.jar ",
+            // Escapes no path needs: another spelling of a plain name.
+            "noarch/x-1.0-0%2econda",
+            "noarch/x-1.0-0%2Econda",
+            "l%6fdash/-/lodash-4.17.21.tgz",
+            "l%6Fdash",
+            "pkg/-/pkg-1%2e0.0.tgz",
+            "pkg/-/pkg%2D1.0.0.tgz",
+            "pkg/-/my%5fpkg-1.0.0.tgz",
+            "pkg/-/pkg-%31.0.0.tgz",
+            "a/%2e%2e/b",
+            "@scope%252Fname",
+            "pkg/-/pkg-1.0.0%252etgz",
+            "a%2etgz?limit=100",
+            // Dot segments, wherever they stand.
+            "..",
+            "./x.rpm",
+            "a/./b",
+            "a/..",
+            "/../a",
+            "v2/org/../../secret/tags/list?n=101",
+            "v1/modules/../../admin/x/1.0.0/download",
         ] {
             assert!(
                 matches!(check_upstream_fetch_path(bad), Err(AppError::Validation(_))),

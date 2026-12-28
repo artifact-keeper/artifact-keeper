@@ -86,7 +86,7 @@ fn maven_gav_directory(artifact_path: &str) -> Option<&str> {
 ///
 /// Must stay in sync with `is_primary_maven_artifact` in `handlers/maven.rs`
 /// (the upload side that decides which file gets the canonical row) and with
-/// the Gate 2 anchor-preference `CASE` below. A type listed here but not there
+/// the anchor-preference `CASE` in [`version_anchor`]. A type listed here but not there
 /// (or vice versa) means a primary that is parked rowless on upload but 404s on
 /// virtual-repo fetch.
 const MAVEN_PRIMARY_FILE_EXTENSIONS: &[&str] =
@@ -102,6 +102,105 @@ fn is_maven_primary_path_given_not_secondary(path: &str) -> bool {
     MAVEN_PRIMARY_FILE_EXTENSIONS
         .iter()
         .any(|ext| path.ends_with(ext))
+}
+
+/// The start that all files of one timestamped build in the SNAPSHOT directory
+/// `gav_dir` share, taken from the name of one of them:
+/// `lib-1.0-20260211.124623-1` for `lib-1.0-20260211.124623-1-sources.jar`.
+fn snapshot_build<'a>(gav_dir: &str, filename: &'a str) -> Option<&'a str> {
+    let version = gav_dir.rsplit('/').next()?;
+    let marker = format!("-{}", version.strip_suffix("-SNAPSHOT")?);
+    for (at, _) in filename.match_indices(marker.as_str()) {
+        let rest = &filename[at + marker.len()..];
+        let tail = MavenHandler::strip_snapshot_timestamp(rest);
+        if tail.len() < rest.len() && tail.starts_with(['.', '-']) {
+            return Some(&filename[..filename.len() - tail.len()]);
+        }
+    }
+    None
+}
+
+/// The live row whose download decision covers the row-less file `filename`
+/// of the version directory `gav_dir`: a true primary (primary extension, no
+/// classifier) before any other file, then the newest. A SNAPSHOT directory
+/// holds many builds, so there a file of the same build ([`snapshot_build`])
+/// comes before all of these. `direct_only` leaves out rows in deeper
+/// directories, which are other versions or releases.
+async fn version_anchor(
+    db: &PgPool,
+    repo_id: Uuid,
+    gav_dir: &str,
+    filename: &str,
+    direct_only: bool,
+) -> Result<Option<LocalArtifactRow>, Response> {
+    let sibling_like = format!("{}/", super::escape_like_literal(gav_dir)) + "%";
+    sqlx::query_as::<_, LocalArtifactRow>(
+        "SELECT id, storage_key, content_type, size_bytes, quarantine_status, quarantine_until \
+         FROM artifacts \
+         WHERE repository_id = $1 \
+           AND path LIKE $2 ESCAPE '\\' \
+           AND is_deleted = false \
+           AND (NOT $3 OR strpos(substr(path, length($4) + 2), '/') = 0) \
+         ORDER BY \
+           CASE WHEN starts_with(path, $5::text || '.') OR starts_with(path, $5::text || '-') \
+                THEN 0 ELSE 1 END ASC, \
+           CASE WHEN (path LIKE '%.jar' ESCAPE '\\' OR path LIKE '%.aar' ESCAPE '\\' \
+                      OR path LIKE '%.war' ESCAPE '\\' OR path LIKE '%.ear' ESCAPE '\\' \
+                      OR path LIKE '%.zip' ESCAPE '\\' OR path LIKE '%.bundle' ESCAPE '\\' \
+                      OR path LIKE '%.tar.gz' ESCAPE '\\') \
+                     AND path NOT LIKE '%-sources.jar' ESCAPE '\\' \
+                     AND path NOT LIKE '%-javadoc.jar' ESCAPE '\\' \
+                     AND path NOT LIKE '%-tests.jar' ESCAPE '\\' \
+                     AND path NOT LIKE '%-test-sources.jar' ESCAPE '\\' \
+                THEN 0 ELSE 1 END ASC, \
+           created_at DESC \
+         LIMIT 1",
+    )
+    .bind(repo_id)
+    .bind(&sibling_like)
+    .bind(direct_only)
+    .bind(gav_dir)
+    .bind(snapshot_build(gav_dir, filename).map(|build| format!("{gav_dir}/{build}")))
+    .fetch_optional(db)
+    .await
+    .map_err(|e| internal_error("Database", e))
+}
+
+/// Apply the full download gate of `anchor`, hold and scan policy, to a file
+/// of its version that has no row of its own.
+async fn enforce_anchor_gate(
+    db: &PgPool,
+    anchor: &LocalArtifactRow,
+    repo_id: Uuid,
+) -> Result<(), Response> {
+    check_quarantine_row(db, anchor, repo_id).await?;
+    crate::services::quarantine_service::enforce_scan_policy_gate(db, anchor.id, repo_id)
+        .await
+        .map_err(|e| e.into_response())
+}
+
+/// The download gate for a stored file with no artifact row: a companion
+/// (`.pom`, `.module`, `-sources.jar`, a checksum) uploaded before every file
+/// got its own row. It is refused when the main file of its version is, or in
+/// a SNAPSHOT directory that of its own build ([`version_anchor`]).
+///
+/// Files with nothing to decide on are allowed: a version with no live row,
+/// and `maven-metadata.xml`, which lists versions and belongs to none.
+pub(crate) async fn enforce_rowless_file_gate(
+    db: &PgPool,
+    repo_id: Uuid,
+    artifact_path: &str,
+) -> Result<(), Response> {
+    let Some((gav_dir, filename)) = artifact_path.rsplit_once('/') else {
+        return Ok(());
+    };
+    if gav_dir.is_empty() || filename.starts_with("maven-metadata.xml") {
+        return Ok(());
+    }
+    match version_anchor(db, repo_id, gav_dir, filename, true).await? {
+        Some(anchor) => enforce_anchor_gate(db, &anchor, repo_id).await,
+        None => Ok(()),
+    }
 }
 
 /// Maven-specific storage-direct fallback for virtual-repo downloads.
@@ -137,6 +236,10 @@ fn is_maven_primary_path_given_not_secondary(path: &str) -> bool {
 ///    authoritative row rather than an arbitrary younger sibling.
 ///    A miss means the GAV is gone; stray storage bytes must not be served.
 /// 3. Only then reads `maven/<path>` from storage.
+///
+/// On shared cloud namespaces the key's owner is checked instead of the
+/// anchor's existence, and the anchor's download gate is applied the same way
+/// ([`enforce_rowless_file_gate`]).
 ///
 /// ## Composition
 ///
@@ -179,6 +282,7 @@ pub(crate) async fn maven_local_fetch_storage_fallback(
         ) {
             let storage = state.storage_for_repo_or_500(location)?;
             if let Ok(stream) = storage.get_stream(&scoped_key).await {
+                enforce_rowless_file_gate(db, repo_id, artifact_path).await?;
                 return Ok(StreamingFetchResult {
                     commit_sha: None,
                     content_encoding: None,
@@ -216,6 +320,9 @@ pub(crate) async fn maven_local_fetch_storage_fallback(
                 internal_error("Storage", e)
             }
         })?;
+        // Gates 2 and 3 below for this branch. After the lookup, so a file
+        // that is not stored stays a 404 and the next member is asked.
+        enforce_rowless_file_gate(db, repo_id, artifact_path).await?;
         return Ok(StreamingFetchResult {
             commit_sha: None,
             content_encoding: None,
@@ -316,7 +423,7 @@ pub(crate) async fn maven_local_fetch_storage_fallback(
     // storage byte at `maven/<path>` (e.g. orphaned by a botched delete) must
     // not be served.
     //
-    // The primary/classifier suffix lists below mirror MAVEN_PRIMARY_FILE_EXTENSIONS
+    // The primary/classifier suffix lists in `version_anchor` mirror MAVEN_PRIMARY_FILE_EXTENSIONS
     // and the classifier-jar entries of MAVEN_SECONDARY_FILE_EXTENSIONS; keep them
     // in sync.
     let gav_dir = match maven_gav_directory(artifact_path) {
@@ -324,32 +431,13 @@ pub(crate) async fn maven_local_fetch_storage_fallback(
         // Top-level / empty-dir paths can't be valid maven artifact paths.
         _ => return Err((StatusCode::NOT_FOUND, "Artifact not found").into_response()),
     };
-    let sibling_like = format!("{}/", super::escape_like_literal(gav_dir)) + "%";
-    let primary = sqlx::query_as::<_, LocalArtifactRow>(
-        "SELECT id, storage_key, content_type, size_bytes, quarantine_status, quarantine_until \
-         FROM artifacts \
-         WHERE repository_id = $1 \
-           AND path LIKE $2 ESCAPE '\\' \
-           AND is_deleted = false \
-         ORDER BY \
-           CASE WHEN (path LIKE '%.jar' ESCAPE '\\' OR path LIKE '%.aar' ESCAPE '\\' \
-                      OR path LIKE '%.war' ESCAPE '\\' OR path LIKE '%.ear' ESCAPE '\\' \
-                      OR path LIKE '%.zip' ESCAPE '\\' OR path LIKE '%.bundle' ESCAPE '\\' \
-                      OR path LIKE '%.tar.gz' ESCAPE '\\') \
-                     AND path NOT LIKE '%-sources.jar' ESCAPE '\\' \
-                     AND path NOT LIKE '%-javadoc.jar' ESCAPE '\\' \
-                     AND path NOT LIKE '%-tests.jar' ESCAPE '\\' \
-                     AND path NOT LIKE '%-test-sources.jar' ESCAPE '\\' \
-                THEN 0 ELSE 1 END ASC, \
-           created_at DESC \
-         LIMIT 1",
-    )
-    .bind(repo_id)
-    .bind(&sibling_like)
-    .fetch_optional(db)
-    .await
-    .map_err(|e| internal_error("Database", e))?
-    .ok_or_else(|| (StatusCode::NOT_FOUND, "Artifact not found").into_response())?;
+    // Only the version's own files decide for it. The checksums of a
+    // `maven-metadata.xml` sit above the versions they cover.
+    let filename = &artifact_path[gav_dir.len() + 1..];
+    let direct_only = !filename.starts_with("maven-metadata.xml");
+    let primary = version_anchor(db, repo_id, gav_dir, filename, direct_only)
+        .await?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Artifact not found").into_response())?;
 
     // Gate 3: Honor the primary's full download gate. A quarantined primary
     // means the whole GAV is gated; do not leak its companion files.
@@ -365,10 +453,7 @@ pub(crate) async fn maven_local_fetch_storage_fallback(
     //
     // #4510: a scan-policy hold on the anchor answers the policy 403, as the
     // anchor's own download does, not the quarantine 409.
-    check_quarantine_row(db, &primary, repo_id).await?;
-    crate::services::quarantine_service::enforce_scan_policy_gate(db, primary.id, repo_id)
-        .await
-        .map_err(|e| e.into_response())?;
+    enforce_anchor_gate(db, &primary, repo_id).await?;
 
     // Gates passed — read the secondary bytes from storage. A storage
     // backend error (transient S3 5xx, network) is mapped to a real
@@ -418,6 +503,19 @@ mod tests {
     use bytes::Bytes;
 
     // ── pure-function gates ─────────────────────────────────────────
+
+    #[test]
+    fn snapshot_build_names_one_build() {
+        let dir = "com/example/lib-1.0/1.0-SNAPSHOT";
+        let build = "lib-1.0-1.0-20260211.124623-12";
+        for file in [".jar", ".pom.sha1", "-sources.jar"] {
+            let file = format!("{build}{file}");
+            assert_eq!(snapshot_build(dir, &file), Some(build), "{file}");
+        }
+        assert_eq!(snapshot_build(dir, "lib-1.0-1.0-SNAPSHOT.pom"), None);
+        assert_eq!(snapshot_build(dir, "maven-metadata.xml"), None);
+        assert_eq!(snapshot_build("com/example/lib/1.0", "lib-1.0.pom"), None);
+    }
 
     #[test]
     fn test_is_maven_secondary_path_known_extensions() {
@@ -1085,6 +1183,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_storage_fallback_ignores_a_release_in_a_deeper_directory() {
+        let Some((pool, state, repo_id, repo, user_id)) = maven_fixture().await else {
+            return;
+        };
+        // `com.example.lib.1:foo:2.0` lies below `com.example:lib:1` and is newer.
+        let held = "com/example/lib/1/lib-1.jar";
+        let deeper = "com/example/lib/1/foo/2.0/foo-2.0.jar";
+        let pom = "com/example/lib/1/lib-1.pom";
+        let deeper_pom = "com/example/lib/1/foo/2.0/foo-2.0.pom";
+        let metadata_sha1 = "com/example/lib/maven-metadata.xml.sha1";
+        for (path, name, version, age) in [(held, "lib", "1", 2), (deeper, "foo", "2.0", 1)] {
+            let id = db_helpers::seed_artifact(
+                &state,
+                &pool,
+                &repo,
+                &format!("maven/{path}"),
+                path,
+                name,
+                version,
+                "application/java-archive",
+                Bytes::from_static(b"jar"),
+                user_id,
+            )
+            .await;
+            sqlx::query(
+                "UPDATE artifacts SET created_at = NOW() - make_interval(hours => $2), \
+                 quarantine_status = $3 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(age)
+            .bind((path == held).then_some("quarantined"))
+            .execute(&pool)
+            .await
+            .expect("age the row and hold the first");
+        }
+        for path in [pom, deeper_pom, metadata_sha1] {
+            put_artifact_bytes(
+                &state,
+                &repo,
+                &format!("maven/{path}"),
+                Bytes::from_static(b"companion"),
+            )
+            .await
+            .expect("store the companion");
+        }
+        let mut answers = Vec::new();
+        for path in [pom, deeper_pom, metadata_sha1] {
+            let result = maven_local_fetch_storage_fallback(
+                &pool,
+                &state,
+                repo_id,
+                &repo.storage_location(),
+                path,
+            )
+            .await;
+            answers.push(result.map(|_| ()).map_err(|refusal| refusal.status()));
+        }
+        db_helpers::cleanup(&pool, repo_id, user_id).await;
+
+        assert_eq!(answers[0], Err(StatusCode::CONFLICT), "the held version");
+        assert_eq!(answers[1], Ok(()), "control: the deeper release");
+        assert_eq!(answers[2], Ok(()), "control: a metadata checksum");
+    }
+
+    #[tokio::test]
     async fn test_storage_fallback_honors_quarantine_on_primary() {
         // SECURITY: quarantined primary -> its companions must NOT leak.
         let Some((pool, state, repo_id, repo, user_id)) = maven_fixture().await else {
@@ -1206,6 +1369,81 @@ mod tests {
                 ("admin", StatusCode::CONFLICT)
             ],
             "#4510: a scan-policy hold on the anchor is a 403, an admin hold a 409"
+        );
+    }
+
+    /// On a shared cloud namespace a row-less companion is refused with its
+    /// version's main file, and served again after the release. A file that
+    /// is not stored stays a 404 while the version is held.
+    #[tokio::test]
+    async fn test_cloud_storage_fallback_honors_the_hold_of_the_version() {
+        let Some(pool) = db_helpers::try_pool().await else {
+            return;
+        };
+        let (user_id, _username) = db_helpers::create_user(&pool).await;
+        let (repo_id, repo_key, _dir) = db_helpers::create_repo(&pool, "local", "maven").await;
+        // The owner of a flat key is looked up per backend.
+        sqlx::query(
+            "UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("set cloud backend");
+        let (state, mem) = db_helpers::build_state_with_cloud(pool.clone(), "s3");
+        let location = StorageLocation {
+            backend: "s3".to_string(),
+            path: repo_key,
+        };
+        let jar = "com/example/cloudhold/1.0/cloudhold-1.0.jar";
+        let id = insert_primary_jar(&pool, repo_id, user_id, jar, &format!("maven/{jar}")).await;
+        // A checksum inherits the owner of the file it belongs to.
+        let sha1 = format!("{jar}.sha1");
+        mem.objects
+            .lock()
+            .unwrap()
+            .insert(format!("maven/{sha1}"), Bytes::from_static(b"cafebabe"));
+        // Its owner is found as well, so only the lookup in storage misses.
+        let missing = format!("{jar}.md5");
+
+        let mut seen = Vec::new();
+        for status in [
+            None,
+            Some("quarantined"),
+            Some("rejected"),
+            Some("released"),
+        ] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2, quarantine_source = 'admin' \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .expect("set the hold");
+            for path in [&sha1, &missing] {
+                let answer =
+                    maven_local_fetch_storage_fallback(&pool, &state, repo_id, &location, path)
+                        .await;
+                seen.push(answer.map_or_else(|e| e.status(), |_| StatusCode::OK));
+            }
+        }
+        db_helpers::cleanup(&pool, repo_id, user_id).await;
+
+        let missing = StatusCode::NOT_FOUND;
+        assert_eq!(
+            seen,
+            [
+                StatusCode::OK,
+                missing,
+                StatusCode::CONFLICT,
+                missing,
+                StatusCode::FORBIDDEN,
+                missing,
+                StatusCode::OK,
+                missing,
+            ]
         );
     }
 

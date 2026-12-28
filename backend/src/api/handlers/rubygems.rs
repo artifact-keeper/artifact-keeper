@@ -47,6 +47,7 @@ use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::rubygems::{RubygemsHandler, SpecEntry};
 use crate::models::repository::{Repository, RepositoryFormat, RepositoryType};
+use crate::services::quarantine_service::HeldRows;
 
 // ---------------------------------------------------------------------------
 // Router
@@ -103,8 +104,13 @@ async fn gem_info(
     // Strip .json suffix if present
     let gem_name = name.strip_suffix(".json").unwrap_or(&name);
 
-    let artifact =
-        proxy_helpers::find_artifact_by_name_lowercase(&state.db, repo.id, gem_name).await?;
+    let artifact = proxy_helpers::find_artifact_by_name_lowercase(
+        &state.db,
+        repo.id,
+        gem_name,
+        HeldRows::LeftOut,
+    )
+    .await?;
 
     if let Some(artifact) = artifact {
         // Get download count
@@ -184,8 +190,13 @@ async fn gem_versions(
 
     let gem_name = name.strip_suffix(".json").unwrap_or(&name);
 
-    let artifacts =
-        proxy_helpers::list_artifacts_by_name_lowercase(&state.db, repo.id, gem_name).await?;
+    let artifacts = proxy_helpers::list_artifacts_by_name_lowercase(
+        &state.db,
+        repo.id,
+        gem_name,
+        HeldRows::LeftOut,
+    )
+    .await?;
 
     if artifacts.is_empty() {
         return Err((StatusCode::NOT_FOUND, "Gem not found").into_response());
@@ -529,8 +540,10 @@ async fn push_gem(
 
     proxy_helpers::ensure_unique_artifact_path(
         &state.db,
+        crate::models::repository::RepositoryFormat::Rubygems,
         repo.id,
         &artifact_path,
+        &computed_sha256,
         "Gem version already exists",
     )
     .await?;
@@ -628,11 +641,13 @@ async fn push_gem(
         .unwrap())
 }
 
+// `$2` of the three queries: the rows left out (`HeldRows::left_out`).
 const SPECS_QUERY: &str = r#"
     SELECT name, version, path
     FROM artifacts
     WHERE repository_id = $1
       AND is_deleted = false
+      AND id <> ALL($2)
     ORDER BY name, created_at DESC
 "#;
 
@@ -641,6 +656,7 @@ const LATEST_SPECS_QUERY: &str = r#"
     FROM artifacts
     WHERE repository_id = $1
       AND is_deleted = false
+      AND id <> ALL($2)
     ORDER BY LOWER(name), created_at DESC
 "#;
 
@@ -652,6 +668,7 @@ const PRERELEASE_SPECS_QUERY: &str = r#"
     FROM artifacts
     WHERE repository_id = $1
       AND is_deleted = false
+      AND id <> ALL($2)
       AND version ~ '[A-Za-z]'
     ORDER BY name, created_at DESC
 "#;
@@ -661,9 +678,15 @@ async fn query_gem_specs(
     db: &PgPool,
     repo_id: uuid::Uuid,
     sql: &str,
+    held: HeldRows,
 ) -> Result<Vec<serde_json::Value>, Response> {
+    let refused = held
+        .left_out(db, &[repo_id], None)
+        .await
+        .map_err(IntoResponse::into_response)?;
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(repo_id)
+        .bind(&refused)
         .fetch_all(db)
         .await
         .map_err(crate::api::handlers::db_err)?;
@@ -733,7 +756,7 @@ async fn query_local_member_specs(
     let mut all_specs = Vec::new();
     for member in members {
         if member.repo_type != RepositoryType::Remote {
-            let specs = query_gem_specs(db, member.id, sql).await?;
+            let specs = query_gem_specs(db, member.id, sql, HeldRows::Listed).await?;
             all_specs.extend(specs);
         }
     }
@@ -874,7 +897,7 @@ async fn serve_specs_index(
     if repo.repo_type == RepositoryType::Virtual {
         return serve_virtual_specs_index(state, repo, auth, upstream_path, sql).await;
     }
-    let specs = query_gem_specs(&state.db, repo.id, sql).await?;
+    let specs = query_gem_specs(&state.db, repo.id, sql, HeldRows::LeftOut).await?;
     specs_to_gzip_response(&specs)
 }
 
@@ -1334,6 +1357,17 @@ async fn find_local_quick_spec(
     repo_id: uuid::Uuid,
     full_name: &str,
 ) -> Result<Option<crate::formats::rubygems::GemSpec>, Response> {
+    Ok(find_local_quick_spec_row(db, repo_id, full_name)
+        .await?
+        .map(|(_, spec)| spec))
+}
+
+/// [`find_local_quick_spec`] with the id of the artifact.
+async fn find_local_quick_spec_row(
+    db: &PgPool,
+    repo_id: uuid::Uuid,
+    full_name: &str,
+) -> Result<Option<(uuid::Uuid, crate::formats::rubygems::GemSpec)>, Response> {
     // Narrow to artifacts whose name is a prefix of the requested full name so
     // hyphenated gem names disambiguate correctly against the version suffix.
     //
@@ -1355,7 +1389,7 @@ async fn find_local_quick_spec(
     // TRUE with `ESCAPE ''`.
     let rows = sqlx::query(
         r#"
-        SELECT a.name, a.version, am.metadata AS metadata
+        SELECT a.id, a.name, a.version, am.metadata AS metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
@@ -1379,16 +1413,10 @@ async fn find_local_quick_spec(
         let metadata: Option<serde_json::Value> = r.try_get("metadata").ok().flatten();
 
         let base = format!("{}-{}", name, version);
-        if base == full_name {
-            return Ok(Some(build_gemspec(&name, &version, None, metadata)));
-        }
-        if let Some(platform) = full_name.strip_prefix(&format!("{}-", base)) {
-            return Ok(Some(build_gemspec(
-                &name,
-                &version,
-                Some(platform.to_string()),
-                metadata,
-            )));
+        let platform = full_name.strip_prefix(&format!("{}-", base));
+        if base == full_name || platform.is_some() {
+            let spec = build_gemspec(&name, &version, platform.map(str::to_string), metadata);
+            return Ok(Some((r.get("id"), spec)));
         }
     }
     Ok(None)
@@ -1498,8 +1526,14 @@ async fn quick_spec(
         .await;
     }
 
-    match find_local_quick_spec(&state.db, repo.id, full_name).await? {
-        Some(spec) => quick_spec_response(&spec),
+    match find_local_quick_spec_row(&state.db, repo.id, full_name).await? {
+        // Answered as the download of the gem is.
+        Some((id, spec)) => {
+            crate::services::quarantine_service::check_artifact_download(&state.db, id)
+                .await
+                .map_err(IntoResponse::into_response)?;
+            quick_spec_response(&spec)
+        }
         // A Remote repo has no local row for a gem it has not cached yet, so
         // the spec comes from upstream (already zlib-deflated Marshal).
         None if repo.repo_type == RepositoryType::Remote => {
@@ -1563,22 +1597,13 @@ async fn dependencies(
     let mut result: Vec<serde_json::Value> = Vec::new();
 
     for gem_name in &gem_names {
-        let artifacts = sqlx::query!(
-            r#"
-            SELECT a.name, a.version, am.metadata as "metadata?"
-            FROM artifacts a
-            LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-            WHERE a.repository_id = $1
-              AND a.is_deleted = false
-              AND LOWER(a.name) = LOWER($2)
-            ORDER BY a.created_at DESC
-            "#,
+        let artifacts = proxy_helpers::list_artifacts_by_name_lowercase(
+            &state.db,
             repo.id,
-            gem_name.to_string()
+            gem_name,
+            HeldRows::LeftOut,
         )
-        .fetch_all(&state.db)
-        .await
-        .map_err(crate::api::handlers::db_err)?;
+        .await?;
 
         for a in &artifacts {
             let deps = a
@@ -3388,6 +3413,35 @@ mod tests {
         builder.into_inner().unwrap()
     }
 
+    /// GHSA-2f3m-rx6c-qp6f: a trashed gem version is not pushed again with
+    /// other bytes, and the refused push leaves the trashed object untouched.
+    #[tokio::test]
+    async fn push_of_trashed_gem_with_different_bytes_is_refused() {
+        let Some(f) = tdh::Fixture::setup("local", "rubygems").await else {
+            return;
+        };
+        let original = build_test_gem("trashed_gem", "1.0.0");
+        // The same gem with one more end-of-archive block: other bytes.
+        let swapped = [original.as_slice(), &[0u8; 512]].concat();
+        let key = f.repo_key.clone();
+        let outcome = tdh::republish_over_trashed_release(
+            &f,
+            super::router,
+            &|body| {
+                tdh::post(
+                    format!("/{key}/api/v1/gems"),
+                    "application/octet-stream",
+                    Bytes::copy_from_slice(body),
+                )
+            },
+            &original,
+            &swapped,
+        )
+        .await;
+        f.teardown().await;
+        outcome.assert_refused_untouched();
+    }
+
     /// #5662: the same gem version pushes into two RubyGems repositories on a
     /// shared cloud namespace (on main the second answered 409).
     #[tokio::test]
@@ -4713,6 +4767,8 @@ mod scan_on_proxy_4104 {
             for uri in [
                 format!("/{key}/gems/{FILE}%3Fx"),
                 format!("/{key}/gems/{FILE}%23x"),
+                // Encoded twice: the upstream would decode what is left.
+                format!("/{key}/gems/{}", FILE.replace(".gem", "%252egem")),
             ] {
                 let (status, _, _) = crate::api::handlers::test_db_helpers::send_with_headers(
                     crate::api::handlers::test_db_helpers::router_anon(
