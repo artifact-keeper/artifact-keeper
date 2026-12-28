@@ -59,6 +59,17 @@ pub struct PromoteArtifactRequest {
     #[serde(default)]
     pub skip_policy_check: bool,
     pub notes: Option<String>,
+    /// Docker/OCI image manifests only: the tag the image gets in the target
+    /// repository instead of the source's reference, for example `0.11.2` for
+    /// a promoted `0.11.2.dev3`. Blobs and child manifests are copied as
+    /// without it. Must match `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}` and needs a
+    /// target other than the source. A tag the target already has for the
+    /// same manifest is a no-op, one naming another manifest answers 409.
+    /// On a source that requires approval, the approval must have been
+    /// requested with the same `target_tag`.
+    #[serde(default)]
+    #[schema(example = "0.11.2")]
+    pub target_tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -70,6 +81,11 @@ pub struct BulkPromoteRequest {
     #[serde(default)]
     pub skip_policy_check: bool,
     pub notes: Option<String>,
+    /// Not taken here: set, it answers 400 instead of promoting every image
+    /// under its source tag. `target_tag` is a single-artifact promotion
+    /// (or an approval request).
+    #[serde(default)]
+    pub target_tag: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -175,6 +191,13 @@ pub struct PromotionHistoryEntry {
     #[schema(value_type = Option<Object>)]
     pub policy_result: Option<serde_json::Value>,
     pub notes: Option<String>,
+    /// For a Docker/OCI image promoted with `target_tag`: the source's
+    /// reference (a tag or a digest). Null for every other promotion, and
+    /// when the caller cannot read the source repository.
+    pub source_tag: Option<String>,
+    /// The `target_tag` the image got in the target. Null for every other
+    /// promotion, and when the caller cannot read the target repository.
+    pub target_tag: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -889,6 +912,113 @@ async fn fetch_source_artifact(
     )
     .fetch_optional(db)
     .await
+}
+
+/// The 400 of a promotion with `target_tag` for anything but an image.
+pub(crate) const NOT_AN_OCI_IMAGE: &str = "target_tag applies only to a Docker/OCI image manifest";
+
+/// The 400 of a bulk promotion with `target_tag` (#7507), which would
+/// otherwise land every image under its source tag.
+const TARGET_TAG_SINGLE_ONLY: &str =
+    "target_tag is taken by the single-artifact promote route and approval requests, \
+     not by bulk promotion";
+
+/// Refuse a `target_tag` (#7507) outside the OCI tag grammar, or one that
+/// would retag the image inside its own repository: the target must be
+/// another repository, or a `promote:artifacts` token without write could
+/// create any free tag in a Local repository.
+pub(crate) fn validate_target_tag(
+    tag: &str,
+    source_repo_id: Uuid,
+    target_repo_id: Uuid,
+) -> Result<()> {
+    if !super::oci_v2::is_valid_oci_tag(tag) {
+        return Err(AppError::Validation(
+            "target_tag must match [A-Za-z0-9_][A-Za-z0-9._-]{0,127}".to_string(),
+        ));
+    }
+    if source_repo_id == target_repo_id {
+        return Err(AppError::Validation(
+            "target_tag needs a target repository other than the source".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Where a Docker/OCI image promoted under `target_tag` lands (#7507).
+pub(crate) struct OciRetag {
+    /// The target row's path, `v2/<image>/manifests/<tag>`.
+    pub(crate) path: String,
+    /// The target row's name, `<image>:<tag>`.
+    pub(crate) name: String,
+    /// The target row's version, the tag.
+    pub(crate) version: String,
+    /// The source's reference (a tag or a digest), for the history.
+    pub(crate) source_reference: String,
+}
+
+/// The target row of the source manifest at `path` (stored under
+/// `storage_key`) registered under `tag` (#7507). Only a manifest push,
+/// import or promotion writes under the manifest storage prefix, so a file
+/// uploaded to a manifest-shaped path is not an image: that is a 400.
+pub(crate) fn oci_retag(path: &str, storage_key: &str, tag: &str) -> Result<OciRetag> {
+    let (image, reference) = crate::services::oci_promotion::parse_manifest_artifact_path(path)
+        .filter(|_| storage_key.starts_with(crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX))
+        .ok_or_else(|| AppError::Validation(NOT_AN_OCI_IMAGE.to_string()))?;
+    Ok(OciRetag {
+        path: format!("v2/{image}/manifests/{tag}"),
+        name: format!("{image}:{tag}"),
+        version: tag.to_string(),
+        source_reference: reference.to_string(),
+    })
+}
+
+/// Whether `tag` already names the promoted manifest (`checksum_sha256`) at
+/// `path` in the target (#7507), its live row and its `oci_tags` entry both:
+/// the promotion has nothing to copy. `false` when the tag is free. A tag
+/// naming another manifest is a 409, registering the image would move a tag
+/// clients already pull. So is a live row for this manifest without its tag
+/// entry: the tag does not pull, and the row stands in the way of the copy.
+pub(crate) async fn target_tag_names_this_manifest(
+    db: &sqlx::PgPool,
+    target_repo_id: Uuid,
+    path: &str,
+    checksum_sha256: &str,
+    tag: &str,
+) -> Result<bool> {
+    let Some((image, _)) = crate::services::oci_promotion::parse_manifest_artifact_path(path)
+    else {
+        return Ok(false);
+    };
+    let (row, tagged): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT checksum_sha256 FROM artifacts \
+                  WHERE repository_id = $1 AND path = $2 AND is_deleted = false), \
+                (SELECT manifest_digest FROM oci_tags \
+                  WHERE repository_id = $1 AND name = $3 AND tag = $4)",
+    )
+    .bind(target_repo_id)
+    .bind(path)
+    .bind(image)
+    .bind(tag)
+    .fetch_one(db)
+    .await?;
+    let hex = checksum_sha256.trim();
+    let same_row = row.map(|c| c.trim().eq_ignore_ascii_case(hex));
+    let same_tag = tagged.map(|d| {
+        d.strip_prefix("sha256:")
+            .is_some_and(|h| h.eq_ignore_ascii_case(hex))
+    });
+    match (same_row, same_tag) {
+        (Some(true), Some(true)) => Ok(true),
+        (Some(false), _) | (_, Some(false)) => Err(AppError::Conflict(format!(
+            "Tag {tag} of {image} already names another manifest in the target repository"
+        ))),
+        (Some(true), None) => Err(AppError::Conflict(format!(
+            "The target repository has a row for this manifest at tag {tag} of {image} \
+             but no tag entry, so the tag does not pull. Delete that row and promote again"
+        ))),
+        (None, _) => Ok(false),
+    }
 }
 
 /// The source rows a promotion of one artifact answers to for holds: the
@@ -1855,6 +1985,7 @@ async fn insert_promoted_artifact_row(
     mcp_server_name: Option<&str>,
     hold_scope: Option<&SourceHoldScope>,
     consume_approval: bool,
+    approval_target_tag: Option<&str>,
     stored: Option<(
         &dyn crate::storage::StorageBackend,
         &crate::storage::StorageLocation,
@@ -1879,6 +2010,7 @@ async fn insert_promoted_artifact_row(
             artifact.repository_id,
             target_repo_id,
             &artifact.checksum_sha256,
+            approval_target_tag,
         )
         .await
         .map_err(PromotedInsertError::ApprovalNotConsumable)?;
@@ -2026,6 +2158,8 @@ struct PromotionHistoryRecord {
     promoted_by: Uuid,
     policy_result: serde_json::Value,
     notes: Option<String>,
+    /// `(source reference, target tag)` of an OCI promotion with `target_tag`.
+    tags: Option<(String, String)>,
 }
 
 /// Record one promotion in the audit trail. Shared by the single and bulk
@@ -2040,9 +2174,9 @@ async fn insert_promotion_history_row(
         r#"
         INSERT INTO promotion_history (
             id, artifact_id, source_repo_id, target_repo_id,
-            promoted_by, policy_result, notes
+            promoted_by, policy_result, notes, source_tag, target_tag
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
         "#,
         record.promotion_id,
         record.artifact_id,
@@ -2050,7 +2184,9 @@ async fn insert_promotion_history_row(
         record.target_repo_id,
         record.promoted_by,
         record.policy_result,
-        record.notes
+        record.notes,
+        record.tags.as_ref().map(|(source, _)| source.as_str()),
+        record.tags.as_ref().map(|(_, target)| target.as_str())
     )
     .execute(db)
     .await
@@ -2070,8 +2206,8 @@ async fn insert_promotion_history_row(
     responses(
         (status = 200, description = "Artifact promotion result", body = PromotionResponse),
         (status = 404, description = "Artifact or repository not found", body = crate::api::openapi::ErrorResponse),
-        (status = 409, description = "Artifact already exists in target", body = crate::api::openapi::ErrorResponse),
-        (status = 400, description = "Validation error (repo type/format mismatch)", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "Artifact already exists in target, `target_tag` already names another manifest there (or has a row for this one without its tag entry), or the source requires approval and no approved request for this artifact, target and `target_tag` is left", body = crate::api::openapi::ErrorResponse),
+        (status = 400, description = "Validation error (repo type/format mismatch, a `target_tag` that is not a valid OCI tag, names the source as the target, or is set on an artifact that is not a Docker/OCI image manifest)", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -2102,6 +2238,9 @@ pub async fn promote_artifact(
         skip_policy_check: req.skip_policy_check,
         bulk: false,
     };
+    if let Some(tag) = req.target_tag.as_deref() {
+        validate_target_tag(tag, source_repo.id, target_repo.id)?;
+    }
 
     // Tenant-ownership gate (campaign-#4 systemic authz). The admin-capability
     // check above does NOT bind the caller to a tenant; without this, an
@@ -2120,6 +2259,22 @@ pub async fn promote_artifact(
         .await
         .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("Artifact not found in source repository".to_string()))?;
+    // The row the target gets: the source's, or its OCI image under
+    // `target_tag` (#7507), with the `(source reference, target tag)` pair
+    // the history records.
+    let (copy, tags) = match req.target_tag.as_deref() {
+        Some(tag) => {
+            let retag = oci_retag(&artifact.path, &artifact.storage_key, tag)?;
+            let copy = crate::models::artifact::Artifact {
+                path: retag.path,
+                name: retag.name,
+                version: Some(retag.version),
+                ..artifact.clone()
+            };
+            (copy, Some((retag.source_reference, tag.to_string())))
+        }
+        None => (artifact.clone(), None),
+    };
 
     // A held or rejected source (or, for a manifest, any alias of its digest)
     // is refused before anything else looks at it.
@@ -2132,7 +2287,7 @@ pub async fn promote_artifact(
     if let Err(error) = refuse_held_source(&state.db, &hold_scope).await {
         let refusal = failed_response(
             build_promotion_source_display(&repo_key, &artifact.path),
-            build_promotion_target_display(&target_key, &artifact.path),
+            build_promotion_target_display(&target_key, &copy.path),
             error.to_string(),
         );
         audit.record(artifact_id, &artifact.path, &refusal).await;
@@ -2171,7 +2326,7 @@ pub async fn promote_artifact(
     if let GateOutcome::Block(ref eval) = gate_outcome {
         let refusal = gate_block_refusal(
             build_promotion_source_display(&repo_key, &artifact.path),
-            build_promotion_target_display(&target_key, &artifact.path),
+            build_promotion_target_display(&target_key, &copy.path),
             eval,
         );
         audit.record(artifact_id, &artifact.path, &refusal).await;
@@ -2184,7 +2339,7 @@ pub async fn promote_artifact(
     crate::services::rpm_layout::validate_copy(
         &state.db,
         target_repo.id,
-        &artifact.path,
+        &copy.path,
         &artifact.checksum_sha256,
         &artifact.storage_key,
     )
@@ -2268,7 +2423,7 @@ pub async fn promote_artifact(
             let refusal = PromotionResponse {
                 promoted: false,
                 source: build_promotion_source_display(&repo_key, &artifact.path),
-                target: build_promotion_target_display(&target_key, &artifact.path),
+                target: build_promotion_target_display(&target_key, &copy.path),
                 promotion_id: None,
                 policy_violations,
                 message: Some("Promotion blocked by policy violations".to_string()),
@@ -2301,7 +2456,7 @@ pub async fn promote_artifact(
             let refusal = PromotionResponse {
                 promoted: false,
                 source: build_promotion_source_display(&repo_key, &artifact.path),
-                target: build_promotion_target_display(&target_key, &artifact.path),
+                target: build_promotion_target_display(&target_key, &copy.path),
                 promotion_id: None,
                 policy_violations: rule_violations_to_policy_violations(&failing),
                 message: Some("Promotion blocked by promotion rule violations".to_string()),
@@ -2346,8 +2501,39 @@ pub async fn promote_artifact(
             source_repo.id,
             target_repo.id,
             &artifact.checksum_sha256,
+            req.target_tag.as_deref(),
         )
         .await?;
+    }
+
+    // #7507: a tag the target already has is refused unless it names this
+    // manifest, which leaves nothing to copy.
+    if let Some(tag) = req.target_tag.as_deref() {
+        if target_tag_names_this_manifest(
+            &state.db,
+            target_repo.id,
+            &copy.path,
+            &copy.checksum_sha256,
+            tag,
+        )
+        .await?
+        {
+            let response = PromotionResponse {
+                promoted: true,
+                source: build_promotion_source_display(&repo_key, &artifact.path),
+                target: build_promotion_target_display(&target_key, &copy.path),
+                promotion_id: None,
+                policy_violations,
+                message: Some(format!(
+                    "Tag {tag} already names this manifest in the target repository, \
+                     nothing was copied"
+                )),
+                gate_results,
+                scan_state: None,
+            };
+            audit.record(artifact_id, &artifact.path, &response).await;
+            return Ok(Json(response));
+        }
     }
 
     let new_artifact_id = Uuid::new_v4();
@@ -2376,9 +2562,9 @@ pub async fn promote_artifact(
         &state.db,
         &target_repo.format,
         target_repo.id,
-        &artifact.path,
-        &artifact.name,
-        artifact.version.as_deref(),
+        &copy.path,
+        &copy.name,
+        copy.version.as_deref(),
     )
     .await;
     if !matches!(reused, Ok(false)) {
@@ -2396,7 +2582,7 @@ pub async fn promote_artifact(
         &state.db,
         &target_repo.format,
         target_repo.id,
-        &artifact.path,
+        &copy.path,
         artifact.checksum_sha256.trim(),
     )
     .await?;
@@ -2406,7 +2592,7 @@ pub async fn promote_artifact(
         &state.db,
         &target_repo.format,
         target_repo.id,
-        (&artifact.name, artifact.version.as_deref(), &artifact.path),
+        (&copy.name, copy.version.as_deref(), &copy.path),
     )
     .await?;
 
@@ -2416,7 +2602,7 @@ pub async fn promote_artifact(
     let tx = match reserve_promotion_target(
         &state.db,
         &target_repo,
-        &artifact.path,
+        &copy.path,
         &artifact.storage_key,
         &artifact.checksum_sha256,
     )
@@ -2424,7 +2610,7 @@ pub async fn promote_artifact(
     {
         TargetReservation::Free(tx) => tx,
         TargetReservation::Taken(taken) => {
-            return Err(taken.conflict(&artifact.path, &artifact.storage_key))
+            return Err(taken.conflict(&copy.path, &artifact.storage_key))
         }
     };
 
@@ -2454,13 +2640,21 @@ pub async fn promote_artifact(
     )
     .await
     {
-        Ok(image) => image,
+        // `target_tag` names the root in the target, so an image is required.
+        Ok(None) if req.target_tag.is_some() => {
+            journal_unrecorded_copy(&state.db, &target_repo, &artifact.storage_key, None).await;
+            return Err(AppError::Validation(NOT_AN_OCI_IMAGE.to_string()));
+        }
+        Ok(image) => image.map(|image| match req.target_tag.as_deref() {
+            Some(tag) => image.with_root_tag(tag),
+            None => image,
+        }),
         Err(error) => {
             journal_unrecorded_copy(&state.db, &target_repo, &artifact.storage_key, None).await;
             if is_hold_refusal(&error) {
                 let refusal = failed_response(
                     build_promotion_source_display(&repo_key, &artifact.path),
-                    build_promotion_target_display(&target_key, &artifact.path),
+                    build_promotion_target_display(&target_key, &copy.path),
                     error.to_string(),
                 );
                 audit.record(artifact_id, &artifact.path, &refusal).await;
@@ -2495,14 +2689,14 @@ pub async fn promote_artifact(
         };
 
     let mcp_server_name =
-        crate::services::mcp_write::copy_is_mcp_server_json(&target_repo.format, &artifact.path)
-            .then_some(artifact.name.as_str());
+        crate::services::mcp_write::copy_is_mcp_server_json(&target_repo.format, &copy.path)
+            .then_some(copy.name.as_str());
     let inserted = insert_promoted_artifact_row(
         tx,
         &state.db,
         new_artifact_id,
         target_repo.id,
-        &artifact,
+        &copy,
         auth.user_id,
         source_origin,
         oci_image.as_ref(),
@@ -2514,6 +2708,7 @@ pub async fn promote_artifact(
                 .with_promotion_policy(promotion_policy),
         ),
         approval_required,
+        req.target_tag.as_deref(),
         Some((&*target_storage, &target_repo.storage_location())),
     )
     .await;
@@ -2527,14 +2722,14 @@ pub async fn promote_artifact(
         .await;
         return Err(match e {
             PromotedInsertError::NameCaseConflict(existing) => {
-                PromotedInsertError::name_case_conflict(&artifact.name, existing)
+                PromotedInsertError::name_case_conflict(&copy.name, existing)
             }
             PromotedInsertError::ApprovalNotConsumable(error)
             | PromotedInsertError::ObjectUnavailable(error) => error,
             PromotedInsertError::Held(error) => {
                 let refusal = failed_response(
                     build_promotion_source_display(&repo_key, &artifact.path),
-                    build_promotion_target_display(&target_key, &artifact.path),
+                    build_promotion_target_display(&target_key, &copy.path),
                     error.to_string(),
                 );
                 audit.record(artifact_id, &artifact.path, &refusal).await;
@@ -2543,7 +2738,7 @@ pub async fn promote_artifact(
             PromotedInsertError::Db(e) if e.to_string().contains("duplicate key") => {
                 AppError::Conflict(format!(
                     "Artifact already exists in target repository: {}",
-                    artifact.path
+                    copy.path
                 ))
             }
             PromotedInsertError::Db(e) => AppError::Database(e.to_string()),
@@ -2561,6 +2756,7 @@ pub async fn promote_artifact(
             promoted_by: auth.user_id,
             policy_result: policy_result_json,
             notes: req.notes.clone(),
+            tags,
         },
     )
     .await
@@ -2579,7 +2775,7 @@ pub async fn promote_artifact(
         &state,
         new_artifact_id,
         target_repo.id,
-        &artifact.path,
+        &copy.path,
         artifact.size_bytes,
         auth.user_id,
     )
@@ -2601,7 +2797,7 @@ pub async fn promote_artifact(
     // promotion reported an empty list no matter what the gate found.
     let mut response = build_success_response(
         build_promotion_source_display(&repo_key, &artifact.path),
-        build_promotion_target_display(&target_key, &artifact.path),
+        build_promotion_target_display(&target_key, &copy.path),
         promotion_id,
         policy_violations,
     );
@@ -2623,7 +2819,7 @@ pub async fn promote_artifact(
     responses(
         (status = 200, description = "Bulk promotion results", body = BulkPromotionResponse),
         (status = 404, description = "Repository not found", body = crate::api::openapi::ErrorResponse),
-        (status = 400, description = "Validation error (repo type/format mismatch)", body = crate::api::openapi::ErrorResponse),
+        (status = 400, description = "Validation error (repo type/format mismatch, or `target_tag` set)", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -2633,6 +2829,9 @@ pub async fn promote_artifacts_bulk(
     Path(repo_key): Path<String>,
     Json(req): Json<BulkPromoteRequest>,
 ) -> Result<Json<BulkPromotionResponse>> {
+    if req.target_tag.is_some() {
+        return Err(AppError::Validation(TARGET_TAG_SINGLE_ONLY.to_string()));
+    }
     let PromotionEndpoints {
         repo_service,
         source_repo,
@@ -2922,6 +3121,7 @@ pub async fn promote_artifacts_bulk(
                 source_repo.id,
                 target_repo.id,
                 &artifact.checksum_sha256,
+                None,
             )
             .await
             {
@@ -3145,6 +3345,7 @@ pub async fn promote_artifacts_bulk(
                     .with_promotion_policy(promotion_policy),
             ),
             approval_required,
+            None,
             Some((&*target_storage, &target_repo.storage_location())),
         )
         .await;
@@ -3200,6 +3401,7 @@ pub async fn promote_artifacts_bulk(
                 promoted_by: auth.user_id,
                 policy_result: item_policy_result,
                 notes: req.notes.clone(),
+                tags: None,
             },
         )
         .await;
@@ -3440,6 +3642,8 @@ pub async fn promotion_history(
         promoted_by_username: Option<String>,
         policy_result: Option<serde_json::Value>,
         notes: Option<String>,
+        source_tag: Option<String>,
+        target_tag: Option<String>,
         created_at: chrono::DateTime<chrono::Utc>,
     }
 
@@ -3463,6 +3667,8 @@ pub async fn promotion_history(
             u.username as promoted_by_username,
             ph.policy_result,
             ph.notes,
+            ph.source_tag,
+            ph.target_tag,
             ph.created_at
         FROM promotion_history ph
         LEFT JOIN artifacts a ON a.id = ph.artifact_id
@@ -3538,6 +3744,12 @@ pub async fn promotion_history(
                 .policy_result
                 .filter(|_| row.target_repo_id.is_some_and(|id| readable.contains(&id))),
             notes: row.notes,
+            source_tag: row
+                .source_tag
+                .filter(|_| row.source_repo_id.is_some_and(|id| readable.contains(&id))),
+            target_tag: row
+                .target_tag
+                .filter(|_| row.target_repo_id.is_some_and(|id| readable.contains(&id))),
             created_at: row.created_at,
         })
         .collect();
@@ -4078,6 +4290,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .await
         .expect_err("a case-only twin is refused");
@@ -4115,6 +4328,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .await
         .expect("the recorded spelling is not a twin of itself");
@@ -4134,6 +4348,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
         )
         .await
@@ -6440,6 +6655,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -6540,6 +6756,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -6557,6 +6774,7 @@ mod tests {
                     artifact_ids: vec![bulk],
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -6621,6 +6839,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -6637,6 +6856,7 @@ mod tests {
                     artifact_ids: vec![bulk],
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -6701,6 +6921,7 @@ mod tests {
                         target_repository: Some(tgt_key.clone()),
                         skip_policy_check: true,
                         notes: None,
+                        target_tag: None,
                     }),
                 )
             };
@@ -6725,6 +6946,7 @@ mod tests {
                     artifact_ids: vec![bulk, clean],
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -6880,6 +7102,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -6892,6 +7115,7 @@ mod tests {
                     artifact_ids: vec![latest],
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -6983,6 +7207,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -7091,6 +7316,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -7206,6 +7432,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -7218,6 +7445,7 @@ mod tests {
                     artifact_ids: vec![artifact],
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -7339,6 +7567,7 @@ mod tests {
                     None,
                     Some(&scope),
                     false,
+                    None,
                     None,
                 )
                 .await;
@@ -7487,6 +7716,7 @@ mod tests {
                     Some(&scope),
                     false,
                     None,
+                    None,
                 )
                 .await;
                 let copies: i64 =
@@ -7611,6 +7841,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -7708,6 +7939,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -7782,6 +8014,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -7829,6 +8062,7 @@ mod tests {
                         target_repository: Some(tgt_key.clone()),
                         skip_policy_check: true,
                         notes: None,
+                        target_tag: None,
                     }),
                 )
                 .await
@@ -7892,6 +8126,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -7973,6 +8208,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -7994,6 +8230,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8066,6 +8303,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8106,6 +8344,7 @@ mod tests {
                         target_repository: Some(tgt_key.clone()),
                         skip_policy_check: false,
                         notes: None,
+                        target_tag: None,
                     }),
                 )
             };
@@ -8119,6 +8358,7 @@ mod tests {
                     artifact_ids: vec![artifact],
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -8181,6 +8421,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8220,6 +8461,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8273,6 +8515,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8324,6 +8567,7 @@ mod tests {
                     artifact_ids: vec![artifact],
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8385,6 +8629,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8439,6 +8684,7 @@ mod tests {
                     artifact_ids: vec![artifact],
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8485,6 +8731,7 @@ mod tests {
                     artifact_ids: vec![artifact],
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8530,6 +8777,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8648,6 +8896,7 @@ mod tests {
                         target_repository: Some(tgt_key.clone()),
                         skip_policy_check: true,
                         notes: None,
+                        target_tag: None,
                     }),
                 )
             };
@@ -8662,6 +8911,7 @@ mod tests {
                     artifact_ids: vec![bulk],
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8734,6 +8984,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8747,6 +8998,7 @@ mod tests {
                     artifact_ids: vec![bulk],
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8815,6 +9067,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8881,6 +9134,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -8989,6 +9243,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -9045,6 +9300,7 @@ mod tests {
                     artifact_ids: vec![met_art],
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -9073,6 +9329,7 @@ mod tests {
                     artifact_ids: vec![no_art],
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -9224,6 +9481,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -9282,6 +9540,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -9351,6 +9610,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await
@@ -9543,6 +9803,7 @@ mod tests {
                     target_repository: Some(target.to_string()),
                     skip_policy_check: false,
                     notes: None,
+                    target_tag: None,
                 }
             }
 
@@ -9622,6 +9883,7 @@ mod tests {
                         artifact_id: p2,
                         notes: None,
                         skip_policy_check: false,
+                        target_tag: None,
                     }),
                 )
                 .await;
@@ -9652,6 +9914,7 @@ mod tests {
                         artifact_ids: vec![a11],
                         skip_policy_check: false,
                         notes: None,
+                        target_tag: None,
                     }),
                 )
                 .await;
@@ -9804,6 +10067,7 @@ mod tests {
                         artifact_ids: vec![a3],
                         skip_policy_check: false,
                         notes: None,
+                        target_tag: None,
                     }),
                 )
                 .await;
@@ -9873,6 +10137,7 @@ mod tests {
                     artifact_id: a2,
                     notes: None,
                     skip_policy_check: false,
+                    target_tag: None,
                 };
                 let res = approval::request_approval(
                     State(w.state.clone()),
@@ -10059,6 +10324,7 @@ mod tests {
                         artifact_id: a6,
                         notes: None,
                         skip_policy_check: false,
+                        target_tag: None,
                     }),
                 )
                 .await;
@@ -10108,6 +10374,7 @@ mod tests {
                         target_repository: None,
                         skip_policy_check: false,
                         notes: None,
+                        target_tag: None,
                     }),
                 )
                 .await;
@@ -12051,3 +12318,7 @@ mod promote_target_overwrite_tests {
         }
     }
 }
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod target_tag_tests;

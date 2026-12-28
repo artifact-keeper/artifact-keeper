@@ -1,0 +1,9 @@
+---
+section: Added
+issues: [#7507]
+risk: low
+migration: online
+affects: [docker, api, database]
+action_required: false
+---
+- **A Docker/OCI image can be promoted under another tag: `target_tag` on `POST /api/v1/promotion/repositories/{key}/artifacts/{artifact_id}/promote` and on `POST /api/v1/approval/request`** (#7507). A validated `0.11.2.dev3` in a dev repository can now become `0.11.2` in the release repository without a rebuild or a re-push. The blobs and child manifests are copied as in any OCI promotion (nothing is rewritten on shared storage), and the root manifest is registered in the target under `target_tag` only. The quality gate, promotion policies, promotion rules, holds and approvals apply as before. On a source that requires approval, the request is filed with `target_tag`, the approver sees it on the request (`target_tag` in the approval responses, only to callers who can read the target) and approving registers the image under it. An approval is spent only by a promotion with the same `target_tag`, so a request filed without one, including every request filed before this upgrade, can no longer be used under a new tag. A tag the target already has for the same manifest is a `200` no-op on `/promote` that copies nothing (`promotion_id` null, the message says so) and a `409` on approve. A tag naming another manifest there, or a row for this manifest at the tag's path without its tag entry, answers `409`. A tag outside `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`, `target_tag` on an artifact that is not an image manifest, or a target that is the source repository itself answers `400`. Bulk promotion does not take `target_tag` and answers `400` when it is set. Migration 515 adds the nullable `promotion_history.source_tag` and `target_tag` and `promotion_approvals.target_tag`, and the promotion history returns both tags, each only to callers who can read that side's repository.

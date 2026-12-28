@@ -1864,6 +1864,7 @@ mod tests {
                     target_repository: Some(key_b.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
         };
