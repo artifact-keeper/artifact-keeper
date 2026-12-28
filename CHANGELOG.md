@@ -35,6 +35,10 @@ Thank you to our sponsors for supporting ongoing development of Artifact Keeper.
 
   Upgrade note: a very large private archive, over 2 GiB unpacked or with more than 200,000 entries, that downloads today can be refused once it is scanned again. The upgrade itself refuses nothing, because existing scan results are kept; a new upload, a requested rescan, or the daily rescan (`SCAN_RESCAN_MAX_PER_DAY`, off by default) applies the rule. For archives over 2 GiB unpacked, set `MAX_SCAN_EXTRACTED_BYTES` to a larger plain byte count (`8589934592` is 8 GiB) on every instance that runs scans, make sure the scan volume has room for that size times `MAX_CONCURRENT_SCAN_EXTRACTIONS` (4 by default), and restart. If a package is already refused, then rescan it as an administrator: `POST /api/v1/security/scan` with `{"artifact_id": "...", "bypass_dedup": true}`. The entry limit cannot be changed. For an archive that still cannot be read, including a password-protected one, the alternative is to turn `block_unscanned` off in every policy that covers its repository, including a global one, which stops refusing all other unscanned packages there too.
 
+- **Release binaries are built together with the release candidate** (#7475, #6174). They used to be built only after the version was tagged, so a failed build was found when the release was already public.
+
+- **Four tests no longer fail at random** (#7529, #7549). They depended on the order of database rows, live DNS, or what other tests were doing at the same moment. Only test code changed.
+
 ### Fixed
 
 - **A proxied npm package's `npm-shrinkwrap.json` is graded whatever its tarball's top-level directory is called** (#7416). npm installs the dependency versions a package pins in its shrinkwrap, so the proxy scan grades them with the package. It looked for the file only at the archive root and under `package/`, although npm accepts any top-level directory name and some publishers use the package's own name. The scan now looks in every top-level directory, so such a package can be reported, or refused by a scan policy, for a vulnerable version it pins.
