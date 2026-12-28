@@ -11,8 +11,8 @@
 //!
 //! This module walks the index-typed `oci_tags` rows that have zero
 //! refs, loads each manifest body from storage, parses the JSON, and
-//! inserts the (parent, child, repository_id) edges. The backfill is
-//! idempotent (`ON CONFLICT DO NOTHING`) and best-effort: a missing
+//! inserts the (parent, child, repository_id) edges with each child's platform. The
+//! backfill is idempotent (an existing edge is kept) and best-effort: a missing
 //! storage file or a malformed manifest is logged at WARN and skipped,
 //! it does not stop the backfill or fail server startup.
 //!
@@ -230,4 +230,96 @@ mod tests {
     // build rather than a single test invocation.
     const _SANE_LOWER: () = assert!(MAX_INDEX_MANIFEST_BYTES >= 64 * 1024);
     const _SANE_UPPER: () = assert!(MAX_INDEX_MANIFEST_BYTES <= 16 * 1024 * 1024);
+
+    /// The backfill records each child's platform like the push path, so a
+    /// single-arch index it fills lists one platform (artifact-keeper-web#1339)
+    #[tokio::test]
+    async fn backfill_records_child_platforms_1339() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fixture) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let child = format!("sha256:{}", "c".repeat(64));
+        let attestation = format!("sha256:{}", "d".repeat(64));
+        let index = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {"digest": child, "platform": {"architecture": "arm", "os": "linux", "variant": "v7"}},
+                {
+                    "digest": attestation,
+                    "platform": {"architecture": "unknown", "os": "unknown"},
+                    "annotations": {"vnd.docker.reference.type": "attestation-manifest"},
+                },
+            ],
+        }))
+        .unwrap();
+        let index_digest = format!("sha256:{}", "e".repeat(64));
+        let location = StorageLocation {
+            backend: "filesystem".to_string(),
+            path: fixture.storage_dir.to_string_lossy().to_string(),
+        };
+        fixture
+            .state
+            .storage_registry
+            .backend_for(&location)
+            .expect("filesystem backend")
+            .put(
+                &format!("{OCI_MANIFEST_STORAGE_PREFIX}{index_digest}"),
+                bytes::Bytes::from(index),
+            )
+            .await
+            .expect("store the index");
+        sqlx::query(
+            "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
+             VALUES ($1, 'app', 'v7', $2, 'application/vnd.oci.image.index.v1+json')",
+        )
+        .bind(fixture.repo_id)
+        .bind(&index_digest)
+        .execute(&fixture.pool)
+        .await
+        .expect("tag the index");
+
+        let candidate = select_unbackfilled_indexes(&fixture.pool)
+            .await
+            .expect("candidates")
+            .into_iter()
+            .find(|c| c.repository_id == fixture.repo_id)
+            .expect("the tagged index is a candidate");
+        let inserted =
+            process_candidate(&fixture.pool, &fixture.state.storage_registry, &candidate)
+                .await
+                .expect("backfill the index");
+        type RefRow = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<bool>,
+        );
+        let rows: Vec<RefRow> = sqlx::query_as(
+            "SELECT child_digest, platform_os, platform_arch, platform_variant, is_attestation \
+                 FROM oci_manifest_refs WHERE repository_id = $1 ORDER BY child_digest",
+        )
+        .bind(fixture.repo_id)
+        .fetch_all(&fixture.pool)
+        .await
+        .expect("read the refs");
+        let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+            .bind(fixture.repo_id)
+            .execute(&fixture.pool)
+            .await;
+        fixture.teardown().await;
+
+        assert_eq!(inserted, 2);
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(
+            rows,
+            vec![
+                (child, s("linux"), s("arm"), s("v7"), Some(false)),
+                (attestation, s("unknown"), s("unknown"), None, Some(true)),
+            ]
+        );
+    }
 }
