@@ -9486,7 +9486,7 @@ mod tests {
     #[tokio::test]
     async fn test_try_resolve_ticket_auth_head_does_not_consume_7339() {
         use crate::api::handlers::test_db_helpers as tdh;
-        use crate::services::auth_config_service::AuthConfigService;
+        use crate::services::auth_config_service::{AuthConfigService, TicketMinter};
 
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
             return;
@@ -9496,6 +9496,7 @@ mod tests {
             &fx.pool,
             fx.user_id,
             &AccessScope::Admin,
+            &TicketMinter::default(),
             TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE,
             Some(path),
             600,
@@ -9541,7 +9542,7 @@ mod tests {
     #[tokio::test]
     async fn test_try_resolve_ticket_auth_head_consumes_other_tickets_7339() {
         use crate::api::handlers::test_db_helpers as tdh;
-        use crate::services::auth_config_service::AuthConfigService;
+        use crate::services::auth_config_service::{AuthConfigService, TicketMinter};
 
         let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
             return;
@@ -9555,6 +9556,7 @@ mod tests {
                     &pool,
                     user_id,
                     &AccessScope::Admin,
+                    &TicketMinter::default(),
                     purpose,
                     bound,
                     600,
