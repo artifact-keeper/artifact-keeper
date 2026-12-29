@@ -1546,6 +1546,12 @@ pub async fn approve_promotion(
                 AppError::Database(e.to_string())
             }
         })?;
+        crate::api::handlers::promotion::claim_promoted_pypi_file(
+            &mut tx,
+            target_repo.id,
+            (&artifact.path, &artifact.name, &artifact.checksum_sha256),
+        )
+        .await?;
         if let Some(image) = &oci_image {
             image
                 .register_in_tx(&mut tx, target_repo.id, auth.user_id)
@@ -4241,6 +4247,84 @@ mod tests {
             );
             assert_eq!(&stored[..], TRASHED, "the trashed object is untouched");
             assert_eq!(tombstones, 1, "the tombstone stays restorable");
+        }
+
+        /// GHSA-wprr-wrrq-4m66: approving a promotion of other bytes for a
+        /// release file the target PyPI repository holds under another version
+        /// directory is refused, and the request stays pending.
+        #[tokio::test]
+        async fn approval_refuses_another_copy_of_a_stored_pypi_file_7406() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("wprr-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("wprr-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "wprr-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "wprr-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            sqlx::query("UPDATE repositories SET format = 'pypi' WHERE id = ANY($1)")
+                .bind(vec![src, tgt])
+                .execute(&pool)
+                .await
+                .expect("pypi repositories");
+            let user = make_admin(&pool, "wprr").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let target_storage = storage_for(&state, &pool, tgt).await;
+            let staged = make_artifact(&pool, src, &storage, "proj").await;
+            let released = make_artifact(&pool, tgt, &target_storage, "proj").await;
+            for (id, path, checksum) in [
+                (staged, "proj/6.0.0/proj-6.0.tar.gz", None),
+                (released, "proj/6.0/proj-6.0.tar.gz", Some("a".repeat(64))),
+            ] {
+                sqlx::query(
+                    "UPDATE artifacts SET path = $2, \
+                            checksum_sha256 = COALESCE($3, checksum_sha256) WHERE id = $1",
+                )
+                .bind(id)
+                .bind(path)
+                .bind(checksum)
+                .execute(&pool)
+                .await
+                .expect("name the release file");
+            }
+            let requester = make_requester(&pool, "wprr").await;
+            let approval = make_pending_approval(&pool, staged, src, tgt, requester).await;
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: true,
+                    expected_checksum_sha256: None,
+                }),
+            )
+            .await;
+            let rows: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count");
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM promotion_approvals WHERE id = $1")
+                    .bind(approval)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("status");
+
+            cleanup(&pool, &[src, tgt], user).await;
+            cleanup_user(&pool, requester).await;
+
+            assert!(
+                matches!(res, Err(AppError::Conflict(_))),
+                "other bytes for a stored release file: {:?}",
+                res.map(|_| ())
+            );
+            assert_eq!((rows, status.as_str()), (1, "pending"));
         }
 
         /// An approval whose source artifact is held is refused with the
