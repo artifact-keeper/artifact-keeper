@@ -6977,6 +6977,7 @@ mod tests {
             global_request_timeout_secs: 120,
             proxy_scan_queue_wait_secs: 60,
             http_header_read_timeout_secs: 10,
+            http_keep_alive_timeout_secs: 75,
             http_listen_backlog: 0,
             upload_progress_window_secs: 60,
             upload_min_progress_bytes: 16 * 1024,
