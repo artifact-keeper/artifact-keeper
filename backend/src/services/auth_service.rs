@@ -1018,6 +1018,16 @@ fn invalidation_map() -> &'static RwLock<HashMap<Uuid, (i64, Instant)>> {
     CREDENTIAL_INVALIDATIONS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// Test hook: drop this process's cached credential-change watermark for
+/// `user_id`, so the next replica-safe check reads the database instead of
+/// waiting out `CREDENTIAL_DB_CACHE_TTL_SECS`.
+#[cfg(test)]
+pub(crate) fn forget_cached_credential_watermark(user_id: Uuid) {
+    if let Ok(mut map) = invalidation_map().write() {
+        map.remove(&user_id);
+    }
+}
+
 /// Record a local credential invalidation in the in-memory fast-path so
 /// subsequent token-validation checks on this replica reject tokens issued
 /// at or before `now` without first waiting for the DB cache to refresh.
