@@ -132,6 +132,11 @@ impl AuthInterceptor {
         if token_data.claims.token_type != "access" {
             return Err(Status::unauthenticated("Invalid token type"));
         }
+        // A per-scan token is valid only on the OCI pull routes, which enforce
+        // its repository pin (GHSA-6cjp-mm5w-47wx).
+        if crate::services::auth_service::refuse_scan_token(&token_data.claims).is_err() {
+            return Err(Status::unauthenticated("Invalid token type"));
+        }
 
         // Check whether the token has been invalidated (e.g. password change,
         // credential rotation). On replica deployments, fall through to the
@@ -338,6 +343,26 @@ mod tests {
         let interceptor = AuthInterceptor::new("secret", None);
         let req = request_with_token(&token);
         let err = interceptor.intercept(req).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        assert!(err.message().contains("Invalid token type"));
+    }
+
+    /// A per-scan token, even one minted for an admin identity, is refused:
+    /// it is valid only on the OCI pull routes (GHSA-6cjp-mm5w-47wx).
+    #[test]
+    fn test_scan_token_rejected() {
+        let mut claims = test_claims(Uuid::new_v4(), true, "access", None);
+        claims.scan_pull_repo = Some("docker-private-a".to_string());
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(b"secret"),
+        )
+        .unwrap();
+        let interceptor = AuthInterceptor::new("secret", None);
+        let err = interceptor
+            .intercept(request_with_token(&token))
+            .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
         assert!(err.message().contains("Invalid token type"));
     }
