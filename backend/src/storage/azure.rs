@@ -5566,7 +5566,9 @@ mod tests {
             .await;
         let backend = create_cached_rbac_backend_with_endpoint(server.uri());
         let body = || -> BoxStream<'static, Result<Bytes>> {
-            Box::pin(futures::stream::once(async { Ok(Bytes::from_static(b"x")) }))
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"x"))
+            }))
         };
         for key in ESCAPING_KEYS {
             let put = StorageBackendTrait::put(&backend, key, Bytes::from_static(b"x")).await;

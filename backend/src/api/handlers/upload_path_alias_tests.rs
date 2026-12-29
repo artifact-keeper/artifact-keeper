@@ -321,9 +321,8 @@ async fn uploaded_metadata_cannot_put_a_dot_segment_into_the_storage_key() {
     // Without the check this tarball is refused later, with a 422, for its
     // missing CHECKSUM.
     let hex_upload: Upload = |key, name, version| {
-        let config = format!(
-            "{{<<\"name\">>,<<\"{name}\">>}}.\n{{<<\"version\">>,<<\"{version}\">>}}.\n"
-        );
+        let config =
+            format!("{{<<\"name\">>,<<\"{name}\">>}}.\n{{<<\"version\">>,<<\"{version}\">>}}.\n");
         tdh::post(
             format!("/{key}/publish"),
             "application/octet-stream",
