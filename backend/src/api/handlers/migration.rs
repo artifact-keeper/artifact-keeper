@@ -7,7 +7,7 @@
 //! - Assessment and reporting
 
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{DefaultBodyLimit, Extension, Path, Query, State},
     http::StatusCode,
     response::{sse::Event, IntoResponse, Sse},
     routing::{get, post},
@@ -29,45 +29,8 @@ use crate::models::migration::{is_terminal_status, reported_progress_percent, Mi
 use crate::services::artifactory_client::{
     ArtifactoryAuth, ArtifactoryClient, ArtifactoryClientConfig,
 };
-use crate::services::encryption::{decrypt_credentials, encrypt_credentials};
-
-/// Built-in fallback passphrase used to seed the credential-encryption key
-/// when `MIGRATION_ENCRYPTION_KEY` is not configured. Connections created
-/// under this key are stored with `from_passphrase` over the same string,
-/// so they remain decryptable as long as the env var stays unset and a
-/// later operator who sets the var inherits the same fallback only if
-/// they reuse this exact value (which they shouldn't in prod).
-///
-/// The fallback exists so that fresh dev/test deployments — including the
-/// `lifecycle-tests` remote/proxy/cleanup subsuites that exercise
-/// `POST /api/v1/migrations/connections` — can create connections without
-/// failing with HTTP 500 INTERNAL_ERROR. Without it, every call returned
-/// a 500 unconditionally because `migration_encryption_key()` mapped the
-/// missing env var to `AppError::Internal` (see issue #1439, Bug A).
-const FALLBACK_MIGRATION_ENCRYPTION_KEY: &str = "artifact-keeper-default-migration-key-dev-only";
-
-/// Return the migration encryption key from the environment, falling back
-/// to a built-in dev passphrase if unset.
-///
-/// Production deployments should always set `MIGRATION_ENCRYPTION_KEY`
-/// (the warning log fires once per call when the fallback is used). Dev
-/// and unit-test invocations work out of the box so `create_connection`
-/// no longer returns an unconditional 500 when the env var is unset.
-fn migration_encryption_key() -> Result<String> {
-    match crate::config::secret_or_env("MIGRATION_ENCRYPTION_KEY") {
-        Ok(Some(v)) if !v.is_empty() => Ok(v),
-        Ok(_) => {
-            tracing::warn!(
-                "MIGRATION_ENCRYPTION_KEY is not set; using built-in fallback. \
-                 Set this environment variable in production to protect stored \
-                 source-connection credentials."
-            );
-            Ok(FALLBACK_MIGRATION_ENCRYPTION_KEY.to_string())
-        }
-        Err(e) => Err(AppError::Config(e.to_string())),
-    }
-}
 use crate::services::cluster_work::WorkerIdentity;
+use crate::services::migration_credentials::{credentials_key, MigrationKeys};
 use crate::services::migration_service::{MigrationService, JOB_CLAIM_TTL_SECS, WORKER_LOST};
 use crate::services::migration_worker::{ConflictResolution, MigrationWorker, WorkerConfig};
 use crate::services::nexus_client::{NexusAuth, NexusClient, NexusClientConfig};
@@ -75,6 +38,14 @@ use crate::services::proxy_service::redact_url_for_diagnostics;
 use crate::services::source_registry::SourceRegistry;
 
 use crate::api::validation::validate_outbound_url;
+
+/// Request-body limit of `POST /` (create a migration job). Its
+/// `MigrationConfig` lists repositories to include and exclude and a
+/// source-to-target name mapping, so a job over tens of thousands of
+/// repositories can pass the 1 MiB control-route default. The nest is
+/// admin-only and `admin_middleware` answers everyone else before the body is
+/// read.
+pub(crate) const CREATE_MIGRATION_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Create the migration router
 pub fn router() -> Router<SharedState> {
@@ -94,7 +65,12 @@ pub fn router() -> Router<SharedState> {
             get(list_source_repositories),
         )
         // Migration jobs
-        .route("/", get(list_migrations).post(create_migration))
+        .route(
+            "/",
+            get(list_migrations)
+                .post(create_migration)
+                .layer(DefaultBodyLimit::max(CREATE_MIGRATION_BODY_LIMIT_BYTES)),
+        )
         .route("/:id", get(get_migration).delete(delete_migration))
         .route("/:id/start", post(start_migration))
         .route("/:id/pause", post(pause_migration))
@@ -254,11 +230,16 @@ pub struct ConnectionResponse {
     pub source_type: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub verified_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The key the stored credentials are encrypted with: `current`, `older`
+    /// (still readable, moved at the next start), `built_in` (the public key of
+    /// earlier releases), `unreadable` or `unknown`.
+    pub credentials_key: String,
 }
 
 impl From<SourceConnectionRow> for ConnectionResponse {
     fn from(row: SourceConnectionRow) -> Self {
         Self {
+            credentials_key: credentials_key(&row.credentials_enc).to_string(),
             id: row.id,
             name: row.name,
             url: row.url,
@@ -760,8 +741,9 @@ async fn create_connection(
 
     // Encrypt credentials before storing
     let credentials_json = serde_json::to_string(&req.credentials)?;
-    let encryption_key = migration_encryption_key()?;
-    let credentials_enc = encrypt_credentials(&credentials_json, &encryption_key);
+    let credentials_enc = MigrationKeys::from_env()
+        .and_then(|keys| keys.encrypt(&credentials_json))
+        .map_err(AppError::Config)?;
 
     // Stamp `created_by` with the calling user so ownership is recorded and the
     // owner-scoped reads/writes below can match. Without this the column stayed
@@ -990,16 +972,37 @@ fn create_source_client(
     }
 }
 
-/// Decrypt a connection row's credentials. Mirrors `migration_encryption_key`'s
-/// fallback so connections persisted under the built-in dev passphrase remain
-/// decryptable
+/// The client for the source of `job`. Call it before the job changes state: a
+/// connection that cannot be used must not leave the job running with no
+/// worker. Such a connection is a 400 that says why, as in
+/// `list_source_repositories`.
+async fn job_source_client(
+    state: &SharedState,
+    job: &MigrationJobRow,
+    cancel: Option<&CancellationToken>,
+) -> Result<Arc<dyn SourceRegistry>> {
+    let connection: SourceConnectionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+        "SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"
+    )))
+    .bind(job.source_connection_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("Source connection not found".into()))?;
+
+    create_source_client(&connection, cancel).map_err(|e| {
+        AppError::Validation(format!("Invalid source connection configuration: {}", e))
+    })
+}
+
+/// Decrypt a connection row's credentials, whichever key they were stored under.
 fn connection_credentials(
     connection: &SourceConnectionRow,
 ) -> std::result::Result<ConnectionCredentials, String> {
-    let encryption_key =
-        migration_encryption_key().map_err(|e| format!("Failed to load encryption key: {}", e))?;
+    let keys =
+        MigrationKeys::from_env().map_err(|e| format!("Failed to load encryption key: {}", e))?;
 
-    let credentials_json = decrypt_credentials(&connection.credentials_enc, &encryption_key)
+    let credentials_json = keys
+        .decrypt(&connection.credentials_enc)
         .map_err(|e| format!("Failed to decrypt credentials: {}", e))?;
 
     serde_json::from_str(&credentials_json)
@@ -1376,6 +1379,7 @@ async fn delete_migration(
     responses(
         (status = 200, description = "Migration job started", body = MigrationJobResponse),
         (status = 404, description = "Migration job not found"),
+        (status = 400, description = "The source connection cannot be used, for example because no configured key opens its credentials"),
         (status = 409, description = "Migration cannot be started (wrong state)"),
         (status = 500, description = "Internal server error")
     ),
@@ -1388,7 +1392,9 @@ async fn start_migration(
 ) -> Result<Json<MigrationJobResponse>> {
     // Gate the job by owner first so a cross-owner start returns 404 (not a
     // 409 that would leak the job's existence/state) and never spawns a worker.
-    load_job_owned(&state, &auth, id).await?;
+    let job = load_job_owned(&state, &auth, id).await?;
+    let cancel_token = state.shutdown_token.child_token();
+    let client = job_source_client(&state, &job, Some(&cancel_token)).await?;
 
     let claim_token = Uuid::new_v4();
     let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
@@ -1404,19 +1410,6 @@ async fn start_migration(
     .ok_or_else(|| {
         AppError::Conflict("Migration cannot be started (wrong state or not found)".into())
     })?;
-
-    // Fetch connection to create Artifactory client
-    let connection: SourceConnectionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"
-    )))
-    .bind(job.source_connection_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Source connection not found".into()))?;
-
-    let cancel_token = state.shutdown_token.child_token();
-    let client = create_source_client(&connection, Some(&cancel_token))
-        .map_err(|e| AppError::Internal(format!("Failed to create client: {}", e)))?;
 
     // Create and spawn the migration worker (shared with resume).
     spawn_migration_worker(&state, &job, client, cancel_token, claim_token, false);
@@ -1472,6 +1465,7 @@ async fn pause_migration(
     ),
     responses(
         (status = 200, description = "Migration job resumed", body = MigrationJobResponse),
+        (status = 400, description = "The source connection cannot be used, for example because no configured key opens its credentials"),
         (status = 409, description = "Migration cannot be resumed (wrong state)"),
         (status = 500, description = "Internal server error")
     ),
@@ -1482,7 +1476,9 @@ async fn resume_migration(
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<MigrationJobResponse>> {
-    load_job_owned(&state, &auth, id).await?;
+    let job = load_job_owned(&state, &auth, id).await?;
+    let cancel_token = state.shutdown_token.child_token();
+    let client = job_source_client(&state, &job, Some(&cancel_token)).await?;
 
     let claim_token = Uuid::new_v4();
     let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
@@ -1500,19 +1496,6 @@ async fn resume_migration(
     .ok_or_else(|| {
         AppError::Conflict("Migration cannot be resumed (wrong state or not found)".into())
     })?;
-
-    // Fetch connection and spawn worker (same as start)
-    let connection: SourceConnectionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"
-    )))
-    .bind(job.source_connection_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Source connection not found".into()))?;
-
-    let cancel_token = state.shutdown_token.child_token();
-    let client = create_source_client(&connection, Some(&cancel_token))
-        .map_err(|e| AppError::Internal(format!("Failed to create client: {}", e)))?;
 
     // Spawn the worker in resume mode (shared with start).
     spawn_migration_worker(&state, &job, client, cancel_token, claim_token, true);
@@ -1865,6 +1848,7 @@ async fn get_migration_report(
     ),
     responses(
         (status = 202, description = "Assessment started", body = MigrationJobResponse),
+        (status = 400, description = "The source connection cannot be used, for example because no configured key opens its credentials"),
         (status = 409, description = "Cannot start assessment (wrong state)"),
         (status = 500, description = "Internal server error")
     ),
@@ -1875,7 +1859,8 @@ async fn run_assessment(
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<MigrationJobResponse>)> {
-    load_job_owned(&state, &auth, id).await?;
+    let job = load_job_owned(&state, &auth, id).await?;
+    let client = job_source_client(&state, &job, None).await?;
 
     let job: MigrationJobRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
         "UPDATE migration_jobs SET status = 'assessing', job_type = 'assessment' \
@@ -1887,18 +1872,6 @@ async fn run_assessment(
     .ok_or_else(|| {
         AppError::Conflict("Cannot start assessment (wrong state or not found)".into())
     })?;
-
-    // Fetch source connection to create client
-    let connection: SourceConnectionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
-        "SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"
-    )))
-    .bind(job.source_connection_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::NotFound("Source connection not found".into()))?;
-
-    let client = create_source_client(&connection, None)
-        .map_err(|e| AppError::Internal(format!("Failed to create client: {}", e)))?;
 
     let db = state.db.clone();
     let job_id = job.id;
@@ -2041,6 +2014,7 @@ mod tests {
         assert_eq!(response.auth_type, "api_token");
         assert_eq!(response.source_type, "artifactory");
         assert!(response.verified_at.is_some());
+        assert_eq!(response.credentials_key, "unreadable");
     }
 
     #[test]
@@ -2522,72 +2496,12 @@ mod tests {
         assert_eq!(offset, 0);
     }
 
-    // -----------------------------------------------------------------------
-    // migration_encryption_key tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn test_migration_encryption_key_returns_env_value() {
-        // If the env var happens to be set, it should return its value
-        // (non-empty values take precedence over the dev fallback).
-        if let Ok(Some(val)) = crate::config::secret_or_env("MIGRATION_ENCRYPTION_KEY") {
-            if !val.is_empty() {
-                let result = migration_encryption_key();
-                assert!(result.is_ok());
-                assert_eq!(result.unwrap(), val);
-            }
-        }
-    }
-
-    #[test]
-    fn test_migration_encryption_key_falls_back_when_unset() {
-        // Bug #1439 / A: prior to the fix this returned `AppError::Internal`,
-        // making `POST /api/v1/migrations/connections` an unconditional 500
-        // whenever `MIGRATION_ENCRYPTION_KEY` was not set. The fallback
-        // keeps the handler working for dev/test deployments.
-        if crate::config::secret_or_env("MIGRATION_ENCRYPTION_KEY")
-            .ok()
-            .flatten()
-            .filter(|v| !v.is_empty())
-            .is_none()
-        {
-            let result = migration_encryption_key();
-            assert!(
-                result.is_ok(),
-                "expected fallback to succeed, got {result:?}"
-            );
-            assert_eq!(result.unwrap(), FALLBACK_MIGRATION_ENCRYPTION_KEY);
-        }
-    }
-
-    #[test]
-    fn test_create_connection_encrypt_decrypt_roundtrip_with_fallback() {
-        // Bug #1439 / A: the create-connection handler's only failure-prone
-        // dependency on the env var is the encryption step. Verify the
-        // fallback key produced by `migration_encryption_key()` round-trips
-        // through `encrypt_credentials` / `decrypt_credentials`, so the
-        // handler can persist and later read back a connection without the
-        // env var being set.
-        let key = migration_encryption_key().expect("fallback must succeed");
-        let creds = ConnectionCredentials {
-            token: Some("abc123".into()),
-            username: None,
-            password: None,
-        };
-        let plaintext = serde_json::to_string(&creds).expect("serialize creds");
-        let ciphertext = encrypt_credentials(&plaintext, &key);
-        let decrypted = decrypt_credentials(&ciphertext, &key).expect("decrypt round-trip");
-        assert_eq!(plaintext, decrypted);
-    }
-
     #[tokio::test]
     async fn test_create_connection_request_valid_payload_deserializes() {
         // Bug #1439 / A: a representative `create-connection` JSON body
         // (the same shape lifecycle-tests POST for remote/proxy/cleanup
-        // subsuites) must deserialize cleanly. Combined with the
-        // encrypt/decrypt round-trip above, this proves the handler path
-        // up to the SQL INSERT is regression-free without spinning up
-        // Postgres in unit tests.
+        // subsuites) must deserialize cleanly. Needs no Postgres;
+        // the DB-backed tests below cover the encryption and the INSERT.
         let body = serde_json::json!({
             "name": "test-remote",
             "url": "https://artifactory.example.com",
@@ -3642,6 +3556,56 @@ mod tests {
         cleanup_user(&pool, marco).await;
     }
 
+    /// Credentials that no configured key opens, for example after a key was
+    /// changed, are a 400 that names the variable, and the job keeps its state.
+    #[tokio::test]
+    async fn test_unreadable_credentials_name_the_key_and_leave_the_job_alone() {
+        let Some(pool) = tdh::try_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let (marco, marco_name) = tdh::create_user(&pool).await;
+        let conn = seed_connection(&pool, marco).await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+
+        let mut outcomes = Vec::new();
+        for (action, before) in [
+            ("start", "pending"),
+            ("resume", "paused"),
+            ("assess", "pending"),
+        ] {
+            let job = seed_job(&pool, conn, marco).await;
+            set_job_status(&pool, job, before).await;
+            let (status, body) = tdh::send(
+                app_as(state.clone(), tdh::make_auth(marco, &marco_name)),
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/{job}/{action}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            let after: String =
+                sqlx::query_scalar("SELECT status FROM migration_jobs WHERE id = $1")
+                    .bind(job)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            outcomes.push((action, before, status, body, after));
+        }
+        cleanup_user(&pool, marco).await;
+
+        for (action, before, status, body, after) in outcomes {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{action}: {body}");
+            assert!(
+                body.contains("MIGRATION_ENCRYPTION_KEY"),
+                "{action}: {body}"
+            );
+            assert_eq!(after, before, "{action} must not change the job");
+        }
+    }
+
     // Issue #2097 Gap 2: an unbuildable source client (here, undecryptable
     // credentials) must surface as a typed 4xx, not a generic 500.
     #[tokio::test]
@@ -3675,14 +3639,28 @@ mod tests {
         cleanup_user(&pool, marco).await;
     }
 
+    /// Credentials as releases before GHSA-jjvh-93qm-xp34 stored them when
+    /// `MIGRATION_ENCRYPTION_KEY` was not set. They must keep working, and
+    /// they open whatever keys this test run has in its environment.
+    fn stored_before_jjvh(credentials_json: &str) -> Vec<u8> {
+        crate::services::encryption::encrypt_credentials(
+            credentials_json,
+            "artifact-keeper-default-migration-key-dev-only",
+        )
+    }
+
+    fn encryption_key_available() -> bool {
+        crate::config::secret_env_present("MIGRATION_ENCRYPTION_KEY")
+            || crate::config::secret_env_present("JWT_SECRET")
+    }
+
     fn nexus_row(url: &str, auth_type: &str, creds: serde_json::Value) -> SourceConnectionRow {
-        let key = migration_encryption_key().unwrap();
         SourceConnectionRow {
             id: Uuid::new_v4(),
             name: "nexus".into(),
             url: url.into(),
             auth_type: auth_type.into(),
-            credentials_enc: encrypt_credentials(&creds.to_string(), &key),
+            credentials_enc: stored_before_jjvh(&creds.to_string()),
             source_type: "nexus".into(),
             created_at: chrono::Utc::now(),
             created_by: None,
@@ -3731,12 +3709,66 @@ mod tests {
         (status, serde_json::from_slice(&body).unwrap_or_default())
     }
 
+    /// GHSA-jjvh-93qm-xp34: with `MIGRATION_ENCRYPTION_KEY` unset, stored
+    /// credentials opened with a passphrase published in the source.
+    #[tokio::test]
+    async fn test_created_connection_is_not_encrypted_with_the_built_in_key() {
+        let Some(pool) = tdh::try_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        if !encryption_key_available() {
+            eprintln!("skipping: neither MIGRATION_ENCRYPTION_KEY nor JWT_SECRET is set");
+            return;
+        }
+        let (owner, owner_name) = tdh::create_user(&pool).await;
+        let (status, v) = post_connection(
+            tdh::build_state(pool.clone(), "/tmp"),
+            tdh::make_auth(owner, &owner_name),
+            serde_json::json!({
+                "name": format!("key-{}", Uuid::new_v4()),
+                "url": "https://nexus.example.com",
+                "auth_type": "basic_auth",
+                "credentials": {"username": "u", "password": "p"},
+                "source_type": "nexus",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{v}");
+        assert_eq!(v["credentials_key"], "current", "{v}");
+        let id: Uuid = v["id"].as_str().unwrap().parse().unwrap();
+        let row: SourceConnectionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+            "SELECT {SOURCE_CONNECTION_COLUMNS} FROM source_connections WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        cleanup_user(&pool, owner).await;
+
+        let built_in = crate::services::encryption::decrypt_credentials(
+            &row.credentials_enc,
+            "artifact-keeper-default-migration-key-dev-only",
+        );
+        assert!(
+            built_in.is_err(),
+            "the stored credentials open with the public built-in key"
+        );
+        let creds = connection_credentials(&row).expect("the backend reads them back");
+        assert_eq!(creds.username.as_deref(), Some("u"));
+        assert_eq!(creds.password.as_deref(), Some("p"));
+    }
+
     #[tokio::test]
     async fn test_create_nexus_connection_trims_url_and_refuses_api_token_5479() {
         let Some(pool) = tdh::try_pool().await else {
             eprintln!("skipping: DATABASE_URL not set");
             return;
         };
+        if !encryption_key_available() {
+            eprintln!("skipping: neither MIGRATION_ENCRYPTION_KEY nor JWT_SECRET is set");
+            return;
+        }
         let (marco, marco_name) = tdh::create_user(&pool).await;
         let state = tdh::build_state(pool.clone(), "/tmp");
 
@@ -3882,14 +3914,13 @@ mod tests {
         claimed_by: &str,
         expires_in_secs: f64,
     ) -> Uuid {
-        let key = migration_encryption_key().unwrap();
         let creds = serde_json::json!({"username": "u", "password": "p"}).to_string();
         let conn: Uuid = sqlx::query_scalar(
             "INSERT INTO source_connections (name, url, auth_type, credentials_enc, source_type, created_by) \
              VALUES ($1, 'http://127.0.0.1:9', 'basic_auth', $2, 'nexus', $3) RETURNING id",
         )
         .bind(format!("claim-conn-{}", Uuid::new_v4()))
-        .bind(encrypt_credentials(&creds, &key))
+        .bind(stored_before_jjvh(&creds))
         .bind(owner)
         .fetch_one(pool)
         .await

@@ -507,13 +507,20 @@ async fn validate_token(
     db: &PgPool,
     config: &crate::config::Config,
     headers: &HeaderMap,
-) -> Result<crate::services::auth_service::Claims, OciAuthError> {
+) -> Result<
+    (
+        crate::services::auth_service::Claims,
+        crate::services::auth_service::LiveUserAuthz,
+    ),
+    OciAuthError,
+> {
     let token = extract_bearer_token(headers).ok_or(OciAuthError::Invalid)?;
     let auth_service = AuthService::new(db.clone(), Arc::new(config.clone()));
     // Replica-safe variant (#1173): consults the DB credential-change watermark
-    // so a credential change on replica A is honoured on replica B.
+    // so a credential change on replica A is honoured on replica B. Also
+    // returns the live user row it read (`must_change_password`).
     auth_service
-        .validate_access_token_async(&token)
+        .validate_access_token_live(&token)
         .await
         .map_err(|e| OciAuthError::classify(&e))
 }
@@ -584,17 +591,54 @@ fn oci_auth_failure(error: OciAuthError, base_url: &str, scope: Option<&str>) ->
     }
 }
 
+/// GHSA-fgc8-hm6g-q68p: a session JWT (`scopes: None`, so not exchanged from
+/// an API token, #2430) whose account must change its password does not
+/// authenticate on the registry, exactly as on the other format routes
+/// (`refuse_session_that_must_change` in the auth middleware). `true`
+/// refuses. The flag comes from the user row the JWT validation already read
+/// (`validate_access_token_live`), so it is live and costs no second read.
+fn oci_session_must_change(
+    claims: &crate::services::auth_service::Claims,
+    live: &crate::services::auth_service::LiveUserAuthz,
+) -> bool {
+    claims.scopes.is_none() && live.must_change_password
+}
+
 /// The local-password arm of an OCI Basic credential (#5485, #5683): the
 /// middleware's [`verify_basic_password`], so a `/v2` Basic password costs
 /// one bcrypt under the same login budget as every other Basic surface. OCI
 /// runs no LDAP passthrough after it.
+///
+/// A verified password is then held to the format-route password-only
+/// policy (#5484, [`format_route_password_refusal`]): `/v2/token` refuses
+/// such a password, so the direct Basic credential on the registry routes
+/// and the `docker login` probe must too, or a password alone pushes and
+/// pulls. Such an account uses an API token as the password.
+///
+/// [`format_route_password_refusal`]: crate::api::middleware::auth::format_route_password_refusal
 async fn oci_basic_password(
     auth_service: &AuthService,
     username: &str,
     password: &str,
 ) -> Result<User, OciAuthError> {
     match verify_basic_password(auth_service, username, password, false).await {
-        BasicPasswordOutcome::Verified(user) => Ok(*user),
+        BasicPasswordOutcome::Verified(user) => {
+            match crate::api::middleware::auth::format_route_password_refusal(auth_service, &user)
+                .await
+            {
+                Ok(None) => Ok(*user),
+                Ok(Some(refusal)) => {
+                    tracing::info!(
+                        target: "security",
+                        username = %user.username,
+                        reason = refusal.as_str(),
+                        "OCI password authentication refused; the account needs an API token"
+                    );
+                    Err(OciAuthError::Invalid)
+                }
+                Err(_) => Err(OciAuthError::Unavailable),
+            }
+        }
         BasicPasswordOutcome::RateLimited(retry_after) => {
             Err(OciAuthError::RateLimited(retry_after))
         }
@@ -908,8 +952,11 @@ async fn verify_oci_credential(
             // `scopes: None` (unrestricted); a JWT exchanged from a scoped API
             // token carries `Some(ceiling)` (#2430). Surface whatever the JWT
             // carries so a laundered exchange JWT keeps its ceiling here.
-            match auth_service.validate_access_token_async(&token).await {
-                Ok(claims) => {
+            match auth_service.validate_access_token_live(&token).await {
+                Ok((claims, live)) => {
+                    if oci_session_must_change(&claims, &live) {
+                        return Err(OciAuthError::Invalid);
+                    }
                     let scopes = claims.scopes.clone();
                     let is_service_account = claims.is_service_account;
                     return Ok((claims, scopes, is_service_account));
@@ -1029,18 +1076,6 @@ async fn verify_oci_credential(
                 Some(oci_basic_password(&auth_service, &username, &password).await?)
             };
             if let Some(user) = authenticated {
-                // #5484: `/v2/token` refuses a TOTP-enrolled account's
-                // password; the direct Basic credential on the registry
-                // routes must too, or a stolen password alone pushes and
-                // pulls. Such an account uses an API token as the password.
-                if crate::api::middleware::auth::format_route_password_refusal(&user).is_some() {
-                    tracing::info!(
-                        target: "security",
-                        username = %user.username,
-                        "OCI password authentication refused; TOTP is enabled, the account needs an API token"
-                    );
-                    return Err(OciAuthError::Invalid);
-                }
                 let claims = auth_service
                     .generate_tokens(&user)
                     .map_err(|_| OciAuthError::Invalid)
@@ -1099,6 +1134,11 @@ async fn verify_oci_credential(
                     Err(_) => None,
                 };
                 if let Some(user) = user {
+                    // GHSA-fgc8-hm6g-q68p: see `oci_session_must_change`; the
+                    // row is already loaded.
+                    if scopes.is_none() && user.must_change_password {
+                        return Err(OciAuthError::Invalid);
+                    }
                     return auth_service
                         .generate_tokens_with_repo_scope(&user, allowed_repo_ids)
                         .map_err(|_| OciAuthError::Invalid)
@@ -1131,6 +1171,10 @@ const OCI_SCOPE_WRITE: &str = "write:artifacts";
 /// The API-token action scope a `/v2` manifest **delete** requires
 /// (GHSA-vvc3-h39c-mrq5).
 const OCI_SCOPE_DELETE: &str = "delete:artifacts";
+
+/// The scope an administrator's credential needs to act as one, as in
+/// `AuthExtension::with_scope_gated_admin`.
+const OCI_SCOPE_ADMIN: &str = "admin";
 
 /// Verify that the resolved OCI credential scopes (if any) grant the given
 /// permission. Returns `false` if an API token is present but lacks the
@@ -1684,6 +1728,60 @@ fn manifest_put_reference_is_valid(reference: &str) -> bool {
     reference.starts_with("sha256:") || is_valid_oci_tag(reference)
 }
 
+/// On a proxying repository, refuse an image name or a reference that holds a
+/// percent-escape or is a dot segment, as a `400` in the registry's error
+/// envelope.
+///
+/// `/v2` paths are matched raw, so an escape reaches the checks below as
+/// written while the upstream decodes it: curation would ask about another
+/// image than the one pulled, and `sha256%3A...` would not be recognised as a
+/// digest. Neither an image name, a tag nor a digest has a `%` in it.
+///
+/// A `.` or `..` segment is folded when the upstream URL is parsed, so
+/// `org/../../secret` would ask the upstream for a path outside the image.
+/// `check_upstream_fetch_path` refuses it too, but a tag listing turns that
+/// into a `502`, or into a miss on a Virtual.
+///
+/// Called after the read gate, so the answer says nothing about a repository
+/// the caller may not read. Hosted repositories look the text up as it is and
+/// answer their usual `404`.
+///
+/// `reference` is the tag or digest with the error code for it.
+#[allow(clippy::result_large_err)]
+fn reject_encoded_oci_request(
+    repo: &OciRepoInfo,
+    reference: Option<(&str, &str)>,
+) -> Result<(), Response> {
+    if repo.repo_type != RepositoryType::Remote && repo.repo_type != RepositoryType::Virtual {
+        return Ok(());
+    }
+    if repo.image.contains('%') {
+        return Err(oci_error(
+            StatusCode::BAD_REQUEST,
+            "NAME_INVALID",
+            "image name must not be percent-encoded",
+        ));
+    }
+    let is_dot_segment = crate::services::proxy_service::is_dot_segment;
+    if repo.image.split('/').any(is_dot_segment) {
+        return Err(oci_error(
+            StatusCode::BAD_REQUEST,
+            "NAME_INVALID",
+            "image name must not have a '.' or '..' segment",
+        ));
+    }
+    match reference {
+        Some((reference, code)) if reference.contains('%') || is_dot_segment(reference) => {
+            Err(oci_error(
+                StatusCode::BAD_REQUEST,
+                code,
+                "reference must not be percent-encoded or a dot segment",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn upload_storage_key(uuid: &Uuid) -> String {
     format!("oci-uploads/{}", uuid)
 }
@@ -1804,26 +1902,31 @@ async fn put_request_body_stream(
     }
 }
 
-async fn collect_request_body(body: Body, limit: usize) -> Result<Bytes, Response> {
-    // Config uses MAX_UPLOAD_SIZE=0 to mean "unlimited" (the router disables
-    // DefaultBodyLimit for the same value). axum::body::to_bytes interprets 0
-    // literally, so translate it before collecting legacy small-body paths.
-    let limit = if limit == 0 { usize::MAX } else { limit };
-    collect_request_body_with_exact_limit(body, limit).await
-}
-
+/// Read a manifest request body, refusing one over
+/// [`MAX_IMAGE_MANIFEST_BYTES`] with `413` before anything parses it
+/// (GHSA-pj79-h47g-hfv9).
+///
+/// A manifest is a small JSON document held in memory and parsed several
+/// times, so it does not get the blob upload cap. The limit is the one the
+/// reference backfills already apply, and it bounds the number of descriptors
+/// too. `max_upload_size_bytes` (`MAX_UPLOAD_SIZE`, `0` for unlimited) still
+/// applies where it is lower.
+///
+/// [`MAX_IMAGE_MANIFEST_BYTES`]: crate::services::manifest_blob_refs_backfill::MAX_IMAGE_MANIFEST_BYTES
 #[allow(clippy::disallowed_methods)] // clippy allow is fn-scoped (tail expr); the exempt call is marked inline below (#1608)
-async fn collect_request_body_with_exact_limit(
-    body: Body,
-    limit: usize,
-) -> Result<Bytes, Response> {
+async fn collect_manifest_body(body: Body, max_upload_size_bytes: u64) -> Result<Bytes, Response> {
+    let cap = crate::services::manifest_blob_refs_backfill::MAX_IMAGE_MANIFEST_BYTES;
+    let limit = match usize::try_from(max_upload_size_bytes) {
+        Ok(0) | Err(_) => cap,
+        Ok(configured) => cap.min(configured),
+    };
     to_bytes(body, limit).await.map_err(|e| {
         // STREAMING-EXEMPT: bounded body collector with explicit LengthLimitError guard (OCI large uploads use the chunked path); #1608
         if error_chain_contains::<http_body_util::LengthLimitError>(&e) {
             return oci_error(
-                StatusCode::BAD_REQUEST,
-                "BLOB_UPLOAD_INVALID",
-                &format!("request body exceeds configured limit: {}", e),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "MANIFEST_INVALID",
+                &format!("manifest exceeds the maximum size of {limit} bytes"),
             );
         }
         oci_error(
@@ -4874,7 +4977,26 @@ async fn try_resolve_virtual_blob(
     // outage. Members are visited in priority order.
     let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
 
+    // GHSA-7vf3-p4qg-c9fv: the first refusal by a member's own curation rules.
+    // The member is passed over, as one without the blob; the refusal is the
+    // answer when no other member serves.
+    let mut curation_refusal: Option<Response> = None;
+
     for member in &members {
+        if let Err(resp) = enforce_blob_curation(
+            state,
+            &oci_repo_info_from_member(member, image_name),
+            digest,
+        )
+        .await
+        {
+            if resp.status().is_server_error() {
+                lookup_failed.get_or_insert(resp);
+            } else {
+                curation_refusal.get_or_insert(resp);
+            }
+            continue;
+        }
         let local = match sqlx::query!(
             "SELECT id, size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
             member.id,
@@ -5090,6 +5212,9 @@ async fn try_resolve_virtual_blob(
     if unavailable {
         return Err(oci_unavailable_answer(limit_refusals.take()));
     }
+    if let Some(resp) = curation_refusal {
+        return Err(resp);
+    }
     if cacheable && !indeterminate {
         virtual_negative_cache_insert(
             cache_key,
@@ -5201,6 +5326,24 @@ async fn try_resolve_virtual_manifest(
     else {
         return Ok(None);
     };
+    // GHSA-hm87-38mh-69vr: the GET and HEAD handlers read the Virtual's own
+    // curation only; each Remote member's rules decide whether it serves the
+    // image. A walk they narrowed says nothing about the members left out, so
+    // it is not negative-cached.
+    let authorized = members.len();
+    let mut verdicts = Vec::with_capacity(members.len());
+    for member in members {
+        let verdict = if member.curation_enabled {
+            let info = oci_repo_info_from_member(&member, image_name);
+            evaluate_image_curation(state, &info, image_name).await
+        } else {
+            Ok(())
+        };
+        verdicts.push((member, verdict));
+    }
+    let members = proxy_helpers::members_left_by_curation(verdicts)
+        .map_err(|block| oci_curation_deny_response(&block))?;
+    let cacheable = cacheable && members.len() == authorized;
     let mut lookup_failed: Option<Response> = None;
     // #5810: whether the virtual's fallback setting has been read; it is read
     // at most once, when the first member is unavailable.
@@ -5219,6 +5362,15 @@ async fn try_resolve_virtual_manifest(
     // priority one answered in place of that 503 when no member had an
     // outage. Members are visited in priority order.
     let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
+
+    // The Virtual's key when it is curated itself, for a digest reference.
+    let virtual_key = if is_digest_ref {
+        curated_repo_key(state, repo_id)
+            .await
+            .map_err(|e| oci_db_error(&e))?
+    } else {
+        None
+    };
 
     // The `Accept` a Remote member's upstream is asked with: the client's,
     // supplemented with the canonical manifest media types as on the direct
@@ -5283,6 +5435,35 @@ async fn try_resolve_virtual_manifest(
                     }
                 },
             };
+            // GHSA-7vf3-p4qg-c9fv: that row may be cached under another image
+            // name, one the member's rules or the Virtual's block.
+            let row = match row {
+                Some(row) if !stores_own_manifests(&member_repo.repo_type) => {
+                    let virtual_rules = virtual_key.clone().map(|key| OciRepoInfo {
+                        id: repo_id,
+                        key,
+                        repo_type: RepositoryType::Virtual.as_str().to_string(),
+                        upstream_url: None,
+                        ..oci_repo_info_from_member(member, image_name)
+                    });
+                    match curation_withholds_cached_digest(
+                        state,
+                        &member_repo,
+                        virtual_rules.as_ref(),
+                        reference,
+                    )
+                    .await
+                    {
+                        Ok(false) => Some(row),
+                        Ok(true) => None,
+                        Err(e) => {
+                            lookup_failed.get_or_insert_with(|| oci_db_error(&e));
+                            None
+                        }
+                    }
+                }
+                row => row,
+            };
             (row, false)
         } else {
             let row = match sqlx::query!(
@@ -5328,15 +5509,28 @@ async fn try_resolve_virtual_manifest(
             let manifest_key = manifest_storage_key(&manifest_digest);
             if let Ok(storage) = state.storage_for_repo(&member.storage_location()) {
                 match storage.get(&manifest_key).await {
-                    Ok(data) => {
-                        return Ok(Some((
-                            manifest_digest,
-                            content_type,
-                            data,
-                            member.clone(),
-                            refetched,
-                        )));
-                    }
+                    Ok(data) => match stored_manifest_refusal(&manifest_digest, &data) {
+                        None => {
+                            return Ok(Some((
+                                manifest_digest,
+                                content_type,
+                                data,
+                                member.clone(),
+                                refetched,
+                            )));
+                        }
+                        // A Remote member fetches it again below.
+                        Some(_) if !stores_own_manifests(&member_repo.repo_type) => {
+                            indeterminate = true;
+                        }
+                        // Another member's copy of a digest is the same
+                        // manifest. Its copy of a tag may not be, so the
+                        // member that holds the tag ends the walk.
+                        Some(refusal) if is_digest_ref => {
+                            lookup_failed.get_or_insert(refusal);
+                        }
+                        Some(refusal) => return Err(refusal),
+                    },
                     // #5894: an unreachable member store is not a miss.
                     Err(e) => {
                         if let Some(resp) = oci_storage_unavailable(&e) {
@@ -5691,10 +5885,19 @@ async fn cache_manifest_reference_locally(
         // NO-SCAN-ON-UPLOAD: a pull-side listing row for a proxied manifest,
         // not an upload; proxied content is gated by the digest-keyed proxy scan.
         // NO-QUOTA-ADMISSION: a proxy-cache fill, not a publish (#4422).
+        // NO-UPLOAD-HOLD: a remote repository's listing row; the upload hold
+        // applies to hosted repositories only, and proxied content is gated
+        // by the proxy scan. For other bytes the reset clears a release or a
+        // timed hold that had run out, and lapses a running timed hold in
+        // place; nothing is applied after it, as for a first write of this
+        // row (GHSA-7jgx-44vm-93pr).
         if let Err(e) = sqlx::query(
-            r#"INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, content_type, storage_key)
+            concat!(
+r#"INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, content_type, storage_key)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-               ON CONFLICT (repository_id, path) DO UPDATE SET
+               ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+crate::services::quarantine_service::upsert_hold_reset_sql!(),
+r#"
                  version = EXCLUDED.version,
                  size_bytes = EXCLUDED.size_bytes,
                  checksum_sha256 = EXCLUDED.checksum_sha256,
@@ -5702,6 +5905,7 @@ async fn cache_manifest_reference_locally(
                  storage_key = EXCLUDED.storage_key,
                  is_deleted = false,
                  updated_at = NOW()"#,
+),
         )
         .bind(repo.id)
         .bind(artifact_path)
@@ -6695,13 +6899,17 @@ fn api_token_exchange_response(
         scopes,
         allowed_repo_ids,
         expires_at,
+        token_id,
     } = validation;
     let allowed_repo_ids: Option<Vec<Uuid>> = allowed_repo_ids.into();
-    let tokens = match auth_service.generate_tokens_with_scope_capped(
+    // Rooted at the API token, so revoking the token ends the bearer too
+    // (GHSA-r977-7gg9-r3gc).
+    let tokens = match auth_service.generate_exchange_tokens(
         &user,
         Some(scopes),
         allowed_repo_ids,
         expires_at,
+        Some(token_id),
     ) {
         Ok(t) => t,
         Err(_) => {
@@ -6921,7 +7129,7 @@ async fn token(
             let bearer = extract_bearer_token(&headers);
             let had_bearer_header = bearer.is_some();
             let bearer_claims = match validate_token(&state.db, &state.config, &headers).await {
-                Ok(claims) => Some(claims),
+                Ok((claims, _)) => Some(claims),
                 // #4750: an outage while checking a presented JWT is a
                 // retryable 503, not "invalid credentials".
                 Err(OciAuthError::Unavailable) => return oci_auth_unavailable(),
@@ -6962,6 +7170,16 @@ async fn token(
                         )
                     }
                 };
+                // GHSA-fgc8-hm6g-q68p: a session JWT of an account that must
+                // change its password is not swapped for a registry token.
+                if claims.scopes.is_none() && user.must_change_password {
+                    record_token_auth_failure(AuthFailureReason::Scope);
+                    return oci_error(
+                        StatusCode::UNAUTHORIZED,
+                        "UNAUTHORIZED",
+                        "invalid credentials",
+                    );
+                }
 
                 // Preserve a scanner-scoped pull claim across the exchange
                 // (#2093). grype presents its scoped JWT here to obtain a
@@ -6994,11 +7212,15 @@ async fn token(
                         // must never EXTEND lifetime, or chaining swaps would
                         // renew access forever without re-presenting a real
                         // credential.
-                        match auth_service.generate_tokens_with_scope_capped(
+                        // Chain to the presented JWT's root, so the swap ends with
+                        // the session or API token at the root of the chain
+                        // (GHSA-r977-7gg9-r3gc).
+                        match auth_service.generate_exchange_tokens(
                             &user,
                             claims.scopes.clone(),
                             claims.allowed_repo_ids.clone(),
                             chrono::DateTime::<chrono::Utc>::from_timestamp(claims.exp, 0),
+                            claims.exchange_root(),
                         ) {
                             Ok(t) => (t.access_token, t.expires_in),
                             Err(_) => {
@@ -7191,11 +7413,13 @@ async fn token(
                 // cannot re-widen a restricted token (#2430/#2290). Cap at the
                 // presented token's `exp` (#3460): the re-mint must not extend
                 // lifetime.
-                let tokens = match auth_service.generate_tokens_with_scope_capped(
+                // Chain to the presented JWT's root (GHSA-r977-7gg9-r3gc).
+                let tokens = match auth_service.generate_exchange_tokens(
                     &user,
                     claims.scopes.clone(),
                     claims.allowed_repo_ids.clone(),
                     chrono::DateTime::<chrono::Utc>::from_timestamp(claims.exp, 0),
+                    claims.exchange_root(),
                 ) {
                     Ok(t) => t,
                     Err(_) => {
@@ -7206,6 +7430,14 @@ async fn token(
                         )
                     }
                 };
+                // GHSA-fgc8-hm6g-q68p: a session JWT of an account that
+                // must change its password gets no registry token, like the
+                // password itself (below). A JWT exchanged from an API token
+                // (`scopes: Some`) stays the way in.
+                if claims.scopes.is_none() && user.must_change_password {
+                    record_token_auth_failure(AuthFailureReason::Scope);
+                    return invalid();
+                }
                 // Treat like an API token: bypass the TOTP guard below.
                 (user, tokens, true)
             }
@@ -7251,18 +7483,34 @@ async fn token(
         }
     };
 
-    // Block password-based OCI token requests when the user has TOTP 2FA
-    // enabled. Docker CLI cannot perform a TOTP challenge, so the user
-    // must create an API token (which bypasses TOTP) instead. API tokens
-    // are the intended bypass mechanism for non-interactive flows, so skip
-    // the TOTP guard when the user authenticated via one.
-    if user.totp_enabled && !authenticated_via_api_token {
-        return oci_error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-            "TOTP 2FA is enabled on this account. \
-             Create a personal access token and use it as your Docker password instead.",
-        );
+    // Block password-based OCI token requests the password-only policy
+    // refuses (#5484): TOTP enrolled or required by policy, local login
+    // disabled under SSO, or a password that must be changed first. Docker
+    // CLI can do none of those steps, so the user must create an API token
+    // instead. API tokens are the intended way in for non-interactive flows,
+    // so skip the guard when the user authenticated via one.
+    if !authenticated_via_api_token {
+        match crate::api::middleware::auth::format_route_password_refusal(&auth_service, &user)
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(refusal)) => {
+                tracing::info!(
+                    target: "security",
+                    username = %user.username,
+                    reason = refusal.as_str(),
+                    "/v2/token password grant refused; the account needs an API token"
+                );
+                record_token_auth_failure(AuthFailureReason::Scope);
+                return oci_error(
+                    StatusCode::UNAUTHORIZED,
+                    "UNAUTHORIZED",
+                    "Password sign-in is not available for this account here. \
+                     Create a personal access token and use it as your Docker password instead.",
+                );
+            }
+            Err(_) => return oci_auth_unavailable(),
+        }
     }
 
     // Emit a REUSABLE, registry-marked offline refresh token (#2477/#2487)
@@ -7286,6 +7534,8 @@ async fn token(
             .await
         {
             Ok(rt) => Some(rt),
+            // The account changed since the password was checked.
+            Err(AppError::Authentication(_)) => return invalid(),
             Err(_) => {
                 return oci_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -7333,7 +7583,12 @@ async fn version_check(
 ) -> Response {
     // Accept Bearer token (standard Docker client flow)
     match validate_token(&state.db, &state.config, &headers).await {
-        Ok(_) => return version_check_ok(),
+        // GHSA-fgc8-hm6g-q68p: not a session the registry would refuse.
+        Ok((claims, live)) => {
+            if !oci_session_must_change(&claims, &live) {
+                return version_check_ok();
+            }
+        }
         // #4750: a presented credential that could not be checked is a
         // retryable 503, not a 401 that makes `docker login` give up.
         Err(OciAuthError::Unavailable) => return oci_auth_unavailable(),
@@ -7363,12 +7618,13 @@ async fn version_check(
         let checked = if is_api_token_shape(&password) {
             outcome(auth_service.validate_api_token(&password).await.map(|_| ()))
         } else if is_jwt_shape(&password) {
-            outcome(
-                auth_service
-                    .validate_access_token_async(&password)
-                    .await
-                    .map(|_| ()),
-            )
+            match auth_service.validate_access_token_live(&password).await {
+                // GHSA-fgc8-hm6g-q68p: as for the Bearer slot above.
+                Ok((claims, live)) => {
+                    (!oci_session_must_change(&claims, &live)).then(version_check_ok)
+                }
+                Err(error) => outcome(Err(error)),
+            }
         } else {
             match oci_basic_password(&auth_service, &username, &password).await {
                 Ok(_) => Some(version_check_ok()),
@@ -7839,6 +8095,267 @@ async fn enforce_hosted_blob_scope(
     }
 }
 
+/// The image names repositories `$1` hold blob `$2` under, through a cached
+/// manifest that references it; `$3` first, at most `$4`.
+const CACHED_BLOB_IMAGES_SQL: &str = "SELECT t.name FROM manifest_blob_refs b \
+     JOIN oci_tags t ON t.repository_id = b.repository_id \
+                    AND t.manifest_digest = b.manifest_digest \
+     WHERE b.repository_id = ANY($1) AND b.blob_digest = $2 \
+     GROUP BY t.name ORDER BY t.name = $3 DESC, t.name LIMIT $4";
+
+/// The image names repository `$1` has cached manifest `$2` under; `$3` first,
+/// at most `$4`.
+const CACHED_MANIFEST_IMAGES_SQL: &str = "SELECT name FROM oci_tags \
+     WHERE repository_id = $1 AND manifest_digest = $2 \
+     GROUP BY name ORDER BY name = $3 DESC, name LIMIT $4";
+
+/// How many image names holding a blob or a manifest [`holders_refusal`] is
+/// given. One held by more names, all of the evaluated ones blocked, counts as
+/// blocked.
+const CURATION_IMAGES: i64 = 32;
+
+/// The key of repository `repo_id` when curation is enabled on it.
+async fn curated_repo_key(
+    state: &SharedState,
+    repo_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1 AND curation_enabled")
+        .bind(repo_id)
+        .fetch_optional(&state.db)
+        .await
+}
+
+/// Why `repo`'s rules withhold content that is cached under the image names
+/// `images` from `repo.image`: every one of them is blocked. `None` when one is
+/// allowed, when the requested name (evaluated by the caller) is one of them,
+/// or when there is none. A policy that cannot be read counts as a block.
+async fn holders_refusal(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    images: &[String],
+) -> Option<proxy_helpers::CurationBlock> {
+    let mut refusal = None;
+    for image in images {
+        if *image == repo.image {
+            return None;
+        }
+        match evaluate_image_curation(state, repo, image).await {
+            Ok(()) => return None,
+            Err(block) if block.unavailable => return Some(block),
+            Err(block) => {
+                refusal.get_or_insert(block);
+            }
+        }
+    }
+    refusal
+}
+
+/// Whether curation withholds the manifest `digest`, cached in the Remote
+/// `holder`, from the requested image name (GHSA-7vf3-p4qg-c9fv): every image
+/// it is cached under is blocked, by the rules of `holder` or by those of the
+/// curated Virtual the pull came through. Without curation the answer is `false`
+/// after one primary-key read, so the cache keeps answering for every name.
+async fn curation_withholds_cached_digest(
+    state: &SharedState,
+    holder: &OciRepoInfo,
+    virtual_rules: Option<&OciRepoInfo>,
+    digest: &str,
+) -> Result<bool, sqlx::Error> {
+    let own_rules = curated_repo_key(state, holder.id).await?.map(|_| holder);
+    if own_rules.is_none() && virtual_rules.is_none() {
+        return Ok(false);
+    }
+    let images: Vec<String> = sqlx::query_scalar(CACHED_MANIFEST_IMAGES_SQL)
+        .bind(holder.id)
+        .bind(digest)
+        .bind(&holder.image)
+        .bind(CURATION_IMAGES)
+        .fetch_all(&state.db)
+        .await?;
+    for repo in [own_rules, virtual_rules].into_iter().flatten() {
+        if let Some(block) = holders_refusal(state, repo, &images).await {
+            tracing::info!(
+                repo = %repo.key, image = %repo.image, digest = %digest, holder = %block.package,
+                "not serving a cached manifest: every image it is cached under is blocked by curation"
+            );
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Curation on a blob read of a Remote or Virtual repository
+/// (GHSA-7vf3-p4qg-c9fv). The manifest gate alone left the layers of a blocked
+/// image readable by digest, under its own name and under any other.
+///
+/// The requested image name is evaluated first, as for a manifest. A blob has
+/// no image identity of its own, so a request under an allowed name that does
+/// not hold the blob is then decided by the names that do: it is refused when
+/// every one of them is blocked. A base layer an allowed image shares stays
+/// readable, and a blob no cached manifest references is left to the upstream,
+/// which answers for the requested name. A hosted member of a Virtual that holds
+/// the blob under the requested name settles it as well: the holders are read
+/// from the tags, and an image pulled by digest after its tag moved has none.
+/// The refusal names the requested image only. A database error refuses.
+async fn enforce_blob_curation(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    digest: &str,
+) -> Result<(), Response> {
+    if stores_own_manifests(&repo.repo_type) {
+        return Ok(());
+    }
+    if curated_repo_key(state, repo.id)
+        .await
+        .map_err(|e| oci_db_error(&e))?
+        .is_none()
+    {
+        return Ok(());
+    }
+    evaluate_image_curation(state, repo, &repo.image)
+        .await
+        .map_err(|block| oci_curation_deny_response(&block))?;
+
+    let members = if repo.repo_type == RepositoryType::Virtual {
+        // UNFILTERED-ENFORCEMENT (#3323): this computes a refusal, not a
+        // response body, so members the caller cannot see count as well.
+        proxy_helpers::fetch_virtual_members(&state.db, repo.id)
+            .await
+            .map_err(|resp| oci_db_error_from(&resp))?
+    } else {
+        Vec::new()
+    };
+    let holders: Vec<Uuid> = if repo.repo_type == RepositoryType::Virtual {
+        members.iter().map(|member| member.id).collect()
+    } else {
+        vec![repo.id]
+    };
+    let digest = canonical_blob_lookup_digest(digest);
+    let images: Vec<String> = sqlx::query_scalar(CACHED_BLOB_IMAGES_SQL)
+        .bind(&holders)
+        .bind(&digest)
+        .bind(&repo.image)
+        .bind(CURATION_IMAGES)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| oci_db_error(&e))?;
+    let Some(block) = holders_refusal(state, repo, &images).await else {
+        return Ok(());
+    };
+    if block.unavailable {
+        return Err(oci_curation_deny_response(&block));
+    }
+    for member in &members {
+        if !stores_own_manifests(member.repo_type.as_str()) {
+            continue;
+        }
+        let link = crate::services::oci_image_scope::blob_link_state(
+            &state.db,
+            member.id,
+            &repo.image,
+            &digest,
+        )
+        .await
+        .map_err(|e| oci_db_error(&e))?;
+        if link.blob_exists && (link.linked || link.referenced) {
+            return Ok(());
+        }
+    }
+    tracing::warn!(
+        repo = %repo.key, image = %repo.image, digest = %digest, holder = %block.package,
+        "blocking blob pull: every image holding this blob is blocked by curation"
+    );
+    Err(oci_curation_deny_response(&proxy_helpers::CurationBlock {
+        package: repo.image.clone(),
+        reason: "the blob belongs to an image blocked by this repository's curation policy"
+            .to_string(),
+        unavailable: false,
+    }))
+}
+
+/// The other spelling of a Docker Hub official image: `nginx` for
+/// `library/nginx` and the reverse. `None` for a name with a namespace.
+fn docker_library_spelling(image: &str) -> Option<String> {
+    match image.strip_prefix("library/") {
+        Some(name) if !name.contains('/') => Some(name.to_string()),
+        Some(_) => None,
+        None if image.contains('/') => None,
+        None => Some(format!("library/{image}")),
+    }
+}
+
+/// The curation verdict of `repo` on an image name.
+///
+/// Docker Hub serves `nginx` and `library/nginx` as one image
+/// ([`normalize_docker_image`]), so on a Docker Hub Remote, or a Virtual with
+/// such a member, the first rule that matches either spelling decides
+/// (GHSA-7vf3-p4qg-c9fv).
+async fn evaluate_image_curation(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    image: &str,
+) -> Result<(), proxy_helpers::CurationBlock> {
+    let unavailable = || proxy_helpers::CurationBlock::unavailable(image);
+    let other = match docker_library_spelling(image) {
+        Some(other) if !stores_own_manifests(&repo.repo_type) => other,
+        _ => {
+            return proxy_helpers::evaluate_curation_lookup(
+                &state.db,
+                repo.id,
+                &repo.key,
+                &repo.repo_type,
+                image,
+                None,
+            )
+            .await
+        }
+    };
+    let default_action: Option<String> = sqlx::query_scalar(
+        "SELECT curation_default_action FROM repositories WHERE id = $1 AND curation_enabled",
+    )
+    .bind(repo.id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| {
+        tracing::warn!(repo = %repo.key, error = %e, "curation config lookup failed; failing closed");
+        unavailable()
+    })?;
+    let Some(default_action) = default_action else {
+        return Ok(());
+    };
+    let docker_hub = if repo.repo_type == RepositoryType::Virtual {
+        // UNFILTERED-ENFORCEMENT (#3323): decides which rules apply only.
+        proxy_helpers::fetch_virtual_members(&state.db, repo.id)
+            .await
+            .map_err(|_| unavailable())?
+            .iter()
+            .any(|member| member.upstream_url.as_deref().is_some_and(is_docker_hub))
+    } else {
+        repo.upstream_url.as_deref().is_some_and(is_docker_hub)
+    };
+    let spellings = [image, other.as_str()];
+    let spellings = if docker_hub {
+        &spellings[..]
+    } else {
+        &spellings[..1]
+    };
+    let eval = crate::services::curation_service::CurationService::new(state.db.clone())
+        .evaluate_pep503_spellings(repo.id, &default_action, spellings)
+        .await
+        .map_err(|e| {
+            tracing::warn!(repo = %repo.key, error = %e, "curation evaluation failed; failing closed");
+            unavailable()
+        })?;
+    if eval.action != "block" {
+        return Ok(());
+    }
+    Err(proxy_helpers::CurationBlock {
+        package: image.to_string(),
+        reason: eval.reason,
+        unavailable: false,
+    })
+}
+
 /// An `oci_blobs` row the blob GC has not marked for its sweep (#6970).
 #[derive(sqlx::FromRow)]
 struct LiveBlob {
@@ -7909,6 +8426,10 @@ async fn handle_head_blob(
         }
     }
 
+    if let Err(resp) = reject_encoded_oci_request(&repo, Some((digest, "DIGEST_INVALID"))) {
+        return resp;
+    }
+
     // Check oci_blobs table. Look up by the canonical digest so an upper-case
     // pull still resolves a blob stored under its canonical lowercase digest.
     let lookup_digest = canonical_blob_lookup_digest(digest);
@@ -7916,6 +8437,9 @@ async fn handle_head_blob(
     // #5793: a hosted repository serves the blob only under an image that
     // holds it.
     if let Err(resp) = enforce_hosted_blob_scope(state, &repo, &lookup_digest).await {
+        return resp;
+    }
+    if let Err(resp) = enforce_blob_curation(state, &repo, &lookup_digest).await {
         return resp;
     }
 
@@ -8703,6 +9227,10 @@ async fn handle_get_blob(
         }
     }
 
+    if let Err(resp) = reject_encoded_oci_request(&repo, Some((digest, "DIGEST_INVALID"))) {
+        return resp;
+    }
+
     // Look up by the canonical digest so an upper-case pull still resolves a
     // blob stored under its canonical lowercase digest.
     let lookup_digest = canonical_blob_lookup_digest(digest);
@@ -8717,6 +9245,9 @@ async fn handle_get_blob(
     // holds it. Before the scan re-block, so another name answers 404, not
     // 403.
     if let Err(resp) = enforce_hosted_blob_scope(state, &repo, &lookup_digest).await {
+        return resp;
+    }
+    if let Err(resp) = enforce_blob_curation(state, &repo, &lookup_digest).await {
         return resp;
     }
 
@@ -9060,6 +9591,10 @@ async fn try_mount_blob(
             _ => return None,
         }
     }
+    // GHSA-7vf3-p4qg-c9fv: a blob the source's curation refuses is not mounted.
+    enforce_blob_curation(state, &source, &canonical)
+        .await
+        .ok()?;
 
     // #6970: a source blob marked for the GC sweep is not mounted, as HEAD
     // does not report it. The locked re-check below makes it final.
@@ -9080,6 +9615,14 @@ async fn try_mount_blob(
     if !blob_scope_allows(state, &source, &canonical)
         .await
         .unwrap_or(false)
+    {
+        return None;
+    }
+    // GHSA-gxwv-xhf5-j9vw: nor is a blob mounted that a pull from the source
+    // would withhold for its scan verdict.
+    if enforce_blob_scan_reblock(state, &Some(claims.clone()), &source, &canonical)
+        .await
+        .is_err()
     {
         return None;
     }
@@ -9197,6 +9740,39 @@ async fn try_mount_blob(
     Some(created())
 }
 
+// streaming-invariant: test module exempt (buffers response bodies)
+#[allow(clippy::disallowed_methods)]
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod promotion_only_tests;
+
+/// Whether the repository takes content through promotion only. A flag that
+/// cannot be read is answered as the database error it is, never as "not
+/// flagged" (GHSA-qchq-8492-m8vr).
+async fn repo_promotion_only(db: &PgPool, repo_id: Uuid) -> Result<bool, Response> {
+    sqlx::query_scalar!(
+        "SELECT promotion_only FROM repositories WHERE id = $1",
+        repo_id
+    )
+    .fetch_optional(db)
+    .await
+    .map(|flag| flag.unwrap_or(false))
+    .map_err(|e| oci_db_error(&e))
+}
+
+/// The refusal of a direct push (blob or manifest) to a promotion-only
+/// repository. No admin exemption, as on every other direct upload.
+async fn refuse_direct_push_if_promotion_only(db: &PgPool, repo_id: Uuid) -> Result<(), Response> {
+    if repo_promotion_only(db, repo_id).await? {
+        return Err(oci_error(
+            StatusCode::CONFLICT,
+            "DENIED",
+            "Direct uploads are disabled for this repository; publish via promotion",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_start_upload(
     state: &SharedState,
@@ -9242,6 +9818,11 @@ async fn handle_start_upload(
             "UNSUPPORTED",
             "pushes are not supported on remote or virtual repositories",
         );
+    }
+    // Before the mount and the single-request upload below, which commit a
+    // blob without reaching the completion handler's check.
+    if let Err(resp) = refuse_direct_push_if_promotion_only(&state.db, repo.id).await {
+        return resp;
     }
     let repo_id = repo.id;
     let image = repo.image.clone();
@@ -9705,6 +10286,10 @@ async fn handle_patch_upload(
     if let Err(resp) =
         require_oci_repo_write_access(state, &claims, &repo, &format, image_name, "write").await
     {
+        return resp;
+    }
+    // The session may have been opened before the repository was flagged.
+    if let Err(resp) = refuse_direct_push_if_promotion_only(&state.db, repo.id).await {
         return resp;
     }
 
@@ -10266,21 +10851,8 @@ async fn handle_complete_upload(
     // Defense-in-depth: reject direct blob finalize on promotion-only repos so
     // such a repo never accumulates orphan blobs from a blocked push. The
     // manifest PUT is the load-bearing gate; this stops the blob upstream of it.
-    let promotion_only = sqlx::query_scalar!(
-        "SELECT promotion_only FROM repositories WHERE id = $1",
-        repo.id
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(false);
-    if promotion_only {
-        return oci_error(
-            StatusCode::CONFLICT,
-            "DENIED",
-            "Direct uploads are disabled for this repository; publish via promotion",
-        );
+    if let Err(resp) = refuse_direct_push_if_promotion_only(&state.db, repo.id).await {
+        return resp;
     }
 
     let storage = match state.storage_for_repo(&repo.location) {
@@ -12111,6 +12683,27 @@ async fn lookup_manifest_tag_row(
     }
 }
 
+/// [`lookup_manifest_tag_row`] for a pull. A Remote's digest lookup covers the
+/// whole repository, whatever image name the digest was cached under, so the
+/// cached copy is passed over when curation withholds it from the requested
+/// name ([`curation_withholds_cached_digest`]): the request goes on as a cold
+/// pull, which the upstream answers for that name.
+async fn lookup_pull_tag_row(
+    state: &SharedState,
+    repo: &OciRepoInfo,
+    reference: &str,
+) -> Result<Option<(String, String)>, sqlx::Error> {
+    let row = lookup_manifest_tag_row(state, repo, reference).await?;
+    if row.is_some()
+        && is_digest_reference(reference)
+        && !stores_own_manifests(&repo.repo_type)
+        && curation_withholds_cached_digest(state, repo, None, reference).await?
+    {
+        return Ok(None);
+    }
+    Ok(row)
+}
+
 /// #3712: a Remote repository's `oci_tags` row for a mutable tag is only
 /// trusted while the proxy-cache entry for that tag is within its TTL.
 ///
@@ -12216,7 +12809,10 @@ async fn revalidate_expired_remote_tag(
 /// is not namespaced per repository). Returns `(digest, content_type,
 /// bytes)`, or `None` to fall through to the proxy paths.
 ///
-/// `Err` carries the `503` to answer when the storage backend cannot be
+/// For a tag, `Err` carries the `502` of [`stored_manifest_refusal`] when the
+/// stored bytes do not hash to the digest the tag records.
+///
+/// `Err` also carries the `503` to answer when the storage backend cannot be
 /// reached (#5894): the manifest is recorded here, so falling through would
 /// end in `404 MANIFEST_UNKNOWN` on a hosted repository and tell the client
 /// the image does not exist. Any other read error (a missing object) still
@@ -12242,8 +12838,53 @@ async fn resolve_local_manifest_from_storage(
     if is_digest_reference(reference) && !verify_digest_or_fall_through(&data, reference) {
         return Ok(None);
     }
+    if !is_digest_reference(reference) {
+        if let Some(refusal) = stored_manifest_refusal(&digest, &data) {
+            return Err(refusal);
+        }
+    }
     let content_type = resolve_manifest_content_type(Some(&stored_content_type), &data);
     Ok(Some((digest, content_type, data)))
+}
+
+/// The `502 STORED_OBJECT_INTEGRITY` for a stored manifest whose bytes do not
+/// hash to the `digest` it is stored under, `None` when they do or when
+/// serve-time verification is off.
+fn stored_manifest_refusal(digest: &str, data: &[u8]) -> Option<Response> {
+    if !crate::storage::verify::serve_verification_enabled()
+        || verify_digest_or_fall_through(data, digest)
+    {
+        return None;
+    }
+    tracing::error!(
+        digest = %digest,
+        actual_len = data.len(),
+        "stored manifest failed integrity verification on serve"
+    );
+    crate::services::metrics_service::record_stored_object_integrity_failure("before_headers");
+    let mut response = oci_error(
+        StatusCode::BAD_GATEWAY,
+        crate::storage::verify::STORED_OBJECT_INTEGRITY_CODE,
+        &format!("The stored manifest {digest} failed integrity verification"),
+    );
+    response
+        .extensions_mut()
+        .insert(crate::storage::verify::IntegrityFailure);
+    Some(response)
+}
+
+/// What a direct pull does with [`resolve_local_manifest_from_storage`]'s
+/// refusal. A Remote treats a manifest that failed verification as a miss:
+/// the upstream fetch that follows writes the good bytes over it.
+#[allow(clippy::result_large_err)]
+fn manifest_refusal_or_refetch(
+    repo_type: &str,
+    refusal: Response,
+) -> Result<Option<(String, String, Bytes)>, Response> {
+    if !stores_own_manifests(repo_type) && crate::storage::verify::is_integrity_failure(&refusal) {
+        return Ok(None);
+    }
+    Err(refusal)
 }
 
 /// Build the `200 OK` response for a manifest served from local storage. HEAD
@@ -12400,19 +13041,14 @@ async fn handle_head_manifest(
         }
     }
 
+    if let Err(resp) = reject_encoded_oci_request(&repo, Some((reference, "TAG_INVALID"))) {
+        return resp;
+    }
+
     // Curation enforcement (#2930): mirror the GET-manifest gate so a HEAD probe
     // (which many clients issue before the GET) is blocked identically. No-op
     // for hosted repos / curation off.
-    if let Err(block) = proxy_helpers::evaluate_curation_lookup(
-        &state.db,
-        repo.id,
-        &repo.key,
-        &repo.repo_type,
-        &repo.image,
-        None,
-    )
-    .await
-    {
+    if let Err(block) = evaluate_image_curation(state, &repo, &repo.image).await {
         // #3110: this surface is contractually required to emit the OCI error
         // envelope, so it renders the verdict itself rather than forwarding the
         // shared gate's REST-shaped body — carrying the rule reason through.
@@ -12426,7 +13062,7 @@ async fn handle_head_manifest(
     // repository, which stops a shared cloud backend from leaking another
     // repo's digest. HEAD mirrors GET headers without a body.
     // #5894: a database that cannot answer is a retryable 503, not a 500.
-    let tag_row = match lookup_manifest_tag_row(state, &repo, reference).await {
+    let tag_row = match lookup_pull_tag_row(state, &repo, reference).await {
         Ok(row) => row,
         Err(e) => return oci_db_error(&e),
     };
@@ -12461,7 +13097,10 @@ async fn handle_head_manifest(
             }
         };
         let resolved =
-            match resolve_local_manifest_from_storage(storage.as_ref(), reference, tag_row).await {
+            match resolve_local_manifest_from_storage(storage.as_ref(), reference, tag_row)
+                .await
+                .or_else(|refusal| manifest_refusal_or_refetch(&repo.repo_type, refusal))
+            {
                 Ok(resolved) => resolved,
                 Err(resp) => return resp,
             };
@@ -12586,11 +13225,15 @@ async fn handle_head_manifest(
 /// the manifest (its tag-path rows and its digest-path row,
 /// [`oci_manifests::alias_rows`](crate::services::oci_manifests::alias_rows))
 /// must pass, so rejecting any alias rejects the bytes under every reference,
-/// the same rows the MCP backing gate evaluates.
+/// the same rows the MCP backing gate evaluates. A platform manifest is also
+/// refused while every index it is reachable through is held
+/// ([`oci_manifests::enforce_parent_hold_gate`](crate::services::oci_manifests::enforce_parent_hold_gate),
+/// GHSA-xw69-gwpx-fgm4).
 ///
 /// Returns `Some(response)` when the pull must be refused. A lookup miss leaves
-/// the pull alone — remote/virtual pass-through manifests resolve no local row —
-/// and a lookup error fails open, consistent with the other quarantine gates.
+/// the pull alone (remote/virtual pass-through manifests resolve no local row).
+/// A lookup error refuses it with the retryable answer of the other `/v2`
+/// lookups: a hold that cannot be read may be there (GHSA-c6hx-4pc8-v967).
 async fn oci_manifest_quarantine_block(
     state: &SharedState,
     repo_id: Uuid,
@@ -12606,9 +13249,9 @@ async fn oci_manifest_quarantine_block(
                     %repo_id,
                     manifest_digest = %manifest_digest,
                     error = %e,
-                    "failed to resolve manifest artifact for the quarantine gate; failing open"
+                    "failed to resolve manifest artifact for the quarantine gate; refusing the pull"
                 );
-                return None;
+                return Some(oci_db_error(&e));
             }
         };
 
@@ -12616,7 +13259,20 @@ async fn oci_manifest_quarantine_block(
         .iter()
         .map(crate::services::oci_manifests::AliasRow::gate_row)
         .collect();
-    match crate::services::quarantine_service::enforce_download_gate_rows(&state.db, &gate).await {
+    let decision =
+        match crate::services::quarantine_service::enforce_download_gate_rows(&state.db, &gate)
+            .await
+        {
+            Ok(()) => crate::services::oci_manifests::enforce_parent_hold_gate(
+                &state.db,
+                repo_id,
+                manifest_digest,
+            )
+            .await
+            .map_err(|e| (None, e)),
+            Err((artifact_id, e)) => Err((Some(artifact_id), e)),
+        };
+    match decision {
         Ok(()) => None,
         Err((artifact_id, e)) => {
             // Mapped explicitly to the OCI error envelope rather than reusing the
@@ -12626,15 +13282,13 @@ async fn oci_manifest_quarantine_block(
             let (status, code, message) = match e {
                 crate::error::AppError::Conflict(m) => (StatusCode::CONFLICT, "DENIED", m),
                 crate::error::AppError::Authorization(m) => (StatusCode::FORBIDDEN, "DENIED", m),
-                other => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL_ERROR",
-                    other.to_string(),
-                ),
+                // A failed read: the answer of the other `/v2` lookups, without
+                // the database text.
+                other => return Some(oci_db_error(&other)),
             };
             tracing::info!(
                 %repo_id,
-                %artifact_id,
+                ?artifact_id,
                 manifest_digest = %manifest_digest,
                 "refusing OCI manifest pull: artifact is quarantined or rejected"
             );
@@ -13424,6 +14078,12 @@ async fn blob_needed_by_servable_image(
         LEFT JOIN proxy_scan_results psr
           ON psr.checksum_sha256 = REPLACE(mbr.manifest_digest, 'sha256:', '')
          AND psr.scan_type = $3
+         -- As the manifest gate: a clean verdict counts for an image only when
+         -- a container repository recorded it.
+         AND (psr.verdict <> 'clean'
+              OR EXISTS (SELECT 1 FROM repositories r
+                          WHERE r.id = psr.repository_id
+                            AND r.format::text = ANY($4)))
         WHERE mbr.repository_id = ANY($1)
           AND mbr.blob_digest = $2
         "#,
@@ -13431,6 +14091,7 @@ async fn blob_needed_by_servable_image(
     .bind(gated_scope)
     .bind(blob_digest)
     .bind(proxy_helpers::PROXY_SCAN_TYPE)
+    .bind(crate::services::scanner_service::oci_format_keys())
     .fetch_all(&state.db)
     .await?;
     if referrers.is_empty() {
@@ -14022,23 +14683,18 @@ async fn handle_get_manifest(
         }
     }
 
+    if let Err(resp) = reject_encoded_oci_request(&repo, Some((reference, "TAG_INVALID"))) {
+        return resp;
+    }
+
     // Curation enforcement (#2930): a `block` rule on this remote/virtual repo
-    // must block the image pull. The manifest GET is the single seam every
-    // `docker pull` passes through (blobs are content-addressed by digest and
-    // carry no image identity), so gating it here blocks the pull without a
-    // per-blob check. The image name is the curation identity; the reference
+    // must block the image pull. Every `docker pull` passes through the
+    // manifest GET; the blob routes run [`enforce_blob_curation`], so the
+    // layers of a blocked image are refused by digest as well. The image name
+    // is the curation identity; the reference
     // (tag or digest) is not passed as a version. No-op for hosted repos /
     // curation off.
-    if let Err(block) = proxy_helpers::evaluate_curation_lookup(
-        &state.db,
-        repo.id,
-        &repo.key,
-        &repo.repo_type,
-        &repo.image,
-        None,
-    )
-    .await
-    {
+    if let Err(block) = evaluate_image_curation(state, &repo, &repo.image).await {
         // #3110: this surface is contractually required to emit the OCI error
         // envelope, so it renders the verdict itself rather than forwarding the
         // shared gate's REST-shaped body — carrying the rule reason through.
@@ -14051,7 +14707,7 @@ async fn handle_get_manifest(
     // registry records it. The row is per repository, which stops a shared
     // cloud backend from leaking another repo's digest.
     // #5894: a database that cannot answer is a retryable 503, not a 500.
-    let tag_row = match lookup_manifest_tag_row(state, &repo, reference).await {
+    let tag_row = match lookup_pull_tag_row(state, &repo, reference).await {
         Ok(row) => row,
         Err(e) => return oci_db_error(&e),
     };
@@ -14087,7 +14743,10 @@ async fn handle_get_manifest(
         };
         let tag_row_digest = tag_row.as_ref().map(|(digest, _)| digest.clone());
         let resolved =
-            match resolve_local_manifest_from_storage(storage.as_ref(), reference, tag_row).await {
+            match resolve_local_manifest_from_storage(storage.as_ref(), reference, tag_row)
+                .await
+                .or_else(|refusal| manifest_refusal_or_refetch(&repo.repo_type, refusal))
+            {
                 Ok(resolved) => resolved,
                 Err(resp) => return resp,
             };
@@ -14689,6 +15348,10 @@ async fn commit_pushed_manifest(
     )
     .await
     .map_err(|e| internal(&e))?;
+    // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, m.repo_id, artifact_id)
+        .await
+        .map_err(|e| internal(&e))?;
     tx.commit().await.map_err(|e| internal(&e))?;
 
     // #5253: a tag an MCP server version pinned moved; the version keeps its
@@ -14705,13 +15368,7 @@ async fn commit_pushed_manifest(
         .await;
     }
 
-    // Post-commit: the hold and the scan read the committed row.
-    crate::services::quarantine_service::apply_upload_hold_hosted(
-        &state.db,
-        m.repo_id,
-        artifact_id,
-    )
-    .await;
+    // Post-commit: the scan reads the committed row.
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -15009,7 +15666,7 @@ pub async fn replicate_oci_manifest(
         .unwrap_or(OCI_IMAGE_MEDIA_TYPE)
         .to_string();
 
-    let body = match collect_request_body(body, state.config.max_upload_size_bytes as usize).await {
+    let body = match collect_manifest_body(body, state.config.max_upload_size_bytes).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
@@ -15241,21 +15898,8 @@ async fn handle_put_manifest(
     // Reject direct pushes to promotion-only repositories. The manifest PUT is
     // the load-bearing commit of `docker push`; such repos accept images only
     // via the promotion path. No admin exemption (matches the shared helper).
-    let promotion_only = sqlx::query_scalar!(
-        "SELECT promotion_only FROM repositories WHERE id = $1",
-        repo.id
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(false);
-    if promotion_only {
-        return oci_error(
-            StatusCode::CONFLICT,
-            "DENIED",
-            "Direct uploads are disabled for this repository; publish via promotion",
-        );
+    if let Err(resp) = refuse_direct_push_if_promotion_only(&state.db, repo.id).await {
+        return resp;
     }
     // #5869: a reference that is neither a digest nor a valid tag is refused
     // before anything is read or stored, so `tags/list` never advertises a
@@ -15274,11 +15918,11 @@ async fn handle_put_manifest(
     // #4568: the body is read only now, after authentication, the push scope,
     // repository write authorization and the repository-type and
     // promotion-only gates. Reading it first meant an anonymous client could
-    // make the server buffer up to `max_upload_size_bytes` before the refusal,
+    // make the server buffer the whole manifest before the refusal,
     // and a retried request with a spent body (crane's bearer retry announces
     // `Content-Length` and sends 0 bytes) answered 500 instead of the 401
     // challenge. The blob upload handlers already work in this order.
-    let body = match collect_request_body(body, state.config.max_upload_size_bytes as usize).await {
+    let body = match collect_manifest_body(body, state.config.max_upload_size_bytes).await {
         Ok(b) => b,
         Err(resp) => return resp,
     };
@@ -15467,6 +16111,7 @@ async fn authorize_oci_repo_read(
     if let Some(claims) = &claims {
         require_oci_repo_read_access(state, claims, &repo, image_name).await?;
     }
+    reject_encoded_oci_request(&repo, None)?;
     Ok((repo, claims))
 }
 
@@ -16745,15 +17390,10 @@ async fn handle_delete_manifest(
     // retraction escape hatch. A repository-restricted admin credential is
     // not an approver (GHSA-8jr5-m466-gr96), so it takes the same refusal. The promotion service writes via its own RAW SQL
     // path and is unaffected. Mirrors the manifest-PUT promotion_only gate.
-    let promotion_only = sqlx::query_scalar!(
-        "SELECT promotion_only FROM repositories WHERE id = $1",
-        repo.id
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(false);
+    let promotion_only = match repo_promotion_only(&state.db, repo.id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     if crate::api::handlers::proxy_helpers::promotion_only_blocks_direct_delete(
         promotion_only,
         oci_effective_admin(&claims),
@@ -16818,6 +17458,22 @@ async fn handle_delete_manifest(
     if scope == OciIndexDeleteScope::ContentAddressed {
         if let Some(resp) = mcp_pin_blocks_delete(state, &repo, &digest).await {
             return resp;
+        }
+        // GHSA-cjr6-mrpw-6qvm: a manifest named by its digest is immutable, so
+        // only an administrator deletes it. This is REST's rule
+        // (`repositories::delete_blocked_by_immutability`) for every digest
+        // reference, whatever its algorithm. It also covers a manifest a live
+        // index references: a delete by tag keeps it
+        // (`oci_manifests::delete_in_tx`), only one by digest removes it. The
+        // administrator is REST's too: a token without the `admin` scope is not.
+        let is_admin =
+            oci_effective_admin(&claims) && oci_scopes_grant(&token_scopes, OCI_SCOPE_ADMIN);
+        if !is_admin {
+            return oci_error(
+                StatusCode::FORBIDDEN,
+                "DENIED",
+                "only an administrator can delete a manifest by digest; delete the tag instead",
+            );
         }
     }
     if let Err(e) = delete_oci_manifest_and_artifacts(
@@ -18253,8 +18909,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: scope.map(|s| s.to_string()),
             scopes: None,
+            session: false,
         }
     }
 
@@ -18302,8 +18960,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         }
     }
 
@@ -19726,13 +20386,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_collect_request_body_zero_limit_allows_non_empty_body() {
+    async fn test_collect_manifest_body_zero_limit_allows_non_empty_body() {
         let body = Body::from(Bytes::from_static(b"unlimited"));
 
-        let bytes = match collect_request_body(body, 0).await {
+        let bytes = match collect_manifest_body(body, 0).await {
             Ok(bytes) => bytes,
             Err(resp) => panic!(
-                "MAX_UPLOAD_SIZE=0 must disable the body limit, got {}",
+                "MAX_UPLOAD_SIZE=0 must not refuse a small manifest, got {}",
                 resp.status()
             ),
         };
@@ -19741,7 +20401,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_collect_request_body_stream_error_returns_upload_unknown() {
+    async fn test_collect_manifest_body_stream_error_returns_upload_unknown() {
         let stream = futures::stream::once(async {
             Err::<Bytes, _>(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -19750,7 +20410,7 @@ mod tests {
         });
         let body = Body::from_stream(stream);
 
-        let resp = collect_request_body(body, 1024)
+        let resp = collect_manifest_body(body, 1024)
             .await
             .expect_err("stream read error should not be classified as oversize");
 
@@ -19760,6 +20420,15 @@ mod tests {
             .expect("error response body");
         let body: serde_json::Value = serde_json::from_slice(&body).expect("error json");
         assert_eq!(body["errors"][0]["code"], "BLOB_UPLOAD_UNKNOWN");
+    }
+
+    #[tokio::test]
+    async fn test_collect_manifest_body_honours_a_lower_upload_limit() {
+        let resp = collect_manifest_body(Body::from(vec![b' '; 1025]), 1024)
+            .await
+            .expect_err("MAX_UPLOAD_SIZE below the manifest cap must still apply");
+
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     // -----------------------------------------------------------------------
@@ -20467,8 +21136,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(
             &Header::default(),
@@ -23068,6 +23739,10 @@ mod tests {
     }
 }
 
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod manifest_size_tests;
+
 // ---------------------------------------------------------------------------
 // Deactivated user must not be able to swap a still-valid Bearer JWT for a
 // fresh OCI access token. DB-backed because the bug is observable only with
@@ -23148,6 +23823,10 @@ mod token_claims_isactive_regression_tests {
         );
     }
 }
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod manifest_gate_error_tests;
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
@@ -23344,6 +24023,10 @@ mod blob_pull_streaming_tests {
         );
     }
 }
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod mount_scan_gate_tests;
 
 // ---------------------------------------------------------------------------
 // #5169: on a Remote, a stored blob that fails verification is a cache miss.
@@ -26144,6 +26827,10 @@ mod token_lockout_regression_tests {
     }
 }
 
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod deleted_hold_tests;
+
 // ---------------------------------------------------------------------------
 // Tests for the #1179 multi-arch index-manifest reference helpers.
 // ---------------------------------------------------------------------------
@@ -26809,6 +27496,37 @@ mod manifest_digest_fallback_tests {
             .is_ok_and(|r| r.is_none()));
     }
 
+    /// A tag names the digest its row records: stored bytes that do not hash
+    /// to it are the 502 on a hosted repository, and a miss on a Remote, which
+    /// fetches the manifest again.
+    #[tokio::test]
+    async fn resolve_refuses_a_tagged_object_that_does_not_match_its_digest() {
+        let (_dir, storage) = fs_storage();
+        let claimed = compute_sha256(OCI_IMAGE_MANIFEST);
+        storage
+            .put(
+                &manifest_storage_key(&claimed),
+                Bytes::from_static(DOCKER_V2_MANIFEST),
+            )
+            .await
+            .unwrap();
+        let resolve = || {
+            let row = Some((claimed.clone(), media_types::OCI_MANIFEST.to_string()));
+            resolve_local_manifest_from_storage(&storage, "latest", row)
+        };
+        let refusal = resolve().await.expect_err("changed bytes are refused");
+        assert_eq!(refusal.status(), StatusCode::BAD_GATEWAY);
+        assert!(crate::storage::verify::is_integrity_failure(&refusal));
+        assert!(manifest_refusal_or_refetch("local", refusal).is_err());
+
+        let refusal = resolve().await.expect_err("changed bytes are refused");
+        assert!(manifest_refusal_or_refetch("remote", refusal).is_ok_and(|r| r.is_none()));
+
+        // Any other refusal, such as the storage 503, stays an answer.
+        let outage = oci_error(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", "down");
+        assert!(manifest_refusal_or_refetch("remote", outage).is_err());
+    }
+
     #[tokio::test]
     async fn resolve_serves_tagged_manifest_with_stored_content_type() {
         let (_dir, storage) = fs_storage();
@@ -26873,6 +27591,10 @@ mod manifest_digest_fallback_tests {
             .is_ok_and(|r| r.is_none()));
     }
 }
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod index_hold_tests;
 
 // ---------------------------------------------------------------------------
 // Content-addressable manifest retrieval through the router (#1681).
@@ -27194,12 +27916,13 @@ mod manifest_digest_db_tests {
         assert_eq!(st, StatusCode::NOT_FOUND, "absent digest still 404s");
 
         // 5. DELETE by digest removes the object; the digest then 404s.
+        let (admin, admin_auth) = tdh::admin_bearer(&fx.pool, &fx.state).await;
         let (st, _, _) = send(
             router(None).with_state(fx.state.clone()),
             req(
                 Method::DELETE,
                 manifest_uri(&digest_a),
-                &auth,
+                &admin_auth,
                 None,
                 Bytes::new(),
             ),
@@ -27224,6 +27947,7 @@ mod manifest_digest_db_tests {
             "GET A by digest after delete -> 404"
         );
 
+        tdh::cleanup_user(&fx.pool, admin).await;
         cleanup(&fx).await;
     }
 
@@ -27273,12 +27997,13 @@ mod manifest_digest_db_tests {
             digest = h["Docker-Content-Digest"].to_str().unwrap().to_string();
         }
 
+        let (admin, admin_auth) = tdh::admin_bearer(&fx.pool, &fx.state).await;
         let (st, _, _) = send(
             app(),
             req(
                 Method::DELETE,
                 uri("xa", &digest),
-                &auth,
+                &admin_auth,
                 None,
                 Bytes::new(),
             ),
@@ -27336,6 +28061,7 @@ mod manifest_digest_db_tests {
             "an overwritten tag's manifest stays pullable by digest under its name"
         );
 
+        tdh::cleanup_user(&fx.pool, admin).await;
         cleanup(&fx).await;
     }
 
@@ -27544,6 +28270,49 @@ mod manifest_digest_db_tests {
             }
             cleanup(&self.fx).await;
         }
+    }
+
+    /// A push accepts an image that also has an incomplete `manifests` entry.
+    /// It is stored and served as an image, with its own config and layer as
+    /// the blobs it needs, not as an index of the image it names.
+    #[tokio::test]
+    async fn an_image_pushed_with_an_incomplete_manifests_entry_is_stored_as_an_image() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        let (child, image, _) = rig.push_image("app", "child", "child").await;
+        let mut both: serde_json::Value = serde_json::from_slice(&image).unwrap();
+        both["annotations"]["note"] = "both".into();
+        both["manifests"] = serde_json::json!([{
+            "digest": child,
+            "platform": {"architecture": "amd64", "os": "linux"},
+        }]);
+        let body = Bytes::from(serde_json::to_vec(&both).unwrap());
+        let digest = rig
+            .push_manifest("app", "1.0", SCOPE_MANIFEST_CT, &body)
+            .await;
+        let (status, headers, served) = rig
+            .call(
+                Method::GET,
+                format!("/{}/app/manifests/1.0", rig.fx.repo_key),
+                None,
+                Bytes::new(),
+            )
+            .await;
+        let blobs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM manifest_blob_refs \
+             WHERE repository_id = $1 AND manifest_digest = $2",
+        )
+        .bind(rig.fx.repo_id)
+        .bind(&digest)
+        .fetch_one(&rig.fx.pool)
+        .await
+        .expect("read the blob references");
+        rig.teardown().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[CONTENT_TYPE], SCOPE_MANIFEST_CT);
+        assert_eq!(served, body);
+        assert_eq!(blobs, 2);
     }
 
     /// #5793: a never-pushed name, and a name that holds a different image,
@@ -27851,14 +28620,18 @@ mod manifest_digest_db_tests {
             scope_image_manifest(b"{\"note\":\"shared\"}", b"layer bytes of shared", "shared");
         rig.push_manifest("xb", "v1", SCOPE_MANIFEST_CT, &manifest)
             .await;
-        let (st, _, _) = rig
-            .call(
+        let (admin, admin_auth) = tdh::admin_bearer(&rig.fx.pool, &rig.fx.state).await;
+        let (st, _, _) = send(
+            router(None).with_state(rig.fx.state.clone()),
+            req(
                 Method::DELETE,
                 format!("/{}/xa/manifests/{}", rig.fx.repo_key, digest),
+                &admin_auth,
                 None,
                 Bytes::new(),
-            )
-            .await;
+            ),
+        )
+        .await;
 
         let (virt_id, virt_key, virt_dir) =
             tdh::create_repo(&rig.fx.pool, "virtual", "docker").await;
@@ -27901,6 +28674,7 @@ mod manifest_digest_db_tests {
             .execute(&rig.fx.pool)
             .await;
         let _ = std::fs::remove_dir_all(&virt_dir);
+        tdh::cleanup_user(&rig.fx.pool, admin).await;
         rig.teardown().await;
 
         assert_eq!(st, StatusCode::ACCEPTED, "DELETE xa@digest");
@@ -28715,6 +29489,82 @@ mod manifest_digest_db_tests {
         );
     }
 
+    /// A manifest whose stored bytes changed is refused by tag with a 502, on
+    /// its repository and through a Virtual, and is not served by digest.
+    #[tokio::test]
+    async fn a_changed_manifest_is_not_served_by_tag_or_through_a_virtual() {
+        let Some((fx, auth)) = readers_fixture().await else {
+            return;
+        };
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("make member public");
+        let digest = put_manifest(
+            &fx,
+            &auth,
+            "app",
+            "v1",
+            OCI_IMAGE_CT,
+            image_manifest("recorded"),
+        )
+        .await;
+        let virtual_id = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO repositories (id, key, name, storage_path, repo_type, format, is_public) \
+             VALUES ($1, $2, $2, $3, 'virtual', 'docker'::repository_format, true)",
+        )
+        .bind(virtual_id)
+        .bind(format!("oci-virt-changed-{}", &virtual_id.to_string()[..8]))
+        .bind(format!("/tmp/oci-virt-changed-{virtual_id}"))
+        .execute(&fx.pool)
+        .await
+        .expect("insert virtual repo");
+        tdh::link_virtual_member(&fx.pool, virtual_id, fx.repo_id, 1).await;
+
+        let via_virtual = |reference: String| {
+            let state = fx.state.clone();
+            async move {
+                try_resolve_virtual_manifest(&state, None, virtual_id, "app", &reference, None)
+                    .await
+                    .map(|found| found.is_some())
+                    .map_err(|refusal| refusal.status())
+            }
+        };
+        let intact = manifest_status(&fx, &auth, Method::GET, "app", "v1").await;
+        let intact_virtual = via_virtual("v1".to_string()).await;
+
+        fx.state
+            .storage_for_repo(&crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: fx.storage_dir.to_string_lossy().into_owned(),
+            })
+            .expect("storage")
+            .put(&manifest_storage_key(&digest), image_manifest("changed"))
+            .await
+            .expect("change the stored manifest");
+        let by_tag = manifest_status(&fx, &auth, Method::GET, "app", "v1").await;
+        let by_digest = manifest_status(&fx, &auth, Method::GET, "app", &digest).await;
+        let tag_virtual = via_virtual("v1".to_string()).await;
+        let digest_virtual = via_virtual(digest.clone()).await;
+
+        for sql in [
+            "DELETE FROM virtual_repo_members WHERE virtual_repo_id = $1",
+            "DELETE FROM repositories WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(virtual_id).execute(&fx.pool).await;
+        }
+        readers_cleanup(&fx).await;
+
+        assert_eq!(intact, StatusCode::OK);
+        assert_eq!(intact_virtual, Ok(true));
+        assert_eq!(by_tag, StatusCode::BAD_GATEWAY);
+        assert_eq!(by_digest, StatusCode::NOT_FOUND);
+        assert_eq!(tag_virtual, Err(StatusCode::BAD_GATEWAY));
+        assert_eq!(digest_virtual, Err(StatusCode::BAD_GATEWAY));
+    }
+
     /// #1683: a child pushed only under a tag and then deleted BY DIGEST
     /// answers 404, directly and through a Virtual, although its tagged index
     /// still references it; its record is forgotten. The untagged child of
@@ -28762,7 +29612,9 @@ mod manifest_digest_db_tests {
         )
         .await;
         let kept_tag_delete = manifest_status(&fx, &auth, Method::DELETE, "app", "kept").await;
-        let gone_digest_delete = manifest_status(&fx, &auth, Method::DELETE, "app", &gone).await;
+        let (admin, admin_auth) = tdh::admin_bearer(&fx.pool, &fx.state).await;
+        let gone_digest_delete =
+            manifest_status(&fx, &admin_auth, Method::DELETE, "app", &gone).await;
         let gone_row = crate::services::oci_manifests::content_type_of(&fx.pool, fx.repo_id, &gone)
             .await
             .expect("row lookup");
@@ -28801,6 +29653,7 @@ mod manifest_digest_db_tests {
             .bind(virtual_id)
             .execute(&fx.pool)
             .await;
+        tdh::cleanup_user(&fx.pool, admin).await;
         readers_cleanup(&fx).await;
 
         assert_eq!(kept_tag_delete, StatusCode::ACCEPTED);
@@ -28855,8 +29708,10 @@ mod manifest_digest_db_tests {
             image_manifest("gone"),
         )
         .await;
-        let deleted = manifest_status(&fx, &auth, Method::DELETE, "app", &child).await;
+        let (admin, admin_auth) = tdh::admin_bearer(&fx.pool, &fx.state).await;
+        let deleted = manifest_status(&fx, &admin_auth, Method::DELETE, "app", &child).await;
         let get = manifest_status(&fx, &auth, Method::GET, "app", &child).await;
+        tdh::cleanup_user(&fx.pool, admin).await;
         readers_cleanup(&fx).await;
 
         assert_eq!(again, child);
@@ -28921,8 +29776,11 @@ mod manifest_digest_db_tests {
         .await;
         let after_repush = referrers(subject.clone()).await;
         let orphan = referrers(never_pushed).await;
-        let sig_deleted = manifest_status(&fx, &auth, Method::DELETE, "app", &sig_digest).await;
+        let (admin, admin_auth) = tdh::admin_bearer(&fx.pool, &fx.state).await;
+        let sig_deleted =
+            manifest_status(&fx, &admin_auth, Method::DELETE, "app", &sig_digest).await;
         let after_sig_delete = referrers(subject.clone()).await;
+        tdh::cleanup_user(&fx.pool, admin).await;
         readers_cleanup(&fx).await;
 
         assert_eq!(before, (StatusCode::OK, 1));
@@ -30146,18 +31004,20 @@ mod oci_blob_upload_streaming_tests {
         .await
         .expect("seed child refs");
 
+        let (admin, admin_auth) = tdh::admin_bearer(&f.inner.pool, &f.inner.state).await;
         let (status, _h, _b) = send(
             f.app(),
             request(
                 Method::DELETE,
                 format!("/{}/app/manifests/{}", f.inner.repo_key, child),
-                &f.authorization,
+                &admin_auth,
                 Bytes::new(),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::ACCEPTED, "child delete must return 202");
         let child_refs = count_manifest_blob_refs(&f, &child).await;
+        tdh::cleanup_user(&f.inner.pool, admin).await;
         f.teardown().await;
         assert_eq!(
             child_refs, 2,
@@ -37844,6 +38704,10 @@ mod oci_blob_upload_streaming_tests {
     }
 }
 
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod curation_digest_tests;
+
 // ---------------------------------------------------------------------------
 // #1175: /v2/token `service` query parameter validation.
 //
@@ -44118,6 +44982,53 @@ mod proxy_scan_block_tests {
         }
     }
 
+    /// An incomplete `manifests` entry does not turn an image into an index:
+    /// it is stored as the image it is. The proxy gate, which cannot read the
+    /// typed manifest, keeps refusing to classify it.
+    #[test]
+    fn an_incomplete_manifests_entry_does_not_make_an_image_an_index() {
+        let child = format!("sha256:{}", "c".repeat(64));
+        for entry in [
+            serde_json::json!({"digest": child}),
+            serde_json::json!({"digest": child, "mediaType": IMAGE_MANIFEST_MT}),
+            serde_json::json!({"digest": child, "size": 100}),
+            serde_json::json!({}),
+            serde_json::json!("not a descriptor"),
+        ] {
+            let body = runnable_image_with(serde_json::json!({ "manifests": [entry] }));
+            assert_eq!(
+                oci_manifest_proxy_scan_class(&body),
+                ProxyScanClass::Unclassifiable,
+                "{entry}"
+            );
+            let class = classify_manifest(&body);
+            assert!(matches!(class, ManifestClass::Image), "{entry}");
+            assert_eq!(
+                stored_media_type_for(&class, IMAGE_MANIFEST_MT),
+                IMAGE_MANIFEST_MT,
+                "{entry}"
+            );
+        }
+
+        // An image config without a digest has no blob to record, so the body
+        // is not stored as an image. The same entries alone are an index.
+        let layers = serde_json::json!([{
+            "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+            "digest": format!("sha256:{}", "b".repeat(64)),
+        }]);
+        let config = serde_json::json!({"mediaType": "application/vnd.oci.image.config.v1+json"});
+        let no_digest = serde_json::json!({"config": config, "layers": layers});
+        assert!(matches!(
+            classify_manifest(&serde_json::to_vec(&no_digest).unwrap()),
+            ManifestClass::Malformed
+        ));
+        let index = serde_json::json!({"manifests": [{"digest": child}]});
+        assert!(matches!(
+            classify_manifest(&serde_json::to_vec(&index).unwrap()),
+            ManifestClass::Index
+        ));
+    }
+
     /// #3003 round 2, HIGH-2: a decoy non-image layer is not an exemption.
     /// The first cut skipped the gate if ANY layer carried a non-image marker,
     /// so adding one dummy cosign/wasm/SBOM descriptor next to the real
@@ -44415,6 +45326,82 @@ mod proxy_scan_block_tests {
         assert_eq!(&body[..], &manifest[..], "served bytes must be unmodified");
     }
 
+    /// A clean verdict that a repository of another format recorded graded the
+    /// manifest as a file, not the image. The pull scans the image instead, and
+    /// the engine that fails here leaves it withheld.
+    #[tokio::test]
+    async fn a_clean_verdict_recorded_for_a_file_does_not_serve_the_image() {
+        let fixture = tdh::Fixture::setup("remote", "docker").await;
+        assert!(
+            fixture.is_some() || std::env::var_os("CI").is_none(),
+            "this CI regression requires Postgres; refusing to skip it"
+        );
+        let Some(fx) = fixture else {
+            return;
+        };
+        let files = tdh::Fixture::setup("remote", "generic")
+            .await
+            .expect("a second fixture");
+        let (manifest, _, _) = image_manifest(
+            &unique_fixture_bytes("kind-cfg"),
+            &unique_fixture_bytes("kind-layer"),
+        );
+        let digest = sha256_hex(&manifest);
+        let upstream = wiremock::MockServer::start().await;
+        mount_upstream_manifest(
+            &upstream,
+            "app",
+            "latest",
+            &manifest,
+            IMAGE_MANIFEST_MT,
+            None,
+        )
+        .await;
+        wire_public_remote(&fx, &upstream).await;
+        enable_proxy_scan(&fx.pool, fx.repo_id, "fail_closed").await;
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let state = tdh::build_scan_state_with_leaf_scanners(
+            &fx,
+            storage_path.as_str(),
+            vec![std::sync::Arc::new(VersionedCveScanner::new(
+                Some("grype-1.0.0-test"),
+                MockCveRescan::Error,
+            ))],
+        );
+
+        let mut answers = Vec::new();
+        // The control is the same verdict from the image's own repository.
+        for recorded_by in [Some(files.repo_id), None, Some(fx.repo_id)] {
+            ProxyScanService::new(fx.pool.clone())
+                .record_verdict_with_catalog(
+                    &digest,
+                    "grype",
+                    "clean",
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    Some("grype-1.0.0-test"),
+                    recorded_by,
+                    Some(1),
+                    None,
+                )
+                .await
+                .expect("seed clean verdict");
+            answers.push(pull_manifest(&state, &fx.repo_key, "latest").await.status());
+        }
+
+        cleanup_proxy_scan_row(&fx.pool, &digest).await;
+        files.teardown().await;
+        fx.teardown().await;
+        assert_eq!(
+            answers,
+            [StatusCode::LOCKED, StatusCode::LOCKED, StatusCode::OK]
+        );
+    }
+
     /// #2976: a cached CLEAN verdict + an UNKNOWN live scanner version under
     /// fail_closed must re-scan — and with no scanner able to run, withhold
     /// with 423. Never a stale-clean 200.
@@ -44688,8 +45675,10 @@ mod proxy_scan_block_tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: Some(repo_key.to_string()),
             scopes: None,
+            session: false,
         }
     }
 
@@ -45578,6 +46567,7 @@ mod proxy_scan_block_tests {
         enable_proxy_scan(&fx.pool, fx.repo_id, "fail_open").await;
         let vuln_when_enabled = get_blob(vuln_layer.clone()).await;
         let clean_when_enabled = get_blob(clean_layer.clone()).await;
+        let encoded_when_enabled = get_blob(vuln_layer.replace(':', "%3A")).await;
 
         // ── scan_on_proxy DISABLED: the re-block must NOT apply anymore. ──
         sqlx::query("UPDATE scan_configs SET scan_on_proxy = false WHERE repository_id = $1")
@@ -45599,6 +46589,11 @@ mod proxy_scan_block_tests {
             clean_when_enabled,
             StatusCode::OK,
             "positive control: a clean image's blob serves even while scanning is enabled"
+        );
+        assert_eq!(
+            encoded_when_enabled,
+            StatusCode::BAD_REQUEST,
+            "an encoded digest does not get around the re-block"
         );
         assert_eq!(
             vuln_when_disabled,
@@ -46229,6 +47224,155 @@ mod proxy_scan_block_tests {
             StatusCode::OK,
             "positive control: an unrelated clean image's layer serves"
         );
+    }
+
+    /// A blocked image's layer stays refused under fail-closed after a rescan of
+    /// a second manifest that names it. The upstream also served that manifest
+    /// as a blob, so its cached path does not name a manifest. The control is
+    /// the clean verdict that such a rescan used to store: it releases the layer.
+    #[tokio::test]
+    async fn a_rescan_of_a_manifest_cached_as_a_blob_does_not_release_a_blocked_layer() {
+        let fixture = tdh::Fixture::setup("remote", "docker").await;
+        assert!(
+            fixture.is_some() || std::env::var_os("CI").is_none(),
+            "this CI regression requires Postgres; refusing to skip it"
+        );
+        let Some(fx) = fixture else {
+            return;
+        };
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("make repo public");
+        enable_proxy_scan_critical(&fx.pool, fx.repo_id, "fail_closed").await;
+
+        let layer = unique_fixture_bytes("rescan-layer");
+        let layer_digest = compute_sha256(&layer);
+        let blocked_cfg = unique_fixture_bytes("rescan-blocked-cfg");
+        let (blocked, _) = image_manifest_layers(&blocked_cfg, &[&layer]);
+        let blocked_digest = stage_image_4380(
+            &fx,
+            &blocked,
+            &[&blocked_cfg, &layer],
+            Some(("vulnerable", Some("critical"))),
+        )
+        .await;
+        // Not a runnable image, for its config type, but its blobs are recorded.
+        let second_cfg = unique_fixture_bytes("rescan-second-cfg");
+        let second = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": IMAGE_MANIFEST_MT,
+                "config": {
+                    "mediaType": "application/vnd.acme.config",
+                    "digest": compute_sha256(&second_cfg),
+                    "size": second_cfg.len(),
+                },
+                "layers": [{
+                    "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                    "digest": layer_digest,
+                    "size": layer.len(),
+                }],
+            }))
+            .unwrap(),
+        );
+        let second_digest = stage_image_4380(&fx, &second, &[&second_cfg], None).await;
+        let second_hex = second_digest.strip_prefix("sha256:").unwrap();
+
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let (engine, scans) = VersionedCveScanner::counting(
+            Some("grype-1.0.0-test"),
+            MockCveRescan::Cataloged("left-pad", "1.3.0"),
+        );
+        let state = tdh::build_scan_state_with_leaf_scanners(
+            &fx,
+            storage_path.as_str(),
+            vec![std::sync::Arc::new(engine)],
+        );
+
+        let path = format!("v2/app/blobs/{second_digest}");
+        let storage_key = format!("proxy-cache/{}/{path}/__content__", fx.repo_id);
+        state
+            .storage
+            .put(&storage_key, second.clone())
+            .await
+            .expect("cache the manifest as a blob");
+        sqlx::query(
+            "INSERT INTO proxy_cache_artifacts \
+             (repository_id, path, storage_key, metadata_key, size_bytes, checksum_sha256) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(fx.repo_id)
+        .bind(&path)
+        .bind(&storage_key)
+        .bind(format!(
+            "proxy-cache/{}/{path}/__cache_meta__.json",
+            fx.repo_id
+        ))
+        .bind(second.len() as i64)
+        .bind(second_hex)
+        .execute(&fx.pool)
+        .await
+        .expect("list the cached blob");
+
+        let key = fx.repo_key.clone();
+        let before = blob_status_4380(&state, &key, "app", "GET", &layer_digest).await;
+
+        let mut auth = tdh::make_auth(fx.user_id, &fx.username);
+        auth.is_admin = true;
+        let rescan = tdh::router_with_auth(
+            crate::api::handlers::security::repo_security_router(),
+            state.clone(),
+            auth,
+        )
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/{key}/security/proxy-scans/rescan"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "path": path }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .expect("oneshot")
+        .status();
+        let after = blob_status_4380(&state, &key, "app", "GET", &layer_digest).await;
+
+        ProxyScanService::new(fx.pool.clone())
+            .record_verdict_with_catalog(
+                second_hex,
+                "grype",
+                "clean",
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                Some("grype-1.0.0-test"),
+                Some(fx.repo_id),
+                Some(1),
+                None,
+            )
+            .await
+            .expect("the verdict a file scan used to store");
+        let control = blob_status_4380(&state, &key, "app", "GET", &layer_digest).await;
+
+        cleanup_proxy_scan_row(&fx.pool, second_hex).await;
+        cleanup_proxy_scan_row(&fx.pool, blocked_digest.strip_prefix("sha256:").unwrap()).await;
+        fx.teardown().await;
+
+        assert_eq!(before, StatusCode::FORBIDDEN, "the layer starts blocked");
+        // The rescan was reached and refused, not lost to a missing path.
+        assert_eq!(rescan, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            after,
+            StatusCode::FORBIDDEN,
+            "the rescan released the layer"
+        );
+        assert_eq!(control, StatusCode::OK, "a clean verdict would release it");
     }
 
     /// #4380: an image that references the shared layer but has no verdict yet
@@ -55251,6 +56395,203 @@ mod oci_error_envelope_db_tests {
         );
         assert_oci_envelope(&allowed_json, &allowed_raw, "MANIFEST_UNKNOWN");
     }
+
+    /// A percent-escape in the image name or the reference is a 400 on a
+    /// Remote before a curation rule for the real image is asked and before
+    /// the upstream is. A hosted repository keeps its 404.
+    #[tokio::test]
+    async fn an_encoded_image_or_reference_is_refused_before_curation() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+        sqlx::query(
+            "UPDATE repositories SET curation_enabled = true, curation_default_action = 'allow' \
+             WHERE id = $1",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable curation on fixture repo");
+        sqlx::query(
+            "INSERT INTO curation_rules \
+                 (staging_repo_id, package_pattern, version_constraint, architecture, \
+                  action, priority, reason, enabled, created_by) \
+             VALUES ($1, 'blockedimg*', '*', '*', 'block', 10, 'blocked by test rule', true, $2)",
+        )
+        .bind(fx.repo_id)
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("insert curation block rule");
+        let (hosted_id, hosted_key, hosted_dir) =
+            tdh::create_repo(&fx.pool, "local", "docker").await;
+        tdh::publish_repo(&fx.pool, hosted_id).await;
+
+        let auth_service = AuthService::new(fx.state.db.clone(), Arc::new(fx.state.config.clone()));
+        let (api_token, _) = auth_service
+            .generate_api_token(fx.user_id, "encoded-image", vec!["*".to_string()], None)
+            .await
+            .expect("generate API token");
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", fx.username, api_token))
+        );
+        let call = |method: Method, key: &str, rel: &str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/{key}/{rel}"))
+                .header(AUTHORIZATION, basic.clone())
+                .body(Body::empty())
+                .expect("build request");
+            let app = router(None).with_state(state.clone());
+            async move { tdh::send(app, request).await }
+        };
+
+        let hex = "a".repeat(64);
+        let encoded = [
+            ("%62lockedimg/manifests/latest".to_string(), "NAME_INVALID"),
+            ("org/%62lockedimg/tags/list".to_string(), "NAME_INVALID"),
+            (format!("%62lockedimg/blobs/sha256:{hex}"), "NAME_INVALID"),
+            ("goodimg/manifests/l%61test".to_string(), "TAG_INVALID"),
+            (format!("goodimg/manifests/sha256%3A{hex}"), "TAG_INVALID"),
+            (format!("goodimg/blobs/sha256%3A{hex}"), "DIGEST_INVALID"),
+        ];
+        let mut refused = Vec::new();
+        for (rel, code) in &encoded {
+            let (status, body) = call(Method::GET, &fx.repo_key, rel).await;
+            refused.push((rel, *code, status, body));
+        }
+        let mut refused_heads = Vec::new();
+        for (rel, _) in encoded.iter().filter(|(rel, _)| !rel.ends_with("/list")) {
+            refused_heads.push((rel, call(Method::HEAD, &fx.repo_key, rel).await.0));
+        }
+        let hits_encoded = upstream.received_requests().await.unwrap_or_default().len();
+        let (blocked_status, _) =
+            call(Method::GET, &fx.repo_key, "blockedimg/manifests/latest").await;
+        let (plain_status, _) =
+            call(Method::GET, &fx.repo_key, "org/good-img_1/manifests/v1.0").await;
+        let hits_plain = upstream.received_requests().await.unwrap_or_default().len();
+        let (hosted_status, _) =
+            call(Method::GET, &hosted_key, "%62lockedimg/manifests/latest").await;
+
+        let _ = sqlx::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            .bind(fx.user_id)
+            .execute(&fx.pool)
+            .await;
+        tdh::cleanup_member_repo(&fx.pool, hosted_id, &hosted_dir).await;
+        fx.teardown().await;
+
+        for (rel, code, status, body) in refused {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{rel}");
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("JSON envelope");
+            assert_oci_envelope(&json, &body, code);
+        }
+        for (rel, status) in refused_heads {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "HEAD {rel}");
+        }
+        assert_eq!(hits_encoded, 0, "nothing reached the upstream");
+        assert_eq!(blocked_status, StatusCode::FORBIDDEN, "the rule applies");
+        assert_eq!(plain_status, StatusCode::NOT_FOUND, "the upstream's miss");
+        assert!(hits_plain > 0, "an ordinary image reaches the upstream");
+        assert_eq!(hosted_status, StatusCode::NOT_FOUND, "hosted is unchanged");
+    }
+
+    /// A dot segment in the image name cannot move a tag listing to another
+    /// path of the upstream: `400` on a Remote and on a Virtual over one, and
+    /// nothing is asked. The upstream here answers a tag list on every path,
+    /// so without the check the listing of `/secret` is served. The Virtual
+    /// refuses an encoded name, tag or digest as well.
+    #[tokio::test]
+    async fn a_dot_segment_does_not_move_a_tag_listing() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"name": "x", "tags": ["leaked"]})),
+            )
+            .mount(&upstream)
+            .await;
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let (virtual_id, virtual_key, virtual_dir) =
+            tdh::create_repo(&fx.pool, "virtual", "docker").await;
+        tdh::publish_repo(&fx.pool, virtual_id).await;
+        let (member_id, _, member_dir) =
+            tdh::attach_remote_member(&fx.pool, virtual_id, "docker", &upstream.uri(), 1).await;
+
+        let list = |key: &str, image: &str| {
+            let request = Request::builder()
+                .uri(format!("/{key}/{image}/tags/list"))
+                .header(AUTHORIZATION, "Bearer anonymous")
+                .body(Body::empty())
+                .expect("build request");
+            send(router(None).with_state(state.clone()), request)
+        };
+        let mut refused = Vec::new();
+        let mut served = Vec::new();
+        for key in [&fx.repo_key, &virtual_key] {
+            for image in ["org/../../secret", "org/./img", "../secret"] {
+                refused.push((image, list(key, image).await));
+            }
+        }
+        let digest = "a".repeat(64);
+        let mut refused_encoded = Vec::new();
+        for (rel, code) in [
+            ("%6frg/img/manifests/v1".to_string(), "NAME_INVALID"),
+            ("org/img/manifests/v%31".to_string(), "TAG_INVALID"),
+            (format!("org/img/blobs/sha256%3A{digest}"), "DIGEST_INVALID"),
+        ] {
+            let request = Request::builder()
+                .uri(format!("/{virtual_key}/{rel}"))
+                .header(AUTHORIZATION, "Bearer anonymous")
+                .body(Body::empty())
+                .expect("build request");
+            let answer = send(router(None).with_state(state.clone()), request).await;
+            refused_encoded.push((rel, code, answer));
+        }
+        let hits_refused = upstream.received_requests().await.unwrap_or_default().len();
+        for key in [&fx.repo_key, &virtual_key] {
+            served.push(list(key, "org/my..img").await);
+        }
+
+        tdh::cleanup_member_repo(&fx.pool, member_id, &member_dir).await;
+        tdh::cleanup_member_repo(&fx.pool, virtual_id, &virtual_dir).await;
+        fx.teardown().await;
+
+        for (image, (status, json, body)) in refused {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{image}");
+            assert_oci_envelope(&json, &body, "NAME_INVALID");
+        }
+        for (rel, code, (status, json, body)) in refused_encoded {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{rel}");
+            assert_oci_envelope(&json, &body, code);
+        }
+        assert_eq!(hits_refused, 0, "nothing reached the upstream");
+        for (status, json, _) in served {
+            assert_eq!(status, StatusCode::OK, "dots inside a name are fine");
+            assert_eq!(json["tags"][0], "leaked");
+        }
+    }
 }
 
 /// Regression tests for #3316: the OCI `/v2/` **direct-credential** paths
@@ -59114,6 +60455,10 @@ mod virtual_manifest_strict_fallback_5810 {
         assert!(!refusal(&AppError::Storage("connection reset".into())));
     }
 }
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod digest_delete_tests;
 
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)

@@ -1745,6 +1745,186 @@ mod tests {
         assert!(!own_left, "an object only A held is purged");
     }
 
+    /// The cloud double, which holds a streamed write of the armed key once the
+    /// object is stored: `copied` is signalled, and the write returns after
+    /// `resume`.
+    #[derive(Default)]
+    struct PausingStorage {
+        inner: std::sync::Arc<tdh::MemStorage>,
+        armed: std::sync::Mutex<Option<String>>,
+        copied: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::StorageBackend for PausingStorage {
+        async fn put(&self, key: &str, content: bytes::Bytes) -> crate::error::Result<()> {
+            self.inner.put(key, content).await
+        }
+
+        async fn get(&self, key: &str) -> crate::error::Result<bytes::Bytes> {
+            self.inner.get(key).await
+        }
+
+        async fn exists(&self, key: &str) -> crate::error::Result<bool> {
+            self.inner.exists(key).await
+        }
+
+        async fn delete(&self, key: &str) -> crate::error::Result<()> {
+            self.inner.delete(key).await
+        }
+
+        async fn put_stream(
+            &self,
+            key: &str,
+            stream: futures::stream::BoxStream<'static, crate::error::Result<bytes::Bytes>>,
+        ) -> crate::error::Result<crate::storage::PutStreamResult> {
+            let stored = self.inner.put_stream(key, stream).await?;
+            let armed = self.armed.lock().unwrap().as_deref() == Some(key);
+            if armed {
+                self.copied.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(stored)
+        }
+
+        fn supports_streamed_assembly(&self) -> bool {
+            true
+        }
+    }
+
+    /// A promotion out of a repository whose delete finishes between the copy
+    /// and the insert is refused and records nothing: the copy keeps the
+    /// source's storage key, so on shared storage its object went with the
+    /// repository. The target storage holds the promotion right after its copy.
+    /// Control: a promotion before the delete is served afterwards.
+    #[tokio::test]
+    async fn a_promotion_does_not_record_an_object_the_source_delete_purged() {
+        use crate::api::handlers::promotion::{promote_artifact, PromoteArtifactRequest};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (state, mem) = tdh::build_state_with_cloud(pool.clone(), "s3");
+        let gate = std::sync::Arc::new(PausingStorage {
+            inner: mem.clone(),
+            ..Default::default()
+        });
+        let mut state =
+            std::sync::Arc::try_unwrap(state).unwrap_or_else(|_| unreachable!("fresh state"));
+        let backend: std::sync::Arc<dyn crate::storage::StorageBackend> = gate.clone();
+        state.storage_registry = std::sync::Arc::new(crate::storage::StorageRegistry::new(
+            std::collections::HashMap::from([("s3".to_string(), backend)]),
+            "s3".to_string(),
+        ));
+        let state = std::sync::Arc::new(state);
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_a, key_a, dir_a) = tdh::create_repo(&pool, "local", "generic").await;
+        let (repo_b, key_b, dir_b) = tdh::create_repo(&pool, "local", "generic").await;
+        for repo in [repo_a, repo_b] {
+            tdh::grant_repo_access(&pool, repo, user_id).await;
+        }
+        sqlx::query(
+            "UPDATE repositories SET storage_backend = 's3', storage_path = '' WHERE id = ANY($1)",
+        )
+        .bind(vec![repo_a, repo_b])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let location = StorageLocation {
+            backend: "s3".to_string(),
+            path: String::new(),
+        };
+        let service = state.create_artifact_service(state.storage_for_repo(&location).unwrap());
+        let mut uploaded = Vec::new();
+        for path in ["early.bin", "late.bin"] {
+            uploaded.push(
+                service
+                    .upload(
+                        repo_a,
+                        path,
+                        path,
+                        None,
+                        "application/octet-stream",
+                        bytes::Bytes::from(format!("{path} {}", Uuid::new_v4())),
+                        Some(user_id),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let (early, late) = (&uploaded[0], &uploaded[1]);
+        let mut auth = tdh::make_auth(user_id, &username);
+        auth.is_admin = true;
+        let promote = |artifact_id: Uuid| {
+            promote_artifact(
+                State(state.clone()),
+                Extension(auth.clone()),
+                Path((key_a.clone(), artifact_id)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(key_b.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+        };
+        let before = promote(early.id).await;
+        *gate.armed.lock().unwrap() = Some(late.storage_key.clone());
+        let promotion = tokio::spawn(promote(late.id));
+        let paused =
+            tokio::time::timeout(std::time::Duration::from_secs(30), gate.copied.notified())
+                .await
+                .is_ok();
+
+        let repo = state
+            .create_repository_service()
+            .get_by_id(repo_a)
+            .await
+            .unwrap();
+        let (job, _) = enqueue(&pool, &repo, user_id).await.unwrap();
+        let done = run_to_completion(&state, job.id).await;
+        let purged = !mem.objects.lock().unwrap().contains_key(&late.storage_key);
+        gate.resume.notify_one();
+        let after = tokio::time::timeout(std::time::Duration::from_secs(60), promotion)
+            .await
+            .expect("the promotion ends")
+            .expect("join");
+
+        let live: Vec<String> = sqlx::query_scalar(
+            "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(repo_b)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let early_served = service
+            .download(repo_b, "early.bin", None, None, None)
+            .await
+            .is_ok();
+        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = ANY($1)")
+            .bind(vec![early.storage_key.clone(), late.storage_key.clone()])
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+            .bind(job.id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_b, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        assert!(before.is_ok(), "control: {:?}", before.err());
+        assert!(paused, "precondition: the promotion waited after its copy");
+        assert_eq!(done.status, "completed");
+        assert!(purged, "precondition: the source delete removed the object");
+        assert_eq!(live, ["early.bin"], "no copy without an object is recorded");
+        assert!(early_served, "control: the earlier copy keeps its object");
+        assert!(
+            matches!(after, Err(AppError::Conflict(_))),
+            "{:?}",
+            after.err()
+        );
+    }
+
     /// #6968 RD4: a row an upload commits after the job's last delete batch
     /// is journaled before the repository row goes, so its object is purged
     /// instead of leaking. The upload holds its uncommitted row (and with it

@@ -45,7 +45,7 @@ pub(super) fn ensure_registered() -> Result<(), String> {
         .clone()
 }
 
-fn guarded_transport(remote: &Remote<'_>) -> Result<Transport, git2::Error> {
+fn guarded_transport<'r>(remote: &'r Remote<'_>) -> Result<Transport<'r>, git2::Error> {
     let handle = tokio::runtime::Handle::try_current().map_err(|_| {
         git2::Error::from_str("plugin git fetches must run inside the server runtime")
     })?;

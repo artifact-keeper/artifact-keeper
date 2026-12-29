@@ -960,11 +960,28 @@ async fn seed_one(ctx: &SeedRun, path: &str) -> ItemOutcome {
         &ctx.upstream_url,
         format,
     );
-    let mut body = match ctx
-        .proxy
-        .fetch_artifact_streaming(&synthetic, &fetch_path)
-        .await
-    {
+    // A Maven file is seeded under the `.sha1` check its own route fills the cache with.
+    let digest =
+        super::super::maven::maven_member_commit_digest(Some(&ctx.proxy), &fetch_path)(&synthetic);
+    let fetched = match digest {
+        Some((algorithm, digest)) => {
+            ctx.proxy
+                .fetch_artifact_streaming_with_cache_path_gated_deferred_digest(
+                    &synthetic,
+                    &fetch_path,
+                    &fetch_path,
+                    algorithm,
+                    digest,
+                )
+                .await
+        }
+        None => {
+            ctx.proxy
+                .fetch_artifact_streaming(&synthetic, &fetch_path)
+                .await
+        }
+    };
+    let mut body = match fetched {
         Ok(result) => result.body,
         Err(e) => return classify_fetch_error(&e),
     };

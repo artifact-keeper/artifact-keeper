@@ -744,8 +744,9 @@ server version (in any status, `deleted` included, as long as its artifact is
 not in the trash) pins as its index or gated child digest is refused in a
 Local or Staging repository with `405` and the OCI error body
 `{"errors":[{"code":"UNSUPPORTED","message":"this manifest is pinned by a published MCP server version ..."}]}`
-(the message names no MCP repository or server). Deleting the tag is still
-allowed (the retention row keeps the manifest).
+(the message names no MCP repository or server). Any other digest can be
+deleted by an administrator only (`403 DENIED` for anyone else). Deleting the
+tag is still allowed (the retention row keeps the manifest).
 
 **A pinned digest stays pinned until the version is purged.** There is no
 override flag. The pin holds while the server version's artifact row exists
@@ -1291,7 +1292,7 @@ webhooks and delete sync tasks to push peers follow), and `isLatest` is
 recomputed. The tombstone stays, so a publish or bundle upload of the version
 still answers `409 mcp_version_exists`. A trashed server.json no longer pins
 anything, so an OCI `DELETE /v2/<name>/manifests/sha256:<digest>` of a digest
-only this version pinned is allowed again. `200` with
+only this version pinned is allowed again (for an administrator). `200` with
 `{server, version, purged: true, trashed: [paths], releasedDigests: [{repository_id, image, digest, still_pinned}]}`.
 Audited `MCP_SERVER_PURGED` (`released_digests`, `pins`, `trashed`). Restoring
 the server.json from the trash brings its pins back (the version is
@@ -1562,7 +1563,9 @@ resolving, unresolvable, or soft-deleted) is treated as missing:
   `GET /api/v1/repositories/{key}/security/scans`,
   `GET /api/v1/security/scans?repository_id=`, and, as for a missing
   artifact (an empty page), `GET /api/v1/security/artifacts/{id}/scans` and
-  `GET /api/v1/security/scans?artifact_id=`. `GET /api/v1/security/scans/{id}`
+  `GET /api/v1/security/scans?artifact_id=`. An empty page means that there
+  are no scans the caller may see, not that the artifact is clean.
+  `GET /api/v1/security/scans/{id}`
   and `/findings` answer the missing scan's `404`. The listings compute
   the set of a registry's scans a reader is served on every request (not
   shared like search's), with the same cap of 20,000 artifact rows per

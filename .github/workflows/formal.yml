@@ -1,7 +1,9 @@
 name: Formal Models
 
 # Checks the Lean 4 models under formal/ (#5717) and model-checks the TLA+
-# models under formal/tla/ with TLC (#6981). Neither is part of the Rust
+# models under formal/tla/ with TLC (#6981). Also checks the experimental
+# Rattle proofs under formal/rattle/ and the Kani proofs under formal/kani/
+# (#7429). None of them is part of the Rust
 # build, so without these jobs a model is only checked when someone runs it
 # by hand, and a proof or model broken by an edit would go unnoticed.
 
@@ -10,11 +12,13 @@ on:
     branches: [main, 'release/**']
     paths:
       - 'formal/**'
+      - 'backend/src/formats/maven_version.rs'
       - '.github/workflows/formal.yml'
   push:
     branches: [main]
     paths:
       - 'formal/**'
+      - 'backend/src/formats/maven_version.rs'
       - '.github/workflows/formal.yml'
   workflow_dispatch:
 
@@ -92,3 +96,51 @@ jobs:
           set -euo pipefail
           java -version
           formal/tla/check.sh
+
+  kani:
+    name: Kani proofs of the Maven version sort
+    runs-on: ubuntu-24.04
+    # The proofs take seconds; the rest is installing Kani.
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify every harness
+        uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
+        with:
+          kani-version: 0.68.0
+          working-directory: formal/kani/maven-order
+          args: --output-format=terse
+
+  rattle:
+    name: Rattle proofs check, and broken ones are rejected
+    runs-on: ubuntu-24.04
+    # Checking takes seconds. Nearly all of this is building the proof checker
+    # when it is not cached.
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache the proof checker
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          # check.sh pins the Rattle commit, so a new pin is a new key.
+          key: rattle-antt-${{ runner.os }}-${{ hashFiles('formal/rattle/check.sh') }}
+          path: |
+            formal/rattle/.rattle/.git
+            formal/rattle/.rattle/antt/lib
+            formal/rattle/.rattle/antt/third_party
+            formal/rattle/.rattle/antt/target/release/antt
+
+      - name: Check the proofs
+        run: |
+          set -euo pipefail
+          antt="$PWD/formal/rattle/.rattle/antt/target/release/antt"
+          if [ -x "$antt" ]; then export ANTT="$antt"; fi
+          formal/rattle/check.sh

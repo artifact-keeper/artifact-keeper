@@ -56,6 +56,10 @@ mod depth_tests;
 #[cfg(test)]
 mod precomputed_tests;
 
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod promotion_only_tests;
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -86,9 +90,15 @@ async fn root_repodata(
     // caller at all.
     auth: Option<Extension<Option<AuthExtension>>>,
     Path((repo_key, path)): Path<(String, String)>,
+    ctx: crate::api::middleware::download_telemetry::DownloadContext,
 ) -> Result<Response, Response> {
     let auth = auth.and_then(|Extension(auth)| auth);
     let repo = resolve_rpm_repo(&state.db, &repo_key).await?;
+    // #4365 item 3, as on the package routes.
+    proxy_helpers::reject_ambiguous_client_segments(
+        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual,
+        &[&path],
+    )?;
     if rpm_layout::depth(&state.db, repo.id)
         .await
         .map_err(IntoResponse::into_response)?
@@ -99,6 +109,18 @@ async fn root_repodata(
             "Repodata is served at the configured directory depth",
         )
             .into_response());
+    }
+    // The arms below stream a Remote's files as metadata, past the scan gate.
+    // A package lying under `repodata/` is served as one.
+    if repo.repo_type == RepositoryType::Remote && rpm_path_names_package(&path) {
+        let upstream_path = format!("repodata/{path}");
+        return upstream_proxy(
+            State(state),
+            Extension(auth),
+            Path((repo_key, upstream_path)),
+            ctx,
+        )
+        .await;
     }
     // A virtual's generated repodata depends on the caller (#4346).
     let caller_dependent = repo.repo_type == RepositoryType::Virtual;
@@ -219,8 +241,8 @@ async fn depth_response(
         repo,
         path,
         path.rsplit('/').next().unwrap_or(path),
-        &storage_key,
-        size_bytes,
+        (id, storage_key.as_str(), size_bytes),
+        ctx.is_head,
         stream,
     )
     .await?;
@@ -647,7 +669,8 @@ async fn serve_version_package(
         remote_id,
         &remote_key,
         &upstream_url,
-        &upstream_path,
+        // An href may be written `./Packages/x.rpm`; a dot segment is refused.
+        upstream_path.trim_start_matches("./"),
     )
     .await?;
 
@@ -3007,8 +3030,12 @@ async fn upstream_proxy(
             &repo,
             &upstream_path,
             filename,
-            &artifact.storage_key,
-            artifact.size_bytes,
+            (
+                artifact.id,
+                artifact.storage_key.as_str(),
+                artifact.size_bytes,
+            ),
+            ctx.is_head,
             stream,
         )
         .await?;
@@ -3071,13 +3098,25 @@ async fn upstream_proxy(
 // Scan-on-proxy (#4112)
 // ---------------------------------------------------------------------------
 
+/// Whether a path names an RPM or delta RPM, wherever it lies.
+fn rpm_path_names_package(path: &str) -> bool {
+    crate::services::proxy_service::path_names_package(path, &[".rpm", ".drpm"])
+}
+
 /// Whether a proxied RPM path is repository metadata or signing material,
 /// which streams unscanned like the Maven POM control: anything under a
 /// `repodata/` directory, `repomd.xml` and its signature and key, the
 /// installer tree descriptors, and key and signature files. Every other
 /// file is gated: a package is graded as itself, and a file that is not an
 /// RPM package is inconclusive.
+///
+/// A path that names a package is never metadata: neither a `.rpm` stored
+/// under `repodata/` nor `x.rpm/y.asc`, which an upstream may answer with
+/// `x.rpm`.
 fn rpm_path_is_metadata(path: &str) -> bool {
+    if rpm_path_names_package(path) {
+        return false;
+    }
     let path = path.trim_start_matches('/');
     let file = path.rsplit('/').next().unwrap_or(path);
     path.split('/').any(|segment| segment == "repodata")
@@ -3185,11 +3224,13 @@ async fn gate_stored_rpm(
     repo: &RepoInfo,
     path: &str,
     filename: &str,
-    storage_key: &str,
-    size_bytes: i64,
+    (artifact_id, storage_key, size_bytes): (uuid::Uuid, &str, i64),
+    is_head: bool,
     body: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
 ) -> Result<proxy_helpers::StoredRowBody, Response> {
     if rpm_path_is_metadata(path) {
+        let body =
+            proxy_helpers::verify_opened_row(&state.db, repo, artifact_id, is_head, body).await?;
         return Ok(proxy_helpers::StoredRowBody { body, scan: None });
     }
     proxy_helpers::gate_opened_stored_row(
@@ -3198,8 +3239,10 @@ async fn gate_stored_rpm(
         &proxy_helpers::StoredRow {
             repo,
             filename,
+            artifact_id,
             storage_key,
             size_bytes,
+            is_head,
         },
         RpmPackage,
         body,
@@ -3393,8 +3436,12 @@ async fn download_package(
         &repo,
         &format!("packages/{pkg_path}"),
         filename,
-        &artifact.storage_key,
-        artifact.size_bytes,
+        (
+            artifact.id,
+            artifact.storage_key.as_str(),
+            artifact.size_bytes,
+        ),
+        ctx.is_head,
         stream,
     )
     .await?;
@@ -3508,6 +3555,8 @@ async fn store_rpm(
     content: Bytes,
     user_id: uuid::Uuid,
 ) -> Result<Response, Response> {
+    // Here, not in the three routes, so every native upload passes it.
+    repo.reject_if_promotion_only(false)?;
     let depth = rpm_layout::validate_upload(&state.db, repo.id, path)
         .await
         .map_err(IntoResponse::into_response)?;
@@ -3569,8 +3618,10 @@ async fn store_rpm(
 
     proxy_helpers::ensure_unique_artifact_path(
         &state.db,
+        crate::models::repository::RepositoryFormat::Rpm,
         repo.id,
         &artifact_path,
+        &computed_sha256,
         "Package already exists",
     )
     .await?;
@@ -3643,11 +3694,13 @@ async fn store_rpm(
         write_rpm_metadata_in_tx(&mut tx, id, &rpm_metadata)
             .await
             .map_err(|e| proxy_helpers::internal_error("Database", e))?;
+        // As `proxy_helpers::insert_artifact` does: the hold commits with the row.
+        crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, id)
+            .await
+            .map_err(IntoResponse::into_response)?;
         tx.commit()
             .await
             .map_err(|e| proxy_helpers::internal_error("Database", e))?;
-        // As `proxy_helpers::insert_artifact` does once its row commits.
-        crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, id).await;
         // #4166: the ArtifactService branch above scans via finalize_upload;
         // this direct insert has to trigger scan-on-upload itself.
         crate::services::scanner_service::trigger_scan_on_upload(
@@ -9365,6 +9418,110 @@ mod scan_on_proxy_4112 {
         rig.teardown().await;
     }
 
+    /// A package stored under a nested `repodata/` directory.
+    fn nested_repodata_case(_mock: &str) -> ArchiveCase {
+        let path = format!("9/BaseOS/x86_64/os/repodata/{FILE}");
+        ArchiveCase {
+            format: "rpm",
+            router: super::router,
+            uri: Box::new(|key| format!("/{key}/9/BaseOS/x86_64/os/repodata/{FILE}")),
+            package_path: format!("/{path}"),
+            extra: Vec::new(),
+            body: rpm(),
+            recorded_path: path,
+            file: FILE.to_string(),
+            pin: pin(),
+        }
+    }
+
+    /// A package under the root `repodata/`, which has a route of its own.
+    fn root_repodata_case(_mock: &str) -> ArchiveCase {
+        let path = format!("repodata/{FILE}");
+        ArchiveCase {
+            format: "rpm",
+            router: super::router,
+            uri: Box::new(|key| format!("/{key}/repodata/{FILE}")),
+            package_path: format!("/{path}"),
+            extra: Vec::new(),
+            body: rpm(),
+            recorded_path: path,
+            file: FILE.to_string(),
+            pin: pin(),
+        }
+    }
+
+    /// Without the rule both streamed as metadata: 200 and no `X-AK-Scan`,
+    /// under `fail_closed` too.
+    #[tokio::test]
+    async fn a_package_under_repodata_is_gated() {
+        for case in [
+            nested_repodata_case as ts::CaseFn,
+            root_repodata_case as ts::CaseFn,
+        ] {
+            ts::vulnerable_is_blocked(case).await;
+            ts::fail_closed_without_a_verdict_is_locked(case).await;
+            ts::fail_open_first_pull_is_served_pending(case).await;
+        }
+        ts::virtual_member_is_gated(nested_repodata_case).await;
+        ts::without_scan_on_proxy_streams_unscanned(nested_repodata_case).await;
+    }
+
+    /// The control: the files a client reads from `repodata/` still stream
+    /// through a `fail_closed` Remote, on both routes.
+    #[tokio::test]
+    async fn files_under_repodata_are_not_gated() {
+        let Some(rig) = Rig::new(nested_repodata_case, Some("fail_closed")).await else {
+            return;
+        };
+        for rel in [
+            "9/BaseOS/x86_64/os/repodata/repomd.xml",
+            "9/BaseOS/x86_64/os/repodata/repomd.xml.asc",
+            "9/BaseOS/x86_64/os/repodata/abc-primary.xml.zst",
+            "repodata/abc-primary.xml.zst",
+            "repodata/abc-filelists.xml.gz",
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!("/{rel}")))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(rel))
+                .mount(&rig.server)
+                .await;
+            let (status, body, headers) = tdh::send_with_headers(
+                tdh::router_anon(super::router(), rig.state.clone()),
+                tdh::get(format!("/{}/{rel}", rig.fx.repo_key)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{rel}");
+            assert_eq!(&body[..], rel.as_bytes(), "{rel}");
+            assert!(headers.get("X-AK-Scan").is_none(), "{rel}");
+        }
+        rig.teardown().await;
+    }
+
+    /// A `repodata/` prefix with a way out of it does not make a package
+    /// metadata: refused, and the package is not fetched.
+    #[tokio::test]
+    async fn a_dot_segment_after_repodata_does_not_reach_a_package() {
+        let Some(rig) = Rig::new(catchall_case, Some("fail_closed")).await else {
+            return;
+        };
+        for rel in [
+            format!("repodata/%2e%2e%2f9/BaseOS/x86_64/os/Packages/d/{FILE}"),
+            format!("repodata/%2e%2e/9/BaseOS/x86_64/os/Packages/d/{FILE}"),
+            format!("repodata/%252e%252e%252f9/BaseOS/x86_64/os/Packages/d/{FILE}"),
+            format!("repodata/..%252f9%252fBaseOS%252fx86_64%252fos%252fPackages%252fd%252f{FILE}"),
+            format!("9/BaseOS/x86_64/os/repodata/%2e%2e%2fPackages/d/{FILE}"),
+        ] {
+            let (status, _, _) = tdh::send_with_headers(
+                tdh::router_anon(super::router(), rig.state.clone()),
+                tdh::get(format!("/{}/{rel}", rig.fx.repo_key)),
+            )
+            .await;
+            assert!(status.is_client_error(), "{rel}: {status}");
+        }
+        assert_eq!(rig.package_fetches().await, 0);
+        rig.teardown().await;
+    }
+
     /// #4365 item 3: an ambiguous segment on a proxying repository is a 400
     /// before anything is fetched, on both routes.
     #[tokio::test]
@@ -9377,6 +9534,9 @@ mod scan_on_proxy_4112 {
                 format!("/{key}/packages/{FILE}%3F.xml"),
                 format!("/{key}/9/BaseOS/x86_64/os/Packages/d/{FILE}%23x"),
                 format!("/{key}/9/BaseOS/x86_64/os/repodata/repomd.xml%3Bx"),
+                // Encoded twice: the upstream would decode what is left.
+                format!("/{key}/packages/{}", FILE.replace(".rpm", "%252erpm")),
+                format!("/{key}/9/BaseOS/x86_64/os/Packages/d/{FILE}%252e"),
             ] {
                 let (status, _, _) = tdh::send_with_headers(
                     tdh::router_anon(super::router(), rig.state.clone()),
@@ -9469,6 +9629,20 @@ mod serve_key_4365_tests {
             ("9/BaseOS/x86_64/os/.treeinfo", false),
             ("9/BaseOS/x86_64/os/media.repo", false),
             ("repodata/repomd.xml?x", true),
+            // Metadata in every compression, and a package's own signature.
+            ("9/BaseOS/x86_64/os/repodata/abc-primary.xml.zst", false),
+            ("repodata/abc-filelists.sqlite.bz2", false),
+            ("repodata/abc-prestodelta.xml.xz", false),
+            ("packages/x-1.0-1.x86_64.rpm.asc", false),
+            // A package is one wherever it lies and however it is spelled.
+            ("repodata/x-1.0-1.x86_64.rpm", true),
+            ("9/os/repodata/x-1.0-1.x86_64.RPM", true),
+            ("9/os/repodata/x-1.0-1.x86_64.drpm", true),
+            ("9/os/repodata/x-1.0-1.x86_64%2erpm", true),
+            ("repodata/../Packages/x-1.0-1.x86_64.rpm", true),
+            ("repodata/%2e%2e%2fPackages%2fx-1.0-1.x86_64.rpm", true),
+            ("packages/x-1.0-1.x86_64.rpm/y.asc", true),
+            ("packages/x-1.0-1.x86_64.rpm/repodata/repomd.xml", true),
         ] {
             let key = rpm_serve_key(path);
             assert_eq!(key.scannable, scannable, "{path}");

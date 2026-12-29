@@ -520,25 +520,37 @@ impl SyncPolicyService {
     }
 
     /// Delete a sync policy and remove all policy-generated subscriptions.
+    ///
+    /// One transaction that locks the policy row first. An evaluation that read
+    /// the policy earlier may still insert a subscription for it, and the
+    /// foreign key (`ON DELETE SET NULL`) would turn one inserted between the
+    /// two deletes into a manual subscription, which nothing removes. The
+    /// foreign key check of such an insert needs the same row: an insert that
+    /// came first is waited for and its subscription is removed here, a later
+    /// one waits for this transaction and is then refused.
     pub async fn delete_policy(&self, id: Uuid) -> Result<()> {
-        // First remove subscriptions created by this policy
-        sqlx::query("DELETE FROM peer_repo_subscriptions WHERE policy_id = $1")
-            .bind(id)
-            .execute(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        let result = sqlx::query("DELETE FROM sync_policies WHERE id = $1")
-            .bind(id)
-            .execute(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        if result.rows_affected() == 0 {
+        let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+        let mut tx = self.db.begin().await.map_err(db_err)?;
+        let locked: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM sync_policies WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if locked.is_none() {
             return Err(AppError::NotFound(format!("Sync policy {id} not found")));
         }
-
-        Ok(())
+        for sql in [
+            "DELETE FROM peer_repo_subscriptions WHERE policy_id = $1",
+            "DELETE FROM sync_policies WHERE id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        }
+        tx.commit().await.map_err(db_err)
     }
 
     /// Enable or disable a sync policy.
@@ -5062,5 +5074,85 @@ mod tests {
             "manual subscriptions (enabled, disabled) keep the artifact and their \
              cancelled delete; only the policy-managed peer gets a fresh delete"
         );
+    }
+
+    /// A policy evaluation that inserts a subscription while its policy is
+    /// being deleted leaves none behind: the delete waits for the insert and
+    /// removes it. Deleting an unknown policy is still a 404.
+    #[tokio::test]
+    async fn deleting_a_policy_removes_a_subscription_inserted_meanwhile() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let peer_id = tdh::register_test_peer(&pool, "policy-race", "t").await;
+        let policy_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO sync_policies \
+                 (name, repo_selector, peer_selector, artifact_filter, precedence, enabled) \
+             VALUES ($1, '{}'::jsonb, '{}'::jsonb, '{}'::jsonb, 0, false) RETURNING id",
+        )
+        .bind(format!("policy-race-{}", Uuid::new_v4()))
+        .fetch_one(&pool)
+        .await
+        .expect("policy");
+
+        // The evaluation's insert, not committed yet.
+        let mut evaluation = pool.begin().await.expect("begin");
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *evaluation)
+            .await
+            .expect("pid");
+        sqlx::query(
+            "INSERT INTO peer_repo_subscriptions \
+                 (peer_instance_id, repository_id, sync_enabled, replication_mode, policy_id) \
+             VALUES ($1, $2, true, 'push', $3)",
+        )
+        .bind(peer_id)
+        .bind(repo_id)
+        .bind(policy_id)
+        .execute(&mut *evaluation)
+        .await
+        .expect("subscribe");
+        let service = SyncPolicyService::new(pool.clone());
+        let deletion = tokio::spawn(async move { service.delete_policy(policy_id).await });
+        let mut blocked = false;
+        for _ in 0..200 {
+            blocked = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(pid)
+            .fetch_one(&pool)
+            .await
+            .expect("blocked");
+            if blocked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        evaluation.commit().await.expect("commit");
+        let deleted = deletion.await.expect("join");
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM peer_repo_subscriptions WHERE peer_instance_id = $1",
+        )
+        .bind(peer_id)
+        .fetch_one(&pool)
+        .await
+        .expect("left");
+        let again = SyncPolicyService::new(pool.clone())
+            .delete_policy(policy_id)
+            .await;
+        let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+            .bind(peer_id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+
+        assert!(blocked, "the deletion must wait for the insert");
+        deleted.expect("delete policy");
+        assert_eq!(left, 0, "no subscription outlives its policy");
+        assert!(matches!(again, Err(AppError::NotFound(_))), "{again:?}");
     }
 }
