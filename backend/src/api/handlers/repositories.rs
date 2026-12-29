@@ -14395,19 +14395,31 @@ pub(crate) fn ranged_storage_stream(
 /// `None` when the whole object is to be served (no range, a malformed or
 /// multi-range one, or a window covering every byte), which the caller serves
 /// as it always has. `base_headers` go on the 206.
-pub(crate) fn ranged_storage_response(
+///
+/// The first piece of the window is read before the 206 is built (#6791), so
+/// a missing object or an unreachable store is an `Err` the caller can still
+/// answer, not a broken body under a sent status.
+pub(crate) async fn ranged_storage_response(
     storage: std::sync::Arc<dyn crate::storage::StorageBackend>,
     key: &str,
     range_header: Option<&str>,
     total: u64,
     base_headers: Vec<(header::HeaderName, String)>,
 ) -> Result<Option<(Response, u64)>> {
+    use futures::StreamExt;
     let mk_err =
         |e: axum::http::Error| AppError::Internal(format!("failed to build response: {e}"));
     match parse_byte_range(range_header, total) {
         RangeOutcome::Full => Ok(None),
         RangeOutcome::Satisfiable { start, end } if start == 0 && end + 1 == total => Ok(None),
         RangeOutcome::Satisfiable { start, end } => {
+            let mut rest = ranged_storage_stream(storage, key.to_string(), start, end);
+            let first = rest.next().await.unwrap_or_else(|| {
+                Err(AppError::Storage(format!(
+                    "stored object ends before byte {start} of its recorded {total}"
+                )))
+            })?;
+            let body = futures::stream::once(async move { Ok::<_, AppError>(first) }).chain(rest);
             let mut b = Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::ACCEPT_RANGES, "bytes");
@@ -14420,12 +14432,7 @@ pub(crate) fn ranged_storage_response(
                     header::CONTENT_RANGE,
                     format!("bytes {}-{}/{}", start, end, total),
                 )
-                .body(Body::from_stream(ranged_storage_stream(
-                    storage,
-                    key.to_string(),
-                    start,
-                    end,
-                )))
+                .body(Body::from_stream(body))
                 .map_err(mk_err)?;
             Ok(Some((resp, start)))
         }
@@ -20270,6 +20277,7 @@ mod tests {
         let end = start + RANGED_READ_PIECE + 19; // spans two pieces
         let range = format!("bytes={start}-{end}");
         let (resp, at) = ranged_storage_response(backend.clone(), "k", Some(&range), total, vec![])
+            .await
             .unwrap()
             .expect("a sub-range is answered here");
         assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
@@ -20293,19 +20301,31 @@ mod tests {
 
         let past = format!("bytes={total}-");
         let (resp, _) = ranged_storage_response(backend.clone(), "k", Some(&past), total, vec![])
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
         assert!(
             ranged_storage_response(backend.clone(), "k", None, total, vec![])
+                .await
                 .unwrap()
                 .is_none()
         );
         let all = format!("bytes=0-{}", total - 1);
         assert!(
-            ranged_storage_response(backend, "k", Some(&all), total, vec![])
+            ranged_storage_response(backend.clone(), "k", Some(&all), total, vec![])
+                .await
                 .unwrap()
                 .is_none()
+        );
+
+        // #6791: an object shorter than its recorded size fails before the
+        // 206, not in its body.
+        let gone = format!("bytes={total}-{}", total + 9);
+        assert!(
+            ranged_storage_response(backend, "k", Some(&gone), total + 10, vec![])
+                .await
+                .is_err()
         );
     }
 
