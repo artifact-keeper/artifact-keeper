@@ -2351,6 +2351,33 @@ impl AuthService {
         now >= expiry
     }
 
+    /// [`Self::is_password_expired`] for `user` now, under the configured
+    /// `password_expiry_days`.
+    fn password_expired_for(&self, user: &User) -> bool {
+        Self::is_password_expired(
+            user.password_changed_at,
+            self.config.password_expiry_days,
+            Utc::now(),
+        )
+    }
+
+    /// Refuse to refresh the session of a local account whose password has
+    /// expired (GHSA-r535-3x9m-9m46). The session then ends with its access
+    /// token, and the next password login asks for a new password. SSO and
+    /// LDAP accounts have no password here, and service accounts no login.
+    /// Nothing is written, so API tokens of the account are unaffected.
+    fn refuse_expired_password_refresh(&self, user: &User) -> Result<()> {
+        if user.auth_provider == AuthProvider::Local
+            && !user.is_service_account
+            && self.password_expired_for(user)
+        {
+            return Err(AppError::Authentication(
+                "Password has expired; sign in again to change it".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Decide whether a failed attempt should trigger a lockout.
     ///
     /// `attempts_after_failure` is the count *after* incrementing (i.e., the
@@ -2802,13 +2829,7 @@ impl AuthService {
 
         // Check password expiration for local users
         let mut user = user;
-        if !user.must_change_password
-            && Self::is_password_expired(
-                user.password_changed_at,
-                self.config.password_expiry_days,
-                Utc::now(),
-            )
-        {
+        if !user.must_change_password && self.password_expired_for(&user) {
             user.must_change_password = true;
 
             // Persist the flag so it survives across requests
@@ -3679,6 +3700,7 @@ impl AuthService {
                 // sweep that failed is only logged. The successor would be
                 // dated after the change, so nothing later would refuse it.
                 Self::reject_if_password_changed_since(&user, &token_data.claims)?;
+                self.refuse_expired_password_refresh(&user)?;
                 let tokens = self.generate_tokens_with_family_and_scope(
                     &user,
                     family_id,
@@ -3785,6 +3807,7 @@ impl AuthService {
                     .await?;
                 let user = self.load_refreshable_user(token_data.claims.sub).await?;
                 Self::reject_if_password_changed_since(&user, &token_data.claims)?;
+                self.refuse_expired_password_refresh(&user)?;
                 let tokens = self.generate_tokens_with_family_and_scope(
                     &user,
                     family_id,
@@ -3906,6 +3929,7 @@ impl AuthService {
         // Still preserve the action-scope ceiling and repo allow-list (#2430).
         let user = self.load_refreshable_user(token_data.claims.sub).await?;
         Self::reject_if_password_changed_since(&user, &token_data.claims)?;
+        self.refuse_expired_password_refresh(&user)?;
         let tokens = self.generate_tokens_with_family_and_scope(
             &user,
             Uuid::new_v4(),
@@ -14907,6 +14931,88 @@ mod tests {
         );
 
         session_4883_cleanup(&pool, user.id).await;
+    }
+
+    /// GHSA-r535-3x9m-9m46: a refresh is refused once the password of a local
+    /// account has expired, whether or not the refresh token's row is still
+    /// recorded. An unexpired password, expiry 0, an SSO account and a service
+    /// account refresh as before, and the account's API token keeps working.
+    #[tokio::test]
+    async fn refresh_is_refused_once_a_local_password_has_expired() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut failures = Vec::new();
+        for (
+            label,
+            expiry_days,
+            changed_days_ago,
+            provider,
+            service_account,
+            row_kept,
+            refreshes,
+        ) in [
+            ("expired", 90, 400, "local", false, true, false),
+            ("expired, no row", 90, 400, "local", false, false, false),
+            ("not expired", 90, 10, "local", false, true, true),
+            ("expiry off", 0, 400, "local", false, true, true),
+            ("SSO account", 90, 400, "oidc", false, true, true),
+            ("service account", 90, 400, "local", true, true, true),
+        ] {
+            let (_, user) = session_4883_fixture(&pool, "r535").await;
+            let mut config = (*make_test_config()).clone();
+            config.password_expiry_days = expiry_days;
+            let service = AuthService::new(pool.clone(), Arc::new(config));
+            sqlx::query(
+                "UPDATE users SET password_changed_at = NOW() - make_interval(days => $2), \
+                 auth_provider = $3::auth_provider, is_service_account = $4 WHERE id = $1",
+            )
+            .bind(user.id)
+            .bind(changed_days_ago)
+            .bind(provider)
+            .bind(service_account)
+            .execute(&pool)
+            .await
+            .expect("set up the account");
+            let (api_token, _) = service
+                .generate_api_token(user.id, "r535", vec!["read:artifacts".into()], None)
+                .await
+                .expect("mint API token");
+            let session = session_4883_login(&service, &user).await;
+            if !row_kept {
+                sqlx::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
+                    .bind(user.id)
+                    .execute(&pool)
+                    .await
+                    .expect("drop the refresh row");
+            }
+
+            let refreshed = service.refresh_tokens(&session.refresh_token).await;
+            let api_token_works = service.validate_api_token(&api_token).await.is_ok();
+            let flagged: bool =
+                sqlx::query_scalar("SELECT must_change_password FROM users WHERE id = $1")
+                    .bind(user.id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read the flag");
+            session_4883_cleanup(&pool, user.id).await;
+
+            let as_expected = match &refreshed {
+                Ok(_) => refreshes,
+                Err(AppError::Authentication(m)) => !refreshes && m.contains("expired"),
+                Err(_) => false,
+            };
+            if !as_expected {
+                failures.push(format!("{label}: refresh gave {:?}", refreshed.err()));
+            }
+            if !api_token_works {
+                failures.push(format!("{label}: API token refused"));
+            }
+            if flagged {
+                failures.push(format!("{label}: must_change_password was set"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Refresh-token replay detection revokes the family; every access token
