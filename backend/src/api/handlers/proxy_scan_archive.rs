@@ -26,7 +26,7 @@
 use axum::body::Body;
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use bytes::Bytes;
 
 use crate::api::handlers::proxy_helpers::{
@@ -179,26 +179,7 @@ impl<K: ArchiveKind> proxy_helpers::ScannedProxyFile for ScannedArchive<'_, K> {
         if expected == digest {
             return Ok(());
         }
-        tracing::warn!(
-            repo_id = %req.repo_id, file = %req.filename, digest = %digest,
-            expected = %expected, format = %K::LABEL,
-            "proxied package disagrees with the verified index digest; evicting it and refusing the pull"
-        );
-        if let Err(e) = self
-            .proxy
-            .invalidate_cache_by_key(req.repo_key, req.cache_path)
-            .await
-        {
-            tracing::warn!(
-                repo_id = %req.repo_id, file = %req.filename, error = %e,
-                "failed to evict a digest-mismatched package from the proxy cache"
-            );
-        }
-        Err(crate::error::AppError::BadGateway(format!(
-            "upstream {} does not match the repository index checksum",
-            req.filename
-        ))
-        .into_response())
+        Err(proxy_helpers::refuse_index_mismatch(self.proxy, req, K::LABEL, digest).await)
     }
 
     async fn serve_unscanned_stream(
