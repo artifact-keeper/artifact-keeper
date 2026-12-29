@@ -689,6 +689,28 @@ pub(crate) fn is_api_token_revoked_in_cache(token_id: Uuid) -> bool {
 /// it as an expired token.
 pub(crate) const SESSION_SIGNED_OUT_MESSAGE: &str = "Session has been signed out";
 
+/// 401 message for a per-scan token presented anywhere but the registry pull
+/// routes (GHSA-6cjp-mm5w-47wx).
+pub(crate) const SCAN_TOKEN_REFUSED_MESSAGE: &str = "A scan token is valid only for registry pulls";
+
+/// Refuse a per-scan token ([`AuthService::generate_scan_token`]).
+///
+/// A scan token is pinned to one repository by its `scan_pull_repo` claim,
+/// and only the OCI read gates (`oci_v2::enforce_scan_pull_scope`) enforce
+/// that pin. Everywhere else it would be an unrestricted session for the
+/// scanner account, able to read other repositories (GHSA-6cjp-mm5w-47wx).
+/// Every access-token validator refuses it except
+/// [`AuthService::validate_registry_access_token_live`], which only the OCI
+/// Bearer paths call.
+pub(crate) fn refuse_scan_token(claims: &Claims) -> Result<()> {
+    if claims.scan_pull_repo.is_some() {
+        return Err(AppError::Authentication(
+            SCAN_TOKEN_REFUSED_MESSAGE.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Environment variable naming how long a "session not revoked" verdict is
 /// cached per refresh-token family, in seconds.
 pub const SESSION_REVOCATION_CACHE_TTL_ENV: &str = "SESSION_REVOCATION_CACHE_TTL_SECS";
@@ -3253,15 +3275,35 @@ impl AuthService {
     ///   non-admin service account) — an admin claim would bypass the per-repo
     ///   gate, so this MUST never be forced to `true`.
     /// * No refresh token is issued and the result is NEVER logged.
+    /// * Only the OCI Bearer paths accept it
+    ///   (`validate_registry_access_token_live`);
+    ///   every other validator refuses it (GHSA-6cjp-mm5w-47wx).
     pub fn generate_scan_token(
         &self,
         user: &User,
         repo_key: &str,
         ttl_seconds: i64,
     ) -> Result<String> {
+        self.generate_scan_token_capped(user, repo_key, ttl_seconds, None)
+            .map(|(token, _)| token)
+    }
+
+    /// [`generate_scan_token`](Self::generate_scan_token) whose expiry is
+    /// also capped at `not_after`, returning the token and its real lifetime
+    /// in seconds. The `/v2/token` swap of a scan token passes the presented
+    /// token's own `exp`, so a swap never extends a scan token's lifetime
+    /// (#3460, GHSA-6cjp-mm5w-47wx).
+    pub fn generate_scan_token_capped(
+        &self,
+        user: &User,
+        repo_key: &str,
+        ttl_seconds: i64,
+        not_after: Option<DateTime<Utc>>,
+    ) -> Result<(String, u64)> {
         let now = Utc::now();
         let now_ms = now.timestamp_millis();
-        let exp = now + Duration::seconds(ttl_seconds);
+        let full = now + Duration::seconds(ttl_seconds);
+        let exp = not_after.map_or(full, |cap| cap.min(full));
 
         let claims = Claims {
             sub: user.id,
@@ -3282,8 +3324,9 @@ impl AuthService {
             session: false,
         };
 
-        encode(&Header::default(), &claims, &self.encoding_key)
-            .map_err(|e| AppError::Internal(format!("Token encoding failed: {}", e)))
+        let token = encode(&Header::default(), &claims, &self.encoding_key)
+            .map_err(|e| AppError::Internal(format!("Token encoding failed: {}", e)))?;
+        Ok((token, (exp - now).num_seconds().max(0) as u64))
     }
 
     /// Persist a refresh-token `jti` so future presentations can detect
@@ -3457,6 +3500,7 @@ impl AuthService {
         if token_data.claims.token_type != "access" {
             return Err(AppError::Authentication("Invalid token type".to_string()));
         }
+        refuse_scan_token(&token_data.claims)?;
 
         if is_token_invalidated(token_data.claims.sub, token_data.claims.effective_iat_ms()) {
             return Err(AppError::Authentication(
@@ -3576,6 +3620,9 @@ impl AuthService {
     /// Required for paths that issue or rotate tokens (refresh, OCI
     /// token-exchange) so a credential change on replica A is honored on
     /// replica B (#1173).
+    ///
+    /// Refuses a per-scan token (GHSA-6cjp-mm5w-47wx): see
+    /// `validate_registry_access_token_live`.
     pub async fn validate_access_token_async(&self, token: &str) -> Result<Claims> {
         Ok(self.validate_access_token_live(token).await?.0)
     }
@@ -3587,10 +3634,35 @@ impl AuthService {
         &self,
         token: &str,
     ) -> Result<(Claims, LiveUserAuthz)> {
+        self.validate_access_claims(token, false).await
+    }
+
+    /// [`Self::validate_access_token_live`] that also accepts a per-scan
+    /// token ([`generate_scan_token`](Self::generate_scan_token)).
+    ///
+    /// Only for the OCI Bearer paths (`oci_v2`, and the guest-access guard in
+    /// front of them), whose read gates enforce the scan token's
+    /// `scan_pull_repo` pin. Anywhere else a scan token would be an unpinned
+    /// session for the scanner account (GHSA-6cjp-mm5w-47wx).
+    pub(crate) async fn validate_registry_access_token_live(
+        &self,
+        token: &str,
+    ) -> Result<(Claims, LiveUserAuthz)> {
+        self.validate_access_claims(token, true).await
+    }
+
+    async fn validate_access_claims(
+        &self,
+        token: &str,
+        accept_scan_token: bool,
+    ) -> Result<(Claims, LiveUserAuthz)> {
         let mut token_data = self.decode_token(token)?;
 
         if token_data.claims.token_type != "access" {
             return Err(AppError::Authentication("Invalid token type".to_string()));
+        }
+        if !accept_scan_token {
+            refuse_scan_token(&token_data.claims)?;
         }
 
         self.reject_if_invalidated_replica_safe(&token_data.claims)
@@ -4330,6 +4402,17 @@ impl AuthService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(result.rows_affected())
+    }
+
+    /// Test-only: the claims of a per-scan token, which every access-token
+    /// validator but the registry one refuses (GHSA-6cjp-mm5w-47wx).
+    #[cfg(test)]
+    pub(crate) fn scan_token_claims(&self, token: &str) -> Result<Claims> {
+        let claims = self.decode_token(token)?.claims;
+        if claims.token_type != "access" || claims.scan_pull_repo.is_none() {
+            return Err(AppError::Authentication("not a scan token".to_string()));
+        }
+        Ok(claims)
     }
 
     fn decode_token(&self, token: &str) -> Result<TokenData<Claims>> {
@@ -7613,11 +7696,19 @@ mod tests {
             .generate_scan_token(&user, "docker-private-a", ttl)
             .expect("scan token must mint");
 
-        // Round-trips through the normal access-token validator (#2093 scanner
-        // pull path presents this exact token to the OCI handlers).
         let claims = auth
+            .scan_token_claims(&token)
+            .expect("scan token must decode");
+        // Refused by the general validators: only the OCI Bearer paths take
+        // it, through `validate_registry_access_token_live`
+        // (GHSA-6cjp-mm5w-47wx).
+        let refused = auth
             .validate_access_token(&token)
-            .expect("scan token must validate as an access token");
+            .expect_err("a scan token is not a general access token");
+        assert!(
+            refused.to_string().contains(SCAN_TOKEN_REFUSED_MESSAGE),
+            "{refused}"
+        );
 
         assert_eq!(claims.token_type, "access");
         assert_eq!(claims.scan_pull_repo.as_deref(), Some("docker-private-a"));
@@ -7649,9 +7740,38 @@ mod tests {
         let mut user = make_test_user();
         user.is_admin = true;
         let token = auth.generate_scan_token(&user, "repo-x", 300).unwrap();
-        let claims = auth.validate_access_token(&token).unwrap();
+        let claims = auth.scan_token_claims(&token).unwrap();
         assert!(claims.is_admin);
         assert_eq!(claims.scan_pull_repo.as_deref(), Some("repo-x"));
+    }
+
+    /// The capped mint never outlives `not_after`, and a later `not_after`
+    /// does not extend the scan TTL (GHSA-6cjp-mm5w-47wx).
+    #[tokio::test]
+    async fn test_generate_scan_token_capped_never_extends_lifetime() {
+        let auth = make_lazy_auth_service();
+        let user = make_test_user();
+        let now = Utc::now();
+        for (cap, want) in [
+            (Some(now + Duration::seconds(40)), 40),
+            (Some(now + Duration::seconds(3600)), 300),
+            (None, 300),
+        ] {
+            let (token, expires_in) = auth
+                .generate_scan_token_capped(&user, "repo-x", 300, cap)
+                .unwrap();
+            let claims = auth.scan_token_claims(&token).unwrap();
+            let left = claims.exp - now.timestamp();
+            assert!(
+                (want - 1..=want + 1).contains(&left),
+                "cap {cap:?}: exp in {left}s, want ~{want}s"
+            );
+            assert!(
+                (expires_in as i64 - want).abs() <= 1,
+                "cap {cap:?}: expires_in {expires_in}, want ~{want}"
+            );
+            assert_eq!(claims.scan_pull_repo.as_deref(), Some("repo-x"));
+        }
     }
 
     #[tokio::test]
@@ -13730,8 +13850,15 @@ mod tests {
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let path = std::path::Path::new(manifest_dir).join("src/services/auth_service.rs");
         let src = std::fs::read_to_string(&path).expect("read auth_service.rs");
-        // `validate_access_token_async` delegates to `validate_access_token_live`.
-        let validator = fn_body(&src, "pub(crate) async fn validate_access_token_live(");
+        // `validate_access_token_async` delegates to `validate_access_token_live`,
+        // which shares one body with the registry variant
+        // (GHSA-6cjp-mm5w-47wx); the checks below read that body.
+        assert!(
+            fn_body(&src, "pub(crate) async fn validate_access_token_live(")
+                .contains("self.validate_access_claims(token, false)"),
+            "validate_access_token_live MUST go through validate_access_claims"
+        );
+        let validator = fn_body(&src, "async fn validate_access_claims(");
 
         // The validator must call the live-authz helper.
         assert!(
