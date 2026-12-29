@@ -1494,35 +1494,34 @@ pub(crate) fn extracted_basic_credentials(
     }
 }
 
-/// Whether `path` is reachable by a principal flagged `must_change_password`.
+/// Whether a request to `path` by `caller` is one a principal flagged
+/// `must_change_password` may still make (GHSA-2h7w-h3r4-4x9h).
 ///
-/// A forced-rotation user is otherwise blocked from every route (see
-/// [`auth_middleware`]); this allowlist is the narrow set of endpoints that
-/// let them recover without admin intervention:
+/// A forced-rotation user is otherwise refused on every route behind
+/// [`auth_middleware`] and [`admin_middleware`]; these are the recovery
+/// routes, matched EXACTLY on the full request path (the middlewares read
+/// `OriginalUri`, so nest prefixes are not stripped; one trailing `/` is
+/// ignored):
 ///
-///   * the current-user self lookup (`.../me`, i.e. `GET /api/v1/auth/me`) —
-///     a read-only call the mandatory first-login change screen makes to
-///     render (who is logged in / which account is being rotated),
-///   * the self password-change route (`.../password`, e.g.
-///     `POST /api/v1/users/:id/password`) — clears the flag, and
-///   * logout (`.../auth/logout`) — lets the client end the session.
+///   * `/api/v1/auth/me`, the current-user lookup the change screen makes;
+///   * `/api/v1/users/me/password`, and `/api/v1/users/{id}/password` only
+///     when `{id}` is the caller's own id: the caller's own password change,
+///     which clears the flag;
+///   * `/api/v1/auth/logout`.
 ///
-/// Matching is by suffix of the FULL, un-stripped request path (see
-/// [`auth_middleware`], which reads `OriginalUri`). This middleware is layered
-/// *inside* the `/api/v1` + `/auth` nests, so `request.uri().path()` is the
-/// fully nest-stripped suffix — `GET /api/v1/auth/me` and
-/// `DELETE /api/v1/sbom/me` (id = "me") both arrive as exactly `/me`, which a
-/// stripped-path predicate cannot tell apart. The genuine self-lookup is
-/// therefore anchored to the full route `.../auth/me`, so impostors like
-/// `/api/v1/sbom/me`, `/api/v1/webhooks/me`, and `/api/v1/promotion-rules/me`
-/// stay gated. The admin reset / force-change routes
-/// (`.../password/reset`, `.../force-password-change`) deliberately do NOT
-/// match — they sit behind `admin_middleware`, not this one, and would not be
-/// self-recoverable. Only read-only / self-recovery endpoints are exempt;
-/// every state-changing API surface stays gated until the flag is cleared.
-fn path_exempt_from_password_change(path: &str) -> bool {
+/// Not a suffix test: `POST /api/v1/users/{other_id}/password` (an admin
+/// setting someone else's password), or any route whose last path segment
+/// the caller chooses, must not pass as a recovery route.
+fn path_exempt_from_password_change(path: &str, caller: Uuid) -> bool {
     let path = path.strip_suffix('/').unwrap_or(path);
-    path.ends_with("/auth/me") || path.ends_with("/password") || path.ends_with("/auth/logout")
+    match path {
+        "/api/v1/auth/me" | "/api/v1/auth/logout" | "/api/v1/users/me/password" => true,
+        _ => path
+            .strip_prefix("/api/v1/users/")
+            .and_then(|rest| rest.strip_suffix("/password"))
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .is_some_and(|id| id == caller),
+    }
 }
 
 /// 428 Precondition Required: the principal must rotate their password before
@@ -1536,24 +1535,25 @@ fn must_change_password_response() -> Response {
         .into_response()
 }
 
-/// Read the live `must_change_password` watermark for `user_id`.
-///
-/// The flag is not carried in JWT claims, so it is read from the DB on the
-/// request path (only for non-exempt routes — see [`auth_middleware`]). A
-/// missing row or query error is treated as "not flagged": the principal has
-/// already authenticated, and a transient DB hiccup must not convert a normal
-/// request into a forced-rotation lockout. Uses runtime `query_scalar` (not
-/// the compile-time macro) so it needs no offline SQLx cache.
-async fn principal_must_change_password(db: &sqlx::PgPool, user_id: Uuid) -> bool {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT must_change_password FROM users WHERE id = $1 AND is_active = true",
-    )
-    .bind(user_id)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(false)
+/// The forced-rotation gate shared by [`auth_middleware`] and
+/// [`admin_middleware`]: `Some(response)` refuses the request. A flagged
+/// principal gets 428 except on [`path_exempt_from_password_change`]'s
+/// recovery routes. A failed read of the flag is a retryable 503, for a
+/// session and an API token alike, never "not flagged" (GHSA-2h7w-h3r4-4x9h):
+/// an API token's validation can be answered from cache, so the flag read can
+/// be the only database read of the request.
+async fn password_change_gate(db: &sqlx::PgPool, user_id: Uuid, path: &str) -> Option<Response> {
+    if path_exempt_from_password_change(path, user_id) {
+        return None;
+    }
+    match must_change_password_now(db, user_id).await {
+        Ok(false) => None,
+        Ok(true) => Some(must_change_password_response()),
+        Err(e) => {
+            tracing::error!(error = %e, "must_change_password lookup failed; refusing");
+            Some(service_unavailable_response())
+        }
+    }
 }
 
 /// What the optional-auth forced-rotation gate does with a request.
@@ -1573,9 +1573,9 @@ enum OptionalRotationGate {
 ///   the format routes: the token is the way in for an account that must
 ///   change its password. (`auth_middleware` still answers such a token with
 ///   428 on the management routes it guards; that is unchanged.)
-/// - Exact paths, not [`path_exempt_from_password_change`]'s suffixes: an
-///   artifact path is the caller's to choose, so
-///   `PUT .../artifacts/<x>/password` must not pass as a recovery route.
+/// - Exact paths, as in [`path_exempt_from_password_change`]: an artifact path
+///   is the caller's to choose, so `PUT .../artifacts/<x>/password` must not
+///   pass as a recovery route.
 ///   Open: `/api/v1/auth/logout` and `/api/v1/system/quota` (the web UI's
 ///   quota banner). `/api/v1/system/config`, which the UI reads before it can
 ///   render the password-change screen, is served, but to a flagged caller
@@ -1630,11 +1630,12 @@ fn is_session_jwt(ext: &AuthExtension) -> bool {
     ext.iat_ms.is_some() && !ext.is_api_token && ext.scopes.is_none()
 }
 
-/// The live `must_change_password` flag of `user_id`, failing closed: unlike
-/// [`principal_must_change_password`], a query error is an error, so the
-/// format routes answer a retryable 503 instead of admitting a session the
-/// flag may refuse. A missing or inactive row is `false`; the token checks
-/// already refuse it.
+/// The live `must_change_password` flag of `user_id`, failing closed: a query
+/// error is an error, so the caller answers a retryable 503 instead of
+/// admitting a principal the flag may refuse. A missing or inactive row is
+/// `false`; the credential checks already refuse it. Uses runtime
+/// `query_scalar` (not the compile-time macro) so it needs no offline SQLx
+/// cache.
 pub(crate) async fn must_change_password_now(
     db: &sqlx::PgPool,
     user_id: Uuid,
@@ -1713,8 +1714,13 @@ pub(crate) async fn recheck_credential(
     let outcome =
         try_resolve_auth_outcome(auth_service, resolve_credential(headers).1, false).await;
     if let AuthOutcome::Resolved(ext) = &outcome {
-        if principal_must_change_password(auth_service.db(), ext.user_id).await {
-            return AuthOutcome::InvalidCredential;
+        match must_change_password_now(auth_service.db(), ext.user_id).await {
+            Ok(false) => {}
+            Ok(true) => return AuthOutcome::InvalidCredential,
+            Err(e) => {
+                tracing::error!(error = %e, "must_change_password lookup failed; refusing");
+                return AuthOutcome::Overloaded;
+            }
         }
     }
     outcome
@@ -1885,10 +1891,10 @@ pub async fn auth_middleware(
                 .get::<OriginalUri>()
                 .map(|o| o.0.path().to_string())
                 .unwrap_or_else(|| request.uri().path().to_string());
-            if !path_exempt_from_password_change(&gate_path)
-                && principal_must_change_password(auth_service.db(), ext.user_id).await
+            if let Some(refusal) =
+                password_change_gate(auth_service.db(), ext.user_id, &gate_path).await
             {
-                return must_change_password_response();
+                return refusal;
             }
             // Insert BOTH shapes so handlers behind this middleware can
             // extract either `Extension<AuthExtension>` or
@@ -3560,10 +3566,10 @@ pub async fn admin_middleware(
     // ever changed, say -- could use every admin route while `auth_middleware`
     // refused it everywhere else. Same path exemptions, same 428, same
     // `OriginalUri` reasoning as in `auth_middleware`.
-    if !path_exempt_from_password_change(&gate_path)
-        && principal_must_change_password(auth_service.db(), auth_ext.user_id).await
+    if let Some(refusal) =
+        password_change_gate(auth_service.db(), auth_ext.user_id, &gate_path).await
     {
-        return must_change_password_response();
+        return refusal;
     }
 
     record_request_user(Some(&auth_ext));
@@ -14158,48 +14164,55 @@ mod tests {
 
     #[test]
     fn test_path_exempt_from_password_change_allowlist() {
-        // Recovery / change-screen routes: the current-user self lookup, the
-        // self password-change route, and logout (with or without a trailing
-        // slash). The helper now keys off the FULL request path (the middleware
-        // reads `OriginalUri`, not the nest-stripped suffix), so the self
-        // lookup is anchored to the exact `/auth/me` route.
-        assert!(path_exempt_from_password_change("/api/v1/auth/me"));
-        assert!(path_exempt_from_password_change("/api/v1/auth/me/"));
-        assert!(path_exempt_from_password_change(
-            "/api/v1/users/4040201f-c67a-4719-a292-79ec66a7bd2d/password"
-        ));
-        assert!(path_exempt_from_password_change("/users/abc/password/"));
-        assert!(path_exempt_from_password_change("/api/v1/auth/logout"));
-        assert!(path_exempt_from_password_change("/auth/logout/"));
+        let me = Uuid::parse_str("4040201f-c67a-4719-a292-79ec66a7bd2d").unwrap();
+        let other = Uuid::new_v4();
+        let exempt = |p: &str| path_exempt_from_password_change(p, me);
 
-        // The core of this finding: a bare `/me` (the stripped form, and any
-        // `/<resource>/me` whose terminal :id is the literal "me") is NOT the
-        // self lookup and must stay gated. Anchoring to `/auth/me` rejects the
-        // `DELETE /api/v1/sbom/me`, `/api/v1/webhooks/me`, and
-        // `/api/v1/promotion-rules/me` impostors that an `ends_with("/me")`
-        // suffix would have exempted.
-        assert!(!path_exempt_from_password_change("/me"));
-        assert!(!path_exempt_from_password_change("/api/v1/sbom/me"));
-        assert!(!path_exempt_from_password_change("/api/v1/webhooks/me"));
-        assert!(!path_exempt_from_password_change(
-            "/api/v1/promotion-rules/me"
-        ));
+        // Recovery routes, matched exactly on the FULL request path (the
+        // middleware reads `OriginalUri`), with or without a trailing slash:
+        // the self lookup, the caller's own password change, logout.
+        assert!(exempt("/api/v1/auth/me"));
+        assert!(exempt("/api/v1/auth/me/"));
+        assert!(exempt("/api/v1/auth/logout"));
+        assert!(exempt("/api/v1/users/me/password"));
+        assert!(exempt(&format!("/api/v1/users/{me}/password")));
+        assert!(exempt(&format!("/api/v1/users/{me}/password/")));
+        assert!(exempt(&format!(
+            "/api/v1/users/{}/password",
+            me.to_string().to_uppercase()
+        )));
 
-        // Everything else is gated, including the admin reset / force-change
-        // routes (which live behind admin_middleware, not this one), the
-        // token-management routes, and any route that merely contains
-        // "password" elsewhere.
-        assert!(!path_exempt_from_password_change(
-            "/api/v1/users/abc/password/reset"
+        // GHSA-2h7w-h3r4-4x9h: another user's password route is not recovery,
+        // nor is a non-id segment, nor any other route that merely ends in
+        // `/password`, `/auth/me` or `/auth/logout`.
+        assert!(!exempt(&format!("/api/v1/users/{other}/password")));
+        assert!(!exempt("/api/v1/users/abc/password"));
+        assert!(!exempt("/api/v1/admin/downloads/by-ip/password"));
+        assert!(!exempt(
+            "/api/v1/repositories/k/artifacts/com/x/1.0/password"
         ));
-        assert!(!path_exempt_from_password_change(
-            "/api/v1/users/abc/force-password-change"
-        ));
-        assert!(!path_exempt_from_password_change("/api/v1/repositories"));
-        assert!(!path_exempt_from_password_change("/api/v1/auth/tokens"));
-        // Stripped forms the middleware actually sees for token management.
-        assert!(!path_exempt_from_password_change("/tokens"));
-        assert!(!path_exempt_from_password_change("/tokens/abc"));
+        assert!(!exempt("/api/v1/x/auth/me"));
+        assert!(!exempt("/api/v1/x/auth/logout"));
+        assert!(!exempt("/users/abc/password/"));
+        assert!(!exempt("/auth/logout/"));
+        assert!(!exempt(&format!("/api/v1/users/{me}/x/password")));
+
+        // A bare `/me` and `/<resource>/me` (terminal :id "me") stay gated.
+        assert!(!exempt("/me"));
+        assert!(!exempt("/api/v1/sbom/me"));
+        assert!(!exempt("/api/v1/webhooks/me"));
+        assert!(!exempt("/api/v1/promotion-rules/me"));
+        assert!(!exempt("/api/v1/users/me"));
+
+        // Admin reset / force-change, token management and the rest.
+        assert!(!exempt(&format!("/api/v1/users/{me}/password/reset")));
+        assert!(!exempt(&format!(
+            "/api/v1/users/{me}/force-password-change"
+        )));
+        assert!(!exempt("/api/v1/repositories"));
+        assert!(!exempt("/api/v1/auth/tokens"));
+        assert!(!exempt("/tokens"));
+        assert!(!exempt("/tokens/abc"));
     }
 
     /// Build a flagged/unflagged non-admin `User` row and mint a real JWT for it
@@ -14426,6 +14439,295 @@ mod tests {
             StatusCode::OK,
             "unflagged principal must not be gated"
         );
+    }
+
+    /// GHSA-2h7w-h3r4-4x9h: the forced-rotation gate of `auth_middleware` and
+    /// `admin_middleware` exempts only the caller's own recovery routes, by
+    /// exact path, and refuses (503) when the flag cannot be read.
+    mod must_change_gate_exact {
+        use super::*;
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::user::User;
+        use axum::{body::Body, extract::ConnectInfo, routing::any, Router};
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        const OLD_PW: &str = "Gate-Old-Pa55-Word!";
+        const NEW_PW: &str = "Gate-New-Pa55-Word!";
+
+        /// An admin flagged `must_change_password`, watermark backdated so a
+        /// token minted now is valid.
+        async fn flagged_admin(pool: &sqlx::PgPool) -> User {
+            let id = Uuid::new_v4();
+            let name = format!("mcg-admin-{}", &id.to_string()[..8]);
+            let hash = AuthService::hash_password(OLD_PW).await.unwrap();
+            sqlx::query(
+                "INSERT INTO users (id, username, email, password_hash, auth_provider, \
+                 is_admin, is_active, must_change_password, password_changed_at, \
+                 privileges_changed_at) \
+                 VALUES ($1, $2, $3, $4, 'local', true, true, true, \
+                 NOW() - INTERVAL '60 seconds', NOW() - INTERVAL '60 seconds')",
+            )
+            .bind(id)
+            .bind(&name)
+            .bind(format!("{name}@test.local"))
+            .bind(hash)
+            .execute(pool)
+            .await
+            .expect("insert flagged admin");
+            sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        }
+
+        fn req(
+            method: &str,
+            uri: &str,
+            bearer: &str,
+            body: Option<serde_json::Value>,
+        ) -> axum::http::Request<Body> {
+            let mut b = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", format!("Bearer {bearer}"))
+                .extension(ConnectInfo(
+                    "198.51.100.79:1".parse::<SocketAddr>().unwrap(),
+                ));
+            let body = match body {
+                Some(v) => {
+                    b = b.header("Content-Type", "application/json");
+                    Body::from(v.to_string())
+                }
+                None => Body::empty(),
+            };
+            b.body(body).unwrap()
+        }
+
+        async fn status(app: &Router, r: axum::http::Request<Body>) -> u16 {
+            app.clone().oneshot(r).await.unwrap().status().as_u16()
+        }
+
+        async fn password_is(pool: &sqlx::PgPool, id: Uuid, pw: &str) -> bool {
+            let hash: Option<String> =
+                sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            match hash {
+                Some(h) => AuthService::verify_password(pw, &h).await.unwrap_or(false),
+                None => false,
+            }
+        }
+
+        /// Real router. A flagged admin's session cannot set another user's
+        /// password, nor reach any other route that merely ends in
+        /// `/password`; its own password change still works and clears the
+        /// flag.
+        #[tokio::test]
+        async fn a_flagged_admin_cannot_set_another_users_password() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let admin = flagged_admin(&pool).await;
+            let (other, _) = tdh::create_user(&pool).await;
+            let old_hash = AuthService::hash_password(OLD_PW).await.unwrap();
+            sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+                .bind(other)
+                .bind(&old_hash)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let dir = std::env::temp_dir().join(format!("mcg-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+            let svc = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+            let app = crate::api::routes::create_router(state);
+            let session = svc.generate_tokens(&admin).unwrap().access_token;
+            let set_pw = |id: Uuid| {
+                req(
+                    "POST",
+                    &format!("/api/v1/users/{id}/password"),
+                    &session,
+                    Some(serde_json::json!({"new_password": NEW_PW})),
+                )
+            };
+
+            let list_users = status(&app, req("GET", "/api/v1/users", &session, None)).await;
+            let by_ip = status(
+                &app,
+                req(
+                    "GET",
+                    "/api/v1/admin/downloads/by-ip/password",
+                    &session,
+                    None,
+                ),
+            )
+            .await;
+            let set_other = status(&app, set_pw(other)).await;
+            let other_unchanged = password_is(&pool, other, OLD_PW).await;
+            let set_own = status(&app, set_pw(admin.id)).await;
+            let still_flagged: bool =
+                sqlx::query_scalar("SELECT must_change_password FROM users WHERE id = $1")
+                    .bind(admin.id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            // The own change revoked the session; a fresh one is not gated.
+            let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+                .bind(admin.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let fresh = svc.generate_tokens(&user).unwrap().access_token;
+            let after = status(&app, req("GET", "/api/v1/users", &fresh, None)).await;
+
+            eprintln!(
+                "flagged admin: GET /users {list_users}; GET .../by-ip/password {by_ip}; \
+                 POST /users/{{other}}/password {set_other} (other's password unchanged: \
+                 {other_unchanged}); POST /users/{{self}}/password {set_own} (still flagged: \
+                 {still_flagged}); after the change GET /users {after}"
+            );
+            for id in [admin.id, other] {
+                let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(list_users, 428, "control: a normal route");
+            assert_eq!(by_ip, 428, "a route that merely ends in /password");
+            assert_eq!(set_other, 428, "another user's password route");
+            assert!(other_unchanged, "the other user's password must not change");
+            assert_eq!(set_own, 200, "the caller's own password change");
+            assert!(!still_flagged, "the own change clears the flag");
+            assert_eq!(after, 200, "control: not gated once the flag is cleared");
+        }
+
+        fn both_middlewares(svc: Arc<AuthService>) -> Router {
+            Router::new()
+                .nest(
+                    "/api/v1/repositories",
+                    Router::new().route("/", any(|| async { "ok" })).layer(
+                        axum::middleware::from_fn_with_state(svc.clone(), auth_middleware),
+                    ),
+                )
+                .nest(
+                    "/api/v1/admin",
+                    Router::new()
+                        .route("/users", any(|| async { "ok" }))
+                        .layer(axum::middleware::from_fn_with_state(svc, admin_middleware)),
+                )
+        }
+
+        /// (auth_middleware route, admin_middleware route).
+        async fn both(app: &Router, bearer: &str) -> (u16, u16) {
+            (
+                status(app, req("GET", "/api/v1/repositories", bearer, None)).await,
+                status(app, req("GET", "/api/v1/admin/users", bearer, None)).await,
+            )
+        }
+
+        /// A failed read of the flag refuses the request: for a session (the
+        /// flag column unreadable) already in the JWT validation, which reads
+        /// the same row, and with 503 for an API token whose validation is
+        /// cached (the database then unreachable). The recheck of an open
+        /// event stream calls that second case transient.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_failed_flag_read_is_refused() {
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return;
+            };
+            let admin = flagged_admin(&iso.pool).await;
+            let cfg = Arc::new(crate::config::Config::test_config());
+
+            let svc = Arc::new(AuthService::new(iso.pool.clone(), cfg.clone()));
+            let app = both_middlewares(svc.clone());
+            let session = svc.generate_tokens(&admin).unwrap().access_token;
+            let s_healthy = both(&app, &session).await;
+            sqlx::query("ALTER TABLE users RENAME COLUMN must_change_password TO hidden_for_test")
+                .execute(&iso.pool)
+                .await
+                .unwrap();
+            let s_unreadable = both(&app, &session).await;
+            sqlx::query("ALTER TABLE users RENAME COLUMN hidden_for_test TO must_change_password")
+                .execute(&iso.pool)
+                .await
+                .unwrap();
+            let s_restored = both(&app, &session).await;
+
+            let own = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .acquire_timeout(std::time::Duration::from_millis(500))
+                .connect_with((*iso.pool.connect_options()).clone())
+                .await
+                .unwrap();
+            let tsvc = Arc::new(AuthService::new(own.clone(), cfg.clone()));
+            let (token, _) = tsvc
+                .generate_api_token(admin.id, "mcg", vec!["*".to_string()], None)
+                .await
+                .unwrap();
+            let tapp = both_middlewares(tsvc.clone());
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            let t_healthy = both(&tapp, &token).await;
+            let r_healthy = recheck_credential(&tsvc, &headers).await;
+            sqlx::query("UPDATE users SET must_change_password = false WHERE id = $1")
+                .bind(admin.id)
+                .execute(&iso.pool)
+                .await
+                .unwrap();
+            let t_unflagged = both(&tapp, &token).await;
+            let r_unflagged = recheck_credential(&tsvc, &headers).await;
+            sqlx::query("UPDATE users SET must_change_password = true WHERE id = $1")
+                .bind(admin.id)
+                .execute(&iso.pool)
+                .await
+                .unwrap();
+            own.close().await;
+            let t_unreachable = both(&tapp, &token).await;
+            let r_unreachable = recheck_credential(&tsvc, &headers).await;
+
+            eprintln!(
+                "flag read, (auth_middleware, admin_middleware): session healthy {s_healthy:?}, \
+                 column unreadable {s_unreadable:?}, restored {s_restored:?}; API token healthy \
+                 {t_healthy:?}, unflagged {t_unflagged:?}, database unreachable {t_unreachable:?}"
+            );
+            assert_eq!(s_healthy, (428, 428), "control");
+            assert_eq!(s_restored, (428, 428), "control");
+            assert_eq!(t_healthy, (428, 428), "control");
+            assert_eq!(t_unflagged, (200, 200), "control: unflagged token passes");
+            for code in [s_unreadable.0, s_unreadable.1] {
+                assert!(
+                    matches!(code, 401 | 503),
+                    "session, flag unreadable: {s_unreadable:?}"
+                );
+            }
+            assert_eq!(
+                t_unreachable,
+                (503, 503),
+                "cached API token, database unreachable"
+            );
+            assert!(
+                matches!(r_healthy, AuthOutcome::InvalidCredential),
+                "recheck, flagged: {r_healthy:?}"
+            );
+            assert!(
+                matches!(r_unflagged, AuthOutcome::Resolved(_)),
+                "recheck, not flagged: {r_unflagged:?}"
+            );
+            assert!(
+                matches!(r_unreachable, AuthOutcome::Overloaded),
+                "recheck, flag unreadable: {r_unreachable:?}"
+            );
+        }
     }
 
     /// #5603: a non-admin refused on a nested admin route is audited with
@@ -18089,7 +18391,7 @@ mod tests {
 
         /// The optional-auth gate's decisions, and its failure mode: a failed
         /// read of the flag is a retryable 503, never an open gate (it used to
-        /// read the flag fail-open, through `principal_must_change_password`).
+        /// read the flag fail-open).
         #[tokio::test]
         async fn optional_rotation_gate_decides_and_fails_closed() {
             use super::super::{optional_rotation_gate, OptionalRotationGate};
