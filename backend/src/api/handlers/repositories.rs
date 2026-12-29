@@ -12904,12 +12904,13 @@ async fn repo_has_wasm_format(
 /// field streams into a staging object through a bounded channel, since the
 /// backend's `put_stream` needs a `'static` stream and a field borrows its
 /// form -- else to a local scratch file. Digests are computed in the same
-/// pass either way.
+/// pass either way. A part sent as base64 is decoded first (#7562), so what is
+/// staged and digested is the client's file.
 #[allow(clippy::result_large_err)]
 async fn stage_multipart_field(
     state: &SharedState,
     backend: Option<&crate::storage::StorageLocation>,
-    mut field: axum::extract::multipart::Field<'_>,
+    field: axum::extract::multipart::Field<'_>,
 ) -> std::result::Result<
     (
         GenericStagedBody,
@@ -12918,14 +12919,15 @@ async fn stage_multipart_field(
     Response,
 > {
     use futures::{SinkExt, StreamExt};
+    let bytes = super::transfer_encoding::file_part_bytes(field);
     let Some(location) = backend else {
-        let (staged, digests) =
-            proxy_helpers::stage_upload_field_content_addressed(state, field).await?;
+        let (staged, digests) = proxy_helpers::stage_stream_content_addressed(state, bytes).await?;
         return Ok((GenericStagedBody::Local(staged), digests));
     };
     let (mut tx, rx) = futures::channel::mpsc::channel(2);
     let forward = async move {
-        while let Some(chunk) = field.next().await {
+        tokio::pin!(bytes);
+        while let Some(chunk) = bytes.next().await {
             let failed = chunk.is_err();
             if tx.send(chunk).await.is_err() || failed {
                 break;
