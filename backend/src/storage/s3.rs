@@ -99,7 +99,13 @@ const S3_MULTIPART_CHUNK_SIZE: usize = 5 * 1024 * 1024;
 /// S3's maximum multipart part size (5 GiB). No single `UploadPart` may exceed
 /// this regardless of how large the object is.
 const S3_MULTIPART_MAX_PART_SIZE: u64 = 5 * 1024 * 1024 * 1024;
+/// Default parts one upload sends at once (`S3_MULTIPART_MAX_IN_FLIGHT_PARTS`,
+/// #6795).
 const S3_MULTIPART_MAX_IN_FLIGHT_PARTS: usize = 4;
+/// Upper clamp of `S3_MULTIPART_MAX_IN_FLIGHT_PARTS`. An upload holds up to
+/// part size x (parts in flight + 1) in memory, so 16 keeps 64 MiB parts
+/// near 1 GiB per upload, above the AWS CLI's 10 concurrent requests
+const S3_MULTIPART_MAX_IN_FLIGHT_CAP: usize = 16;
 /// AWS's ceiling for a single copy operation (5 GiB): "You create a copy of
 /// your object up to 5 GB in size in a single atomic action using this API.
 /// However, to copy an object greater than 5 GB, you must use the multipart
@@ -154,9 +160,9 @@ fn s3_parts_per_tier(max_parts: usize) -> u32 {
 
 /// Largest object an unknown-length stream can store within `max_parts` parts:
 /// the [`adaptive_part_size`] schedule summed over the whole budget.
-fn s3_streaming_capacity(max_parts: usize) -> u64 {
+fn s3_streaming_capacity(max_parts: usize, min_part: u64) -> u64 {
     (0..max_parts as u32)
-        .map(|part_index| adaptive_part_size(None, part_index, max_parts))
+        .map(|part_index| adaptive_part_size(None, part_index, max_parts, min_part))
         .sum()
 }
 
@@ -173,7 +179,9 @@ fn approx_binary_size(bytes: u64) -> String {
 
 /// Compute the S3 multipart part size (in bytes) to use for the part at
 /// `part_index` (0-based), given the total object size when it is known and the
-/// part budget `max_parts` ([`S3Config::max_parts`], 10,000 by default).
+/// part budget `max_parts` ([`S3Config::max_parts`], 10,000 by default) and
+/// the smallest part `min_part` ([`S3Config::multipart_part_size`], 5 MiB by
+/// default, #6795).
 ///
 /// This is the single source of truth for adaptive part sizing and is pure so it
 /// can be unit-tested exhaustively without a live S3.
@@ -195,13 +203,18 @@ fn approx_binary_size(bytes: u64) -> String {
 /// small/typical objects are unaffected. Summed across the whole budget this
 /// schedule covers ~4.88 TiB at 10,000 parts and ~500 GiB at 1,000
 /// ([`s3_streaming_capacity`]).
-fn adaptive_part_size(object_size: Option<u64>, part_index: u32, max_parts: usize) -> u64 {
-    const MIN_PART: u64 = S3_MULTIPART_CHUNK_SIZE as u64;
+fn adaptive_part_size(
+    object_size: Option<u64>,
+    part_index: u32,
+    max_parts: usize,
+    min_part: u64,
+) -> u64 {
+    let min_part = min_part.clamp(S3_MULTIPART_CHUNK_SIZE as u64, S3_MULTIPART_MAX_PART_SIZE);
     match object_size {
         Some(size) => {
-            // ceil(size / TARGET_PARTS), then clamp into [MIN_PART, MAX_PART].
+            // ceil(size / TARGET_PARTS), then clamp into [min_part, MAX_PART].
             let target = size.div_ceil(s3_target_parts(max_parts));
-            target.clamp(MIN_PART, S3_MULTIPART_MAX_PART_SIZE)
+            target.clamp(min_part, S3_MULTIPART_MAX_PART_SIZE)
         }
         None => {
             let tier = part_index / s3_parts_per_tier(max_parts);
@@ -213,10 +226,20 @@ fn adaptive_part_size(object_size: Option<u64>, part_index: u32, max_parts: usiz
             if tier >= MAX_TIER {
                 S3_MULTIPART_MAX_PART_SIZE
             } else {
-                (MIN_PART << tier).min(S3_MULTIPART_MAX_PART_SIZE)
+                (min_part << tier).min(S3_MULTIPART_MAX_PART_SIZE)
             }
         }
     }
+}
+
+/// Initial capacity of the buffer `put_stream` collects a part in.
+///
+/// Starts at no more than [`S3_MULTIPART_CHUNK_SIZE`] (5 MiB) even when a
+/// larger part size is configured, so an upload smaller than one part does
+/// not reserve the whole configured part size (up to 5 GiB). The buffer grows
+/// on demand once a stream actually fills it.
+fn initial_part_buffer_capacity(min_part_size: u64) -> usize {
+    min_part_size.min(S3_MULTIPART_CHUNK_SIZE as u64) as usize
 }
 
 type S3PartUploadResult = object_store::Result<(usize, PartId)>;
@@ -228,6 +251,10 @@ struct S3PartUploadContext<'a> {
     key: &'a str,
     /// Part budget of the upload (see [`S3Config::max_parts`]).
     max_parts: usize,
+    /// Smallest part of the upload (see [`S3Config::multipart_part_size`]).
+    min_part: u64,
+    /// Parts sent at once (see [`S3Config::multipart_max_in_flight`]).
+    max_in_flight: usize,
 }
 
 async fn collect_finished_s3_part(
@@ -259,8 +286,9 @@ async fn wait_for_s3_part_capacity(
     tasks: &mut JoinSet<S3PartUploadResult>,
     parts: &mut Vec<(usize, PartId)>,
     key: &str,
+    max_in_flight: usize,
 ) -> Result<()> {
-    while tasks.len() >= S3_MULTIPART_MAX_IN_FLIGHT_PARTS {
+    while tasks.len() >= max_in_flight.max(1) {
         collect_finished_s3_part(tasks, parts, key).await?;
     }
     Ok(())
@@ -280,6 +308,7 @@ fn ensure_s3_part_within_limit(
     part_len: usize,
     key: &str,
     max_parts: usize,
+    min_part: u64,
 ) -> Result<()> {
     if next_part_index >= max_parts {
         return Err(AppError::Storage(format!(
@@ -287,7 +316,7 @@ fn ensure_s3_part_within_limit(
              objects larger than ~{} cannot be stored",
             key,
             max_parts,
-            approx_binary_size(s3_streaming_capacity(max_parts)),
+            approx_binary_size(s3_streaming_capacity(max_parts, min_part)),
         )));
     }
     if part_len as u64 > S3_MULTIPART_MAX_PART_SIZE {
@@ -308,12 +337,18 @@ async fn enqueue_s3_part_upload(
     next_part_index: &mut usize,
     part: Bytes,
 ) -> Result<()> {
-    wait_for_s3_part_capacity(tasks, parts, context.key).await?;
+    wait_for_s3_part_capacity(tasks, parts, context.key, context.max_in_flight).await?;
     // Reject before spawning any part that would exceed a real S3 limit (the
     // part budget or the 5 GiB per-part cap). The predicate is unit-tested
     // (`test_s3_part_within_limit_*`); keep the call here so a refactor of the
     // streaming loop can't silently drop the guard.
-    ensure_s3_part_within_limit(*next_part_index, part.len(), context.key, context.max_parts)?;
+    ensure_s3_part_within_limit(
+        *next_part_index,
+        part.len(),
+        context.key,
+        context.max_parts,
+        context.min_part,
+    )?;
 
     let store = context.store.clone();
     let part_path = context.path.clone();
@@ -994,6 +1029,14 @@ pub struct S3Config {
     /// an upload below AWS's 10,000 parts.
     /// Clamped at use into [1, 10,000]. Default: [`S3_MULTIPART_MAX_PARTS`].
     pub max_parts: usize,
+    /// Smallest part of a streamed upload (`S3_MULTIPART_PART_SIZE`, #6795):
+    /// the first parts use it and the part size doubles from it as the upload
+    /// grows. Clamped at use into [5 MiB, 5 GiB]. Default: 5 MiB
+    pub multipart_part_size: u64,
+    /// Parts one upload sends at once (`S3_MULTIPART_MAX_IN_FLIGHT_PARTS`,
+    /// #6795). An upload holds up to part size x (this + 1) in memory.
+    /// Clamped at use into [1, 16]. Default: 4
+    pub multipart_max_in_flight: usize,
     /// Connect timeout and retry budget for every request to the store
     /// (`STORAGE_CONNECT_TIMEOUT_SECS` / `STORAGE_OPERATION_TIMEOUT_SECS`,
     /// #5649). Without them each operation against a gone endpoint retried
@@ -1123,6 +1166,14 @@ impl S3Config {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(S3_MULTIPART_MAX_PARTS);
+        let multipart_part_size: u64 = std::env::var("S3_MULTIPART_PART_SIZE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(S3_MULTIPART_CHUNK_SIZE as u64);
+        let multipart_max_in_flight: usize = std::env::var("S3_MULTIPART_MAX_IN_FLIGHT_PARTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(S3_MULTIPART_MAX_IN_FLIGHT_PARTS);
 
         Ok(Self {
             bucket,
@@ -1147,6 +1198,8 @@ impl S3Config {
             control_timeout_secs,
             max_single_copy_bytes,
             max_parts,
+            multipart_part_size,
+            multipart_max_in_flight,
             timeouts: crate::storage::StorageTimeouts::from_env(),
             virtual_hosted_style,
         })
@@ -1221,6 +1274,8 @@ impl S3Config {
             control_timeout_secs: S3_CONTROL_TIMEOUT.as_secs(),
             max_single_copy_bytes: S3_MAX_SINGLE_COPY_SIZE,
             max_parts: S3_MULTIPART_MAX_PARTS,
+            multipart_part_size: S3_MULTIPART_CHUNK_SIZE as u64,
+            multipart_max_in_flight: S3_MULTIPART_MAX_IN_FLIGHT_PARTS,
             timeouts: crate::storage::StorageTimeouts::default(),
             virtual_hosted_style,
         }
@@ -1329,6 +1384,14 @@ impl S3Config {
     /// at use into [1, 10,000].
     pub fn with_max_parts(mut self, max_parts: usize) -> Self {
         self.max_parts = max_parts;
+        self
+    }
+
+    /// Override the smallest part and the parts in flight of a streamed
+    /// upload (see [`Self::multipart_part_size`]). Clamped at use.
+    pub fn with_multipart(mut self, part_size: u64, max_in_flight: usize) -> Self {
+        self.multipart_part_size = part_size;
+        self.multipart_max_in_flight = max_in_flight;
         self
     }
 }
@@ -1834,6 +1897,11 @@ pub struct S3Backend {
     /// [`Self::effective_max_parts`]): sizes the parts of streamed uploads and
     /// bounds the part count of streamed uploads and multipart copies.
     max_parts: usize,
+    /// Smallest part of a streamed upload, clamped into [5 MiB, 5 GiB]
+    /// (#6795).
+    min_part_size: u64,
+    /// Parts one upload sends at once, clamped into [1, 16] (#6795).
+    max_in_flight_parts: usize,
     /// False when the store was built unsigned (`S3_ALLOW_ANONYMOUS` with no
     /// credentials — `build_store` calls `with_skip_signature(true)`).
     ///
@@ -1958,6 +2026,19 @@ impl S3Backend {
     /// part and at most [`S3_MULTIPART_MAX_PARTS`] (AWS's 10,000-part cap).
     fn effective_max_parts(config: &S3Config) -> usize {
         config.max_parts.clamp(1, S3_MULTIPART_MAX_PARTS)
+    }
+
+    /// The smallest streamed part S3 accepts (5 MiB) up to its 5 GiB part cap.
+    fn effective_min_part_size(config: &S3Config) -> u64 {
+        config
+            .multipart_part_size
+            .clamp(S3_MULTIPART_CHUNK_SIZE as u64, S3_MULTIPART_MAX_PART_SIZE)
+    }
+
+    fn effective_max_in_flight_parts(config: &S3Config) -> usize {
+        config
+            .multipart_max_in_flight
+            .clamp(1, S3_MULTIPART_MAX_IN_FLIGHT_CAP)
     }
 
     /// HTTP client for hand-rolled S3 API calls that `object_store` does not
@@ -2367,6 +2448,13 @@ impl S3Backend {
             }
         }
 
+        tracing::info!(
+            part_size_mib = Self::effective_min_part_size(&config) >> 20,
+            max_in_flight = Self::effective_max_in_flight_parts(&config),
+            max_parts = Self::effective_max_parts(&config),
+            "S3 multipart uploads configured"
+        );
+
         if config.redirect_downloads {
             tracing::info!(
                 bucket = %config.bucket,
@@ -2422,6 +2510,8 @@ impl S3Backend {
             raw_http,
             max_single_copy_bytes: Self::effective_single_copy_ceiling(&config),
             max_parts: Self::effective_max_parts(&config),
+            min_part_size: Self::effective_min_part_size(&config),
+            max_in_flight_parts: Self::effective_max_in_flight_parts(&config),
             sign_requests: s3_requests_are_signed(None, None),
             prefix: config.prefix,
             redirect_downloads: config.redirect_downloads,
@@ -2993,7 +3083,8 @@ impl super::StorageBackend for S3Backend {
         let mut upload_tasks: JoinSet<S3PartUploadResult> = JoinSet::new();
         let mut uploaded_parts: Vec<(usize, PartId)> = Vec::new();
         let mut next_part_index = 0_usize;
-        let mut pending_part = BytesMut::with_capacity(S3_MULTIPART_CHUNK_SIZE);
+        let mut pending_part =
+            BytesMut::with_capacity(initial_part_buffer_capacity(self.min_part_size));
         let mut hasher = Sha256::new();
         let mut total: u64 = 0;
 
@@ -3024,9 +3115,12 @@ impl super::StorageBackend for S3Backend {
                         // ~5 TiB. The first tenth of the budget stays at 5 MiB,
                         // leaving small/typical objects on the historical
                         // fixed-size happy path.
-                        let current_part_size =
-                            adaptive_part_size(None, next_part_index as u32, self.max_parts)
-                                as usize;
+                        let current_part_size = adaptive_part_size(
+                            None,
+                            next_part_index as u32,
+                            self.max_parts,
+                            self.min_part_size,
+                        ) as usize;
                         if pending_part.is_empty() && data.len() >= current_part_size {
                             let part = data.split_to(current_part_size);
                             if let Err(e) = enqueue_s3_part_upload(
@@ -3040,6 +3134,8 @@ impl super::StorageBackend for S3Backend {
                                         .expect("multipart upload id initialized above"),
                                     key,
                                     max_parts: self.max_parts,
+                                    min_part: self.min_part_size,
+                                    max_in_flight: self.max_in_flight_parts,
                                 },
                                 &mut next_part_index,
                                 part,
@@ -3070,6 +3166,8 @@ impl super::StorageBackend for S3Backend {
                                         .expect("multipart upload id initialized above"),
                                     key,
                                     max_parts: self.max_parts,
+                                    min_part: self.min_part_size,
+                                    max_in_flight: self.max_in_flight_parts,
                                 },
                                 &mut next_part_index,
                                 part,
@@ -3104,6 +3202,8 @@ impl super::StorageBackend for S3Backend {
                         upload_id: &upload_id,
                         key,
                         max_parts: self.max_parts,
+                        min_part: self.min_part_size,
+                        max_in_flight: self.max_in_flight_parts,
                     },
                     &mut next_part_index,
                     pending_part.freeze(),
@@ -4214,6 +4314,27 @@ mod tests {
         }
     }
 
+    // --- free function tests: initial_part_buffer_capacity ---
+
+    #[test]
+    fn test_initial_part_buffer_capacity_is_capped_at_default_chunk() {
+        // A large configured part size must not be reserved up front.
+        assert_eq!(
+            initial_part_buffer_capacity(S3_MULTIPART_MAX_PART_SIZE),
+            S3_MULTIPART_CHUNK_SIZE
+        );
+        assert_eq!(
+            initial_part_buffer_capacity(64 * 1024 * 1024),
+            S3_MULTIPART_CHUNK_SIZE
+        );
+        // At or below the default it is used as is.
+        assert_eq!(
+            initial_part_buffer_capacity(S3_MULTIPART_CHUNK_SIZE as u64),
+            S3_MULTIPART_CHUNK_SIZE
+        );
+        assert_eq!(initial_part_buffer_capacity(1024), 1024);
+    }
+
     // --- free function tests: ensure_s3_part_within_limit ---
 
     #[test]
@@ -4223,7 +4344,8 @@ mod tests {
             0,
             S3_MULTIPART_CHUNK_SIZE,
             "k",
-            S3_MULTIPART_MAX_PARTS
+            S3_MULTIPART_MAX_PARTS,
+            S3_MULTIPART_CHUNK_SIZE as u64
         )
         .is_ok());
         assert!(ensure_s3_part_within_limit(
@@ -4231,6 +4353,7 @@ mod tests {
             S3_MULTIPART_CHUNK_SIZE,
             "k",
             S3_MULTIPART_MAX_PARTS,
+            S3_MULTIPART_CHUNK_SIZE as u64
         )
         .is_ok());
         // A part exactly at the 5 GiB per-part maximum is accepted.
@@ -4238,7 +4361,8 @@ mod tests {
             0,
             S3_MULTIPART_MAX_PART_SIZE as usize,
             "k",
-            S3_MULTIPART_MAX_PARTS
+            S3_MULTIPART_MAX_PARTS,
+            S3_MULTIPART_CHUNK_SIZE as u64
         )
         .is_ok());
     }
@@ -4251,6 +4375,7 @@ mod tests {
             S3_MULTIPART_CHUNK_SIZE,
             "blobs/abc",
             S3_MULTIPART_MAX_PARTS,
+            S3_MULTIPART_CHUNK_SIZE as u64,
         )
         .expect_err("part index at the cap must be rejected");
         let msg = err.to_string();
@@ -4273,8 +4398,14 @@ mod tests {
     fn test_s3_part_within_limit_rejects_oversized_part() {
         // A part above the 5 GiB per-part maximum is rejected with a clear error.
         let too_big = S3_MULTIPART_MAX_PART_SIZE as usize + 1;
-        let err = ensure_s3_part_within_limit(0, too_big, "blobs/huge", S3_MULTIPART_MAX_PARTS)
-            .expect_err("a part over 5 GiB must be rejected");
+        let err = ensure_s3_part_within_limit(
+            0,
+            too_big,
+            "blobs/huge",
+            S3_MULTIPART_MAX_PARTS,
+            S3_MULTIPART_CHUNK_SIZE as u64,
+        )
+        .expect_err("a part over 5 GiB must be rejected");
         let msg = err.to_string();
         assert!(
             msg.contains("blobs/huge"),
@@ -4296,11 +4427,21 @@ mod tests {
     fn test_adaptive_part_size_small_known_object_uses_min_part() {
         // A tiny object never goes below the 5 MiB minimum part size.
         assert_eq!(
-            adaptive_part_size(Some(1), 0, S3_MULTIPART_MAX_PARTS),
+            adaptive_part_size(
+                Some(1),
+                0,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64
+            ),
             S3_MULTIPART_CHUNK_SIZE as u64
         );
         assert_eq!(
-            adaptive_part_size(Some(10 * MIB), 0, S3_MULTIPART_MAX_PARTS),
+            adaptive_part_size(
+                Some(10 * MIB),
+                0,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64
+            ),
             S3_MULTIPART_CHUNK_SIZE as u64
         );
     }
@@ -4309,15 +4450,41 @@ mod tests {
     fn test_adaptive_part_size_known_object_part_index_is_irrelevant() {
         // For a known size the part size is fixed regardless of index.
         let size = Some(100 * GIB);
-        let p0 = adaptive_part_size(size, 0, S3_MULTIPART_MAX_PARTS);
-        assert_eq!(p0, adaptive_part_size(size, 5_000, S3_MULTIPART_MAX_PARTS));
-        assert_eq!(p0, adaptive_part_size(size, 8_999, S3_MULTIPART_MAX_PARTS));
+        let p0 = adaptive_part_size(
+            size,
+            0,
+            S3_MULTIPART_MAX_PARTS,
+            S3_MULTIPART_CHUNK_SIZE as u64,
+        );
+        assert_eq!(
+            p0,
+            adaptive_part_size(
+                size,
+                5_000,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64
+            )
+        );
+        assert_eq!(
+            p0,
+            adaptive_part_size(
+                size,
+                8_999,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64
+            )
+        );
     }
 
     #[test]
     fn test_adaptive_part_size_known_100gib_stays_under_cap_and_max() {
         let size = 100 * GIB;
-        let part = adaptive_part_size(Some(size), 0, S3_MULTIPART_MAX_PARTS);
+        let part = adaptive_part_size(
+            Some(size),
+            0,
+            S3_MULTIPART_MAX_PARTS,
+            S3_MULTIPART_CHUNK_SIZE as u64,
+        );
         assert!(
             part <= S3_MULTIPART_MAX_PART_SIZE,
             "part {part} must not exceed the 5 GiB per-part max"
@@ -4333,7 +4500,12 @@ mod tests {
     fn test_adaptive_part_size_known_50gib_boundary() {
         // The historical artificial ceiling: 50 GiB must now be well within limits.
         let size = 50 * GIB;
-        let part = adaptive_part_size(Some(size), 0, S3_MULTIPART_MAX_PARTS);
+        let part = adaptive_part_size(
+            Some(size),
+            0,
+            S3_MULTIPART_MAX_PARTS,
+            S3_MULTIPART_CHUNK_SIZE as u64,
+        );
         let parts = size.div_ceil(part);
         assert!(parts <= S3_MULTIPART_MAX_PARTS as u64);
         assert!(part <= S3_MULTIPART_MAX_PART_SIZE);
@@ -4347,7 +4519,12 @@ mod tests {
         // below the 5 GiB per-part max, so it is used directly and the part count
         // stays at the 9,000-part target (<= the 10,000 cap).
         let size = 5 * TIB;
-        let part = adaptive_part_size(Some(size), 0, S3_MULTIPART_MAX_PARTS);
+        let part = adaptive_part_size(
+            Some(size),
+            0,
+            S3_MULTIPART_MAX_PARTS,
+            S3_MULTIPART_CHUNK_SIZE as u64,
+        );
         assert!(
             part <= S3_MULTIPART_MAX_PART_SIZE,
             "part {part} must not exceed the 5 GiB per-part max"
@@ -4370,7 +4547,12 @@ mod tests {
         // size to the 5 GiB per-part maximum (the absolute ceiling is 5 GiB x
         // 10,000 = ~48.8 TiB, well above S3's real 5 TiB object limit).
         let size = 9_000 * (6 * GIB); // ceil(size/9000) = 6 GiB > MAX_PART
-        let part = adaptive_part_size(Some(size), 0, S3_MULTIPART_MAX_PARTS);
+        let part = adaptive_part_size(
+            Some(size),
+            0,
+            S3_MULTIPART_MAX_PARTS,
+            S3_MULTIPART_CHUNK_SIZE as u64,
+        );
         assert_eq!(part, S3_MULTIPART_MAX_PART_SIZE);
     }
 
@@ -4379,11 +4561,21 @@ mod tests {
         // The first 1,000 parts of a stream stay at 5 MiB so small/typical
         // objects behave exactly like the historical fixed-size path.
         assert_eq!(
-            adaptive_part_size(None, 0, S3_MULTIPART_MAX_PARTS),
+            adaptive_part_size(
+                None,
+                0,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64
+            ),
             S3_MULTIPART_CHUNK_SIZE as u64
         );
         assert_eq!(
-            adaptive_part_size(None, 999, S3_MULTIPART_MAX_PARTS),
+            adaptive_part_size(
+                None,
+                999,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64
+            ),
             S3_MULTIPART_CHUNK_SIZE as u64
         );
     }
@@ -4393,11 +4585,21 @@ mod tests {
         // Size doubles every s3_parts_per_tier parts: 5 MiB -> 10 MiB -> 20 MiB.
         let tier = s3_parts_per_tier(S3_MULTIPART_MAX_PARTS);
         assert_eq!(
-            adaptive_part_size(None, tier, S3_MULTIPART_MAX_PARTS),
+            adaptive_part_size(
+                None,
+                tier,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64
+            ),
             2 * S3_MULTIPART_CHUNK_SIZE as u64
         );
         assert_eq!(
-            adaptive_part_size(None, 2 * tier, S3_MULTIPART_MAX_PARTS),
+            adaptive_part_size(
+                None,
+                2 * tier,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64
+            ),
             4 * S3_MULTIPART_CHUNK_SIZE as u64
         );
     }
@@ -4407,16 +4609,31 @@ mod tests {
         // 5 MiB << 10 = 5 GiB == max part; tier 10 and beyond stay at the cap.
         let tier = s3_parts_per_tier(S3_MULTIPART_MAX_PARTS);
         assert_eq!(
-            adaptive_part_size(None, 10 * tier, S3_MULTIPART_MAX_PARTS),
+            adaptive_part_size(
+                None,
+                10 * tier,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64
+            ),
             S3_MULTIPART_MAX_PART_SIZE
         );
         assert_eq!(
-            adaptive_part_size(None, 50 * tier, S3_MULTIPART_MAX_PARTS),
+            adaptive_part_size(
+                None,
+                50 * tier,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64
+            ),
             S3_MULTIPART_MAX_PART_SIZE
         );
         // Far-future index that would overflow a naive shift must still be capped.
         assert_eq!(
-            adaptive_part_size(None, u32::MAX, S3_MULTIPART_MAX_PARTS),
+            adaptive_part_size(
+                None,
+                u32::MAX,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64
+            ),
             S3_MULTIPART_MAX_PART_SIZE
         );
     }
@@ -4428,7 +4645,12 @@ mod tests {
         // exceeding the per-part max or the part cap.
         let mut total: u64 = 0;
         for idx in 0..S3_MULTIPART_MAX_PARTS as u32 {
-            let part = adaptive_part_size(None, idx, S3_MULTIPART_MAX_PARTS);
+            let part = adaptive_part_size(
+                None,
+                idx,
+                S3_MULTIPART_MAX_PARTS,
+                S3_MULTIPART_CHUNK_SIZE as u64,
+            );
             assert!(
                 part <= S3_MULTIPART_MAX_PART_SIZE,
                 "part at idx {idx} exceeded the 5 GiB max"
@@ -4455,17 +4677,28 @@ mod tests {
     fn test_part_budget_1000_streams_80gib_within_1000_parts() {
         const BUDGET: usize = 1_000;
         let covered: u64 = (0..BUDGET as u32)
-            .map(|idx| adaptive_part_size(None, idx, BUDGET))
+            .map(|idx| adaptive_part_size(None, idx, BUDGET, S3_MULTIPART_CHUNK_SIZE as u64))
             .sum();
         assert!(
             covered >= 80 * GIB,
             "1,000 parts must cover at least 80 GiB, got {covered} bytes"
         );
-        assert!(
-            ensure_s3_part_within_limit(BUDGET - 1, S3_MULTIPART_CHUNK_SIZE, "k", BUDGET).is_ok()
-        );
-        let err = ensure_s3_part_within_limit(BUDGET, S3_MULTIPART_CHUNK_SIZE, "blobs/abc", BUDGET)
-            .expect_err("part index 1,000 (the 1,001st part) must be refused");
+        assert!(ensure_s3_part_within_limit(
+            BUDGET - 1,
+            S3_MULTIPART_CHUNK_SIZE,
+            "k",
+            BUDGET,
+            S3_MULTIPART_CHUNK_SIZE as u64
+        )
+        .is_ok());
+        let err = ensure_s3_part_within_limit(
+            BUDGET,
+            S3_MULTIPART_CHUNK_SIZE,
+            "blobs/abc",
+            BUDGET,
+            S3_MULTIPART_CHUNK_SIZE as u64,
+        )
+        .expect_err("part index 1,000 (the 1,001st part) must be refused");
         assert!(err.to_string().contains("1000-part"), "{err}");
     }
 
@@ -4473,7 +4706,7 @@ mod tests {
     fn test_part_budget_1000_known_size_targets_at_most_900_parts() {
         const BUDGET: usize = 1_000;
         let size = 80 * GIB;
-        let part = adaptive_part_size(Some(size), 0, BUDGET);
+        let part = adaptive_part_size(Some(size), 0, BUDGET, S3_MULTIPART_CHUNK_SIZE as u64);
         let parts = size.div_ceil(part);
         assert!(
             parts <= 900,
@@ -4484,9 +4717,15 @@ mod tests {
     #[test]
     fn test_part_budget_limit_error_states_the_streaming_ceiling() {
         let message = |max_parts: usize| {
-            ensure_s3_part_within_limit(max_parts, S3_MULTIPART_CHUNK_SIZE, "k", max_parts)
-                .expect_err("part index at the budget must be refused")
-                .to_string()
+            ensure_s3_part_within_limit(
+                max_parts,
+                S3_MULTIPART_CHUNK_SIZE,
+                "k",
+                max_parts,
+                S3_MULTIPART_CHUNK_SIZE as u64,
+            )
+            .expect_err("part index at the budget must be refused")
+            .to_string()
         };
         assert!(message(1_000).contains("~500 GiB"), "{}", message(1_000));
         assert!(message(1).contains("~5 MiB"), "{}", message(1));
@@ -4510,16 +4749,19 @@ mod tests {
             (10_000, 5 * GIB),
         ] {
             assert_eq!(
-                adaptive_part_size(None, part_index, BUDGET),
+                adaptive_part_size(None, part_index, BUDGET, S3_MULTIPART_CHUNK_SIZE as u64),
                 size,
                 "part index {part_index}"
             );
         }
         assert_eq!(
-            adaptive_part_size(Some(100 * GIB), 0, BUDGET),
+            adaptive_part_size(Some(100 * GIB), 0, BUDGET, S3_MULTIPART_CHUNK_SIZE as u64),
             (100 * GIB).div_ceil(9_000)
         );
-        assert_eq!(s3_streaming_capacity(BUDGET), 1_023 * 1_000 * 5 * MIB);
+        assert_eq!(
+            s3_streaming_capacity(BUDGET, S3_MULTIPART_CHUNK_SIZE as u64),
+            1_023 * 1_000 * 5 * MIB
+        );
     }
 
     #[test]
@@ -4528,11 +4770,128 @@ mod tests {
             assert_eq!(s3_parts_per_tier(budget), 1, "budget {budget}");
             assert!(s3_target_parts(budget) >= 1, "budget {budget}");
             assert_eq!(
-                adaptive_part_size(None, 0, budget),
+                adaptive_part_size(None, 0, budget, S3_MULTIPART_CHUNK_SIZE as u64),
                 S3_MULTIPART_CHUNK_SIZE as u64
             );
-            assert!(adaptive_part_size(Some(GIB), 0, budget) <= S3_MULTIPART_MAX_PART_SIZE);
+            assert!(
+                adaptive_part_size(Some(GIB), 0, budget, S3_MULTIPART_CHUNK_SIZE as u64)
+                    <= S3_MULTIPART_MAX_PART_SIZE
+            );
         }
+    }
+
+    /// #6795: a configured smallest part raises small known-size parts and
+    /// starts the unknown-size ladder, and is clamped into S3's 5 MiB..5 GiB
+    #[test]
+    fn test_configured_min_part_sizes_the_schedule_6795() {
+        const BUDGET: usize = S3_MULTIPART_MAX_PARTS;
+        let min = 64 * MIB;
+        assert_eq!(adaptive_part_size(Some(256 * MIB), 0, BUDGET, min), min);
+        assert_eq!(adaptive_part_size(None, 0, BUDGET, min), min);
+        assert_eq!(adaptive_part_size(None, 999, BUDGET, min), min);
+        assert_eq!(adaptive_part_size(None, 1_000, BUDGET, min), 2 * min);
+        assert_eq!(
+            adaptive_part_size(None, 9_999, BUDGET, min),
+            S3_MULTIPART_MAX_PART_SIZE
+        );
+        // A size the known-size target exceeds keeps the target.
+        assert_eq!(adaptive_part_size(Some(9_000 * GIB), 0, BUDGET, min), GIB);
+        assert_eq!(adaptive_part_size(None, 0, BUDGET, MIB), 5 * MIB);
+        assert_eq!(
+            adaptive_part_size(None, 0, BUDGET, 10 * GIB),
+            S3_MULTIPART_MAX_PART_SIZE
+        );
+        assert!(s3_streaming_capacity(BUDGET, min) > s3_streaming_capacity(BUDGET, 5 * MIB));
+    }
+
+    /// #6795: the upload waits for a free slot at the configured cap
+    #[tokio::test]
+    async fn test_wait_for_part_capacity_honours_the_cap_6795() {
+        let (release, released) = tokio::sync::watch::channel(false);
+        let mut tasks: JoinSet<S3PartUploadResult> = JoinSet::new();
+        for index in 0..2 {
+            let mut released = released.clone();
+            tasks.spawn(async move {
+                let _ = released.wait_for(|r| *r).await;
+                Ok((
+                    index,
+                    PartId {
+                        content_id: String::new(),
+                    },
+                ))
+            });
+        }
+        let mut parts = Vec::new();
+        wait_for_s3_part_capacity(&mut tasks, &mut parts, "k", 3)
+            .await
+            .expect("a free slot at cap 3");
+        assert!(parts.is_empty());
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(200),
+            wait_for_s3_part_capacity(&mut tasks, &mut parts, "k", 2),
+        )
+        .await;
+        assert!(blocked.is_err(), "cap 2 with two parts in flight must wait");
+        release.send(true).unwrap();
+        wait_for_s3_part_capacity(&mut tasks, &mut parts, "k", 2)
+            .await
+            .expect("a slot frees once a part finishes");
+        assert_eq!(parts.len(), 1);
+    }
+
+    #[test]
+    fn test_s3_multipart_env_falls_back_and_clamps_6795() {
+        let _env = CredEnvTestEnv::enter();
+        let names = [
+            "S3_BUCKET",
+            "S3_MULTIPART_PART_SIZE",
+            "S3_MULTIPART_MAX_IN_FLIGHT_PARTS",
+        ];
+        let saved: Vec<(&'static str, Option<String>)> = names
+            .into_iter()
+            .map(|name| (name, std::env::var(name).ok()))
+            .collect();
+        std::env::set_var("S3_BUCKET", "b");
+        let effective = |part: Option<&str>, in_flight: Option<&str>| {
+            for (name, raw) in [
+                ("S3_MULTIPART_PART_SIZE", part),
+                ("S3_MULTIPART_MAX_IN_FLIGHT_PARTS", in_flight),
+            ] {
+                match raw {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+            let config = S3Config::from_env().expect("from_env");
+            (
+                S3Backend::effective_min_part_size(&config),
+                S3Backend::effective_max_in_flight_parts(&config),
+            )
+        };
+
+        assert_eq!(
+            effective(None, None),
+            (5 * MIB, 4),
+            "unset keeps the defaults"
+        );
+        assert_eq!(effective(Some("67108864"), Some("8")), (64 * MIB, 8));
+        assert_eq!(
+            effective(Some("abc"), Some("-1")),
+            (5 * MIB, 4),
+            "invalid falls back"
+        );
+        assert_eq!(
+            effective(Some("1"), Some("0")),
+            (5 * MIB, 1),
+            "below the floor clamps up"
+        );
+        assert_eq!(
+            effective(Some("10737418240"), Some("100")),
+            (S3_MULTIPART_MAX_PART_SIZE, S3_MULTIPART_MAX_IN_FLIGHT_CAP),
+            "above the cap clamps down"
+        );
+
+        restore_cred_env(saved);
     }
 
     #[test]
@@ -6575,6 +6934,8 @@ mod tests {
             raw_http: reqwest::Client::new(),
             max_single_copy_bytes: S3_MAX_SINGLE_COPY_SIZE,
             max_parts: S3_MULTIPART_MAX_PARTS,
+            min_part_size: S3_MULTIPART_CHUNK_SIZE as u64,
+            max_in_flight_parts: S3_MULTIPART_MAX_IN_FLIGHT_PARTS,
             sign_requests: true,
             prefix: None,
             redirect_downloads: false,
@@ -6606,6 +6967,8 @@ mod tests {
             raw_http: S3Backend::build_raw_http_client(config).expect("raw client"),
             max_single_copy_bytes: S3_MAX_SINGLE_COPY_SIZE,
             max_parts: S3_MULTIPART_MAX_PARTS,
+            min_part_size: S3_MULTIPART_CHUNK_SIZE as u64,
+            max_in_flight_parts: S3_MULTIPART_MAX_IN_FLIGHT_PARTS,
             sign_requests: true,
             prefix: None,
             redirect_downloads: false,
@@ -7383,6 +7746,8 @@ mod tests {
                 raw_http: reqwest::Client::new(),
                 max_single_copy_bytes: S3_MAX_SINGLE_COPY_SIZE,
                 max_parts: S3_MULTIPART_MAX_PARTS,
+                min_part_size: S3_MULTIPART_CHUNK_SIZE as u64,
+                max_in_flight_parts: S3_MULTIPART_MAX_IN_FLIGHT_PARTS,
                 sign_requests: true,
                 prefix: None,
                 redirect_downloads: false,
@@ -7469,6 +7834,8 @@ mod tests {
             raw_http: reqwest::Client::new(),
             max_single_copy_bytes: S3_MAX_SINGLE_COPY_SIZE,
             max_parts: S3_MULTIPART_MAX_PARTS,
+            min_part_size: S3_MULTIPART_CHUNK_SIZE as u64,
+            max_in_flight_parts: S3_MULTIPART_MAX_IN_FLIGHT_PARTS,
             sign_requests: true,
             prefix: None,
             redirect_downloads: false,
@@ -7515,13 +7882,21 @@ mod tests {
 
     #[tokio::test]
     async fn test_put_stream_limits_in_flight_multipart_parts() {
+        assert_put_stream_in_flight_cap(S3_MULTIPART_MAX_IN_FLIGHT_PARTS).await;
+    }
+
+    /// #6795: `S3_MULTIPART_MAX_IN_FLIGHT_PARTS` reaches `put_stream`
+    #[tokio::test]
+    async fn test_put_stream_uses_the_configured_in_flight_cap_6795() {
+        assert_put_stream_in_flight_cap(2).await;
+    }
+
+    async fn assert_put_stream_in_flight_cap(cap: usize) {
         use crate::storage::StorageBackend as StorageBackendTrait;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         use wiremock::matchers::{method, query_param_is_missing};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let cap = S3_MULTIPART_MAX_IN_FLIGHT_PARTS;
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -7544,7 +7919,8 @@ mod tests {
             .mount_as_scoped(&server)
             .await;
 
-        let backend = mock_s3_backend(&server.uri(), false).await;
+        let mut backend = mock_s3_backend(&server.uri(), false).await;
+        backend.max_in_flight_parts = cap;
         let chunks_polled = Arc::new(AtomicUsize::new(0));
         // cap + 1 full-size chunks: the extra one must stay buffered, unable to
         // begin uploading until an in-flight part frees a capacity slot.
@@ -7604,6 +7980,27 @@ mod tests {
 
     #[tokio::test]
     async fn test_put_stream_buffers_small_chunks_into_valid_s3_parts() {
+        const ONE_MIB: usize = 1024 * 1024;
+        assert_eq!(
+            put_stream_part_lengths(S3_MULTIPART_CHUNK_SIZE as u64, 6).await,
+            vec![S3_MULTIPART_CHUNK_SIZE, ONE_MIB],
+            "small input chunks must be buffered so only the final S3 part is below 5 MiB"
+        );
+    }
+
+    /// #6795: `S3_MULTIPART_PART_SIZE` sizes the parts of a streamed upload
+    #[tokio::test]
+    async fn test_put_stream_uses_the_configured_part_size_6795() {
+        const ONE_MIB: usize = 1024 * 1024;
+        assert_eq!(
+            put_stream_part_lengths(8 * ONE_MIB as u64, 17).await,
+            vec![8 * ONE_MIB, 8 * ONE_MIB, ONE_MIB],
+        );
+    }
+
+    /// Streams `chunks` 1 MiB chunks through `put_stream` with the given
+    /// smallest part and returns the uploaded part lengths in part order.
+    async fn put_stream_part_lengths(min_part_size: u64, chunks: usize) -> Vec<usize> {
         use crate::storage::StorageBackend as StorageBackendTrait;
         use wiremock::matchers::{method, query_param, query_param_is_missing};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -7631,15 +8028,17 @@ mod tests {
             .mount(&server)
             .await;
 
-        let backend = mock_s3_backend(&server.uri(), false).await;
-        let stream = futures::stream::iter((0..6).map(|_| Ok(Bytes::from(vec![b'x'; ONE_MIB]))));
+        let mut backend = mock_s3_backend(&server.uri(), false).await;
+        backend.min_part_size = min_part_size;
+        let stream =
+            futures::stream::iter((0..chunks).map(|_| Ok(Bytes::from(vec![b'x'; ONE_MIB]))));
 
         let result =
             StorageBackendTrait::put_stream(&backend, "small-chunks-object", Box::pin(stream))
                 .await
                 .expect("multipart upload should complete");
 
-        assert_eq!(result.bytes_written, 6 * ONE_MIB as u64);
+        assert_eq!(result.bytes_written, (chunks * ONE_MIB) as u64);
 
         let mut part_lengths: Vec<(usize, usize)> = part_guard
             .received_requests()
@@ -7658,13 +8057,7 @@ mod tests {
             })
             .collect();
         part_lengths.sort_by_key(|(part_number, _)| *part_number);
-        let part_lengths: Vec<usize> = part_lengths.into_iter().map(|(_, len)| len).collect();
-
-        assert_eq!(
-            part_lengths,
-            vec![S3_MULTIPART_CHUNK_SIZE, ONE_MIB],
-            "small input chunks must be buffered so only the final S3 part is below 5 MiB"
-        );
+        part_lengths.into_iter().map(|(_, len)| len).collect()
     }
 
     #[tokio::test]
