@@ -2128,6 +2128,13 @@ fn filter_meta_response(
     if !policy.is_active() {
         return MetaFilterOutcome::Filtered(Bytes::copy_from_slice(bytes));
     }
+    // A keys document lists signing keys, not package names; its `"keys"` array
+    // is not an out-of-scope package listing. Filtering it under an active
+    // scope policy dropped the array and made a scope-restricted Remote look
+    // keyless to `npm audit signatures` (#6603).
+    if meta_path.trim_matches('/') == NPM_KEYS_ENDPOINT {
+        return MetaFilterOutcome::Filtered(Bytes::copy_from_slice(bytes));
+    }
     let mut value: serde_json::Value = match serde_json::from_slice(bytes) {
         Ok(v) => v,
         Err(_) => return MetaFilterOutcome::Unrecognized,
@@ -9586,6 +9593,17 @@ mod tests {
         let ping = filter_meta_response(b"{}", "ping", &p).expect_filtered();
         let vp: serde_json::Value = serde_json::from_slice(&ping).unwrap();
         assert!(vp.as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn keys_document_survives_an_active_scope_policy() {
+        // #6603: a keys document has no package names, so an active scope
+        // policy must not drop its `keys` array as if it were an unscoped
+        // package listing.
+        let p = policy_with_patterns(&["@corp"], Some(false), &["lodash*"]);
+        let body = br#"{"keys":[{"keyid":"SHA256:upstream","key":"cHVi"}]}"#;
+        let out = filter_meta_response(body, "npm/v1/keys", &p).expect_filtered();
+        assert_eq!(&out[..], &body[..]);
     }
 
     #[test]
@@ -29640,6 +29658,62 @@ mod npm_signing_6603_tests {
             .await;
         let (member_id, _member_key, member_dir) =
             tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream.uri(), 1).await;
+        let signing = signing();
+        let _ = fx.state.npm_signing.set(signing.clone());
+        let app = fx.router_with_auth(super::router());
+        let (status, body) =
+            tdh::send(app, tdh::get(format!("/{}/-/npm/v1/keys", fx.repo_key))).await;
+        remove_member(&fx, member_id, member_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let keys: serde_json::Value = serde_json::from_slice(&body).expect("keys JSON");
+        let key_ids: Vec<&str> = keys["keys"]
+            .as_array()
+            .expect("keys array")
+            .iter()
+            .filter_map(|k| k["keyid"].as_str())
+            .collect();
+        assert!(key_ids.contains(&"SHA256:upstream"), "{key_ids:?}");
+        assert!(
+            key_ids.contains(&signing.key_entry()["keyid"].as_str().unwrap()),
+            "{key_ids:?}"
+        );
+    }
+
+    /// A scope-restricted Remote still publishes its signing keys: the keys
+    /// document names no packages, so the scope filter must pass it through.
+    #[tokio::test]
+    async fn virtual_with_a_scope_restricted_remote_publishes_its_key_6603_db() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/-/npm/v1/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "keys": [{
+                    "keyid": "SHA256:upstream",
+                    "keytype": "ecdsa-sha2-nistp256",
+                    "scheme": "ecdsa-sha2-nistp256",
+                    "key": "cmVtb3Rl",
+                }]
+            })))
+            .mount(&upstream)
+            .await;
+        let (member_id, _member_key, member_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream.uri(), 1).await;
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'npm_allowed_scopes', '[\"@corp\"]')",
+        )
+        .bind(member_id)
+        .execute(&fx.pool)
+        .await
+        .expect("restrict member to @corp");
         let signing = signing();
         let _ = fx.state.npm_signing.set(signing.clone());
         let app = fx.router_with_auth(super::router());
