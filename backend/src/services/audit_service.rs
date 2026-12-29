@@ -51,6 +51,10 @@ pub enum AuditAction {
     RestoreStarted,
     RestoreCompleted,
     RestoreFailed,
+    /// A restore left out access-granting rows of archived users that exist
+    /// here only as another account with the same username
+    /// (GHSA-mchp-g5mw-mfrx).
+    RestoreIdentityRowsSkipped,
 
     // Peer instances
     PeerRegistered,
@@ -384,6 +388,7 @@ impl AuditAction {
             AuditAction::RestoreStarted => "RESTORE_STARTED",
             AuditAction::RestoreCompleted => "RESTORE_COMPLETED",
             AuditAction::RestoreFailed => "RESTORE_FAILED",
+            AuditAction::RestoreIdentityRowsSkipped => "RESTORE_IDENTITY_ROWS_SKIPPED",
             AuditAction::PeerRegistered => "PEER_REGISTERED",
             AuditAction::PeerUnregistered => "PEER_UNREGISTERED",
             AuditAction::PeerSyncStarted => "PEER_SYNC_STARTED",
@@ -2424,6 +2429,10 @@ mod tests {
         assert_eq!(AuditAction::RestoreStarted.as_str(), "RESTORE_STARTED");
         assert_eq!(AuditAction::RestoreCompleted.as_str(), "RESTORE_COMPLETED");
         assert_eq!(AuditAction::RestoreFailed.as_str(), "RESTORE_FAILED");
+        assert_eq!(
+            AuditAction::RestoreIdentityRowsSkipped.as_str(),
+            "RESTORE_IDENTITY_ROWS_SKIPPED"
+        );
     }
 
     #[test]

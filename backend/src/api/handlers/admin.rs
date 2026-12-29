@@ -614,6 +614,15 @@ pub struct RestoreRequest {
     /// anyway. It never waives a checksum that is present and does not match.
     #[serde(default)]
     pub allow_unverified_archive: bool,
+    /// Give an archived user's roles, group memberships and permissions to
+    /// the account that now holds the same username here, and their API
+    /// tokens when the email matches too; and an archived group's members
+    /// and permissions to the group that now holds its name
+    /// (GHSA-mchp-g5mw-mfrx). Off by default: those rows are left out and
+    /// listed in `identity_rows_skipped`, because the account or group
+    /// holding a name today need not be the one it was archived for.
+    #[serde(default)]
+    pub rebind_identities_by_name: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -634,6 +643,21 @@ pub struct RestoreResponse {
     /// restore them (#5654): e.g. `webhook_deliveries`, `package_metadata`.
     /// See `docs/operations/backup-and-restore.md`.
     pub excluded: Vec<String>,
+    /// Access-granting rows (API tokens, roles, group memberships,
+    /// permissions) left out because their user or group exists here only as
+    /// another row with the same name (GHSA-mchp-g5mw-mfrx). Not an error;
+    /// `rebind_identities_by_name` carries them.
+    pub identity_rows_skipped: Vec<RestoreSkippedRows>,
+}
+
+/// The rows of one table a restore left out, and the usernames and group
+/// names they were archived under.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RestoreSkippedRows {
+    pub table: String,
+    pub rows: usize,
+    pub usernames: Vec<String>,
+    pub groups: Vec<String>,
 }
 
 /// Restore from backup
@@ -685,6 +709,7 @@ pub async fn restore_backup(
         target_repository_id: payload.target_repository_id,
         allow_unverified_archive: payload.allow_unverified_archive,
         actor: Some(auth.user_id),
+        rebind_identities_by_name: payload.rebind_identities_by_name,
     };
 
     let result = service.restore(id, options).await?;
@@ -696,6 +721,16 @@ pub async fn restore_backup(
         integrity_anchor: result.integrity_anchor.to_string(),
         status: result.status.to_string(),
         excluded: result.excluded,
+        identity_rows_skipped: result
+            .identity_rows_skipped
+            .into_iter()
+            .map(|s| RestoreSkippedRows {
+                table: s.table,
+                rows: s.rows,
+                usernames: s.usernames,
+                groups: s.groups,
+            })
+            .collect(),
     }))
 }
 
@@ -3103,6 +3138,7 @@ pub async fn delete_proxy_scan_verdicts(
         BackupListResponse,
         RestoreRequest,
         RestoreResponse,
+        RestoreSkippedRows,
         SystemSettings,
         UpdateSystemSettingsRequest,
         TotpPolicyResponse,
@@ -5406,8 +5442,17 @@ mod tests {
             integrity_anchor: "recorded".to_string(),
             status: "completed".to_string(),
             excluded: vec!["oci_images".to_string()],
+            identity_rows_skipped: vec![RestoreSkippedRows {
+                table: "api_tokens".to_string(),
+                rows: 1,
+                usernames: vec!["alice".to_string()],
+                groups: vec![],
+            }],
         };
         let json = serde_json::to_value(&resp).unwrap();
+        // GHSA-mchp-g5mw-mfrx: what was held back, and whose.
+        assert_eq!(json["identity_rows_skipped"][0]["table"], "api_tokens");
+        assert_eq!(json["identity_rows_skipped"][0]["usernames"][0], "alice");
         // #5654: the restore states whether anything is missing and what the
         // archive never carried.
         assert_eq!(json["status"], "completed");
@@ -5490,6 +5535,11 @@ mod tests {
         assert_eq!(req.restore_database, Some(true));
         assert!(req.restore_artifacts.is_none());
         assert!(req.target_repository_id.is_none());
+        // GHSA-mchp-g5mw-mfrx: rebinding by username is opt-in.
+        assert!(!req.rebind_identities_by_name);
+        let req: RestoreRequest =
+            serde_json::from_str(r#"{"rebind_identities_by_name": true}"#).unwrap();
+        assert!(req.rebind_identities_by_name);
     }
 
     // -----------------------------------------------------------------------

@@ -13,6 +13,7 @@ fn options() -> RestoreOptions {
         target_repository_id: None,
         allow_unverified_archive: false,
         actor: None,
+        rebind_identities_by_name: false,
     }
 }
 
@@ -520,6 +521,7 @@ async fn strict_restore_adds_no_subtransaction_per_row_4216() {
         &content,
         true,
         &IdentityRemap::default(),
+        &mut HeldBack::new(false),
     )
     .await
     .unwrap();
