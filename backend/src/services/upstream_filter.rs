@@ -453,13 +453,25 @@ pub async fn ensure_upstream_allowed(
         crate::services::upstream_mode::ensure_upstream_contact_allowed(db, repo_id, repo_key),
     )
     .await?;
+    ensure_path_admitted(db, repo_id, repo_key, upstream_url, fetch_path).await
+}
+
+/// The filter half of [`ensure_upstream_allowed`], for a read that contacts no
+/// upstream: a cache-only Remote serving an expired entry it holds (#6451).
+pub async fn ensure_path_admitted(
+    db: &PgPool,
+    repo_id: Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    fetch_path: &str,
+) -> Result<()> {
     let filter = compiled_filter(db, repo_id).await?;
     let decision = check_filter(filter.as_deref(), repo_key, upstream_url, fetch_path);
     if decision.is_err() {
         tracing::debug!(
             repository_id = %repo_id,
             repo_key = %repo_key,
-            "upstream fetch refused by upstream filter"
+            "path refused by upstream filter"
         );
     }
     decision
