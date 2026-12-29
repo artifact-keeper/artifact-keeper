@@ -2,6 +2,7 @@ use super::*;
 use crate::api::handlers::{repositories, test_db_helpers as tdh};
 use axum::http::Request;
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use std::io::Read;
 
 const RPM: &str = "pkg-1.2.3-1.noarch.rpm";
