@@ -73,7 +73,6 @@
 //! with an upstream already shadows it, so a caller who cannot read a member
 //! is served fewer pinned files, never other bytes.
 //!
-//! [`curation_allowed_members`]: proxy_helpers::curation_allowed_members
 //! [`fetch_virtual_expansion`]: crate::services::virtual_members::fetch_virtual_expansion
 //! [`npm_virtual_eligible_members`]: crate::services::virtual_ownership::npm_virtual_eligible_members
 //! [`virtual_non_remote_owns_name_exact_version`]: crate::api::handlers::proxy_helpers::virtual_non_remote_owns_name_exact_version
@@ -86,6 +85,7 @@ use uuid::Uuid;
 use crate::formats::mcp::{McpError, PackagePin};
 use crate::formats::pypi::PypiHandler;
 use crate::models::repository::{Repository, RepositoryType};
+use crate::services::curation_gate::curation_allowed_members;
 use crate::services::mcp_packages::{lookup_name, lookup_version, name_predicate};
 use crate::services::virtual_members::{
     fetch_virtual_expansion, non_remote_leaf_ids, ExpandedMember,
@@ -399,7 +399,7 @@ async fn curated_members(
         ),
         _ => return Ok(members),
     };
-    match proxy_helpers::curation_allowed_members(db, members, &name, version.as_deref()).await {
+    match curation_allowed_members(db, members, &name, version.as_deref()).await {
         Ok(members) => Ok(members),
         Err(block) if block.unavailable => Err(McpError::Internal(
             "a member's curation policy could not be read".into(),

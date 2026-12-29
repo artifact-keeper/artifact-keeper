@@ -17,13 +17,13 @@ pub(crate) use crate::services::npm_dist_tags::drop_dist_tags_for_deleted_versio
 pub(crate) use crate::services::virtual_ownership::{
     fetch_npm_scope_policies, fetch_npm_virtual_isolate, npm_member_eligible, npm_name_shape,
     npm_version_from_tarball_filename, npm_virtual_eligible_members, npm_virtual_remotes_allowed,
-    NpmNameShape, NpmScopePolicy, NpmVirtualOwnership, NPM_ALLOWED_NAME_PATTERNS_KEY,
-    NPM_ALLOWED_SCOPES_KEY, NPM_ALLOW_UNSCOPED_KEY, NPM_VIRTUAL_ISOLATE_HOSTED_NAMES_KEY,
+    remote_member_outranked_by_owner, resolve_npm_virtual_ownership_among, NpmNameShape,
+    NpmScopePolicy, NpmVirtualOwnership, NPM_ALLOWED_NAME_PATTERNS_KEY, NPM_ALLOWED_SCOPES_KEY,
+    NPM_ALLOW_UNSCOPED_KEY, NPM_VIRTUAL_ISOLATE_HOSTED_NAMES_KEY,
 };
 #[cfg(test)]
 pub(crate) use crate::services::virtual_ownership::{
-    parse_npm_policy_list, parse_npm_virtual_isolate, remote_member_outranked_by_owner,
-    resolve_npm_virtual_ownership_among,
+    parse_npm_policy_list, parse_npm_virtual_isolate,
 };
 
 use crate::api::handlers::upload_body::UploadBody;
