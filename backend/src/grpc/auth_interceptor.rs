@@ -139,6 +139,13 @@ impl AuthInterceptor {
         // here too (#1173 / PR #1190 review). tonic interceptors are sync;
         // we run the async DB check via `block_in_place` which is safe on
         // the multi-threaded runtime tonic always uses.
+        //
+        // A failed lookup is answered `Unavailable`, as the session-family
+        // check below is, never read as "not invalidated": the live-user
+        // lookup after it can succeed on its own, so treating the error as
+        // "valid" would let a token revoked by a password change, a password
+        // reset or a 2FA change through (GHSA-jhj6-4g9j-35h4). REST does the
+        // same (`validate_access_token_async` answers 503 or 401).
         let invalidated = if let Some(db) = &self.db {
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(
@@ -149,7 +156,14 @@ impl AuthInterceptor {
                     ),
                 )
             })
-            .unwrap_or(false)
+            .map_err(|e| {
+                tracing::warn!(
+                    user_id = %token_data.claims.sub,
+                    error = %e,
+                    "gRPC credential-change lookup failed; refusing the call"
+                );
+                Status::unavailable("Credential check unavailable, retry shortly")
+            })?
         } else {
             // No DB pool wired (test mode) — fall back to in-memory only.
             crate::services::auth_service::is_token_invalidated(
@@ -1025,5 +1039,215 @@ mod tests {
             cleared.is_ok(),
             "control: accepted once the flag is cleared"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // GHSA-jhj6-4g9j-35h4: a failed credential-change (watermark) lookup
+    // refuses the call instead of reading as "not invalidated". Each test runs
+    // on its own database (`try_isolated_pool`) and compares the gRPC
+    // interceptor with the REST `auth_middleware` on the same token.
+    // -----------------------------------------------------------------------
+    mod watermark_lookup_error {
+        use super::*;
+        use axum::http::StatusCode;
+        use axum::{routing::any, Router};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        fn secret() -> String {
+            crate::config::Config::test_config().jwt_secret
+        }
+
+        fn token(sub: Uuid) -> String {
+            let claims = test_claims(
+                sub,
+                true,
+                "access",
+                Some(chrono::Utc::now().timestamp_millis()),
+            );
+            encode(
+                &Header::default(),
+                &claims,
+                &EncodingKey::from_secret(secret().as_bytes()),
+            )
+            .unwrap()
+        }
+
+        /// `ACCEPTED`, or the status code and message.
+        fn grpc(pool: &PgPool, token: &str) -> String {
+            match AuthInterceptor::new(&secret(), Some(pool.clone()))
+                .intercept(request_with_token(token))
+            {
+                Ok(_) => "ACCEPTED".to_string(),
+                Err(s) => format!("{:?} {}", s.code(), s.message()),
+            }
+        }
+
+        fn code(outcome: &str) -> &str {
+            outcome.split(' ').next().unwrap_or("")
+        }
+
+        async fn rest(pool: &PgPool, token: &str) -> String {
+            let svc = Arc::new(crate::services::auth_service::AuthService::new(
+                pool.clone(),
+                Arc::new(crate::config::Config::test_config()),
+            ));
+            let app = Router::new()
+                .route("/api/v1/repositories", any(|| async { "ok" }))
+                .layer(axum::middleware::from_fn_with_state(
+                    svc,
+                    crate::api::middleware::auth::auth_middleware,
+                ));
+            let req = axum::http::Request::builder()
+                .uri("/api/v1/repositories")
+                .header("Authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let status = app.oneshot(req).await.unwrap().status();
+            if status == StatusCode::OK {
+                "ACCEPTED".to_string()
+            } else {
+                status.to_string()
+            }
+        }
+
+        async fn sql(pool: &PgPool, q: &str) {
+            sqlx::query(sqlx::AssertSqlSafe(q.to_string()))
+                .execute(pool)
+                .await
+                .unwrap_or_else(|e| panic!("{q}: {e}"));
+        }
+
+        /// The next check reads the database, not this process's cache.
+        fn uncached(id: Uuid) {
+            crate::services::auth_service::forget_cached_credential_watermark(id);
+        }
+
+        /// An admin whose token was issued before a password change made on
+        /// another replica (only the database knows about it). Returns the
+        /// user id and the token, with the fresh and revoked controls checked.
+        async fn revoked_admin(pool: &PgPool) -> (Uuid, String) {
+            let id = insert_user(pool, true).await;
+            let tok = token(id);
+            uncached(id);
+            assert_eq!(grpc(pool, &tok), "ACCEPTED", "control: fresh token, gRPC");
+            uncached(id);
+            assert_eq!(
+                rest(pool, &tok).await,
+                "ACCEPTED",
+                "control: fresh token, REST"
+            );
+            // Later than the token, past the 2 s clock-skew allowance.
+            sql(
+                pool,
+                &format!(
+                    "UPDATE users SET password_changed_at = NOW() + INTERVAL '3 seconds' \
+                     WHERE id = '{id}'"
+                ),
+            )
+            .await;
+            uncached(id);
+            assert_eq!(
+                code(&grpc(pool, &tok)),
+                "Unauthenticated",
+                "control: revoked, gRPC"
+            );
+            uncached(id);
+            assert_eq!(
+                rest(pool, &tok).await,
+                "401 Unauthorized",
+                "control: revoked, REST"
+            );
+            (id, tok)
+        }
+
+        /// The watermark read fails (one of its columns is missing) while
+        /// the live-user lookup that follows still works.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_failed_watermark_read_refuses_a_revoked_token() {
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return;
+            };
+            let pool = iso.pool.clone();
+            let (id, tok) = revoked_admin(&pool).await;
+
+            sql(
+                &pool,
+                "ALTER TABLE users RENAME COLUMN privileges_changed_at TO hidden_for_test",
+            )
+            .await;
+            uncached(id);
+            let lookup = crate::services::auth_service::is_token_invalidated_replica_safe(
+                &pool,
+                id,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await;
+            uncached(id);
+            let broken = grpc(&pool, &tok);
+            uncached(id);
+            let broken_rest = rest(&pool, &tok).await;
+            sql(
+                &pool,
+                "ALTER TABLE users RENAME COLUMN hidden_for_test TO privileges_changed_at",
+            )
+            .await;
+            uncached(id);
+            let restored = grpc(&pool, &tok);
+            eprintln!(
+                "watermark read failing: gRPC {broken:?}, REST {broken_rest:?}; \
+                 restored: gRPC {restored:?}"
+            );
+
+            assert!(lookup.is_err(), "the watermark read must fail here");
+            assert_eq!(code(&broken), "Unavailable", "gRPC: {broken}");
+            assert_ne!(broken_rest, "ACCEPTED");
+            assert_eq!(code(&restored), "Unauthenticated", "control: {restored}");
+        }
+
+        /// The watermark read times out on a saturated pool and the next
+        /// read gets the connection back. One connection, 300 ms acquire
+        /// timeout; a holder keeps it for 450 ms.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_saturated_pool_refuses_a_revoked_token() {
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return;
+            };
+            let (id, tok) = revoked_admin(&iso.pool).await;
+            let small = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(std::time::Duration::from_millis(300))
+                .connect_with((*iso.pool.connect_options()).clone())
+                .await
+                .unwrap();
+            let hold = |p: PgPool| async move {
+                let c = p.acquire().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                drop(c);
+            };
+
+            uncached(id);
+            let h = tokio::spawn(hold(small.clone()));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let busy = grpc(&small, &tok);
+            h.await.unwrap();
+
+            uncached(id);
+            let h = tokio::spawn(hold(small.clone()));
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let busy_rest = rest(&small, &tok).await;
+            h.await.unwrap();
+
+            uncached(id);
+            let idle = grpc(&small, &tok);
+            eprintln!(
+                "pool saturated during the watermark read: gRPC {busy:?}, REST {busy_rest:?}; \
+                 idle: gRPC {idle:?}"
+            );
+
+            assert_eq!(code(&busy), "Unavailable", "gRPC: {busy}");
+            assert_eq!(busy_rest, "503 Service Unavailable");
+            assert_eq!(code(&idle), "Unauthenticated", "control: {idle}");
+        }
     }
 }
