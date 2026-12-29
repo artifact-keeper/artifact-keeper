@@ -844,7 +844,7 @@ async fn approve_package(
         )
         .await?;
     // #5253: an MCP row's approval is audited and ingests the name.
-    crate::services::mcp_catalog::after_generic_status(
+    crate::api::mcp::catalog::after_generic_status(
         &state,
         &[pkg.id],
         &pkg.status,
@@ -872,7 +872,7 @@ async fn block_package(
     let pkg = svc
         .set_package_status(id, "blocked", "Manually blocked", Some(auth.user_id), None)
         .await?;
-    crate::services::mcp_catalog::after_generic_status(
+    crate::api::mcp::catalog::after_generic_status(
         &state,
         &[pkg.id],
         &pkg.status,
@@ -900,7 +900,7 @@ async fn bulk_approve(
     let count = svc
         .bulk_set_status(&req.ids, "approved", &req.reason, Some(auth.user_id))
         .await?;
-    crate::services::mcp_catalog::after_generic_status(
+    crate::api::mcp::catalog::after_generic_status(
         &state,
         &req.ids,
         "approved",
@@ -928,14 +928,8 @@ async fn bulk_block(
     let count = svc
         .bulk_set_status(&req.ids, "blocked", &req.reason, Some(auth.user_id))
         .await?;
-    crate::services::mcp_catalog::after_generic_status(
-        &state,
-        &req.ids,
-        "blocked",
-        auth.user_id,
-        true,
-    )
-    .await;
+    crate::api::mcp::catalog::after_generic_status(&state, &req.ids, "blocked", auth.user_id, true)
+        .await;
     Ok(Json(count))
 }
 
@@ -1158,7 +1152,7 @@ async fn trigger_sync(
         )
         .await
         .map_err(|_| AppError::Validation("not an MCP registry".into()))?;
-        let started = crate::services::mcp_remote::start_sync(&state, info).await;
+        let started = crate::api::mcp::remote::start_sync(&state, info).await;
         audit_sync_trigger(&state, &auth, &repo, started.is_ok(), true).await;
         started.map_err(crate::api::handlers::mcp_remote::sync_error)?;
         return Ok((

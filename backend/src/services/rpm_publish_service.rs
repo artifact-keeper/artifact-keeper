@@ -26,14 +26,14 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::handlers::rpm::{
-    generate_filelists_xml, generate_other_xml, gzip_bytes, push_rpm_entry_list, sha256_hex,
-    xml_escape, RpmArtifact,
-};
 use crate::error::AppError;
 use crate::formats::rpm::{generate_repomd, RepoMdChecksum, RepoMdData, RepoMdLocation};
 use crate::services::cluster_lock::{lease_object_id, ClusterLease, ClusterLock, PgAdvisoryLock};
 use crate::services::curation_sync::RpmPackageMetadata;
+use crate::services::rpm_repodata_render::{
+    generate_filelists_xml, generate_other_xml, gzip_bytes, push_rpm_entry_list, sha256_hex,
+    xml_escape, RpmArtifact,
+};
 use crate::services::signing_service::SigningService;
 use crate::storage::StorageBackend;
 

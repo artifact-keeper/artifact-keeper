@@ -9,7 +9,7 @@
 //! the per-image links this module owns:
 //!
 //! * `oci_image_manifests`: a manifest committed under an image. Written by
-//!   [`persist_tag_and_refs_in_tx`](crate::api::handlers::oci_v2::persist_tag_and_refs_in_tx)
+//!   [`persist_tag_and_refs_in_tx`](crate::services::oci_manifest_store::persist_tag_and_refs_in_tx)
 //!   (push, proxy cache, replication, promotion, migration import, reindex),
 //!   so it outlives a tag overwrite and the old digest of an overwritten tag
 //!   stays pullable under its image (#1681). A delete by digest under the

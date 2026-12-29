@@ -466,6 +466,8 @@ async fn owner_guard_applies(
     {
         return Ok(false);
     }
+    // UNFILTERED-ENFORCEMENT: only answers whether any hosted member exists; a
+    // hidden owner must still isolate its names, and no member is returned.
     Ok(
         proxy_helpers::fetch_virtual_members(&state.db, virtual_repo.id)
             .await?

@@ -4,6 +4,9 @@
 #[cfg(test)]
 mod tests;
 
+pub use crate::error::rpm_layout::{
+    database_error, INVALID_PATH, POPULATED, UNSUPPORTED, UNSUPPORTED_STORAGE,
+};
 use std::collections::HashMap;
 
 use serde::Deserialize;
@@ -15,10 +18,6 @@ use crate::services::upload_service::{validate_artifact_path, MAX_ARTIFACT_PATH_
 
 pub const MAX_REPODATA_DEPTH: u32 = ((MAX_ARTIFACT_PATH_LEN - 1) / 2) as u32;
 pub const CONFIG_KEY: &str = "repodata_depth";
-pub const UNSUPPORTED: &str = "Repodata depth requires a local RPM repository without curation, publications, or virtual membership";
-pub const POPULATED: &str = "Cannot change repodata_depth while the repository contains artifacts (including deleted artifacts)";
-pub const INVALID_PATH: &str = "Artifact path must be canonical, outside reserved repodata/@N paths, and have at least repodata_depth parent directories";
-pub const UNSUPPORTED_STORAGE: &str = "Depth-enabled RPM repositories require content-addressed storage; re-upload this artifact using its complete relative path";
 
 pub fn deserialize_depth<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
 where
@@ -194,28 +193,4 @@ pub async fn settings(db: &PgPool, ids: &[Uuid]) -> Result<HashMap<Uuid, (u32, b
                 .map_err(|_| AppError::Config("Invalid stored repodata_depth".into()))
         })
         .collect()
-}
-
-/// Only fixed, non-sensitive trigger messages are exposed. Most existing
-/// mutation paths stringify SQLx errors; retain their standard error envelope.
-pub fn database_error(message: &str) -> Option<AppError> {
-    if message.contains("AK_RPM_DEPTH_PATH") {
-        Some(AppError::Validation(INVALID_PATH.into()))
-    } else if message.contains("AK_RPM_DEPTH_RANGE") {
-        Some(AppError::Validation(
-            "repodata_depth must be an integer between 0 and 1023".into(),
-        ))
-    } else if message.contains("AK_RPM_DEPTH_POPULATED") {
-        Some(AppError::Conflict(POPULATED.into()))
-    } else if message.contains("AK_RPM_DEPTH_BUSY") {
-        Some(AppError::Conflict(
-            "Repository layout is being changed; retry the operation".into(),
-        ))
-    } else if message.contains("AK_RPM_DEPTH_UNSUPPORTED") {
-        Some(AppError::UnprocessableEntity(UNSUPPORTED.into()))
-    } else if message.contains("AK_RPM_DEPTH_STORAGE") {
-        Some(AppError::UnprocessableEntity(UNSUPPORTED_STORAGE.into()))
-    } else {
-        None
-    }
 }

@@ -39,6 +39,8 @@ mod db_spans;
 mod json_log;
 mod otel_logs;
 mod otel_metrics;
+pub(crate) mod pending_recorder;
+pub(crate) mod write_observer;
 
 use std::time::{Duration, Instant};
 
@@ -688,9 +690,7 @@ pub fn init_tracing(otel_endpoint: Option<&str>, service_name: &str) -> Option<O
             // The root filter is wrapped so the read-retry layer can see what
             // a request wrote (#5941); what is logged is unchanged.
             tracing_subscriber::registry()
-                .with(crate::api::middleware::db_read_retry::observe_writes(
-                    rust_log_filter(),
-                ))
+                .with(write_observer::observe_writes(rust_log_filter()))
                 .with(build_fmt_layer(log_format, log_ansi))
                 .init();
             None
@@ -770,7 +770,7 @@ fn subscriber_filters(
 type FmtLayer = Box<
     dyn Layer<
             tracing_subscriber::layer::Layered<
-                crate::api::middleware::db_read_retry::WriteObserver<EnvFilter>,
+                write_observer::WriteObserver<EnvFilter>,
                 tracing_subscriber::Registry,
             >,
         > + Send
@@ -795,9 +795,7 @@ fn otel_path_subscriber(
     tracing_subscriber::registry()
         // Wrapped so the read-retry layer can see what a request wrote
         // (#5941); what is logged and exported is unchanged.
-        .with(crate::api::middleware::db_read_retry::observe_writes(
-            global,
-        ))
+        .with(write_observer::observe_writes(global))
         .with(fmt_layer.with_filter(stdout))
         .with(layer_or_identity(
             log_layer.map(|layer| layer.with_filter(exported_logs)),
@@ -812,11 +810,9 @@ fn otel_path_subscriber(
         // With per-layer filters, `tracing::enabled!` follows them: keep
         // sqlx's statement events enabled inside a read-retry scope so the
         // write observer sees them whatever RUST_LOG says (#5941).
-        .with(
-            crate::api::middleware::db_read_retry::statement_interest_layer(
-                crate::api::middleware::db_read_retry::enabled_from_env(),
-            ),
-        )
+        .with(write_observer::statement_interest_layer(
+            write_observer::enabled_from_env(),
+        ))
 }
 
 /// `layer`, or a layer that does nothing.
@@ -926,7 +922,7 @@ fn init_with_otel(
     let meter_provider = metrics_exporter.map(|exporter| {
         let (recorder, provider) =
             otel_metrics::build_otel_metrics_recorder(exporter, resource.clone());
-        crate::services::metrics_service::install_otel_recorder(recorder);
+        pending_recorder::install_otel_recorder(recorder);
         otel_metrics::MetricsGuard::new(provider)
     });
 

@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::SharedState;
+use crate::services::app_state::SharedState;
 use crate::services::cluster_work::{spawn_row_claim_renewal, Claimed, WorkerIdentity};
 use crate::services::scan_queue::{
     ScanJob, ScanJobKind, ScanQueue, CLAIM_TTL_SECS, RENEW_CLAIM_SQL,
@@ -793,9 +793,9 @@ async fn rescan_tick(state: &SharedState) {
 /// `Superseded` is a finished job: a verdict is stored, and a retry would
 /// replace it.
 fn classify_inconclusive(
-    reason: crate::api::handlers::proxy_helpers::ProxyScanInconclusive,
+    reason: crate::services::scan_types::ProxyScanInconclusive,
 ) -> Result<(), JobFailure> {
-    use crate::api::handlers::proxy_helpers::ProxyScanInconclusive;
+    use crate::services::scan_types::ProxyScanInconclusive;
     Err(match reason {
         ProxyScanInconclusive::Superseded => return Ok(()),
         ProxyScanInconclusive::NoScanner => {

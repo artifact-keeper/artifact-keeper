@@ -4,7 +4,7 @@
 //! every webhook whose `events` array contains the mapped event type and whose
 //! `repository_id` matches (or is NULL, meaning "global"). The row is enqueued
 //! with `next_retry_at = NOW()`, `attempts = 0`, `success = false`. The retry
-//! delivery worker in `crate::api::handlers::webhooks::run_webhook_delivery_worker`
+//! delivery worker in `crate::services::webhook_delivery::run_webhook_delivery_worker`
 //! (spawned from `scheduler_service`) is woken once the rows are committed and
 //! performs the actual HTTP POST (#5195).
 //!
@@ -311,7 +311,7 @@ async fn enqueue_for_event(db: &PgPool, event: &DomainEvent) -> std::result::Res
     match result {
         Ok(_) => {
             record_batch_enqueue_outcome(mapped_event, batch_size, true);
-            crate::api::handlers::webhooks::wake_webhook_delivery_worker();
+            crate::services::webhook_delivery::wake_webhook_delivery_worker();
         }
         Err(e) => {
             tracing::warn!(

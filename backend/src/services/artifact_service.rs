@@ -11,16 +11,16 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::handlers::escape_like_literal;
-use crate::api::middleware::download_telemetry::DownloadContext;
 use crate::error::{AppError, Result};
 use crate::models::artifact::{Artifact, ArtifactMetadata, ArtifactVersion};
 use crate::models::repository::{Repository, RepositoryFormat};
+use crate::services::download_context::DownloadContext;
 use crate::services::opensearch_service::{ArtifactDocument, OpenSearchService};
 use crate::services::quality_check_service::QualityCheckService;
 use crate::services::repository_service::RepositoryService;
 use crate::services::scanner_service::ScannerService;
 use crate::storage::StorageBackend;
+use crate::util::sql_like::escape_like_literal;
 
 /// Cancel any in-flight push retries for an artifact that is being deleted, so
 /// a delete supersedes pending/failed uploads instead of racing with them.
@@ -2192,7 +2192,7 @@ impl ArtifactService {
             if format == "rpm" {
                 // #6383: an RPM document too large for the column keeps the
                 // "unparseable" marker instead of failing the upload (#3801).
-                crate::api::handlers::rpm::write_rpm_metadata_in_tx(
+                crate::services::rpm_metadata::write_rpm_metadata_in_tx(
                     &mut tx,
                     artifact.id,
                     &metadata,
@@ -3401,7 +3401,7 @@ impl ArtifactService {
 
         let patterns: Vec<String> = path_prefixes
             .iter()
-            .map(|p| crate::api::handlers::like_any_overmatch_accepted(format!("{}%", p)))
+            .map(|p| crate::util::sql_like::like_any_overmatch_accepted(format!("{}%", p)))
             .collect();
 
         let artifacts: Vec<Artifact> = sqlx::query_as(
@@ -3442,7 +3442,7 @@ impl ArtifactService {
     pub async fn delete_by(
         &self,
         id: Uuid,
-        actor: Option<&crate::api::middleware::auth::AuthExtension>,
+        actor: Option<&crate::services::caller_identity::AuthExtension>,
     ) -> Result<()> {
         self.delete_as(id, true, actor).await
     }
@@ -3463,7 +3463,7 @@ impl ArtifactService {
         &self,
         id: Uuid,
         enqueue_sync_tasks: bool,
-        actor: Option<&crate::api::middleware::auth::AuthExtension>,
+        actor: Option<&crate::services::caller_identity::AuthExtension>,
     ) -> Result<()> {
         let artifact = self.prepare_delete(id).await?;
         let mut tx = self
@@ -3577,7 +3577,7 @@ impl ArtifactService {
         &self,
         artifact: &Artifact,
         enqueue_sync_tasks: bool,
-        actor: Option<&crate::api::middleware::auth::AuthExtension>,
+        actor: Option<&crate::services::caller_identity::AuthExtension>,
     ) {
         let id = artifact.id;
 
@@ -3706,7 +3706,7 @@ impl ArtifactService {
                 );
             }
         }
-        if !crate::api::handlers::npm::is_npm_family_format_key(&format) {
+        if !crate::formats::npm::is_npm_family_format_key(&format) {
             return;
         }
         let mut by_package: std::collections::BTreeMap<&str, Vec<String>> =
@@ -3720,7 +3720,7 @@ impl ArtifactService {
             }
         }
         for (package, versions) in by_package {
-            if let Err(e) = crate::api::handlers::npm::drop_dist_tags_for_deleted_versions(
+            if let Err(e) = crate::services::npm_dist_tags::drop_dist_tags_for_deleted_versions(
                 db,
                 repository_id,
                 package,

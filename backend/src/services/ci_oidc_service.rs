@@ -44,12 +44,12 @@ use tokio::sync::RwLock;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::api::handlers::escape_like_literal;
 use crate::error::{AppError, Result};
 use crate::models::user::AuthProvider;
 use crate::services::auth_service::{
     invalidate_user_token_cache_entries, invalidate_user_tokens, FederatedCredentials,
 };
+use crate::util::sql_like::escape_like_literal;
 
 // ---------------------------------------------------------------------------
 // DB models
@@ -192,8 +192,8 @@ pub const MAX_STATIC_JWKS_BYTES: usize = 64 * 1024;
 /// exchange endpoint is unauthenticated and a forged token only needs the
 /// provider's issuer, so without this anyone could flood the `security` log.
 /// Keyed by provider id, of which there are few, so the map stays small.
-static UNKNOWN_KID_WARNINGS: std::sync::LazyLock<crate::api::middleware::rate_limit::RateLimiter> =
-    std::sync::LazyLock::new(|| crate::api::middleware::rate_limit::RateLimiter::new(1, 60));
+static UNKNOWN_KID_WARNINGS: std::sync::LazyLock<crate::services::rate_limiter::RateLimiter> =
+    std::sync::LazyLock::new(|| crate::services::rate_limiter::RateLimiter::new(1, 60));
 
 /// `iss` / `aud` read out of an assertion that has NOT been verified yet,
 /// used only to choose which configured provider to verify it against (#3548).
@@ -2136,7 +2136,7 @@ impl CiOidcService {
                 "CI OIDC issuer URL must use HTTPS".into(),
             ));
         }
-        crate::api::validation::validate_outbound_sso_url(issuer_url, "CI OIDC issuer URL")?;
+        crate::util::validation::validate_outbound_sso_url(issuer_url, "CI OIDC issuer URL")?;
 
         let url = format!(
             "{}/.well-known/openid-configuration",
@@ -2176,7 +2176,7 @@ impl CiOidcService {
         // configuration, so it gets the same check the issuer URL does (and
         // the SSO login path applies to the same field) before it is fetched.
         // The SSO client's connect-time check never sees an IP-literal host.
-        crate::api::validation::validate_outbound_sso_url(jwks_uri, "CI OIDC JWKS URI")?;
+        crate::util::validation::validate_outbound_sso_url(jwks_uri, "CI OIDC JWKS URI")?;
         let response = self
             .http
             .get(jwks_uri)

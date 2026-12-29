@@ -55,7 +55,10 @@ def parse_into(path, records):
         for raw in fh:
             line = raw.rstrip("\n")
             if line.startswith("SF:"):
-                rec = records.setdefault(line[3:], Record())
+                # A crate whose root file sits in backend/src (#6762) is reported
+                # as `backend/crates/core/../../src/x.rs`. The gates match on
+                # `backend/src/`, so an unresolved path would drop the file.
+                rec = records.setdefault(os.path.normpath(line[3:]), Record())
             elif rec is None:
                 continue
             elif line.startswith("DA:"):

@@ -727,7 +727,7 @@ async fn refresh_package_indexes(state: &SharedState, artifact_id: Uuid) {
         return;
     };
     if format == "cargo" {
-        super::cargo::invalidate_crate_index_caches(
+        crate::services::cache_invalidation::invalidate_crate_index_caches(
             &state.db,
             &state.index_cache,
             repo_id,

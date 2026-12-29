@@ -25,7 +25,6 @@ use sqlx::PgPool;
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
-use crate::api::middleware::request_span::record_cache_outcome;
 use crate::error::{AppError, Result};
 use crate::models::repository::{Repository, RepositoryFormat, RepositoryType};
 use crate::services::cache_classifier;
@@ -51,6 +50,7 @@ use crate::services::upstream_fetch_audit::{
 use crate::services::upstream_mode::UpstreamMode;
 use crate::services::upstream_not_found_policy::OnUpstreamNotFound;
 use crate::services::upstream_tracing::send_upstream_audited;
+use crate::util::request_span::record_cache_outcome;
 
 /// Default byte ceiling for a buffered upstream *metadata* read (#1608 Phase 4b
 /// / #2181). Every buffered metadata proxy fetch is bounded so a hostile or
@@ -993,13 +993,11 @@ impl Drop for FinishFillOnDrop {
                 }
             }
         };
-        let correlation = crate::api::middleware::tracing::current_correlation_id();
+        let correlation = crate::util::request_context::current_correlation_id();
         runtime.spawn(async move {
             let _permit = permit;
             match correlation {
-                Some(id) => {
-                    crate::api::middleware::tracing::with_correlation_scope(id, drain).await
-                }
+                Some(id) => crate::util::request_context::with_correlation_scope(id, drain).await,
                 None => drain.await,
             }
         });
@@ -5666,7 +5664,7 @@ impl UpstreamClient {
         }
         #[cfg(not(test))]
         let _ = ip;
-        crate::api::validation::validate_outbound_url(target_url, "Upstream URL").map_err(|e| {
+        crate::util::validation::validate_outbound_url(target_url, "Upstream URL").map_err(|e| {
             tracing::warn!(
                 destination = %redact_url_for_diagnostics(target_url),
                 "upstream destination refused by the outbound address policy: {e}"
@@ -6313,7 +6311,7 @@ impl UpstreamClient {
                 // Validate the realm URL against SSRF rules before making
                 // any outbound request. A malicious upstream could set
                 // realm to an internal address.
-                crate::api::validation::validate_outbound_url(realm, "OCI token realm")?;
+                crate::util::validation::validate_outbound_url(realm, "OCI token realm")?;
 
                 // GHSA-78h6-3wp8-2542: the realm is UPSTREAM-CONTROLLED, and
                 // SSRF validation alone does not stop a public-but-hostile
@@ -7082,7 +7080,7 @@ struct OwnedBufferedFill {
     accept: Option<String>,
     accept_encoding: Option<String>,
     max: usize,
-    correlation_id: Option<crate::api::middleware::tracing::CorrelationId>,
+    correlation_id: Option<crate::util::request_context::CorrelationId>,
 }
 
 impl OwnedBufferedFill {
@@ -7100,7 +7098,7 @@ impl OwnedBufferedFill {
             deferred: None,
         });
         match self.correlation_id.clone() {
-            Some(id) => crate::api::middleware::tracing::with_correlation_scope(id, fill).await,
+            Some(id) => crate::util::request_context::with_correlation_scope(id, fill).await,
             None => fill.await,
         }
     }
@@ -8014,7 +8012,7 @@ impl ProxyService {
             return Ok(None);
         }
         crate::services::proxy_scan_service::ProxyScanService::new(self.db.clone())
-            .lookup_verdict_memoized(digest, crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE)
+            .lookup_verdict_memoized(digest, crate::services::scan_types::PROXY_SCAN_TYPE)
             .await
     }
 
@@ -8708,7 +8706,7 @@ impl ProxyService {
             accept: accept.map(str::to_owned),
             accept_encoding: accept_encoding.map(str::to_owned),
             max,
-            correlation_id: crate::api::middleware::tracing::current_correlation_id(),
+            correlation_id: crate::util::request_context::current_correlation_id(),
         };
         let outcome = self
             .coordinator
@@ -11149,7 +11147,7 @@ impl ProxyService {
     ) -> Result<Option<UpstreamResponse>> {
         // #5941: a request that reached the upstream (a cache fill) is never
         // replayed after a lost database connection.
-        crate::api::middleware::db_read_retry::note_write();
+        crate::util::request_context::note_write();
         let upstream_auth = self
             .upstream_client
             .upstream_auth_for(
@@ -13174,7 +13172,7 @@ impl ProxyService {
     ) -> Result<UpstreamResponse> {
         // #5941: a request that reached the upstream (a cache fill) is never
         // replayed after a lost database connection.
-        crate::api::middleware::db_read_retry::note_write();
+        crate::util::request_context::note_write();
         self.fetch_from_upstream_with_accept(url, repo_id, None, max)
             .await
     }
@@ -13195,7 +13193,7 @@ impl ProxyService {
     ) -> Result<UpstreamResponse> {
         // #5941: a request that reached the upstream (a cache fill) is never
         // replayed after a lost database connection.
-        crate::api::middleware::db_read_retry::note_write();
+        crate::util::request_context::note_write();
         self.fetch_from_upstream_negotiated(url, repo_id, accept, None, max)
             .await
     }
@@ -13217,7 +13215,7 @@ impl ProxyService {
     ) -> Result<UpstreamResponse> {
         // #5941: a request that reached the upstream (a cache fill) is never
         // replayed after a lost database connection.
-        crate::api::middleware::db_read_retry::note_write();
+        crate::util::request_context::note_write();
         let mut resp = self
             .upstream_client
             .fetch_buffered_coded(
@@ -13302,7 +13300,7 @@ impl ProxyService {
     ) -> Result<UpstreamStream> {
         // #5941: a request that reached the upstream (a cache fill) is never
         // replayed after a lost database connection.
-        crate::api::middleware::db_read_retry::note_write();
+        crate::util::request_context::note_write();
         self.upstream_client.fetch_stream(url, repo_id).await
     }
 
@@ -29322,8 +29320,8 @@ mod tests {
     #[tokio::test]
     async fn test_buffered_fetch_traces_phase_span_and_cache_outcome() {
         use crate::api::handlers::test_db_helpers as tdh;
-        use crate::api::middleware::request_span::{with_request_span, CACHE_OUTCOME_FIELD};
         use crate::testing::otel::{attr, otel_subscriber, ExportedSpans};
+        use crate::util::request_span::{with_request_span, CACHE_OUTCOME_FIELD};
         use tracing::Instrument;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};

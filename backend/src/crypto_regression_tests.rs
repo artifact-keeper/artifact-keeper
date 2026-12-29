@@ -140,7 +140,7 @@ mod provider {
                     continue;
                 }
                 let text = std::fs::read_to_string(&path).expect("read source");
-                let production = text.split("\n#[cfg(test)]").next().unwrap_or_default();
+                let production = crate::source_scan::production_code(&text);
                 for _ in production.matches(".install_default()") {
                     sites.push(rel.clone());
                 }
@@ -191,7 +191,7 @@ mod provider {
         entry_points.push("src/cli/db_migrate.rs".to_string());
         for rel in entry_points {
             let text = std::fs::read_to_string(root.join(&rel)).expect("read entry point");
-            let production = text.split("\n#[cfg(test)]").next().unwrap_or_default();
+            let production = crate::source_scan::production_code(&text);
             assert!(
                 production.contains("tls_provider::install_process_provider()"),
                 "{rel} does not install the TLS provider through \

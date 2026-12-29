@@ -909,11 +909,13 @@ impl AgeGatePolicy {
 /// for that task, so a response normally follows the merge drop.
 pub(crate) fn invalidate_decision_memos(db: &PgPool, repository_id: Uuid) -> DecisionInvalidation {
     forget_repository_memos(Some(repository_id));
-    crate::api::handlers::maven::begin_virtual_metadata_invalidation();
+    crate::services::maven_metadata_cache::begin_virtual_metadata_invalidation();
     let db = db.clone();
     DecisionInvalidation(tokio::spawn(async move {
         let virtual_ids = virtuals_reaching(&db, repository_id).await;
-        crate::api::handlers::maven::forget_virtual_metadata_merges(virtual_ids.as_deref());
+        crate::services::maven_metadata_cache::forget_virtual_metadata_merges(
+            virtual_ids.as_deref(),
+        );
         crate::services::cache_invalidation::notify_age_gate_decision_changed(
             &db,
             repository_id,
@@ -966,7 +968,7 @@ pub(crate) fn decision_epoch() -> u64 {
 /// point sees the new epoch, one stored before it is dropped here.
 fn forget_repository_memos(repository_id: Option<Uuid>) {
     DECISION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    crate::api::handlers::vscode::invalidate_gallery_age_gate_memo(repository_id);
+    crate::services::vscode_age_gate_memo::invalidate_gallery_age_gate_memo(repository_id);
     match repository_id {
         Some(id) => crate::services::age_gate_maven::forget_listings_for_repo(id),
         None => crate::services::age_gate_maven::forget_all_listings(),
@@ -980,7 +982,7 @@ fn forget_repository_memos(repository_id: Option<Uuid>) {
 /// for its conservative flush.
 pub fn forget_decision_memos(repository_id: Option<Uuid>, virtual_ids: Option<&[Uuid]>) {
     forget_repository_memos(repository_id);
-    crate::api::handlers::maven::forget_virtual_metadata_merges(virtual_ids);
+    crate::services::maven_metadata_cache::forget_virtual_metadata_merges(virtual_ids);
 }
 
 /// Every Virtual that has `repository_id` as a member, directly or through

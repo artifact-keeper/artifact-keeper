@@ -189,7 +189,7 @@ async fn process_candidate(
         ));
     }
 
-    let inserted = crate::api::handlers::oci_v2::record_oci_manifest_refs(
+    let inserted = crate::services::oci_manifest_store::record_oci_manifest_refs(
         db,
         candidate.repository_id,
         &candidate.parent_digest,

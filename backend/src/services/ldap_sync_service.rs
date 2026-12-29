@@ -343,7 +343,7 @@ async fn apply_group_sync(
     names: &[String],
     report: &mut LdapSyncReport,
 ) {
-    match crate::api::handlers::sso::sync_federated_groups_to_local_groups(
+    match crate::services::federated_groups::sync_federated_groups_to_local_groups(
         db,
         user_id,
         provider_id,

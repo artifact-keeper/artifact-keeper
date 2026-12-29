@@ -258,6 +258,19 @@ pub fn problem(status: u16, code: &str, detail: &str, extra: serde_json::Value) 
     refusal_bytes(status, serde_json::to_vec(&body).unwrap_or_default())
 }
 
+/// The refusal a registry lint answers a write with.
+pub(crate) fn lint_refusal(refusal: mcp_lint::LintRefusal) -> Response {
+    if let mcp_lint::LintRefusal::Internal(cause) = &refusal {
+        tracing::error!(error = %cause, "MCP lint failed");
+    }
+    problem(
+        refusal.status(),
+        refusal.code(),
+        &refusal.detail(),
+        refusal.extra(),
+    )
+}
+
 /// The `Retry-After` (seconds) a `503` of this surface carries when the
 /// refusal set none of its own (`mcp_gate_unavailable`, #5637), so a client
 /// backs off instead of retrying at once.
@@ -594,7 +607,7 @@ pub(crate) fn served_entry(
         // Rows ingested before the origin was stored stripped may still
         // carry userinfo: strip it on serve as well.
         source["upstreamUrl"] = match url.as_str() {
-            Some(u) => crate::services::mcp_remote::display_upstream(u).into(),
+            Some(u) => crate::api::mcp::remote::display_upstream(u).into(),
             None => url.clone(),
         };
     }
@@ -2294,7 +2307,7 @@ pub(super) async fn insert_server_rows(
         .map_err(internal)?;
     // A version stored `resolving` commits with its fill job (#5253).
     if let Some(user) = resolve_for {
-        crate::services::mcp_resolver::enqueue(&mut tx, artifact_id, repository_id, user)
+        crate::api::mcp::resolver::enqueue(&mut tx, artifact_id, repository_id, user)
             .await
             .map_err(internal)?;
     }
@@ -2519,10 +2532,10 @@ async fn publish_server(
     )
     .await
     .map_err(internal)?;
-    let resolution = crate::services::mcp_resolver::resolve_document(
+    let resolution = crate::api::mcp::resolver::resolve_document(
         &state,
         &settings,
-        crate::services::mcp_resolver::Target {
+        crate::api::mcp::resolver::Target {
             repo_id: repo.id,
             repo_key: &repo.key,
             name: &server.name,
@@ -2537,7 +2550,7 @@ async fn publish_server(
     let resolving = !resolution.pending.is_empty();
     let lint = mcp_lint::McpLintScanner::check_publish(&state, repo.id, &server, &pins)
         .await
-        .map_err(IntoResponse::into_response)?;
+        .map_err(lint_refusal)?;
 
     let bytes = fmt::canonical_bytes(&server);
     let sha256 = fmt::sha256_hex(&bytes);
@@ -2572,7 +2585,7 @@ async fn publish_server(
         .map_err(reproblem)?;
 
     let registry = RegistryState::new_active(Utc::now());
-    let metadata = crate::services::mcp_resolver::metadata_with_resolution(
+    let metadata = crate::api::mcp::resolver::metadata_with_resolution(
         &state.db,
         fmt::metadata_doc(&server, &registry, settings.policy, &pins),
         &resolution,
@@ -2854,8 +2867,8 @@ async fn update_status_impl(
     repo.reject_if_promotion_only(false).map_err(reproblem)?;
     super::mcp_edges::require_namespace_write(state, &ext, repo.id, name, "write", headers).await?;
     let (next, message) = parse_status_update(body).map_err(mcp_error)?;
-    let status_lint = mcp_lint::McpLintScanner::check_status_message(message.as_deref())
-        .map_err(IntoResponse::into_response)?;
+    let status_lint =
+        mcp_lint::McpLintScanner::check_status_message(message.as_deref()).map_err(lint_refusal)?;
     // One transaction under the per-server lock: every version changes or
     // none does, and `isLatest` is recomputed from the state just written.
     let mut tx = state.db.begin().await.map_err(internal)?;
@@ -3265,10 +3278,7 @@ mod tests {
                 "services/mcp_curation.rs",
                 include_str!("../../services/mcp_curation.rs"),
             ),
-            (
-                "services/mcp_catalog.rs",
-                include_str!("../../services/mcp_catalog.rs"),
-            ),
+            ("api/mcp/catalog.rs", include_str!("../mcp/catalog.rs")),
             ("api/handlers/mcp_remote.rs", include_str!("mcp_remote.rs")),
             (
                 "api/handlers/mcp_virtual.rs",
@@ -3297,7 +3307,7 @@ mod tests {
                 include_str!("../../services/mcp_introspection.rs"),
             ),
         ] {
-            let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+            let production = crate::source_scan::production_code(src);
             for needle in [
                 concat!("reqwest", "::"),
                 concat!("Client", "::builder("),
@@ -3318,8 +3328,8 @@ mod tests {
     /// guard, size cap, upstream credentials): never a client of its own.
     #[test]
     fn mcp_remote_sync_fetches_only_through_the_proxy_helper() {
-        let src = include_str!("../../services/mcp_remote.rs");
-        let production = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let src = include_str!("../mcp/remote.rs");
+        let production = crate::source_scan::production_code(src);
         for needle in [
             concat!("reqwest", "::"),
             concat!("Client", "::builder("),
@@ -4400,7 +4410,7 @@ mod tests {
         // The tag moves: the served digest does not, the drift is recorded.
         let moved = index_body('b');
         let moved_digest = format!("sha256:{}", fmt::sha256_hex(&moved));
-        crate::api::handlers::oci_v2::persist_tag_and_refs(
+        crate::services::oci_manifest_store::persist_tag_and_refs(
             &env.fx.pool,
             oci.id,
             "acme/mcp",
@@ -6835,7 +6845,7 @@ mod tests {
         sqlx::query("INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) VALUES ($1, 'acme/one', '1.0', $2, $3)")
             .bind(member.id).bind(&digest).bind(IMAGE_MT).execute(&env.fx.pool).await.unwrap();
         // A tag push writes only the tag-path manifest row.
-        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        crate::services::oci_manifest_store::upsert_manifest_artifact(
             &env.fx.pool,
             member.id,
             "acme/one",
@@ -6885,7 +6895,7 @@ mod tests {
         // The tag moves: the push rewrites the tag-path row in place.
         let moved = image('d');
         let moved_digest = format!("sha256:{}", fmt::sha256_hex(&moved));
-        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        crate::services::oci_manifest_store::upsert_manifest_artifact(
             &env.fx.pool,
             member.id,
             "acme/one",
@@ -7171,7 +7181,7 @@ mod tests {
         /// Upsert the manifest row of `reference` to `digest` through the
         /// shared upsert every manifest writer uses (no tag row, no bytes).
         async fn upsert(&self, reference: &str, digest: &str) {
-            crate::api::handlers::oci_v2::upsert_manifest_artifact(
+            crate::services::oci_manifest_store::upsert_manifest_artifact(
                 &self.env.fx.pool,
                 self.docker.id,
                 ALIAS_IMAGE,
@@ -7885,7 +7895,7 @@ mod tests {
             .fetch_one(&mut *push)
             .await
             .unwrap();
-        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        crate::services::oci_manifest_store::upsert_manifest_artifact(
             &mut *push,
             rig.docker.id,
             ALIAS_IMAGE,
@@ -9867,7 +9877,7 @@ mod tests {
     /// documents the route fetched first may be recorded before it).
     async fn wait_cached(pool: &sqlx::PgPool, case: &ShadowCase, remote: Uuid) {
         for _ in 0..100 {
-            let entry = crate::services::mcp_resolver::cached_entry(
+            let entry = crate::api::mcp::resolver::cached_entry(
                 pool,
                 remote,
                 case.ty,
@@ -9905,7 +9915,7 @@ mod tests {
         let id = env.server_artifact("com.acme/shadow", "1.0.0").await;
         env.publish_pkg(case, &m[0], b"hosted B", None).await;
         pull_through(&env, case, &up, remote, &remote_key, b"upstream A").await;
-        assert!(crate::services::mcp_resolver::run_job(&up.state, id).await);
+        assert!(crate::api::mcp::resolver::run_job(&up.state, id).await);
         let res: serde_json::Value = sqlx::query_scalar(
             "SELECT COALESCE(metadata->'resolution', 'null'::jsonb) FROM artifact_metadata \
              WHERE artifact_id = $1",
@@ -10166,12 +10176,12 @@ mod tests {
             res["pending"][0]["fillRepository"], walked,
             "the walk serves from '{walked}', not the direct '{direct_key}': {res}"
         );
-        assert!(crate::services::mcp_resolver::run_job(&up.state, id).await);
+        assert!(crate::api::mcp::resolver::run_job(&up.state, id).await);
         // The fill's cache row commits after its stream ends; the job looks
         // again on its next attempt, as the background resolver would.
         wait_cached(&env.fx.pool, case, walked_id).await;
         if resolution().await["state"] == "resolving" {
-            assert!(crate::services::mcp_resolver::run_job(&up.state, id).await);
+            assert!(crate::api::mcp::resolver::run_job(&up.state, id).await);
         }
         let res = resolution().await;
         assert_eq!(res["state"], "resolved", "{res}");

@@ -276,7 +276,7 @@ impl HealthMonitorService {
         storage: &Arc<dyn StorageBackend>,
     ) -> ProbeOutcome {
         let start = std::time::Instant::now();
-        let check = crate::api::handlers::health::storage_health(app_config, storage).await;
+        let check = crate::services::storage_probe::storage_health(app_config, storage).await;
         ProbeOutcome {
             status: monitor_status(&check.status),
             message: check.message,

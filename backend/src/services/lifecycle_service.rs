@@ -79,7 +79,7 @@ pub use derived_state::SweepDerivedState;
 /// Run the steps a format handler's bulk soft delete owed with
 /// [`owe_fanout_in_tx`] in its transaction (#6489), once it commits
 pub(crate) async fn finish_bulk_delete(
-    state: &crate::api::AppState,
+    state: &crate::services::app_state::AppState,
     repository_id: Uuid,
     deleted_at: DateTime<Utc>,
 ) {
@@ -1856,7 +1856,7 @@ impl LifecycleService {
             // manifest's last tag is gone (#6581): its ref, blob-ref and
             // subject edges and its `oci_manifests` record. Best-effort: the
             // reconcile retires whatever this leaves.
-            match crate::api::handlers::oci_v2::unwind_swept_manifests(
+            match crate::services::oci_manifest_store::unwind_swept_manifests(
                 &self.db,
                 repository_id,
                 deleted_at,
@@ -1945,7 +1945,7 @@ impl LifecycleService {
         )
         .bind(repository_id)
         .bind(deleted_at)
-        .bind(crate::api::handlers::npm::NPM_FAMILY_FORMATS)
+        .bind(crate::formats::npm::NPM_FAMILY_FORMATS)
         .fetch_all(&self.db)
         .await;
         let swept = match swept {
@@ -1961,7 +1961,7 @@ impl LifecycleService {
         };
         let packages: std::collections::BTreeSet<&str> = swept
             .iter()
-            .filter_map(|path| crate::api::handlers::npm::npm_package_name_from_artifact_path(path))
+            .filter_map(|path| crate::formats::npm::npm_package_name_from_artifact_path(path))
             .collect();
         for package in packages {
             crate::services::npm_packument_cache::invalidate_package_and_virtuals(
@@ -4628,14 +4628,14 @@ mod tests {
         body: &[u8],
         age_days: i64,
     ) -> String {
-        use crate::api::handlers::oci_v2::{classify_manifest, ManifestClass};
+        use crate::formats::oci::{classify_manifest, ManifestClass};
         let digest = crate::api::handlers::oci_digest::compute_sha256(body);
         let class = classify_manifest(body);
         let content_type = match class {
             ManifestClass::Index => "application/vnd.oci.image.index.v1+json",
             _ => "application/vnd.oci.image.manifest.v1+json",
         };
-        crate::api::handlers::oci_v2::persist_tag_and_refs(
+        crate::services::oci_manifest_store::persist_tag_and_refs(
             pool,
             repository_id,
             image,
@@ -4647,7 +4647,7 @@ mod tests {
         )
         .await
         .expect("persist tag and refs");
-        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        crate::services::oci_manifest_store::upsert_manifest_artifact(
             pool,
             repository_id,
             image,
@@ -4854,8 +4854,9 @@ mod tests {
     /// sees its tag and leaves everything in place.
     #[tokio::test]
     async fn test_sweep_unwind_waits_for_an_in_flight_repush_6581() {
-        use crate::api::handlers::oci_v2::{persist_tag_and_refs_in_tx, ManifestClass};
         use crate::api::handlers::test_db_helpers as tdh;
+        use crate::formats::oci::ManifestClass;
+        use crate::services::oci_manifest_store::persist_tag_and_refs_in_tx;
 
         let Some(fixture) = tdh::Fixture::setup("local", "docker").await else {
             return;
@@ -4908,7 +4909,8 @@ mod tests {
         let unwind = {
             let pool = pool.clone();
             tokio::spawn(async move {
-                crate::api::handlers::oci_v2::unwind_swept_manifests(&pool, repo, deleted_at).await
+                crate::services::oci_manifest_store::unwind_swept_manifests(&pool, repo, deleted_at)
+                    .await
             })
         };
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;

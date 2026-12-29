@@ -46,6 +46,11 @@ mod migration_safety;
 #[cfg(test)]
 mod crypto_regression_tests;
 
+/// Which part of a source file is production code, for the tests that read the
+/// source; not shard-gated so a test in any shard can use it.
+#[cfg(test)]
+pub(crate) mod source_scan;
+
 /// The shared TLS test init and loopback peers the harness uses; not
 /// shard-gated so a TLS test in any shard can use them.
 #[cfg(test)]

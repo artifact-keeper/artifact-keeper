@@ -48,7 +48,6 @@ use sha2::Sha256;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::middleware::rate_limit::{login_rate_limit_key, LoginRateLimitState};
 use crate::error::AppError;
 use crate::models::user::{AuthProvider, User};
 use crate::services::audit_export::details::AuthDetails;
@@ -58,6 +57,7 @@ use crate::services::audit_service::{
 use crate::services::auth_config_service::{AuthConfigService, LdapConfigRow};
 use crate::services::auth_service::{looks_like_issued_token, AuthService, FederatedCredentials};
 use crate::services::ldap_service::{LdapService, LdapUserInfo};
+use crate::services::rate_limiter::{login_rate_limit_key, LoginRateLimitState};
 use crate::util::request_context::current_client_ip;
 
 /// Opt-in switch for the passthrough. Unset or false (the default) keeps the
@@ -1158,14 +1158,15 @@ async fn sync_directory_user(
         let group_names = ldap_service
             .resolve_group_names(&ldap_user.dn, &ldap_user.username, &ldap_user.groups)
             .await;
-        if let Err(error) = crate::api::handlers::sso::sync_federated_groups_to_local_groups(
-            db,
-            user.id,
-            row.id,
-            "ldap",
-            &group_names,
-        )
-        .await
+        if let Err(error) =
+            crate::services::federated_groups::sync_federated_groups_to_local_groups(
+                db,
+                user.id,
+                row.id,
+                "ldap",
+                &group_names,
+            )
+            .await
         {
             tracing::warn!(
                 user_id = %user.id,
@@ -3095,7 +3096,7 @@ mod tests {
         use crate::api::middleware::auth::{
             try_resolve_auth_outcome_with_passthrough, AuthOutcome,
         };
-        use crate::api::middleware::rate_limit::{
+        use crate::services::rate_limiter::{
             login_rate_limit_key, LoginRateLimitState, RateLimitExemptions, RateLimitState,
             RateLimiter,
         };

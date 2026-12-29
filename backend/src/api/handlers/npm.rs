@@ -12,7 +12,24 @@
 //!   PUT  /npm/{repo_key}/{package}                    - Publish package
 //!   PUT  /npm/{repo_key}/{@scope}/{package}           - Publish scoped package
 
+pub(crate) use crate::services::npm_dist_tags::drop_dist_tags_for_deleted_versions;
+
+pub(crate) use crate::services::virtual_ownership::{
+    fetch_npm_scope_policies, fetch_npm_virtual_isolate, npm_member_eligible, npm_name_shape,
+    npm_version_from_tarball_filename, npm_virtual_eligible_members, npm_virtual_remotes_allowed,
+    remote_member_outranked_by_owner, resolve_npm_virtual_ownership_among, NpmNameShape,
+    NpmScopePolicy, NpmVirtualOwnership, NPM_ALLOWED_NAME_PATTERNS_KEY, NPM_ALLOWED_SCOPES_KEY,
+    NPM_ALLOW_UNSCOPED_KEY, NPM_VIRTUAL_ISOLATE_HOSTED_NAMES_KEY,
+};
+#[cfg(test)]
+pub(crate) use crate::services::virtual_ownership::{
+    parse_npm_policy_list, parse_npm_virtual_isolate,
+};
+
 use crate::api::handlers::upload_body::UploadBody;
+pub(crate) use crate::formats::npm::{
+    is_npm_family_format_key, npm_package_name_from_artifact_path, NPM_FAMILY_FORMATS,
+};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header::{
@@ -1002,32 +1019,6 @@ async fn compute_and_store_packument(
         (true, Some(entry)) => entry,
         _ => identity_entry,
     })
-}
-
-/// Derive the npm package name from an artifact path
-/// (`{package}/{version}/{filename}`, where a scoped package contributes two
-/// leading segments). Returns `None` for paths that do not follow the npm
-/// layout. Used by the REST artifact-delete path to invalidate the computed
-/// packument cache without parsing metadata.
-pub(crate) fn npm_package_name_from_artifact_path(path: &str) -> Option<&str> {
-    // rsplitn(3) yields [filename, version, package-possibly-with-slashes].
-    let mut segments = path.rsplitn(3, '/');
-    let _filename = segments.next().filter(|s| !s.is_empty())?;
-    let _version = segments.next().filter(|s| !s.is_empty())?;
-    segments.next().filter(|s| !s.is_empty())
-}
-
-/// The repository formats this handler serves: `yarn`, `pnpm` and `bower`
-/// repositories speak the npm wire format, publish through the same routes and
-/// serve their packuments through the same cache. A post-write step that must
-/// reach the packument (cache invalidation, dist-tag cleanup) has to match all
-/// four, not only `npm` (#5779).
-pub(crate) const NPM_FAMILY_FORMATS: &[&str] = &["npm", "yarn", "pnpm", "bower"];
-
-/// Whether a repository's `format` key is one this handler serves
-/// ([`NPM_FAMILY_FORMATS`]).
-pub(crate) fn is_npm_family_format_key(format: &str) -> bool {
-    NPM_FAMILY_FORMATS.contains(&format)
 }
 
 /// Invalidate the computed-packument cache for a package after a local write
@@ -3791,46 +3782,9 @@ fn latest_beside_held(held: Option<&str>, left: &[String]) -> Option<String> {
 // npm scope policy (#2327)
 // ---------------------------------------------------------------------------
 
-/// `repository_config` key holding the JSON array of allowed npm scopes.
-pub(crate) const NPM_ALLOWED_SCOPES_KEY: &str = "npm_allowed_scopes";
-/// `repository_config` key holding the unscoped-package toggle ("true"/"false").
-pub(crate) const NPM_ALLOW_UNSCOPED_KEY: &str = "npm_allow_unscoped";
-/// `repository_config` key holding the JSON array of allowed npm name globs
-/// (#2424). Additive to `npm_allowed_scopes`: an unset key has no effect, so
-/// repositories configured before #2424 behave byte-identically.
-pub(crate) const NPM_ALLOWED_NAME_PATTERNS_KEY: &str = "npm_allowed_name_patterns";
-
 /// Maximum length of a single npm name glob pattern (matches the npm package
 /// name length cap; keeps a stored pattern from growing unbounded).
 pub(crate) const NPM_NAME_PATTERN_MAX_LEN: usize = 214;
-
-/// Parsed shape of an npm package name for scope-policy evaluation.
-#[derive(Debug, PartialEq, Eq)]
-enum NpmNameShape<'a> {
-    /// `@scope/name` — carries the `@scope` part (including the `@`).
-    Scoped(&'a str),
-    /// Plain `name` with no scope.
-    Unscoped,
-    /// Not a well-formed npm package name (e.g. `@scope` without a name,
-    /// `@/x`, or an empty string).
-    Invalid,
-}
-
-/// Split an npm package name into its scope-policy-relevant shape.
-fn npm_name_shape(package_name: &str) -> NpmNameShape<'_> {
-    if package_name.is_empty() {
-        return NpmNameShape::Invalid;
-    }
-    let Some(rest) = package_name.strip_prefix('@') else {
-        return NpmNameShape::Unscoped;
-    };
-    match rest.split_once('/') {
-        Some((scope, name)) if !scope.is_empty() && !name.is_empty() && !name.contains('/') => {
-            NpmNameShape::Scoped(&package_name[..scope.len() + 1])
-        }
-        _ => NpmNameShape::Invalid,
-    }
-}
 
 /// Validate an npm scope literal (`@scope`) for the policy allow-list.
 ///
@@ -3845,172 +3799,6 @@ pub(crate) fn is_valid_npm_scope(scope: &str) -> bool {
         return false;
     };
     rest.len() <= 214 && crate::formats::npm::is_valid_npm_scope_segment(rest)
-}
-
-/// Per-repository npm name-namespace policy (#2327).
-///
-/// Stored in `repository_config` (`npm_allowed_scopes` = JSON array,
-/// `npm_allow_unscoped` = bool) for Remote repositories. Virtual candidate
-/// selection consults the policy before proxying a package name to a Remote
-/// member. A repository with no stored policy is unrestricted (default
-/// behaviour unchanged).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct NpmScopePolicy {
-    /// Allowed `@scope` values, case-folded to lowercase. Empty = no scope
-    /// restriction.
-    pub(crate) allowed_scopes: Vec<String>,
-    /// Whether unscoped package names may be resolved through this
-    /// repository. `None` = not configured; treated as "deny" once the
-    /// policy is otherwise active (fail-closed) and "allow" otherwise.
-    pub(crate) allow_unscoped: Option<bool>,
-    /// Allowed full-package-name glob patterns (`*`/`?`), case-folded to
-    /// lowercase (#2424). Additive to `allowed_scopes`: a name is allowed if
-    /// its scope is in `allowed_scopes` OR any of these globs matches the full
-    /// package name. Empty = no pattern restriction (default, unchanged).
-    pub(crate) allowed_name_patterns: Vec<String>,
-}
-
-impl NpmScopePolicy {
-    /// A policy participates in filtering iff an allow-list is present, a name
-    /// pattern list is present (#2424), or unscoped resolution was explicitly
-    /// switched off.
-    pub(crate) fn is_active(&self) -> bool {
-        !self.allowed_scopes.is_empty()
-            || !self.allowed_name_patterns.is_empty()
-            || self.allow_unscoped == Some(false)
-    }
-
-    /// Whether any configured name glob matches `package_name` (case-folded).
-    fn pattern_matches(&self, package_name: &str) -> bool {
-        if self.allowed_name_patterns.is_empty() {
-            return false;
-        }
-        let name = package_name.to_ascii_lowercase();
-        self.allowed_name_patterns
-            .iter()
-            .any(|pattern| crate::util::glob::glob_match(&pattern.to_ascii_lowercase(), &name))
-    }
-
-    /// Whether `package_name` may be resolved through the repository this
-    /// policy belongs to. Inactive policies allow everything; active
-    /// policies fail closed on malformed names.
-    pub(crate) fn allows(&self, package_name: &str) -> bool {
-        if !self.is_active() {
-            return true;
-        }
-        match npm_name_shape(package_name) {
-            NpmNameShape::Scoped(scope) => {
-                // Preserve the #2327 semantics: when neither a scope allow-list
-                // nor a name-pattern allow-list is configured (the policy is
-                // active only because `allow_unscoped == Some(false)`), every
-                // scoped name is still allowed. Otherwise a scoped name passes
-                // iff its scope is allow-listed OR a name glob matches.
-                (self.allowed_scopes.is_empty() && self.allowed_name_patterns.is_empty())
-                    || self
-                        .allowed_scopes
-                        .iter()
-                        .any(|allowed| allowed == &scope.to_ascii_lowercase())
-                    || self.pattern_matches(package_name)
-            }
-            NpmNameShape::Unscoped => {
-                self.allow_unscoped == Some(true) || self.pattern_matches(package_name)
-            }
-            NpmNameShape::Invalid => false,
-        }
-    }
-}
-
-/// Fail-closed error for an npm scope-policy value that is *present* in
-/// `repository_config` but cannot be parsed (#2726). The admin write path only
-/// ever stores serde-encoded JSON lists and literal `"true"`/`"false"`, so a
-/// corrupt value is never a legitimate state — treating it as "unset" would
-/// silently lift the operator's allowlist (same swallow class as #2672).
-fn npm_policy_value_corrupt(
-    repo_id: uuid::Uuid,
-    key: &str,
-    err: &dyn std::fmt::Display,
-) -> AppError {
-    tracing::error!(
-        repo_id = %repo_id,
-        key,
-        error = %err,
-        "npm scope policy value present but unparseable; failing closed (#2726)"
-    );
-    AppError::ServiceUnavailable("npm scope policy configuration is invalid".to_string())
-}
-
-/// Parse a stored JSON string-list policy value (scopes / name patterns),
-/// case-folded. A present-but-corrupt value fails closed (#2726).
-fn parse_npm_policy_list(
-    repo_id: uuid::Uuid,
-    key: &str,
-    value: &str,
-) -> Result<Vec<String>, AppError> {
-    Ok(serde_json::from_str::<Vec<String>>(value)
-        .map_err(|e| npm_policy_value_corrupt(repo_id, key, &e))?
-        .into_iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect())
-}
-
-/// Batch-load the npm scope policies for a set of member repositories in a
-/// single query. Repositories with no stored policy are absent from the map
-/// (treated as unrestricted). Mirrors the runtime-query style of
-/// `fetch_pypi_upstream_index_path` (no compile-time sqlx macro) so offline
-/// `cargo check` needs no prepared query data.
-///
-/// An *absent* policy row keeps meaning "unrestricted" — the legitimate
-/// unconfigured state. An *error* — a database failure, or a stored value that
-/// is present but cannot be parsed — must NOT be silently downgraded to that
-/// unrestricted default (#2726, same class as #2672): both return
-/// `Err(AppError::ServiceUnavailable)` (503) so the request fails CLOSED
-/// instead of a DB blip or a corrupt row lifting the operator's allowlist.
-async fn fetch_npm_scope_policies(
-    db: &PgPool,
-    repo_ids: &[uuid::Uuid],
-) -> Result<std::collections::HashMap<uuid::Uuid, NpmScopePolicy>, AppError> {
-    let mut policies: std::collections::HashMap<uuid::Uuid, NpmScopePolicy> =
-        std::collections::HashMap::new();
-    if repo_ids.is_empty() {
-        return Ok(policies);
-    }
-    let rows: Vec<(uuid::Uuid, String, String)> = sqlx::query_as(
-        "SELECT repository_id, key, value FROM repository_config \
-         WHERE repository_id = ANY($1) AND key IN ($2, $3, $4)",
-    )
-    .bind(repo_ids)
-    .bind(NPM_ALLOWED_SCOPES_KEY)
-    .bind(NPM_ALLOW_UNSCOPED_KEY)
-    .bind(NPM_ALLOWED_NAME_PATTERNS_KEY)
-    .fetch_all(db)
-    .await
-    .map_err(|e| {
-        // Fail CLOSED on a genuine DB error rather than treating it as
-        // "no policy configured" (allow all) — see #2726.
-        tracing::error!(
-            error = %e,
-            "failed to load npm scope policies; failing closed (#2726)"
-        );
-        AppError::ServiceUnavailable("npm scope policy temporarily unavailable".to_string())
-    })?;
-
-    for (repo_id, key, value) in rows {
-        let policy = policies.entry(repo_id).or_default();
-        if key == NPM_ALLOWED_SCOPES_KEY {
-            policy.allowed_scopes = parse_npm_policy_list(repo_id, &key, &value)?;
-        } else if key == NPM_ALLOW_UNSCOPED_KEY {
-            // A present-but-corrupt boolean must not silently become "unset":
-            // that would lift an explicit `false` (block-unscoped) — #2726.
-            policy.allow_unscoped = Some(
-                value
-                    .parse::<bool>()
-                    .map_err(|e| npm_policy_value_corrupt(repo_id, &key, &e))?,
-            );
-        } else if key == NPM_ALLOWED_NAME_PATTERNS_KEY {
-            policy.allowed_name_patterns = parse_npm_policy_list(repo_id, &key, &value)?;
-        }
-    }
-    Ok(policies)
 }
 
 /// Fetch the npm scope policy for a single repository. Returns the default
@@ -4029,100 +3817,6 @@ pub(crate) async fn fetch_npm_scope_policy(
 // ---------------------------------------------------------------------------
 // npm Virtual isolate mode (#3767)
 // ---------------------------------------------------------------------------
-
-/// `repository_config` key on an npm VIRTUAL repository holding the isolate
-/// toggle (`"true"`/`"false"`, #3767).
-///
-/// Unset (the default) keeps the union semantics of #2844/#3743: every
-/// member's versions are advertised and downloadable, with the per-version
-/// shadowing guard (#3646/#3955) deciding which member serves a version two
-/// members both hold. When set, a package NAME owned by any non-Remote member
-/// of the virtual (any non-deleted artifact of that name, nested members
-/// included) is served exclusively from those members: Remote members are
-/// dropped from the packument merge AND refused on the tarball leg, so
-/// resolution and download agree — PyPI's #1600 posture, opted into per
-/// virtual. Names no hosted member owns still federate from upstream.
-pub(crate) const NPM_VIRTUAL_ISOLATE_HOSTED_NAMES_KEY: &str = "npm_virtual_isolate_hosted_names";
-
-/// Parse the stored isolate toggle. Absent means off (the legitimate
-/// unconfigured state). A present-but-unparseable value is treated as ON: it
-/// must never silently revert to union semantics (#2726's rule), and ON is the
-/// restrictive reading, so this is as fail-safe as a 503 while keeping the
-/// whole virtual — including names no hosted member owns — in service. The
-/// value is only ever written as `"true"`/`"false"`, so corruption takes a
-/// manual edit, which the next update through the API overwrites.
-fn parse_npm_virtual_isolate(repo_id: uuid::Uuid, stored: Option<&str>) -> bool {
-    match stored {
-        None => false,
-        Some(value) => value.parse::<bool>().unwrap_or_else(|e| {
-            tracing::error!(
-                repo_id = %repo_id,
-                key = NPM_VIRTUAL_ISOLATE_HOSTED_NAMES_KEY,
-                value,
-                error = %e,
-                "npm virtual isolate toggle present but unparseable; treating it as ON \
-                 (fail-safe) until it is rewritten (#3767)"
-            );
-            true
-        }),
-    }
-}
-
-/// Load the isolate toggle of an npm virtual repository (#3767). A DB error
-/// fails closed (503), as the scope-policy load does (#2726).
-pub(crate) async fn fetch_npm_virtual_isolate(
-    db: &PgPool,
-    virtual_repo_id: uuid::Uuid,
-) -> Result<bool, AppError> {
-    let stored: Option<String> = sqlx::query_scalar(
-        "SELECT value FROM repository_config WHERE repository_id = $1 AND key = $2",
-    )
-    .bind(virtual_repo_id)
-    .bind(NPM_VIRTUAL_ISOLATE_HOSTED_NAMES_KEY)
-    .fetch_optional(db)
-    .await
-    .map_err(|e| {
-        tracing::error!(
-            error = %e,
-            virtual_repo_id = %virtual_repo_id,
-            "failed to load npm virtual isolate mode; failing closed (#3767)"
-        );
-        AppError::ServiceUnavailable("npm virtual isolate mode temporarily unavailable".to_string())
-    })?;
-    Ok(parse_npm_virtual_isolate(
-        virtual_repo_id,
-        stored.as_deref(),
-    ))
-}
-
-/// True when isolate mode is on for this virtual AND a non-Remote member owns
-/// `package_name`, i.e. every Remote member must be withheld for this name on
-/// both legs (#3767). The ownership query only runs when the toggle is on, so
-/// a virtual without isolate mode pays one indexed config lookup.
-/// `non_remote_ids` are the Virtual's non-Remote leaves
-/// ([`proxy_helpers::non_remote_leaf_ids`]).
-async fn npm_virtual_isolates_name(
-    db: &PgPool,
-    virtual_repo_id: uuid::Uuid,
-    non_remote_ids: &[uuid::Uuid],
-    package_name: &str,
-) -> Result<bool, Response> {
-    let isolate = fetch_npm_virtual_isolate(db, virtual_repo_id)
-        .await
-        .map_err(IntoResponse::into_response)?;
-    if !isolate {
-        return Ok(false);
-    }
-    proxy_helpers::non_remote_ids_own_name_version(
-        db,
-        virtual_repo_id,
-        non_remote_ids,
-        package_name,
-        None,
-        "npm",
-    )
-    .await
-}
 
 /// [`npm_virtual_isolates_name`] for a caller that already read the toggle
 /// (the packument cache keys on it, so the merge must use that same value).
@@ -4151,24 +3845,6 @@ fn npm_virtual_merge_members(
         .iter()
         .filter(|m| !isolated || m.repo_type != RepositoryType::Remote)
         .collect()
-}
-
-/// Whether a virtual-repo member may serve as a candidate for
-/// `package_name`. Only Remote members are subject to the scope policy;
-/// Local/Staging members (and members with no stored policy) are always
-/// eligible. Pure so the loop wiring is unit-testable without network/DB.
-fn npm_member_eligible(
-    member_repo_type: &RepositoryType,
-    policy: Option<&NpmScopePolicy>,
-    package_name: &str,
-) -> bool {
-    if member_repo_type != &RepositoryType::Remote {
-        return true;
-    }
-    match policy {
-        Some(p) => p.allows(package_name),
-        None => true,
-    }
 }
 
 /// Return the package metadata: the full packument, or the abbreviated document
@@ -5792,26 +5468,6 @@ async fn check_remote_stored_tarball(
     Ok(())
 }
 
-/// Outcome of the npm virtual shadowing-guard ownership check
-/// (#1217 / #3646 / #3955) for the requested `name@version`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum NpmVirtualOwnership {
-    /// No non-Remote member owns the coordinate: Remote members serve
-    /// normally.
-    NotOwned,
-    /// A non-Remote member owns the NAME and every Remote member is
-    /// suppressed: either the filename carried no parseable version for it,
-    /// so the guard cannot prove which versions are owned (fail-safe, #3646),
-    /// or the virtual is in isolate mode, where a hosted-owned name never
-    /// resolves upstream (#3767).
-    OwnedNameOnly,
-    /// A non-Remote member owns this exact `name@version`; carries the
-    /// smallest `virtual_repo_members.priority` among the owning members
-    /// (lower value = higher priority). Suppression is then decided PER
-    /// REMOTE MEMBER — see [`remote_member_outranked_by_owner`].
-    OwnedAtPriority(i32),
-}
-
 /// Resolve the npm virtual shadowing-guard ownership (#1217 / #3646 /
 /// #3955) of the tarball `filename` requested under `package_name` in the
 /// Virtual repo `virtual_repo_id`. See the guard comment in `serve_tarball`
@@ -5838,168 +5494,6 @@ async fn resolve_npm_virtual_ownership(
     .await
 }
 
-/// [`resolve_npm_virtual_ownership`] over the non-Remote leaves of an
-/// expansion the caller already holds, so the guard expands the Virtual once
-/// (#5537).
-async fn resolve_npm_virtual_ownership_among(
-    db: &PgPool,
-    virtual_repo_id: uuid::Uuid,
-    non_remote_ids: &[uuid::Uuid],
-    package_name: &str,
-    filename: &str,
-) -> Result<NpmVirtualOwnership, Response> {
-    // #3767: isolate mode — a hosted-owned NAME withholds every Remote member
-    // regardless of version or priority, matching the packument merge, which
-    // drops Remote members for that name entirely. Checked BEFORE the
-    // `is_valid_npm_name` short-circuit below: hosted publish accepts names
-    // that check rejects (uppercase, e.g. `MyPackage`), and the packument leg
-    // isolates them case-insensitively, so skipping here would let the
-    // tarball leg serve upstream for a name the packument hides.
-    if npm_virtual_isolates_name(db, virtual_repo_id, non_remote_ids, package_name).await? {
-        return Ok(NpmVirtualOwnership::OwnedNameOnly);
-    }
-    if !crate::formats::npm::is_valid_npm_name(package_name) {
-        return Ok(NpmVirtualOwnership::NotOwned);
-    }
-    let Some(version) = npm_version_from_tarball_filename(package_name, filename) else {
-        // Fail-safe (#3646): no readable version, so fall back to the
-        // name-only guard rather than fan out on a shape we cannot read.
-        let owns_name = proxy_helpers::non_remote_ids_own_name_version(
-            db,
-            virtual_repo_id,
-            non_remote_ids,
-            package_name,
-            None,
-            "npm",
-        )
-        .await?;
-        return Ok(if owns_name {
-            NpmVirtualOwnership::OwnedNameOnly
-        } else {
-            NpmVirtualOwnership::NotOwned
-        });
-    };
-    let owner_min_priority = proxy_helpers::npm_virtual_owner_min_priority(
-        db,
-        virtual_repo_id,
-        non_remote_ids,
-        package_name,
-        &version,
-    )
-    .await?;
-    Ok(match owner_min_priority {
-        Some(min_priority) => NpmVirtualOwnership::OwnedAtPriority(min_priority),
-        None => NpmVirtualOwnership::NotOwned,
-    })
-}
-
-/// The members of the Virtual `virtual_repo_id` that may serve the tarball
-/// `filename` of `package_name`, in resolution order, and the shadowing
-/// guard's ownership outcome: the per-member scope policy (#2424) and the
-/// priority-aware half of the shadowing guard (#3955) applied to `members`.
-/// Remote members may then serve only when
-/// [`npm_virtual_remotes_allowed`] says so. Shared by the tarball route and
-/// the MCP pin check (#5456), so the two decide which member serves a
-/// coordinate by the same code.
-///
-/// Supply-chain shadowing guard (#1217 follow-up, ak-hv3s). When a
-/// non-Remote member of this Virtual repo owns the npm package at the
-/// requested version, Remote members it OUTRANKS are blocked from satisfying
-/// the download. `package_name` is the npm-canonical name (eg. `@types/node`
-/// or `lodash`); `artifacts.name` stores the same shape, so a direct
-/// case-insensitive comparison is what the guard performs.
-///
-/// #3646: the guard is version-aware. The virtual packument merge (#2844)
-/// advertises every member's versions, so a hosted member holding one fork
-/// build of a name must suppress Remote members only for the version it
-/// actually owns. The version comes from the invariant
-/// `<basename>-<version>.tgz` filename; a filename that does not carry this
-/// package's version keeps the name-only guard (fail-safe).
-///
-/// #3955: the guard is priority-aware. The merge keeps the FIRST —
-/// highest-priority — member's entry per version (`merge_packument_into`),
-/// so the tarball leg must serve that same member's bytes or the advertised
-/// `dist.integrity` does not match. An owning non-Remote member therefore
-/// suppresses only the Remote members it outranks; a Remote member ranked at
-/// or above every owner still surfaces.
-///
-/// #2424: the per-member npm scope policy applies to the direct-tarball path
-/// exactly as the metadata/packument loops apply it, so a client that knows
-/// the exact tarball URL (a pinned lockfile) cannot stream an out-of-scope
-/// `@scope/pkg` through a Remote member. Non-Remote members are always
-/// eligible.
-///
-/// `leaves` is the Virtual's unfiltered leaf expansion, which the owner
-/// guard and the member ranks are read from, and `members` the set that may
-/// serve (the caller's view of `leaves`): the caller expands the Virtual once
-/// for the whole decision (#5537).
-#[allow(clippy::result_large_err)]
-pub(crate) async fn npm_virtual_eligible_members(
-    db: &PgPool,
-    virtual_repo_id: uuid::Uuid,
-    leaves: &[proxy_helpers::ExpandedMember],
-    members: Vec<crate::models::repository::Repository>,
-    package_name: &str,
-    filename: &str,
-) -> Result<
-    (
-        NpmVirtualOwnership,
-        Vec<crate::models::repository::Repository>,
-    ),
-    Response,
-> {
-    let ownership = resolve_npm_virtual_ownership_among(
-        db,
-        virtual_repo_id,
-        &proxy_helpers::non_remote_leaf_ids(leaves),
-        package_name,
-        filename,
-    )
-    .await?;
-    let member_ids: Vec<uuid::Uuid> = members.iter().map(|m| m.id).collect();
-    let scope_policies = fetch_npm_scope_policies(db, &member_ids)
-        .await
-        .map_err(IntoResponse::into_response)?;
-    let members: Vec<_> = members
-        .into_iter()
-        .filter(|m| npm_member_eligible(&m.repo_type, scope_policies.get(&m.id), package_name))
-        .collect();
-    let members = match ownership {
-        NpmVirtualOwnership::OwnedAtPriority(owner_min_priority) => {
-            let member_priorities = proxy_helpers::virtual_member_ranks(leaves);
-            members
-                .into_iter()
-                .filter(|m| {
-                    m.repo_type != RepositoryType::Remote
-                        || !remote_member_outranked_by_owner(
-                            owner_min_priority,
-                            member_priorities.get(&m.id).copied(),
-                        )
-                })
-                .collect()
-        }
-        _ => members,
-    };
-    Ok((ownership, members))
-}
-
-/// Whether a Remote member of `members` (as
-/// [`npm_virtual_eligible_members`] left them) may serve at all. `false` is
-/// the load-bearing security primitive: the resolver gets no proxy service
-/// and every Remote member is skipped.
-pub(crate) fn npm_virtual_remotes_allowed(
-    ownership: NpmVirtualOwnership,
-    members: &[crate::models::repository::Repository],
-) -> bool {
-    match ownership {
-        NpmVirtualOwnership::NotOwned => true,
-        NpmVirtualOwnership::OwnedNameOnly => false,
-        NpmVirtualOwnership::OwnedAtPriority(_) => members
-            .iter()
-            .any(|m| m.repo_type == RepositoryType::Remote),
-    }
-}
-
 /// The proxy service handed to the virtual tarball resolver for a given
 /// ownership outcome, over the member list the guard already filtered.
 /// `None` is the load-bearing security primitive: it withholds every
@@ -6011,19 +5505,6 @@ fn npm_virtual_resolver_proxy<'a>(
     proxy: Option<&'a crate::services::proxy_service::ProxyService>,
 ) -> Option<&'a crate::services::proxy_service::ProxyService> {
     proxy.filter(|_| npm_virtual_remotes_allowed(ownership, members))
-}
-
-/// The npm shadowing-guard suppression rule (#3955), the #2311 PyPI rule
-/// ported to npm: an owning non-Remote member suppresses a Remote member
-/// only when it OUTRANKS it (strictly lower priority value). A Remote
-/// member at equal or higher priority still surfaces — the operator
-/// explicitly ranked the upstream at or above the local owner, and the
-/// priority-aware packument merge (#2844) advertises that same winner's
-/// `dist.integrity` for the version, so the two legs of the virtual agree
-/// and npm's SRI check passes. A Remote member with no priority row fails
-/// safe: treated as outranked (suppressed), the pre-#3955 posture.
-fn remote_member_outranked_by_owner(owner_min_priority: i32, remote_priority: Option<i32>) -> bool {
-    owner_min_priority < remote_priority.unwrap_or(i32::MAX)
 }
 
 /// The version in a registry tarball file name, `<unscoped name>-<version>.tgz`,
@@ -6786,21 +6267,6 @@ async fn correct_cached_tarball_content_type(db: &PgPool, repository_id: uuid::U
 // `scanner_service` — this section only supplies the npm-specific fetch,
 // synthetic-artifact shape, and response builder.
 // ---------------------------------------------------------------------------
-
-/// The npm version a tarball filename encodes for `package_name`, per the
-/// registry's invariant filename shape `{basename}-{version}.tgz` (#3003).
-///
-/// `basename` is the unscoped half of the name (`@acme/widget` → `widget`), so
-/// this resolves scoped and unscoped packages identically. Returns `None` when
-/// the filename does not have that shape for this package — which the serve
-/// path treats as inconclusive rather than guessing, because the version is
-/// half of the identity the CVE engine must grade.
-fn npm_version_from_tarball_filename(package_name: &str, filename: &str) -> Option<String> {
-    let basename = package_name.rsplit('/').next().unwrap_or(package_name);
-    let stem = filename.strip_suffix(".tgz")?;
-    let version = stem.strip_prefix(&format!("{basename}-"))?;
-    (!version.is_empty()).then(|| version.to_string())
-}
 
 /// Whether the identity a tarball claims for itself agrees with the coordinate
 /// it is being served at (#3003).
@@ -8127,45 +7593,6 @@ fn rows_not_kept<'a>(
     rows.iter()
         .filter(|r| r.version.as_ref().is_some_and(|v| !kept.contains(v)))
         .collect()
-}
-
-/// Drop every dist-tag of `package` that points at one of `versions` once no
-/// live `artifacts` row of that version is left in the repository (#5604).
-///
-/// Shared by `npm unpublish` and every soft delete that goes through
-/// `ArtifactService::finish_delete` (the REST artifact delete included), so a
-/// tag can never outlive the version it names: a stale `latest` would
-/// otherwise come back into force the moment that version is republished,
-/// overriding the semver-derived `latest` of newer versions. `latest` is not
-/// rewritten here; once its tag is gone the packument derives it again from
-/// the versions that are left ([`derive_latest_version`]). A no-op for a
-/// package without a dist-tags row (every non-npm artifact).
-pub(crate) async fn drop_dist_tags_for_deleted_versions(
-    db: &PgPool,
-    repo_id: uuid::Uuid,
-    package: &str,
-    versions: &[String],
-) -> sqlx::Result<()> {
-    if versions.is_empty() {
-        return Ok(());
-    }
-    sqlx::query(
-        "UPDATE npm_dist_tags t SET tags = COALESCE( \
-             (SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(t.tags) e \
-              WHERE NOT (e.value #>> '{}' = ANY($3) AND NOT EXISTS ( \
-                  SELECT 1 FROM artifacts a \
-                  WHERE a.repository_id = t.repository_id AND a.name = t.name \
-                    AND a.version = e.value #>> '{}' AND a.is_deleted = false))), \
-             '{}'::jsonb), updated_at = NOW() \
-         WHERE t.repository_id = $1 AND t.name = $2 \
-           AND EXISTS (SELECT 1 FROM jsonb_each(t.tags) e WHERE e.value #>> '{}' = ANY($3))",
-    )
-    .bind(repo_id)
-    .bind(package)
-    .bind(versions)
-    .execute(db)
-    .await?;
-    Ok(())
 }
 
 /// Remove `rows` through `ArtifactService` (soft delete, audit,

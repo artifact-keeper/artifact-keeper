@@ -24,7 +24,6 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -1476,7 +1475,7 @@ impl LabelVerdict {
 /// The labels of the image a pin names, read from the backing repository's
 /// stored manifest and config blob (never fetched).
 async fn pin_labels(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     pin: &PackagePin,
 ) -> std::result::Result<BTreeMap<String, String>, String> {
     let digest = pin
@@ -1495,7 +1494,7 @@ async fn pin_labels(
         .storage_for_repo(&crate::storage::StorageLocation { backend, path })
         .map_err(|e| e.to_string())?;
     let db = &state.db;
-    use crate::api::handlers::image_builds::{
+    use crate::services::oci_manifest_store::{
         blob_recorded_in_repository, manifest_recorded_in_repository,
     };
     let doc = crate::services::oci_inspect::inspect(
@@ -1515,7 +1514,7 @@ async fn pin_labels(
 
 /// Label verdicts of every OCI pin, `(index, verdict)`.
 async fn label_verdicts(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     server_name: &str,
     pins: &[PackagePin],
 ) -> Vec<(usize, LabelVerdict)> {
@@ -1604,15 +1603,6 @@ impl LintRefusal {
     }
 }
 
-impl IntoResponse for LintRefusal {
-    fn into_response(self) -> Response {
-        if let LintRefusal::Internal(cause) = &self {
-            tracing::error!(error = %cause, "MCP lint failed");
-        }
-        crate::api::handlers::mcp::problem(self.status(), self.code(), &self.detail(), self.extra())
-    }
-}
-
 /// Refuse when any finding blocks.
 pub fn refuse_blocking(findings: &[LintFinding]) -> std::result::Result<(), LintRefusal> {
     let blocking: Vec<LintFinding> = findings
@@ -1653,7 +1643,7 @@ impl McpLintScanner {
     /// mismatched image label. Returns the findings to record once the
     /// version exists ([`record_lint_findings`] with [`SERVER_JSON_SOURCE`]).
     pub async fn check_publish(
-        state: &crate::api::SharedState,
+        state: &crate::services::app_state::SharedState,
         repo_id: Uuid,
         server: &ServerJson,
         pins: &[PackagePin],
@@ -1690,7 +1680,7 @@ impl McpLintScanner {
 /// record both sources. For write paths that do not go through hosted
 /// publish (Remote ingest, admin edit, a rule change).
 pub async fn lint_stored_version(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     artifact_id: Uuid,
 ) -> Result<LintRecord> {
     let row: Option<(Uuid, Value, bool)> = sqlx::query_as(
@@ -1892,7 +1882,7 @@ pub async fn record_lint_findings(
     carried.extend(fresh);
     carried.sort();
     let raw: Vec<RawFinding> = carried.iter().map(StoredFinding::raw).collect();
-    let counts = crate::api::handlers::security::tally_severities(&raw);
+    let counts = crate::services::scan_types::tally_severities(&raw);
     let scan_id: Uuid = sqlx::query_scalar(
         "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              findings_count, critical_count, high_count, medium_count, low_count, info_count, \
@@ -3136,7 +3126,10 @@ mod tests {
             (500, "internal error")
         );
         assert_eq!(internal.extra(), json!({}));
-        assert_eq!(internal.into_response().status(), 500);
+        assert_eq!(
+            crate::api::handlers::mcp::lint_refusal(internal).status(),
+            500
+        );
     }
 
     #[test]

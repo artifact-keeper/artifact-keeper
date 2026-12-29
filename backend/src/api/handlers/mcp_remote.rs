@@ -18,14 +18,14 @@ use crate::api::handlers::repositories::{
     hide_write_denial_from_non_readers, require_config_visible, require_repo_admin,
     require_repo_write_access,
 };
-use crate::api::middleware::auth::AuthExtension;
-use crate::api::SharedState;
-use crate::error::{AppError, Result};
-use crate::services::mcp_catalog::{
+use crate::api::mcp::catalog::{
     self as catalog, BulkAction, BulkDecideResult, BulkResult, CatalogItem, CatalogPage,
     CatalogQuery, CatalogView, Decision, DecisionResult,
 };
-use crate::services::mcp_remote::{self, SyncError, SyncState};
+use crate::api::mcp::remote::{self as mcp_remote, SyncError, SyncState};
+use crate::api::middleware::auth::AuthExtension;
+use crate::api::SharedState;
+use crate::error::{AppError, Result};
 use crate::services::repository_service::RepositoryService;
 
 pub fn repo_router() -> Router<SharedState> {
@@ -80,10 +80,10 @@ fn require_auth(auth: Option<AuthExtension>) -> Result<AuthExtension> {
     components(schemas(
         CatalogPage,
         CatalogItem,
-        crate::services::mcp_catalog::CatalogPin,
-        crate::services::mcp_catalog::CatalogVersion,
-        crate::services::mcp_catalog::CatalogSummary,
-        crate::services::mcp_catalog::CatalogLint,
+        crate::api::mcp::catalog::CatalogPin,
+        crate::api::mcp::catalog::CatalogVersion,
+        crate::api::mcp::catalog::CatalogSummary,
+        crate::api::mcp::catalog::CatalogLint,
         Decision,
         DecisionResult,
         BulkResult,
@@ -96,11 +96,11 @@ fn require_auth(auth: Option<AuthExtension>) -> Result<AuthExtension> {
         PinRequest,
         ApprovalRequestBody,
         SyncAcceptedResponse,
-        crate::services::mcp_seed::SeedRequest,
-        crate::services::mcp_seed::SeedServer,
-        crate::services::mcp_seed::SeedAccepted,
-        crate::services::mcp_seed::SeedJob,
-        crate::services::mcp_seed::SeedItem,
+        crate::api::mcp::seed::SeedRequest,
+        crate::api::mcp::seed::SeedServer,
+        crate::api::mcp::seed::SeedAccepted,
+        crate::api::mcp::seed::SeedJob,
+        crate::api::mcp::seed::SeedItem,
         PendingSummary,
         PendingRepository,
     ))
@@ -746,9 +746,9 @@ async fn triggering_repo(state: &SharedState, auth: &AuthExtension, key: &str) -
     context_path = "/api/v1/repositories",
     tag = "mcp",
     params(("key" = String, Path, description = "Remote MCP repository key")),
-    request_body = crate::services::mcp_seed::SeedRequest,
+    request_body = crate::api::mcp::seed::SeedRequest,
     responses(
-        (status = 202, body = crate::services::mcp_seed::SeedAccepted, description = "Seed job accepted; poll `statusUrl`"),
+        (status = 202, body = crate::api::mcp::seed::SeedAccepted, description = "Seed job accepted; poll `statusUrl`"),
         (status = 400, description = "Empty or invalid list, or more than 500 entries"),
         (status = 404, description = "Not a Remote MCP repository the caller administers"),
         (status = 409, description = "Scheduled upstream jobs are paused, or the Remote is cache-only"),
@@ -760,16 +760,15 @@ pub async fn start_seed(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(key): Path<String>,
-    Json(req): Json<crate::services::mcp_seed::SeedRequest>,
+    Json(req): Json<crate::api::mcp::seed::SeedRequest>,
 ) -> Result<(
     axum::http::StatusCode,
-    Json<crate::services::mcp_seed::SeedAccepted>,
+    Json<crate::api::mcp::seed::SeedAccepted>,
 )> {
     let auth = require_auth(auth)?;
     let repo = triggering_repo(&state, &auth, &key).await?;
     let accepted =
-        crate::services::mcp_seed::start(&state, repo, &req.servers, req.reason, auth.user_id)
-            .await?;
+        crate::api::mcp::seed::start(&state, repo, &req.servers, req.reason, auth.user_id).await?;
     Ok((axum::http::StatusCode::ACCEPTED, Json(accepted)))
 }
 
@@ -784,7 +783,7 @@ pub async fn start_seed(
         ("job_id" = Uuid, Path, description = "Seed job id"),
     ),
     responses(
-        (status = 200, body = crate::services::mcp_seed::SeedJob),
+        (status = 200, body = crate::api::mcp::seed::SeedJob),
         (status = 404, description = "Repository or job not found"),
     )
 )]
@@ -793,11 +792,11 @@ pub async fn get_seed(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((key, job_id)): Path<(String, Uuid)>,
-) -> Result<Json<crate::services::mcp_seed::SeedJob>> {
+) -> Result<Json<crate::api::mcp::seed::SeedJob>> {
     let auth = require_auth(auth)?;
     let repo = readable_repo(&state, &auth, &key).await?;
     Ok(Json(
-        crate::services::mcp_seed::load(&state.db, &repo, job_id).await?,
+        crate::api::mcp::seed::load(&state.db, &repo, job_id).await?,
     ))
 }
 
@@ -1287,7 +1286,7 @@ mod tests {
             .execute(&env.fx.pool)
             .await
             .unwrap();
-        crate::services::mcp_catalog::after_generic_status(
+        crate::api::mcp::catalog::after_generic_status(
             &env.state,
             &[Uuid::parse_str(&a_id).unwrap()],
             "approved",
@@ -1614,13 +1613,13 @@ mod tests {
             .await
             .unwrap();
         // A drifted version of c.
-        crate::services::mcp_remote::upsert_row(
+        crate::api::mcp::remote::upsert_row(
             &env.fx.pool,
             env.fx.repo_id,
             "com.other/c",
             "1.0.0",
             "review",
-            crate::services::mcp_remote::ANY_STATUS,
+            crate::api::mcp::remote::ANY_STATUS,
             "content drift",
             &serde_json::json!({"kind": "mcp_version"}),
             None,
@@ -1789,7 +1788,7 @@ mod tests {
             "status mirrored"
         );
         // The same drift is recorded once.
-        let again = crate::services::mcp_remote::sync_repo(
+        let again = crate::api::mcp::remote::sync_repo(
             &env.state,
             &proxy_helpers::resolve_repo_by_key(&env.fx.pool, &env.fx.repo_key, &["mcp"], "x")
                 .await
@@ -1806,20 +1805,20 @@ mod tests {
             .execute(&env.fx.pool)
             .await
             .unwrap();
-        let due = crate::services::mcp_remote::due_repositories(&env.fx.pool, 3600)
+        let due = crate::api::mcp::remote::due_repositories(&env.fx.pool, 3600)
             .await
             .unwrap();
         assert!(due.contains(&env.fx.repo_key));
         // Only this test's repository: the shared test database holds other
         // tests' Remotes, which are due too, and syncing them here would hold
         // their sync locks under those tests (409 on their own sync).
-        crate::services::mcp_remote::sync_each(
+        crate::api::mcp::remote::sync_each(
             &env.state,
             std::slice::from_ref(&env.fx.repo_key),
             &tokio_util::sync::CancellationToken::new(),
         )
         .await;
-        let due = crate::services::mcp_remote::due_repositories(&env.fx.pool, 3600)
+        let due = crate::api::mcp::remote::due_repositories(&env.fx.pool, 3600)
             .await
             .unwrap();
         assert!(!due.contains(&env.fx.repo_key));
@@ -1935,7 +1934,7 @@ mod tests {
             waited
         };
         let (synced, waited) = tokio::join!(
-            crate::services::mcp_remote::sync_repo(&env.state, &repo),
+            crate::api::mcp::remote::sync_repo(&env.state, &repo),
             commit_once_waited_for
         );
         let synced = synced.unwrap();
@@ -1974,7 +1973,7 @@ mod tests {
         // A held lock answers 409.
         let lease = crate::services::cluster_lock::ClusterLock::try_acquire(
             &crate::services::cluster_lock::PgAdvisoryLock::new(env.fx.pool.clone()),
-            crate::services::mcp_remote::SYNC_LOCK_CLASS,
+            crate::api::mcp::remote::SYNC_LOCK_CLASS,
             crate::services::cluster_lock::lease_object_id(&format!(
                 "mcp-remote-sync/{}",
                 env.fx.repo_id
@@ -2174,7 +2173,7 @@ mod tests {
 
     #[test]
     fn pass_unfinished_compares_start_and_finish_6390() {
-        use crate::services::mcp_remote::{pass_unfinished, SyncState};
+        use crate::api::mcp::remote::{pass_unfinished, SyncState};
         let t = |s: i64| chrono::DateTime::from_timestamp(1_700_000_000 + s, 0).unwrap();
         let st = |started, finished| SyncState {
             last_started_at: started,
@@ -2208,8 +2207,8 @@ mod tests {
             .await;
         let pool = env.fx.pool.clone();
         let lock = (
-            i64::from(crate::services::mcp_remote::SYNC_LOCK_CLASS),
-            i64::from(crate::services::mcp_remote::lock_object_id(env.fx.repo_id) as u32),
+            i64::from(crate::api::mcp::remote::SYNC_LOCK_CLASS),
+            i64::from(crate::api::mcp::remote::lock_object_id(env.fx.repo_id) as u32),
         );
 
         let (s, b) = env.admin("POST", "/sync", None).await;
@@ -2232,7 +2231,7 @@ mod tests {
                 .unwrap()
                 .with_timezone(&chrono::Utc);
         let recorded_while_held =
-            crate::services::mcp_remote::record_interrupted_pass(&pool, env.fx.repo_id, started)
+            crate::api::mcp::remote::record_interrupted_pass(&pool, env.fx.repo_id, started)
                 .await
                 .unwrap();
 
@@ -2293,7 +2292,7 @@ mod tests {
         assert_eq!(ended["running"], false, "{ended}");
         assert_eq!(
             ended["lastError"],
-            crate::services::mcp_remote::INTERRUPTED_PASS_ERROR,
+            crate::api::mcp::remote::INTERRUPTED_PASS_ERROR,
             "the pass that lost its lock is reported with the previous pass's state: {ended}"
         );
         assert_eq!(ended["lastStartedAt"], running["lastStartedAt"], "{ended}");
@@ -2314,7 +2313,7 @@ mod tests {
     #[tokio::test]
     async fn stale_pass_does_not_overwrite_a_newer_pass_6390() {
         let Some(env) = Env::new().await else { return };
-        crate::services::mcp_remote::set_lease_check_interval_for_tests(60);
+        crate::api::mcp::remote::set_lease_check_interval_for_tests(60);
         Mock::given(method("GET"))
             .respond_with(
                 ResponseTemplate::new(200)
@@ -2332,8 +2331,8 @@ mod tests {
             .await;
         let pool = env.fx.pool.clone();
         let lock = (
-            i64::from(crate::services::mcp_remote::SYNC_LOCK_CLASS),
-            i64::from(crate::services::mcp_remote::lock_object_id(env.fx.repo_id) as u32),
+            i64::from(crate::api::mcp::remote::SYNC_LOCK_CLASS),
+            i64::from(crate::api::mcp::remote::lock_object_id(env.fx.repo_id) as u32),
         );
 
         let (s, b) = env.admin("POST", "/sync", None).await;
@@ -2362,7 +2361,7 @@ mod tests {
         .unwrap();
         // Wait for the lock to be gone, then B runs to the end.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while crate::services::mcp_remote::sync_running(&pool, env.fx.repo_id)
+        while crate::api::mcp::remote::sync_running(&pool, env.fx.repo_id)
             .await
             .unwrap()
             && std::time::Instant::now() < deadline
@@ -2374,7 +2373,7 @@ mod tests {
                 .await
                 .ok()
                 .unwrap();
-        let b_result = crate::services::mcp_remote::sync_repo(&env.state, &repo).await;
+        let b_result = crate::api::mcp::remote::sync_repo(&env.state, &repo).await;
         let (_, after_b) = env.admin("GET", "/sync", None).await;
         // A's delayed page arrives 2 s after A asked; give A time to finish.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -2439,7 +2438,7 @@ mod tests {
                 .await
                 .ok()
                 .unwrap();
-        let result = crate::services::mcp_remote::sync_repo(&env.state, &repo).await;
+        let result = crate::api::mcp::remote::sync_repo(&env.state, &repo).await;
         let (_, st) = env.admin("GET", "/sync", None).await;
         crate::api::handlers::test_db_helpers::drop_test_trigger(
             &pool,
@@ -2584,7 +2583,7 @@ mod tests {
 
         // The scheduler's pass over the due cache-only Remote: the upstream
         // gate refuses its first page before any request.
-        crate::services::mcp_remote::sync_each(
+        crate::api::mcp::remote::sync_each(
             &env.state,
             std::slice::from_ref(&cache_only_key),
             &tokio_util::sync::CancellationToken::new(),
@@ -2595,7 +2594,7 @@ mod tests {
             0,
             "a cache-only Remote contacted upstream"
         );
-        let st = crate::services::mcp_remote::load_state(&env.fx.pool, cache_only)
+        let st = crate::api::mcp::remote::load_state(&env.fx.pool, cache_only)
             .await
             .unwrap();
         assert!(
@@ -2607,7 +2606,7 @@ mod tests {
         );
 
         // Positive control: the online Remote's pass does reach the upstream.
-        crate::services::mcp_remote::sync_each(
+        crate::api::mcp::remote::sync_each(
             &env.state,
             std::slice::from_ref(&online_key),
             &tokio_util::sync::CancellationToken::new(),
@@ -2621,7 +2620,7 @@ mod tests {
     }
 
     async fn mcp_remote_due(env: &Env) -> Vec<String> {
-        crate::services::mcp_remote::due_repositories(&env.fx.pool, 3600)
+        crate::api::mcp::remote::due_repositories(&env.fx.pool, 3600)
             .await
             .unwrap()
     }
@@ -2645,7 +2644,7 @@ mod tests {
         let mut gate = crate::services::upstream_pause::UpstreamPauseGate::new(
             crate::services::upstream_pause::MCP_REMOTE_SYNC_JOB,
         );
-        let ran = crate::services::mcp_remote::scheduler_tick(&env.state, 3600, &mut gate).await;
+        let ran = crate::api::mcp::remote::scheduler_tick(&env.state, 3600, &mut gate).await;
         crate::services::upstream_pause::set_env_default(false);
         assert!(!ran, "a paused tick ran");
         assert_eq!(env.upstream_requests().await, 0);
@@ -3206,8 +3205,8 @@ mod tests {
     /// under owned by a row of a second Remote, so the store is refused by
     /// the cross-repository write guard.
     async fn squat_shared_key(env: &mut Env, shared: &serde_json::Value) {
-        let admitted = crate::services::mcp_remote::admit_upstream(
-            &crate::services::mcp_remote::parse_entry(shared).expect("entry"),
+        let admitted = crate::api::mcp::remote::admit_upstream(
+            &crate::api::mcp::remote::parse_entry(shared).expect("entry"),
         )
         .expect("admitted");
         let key = crate::formats::mcp::storage_key(

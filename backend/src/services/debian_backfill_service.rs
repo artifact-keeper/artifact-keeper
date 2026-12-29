@@ -273,7 +273,7 @@ impl DebianBackfillService {
                     crate::services::migration_worker::debian_destination_path(&row.path, None);
                 let relocate = target_path != row.path;
 
-                let package = match crate::api::handlers::debian::finalize_from_storage(
+                let package = match crate::services::debian_package::finalize_from_storage(
                     &target_path,
                     storage.as_ref(),
                     &row.storage_key,
@@ -346,7 +346,7 @@ impl DebianBackfillService {
                     );
                     continue;
                 }
-                crate::api::handlers::debian::record_debian_package_extras(
+                crate::services::debian_package::record_debian_package_extras(
                     &self.db,
                     repo.id,
                     artifact_id,

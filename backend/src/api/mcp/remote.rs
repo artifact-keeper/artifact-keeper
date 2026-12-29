@@ -40,11 +40,11 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
-use crate::api::SharedState;
 use crate::formats::mcp::{
     self as fmt, McpError, PackagePin, PackagePolicy, RegistryState, ServerJson, ServerStatus,
 };
 use crate::models::repository::RepositoryFormat;
+use crate::services::app_state::SharedState;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
 };
@@ -1034,7 +1034,7 @@ async fn pin_packages(
         // `artifacts` (OCI pulls write manifest rows and resolve above).
         if let (Err(McpError::PackageNotFound { .. }), Some(repo)) = (&found, mapped) {
             if pkg.registry_type != "oci" {
-                match crate::services::mcp_resolver::cached_pin_through(
+                match crate::api::mcp::resolver::cached_pin_through(
                     &run.state.db,
                     repo,
                     index,

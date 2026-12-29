@@ -789,7 +789,7 @@ pub async fn files_under_prefixes(
     }
     let patterns: Vec<String> = path_prefixes
         .iter()
-        .map(|p| crate::api::handlers::like_any_overmatch_accepted(format!("{}%", p)))
+        .map(|p| crate::util::sql_like::like_any_overmatch_accepted(format!("{}%", p)))
         .collect();
 
     // Runtime-checked (not `query!`): keeps the offline `.sqlx` cache

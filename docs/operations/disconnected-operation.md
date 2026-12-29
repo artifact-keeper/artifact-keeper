@@ -41,7 +41,7 @@ starts outbound work that an operator turned off.
 | `environment_reeval` | OSV (`query_osv_detailed`), when advisory deltas are pending. Runs every 60 s. | `backend/src/services/scheduler_service.rs`, "Environment advisory re-evaluation" |
 | `npm_upstream_feed` | npm's replication feed (`NPM_UPSTREAM_FEED_URL`), when `NPM_UPSTREAM_FEED_ENABLED=true`. While the switch is on, the consumer also releases its leadership. | `backend/src/services/upstream_feed.rs`, `FeedConsumer::run` |
 | `peer_sync` | Peer instances: push and mirror replication transfers, and the scheduled `mirror` passes that queue them (#5342). Queued tasks stay queued; a schedule that comes due while paused runs once after resume. Runs every 10 s (schedules checked every 60 s). | `backend/src/services/sync_worker.rs`, `spawn_sync_worker` |
-| `mcp_remote_sync` | The upstream MCP registry of each Remote MCP repository. The per-repository cursor survives a paused tick, so the sync resumes from it. | `backend/src/services/mcp_remote.rs`, `spawn` |
+| `mcp_remote_sync` | The upstream MCP registry of each Remote MCP repository. The per-repository cursor survives a paused tick, so the sync resumes from it. | `backend/src/api/mcp/remote.rs`, `spawn` |
 
 ## Popularity lookups: an internal mirror, or off
 

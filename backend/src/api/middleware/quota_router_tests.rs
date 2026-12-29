@@ -45,7 +45,9 @@ impl Fx {
         for format in formats {
             repos.push(tdh::create_repo(&pool, "local", format).await);
         }
-        let base = super::storage::instance_used_bytes(&pool).await.unwrap();
+        let base = crate::services::quota::storage::instance_used_bytes(&pool)
+            .await
+            .unwrap();
         let quota = base + 4 * GIB as u64;
         let state = tdh::build_state_with(pool.clone(), repos[0].2.to_str().unwrap(), |c| {
             c.max_upload_size_bytes = MAX_UPLOAD;
@@ -166,7 +168,7 @@ impl Fx {
             tdh::cleanup_member_repo(&self.pool, *id, dir).await;
         }
         tdh::cleanup_user(&self.pool, self.user_id).await;
-        super::storage::install(&crate::config::QuotaSettings::default());
+        crate::services::quota::storage::install(&crate::config::QuotaSettings::default());
     }
 }
 
@@ -464,7 +466,7 @@ async fn transfer_quota_through_the_router_5912() {
         .unwrap()
         .parse()
         .unwrap();
-    let expected = super::transfer::retry_after_secs(chrono::Utc::now());
+    let expected = crate::services::quota::transfer::retry_after_secs(chrono::Utc::now());
     assert!(retry.abs_diff(expected) <= 5, "{retry} vs {expected}");
     let body = json(&body);
     assert_eq!(body["code"], "TRANSFER_QUOTA_EXCEEDED");
@@ -492,7 +494,7 @@ async fn transfer_quota_through_the_router_5912() {
     assert_eq!(quota["transfer_quota"]["hard_limit_bytes"], 120);
 
     // The month's row is shared; clean it for the next run.
-    let period = super::transfer::period_start(chrono::Utc::now());
+    let period = crate::services::quota::transfer::period_start(chrono::Utc::now());
     sqlx::query(
         "UPDATE transfer_quota_usage SET bytes = GREATEST(bytes - 140, 0) WHERE period_start = $1",
     )

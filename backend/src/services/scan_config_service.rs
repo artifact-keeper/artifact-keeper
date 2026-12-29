@@ -1,5 +1,6 @@
 //! Service for managing per-repository scan configurations.
 
+use axum::response::{IntoResponse, Response};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -573,6 +574,116 @@ pub(crate) fn proxy_severity_gate_for_row(
         return ProxySeverityGate::RecordOnly;
     }
     ProxySeverityGate::from_config(block_on_policy_violation, severity_threshold)
+}
+
+/// The scan-on-proxy policy a scanning Virtual member is served under: the
+/// stricter-of-two action and the combined severity gate (#4100).
+pub(crate) type MemberScanPolicy = (
+    crate::services::proxy_scan_service::ProxyScanAction,
+    crate::services::proxy_scan_service::ProxySeverityGate,
+);
+
+/// One `scan_configs` row as the proxy scan policy reads it:
+/// `(scan_on_proxy, proxy_scan_action, block_on_policy_violation,
+/// severity_threshold)`.
+pub(crate) type ScanConfigRow = (bool, String, bool, String);
+
+/// The scan-on-proxy policy a DIRECT Remote pull is served under, or `None`
+/// when the repository has not enabled scan-on-proxy (#4102): the check every
+/// format's Remote arm runs before choosing the gate over its streaming path.
+///
+/// One `scan_configs` read for the flag, the action and the severity gate,
+/// mapped by [`scan_policy_from_row`], the same mapping the Virtual walk's
+/// [`virtual_member_scan_policies`] uses, so a member and a direct pull of the
+/// same repository resolve one policy. A missing row is scanning off. An
+/// UNREADABLE row fails closed with a retryable 503 (#4365 item 5): reading
+/// the flag as off would stream the pull unscanned for as long as the database
+/// is failing, which is the opposite of what the Virtual walk and the generic
+/// download route do.
+pub(crate) async fn remote_scan_policy(
+    db: &PgPool,
+    repo_id: Uuid,
+) -> std::result::Result<Option<MemberScanPolicy>, Response> {
+    let rows = read_scan_config_rows(db, repo_id, &[repo_id]).await?;
+    Ok(direct_policy_from_rows(&rows, repo_id))
+}
+
+/// The DB-free half of [`remote_scan_policy`]: `repo_id`'s own row, if any,
+/// mapped by [`scan_policy_from_row`]; a missing row or a disabled flag is
+/// `None`.
+pub(crate) fn direct_policy_from_rows(
+    rows: &[(Uuid, ScanConfigRow)],
+    repo_id: Uuid,
+) -> Option<MemberScanPolicy> {
+    let (enabled, action, gate) =
+        scan_policy_from_row(rows.iter().find(|r| r.0 == repo_id).map(|r| &r.1));
+    enabled.then_some((action, gate))
+}
+
+/// The retryable 503 every proxy serve path answers when the scan-on-proxy
+/// configuration cannot be read (#4365 item 5).
+pub(crate) fn scan_config_unreadable() -> Response {
+    AppError::ServiceUnavailable(
+        "scan-on-proxy configuration is temporarily unreadable".to_string(),
+    )
+    .into_response()
+}
+
+/// `(enabled, action, severity_gate)` for one repository's `scan_configs`
+/// row. A missing row is disabled / fail-open / block-on-any, the column
+/// defaults. Shared by the direct and the Virtual policy reads.
+pub(crate) fn scan_policy_from_row(
+    row: Option<&ScanConfigRow>,
+) -> (
+    bool,
+    crate::services::proxy_scan_service::ProxyScanAction,
+    crate::services::proxy_scan_service::ProxySeverityGate,
+) {
+    use crate::services::proxy_scan_service::{ProxyScanAction, ProxySeverityGate};
+    row.map(|(enabled, action, block, threshold)| {
+        (
+            *enabled,
+            ProxyScanAction::from_db(action),
+            proxy_severity_gate_for_row(*block, threshold, action),
+        )
+    })
+    .unwrap_or((
+        false,
+        ProxyScanAction::FailOpen,
+        ProxySeverityGate::BlockOnAny,
+    ))
+}
+
+/// `scan_configs` rows for `ids`, keyed by repository id, in ONE read: the
+/// only query the proxy scan policy runs, for a direct pull (one id) and a
+/// Virtual walk alike. An unreadable config is the retryable 503 of
+/// [`scan_config_unreadable`]: whether any side is fail-closed is exactly
+/// what cannot be read, so the caller must not serve unscanned.
+/// `context_id` (the pulled repository) only labels the log line.
+async fn read_scan_config_rows(
+    db: &PgPool,
+    context_id: Uuid,
+    ids: &[Uuid],
+) -> std::result::Result<Vec<(Uuid, ScanConfigRow)>, Response> {
+    let rows: Vec<(Uuid, bool, String, bool, String)> = sqlx::query_as(
+        r#"SELECT repository_id, scan_on_proxy, proxy_scan_action,
+                  block_on_policy_violation, severity_threshold
+           FROM scan_configs WHERE repository_id = ANY($1)"#,
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            repo_id = %context_id, error = %e,
+            "could not read the scan-on-proxy config; failing the pull closed (#4365)"
+        );
+        scan_config_unreadable()
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, enabled, action, block, threshold)| (id, (enabled, action, block, threshold)))
+        .collect())
 }
 
 #[cfg(ak_test_shard = "services-2")]

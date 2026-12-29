@@ -2,7 +2,7 @@
 //!
 //! One structured value, [`QuotaRefusal`], renders all of them: the backend's
 //! standard error object (`code`, `message`) plus the figures a client or
-//! the web UI needs to explain the refusal. [`super::http::quota_envelope`]
+//! the web UI needs to explain the refusal. `quota_envelope`
 //! rewrites it into the native shape of the two formats whose clients only
 //! read their own: the OCI error envelope on `/v2` and npm's `error` field.
 //!
@@ -38,8 +38,70 @@ use axum::Json;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value};
 
-use super::format_bytes;
-use crate::services::repository_service::{QuotaDenial, QuotaScope};
+/// `part / whole` as a percentage with two decimals, `None` for an unset
+/// (zero) whole.
+pub(crate) fn percent(part: u64, whole: u64) -> Option<f64> {
+    if whole == 0 {
+        return None;
+    }
+    Some(((part as f64 / whole as f64) * 10_000.0).round() / 100.0)
+}
+
+/// Bytes for a message: binary units with one decimal (`10.0 GiB`), so the
+/// figures match how the limits are configured.
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 4] = [
+        ("TiB", 1 << 40),
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1 << 10),
+    ];
+    for (unit, size) in UNITS {
+        if bytes >= size {
+            return format!("{:.1} {unit}", bytes as f64 / size as f64);
+        }
+    }
+    if bytes == 1 {
+        "1 byte".to_string()
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+/// Which storage quota rejected an upload (#2474).
+///
+/// A repository's own `quota_bytes`, its project's `quota_bytes` and the
+/// instance-wide `STORAGE_QUOTA_BYTES` are enforced independently: an upload
+/// must fit under all of them. The repository quota is evaluated first, then
+/// the project's, then the instance's, so when several would be exceeded the
+/// narrowest reason is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaScope {
+    /// The target repository's own `quota_bytes`.
+    Repository,
+    /// The aggregate `quota_bytes` of the project the repository belongs to,
+    /// summed over every repository assigned to that project.
+    Project,
+    /// The instance-wide storage quota (`STORAGE_QUOTA_BYTES`).
+    Instance,
+    /// Not a quota: the storage volume is at `STORAGE_DISK_BLOCK_PERCENT`
+    /// (#5191). `limit_bytes` is the volume's capacity, `used_bytes` what is
+    /// in use, `threshold_percent` the block threshold. Checked before every
+    /// other scope, from a cached reading.
+    Disk,
+}
+
+impl QuotaScope {
+    /// Client-facing reason for a quota rejection in this scope.
+    pub fn exceeded_message(self) -> &'static str {
+        match self {
+            QuotaScope::Repository => "Repository storage quota exceeded",
+            QuotaScope::Project => "Project storage quota exceeded",
+            QuotaScope::Instance => "Storage quota reached",
+            QuotaScope::Disk => QuotaRefusal::DISK_MESSAGE,
+        }
+    }
+}
 
 /// Which limit refused the request; also the `kind` label of
 /// `ak_quota_refusals_total`.
@@ -96,19 +158,19 @@ pub struct QuotaRefusal {
     pub used_percent: Option<f64>,
 }
 
-fn non_negative(value: i64) -> u64 {
+pub(crate) fn non_negative(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
 /// `Some(upload)` when a refused write of `upload` bytes was refused only
 /// because it does not fit in the space left (usage still below a finite
 /// limit); `None` when the quota itself is reached or the size is unknown.
-fn does_not_fit(limit: u64, used: u64, upload: Option<u64>) -> Option<u64> {
+pub(crate) fn does_not_fit(limit: u64, used: u64, upload: Option<u64>) -> Option<u64> {
     upload.filter(|n| *n > 0 && used < limit)
 }
 
 impl QuotaRefusal {
-    fn base(kind: RefusalKind, message: String, limit_bytes: u64) -> Self {
+    pub(crate) fn base(kind: RefusalKind, message: String, limit_bytes: u64) -> Self {
         Self {
             kind,
             message,
@@ -142,7 +204,7 @@ impl QuotaRefusal {
         let limit_bytes =
             u64::try_from(u128::from(total_bytes) * u128::from(threshold_percent) / 100)
                 .unwrap_or(u64::MAX);
-        let used_percent = super::percent(used_bytes, total_bytes).unwrap_or(100.0);
+        let used_percent = percent(used_bytes, total_bytes).unwrap_or(100.0);
         let message = format!(
             "{} (the storage volume is {used_percent:.1}% full, {} of {}; writes are refused \
              from {threshold_percent}%). Downloads are not affected.",
@@ -205,76 +267,6 @@ impl QuotaRefusal {
     pub fn with_content_length(mut self, content_length: Option<u64>) -> Self {
         self.content_length = content_length;
         self
-    }
-
-    /// The refusal a storage-quota denial answers with.
-    pub fn from_denial(denial: &QuotaDenial) -> Self {
-        let limit = non_negative(denial.limit_bytes);
-        let used = non_negative(denial.used_bytes);
-        match denial.scope {
-            QuotaScope::Instance => Self::instance_storage_write(
-                limit,
-                used,
-                denial.additional_bytes,
-                super::storage::help_url(),
-            ),
-            QuotaScope::Repository | QuotaScope::Project => {
-                let (scope, subject) = match denial.scope {
-                    QuotaScope::Project => (
-                        "project",
-                        denial
-                            .project
-                            .as_deref()
-                            .map(|p| format!("project '{p}'"))
-                            .unwrap_or_else(|| "the project".to_string()),
-                    ),
-                    _ => (
-                        "repository",
-                        denial
-                            .repository
-                            .as_deref()
-                            .map(|r| format!("repository '{r}'"))
-                            .unwrap_or_else(|| "the repository".to_string()),
-                    ),
-                };
-                let message = match does_not_fit(limit, used, denial.additional_bytes) {
-                    // Led by the scope's usual phrase, which clients and the
-                    // replication worker match on, then why this upload is
-                    // refused while smaller ones still fit (#5919).
-                    Some(upload) => format!(
-                        "{}: this upload ({}) does not fit in the space left; {subject} uses \
-                         {} of its {} quota, {} free. Smaller uploads still fit; delete \
-                         artifacts from it or raise its quota to upload this one. Downloads \
-                         are not affected.",
-                        denial.scope.exceeded_message(),
-                        format_bytes(upload),
-                        format_bytes(used),
-                        format_bytes(limit),
-                        format_bytes(limit - used),
-                    ),
-                    None => format!(
-                        "{}: {subject} uses {} of its {} quota. Delete artifacts from it or \
-                         raise its quota to upload again. Downloads are not affected.",
-                        denial.scope.exceeded_message(),
-                        format_bytes(used),
-                        format_bytes(limit),
-                    ),
-                };
-                Self {
-                    scope: Some(scope),
-                    repository: denial.repository.clone(),
-                    project: denial.project.clone(),
-                    used_bytes: Some(used),
-                    ..Self::base(RefusalKind::Repository, message, limit)
-                }
-            }
-            QuotaScope::Disk => Self::disk_threshold(
-                non_negative(denial.limit_bytes),
-                used,
-                denial.threshold_percent.unwrap_or(100),
-                None,
-            ),
-        }
     }
 
     /// The monthly transfer quota refuses a download.
@@ -463,7 +455,7 @@ impl QuotaRefusal {
 
     /// A response with this refusal's status, headers and reason phrase and
     /// the given body. Carries the refusal as an extension so
-    /// [`super::http::quota_envelope`] can re-render it for the route.
+    /// `quota_envelope` can re-render it for the route.
     pub fn response_with_body(&self, body: Value) -> Response {
         let mut response = (self.status(), Json(body)).into_response();
         if let Some(secs) = self.retry_after_seconds {
@@ -515,7 +507,7 @@ impl IntoResponse for QuotaRefusal {
     }
 }
 
-#[cfg(ak_test_shard = "services-1")]
+#[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,39 +554,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repository_and_project_denials_name_their_subject() {
-        let mut denial = QuotaDenial::new(QuotaScope::Repository, 100, 60);
-        denial.repository = Some("libs".into());
-        let (status, body) = json_of(denial.refusal().into_response()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(body["code"], "QUOTA_EXCEEDED");
-        assert_eq!(body["scope"], "repository");
-        assert_eq!(body["repository"], "libs");
-        assert_eq!(body["limit_bytes"], 100);
-        assert_eq!(body["used_bytes"], 60);
-        assert!(body.get("help_url").is_none());
-        assert!(body["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("Repository storage quota exceeded: repository 'libs' uses 60 bytes"));
-
-        let mut denial = QuotaDenial::new(QuotaScope::Project, 100, 90);
-        denial.repository = Some("libs".into());
-        denial.project = Some("team".into());
-        let refusal = denial.refusal();
-        assert_eq!(refusal.kind, RefusalKind::Repository);
-        assert_eq!(refusal.body()["scope"], "project");
-        assert_eq!(refusal.body()["project"], "team");
-        assert!(refusal
-            .message
-            .starts_with("Project storage quota exceeded: project 'team'"));
-        assert!(matches!(
-            denial.into_error(),
-            crate::error::AppError::QuotaRefused(_)
-        ));
-    }
-
-    #[tokio::test]
     async fn an_upload_that_does_not_fit_says_so_below_the_quota() {
         const MIB: u64 = 1 << 20;
         // 97.5 % used, a 256 MiB upload: refused because it does not fit,
@@ -635,52 +594,6 @@ mod tests {
         assert!(QuotaRefusal::instance_storage_write(100, 60, Some(0), None)
             .message
             .starts_with("Storage quota reached"));
-
-        // The same from an instance denial that knows the write's size.
-        let denial = QuotaDenial::new(QuotaScope::Instance, 100, 60).with_additional(41);
-        assert!(denial.refusal().message.starts_with(
-            "This upload (41 bytes) would exceed the storage quota: 60 bytes of \
-                          100 bytes used, 40 bytes free."
-        ));
-    }
-
-    #[test]
-    fn a_repository_upload_that_does_not_fit_says_so_below_its_quota() {
-        let mut denial = QuotaDenial::new(QuotaScope::Repository, 100, 60).with_additional(50);
-        denial.repository = Some("libs".into());
-        let refusal = denial.refusal();
-        assert_eq!(refusal.code(), "QUOTA_EXCEEDED");
-        assert_eq!(
-            refusal.message,
-            "Repository storage quota exceeded: this upload (50 bytes) does not fit in the \
-             space left; repository 'libs' uses 60 bytes of its 100 bytes quota, 40 bytes \
-             free. Smaller uploads still fit; delete artifacts from it or raise its quota to \
-             upload this one. Downloads are not affected."
-        );
-        // A project below its quota keeps its leading phrase too.
-        let mut denial = QuotaDenial::new(QuotaScope::Project, 100, 60).with_additional(50);
-        denial.project = Some("team".into());
-        assert!(denial.refusal().message.starts_with(
-            "Project storage quota exceeded: this upload (50 bytes) does not fit in the space \
-             left; project 'team' uses 60 bytes"
-        ));
-        let refusal = refusal.with_content_length(Some(50));
-        assert_eq!(refusal.body()["content_length"], 50);
-        assert_eq!(refusal.body()["used_bytes"], 60);
-
-        let mut denial = QuotaDenial::new(QuotaScope::Project, 100, 100).with_additional(1);
-        denial.project = Some("team".into());
-        assert!(denial
-            .refusal()
-            .message
-            .starts_with("Project storage quota exceeded: project 'team' uses 100 bytes"));
-        // A non-positive size is not recorded.
-        assert_eq!(
-            QuotaDenial::new(QuotaScope::Repository, 1, 1)
-                .with_additional(-5)
-                .additional_bytes,
-            None
-        );
     }
 
     #[tokio::test]
@@ -718,14 +631,6 @@ mod tests {
         let oci = refusal.oci_body();
         assert_eq!(oci["errors"][0]["detail"]["threshold_percent"], 98);
         assert_eq!(refusal.npm_body()["error"], refusal.message.as_str());
-        // The service-layer denial renders the same refusal.
-        let mut denial = QuotaDenial::new(QuotaScope::Disk, 100, 99);
-        denial.threshold_percent = Some(98);
-        let r = denial.refusal();
-        assert_eq!(r.code(), "DISK_THRESHOLD_EXCEEDED");
-        assert_eq!(r.limit_bytes, 98);
-        assert!(r.message.starts_with(QuotaRefusal::DISK_MESSAGE));
-        assert_eq!(denial.exceeded_message(), r.message);
     }
 
     #[tokio::test]

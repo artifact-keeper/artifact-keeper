@@ -134,7 +134,7 @@ const ALLOWLIST: &[(&str, usize)] = &[
     ("src/api/middleware/rate_limit.rs", 2),
     ("src/main.rs", 1),
     ("src/services/artifactory_client.rs", 1),
-    ("src/services/mcp_resolver.rs", 1),
+    ("src/api/mcp/resolver.rs", 1),
     ("src/services/nexus_client.rs", 1),
     ("src/services/scheduler_service.rs", 3),
     ("src/storage/azure.rs", 4),

@@ -995,7 +995,7 @@ impl PackageService {
                         // as the publish path records it.
                         if matches!(row.format.as_str(), "maven" | "gradle") {
                             if let Some(directory) =
-                                crate::api::handlers::maven::maven_version_directory(&row.path)
+                                crate::formats::maven::maven_version_directory(&row.path)
                             {
                                 self.try_set_version_size_to_directory_total(
                                     row.repository_id,
@@ -1172,7 +1172,7 @@ impl PackageService {
 
         // `idx_artifacts_repo_path_pattern` (migration 110) serves the
         // left-anchored LIKE; the `strpos` arm keeps only direct children.
-        let pattern = format!("{}%", crate::api::handlers::escape_like_literal(directory));
+        let pattern = format!("{}%", crate::util::sql_like::escape_like_literal(directory));
         sqlx::query(
             r#"
             WITH total AS (
@@ -1333,7 +1333,7 @@ pub(crate) fn maven_catalog_coordinates(path: &str) -> Option<(String, String, O
     Some((
         format!("{group_id}:{artifact_id}"),
         version.to_string(),
-        crate::api::handlers::maven::maven_version_directory(path),
+        crate::formats::maven::maven_version_directory(path),
     ))
 }
 

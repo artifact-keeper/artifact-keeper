@@ -8,7 +8,28 @@
 //!   GET  /maven/{repo_key}/*path — Download artifact, metadata, or checksum
 //!   PUT  /maven/{repo_key}/*path — Upload artifact (mvn deploy)
 
+pub(crate) use crate::formats::maven::{
+    content_type_for_path, is_rowless_maven_path, maven_version_directory, parse_checksum_path,
+    ChecksumType,
+};
+pub use crate::services::cache_invalidation::invalidate_maven_caches_after_delete;
+#[cfg(test)]
+pub(crate) use crate::services::maven_metadata_cache::forget_virtual_metadata_merges;
+pub(crate) use crate::services::maven_metadata_cache::{
+    invalidate_maven_metadata_cache, invalidate_maven_prefixes_cache, keep_virtual_metadata_merge,
+    virtual_metadata_epoch, CachedPrefixes, MavenMetadataCacheEntry, VirtualMetadataCacheKey,
+    MAVEN_METADATA_CACHE, MAVEN_PREFIXES_CACHE, VIRTUAL_MAVEN_METADATA_CACHE,
+};
+#[cfg(test)]
+pub(crate) use crate::services::maven_stored_metadata::maven_metadata_object_path;
+pub(crate) use crate::services::maven_stored_metadata::{
+    clear_stored_maven_metadata_in, clear_stored_snapshot_version_metadata_in,
+    snapshot_version_metadata_path,
+};
+
+pub use crate::util::sql_like::escape_like_literal;
 use std::sync::Arc;
+#[cfg(test)]
 use std::time::Duration;
 
 use axum::body::Body;
@@ -21,8 +42,6 @@ use axum::Extension;
 use axum::Router;
 use bytes::Bytes;
 use futures::FutureExt;
-use moka::future::Cache as MokaCache;
-use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tracing::{info, warn};
@@ -70,97 +89,6 @@ async fn release_flat_key_claim_best_effort(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Maven `maven-metadata.xml` generation cache (#2079)
-// ---------------------------------------------------------------------------
-
-const MAVEN_METADATA_CACHE_TTL: Duration = Duration::from_secs(60);
-const MAVEN_METADATA_CACHE_CAPACITY: u64 = 10_000;
-
-#[derive(Clone)]
-struct MavenMetadataCacheEntry {
-    /// Every version, those on hold included.
-    versions: Vec<String>,
-    /// The ones a hosted index leaves out for a hold.
-    held: Vec<String>,
-    last_updated_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-type MavenMetadataCacheKey = (Uuid, String, String);
-
-static MAVEN_METADATA_CACHE: Lazy<MokaCache<MavenMetadataCacheKey, Arc<MavenMetadataCacheEntry>>> =
-    Lazy::new(|| {
-        MokaCache::builder()
-            .max_capacity(MAVEN_METADATA_CACHE_CAPACITY)
-            .time_to_live(MAVEN_METADATA_CACHE_TTL)
-            .build()
-    });
-
-/// Invalidate the cached `maven-metadata.xml` for one `(repo, group, artifact)`
-/// tuple. Called whenever the version set for a GAV changes — i.e. on artifact
-/// upload and delete — so a GET within the 60s TTL window immediately reflects
-/// the new version list (and emits a fresh ETag) instead of serving a stale
-/// aggregate. The TTL only bounds staleness for changes we don't observe
-/// directly (e.g. bulk lifecycle sweeps).
-pub async fn invalidate_maven_metadata_cache(repo_id: Uuid, group_id: &str, artifact_id: &str) {
-    MAVEN_METADATA_CACHE
-        .invalidate(&(repo_id, group_id.to_string(), artifact_id.to_string()))
-        .await;
-}
-
-/// Drop this process's Maven caches for the `gas` (group, artifact) of
-/// `repo_id` after a delete: the generation cache of each GA, the repository's
-/// prefixes file, and the Virtual GA merges of every Virtual that reaches the
-/// repository. Shared by the local delete paths and the cross-replica
-/// listener (#6606). `virtual_ids` of `None` drops every Virtual merge.
-pub async fn forget_maven_caches_after_delete(
-    repo_id: Uuid,
-    gas: &[(String, String)],
-    virtual_ids: Option<&[Uuid]>,
-) {
-    for (group_id, artifact_id) in gas {
-        invalidate_maven_metadata_cache(repo_id, group_id, artifact_id).await;
-    }
-    invalidate_maven_prefixes_cache(repo_id).await;
-    forget_virtual_metadata_merges(virtual_ids);
-}
-
-/// Drop the Maven caches a delete of `gas` from `repo_id` made stale, on this
-/// replica and on every other one (#6606). The generation and Virtual merge
-/// caches live in each process, and a delete (REST, or a lifecycle sweep on
-/// the replica holding the scheduler lease) used to clear them on the
-/// handling replica only; the others kept listing the removed version for up
-/// to the 60 s TTL.
-pub async fn invalidate_maven_caches_after_delete(
-    db: &sqlx::PgPool,
-    repo_id: Uuid,
-    gas: &[(String, String)],
-) {
-    if gas.is_empty() {
-        return;
-    }
-    let virtual_ids = crate::services::age_gate_service::virtuals_reaching(db, repo_id).await;
-    forget_maven_caches_after_delete(repo_id, gas, virtual_ids.as_deref()).await;
-    crate::services::cache_invalidation::notify_maven_metadata_invalidated(
-        db,
-        repo_id,
-        gas,
-        virtual_ids,
-    )
-    .await;
-}
-
-/// Storage path (relative to the `maven/` format prefix) of the group/artifact
-/// `maven-metadata.xml` for one GAV, e.g.
-/// `com/example/my-lib/maven-metadata.xml`.
-fn maven_metadata_object_path(group_id: &str, artifact_id: &str) -> String {
-    format!(
-        "{}/{}/maven-metadata.xml",
-        group_id.replace('.', "/"),
-        artifact_id
-    )
-}
-
 /// Drop the *stored* `maven-metadata.xml` document (and its checksum sidecars)
 /// for a `(repo, group, artifact)` GAV. The caller drops the in-memory caches
 /// with [`invalidate_maven_caches_after_delete`] (#6606).
@@ -205,80 +133,6 @@ pub async fn clear_stored_maven_metadata(
     .await;
 }
 
-/// [`clear_stored_maven_metadata`] against an already-resolved storage
-/// backend, for callers without a [`SharedState`] such as the lifecycle
-/// sweep (#6469). `None` means the storage is unavailable.
-///
-/// This removes the stored documents only. The caller then drops the caches,
-/// on this replica and the others, with [`invalidate_maven_caches_after_delete`]
-/// (#6606); both delete paths do, after the documents are gone, so a read in
-/// between cannot re-cache the removed version.
-pub async fn clear_stored_maven_metadata_in(
-    storage: Option<&dyn crate::storage::StorageBackend>,
-    repo_id: Uuid,
-    storage_backend: &str,
-    group_id: &str,
-    artifact_id: &str,
-) {
-    let Some(storage) = storage else {
-        return;
-    };
-    let meta_path = maven_metadata_object_path(group_id, artifact_id);
-    delete_stored_metadata_document(storage, repo_id, storage_backend, &meta_path).await;
-}
-
-/// Remove one stored `maven-metadata.xml` (relative to the `maven/` prefix)
-/// and the checksum sidecars Maven stores beside it, under both the
-/// repo-scoped (#2624) and the legacy flat key. Best-effort: a miss or a
-/// storage error is logged at debug and otherwise ignored.
-async fn delete_stored_metadata_document(
-    storage: &dyn crate::storage::StorageBackend,
-    repo_id: Uuid,
-    storage_backend: &str,
-    meta_path: &str,
-) {
-    let scheme = crate::storage::StorageKeyScheme::from_env();
-
-    // Base keys: repo-scoped candidate (cloud RepoScoped) first, then legacy flat.
-    let mut base_keys = Vec::with_capacity(2);
-    if let Some(scoped) = scheme.scoped_read_key(storage_backend, "maven", repo_id, meta_path) {
-        base_keys.push(scoped);
-    }
-    base_keys.push(format!("maven/{}", meta_path));
-
-    // Remove the document itself plus the checksum sidecars Maven stores beside it.
-    for base in &base_keys {
-        for key in [
-            base.clone(),
-            format!("{}.md5", base),
-            format!("{}.sha1", base),
-            format!("{}.sha256", base),
-            format!("{}.sha512", base),
-        ] {
-            if let Err(e) = storage.delete(&key).await {
-                // A missing object is the common case (never uploaded); log at
-                // debug so it doesn't look like a failure.
-                tracing::debug!(error = %e, key = %key, "clear_stored_maven_metadata: delete miss");
-            }
-        }
-    }
-}
-
-/// The version-level `maven-metadata.xml` path of a file deleted from a
-/// `-SNAPSHOT` version directory
-/// (`g/a/1.0-SNAPSHOT/a-1.0-20260101.120000-2.jar` ->
-/// `g/a/1.0-SNAPSHOT/maven-metadata.xml`), or `None` when the file is not in
-/// a `-SNAPSHOT` directory or is that metadata document itself.
-fn snapshot_version_metadata_path(artifact_path: &str) -> Option<String> {
-    let path = artifact_path.trim_start_matches('/');
-    let (dir, filename) = path.rsplit_once('/')?;
-    let version = dir.rsplit('/').next()?;
-    if !version.ends_with("-SNAPSHOT") || filename.starts_with("maven-metadata.xml") {
-        return None;
-    }
-    Some(format!("{dir}/maven-metadata.xml"))
-}
-
 /// Drop the stored version-level `…/<v>-SNAPSHOT/maven-metadata.xml` when a
 /// file of that SNAPSHOT version is deleted (#5667), the version-level
 /// counterpart of [`clear_stored_maven_metadata`] (#2845).
@@ -315,125 +169,6 @@ pub async fn clear_stored_snapshot_version_metadata(
         artifact_path,
     )
     .await;
-}
-
-/// [`clear_stored_snapshot_version_metadata`] against an already-resolved
-/// storage backend (#6469), for the lifecycle sweep.
-pub async fn clear_stored_snapshot_version_metadata_in(
-    storage: &dyn crate::storage::StorageBackend,
-    repo_id: Uuid,
-    storage_backend: &str,
-    artifact_path: &str,
-) {
-    let Some(meta_path) = snapshot_version_metadata_path(artifact_path) else {
-        return;
-    };
-    delete_stored_metadata_document(storage, repo_id, storage_backend, &meta_path).await;
-}
-
-/// The version-level `maven-metadata.xml` a deleted file's SNAPSHOT
-/// directory holds, as [`clear_stored_snapshot_version_metadata_in`] would
-/// clear it, so a sweep that removes many builds of one SNAPSHOT clears its
-/// document once (#6469).
-pub fn snapshot_version_metadata_dir_key(artifact_path: &str) -> Option<String> {
-    snapshot_version_metadata_path(artifact_path)
-}
-
-// ---------------------------------------------------------------------------
-// Virtual-repo GA-level metadata merge cache (#2302)
-// ---------------------------------------------------------------------------
-//
-// A GET of `maven-metadata.xml` on a *virtual* repository fans out across every
-// member (proxying upstream metadata and generating local metadata) then merges
-// the version sets. That fan-out is the expensive part of a Maven resolve; for a
-// multi-thousand-dependency build the same GA tuple is requested repeatedly in a
-// short window. This LRU memoizes the merged result so those repeats skip the
-// member iteration entirely.
-//
-// KNOWN GAP: invalidation is TTL-only (60 s). Unlike the #2079 per-GAV cache
-// above, this merge cache is NOT actively invalidated when a member repo
-// receives an upload — a freshly published version can therefore be masked for
-// up to the TTL. This is acceptable under Maven's own release semantics (release
-// coordinates are immutable and clients already tolerate metadata propagation
-// delay), so the bounded staleness is the intended trade-off rather than active
-// cross-member invalidation.
-//
-// Age-gate review decisions and policy writes are the exception (#6345): they
-// change which versions a gated Remote member lists, so they drop the merges of
-// every Virtual that reaches that member, on every replica
-// (`forget_virtual_metadata_merges`).
-const VIRTUAL_MAVEN_METADATA_CACHE_CAPACITY: u64 = 4_000;
-const VIRTUAL_MAVEN_METADATA_CACHE_TTL: Duration = Duration::from_secs(60);
-
-type VirtualMetadataCacheKey = (Uuid, String, String);
-
-static VIRTUAL_MAVEN_METADATA_CACHE: Lazy<MokaCache<VirtualMetadataCacheKey, Option<Bytes>>> =
-    Lazy::new(|| {
-        MokaCache::builder()
-            .max_capacity(VIRTUAL_MAVEN_METADATA_CACHE_CAPACITY)
-            .time_to_live(VIRTUAL_MAVEN_METADATA_CACHE_TTL)
-            .support_invalidation_closures()
-            .build()
-    });
-
-/// Bumped by every [`forget_virtual_metadata_merges`] (#6345). A merge reads
-/// the members' gate state while it fans out, so one that started before a
-/// review decision can finish after the decision dropped the cache. It notes
-/// the epoch before the fan-out and drops its own entry again if the epoch
-/// moved, so it cannot put the pre-decision document back for the TTL.
-static VIRTUAL_MAVEN_METADATA_EPOCH: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-fn virtual_metadata_epoch() -> u64 {
-    VIRTUAL_MAVEN_METADATA_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// Keep a finished Virtual GA merge, unless a gate decision landed since
-/// `epoch` was read before its fan-out (#6345). Re-checked after the insert:
-/// a decision before the re-check is caught here, one after it bumped the
-/// epoch only after the insert, so its invalidation already covers the entry.
-async fn keep_virtual_metadata_merge(
-    key: VirtualMetadataCacheKey,
-    merged: Option<Bytes>,
-    epoch: u64,
-) {
-    VIRTUAL_MAVEN_METADATA_CACHE
-        .insert(key.clone(), merged)
-        .await;
-    if virtual_metadata_epoch() != epoch {
-        VIRTUAL_MAVEN_METADATA_CACHE.invalidate(&key).await;
-    }
-}
-
-/// Move the merge epoch, so no merge whose fan-out is in flight is kept
-/// (#6345). Synchronous: a review decision calls it before its next await,
-/// ahead of the targeted drop in [`forget_virtual_metadata_merges`].
-pub fn begin_virtual_metadata_invalidation() {
-    VIRTUAL_MAVEN_METADATA_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-}
-
-/// Drop the cached Virtual GA merges of `virtual_ids`, or every cached merge
-/// when `None` (the reaching Virtuals could not be listed). Called on each
-/// age-gate policy write and review decision for a member, locally and on
-/// every other replica through the cache-invalidation channel (#6345).
-pub fn forget_virtual_metadata_merges(virtual_ids: Option<&[Uuid]>) {
-    // Bump first: a merge that inserts after this point sees the new epoch
-    // and drops its entry; one that inserted before it is matched below.
-    begin_virtual_metadata_invalidation();
-    match virtual_ids {
-        None => {
-            metrics::counter!("ak_maven_virtual_metadata_merge_flushes_total").increment(1);
-            tracing::debug!("dropping every Virtual Maven metadata merge");
-            VIRTUAL_MAVEN_METADATA_CACHE.invalidate_all();
-        }
-        Some([]) => {}
-        Some(ids) => {
-            let ids: std::collections::HashSet<Uuid> = ids.iter().copied().collect();
-            // Only fails when the cache was built without closure support.
-            let _ = VIRTUAL_MAVEN_METADATA_CACHE
-                .invalidate_entries_if(move |key, _| ids.contains(&key.0));
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -516,36 +251,6 @@ async fn resolve_maven_repo(
 // ---------------------------------------------------------------------------
 // Path helpers
 // ---------------------------------------------------------------------------
-
-/// Escape SQL LIKE metacharacters in a user-supplied literal so it can be
-/// safely concatenated into a LIKE pattern.
-///
-/// The returned string is intended to be used with an `ESCAPE '\'` clause.
-/// Three characters are escaped: the escape character `\` itself (must come
-/// first so we do not double-escape escapes we just inserted), the
-/// zero-or-more wildcard `%`, and the single-character wildcard `_`.
-///
-/// Without this, user-controlled segments in artifact paths could inject LIKE
-/// wildcards and cause queries to match unrelated artifact rows in the same
-/// repository (wrong artifact served, information disclosure).
-///
-/// Visibility is `pub` (not `pub(crate)`) so that the
-/// `tests/security_regression_tests.rs` integration test can reach this
-/// helper from outside the crate to verify GHSA-7f39-724h-cccm and
-/// GHSA-cxcr-cmqm-6rrw remain fixed.
-pub fn escape_like_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
 
 /// Given a `-SNAPSHOT` artifact path, build a SQL LIKE pattern that matches
 /// the corresponding timestamp-resolved filename stored in the database.
@@ -1217,48 +922,6 @@ fn generate_snapshot_metadata_xml(
         last_updated = last_updated,
         snapshot_versions = snapshot_versions,
     ))
-}
-
-/// Check if a path is a checksum request. Returns the base path and checksum type.
-fn parse_checksum_path(path: &str) -> Option<(&str, ChecksumType)> {
-    if let Some(base) = path.strip_suffix(".sha512") {
-        Some((base, ChecksumType::Sha512))
-    } else if let Some(base) = path.strip_suffix(".sha256") {
-        Some((base, ChecksumType::Sha256))
-    } else if let Some(base) = path.strip_suffix(".sha1") {
-        Some((base, ChecksumType::Sha1))
-    } else if let Some(base) = path.strip_suffix(".md5") {
-        Some((base, ChecksumType::Md5))
-    } else {
-        None
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-enum ChecksumType {
-    Md5,
-    Sha1,
-    Sha256,
-    Sha512,
-}
-
-/// Whether a hosted Maven `path` is stored WITHOUT an artifact row: checksum
-/// sidecars and `maven-metadata.xml` are row-less puts (see `upload`). The
-/// storage reindex (#1570) must never register these as artifacts.
-pub(crate) fn is_rowless_maven_path(path: &str) -> bool {
-    parse_checksum_path(path).is_some() || MavenHandler::is_metadata(path)
-}
-
-pub(crate) fn content_type_for_path(path: &str) -> &'static str {
-    if path.ends_with(".pom") || path.ends_with(".xml") {
-        "text/xml"
-    } else if path.ends_with(".jar") || path.ends_with(".war") || path.ends_with(".ear") {
-        "application/java-archive"
-    } else if path.ends_with(".asc") {
-        "text/plain"
-    } else {
-        "application/octet-stream"
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4241,49 +3904,11 @@ enum PrefixesError {
     Proxied(Response),
 }
 
-/// The subset of [`PrefixesError`] outcomes that ARE safe to share
-/// process-wide through [`MAVEN_PREFIXES_CACHE`] — excludes `Proxied` and
-/// `Db`, both because a transient upstream/auth/pool failure should be
-/// retried on the very next request rather than pinned into the 60s window,
-/// and (for `Proxied`) because a `Response` isn't `Clone`.
-#[derive(Clone)]
-enum CachedPrefixes {
-    Ok(Bytes),
-    NotFound(String),
-}
-
-impl CachedPrefixes {
-    fn into_result(self) -> Result<Bytes, Response> {
-        match self {
-            CachedPrefixes::Ok(b) => Ok(b),
-            CachedPrefixes::NotFound(msg) => Err(AppError::NotFound(msg).into_response()),
-        }
+fn cached_prefixes_result(cached: CachedPrefixes) -> Result<Bytes, Response> {
+    match cached {
+        CachedPrefixes::Ok(b) => Ok(b),
+        CachedPrefixes::NotFound(msg) => Err(AppError::NotFound(msg).into_response()),
     }
-}
-
-const MAVEN_PREFIXES_CACHE_TTL: Duration = Duration::from_secs(60);
-const MAVEN_PREFIXES_CACHE_CAPACITY: u64 = 4_000;
-
-/// Cache for a repository's generated/merged `.meta/prefixes.txt` (#3382
-/// review finding 6). Keyed by repo id alone (not GA like
-/// `MAVEN_METADATA_CACHE`): the file enumerates the WHOLE repo, so any new
-/// groupId invalidates the one entry regardless of which artifact introduced
-/// it. Without this, every GET re-runs `collect_local_group_prefixes` (or,
-/// for a virtual, fans that out across every member) even though the
-/// resolver-side consumer fetches this file at most once per build.
-static MAVEN_PREFIXES_CACHE: Lazy<MokaCache<Uuid, Arc<CachedPrefixes>>> = Lazy::new(|| {
-    MokaCache::builder()
-        .max_capacity(MAVEN_PREFIXES_CACHE_CAPACITY)
-        .time_to_live(MAVEN_PREFIXES_CACHE_TTL)
-        .build()
-});
-
-/// Invalidate the cached `.meta/prefixes.txt` for one repository. Called
-/// alongside `invalidate_maven_metadata_cache` at both its call sites (deploy
-/// and stored-metadata clear), since either can introduce or remove a
-/// groupId.
-pub async fn invalidate_maven_prefixes_cache(repo_id: Uuid) {
-    MAVEN_PREFIXES_CACHE.invalidate(&repo_id).await;
 }
 
 /// Fetch/generate a repository's `.meta/prefixes.txt`, through
@@ -4302,7 +3927,7 @@ async fn fetch_maven_prefixes_bytes(
 
     if cacheable {
         if let Some(cached) = MAVEN_PREFIXES_CACHE.get(&repo.id).await {
-            return (*cached).clone().into_result();
+            return cached_prefixes_result((*cached).clone());
         }
     }
 
@@ -5595,13 +5220,6 @@ fn compute_checksum(data: &[u8], checksum_type: ChecksumType) -> String {
             format!("{:x}", hasher.finalize())
         }
     }
-}
-
-/// The version directory of a Maven file path, with its trailing `/`
-/// (`com/acme/demo/1.0/demo-1.0.jar` -> `com/acme/demo/1.0/`): the directory
-/// whose files together make up the version (#4633).
-pub(crate) fn maven_version_directory(path: &str) -> Option<&str> {
-    path.rfind('/').map(|i| &path[..=i])
 }
 
 pub(crate) fn maven_package_name(coords: &MavenCoordinates) -> String {

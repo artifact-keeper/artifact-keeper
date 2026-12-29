@@ -14,7 +14,7 @@
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use artifact_keeper_backend::api::handlers::oci_v2::record_manifest_blob_refs;
+use artifact_keeper_backend::services::oci_manifest_store::record_manifest_blob_refs;
 
 /// Create a test repository and return its ID.
 async fn create_test_repo(pool: &PgPool) -> Uuid {

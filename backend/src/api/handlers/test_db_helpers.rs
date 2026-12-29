@@ -831,7 +831,7 @@ pub fn with_scan_queue(mut state: SharedState) -> SharedState {
 pub fn start_scan_worker(state: &SharedState) -> tokio_util::sync::DropGuard {
     assert!(state.config.scan_queue_enabled, "turn the queue on first");
     let shutdown = tokio_util::sync::CancellationToken::new();
-    crate::services::scan_worker::spawn_scan_worker(state.clone(), shutdown.clone());
+    crate::api::scan_worker::spawn_scan_worker(state.clone(), shutdown.clone());
     shutdown.drop_guard()
 }
 
@@ -841,7 +841,7 @@ pub fn start_scan_worker(state: &SharedState) -> tokio_util::sync::DropGuard {
 pub fn with_scan_worker(state: SharedState) -> (SharedState, tokio_util::sync::DropGuard) {
     let state = with_scan_queue(state);
     let shutdown = tokio_util::sync::CancellationToken::new();
-    crate::services::scan_worker::spawn_scan_worker(state.clone(), shutdown.clone());
+    crate::api::scan_worker::spawn_scan_worker(state.clone(), shutdown.clone());
     (state, shutdown.drop_guard())
 }
 

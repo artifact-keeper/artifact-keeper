@@ -47,7 +47,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::api::{flush_repo_caches, invalidate_repo_key, RepoCache, RepoMissCache};
+use crate::services::app_state::{
+    flush_repo_caches, invalidate_repo_key, RepoCache, RepoMissCache,
+};
 use crate::services::auth_service;
 use crate::services::npm_packument_cache::NpmPackumentCache;
 use crate::services::permission_service::PermissionService;
@@ -234,7 +236,7 @@ pub struct CacheInvalidationHandles {
     pub npm_packument_cache: Option<Arc<NpmPackumentCache>>,
     /// Cargo sparse-index cache (#6606). `None` makes the Cargo event a
     /// no-op on this replica.
-    pub cargo_index_cache: Option<crate::api::IndexCache>,
+    pub cargo_index_cache: Option<crate::services::app_state::IndexCache>,
 }
 
 /// Parse one notification payload into an [`InvalidationEvent`].
@@ -300,7 +302,7 @@ pub async fn apply_invalidation_event(
             crate::services::upstream_filter::invalidate_cached_filter(*repo_id).await;
         }
         InvalidationEvent::CondaRepodataInvalidated { repo_id, subdirs } => {
-            crate::api::handlers::conda::invalidate_cached_repodata(*repo_id, subdirs).await;
+            crate::services::conda_repodata_cache::invalidate_local(*repo_id, subdirs).await;
         }
         InvalidationEvent::AgeGateDecisionChanged {
             repo_id,
@@ -313,8 +315,10 @@ pub async fn apply_invalidation_event(
         }
         InvalidationEvent::CargoIndexInvalidated { repo_keys, crates } => {
             if let Some(cache) = handles.cargo_index_cache.as_ref() {
-                crate::api::handlers::cargo::remove_crate_index_entries(cache, repo_keys, crates)
-                    .await;
+                crate::services::cargo_index_cache::remove_crate_index_entries(
+                    cache, repo_keys, crates,
+                )
+                .await;
             }
         }
         InvalidationEvent::MavenMetadataInvalidated {
@@ -322,7 +326,7 @@ pub async fn apply_invalidation_event(
             gas,
             virtual_ids,
         } => {
-            crate::api::handlers::maven::forget_maven_caches_after_delete(
+            crate::services::maven_metadata_cache::forget_maven_caches_after_delete(
                 *repo_id,
                 gas,
                 virtual_ids.as_deref(),
@@ -333,6 +337,65 @@ pub async fn apply_invalidation_event(
             crate::services::quarantine_service::invalidate_config_cache(*repo_id);
         }
     }
+}
+
+/// Drop the Maven caches a delete of `gas` from `repo_id` made stale, on this
+/// replica and on every other one (#6606). The generation and Virtual merge
+/// caches live in each process, and a delete (REST, or a lifecycle sweep on
+/// the replica holding the scheduler lease) used to clear them on the
+/// handling replica only; the others kept listing the removed version for up
+/// to the 60 s TTL.
+pub async fn invalidate_maven_caches_after_delete(
+    db: &sqlx::PgPool,
+    repo_id: Uuid,
+    gas: &[(String, String)],
+) {
+    if gas.is_empty() {
+        return;
+    }
+    let virtual_ids = crate::services::age_gate_service::virtuals_reaching(db, repo_id).await;
+    crate::services::maven_metadata_cache::forget_maven_caches_after_delete(
+        repo_id,
+        gas,
+        virtual_ids.as_deref(),
+    )
+    .await;
+    notify_maven_metadata_invalidated(db, repo_id, gas, virtual_ids).await;
+}
+
+/// Drop the cached sparse-index entries of `crates` (lowercased names) in
+/// the repository `repo_id` and in every virtual repository that includes
+/// it, recursively (#3840). Run whenever a crate's version set
+/// changes: on publish, and on every delete path, the REST delete and the
+/// lifecycle sweep (#6469), which otherwise left the index listing a removed
+/// version for up to `INDEX_CACHE_TTL_SECS`. The ancestors are looked up
+/// once for all crates, and the cache lock is taken once. The other replicas
+/// drop the same entries through the cache-invalidation listener (#6606).
+pub(crate) async fn invalidate_crate_index_caches(
+    db: &sqlx::PgPool,
+    cache: &crate::services::app_state::IndexCache,
+    repo_id: uuid::Uuid,
+    crates: &[String],
+) {
+    if crates.is_empty() {
+        return;
+    }
+    // Entries are keyed by repository id (`index_cache_key`), so the scopes
+    // named here, locally and to the other replicas, are ids too.
+    let mut repo_scopes = vec![repo_id.to_string()];
+    repo_scopes.extend(
+        crate::services::repository_service::RepositoryService::new(db.clone())
+            .virtual_ancestor_ids(repo_id)
+            .await
+            .into_iter()
+            .map(|id| id.to_string()),
+    );
+    let crates: Vec<String> = crates.iter().map(|name| name.to_lowercase()).collect();
+    crate::services::cargo_index_cache::remove_crate_index_entries(cache, &repo_scopes, &crates)
+        .await;
+    // The index cache is per process: tell the other replicas too (#6606),
+    // after the local drop, as npm does for its packuments (#2490).
+    notify_cargo_index_invalidated(db, &repo_scopes, &crates).await;
 }
 
 /// Conservatively flush every cache family this module manages. Used on
@@ -1544,7 +1607,7 @@ mod tests {
 
         // Replica A drops its own entries and tells the others.
         let cache_a: crate::api::IndexCache = Arc::new(RwLock::new(HashMap::new()));
-        crate::api::handlers::cargo::invalidate_crate_index_caches(
+        crate::services::cache_invalidation::invalidate_crate_index_caches(
             &pool,
             &cache_a,
             repo_id,

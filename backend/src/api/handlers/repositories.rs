@@ -1,5 +1,6 @@
 //! Repository management handlers.
 
+pub(crate) use crate::util::validation::validate_repository_key;
 use axum::{
     body::{Body, Bytes},
     extract::{Extension, Multipart, Path, Query, State},
@@ -2871,34 +2872,6 @@ async fn with_debian_config(
         response.debian = load_debian_config(db, repo_id).await;
     }
     response
-}
-
-/// Validate that a repository key is safe and well-formed.
-pub(crate) fn validate_repository_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.len() > 128 {
-        return Err(AppError::Validation(
-            "Repository key must be between 1 and 128 characters".to_string(),
-        ));
-    }
-    if !key
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-    {
-        return Err(AppError::Validation(
-            "Repository key must contain only alphanumeric characters, hyphens, underscores, and dots".to_string(),
-        ));
-    }
-    if key.starts_with('.') || key.starts_with('-') {
-        return Err(AppError::Validation(
-            "Repository key must not start with a dot or hyphen".to_string(),
-        ));
-    }
-    if key.contains("..") {
-        return Err(AppError::Validation(
-            "Repository key must not contain consecutive dots".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// Reject a repository key that collides with this deployment's active
@@ -7843,7 +7816,7 @@ fn oci_upload_keys_owned_by_deleted_repo(backend: &str, keys: Vec<String>) -> Ve
         return keys;
     }
     keys.into_iter()
-        .filter(|key| !key.starts_with(crate::api::handlers::oci_v2::OCI_BLOB_KEY_PREFIX))
+        .filter(|key| !key.starts_with(crate::storage::keys::OCI_BLOB_KEY_PREFIX))
         .collect()
 }
 
@@ -16078,7 +16051,7 @@ async fn delete_artifact_if(
     // for up to 300 s; drop it here and in every Virtual serving this
     // repository, as publish does (#6469).
     if repo.format == RepositoryFormat::Cargo {
-        crate::api::handlers::cargo::invalidate_crate_index_caches(
+        crate::services::cache_invalidation::invalidate_crate_index_caches(
             &state.db,
             &state.index_cache,
             repo.id,
@@ -40460,7 +40433,7 @@ mod tests {
     #[test]
     fn test_create_and_update_share_quarantine_validation() {
         let src = include_str!("repositories.rs");
-        let code = src.split("#[cfg(test)]").next().expect("non-test code");
+        let code = crate::source_scan::production_code(src);
         assert!(
             code.contains("SharedRepoConfigSettings::from(payload).validate(repo_type)"),
             "update_repository must validate quarantine through SharedRepoConfigSettings"

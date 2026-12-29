@@ -2,12 +2,13 @@
 //!
 //! Handles repository CRUD operations, virtual repository management, and quota enforcement.
 
+pub use crate::error::quota_refusal::QuotaScope;
+pub use crate::services::quota::QuotaDenial;
 use std::sync::Arc;
 
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::api::validation::validate_outbound_url;
 use crate::error::{AppError, Result};
 #[allow(unused_imports)] // Used by sqlx query macros
 use crate::models::repository::{
@@ -15,6 +16,7 @@ use crate::models::repository::{
     RepositoryVisibility,
 };
 use crate::services::opensearch_service::{OpenSearchService, RepositoryDocument};
+use crate::util::validation::validate_outbound_url;
 
 /// What a [`RepositoryService::user_can_access_repo`] call is actually asking
 /// (#3331).
@@ -67,98 +69,6 @@ impl RepoAccess {
     /// The `read` action — the gate for every path that returns a private
     /// repository's bytes, metadata, or configuration.
     pub const READ: Self = Self::Action("read");
-}
-
-/// Which storage quota rejected an upload (#2474).
-///
-/// A repository's own `quota_bytes`, its project's `quota_bytes` and the
-/// instance-wide `STORAGE_QUOTA_BYTES` are enforced independently: an upload
-/// must fit under all of them. The repository quota is evaluated first, then
-/// the project's, then the instance's, so when several would be exceeded the
-/// narrowest reason is reported.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuotaScope {
-    /// The target repository's own `quota_bytes`.
-    Repository,
-    /// The aggregate `quota_bytes` of the project the repository belongs to,
-    /// summed over every repository assigned to that project.
-    Project,
-    /// The instance-wide storage quota (`STORAGE_QUOTA_BYTES`).
-    Instance,
-    /// Not a quota: the storage volume is at `STORAGE_DISK_BLOCK_PERCENT`
-    /// (#5191). `limit_bytes` is the volume's capacity, `used_bytes` what is
-    /// in use, `threshold_percent` the block threshold. Checked before every
-    /// other scope, from a cached reading.
-    Disk,
-}
-
-impl QuotaScope {
-    /// Client-facing reason for a quota rejection in this scope.
-    pub fn exceeded_message(self) -> &'static str {
-        match self {
-            QuotaScope::Repository => "Repository storage quota exceeded",
-            QuotaScope::Project => "Project storage quota exceeded",
-            QuotaScope::Instance => "Storage quota reached",
-            QuotaScope::Disk => crate::services::quota::QuotaRefusal::DISK_MESSAGE,
-        }
-    }
-}
-
-/// A storage-quota refusal: the scope that refused the upload, its limit and
-/// the usage it was checked against, and (once known) the repository and
-/// project it names. Rendered by [`Self::refusal`] as a `403` whose body
-/// carries these figures.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuotaDenial {
-    pub scope: QuotaScope,
-    pub limit_bytes: i64,
-    pub used_bytes: i64,
-    /// Key of the repository the upload targets.
-    pub repository: Option<String>,
-    /// Key of the project whose quota refused it (project scope only).
-    pub project: Option<String>,
-    /// The bytes the refused write would have added, when known. Lets the
-    /// refusal tell "this upload does not fit in the space left" apart from
-    /// "the quota is full" (usage below the limit versus at it).
-    pub additional_bytes: Option<u64>,
-    /// The block threshold of a disk-scope denial.
-    pub threshold_percent: Option<u8>,
-}
-
-impl QuotaDenial {
-    pub(crate) fn new(scope: QuotaScope, limit_bytes: i64, used_bytes: i64) -> Self {
-        Self {
-            scope,
-            limit_bytes,
-            used_bytes,
-            repository: None,
-            project: None,
-            additional_bytes: None,
-            threshold_percent: None,
-        }
-    }
-
-    /// This denial, recording that the refused write would have added
-    /// `additional_bytes` (ignored unless positive).
-    pub(crate) fn with_additional(mut self, additional_bytes: i64) -> Self {
-        self.additional_bytes = u64::try_from(additional_bytes).ok().filter(|n| *n > 0);
-        self
-    }
-
-    /// Client-facing reason for this refusal (the message of its body).
-    pub fn exceeded_message(&self) -> String {
-        self.refusal().message
-    }
-
-    /// The structured refusal this denial answers with.
-    pub fn refusal(&self) -> crate::services::quota::QuotaRefusal {
-        crate::services::quota::QuotaRefusal::from_denial(self)
-    }
-
-    /// The `403` error for this refusal.
-    pub fn into_error(self) -> AppError {
-        AppError::QuotaRefused(Box::new(self.refusal()))
-    }
 }
 
 /// A quota limit paired with the usage it is checked against (one level of
@@ -602,7 +512,7 @@ pub(crate) fn build_search_pattern(query: Option<&str>) -> Option<String> {
     query.map(|q| {
         format!(
             "%{}%",
-            crate::api::handlers::escape_like_literal(&q.to_lowercase())
+            crate::util::sql_like::escape_like_literal(&q.to_lowercase())
         )
     })
 }

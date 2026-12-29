@@ -212,7 +212,7 @@ pub(crate) const SEARCH_VECTOR_MATCH: &str =
 /// could not be found by typing its own name (`\` is Postgres's default
 /// `LIKE` escape character). Matched under `ESCAPE '\'`.
 pub(crate) fn build_name_filter(name: Option<&str>) -> Option<String> {
-    name.map(|n| crate::api::handlers::escape_like_literal(n).replace('*', "%"))
+    name.map(|n| crate::util::sql_like::escape_like_literal(n).replace('*', "%"))
 }
 
 /// Build the `LIKE` pattern for the advanced-search `path` filter (#5200): a
@@ -221,7 +221,7 @@ pub(crate) fn build_path_prefix_filter(path: Option<&str>) -> Option<String> {
     path.map(|p| {
         format!(
             "{}%",
-            crate::api::handlers::escape_like_literal(p.trim_start_matches('/'))
+            crate::util::sql_like::escape_like_literal(p.trim_start_matches('/'))
         )
     })
 }
@@ -272,7 +272,7 @@ pub(crate) fn normalize_limit(limit: Option<i64>) -> i64 {
 /// #3557: the typed prefix is a literal, so `%`/`_`/`\` in it must match
 /// themselves; escaped here and matched under `ESCAPE '\'`.
 pub(crate) fn build_suggest_pattern(prefix: &str) -> String {
-    format!("{}%", crate::api::handlers::escape_like_literal(prefix))
+    format!("{}%", crate::util::sql_like::escape_like_literal(prefix))
 }
 
 /// Translate the user-facing `sort_by` and `sort_order` parameters into a

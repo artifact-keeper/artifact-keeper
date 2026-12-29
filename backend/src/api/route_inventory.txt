@@ -1534,7 +1534,8 @@ egress services/proxy_service.rs::tee_stream route-helper
 egress services/quality_check_service.rs::fetch_artifact_content internal-read
 egress services/quarantine_service.rs::listing_policy_applies not-a-storage-read
 egress services/quarantine_service.rs::listing_refusals_with not-a-storage-read
-egress services/scan_worker.rs::scan_proxy_file internal-read
+egress services/rpm_repodata_render.rs::read_rpm_header_prefix_from internal-read
+egress api/scan_worker.rs::scan_proxy_file internal-read
 egress services/scanner_service.rs::stage_from_storage egress-bytes
 egress services/service_account_service.rs::update not-a-storage-read
 egress services/storage_reindex_service.rs::register internal-read

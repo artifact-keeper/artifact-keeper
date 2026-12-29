@@ -117,7 +117,7 @@ pub fn parse_namespace_allow(value: &str) -> Result<Vec<String>, String> {
 /// to every reader of the MCP registry, who may be a wider audience.
 pub(crate) async fn caller_may_map(
     db: &PgPool,
-    caller: &crate::api::middleware::auth::AuthExtension,
+    caller: &crate::services::caller_identity::AuthExtension,
     repo_id: Uuid,
 ) -> crate::error::Result<bool> {
     if !caller.can_access_repo(repo_id) {
@@ -133,7 +133,7 @@ pub(crate) async fn caller_may_map(
 /// MCP registry still publishes packages its principal can read.
 pub(crate) async fn principal_may_read(
     db: &PgPool,
-    caller: &crate::api::middleware::auth::AuthExtension,
+    caller: &crate::services::caller_identity::AuthExtension,
     repo_id: Uuid,
 ) -> crate::error::Result<bool> {
     use crate::services::repository_service::{RepoAccess, RepositoryService};
@@ -174,7 +174,7 @@ pub fn unreadable_package_detail(pkg: &mcp::Package) -> String {
 /// checked the same way.
 pub async fn refuse_unreadable_backing(
     db: &PgPool,
-    caller: &crate::api::middleware::auth::AuthExtension,
+    caller: &crate::services::caller_identity::AuthExtension,
     settings: &McpSettings,
     server: &ServerJson,
 ) -> Result<(), McpError> {
@@ -218,7 +218,7 @@ pub async fn refuse_unreadable_backing(
 /// is not an existence oracle.
 pub async fn settings_to_store(
     db: &PgPool,
-    caller: &crate::api::middleware::auth::AuthExtension,
+    caller: &crate::services::caller_identity::AuthExtension,
     format: &RepositoryFormat,
     policy: Option<&str>,
     repos: Option<&BTreeMap<String, String>>,
@@ -395,7 +395,7 @@ pub(crate) async fn content_repo_ids(
     if !repo.is_virtual() {
         return Ok(vec![repo.id]);
     }
-    crate::api::handlers::proxy_helpers::fetch_virtual_member_leaf_ids(db, repo.id)
+    crate::services::virtual_members::fetch_virtual_member_leaf_ids(db, repo.id)
         .await
         .map_err(|_| McpError::Internal("virtual member walk failed".into()))
 }
@@ -1117,7 +1117,7 @@ fn hex_of(digest: &str) -> &str {
 }
 
 async fn resolve_oci_package(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     index: usize,
     pkg: &mcp::Package,
     repo: &BackingRepo,
@@ -1172,9 +1172,7 @@ async fn resolve_oci_package(
         .storage_for_repo(&location)
         .map_err(|e| McpError::Internal(e.to_string()))?;
     let body = storage
-        .get(&crate::api::handlers::oci_v2::manifest_storage_key(
-            &found.digest,
-        ))
+        .get(&crate::storage::keys::manifest_storage_key(&found.digest))
         .await
         .map_err(|_| McpError::PackageNotFound {
             index,
@@ -1266,7 +1264,7 @@ pub const FLOATING_TAG_WARNING: &str = "oci_floating_tag";
 /// `open` resolves and pins exactly as `own-repos` does; it only accepts
 /// foreign coordinates (#5452).
 pub async fn resolve_packages(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     settings: &McpSettings,
     server: &ServerJson,
     base_url: &str,
@@ -1303,7 +1301,7 @@ pub fn unmapped(settings: &McpSettings, index: usize, registry_type: &str) -> Mc
 /// backing repository's `latest` tag and pinned with the
 /// [`FLOATING_TAG_WARNING`] warning instead of refused (Remote ingest).
 pub async fn resolve_package(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     settings: &McpSettings,
     index: usize,
     pkg: &mcp::Package,
@@ -1336,7 +1334,7 @@ pub async fn resolve_package(
 /// [`resolve_package`] for a hosted publish or the resolver: floating OCI
 /// references are refused.
 pub async fn resolve_one(
-    state: &crate::api::SharedState,
+    state: &crate::services::app_state::SharedState,
     settings: &McpSettings,
     index: usize,
     pkg: &mcp::Package,
@@ -1458,7 +1456,7 @@ pub struct GateCtx<'a> {
 
 impl<'a> GateCtx<'a> {
     /// The context of a request served from `state`.
-    pub fn of(state: &'a crate::api::AppState, record_reviews: bool) -> Self {
+    pub fn of(state: &'a crate::services::app_state::AppState, record_reviews: bool) -> Self {
         Self {
             db: &state.db,
             age_gate: state.age_gate_service.as_deref(),
@@ -1929,7 +1927,7 @@ async fn repo_facts<'c>(
             .await
             .map_err(|_| ())?;
         let scan_gate = if age.repo_type == crate::models::repository::RepositoryType::Remote {
-            crate::api::handlers::proxy_helpers::remote_scan_policy(db, repo_id)
+            crate::services::scan_config_service::remote_scan_policy(db, repo_id)
                 .await
                 .map_err(|_| ())?
                 .map(|(_, gate)| gate)
@@ -1949,8 +1947,9 @@ async fn stored_verdict_blocks(
     hex: &str,
     gate: crate::services::proxy_scan_service::ProxySeverityGate,
 ) -> Result<bool, ()> {
-    use crate::api::handlers::proxy_helpers::{stored_verdict_blocks_under_gate, PROXY_SCAN_TYPE};
+    use crate::services::proxy_scan_service::stored_verdict_blocks_under_gate;
     use crate::services::proxy_scan_service::{verdict_blocks, ProxyScanService};
+    use crate::services::scan_types::PROXY_SCAN_TYPE;
     if gate.is_record_only() {
         return Ok(false);
     }

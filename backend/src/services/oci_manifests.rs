@@ -9,7 +9,7 @@
 //! This module owns every write to that table:
 //!
 //! * [`upsert_in_tx`] — called from
-//!   [`persist_tag_and_refs_in_tx`](crate::api::handlers::oci_v2::persist_tag_and_refs_in_tx)
+//!   [`persist_tag_and_refs_in_tx`](crate::services::oci_manifest_store::persist_tag_and_refs_in_tx)
 //!   in the same transaction as the `oci_tags` upsert, so every path that
 //!   commits a manifest (push, proxy cache, migration import) records it, and a
 //!   rolled-back push leaves no row behind.
@@ -40,13 +40,12 @@ use std::sync::Arc;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::api::handlers::oci_digest::compute_sha256;
-use crate::api::handlers::oci_v2::{
-    classify_manifest, extract_manifest_subject, manifest_storage_key, stored_media_type_for,
-};
+use crate::formats::oci::{classify_manifest, extract_manifest_subject, stored_media_type_for};
 use crate::services::cluster_lock::{ClusterLock, PgAdvisoryLock};
 use crate::services::manifest_blob_refs_backfill::check_manifest_size;
+use crate::storage::keys::manifest_storage_key;
 use crate::storage::{StorageLocation, StorageRegistry};
+use crate::util::oci_digest::compute_sha256;
 
 /// Media type recorded when neither the recorded value nor the body says
 /// what a manifest is. Matches the push handler's default for an absent
@@ -654,9 +653,7 @@ pub(crate) async fn hold_target_with(
             .bind(digest_path)
             .bind(format!("{name}:{held_digest}"))
             .bind(seen)
-            .bind(crate::api::handlers::oci_v2::manifest_storage_key(
-                &held_digest,
-            ))
+            .bind(crate::storage::keys::manifest_storage_key(&held_digest))
             .bind(&held_digest)
             .fetch_optional(&mut *db)
             .await?
@@ -1963,10 +1960,10 @@ async fn run_maintenance_every(db: PgPool, registry: Arc<StorageRegistry>, inter
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::handlers::oci_v2::{
-        delete_oci_manifest_and_artifacts, persist_tag_and_refs, ManifestClass, OciIndexDeleteScope,
-    };
+    use crate::api::handlers::oci_v2::{delete_oci_manifest_and_artifacts, OciIndexDeleteScope};
     use crate::api::handlers::test_db_helpers as tdh;
+    use crate::formats::oci::ManifestClass;
+    use crate::services::oci_manifest_store::persist_tag_and_refs;
     use crate::storage::StorageBackend;
 
     type Ts = chrono::DateTime<chrono::Utc>;
@@ -2177,7 +2174,7 @@ mod tests {
     /// (`CASCADE_OCI_TAGS_SQL`): the manifest's `artifacts` row in the trash
     /// and its tag gone, with its edge rows untouched.
     async fn expire_like_lifecycle(pool: &PgPool, repo_id: Uuid, tag: &str, digest: &str) {
-        let id = crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        let id = crate::services::oci_manifest_store::upsert_manifest_artifact(
             pool,
             repo_id,
             "app",
@@ -2337,7 +2334,7 @@ mod tests {
     /// at `v2/app/manifests/<reference>`.
     async fn push_image(pool: &PgPool, repo_id: Uuid, reference: &str, digest: &str, body: &[u8]) {
         persist_image(pool, repo_id, reference, digest, body).await;
-        crate::api::handlers::oci_v2::upsert_manifest_artifact(
+        crate::services::oci_manifest_store::upsert_manifest_artifact(
             pool,
             repo_id,
             "app",

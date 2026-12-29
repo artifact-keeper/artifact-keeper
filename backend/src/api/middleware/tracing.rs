@@ -88,6 +88,7 @@ pub fn resolve_correlation_id(
 // crate::util::request_context (#6740), below the web layer, so services
 // and audit code read them without depending on api. Re-exported here so
 // every existing path keeps working.
+#[cfg(test)]
 pub(crate) use crate::util::request_context::clamp_correlation_value;
 pub use crate::util::request_context::{
     current_correlation_id, with_correlation_scope, CorrelationId, CORRELATION_ID_MAX_BYTES,

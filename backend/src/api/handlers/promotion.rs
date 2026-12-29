@@ -2025,7 +2025,7 @@ async fn invalidate_promoted_crate_index(
         None
     });
     if let Some(name) = crate_name {
-        super::cargo::invalidate_crate_index_caches(
+        crate::services::cache_invalidation::invalidate_crate_index_caches(
             &state.db,
             &state.index_cache,
             target_repo_id,

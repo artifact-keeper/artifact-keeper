@@ -236,6 +236,50 @@ pub fn reset_failure_signal() {
     }
 }
 
+/// The client-facing message for a storage-backend or filesystem failure when
+/// the response envelope is format-specific (Swift `problem+json`, Git-LFS
+/// `{"message": …}`, Connect `{"code","message"}`, the plain-text tuples the
+/// native handlers return) and cannot go through [`crate::error::AppError`].
+///
+/// The storage layer's `Display` is not safe to hand a caller: the filesystem
+/// backend renders the internal storage KEY and the OS error text
+/// (`storage/filesystem.rs`), and the object-store backends add bucket and
+/// endpoint detail. Those sites spelled the leak `Storage error: {e}` rather
+/// than `Database error: {e}`, so #3667's sweep and its gate did not see them
+/// (#3718). This logs the raw error server-side, exactly as
+/// `AppError::into_response` does for `AppError::Storage`, and returns the
+/// same stable text `AppError::user_message` gives that variant, so the
+/// caller keeps its own envelope and only the message changes.
+///
+/// ENAMETOOLONG keeps its own wording for the same reason
+/// `AppError::user_message` gives it one: an over-long path segment is a
+/// client-caused condition the caller can act on, and the text names no path
+/// (#1047). A store that is down or full gets `AppError`'s fixed wording for
+/// that class (#5685). The STATUS is left to the call site: a route answering
+/// a storage failure builds it with [`storage_err_response`], which picks
+/// 503 / 507 / 500 from the same class.
+pub fn storage_err_message<E: std::fmt::Display + ?Sized>(e: &E) -> &'static str {
+    let raw = e.to_string();
+    match StorageFailure::from_message(&raw) {
+        Some(StorageFailure::Full) => {
+            tracing::error!(error = %raw, code = "STORAGE_FULL", "Request error");
+            crate::error::STORAGE_FULL_MESSAGE
+        }
+        Some(StorageFailure::Unavailable) => {
+            tracing::error!(error = %raw, code = "STORAGE_UNAVAILABLE", "Request error");
+            crate::error::STORAGE_UNAVAILABLE_MESSAGE
+        }
+        None if crate::error::is_name_too_long(&raw) => {
+            tracing::warn!(error = %raw, code = "PATH_TOO_LONG", "Request error");
+            "Path segment exceeds filesystem name length limit"
+        }
+        None => {
+            tracing::error!(error = %raw, code = "STORAGE_ERROR", "Request error");
+            "Storage operation failed"
+        }
+    }
+}
+
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {

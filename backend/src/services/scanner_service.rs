@@ -4,6 +4,12 @@
 //! applicable scanners against artifacts, persists results, and triggers
 //! security score recalculation.
 
+pub use crate::formats::oci::oci_manifest_is_runnable_image;
+pub(crate) use crate::formats::oci::{
+    bare_media_type, containerd_unpacks_layer, names_an_image_config,
+    CONTAINER_IMAGE_CONFIG_MEDIA_TYPES, NON_IMAGE_LAYER_MEDIA_TYPE_MARKERS,
+};
+
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -389,116 +395,6 @@ fn is_json_object(body: &[u8]) -> bool {
         && serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok()
 }
 
-/// Config mediaTypes whose presence means "this manifest describes a real,
-/// runnable container image rootfs" — the only configs the image-vuln
-/// scanners (Trivy/Grype `registry:` mode) should be routed to. OCI
-/// image-spec config and Docker schema2 container config. Anything else
-/// (Helm `vnd.cncf.helm.config`, WASM `vnd.wasm.config`, the empty-artifact
-/// `vnd.oci.empty`, SBOM/attestation configs) is NOT a container image.
-const CONTAINER_IMAGE_CONFIG_MEDIA_TYPES: [&str; 2] = [
-    crate::formats::oci::media_types::OCI_CONFIG, // application/vnd.oci.image.config.v1+json
-    crate::formats::oci::media_types::CONFIG,     // application/vnd.docker.container.image.v1+json
-];
-
-/// Layer mediaTypes that positively identify a NON-image OCI artifact even
-/// when its config mediaType is the standard image config. cosign signatures
-/// reuse `application/vnd.oci.image.config.v1+json` as their config (sigstore
-/// SIGNATURE_SPEC), so the config allow-list alone would admit them; the
-/// discriminating signal is the layer mediaType. Matched as a substring so
-/// versioned variants are covered.
-const NON_IMAGE_LAYER_MEDIA_TYPE_MARKERS: [&str; 6] = [
-    "vnd.dev.cosign",              // cosign signature layer
-    "in-toto",                     // SLSA / in-toto attestation
-    "spdx",                        // SPDX SBOM
-    "cyclonedx",                   // CycloneDX SBOM
-    "vnd.cncf.helm.chart.content", // Helm chart payload (belt-and-suspenders)
-    "wasm",                        // WASM module payload (application/wasm, ...+wasm)
-];
-
-/// True when `media_type` is a real container **rootfs layer** — the thing a
-/// runtime actually unpacks into the filesystem it runs, and therefore the
-/// only kind of layer that can carry vulnerable content.
-///
-/// Deliberately shaped as "is a tar stream AND is not a known non-image
-/// payload" rather than an allow-list of exact strings, so the OCI/Docker
-/// variants (`tar`, `tar+gzip`, `tar+zstd`, `nondistributable`, Docker's
-/// `rootfs.diff.tar.gzip` / `foreign.diff.tar.gzip`) are all covered without
-/// enumerating them. The marker exclusion is what keeps a Helm chart payload
-/// (`vnd.cncf.helm.chart.content.v1.tar+gzip` — a tar, but not a rootfs)
-/// from counting.
-fn is_container_rootfs_layer(media_type: &str) -> bool {
-    let mt = media_type.to_ascii_lowercase();
-    mt.contains("tar")
-        && !NON_IMAGE_LAYER_MEDIA_TYPE_MARKERS
-            .iter()
-            .any(|marker| mt.contains(marker))
-}
-
-/// Would a container runtime RUN this manifest body as an image? (#3003 PR-2,
-/// round 2.)
-///
-/// This is the consumer-faithful predicate the inline proxy scan gate keys on.
-/// It answers exactly one question — "can these bytes become a running
-/// container?" — and it answers it from the two things a runtime actually
-/// requires:
-///
-///   1. an **image config** descriptor ([`CONTAINER_IMAGE_CONFIG_MEDIA_TYPES`]),
-///      and
-///   2. at least one **real rootfs layer** ([`is_container_rootfs_layer`]).
-///
-/// Everything else in the body is ignored ON PURPOSE, because everything else
-/// is attacker-controllable decoration that does not change what runs:
-///
-/// * A co-present `manifests` array does NOT make it an index. A body with a
-///   real config + real layers *and* a cosmetic `"manifests": []` is still a
-///   runnable image; a classifier that checked `manifests` first would call it
-///   an index and wave it through unscanned.
-/// * A decoy non-image layer (a lone `vnd.dev.cosign…` / `…+wasm` /
-///   `spdx` descriptor sitting next to the real `tar+gzip` layer) does NOT
-///   make it a signature or an SBOM. The runtime still unpacks the real layer.
-///   The decoy layer is simply not a catalog source — it is not an exemption.
-///
-/// Both of those were live bypasses of the first cut of this gate: the
-/// vulnerable image was served `200` unscanned because the classifier
-/// disagreed with what `docker pull` would actually run.
-///
-/// Returns `false` for a pure index (no config of its own — the platform child
-/// the client resolves next re-enters this gate and IS scanned), for genuine
-/// non-image OCI artifacts (Helm charts, cosign signatures, SBOM/attestation,
-/// WASM modules — no image config and/or no rootfs layer), for an image config
-/// with no layers (nothing to unpack, nothing to grade), and for an
-/// body that is not JSON (not a consumable image; the cache path already
-/// refuses to tag one).
-///
-/// Only the fields above are read, not the typed manifest: that parse rejects
-/// the whole body for one missing field elsewhere, such as a `manifests` entry
-/// without a `size`, and the image would then pass for an index.
-/// [`classify_oci_manifest_for_proxy_scan`] still refuses such a body before
-/// it asks this.
-pub fn oci_manifest_is_runnable_image(body: &[u8]) -> bool {
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return false;
-    };
-    // Without a config digest nothing records the blobs the image needs.
-    let has_image_config = names_an_image_config(&json)
-        && json
-            .pointer("/config/mediaType")
-            .and_then(|m| m.as_str())
-            .is_some_and(|m| CONTAINER_IMAGE_CONFIG_MEDIA_TYPES.contains(&m));
-    if !has_image_config {
-        return false;
-    }
-    // A layer type containerd unpacks counts whatever suffix it carries, so a
-    // non-image marker appended to a real layer type (`...tar+spdx`) cannot
-    // turn an image into an unscanned non-image.
-    json.get("layers")
-        .and_then(|l| l.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|layer| layer.get("mediaType")?.as_str())
-        .any(|m| is_container_rootfs_layer(m) || containerd_unpacks_layer(m))
-}
-
 /// How the inline proxy scan gate must treat a proxied OCI manifest body.
 ///
 /// The gate classifies POSITIVELY: only a body the server can show no
@@ -551,24 +447,6 @@ const DOCKER_CLASSIC_CONFIG_MEDIA_TYPES: [&str; 6] = [
     "application/json",
     "text/html",
 ];
-
-/// Lower-cased media type without parameters.
-fn bare_media_type(media_type: &str) -> String {
-    media_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
-}
-
-/// A layer containerd would unpack: an OCI image layer or Docker rootfs type,
-/// whatever suffix follows.
-fn containerd_unpacks_layer(media_type: &str) -> bool {
-    let mt = bare_media_type(media_type);
-    mt.starts_with("application/vnd.oci.image.layer.")
-        || mt.starts_with("application/vnd.docker.image.rootfs.")
-}
 
 /// A layer Docker's classic pull accepts (it detects compression from the
 /// bytes, not the type): any OCI image or Docker type, or the legacy
@@ -1037,13 +915,6 @@ pub(crate) fn own_scan_digest(body: &[u8], checksum_sha256: &str) -> String {
             format!("sha256:{}", checksum_sha256.trim())
         }
     }
-}
-
-/// Whether a manifest names an image config, the field that makes the push and
-/// proxy paths record the blobs it needs (`manifest_blob_refs`).
-fn names_an_image_config(json: &serde_json::Value) -> bool {
-    json.pointer("/config/digest")
-        .is_some_and(|d| d.is_string())
 }
 
 /// Resolve a scan `reference` against the manifest `body` the orchestrator
@@ -18376,15 +18247,28 @@ mod tests {
             require_nonempty_catalog: false,
             repository_format: format,
         };
-        let workspace = "/tmp/ak-manifest-lookalike".to_string();
-        let grype = GrypeScanner::new(workspace.clone());
-        let files = TrivyFsScanner::new_with_adapter("http://trivy:1".into(), workspace.clone());
-        let image = ImageScanner::new("http://trivy:1".into());
-        let openscap = crate::services::openscap_scanner::OpenScapScanner::new(
-            "http://openscap:1".into(),
-            "standard".into(),
-            workspace,
+        // Built once: each construction makes an HTTP client, and the callers ask
+        // hundreds of times.
+        type Scanners = (
+            GrypeScanner,
+            TrivyFsScanner,
+            ImageScanner,
+            crate::services::openscap_scanner::OpenScapScanner,
         );
+        static SCANNERS: std::sync::OnceLock<Scanners> = std::sync::OnceLock::new();
+        let (grype, files, image, openscap) = SCANNERS.get_or_init(|| {
+            let workspace = "/tmp/ak-manifest-lookalike".to_string();
+            (
+                GrypeScanner::new(workspace.clone()),
+                TrivyFsScanner::new_with_adapter("http://trivy:1".into(), workspace.clone()),
+                ImageScanner::new("http://trivy:1".into()),
+                crate::services::openscap_scanner::OpenScapScanner::new(
+                    "http://openscap:1".into(),
+                    "standard".into(),
+                    workspace,
+                ),
+            )
+        });
         (
             grype.is_applicable_for_target(&target),
             files.is_applicable_for_target(&target),

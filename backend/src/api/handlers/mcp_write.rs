@@ -27,13 +27,13 @@ use super::mcp::{
 };
 use super::proxy_helpers::RepoInfo;
 use crate::api::extractors::RequestBaseUrl;
+use crate::api::mcp::resolver::{self as resolver, Resolution, Target};
 use crate::api::middleware::auth::{ticket_minter, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::mcp::{self as fmt, McpError, RegistryState, ServerStatus};
 use crate::services::audit_service::AuditAction;
 use crate::services::mcp_lint;
 use crate::services::mcp_packages::{self, McpSettings};
-use crate::services::mcp_resolver::{self as resolver, Resolution, Target};
 use crate::services::mcp_write::{self as writes, Actor};
 use crate::services::mcpb;
 
@@ -768,7 +768,7 @@ async fn edit_impl(
     // missing) refuses the edit before anything is written.
     let lint = mcp_lint::McpLintScanner::check_publish(state, repo.id, &server, &resolution.pins)
         .await
-        .map_err(IntoResponse::into_response)?;
+        .map_err(super::mcp::lint_refusal)?;
     let bytes = fmt::canonical_bytes(&server);
     let sha256 = fmt::sha256_hex(&bytes);
     if sha256 == current.checksum.trim() && !repin {
@@ -1066,7 +1066,7 @@ async fn delete_impl(
     super::mcp_edges::require_namespace_write(state, &ext, repo.id, name, "write", headers).await?;
     let message = delete_message(body).map_err(mcp_error)?;
     let status_lint = mcp_lint::McpLintScanner::check_status_message(message.as_deref())
-        .map_err(IntoResponse::into_response)?;
+        .map_err(super::mcp::lint_refusal)?;
     let mut tx = state.db.begin().await.map_err(internal)?;
     surface::lock_server(&mut tx, repo.id, name)
         .await
@@ -3946,7 +3946,7 @@ mod tests {
 
     #[test]
     fn cache_keys_cover_every_pull_through_layout() {
-        use crate::services::mcp_resolver::{cache_key, CacheKey};
+        use crate::api::mcp::resolver::{cache_key, CacheKey};
         assert_eq!(
             cache_key("nuget", "Echo.Pkg", "1.0"),
             Some(CacheKey::Nupkg {

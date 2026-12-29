@@ -4,18 +4,12 @@
 //! `AppError` response, replacing the repetitive closure pattern that was
 //! copy-pasted across maven, npm, pypi, and cargo handlers.
 
+pub use crate::error::map_db_err;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
 use crate::error::AppError;
 use crate::models::signing_key::SigningKey;
-
-/// Convert any `Display`-able error into a `Database` `AppError` response.
-///
-/// Usage: `.map_err(map_db_err)?`
-pub fn map_db_err(e: impl std::fmt::Display) -> Response {
-    AppError::Database(e.to_string()).into_response()
-}
 
 /// Convert any `Display`-able error into a `Storage` `AppError` response.
 ///
