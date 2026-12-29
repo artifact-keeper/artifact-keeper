@@ -822,7 +822,9 @@ pub fn record_age_gate_blocked_request(repo_key: &str, format: &str) {
 /// which the age gate withheld at least one version. Incremented once per
 /// affected fetch — not once per withheld version — so it stays a
 /// request-rate signal (how often listings are filtered) rather than a
-/// version-volume signal. Same bounded-label contract as
+/// version-volume signal. An npm packument served from the computed-packument
+/// cache counts once, when it is computed, not on every hit (#7400). Same
+/// bounded-label contract as
 /// [`record_age_gate_blocked_request`].
 pub fn record_age_gate_filtered_metadata(repo_key: &str, format: &str) {
     counter!("ak_age_gate_filtered_metadata_total", "repository" => repo_key.to_string(), "format" => format.to_string()).increment(1);
