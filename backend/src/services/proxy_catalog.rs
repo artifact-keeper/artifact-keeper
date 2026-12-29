@@ -767,6 +767,23 @@ pub async fn paths_under_prefixes(
     path_prefixes: &[String],
     limit: i64,
 ) -> Result<Vec<String>> {
+    Ok(
+        files_under_prefixes(db, repository_id, path_prefixes, limit)
+            .await?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
+    )
+}
+
+/// [`paths_under_prefixes`] with each object's `size_bytes`, so the remote
+/// Maven grouped listing can total a component from its files (artifact-keeper-web#1327).
+pub async fn files_under_prefixes(
+    db: &PgPool,
+    repository_id: Uuid,
+    path_prefixes: &[String],
+    limit: i64,
+) -> Result<Vec<(String, i64)>> {
     if path_prefixes.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
@@ -777,8 +794,8 @@ pub async fn paths_under_prefixes(
 
     // Runtime-checked (not `query!`): keeps the offline `.sqlx` cache
     // untouched, matching `list_by_path_prefixes`'s untyped `LIKE ANY` query.
-    let paths: Vec<String> = sqlx::query_scalar(concat!(
-        "SELECT path FROM proxy_cache_artifacts \
+    let files: Vec<(String, i64)> = sqlx::query_as(concat!(
+        "SELECT path, size_bytes FROM proxy_cache_artifacts \
          WHERE repository_id = $1 AND path LIKE ANY($2) AND ",
         not_placeholder_sql!(),
         " ORDER BY path LIMIT $3",
@@ -790,7 +807,7 @@ pub async fn paths_under_prefixes(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    Ok(paths)
+    Ok(files)
 }
 
 /// Keyset-paged catalog listing for one repository, ordered by `path`
