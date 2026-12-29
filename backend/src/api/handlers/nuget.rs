@@ -234,6 +234,10 @@ fn select_latest_version(versions: &[String], include_prerelease: bool) -> &str 
 #[derive(Debug, Clone, Default)]
 struct NugetUpstreamResources {
     registration_base: Option<String>,
+    /// Every registration base the index advertises, at most
+    /// [`MAX_REGISTRATION_BASES`]. Registrations are fetched from
+    /// `registration_base` only, but a search result may link to any of them.
+    registration_aliases: Vec<String>,
     package_base: Option<String>,
     search_base: Option<String>,
     autocomplete_base: Option<String>,
@@ -301,6 +305,31 @@ fn nuget_service_index_url(upstream_url: &str) -> String {
     }
 }
 
+/// Registration bases kept from one service index (nuget.org advertises three);
+/// bounds the work an upstream can cause per rewritten document.
+const MAX_REGISTRATION_BASES: usize = 8;
+
+/// The distinct registration bases of a service index, in index order.
+fn registration_bases(resources: &[serde_json::Value]) -> Vec<String> {
+    let mut bases: Vec<String> = Vec::new();
+    for resource in resources {
+        let is_registration = resource["@type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("RegistrationsBaseUrl"));
+        let Some(base) = resource["@id"].as_str().filter(|_| is_registration) else {
+            continue;
+        };
+        let base = base.trim_end_matches('/');
+        if !base.is_empty() && !bases.iter().any(|known| known == base) {
+            bases.push(base.to_string());
+        }
+        if bases.len() == MAX_REGISTRATION_BASES {
+            break;
+        }
+    }
+    bases
+}
+
 /// Pick the `@id` of the first resource whose `@type` equals `exact`, falling
 /// back to the first whose `@type` starts with `prefix` (NuGet advertises the
 /// same base under versioned `@type`s, e.g. `RegistrationsBaseUrl/3.6.0`).
@@ -332,8 +361,15 @@ fn parse_upstream_resources(index: &serde_json::Value) -> NugetUpstreamResources
         .and_then(|r| r.as_array())
         .unwrap_or(&empty);
     NugetUpstreamResources {
-        registration_base: pick_resource(resources, "RegistrationsBaseUrl", "RegistrationsBaseUrl")
+        // NuGet.org lists the legacy resource first. Only 3.6.0 includes
+        // SemVer 2 versions, including dotted prereleases such as 1.0.0-dev.1.
+        registration_base: resources
+            .iter()
+            .find(|r| r["@type"] == "RegistrationsBaseUrl/3.6.0")
+            .and_then(|r| r["@id"].as_str())
+            .or_else(|| pick_resource(resources, "RegistrationsBaseUrl", "RegistrationsBaseUrl"))
             .map(|s| s.trim_end_matches('/').to_string()),
+        registration_aliases: registration_bases(resources),
         package_base: pick_resource(resources, "PackageBaseAddress/3.0.0", "PackageBaseAddress")
             .map(|s| s.trim_end_matches('/').to_string()),
         // Feeds advertise search under bare `SearchQueryService` and versioned
@@ -537,31 +573,32 @@ fn rewrite_v3_registration(
     repo_key: &str,
 ) -> String {
     let (ak_reg, ak_flat) = ak_v3_bases(ak_base, repo_key);
-    match (
-        resources.registration_base.as_deref(),
-        resources.package_base.as_deref(),
-    ) {
-        (Some(reg), Some(pkg)) => {
-            // Some feeds nest one base under the other. Split on the more
-            // specific base first so a package-base match cannot consume the
-            // prefix of a registration link. Only rewrite the original text.
-            let (specific, specific_proxy, other, other_proxy) = if reg.len() > pkg.len() {
-                (reg, &ak_reg, pkg, &ak_flat)
-            } else {
-                (pkg, &ak_flat, reg, &ak_reg)
-            };
-            let mut parts = body.split(specific);
-            let mut out = parts.next().unwrap_or_default().replace(other, other_proxy);
-            for part in parts {
-                out.push_str(specific_proxy);
-                out.push_str(&part.replace(other, other_proxy));
-            }
-            out
-        }
-        (Some(reg), None) => body.replace(reg, &ak_reg),
-        (None, Some(pkg)) => body.replace(pkg, &ak_flat),
-        (None, None) => body.to_string(),
-    }
+    let package = resources.package_base.iter().map(|base| (base, &ak_flat));
+    let registrations = resources
+        .registration_base
+        .iter()
+        .chain(&resources.registration_aliases)
+        .map(|base| (base, &ak_reg));
+    let mut bases: Vec<(&str, &str)> = package
+        .chain(registrations)
+        .map(|(base, proxy)| (base.as_str(), proxy.as_str()))
+        .collect();
+    // Some feeds nest one base under another. The most specific base goes
+    // first so a shorter one cannot consume the prefix of its links.
+    bases.sort_by_key(|(base, _)| std::cmp::Reverse(base.len()));
+    replace_bases(body, &bases)
+}
+
+/// Replace each base in `text` by its proxy URL, trying `bases` in order. Only
+/// the original text is searched, never a proxy URL that was just inserted.
+fn replace_bases(text: &str, bases: &[(&str, &str)]) -> String {
+    let Some((&(base, proxy), rest)) = bases.split_first() else {
+        return text.to_string();
+    };
+    text.split(base)
+        .map(|part| replace_bases(part, rest))
+        .collect::<Vec<_>>()
+        .join(proxy)
 }
 
 /// True when `resource_url`'s origin (host + effective port) matches the
@@ -776,14 +813,16 @@ async fn fetch_v3_registration(
     ))?;
     let fetch_url = registration_fetch_url(&reg_base, package_id_lower, &["index.json"])?;
     let cache_path = format!("v3/registration/{}/index.json", package_id_lower);
-    let (content, content_type) = proxy_helpers::proxy_fetch_capped_with_cache_key(
+    let (content, content_type, _permit) = proxy_helpers::proxy_fetch_parsed_budgeted(
         proxy,
         fetch_repo_id,
         fetch_repo_key,
         upstream_url,
         &fetch_url,
         &cache_path,
+        None,
         proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
+        RepositoryFormat::Nuget,
     )
     .await
     .inspect_err(upstream_failure(
@@ -912,14 +951,16 @@ async fn proxy_v3_registration_subresource(
         package_id_lower,
         subpath_segments.join("/")
     );
-    let (content, content_type) = proxy_helpers::proxy_fetch_capped_with_cache_key(
+    let (content, content_type, _permit) = proxy_helpers::proxy_fetch_parsed_budgeted(
         proxy,
         fetch_repo_id,
         fetch_repo_key,
         upstream_url,
         &fetch_url,
         &cache_path,
+        None,
         proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
+        RepositoryFormat::Nuget,
     )
     .await
     .inspect_err(upstream_failure(
@@ -6563,7 +6604,7 @@ mod tests {
             registration_base: Some("https://feed.example.com/v3/registration".to_string()),
             package_base: Some("https://feed.example.com/v3-flatcontainer".to_string()),
             search_base: Some("https://feed.example.com/query".to_string()),
-            autocomplete_base: None,
+            ..Default::default()
         };
         let body = r#"{"totalHits":1,"data":[{
             "@id":"https://feed.example.com/v3/registration/newtonsoft.json/index.json",
@@ -8584,6 +8625,69 @@ mod read_db_tests {
     }
 
     #[test]
+    fn test_parse_upstream_resources_prefers_semver2_and_keeps_legacy_fallback() {
+        let mut index = serde_json::json!({
+            "resources": [
+                {"@id": "https://feed.example/legacy/", "@type": "RegistrationsBaseUrl"},
+                {"@id": "https://feed.example/gzip/", "@type": "RegistrationsBaseUrl/3.4.0"},
+                {"@id": "https://feed.example/semver2/", "@type": "RegistrationsBaseUrl/3.6.0"}
+            ]
+        });
+        assert_eq!(
+            parse_upstream_resources(&index)
+                .registration_base
+                .as_deref(),
+            Some("https://feed.example/semver2")
+        );
+
+        index["resources"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            parse_upstream_resources(&index)
+                .registration_base
+                .as_deref(),
+            Some("https://feed.example/legacy")
+        );
+    }
+
+    /// Search results may link to a registration base other than the preferred
+    /// one, and one base can be a prefix of another (#7483).
+    #[test]
+    fn test_rewrite_v3_registration_rewrites_every_advertised_registration_base() {
+        let resources = parse_upstream_resources(&serde_json::json!({
+            "resources": [
+                {"@id": "https://feed.example/reg/", "@type": "RegistrationsBaseUrl"},
+                {"@id": "https://feed.example/reg-gz/", "@type": "RegistrationsBaseUrl/3.4.0"},
+                {"@id": "https://feed.example/reg-gz-semver2/", "@type": "RegistrationsBaseUrl/3.6.0"},
+                {"@id": "https://feed.example/flat/", "@type": "PackageBaseAddress/3.0.0"}
+            ]
+        }));
+        for base in ["reg", "reg-gz", "reg-gz-semver2"] {
+            let link = format!("https://feed.example/{base}/probe/index.json");
+            assert_eq!(
+                rewrite_v3_registration(&link, &resources, "https://ak.example", "myfeed"),
+                "https://ak.example/nuget/myfeed/v3/registration/probe/index.json",
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_registration_bases_are_distinct_and_bounded() {
+        let resource = |n: usize| {
+            serde_json::json!({
+                "@id": format!("https://feed.example/{n}/"),
+                "@type": "RegistrationsBaseUrl"
+            })
+        };
+        assert_eq!(
+            registration_bases(&[resource(1), resource(1), resource(2)]),
+            ["https://feed.example/1", "https://feed.example/2"]
+        );
+        let many: Vec<_> = (0..100).map(resource).collect();
+        assert_eq!(registration_bases(&many).len(), MAX_REGISTRATION_BASES);
+    }
+
+    #[test]
     fn test_parse_upstream_resources_picks_registration_and_package_bases() {
         // Real nuget.org advertises the bases at non-trivial paths under
         // versioned @types — a hard-coded `v3/flatcontainer` path never resolves.
@@ -8676,8 +8780,7 @@ mod read_db_tests {
                 "https://api.nuget.org/v3/registration5-gz-semver2".to_string(),
             ),
             package_base: Some("https://api.nuget.org/v3-flatcontainer".to_string()),
-            search_base: None,
-            autocomplete_base: None,
+            ..Default::default()
         };
         let upstream_doc = r#"{
             "@id":"https://api.nuget.org/v3/registration5-gz-semver2/newtonsoft.json/index.json",
@@ -8719,8 +8822,7 @@ mod read_db_tests {
             let resources = NugetUpstreamResources {
                 registration_base: Some(reg.into()),
                 package_base: Some(pkg.into()),
-                search_base: None,
-                autocomplete_base: None,
+                ..Default::default()
             };
             let doc = serde_json::json!({
                 "items": [{"@id": format!("{reg}/probe/page/1.0/2.0.json")}],
@@ -13614,6 +13716,71 @@ mod remote_discovery_tests {
         assert_eq!(versions["totalHits"], 3);
     }
 
+    async fn mount_gzip_registration(upstream: &MockServer, at: &str, body: serde_json::Value) {
+        use flate2::{write::GzEncoder, Compression};
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        serde_json::to_writer(&mut encoder, &body).unwrap();
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(encoder.finish().unwrap()),
+            )
+            .mount(upstream)
+            .await;
+    }
+
+    /// nuget.org answers a search without `semVerLevel` with links to its
+    /// legacy registration base; they must stay on the proxy too (#7483).
+    #[tokio::test]
+    async fn remote_search_rewrites_links_to_the_legacy_registration_base() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = v3_upstream(&[
+            ("RegistrationsBaseUrl", "/legacy/"),
+            ("RegistrationsBaseUrl/3.6.0", "/semver2/"),
+            ("PackageBaseAddress/3.0.0", "/flat/"),
+            ("SearchQueryService", "/query"),
+        ])
+        .await;
+        let uri = upstream.uri();
+        mount_json(
+            &upstream,
+            "/query",
+            serde_json::json!({"totalHits": 1, "data": [{
+                "id": "Serilog",
+                "version": "1.0.0",
+                "registration": format!("{uri}/legacy/serilog/index.json"),
+                "versions": [{
+                    "version": "1.0.0",
+                    "@id": format!("{uri}/legacy/serilog/1.0.0.json")
+                }]
+            }]}),
+        )
+        .await;
+        set_upstream(&fx.pool, fx.repo_id, &upstream).await;
+
+        let (status, body) =
+            get_json(&app(&fx), format!("/{}/v3/search?q=serilog", fx.repo_key)).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let base = format!("/nuget/{}/v3/registration/serilog", fx.repo_key);
+        let hit = &body["data"][0];
+        for (link, file) in [
+            (&hit["registration"], "index.json"),
+            (&hit["versions"][0]["@id"], "1.0.0.json"),
+        ] {
+            let link = link.as_str().unwrap_or_default();
+            assert!(link.ends_with(&format!("{base}/{file}")), "{body}");
+        }
+        assert!(!body.to_string().contains(&uri), "{body}");
+    }
+
     /// The paginated registration page a remote index links to (Serilog's
     /// `page/0.1.6/1.2.47.json`) must resolve through AK, rewritten onto AK.
     #[tokio::test]
@@ -13622,19 +13789,20 @@ mod remote_discovery_tests {
             return;
         };
         let upstream = v3_upstream(&[
+            ("RegistrationsBaseUrl", "/legacy/"),
             ("RegistrationsBaseUrl/3.6.0", "/v3-registration/"),
             ("PackageBaseAddress/3.0.0", "/v3-flatcontainer/"),
         ])
         .await;
         let uri = upstream.uri();
         let page = format!("{uri}/v3-registration/serilog/page/0.1.6/1.2.47.json");
-        mount_json(
+        mount_gzip_registration(
             &upstream,
             "/v3-registration/serilog/index.json",
             serde_json::json!({"count": 1, "items": [{"@id": page}]}),
         )
         .await;
-        mount_json(
+        mount_gzip_registration(
             &upstream,
             "/v3-registration/serilog/page/0.1.6/1.2.47.json",
             serde_json::json!({
