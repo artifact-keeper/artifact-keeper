@@ -2151,7 +2151,8 @@ pub struct Config {
     pub npm_packument_cache_stale_max_secs: u64,
 
     /// Redis URL selecting the shared packument-cache backend for
-    /// multi-replica deployments (e.g. `redis://cache:6379/0`). When unset
+    /// multi-replica deployments (e.g. `redis://cache:6379/0`). Infinispan's
+    /// RESP endpoint works too (`redis://user:pass@infinispan:11222/0`). When unset
     /// (the default) the cache is in-process. When set, Redis is read first
     /// and the in-process layer serves as a fallback whenever Redis errors,
     /// so a Redis outage degrades to per-replica caching instead of failing
