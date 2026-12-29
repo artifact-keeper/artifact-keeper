@@ -23,7 +23,7 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
-use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
+use crate::api::handlers::publish_lock::{PublishIdentity, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::chef::ChefHandler;
@@ -554,7 +554,13 @@ async fn upload_cookbook(
     let artifact_id = proxy_helpers::publish_artifact(
         &state,
         &repo,
-        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Chef), taken),
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Chef), taken).unique(
+            PublishIdentity {
+                name: &cookbook_name,
+                version: &cookbook_version,
+                release: Some(super::VersionIdentity::Exact),
+            },
+        ),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,

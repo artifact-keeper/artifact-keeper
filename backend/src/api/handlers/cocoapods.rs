@@ -36,7 +36,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
-use crate::api::handlers::publish_lock::{LockedPublish, PublishRules, PublishTarget, TrashedRow};
+use crate::api::handlers::publish_lock::{
+    LockedPublish, PublishIdentity, PublishRules, PublishTarget, TrashedRow,
+};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::cocoapods::{self, CocoaPodsHandler};
@@ -714,6 +716,11 @@ async fn push_pod(
         size_bytes: 0,
     };
     let rules = PublishRules::new(TrashedRow::Released(&RepositoryFormat::Cocoapods), taken)
+        .unique(PublishIdentity {
+            name: pod_name,
+            version: pod_version,
+            release: Some(super::VersionIdentity::Exact),
+        })
         .storage_errors(|e| crate::api::handlers::storage_err_plain(&e));
     let mut publish =
         LockedPublish::begin(&state, &repo, rules, &[(&archive).into(), sidecar]).await?;

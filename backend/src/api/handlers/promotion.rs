@@ -1407,7 +1407,7 @@ async fn reserve_promotion_target_waiting(
     db: &sqlx::PgPool,
     target_repo: &crate::models::repository::Repository,
     (path, storage_key, checksum_sha256): (&str, &str, &str),
-    lock_wait: &str,
+    lock_wait: std::time::Duration,
 ) -> Result<TargetReservation> {
     if let Some(taken) = target_taken(db, target_repo, path, storage_key, checksum_sha256)
         .await
@@ -11803,7 +11803,7 @@ mod promote_target_overwrite_tests {
                 &env.pool,
                 &repo,
                 ("ptowait/1.0.0/ptowait-1.0.0.tgz", key, &sum),
-                "200ms",
+                std::time::Duration::from_millis(200),
             )
             .await;
             match busy {

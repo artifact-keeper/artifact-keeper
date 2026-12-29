@@ -455,8 +455,13 @@ A publish into a hosted repository holds its connection for longer: in most
 formats, from before its file is stored until the version is recorded, so a
 large upload to slow storage keeps one for as long as the write takes. At
 most half of the request pool is used that way (25 connections with the
-default of 50). Further publishes wait for one of those to finish and hold no
-connection meanwhile, so uploads alone cannot starve the other requests.
+default of 50), so uploads alone cannot starve the other requests. Further
+publishes wait up to 10 seconds for one of those to finish and hold no
+connection meanwhile. One that is still waiting then is answered `503` with
+`Retry-After`. While its file is stored, a publish's session is idle in a
+transaction. The publish turns `idle_in_transaction_session_timeout` and
+`transaction_timeout` off for that transaction, so a limit set on the server
+does not end it halfway.
 
 Every pool connection arms
 server-side TCP keepalives (15 s idle, 5 s interval, 3 probes) with a query

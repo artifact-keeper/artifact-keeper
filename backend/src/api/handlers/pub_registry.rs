@@ -24,7 +24,7 @@ use tracing::info;
 
 use crate::api::extractors::RequestBaseUrl;
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
-use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
+use crate::api::handlers::publish_lock::{PublishIdentity, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
@@ -823,7 +823,13 @@ async fn upload_package(
     let artifact_id = proxy_helpers::publish_artifact(
         &state,
         &repo,
-        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Pub), taken),
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Pub), taken).unique(
+            PublishIdentity {
+                name: pkg_name,
+                version: pkg_version,
+                release: Some(super::VersionIdentity::Exact),
+            },
+        ),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,

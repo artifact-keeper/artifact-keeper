@@ -28,13 +28,21 @@
 //!   transaction is open would let N publishes wait for each other's. All
 //!   publishes together hold at most half of the pool
 //!   ([`AppState::publish_slots`](crate::api::AppState::publish_slots)).
-//! * A bounded wait for the lock ([`PUBLISH_LOCK_WAIT`]).
+//! * A bounded wait, for one of those connections and for each lock
+//!   ([`PUBLISH_LOCK_WAIT`]). A server setting that ends idle or long
+//!   transactions does not end a publish during its storage call.
 //! * During a storage call it holds only its publish locks and a key-share
 //!   lock on the rows it found, never a row other publishes into the
 //!   repository need (the quota ledger, an RPM or Conda index's dirty mark).
 //!
 //! Not covered:
 //!
+//! * A database session that ends during a storage call for another reason (a
+//!   failover, a terminated backend) lets go of the lock while the write still
+//!   runs.
+//! * A promotion looks for the version at another path before it takes its lock,
+//!   not under it. A promotion and a publish, or two promotions, of two
+//!   spellings of one version at the same moment can both land.
 //! * A row that stays is rewritten in place: a live one
 //!   ([`PublishRules::rewriting_live`], a Maven snapshot deployed again) or a
 //!   trashed one ([`TrashedRow::Stays`], a deleted Maven plugin-prefix document
@@ -49,6 +57,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -65,7 +74,7 @@ use crate::api::SharedState;
 use crate::error::AppError;
 use crate::models::repository::{Repository, RepositoryFormat};
 use crate::services::artifact_service::guard_foreign_storage_key_for_backend;
-use crate::services::{cache_classifier, release_ledger};
+use crate::services::{cache_classifier, cluster_lock, release_ledger};
 use crate::storage::{StorageBackend, StorageLocation};
 
 /// Lock-name namespace of the hosted Maven publish (#4837).
@@ -96,15 +105,23 @@ pub(crate) fn publish_lock_namespace(format: &RepositoryFormat) -> &'static str 
     }
 }
 
-/// How long a publish, a promotion or a cleanup waits for one publish lock.
-/// The holder keeps the lock, and a pooled connection, for its whole write, so
-/// an unbounded wait would let requests for one object park the pool.
-pub(crate) const PUBLISH_LOCK_WAIT: &str = "10s";
+/// How long a publish, a promotion or a cleanup waits for one publish lock, and
+/// a publish for one of
+/// [`AppState::publish_slots`](crate::api::AppState::publish_slots) before
+/// that. The holder keeps the lock, the slot and a pooled connection for its
+/// whole write, so an unbounded wait would let requests for one object park the
+/// pool, and those behind them pile up.
+pub(crate) const PUBLISH_LOCK_WAIT: Duration = Duration::from_secs(10);
 
-/// The message of the 503 that a publish or a promotion answers when
-/// [`PUBLISH_LOCK_WAIT`] runs out.
+/// The message of the 503 that a publish or a promotion answers when it has
+/// waited [`PUBLISH_LOCK_WAIT`] for a lock.
 pub(crate) const PUBLISH_BUSY_MESSAGE: &str =
     "Another promotion or publish of this artifact is in progress, retry shortly";
+
+/// The message of the 503 that a publish answers when it has waited
+/// [`PUBLISH_LOCK_WAIT`] for a slot.
+pub(crate) const PUBLISH_SLOTS_BUSY_MESSAGE: &str =
+    "Too many publishes are in progress, retry shortly";
 
 /// Take the transaction-scoped advisory lock that serialises every decision
 /// about the object at one storage key.
@@ -145,14 +162,22 @@ pub(crate) async fn lock_publish<'k>(
     repo: &PublishRepo,
     identity: Option<&PublishIdentity<'_>>,
     keys: impl IntoIterator<Item = &'k str>,
-    wait: &str,
+    wait: Duration,
 ) -> crate::error::Result<()> {
     let keys: std::collections::BTreeSet<&str> = keys.into_iter().collect();
     let locked: Result<(), sqlx::Error> = async {
-        let previous_wait: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
-            .fetch_one(&mut *conn)
-            .await?;
-        set_lock_wait(&mut *conn, wait).await?;
+        // The session is idle while a file is stored. If the server ended it for
+        // that, the locks would go while the write still runs. PostgreSQL has
+        // `transaction_timeout` since version 17.
+        let (previous_wait, _, _): (String, String, Option<String>) = sqlx::query_as(
+            "SELECT current_setting('lock_timeout'), \
+                 set_config('idle_in_transaction_session_timeout', '0', true), \
+                 CASE WHEN current_setting('transaction_timeout', true) IS NOT NULL \
+                      THEN set_config('transaction_timeout', '0', true) END",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        set_lock_wait(&mut *conn, &cluster_lock::lock_timeout_setting(wait)).await?;
         if let Some(identity) = identity {
             identity.lock(&mut *conn, repo).await?;
         }
@@ -165,8 +190,7 @@ pub(crate) async fn lock_publish<'k>(
     }
     .await;
     locked.map_err(|e| {
-        // 55P03 lock_not_available: the wait ran past `lock_timeout`.
-        if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03") {
+        if cluster_lock::is_wait_expired(&e) {
             AppError::ServiceUnavailable(PUBLISH_BUSY_MESSAGE.to_string())
         } else {
             AppError::from(e)
@@ -608,7 +632,7 @@ pub(crate) struct LockedPublish<'a> {
     storage: Arc<dyn StorageBackend>,
     repo: PublishRepo,
     rules: PublishRules<'a>,
-    lock_wait: &'static str,
+    lock_wait: Duration,
     /// One of `AppState::publish_slots`, for as long as this publish has a
     /// connection.
     slot: Option<OwnedSemaphorePermit>,
@@ -642,13 +666,14 @@ impl<'a> LockedPublish<'a> {
         Self::begin_waiting(state, repo.into(), rules, targets, PUBLISH_LOCK_WAIT).await
     }
 
-    /// [`Self::begin`] with the lock wait as a parameter.
+    /// [`Self::begin`] with the wait for a slot and for each lock as a
+    /// parameter.
     async fn begin_waiting(
         state: &SharedState,
         repo: PublishRepo,
         rules: PublishRules<'a>,
         targets: &[PublishTarget<'_>],
-        lock_wait: &'static str,
+        lock_wait: Duration,
     ) -> Result<Self, Response> {
         use super::publish_quota::{preflight_publish_quota, PublishAt};
         for target in targets {
@@ -664,7 +689,10 @@ impl<'a> LockedPublish<'a> {
         let storage = state
             .storage_for_repo(&repo.location)
             .map_err(IntoResponse::into_response)?;
-        let slot = state.publish_slots.clone().acquire_owned().await;
+        let slot = state.publish_slots.clone().acquire_owned();
+        let slot = tokio::time::timeout(lock_wait, slot).await.map_err(|_| {
+            AppError::ServiceUnavailable(PUBLISH_SLOTS_BUSY_MESSAGE.to_string()).into_response()
+        })?;
         let slot = slot.map_err(|e| AppError::Internal(e.to_string()).into_response())?;
         let mut publish = Self {
             db: state.db.clone(),
@@ -975,7 +1003,7 @@ async fn discard_objects(
     storage: Arc<dyn StorageBackend>,
     repo: PublishRepo,
     storage_keys: Vec<String>,
-    lock_wait: &'static str,
+    lock_wait: Duration,
 ) {
     let logged = (repo.namespace, storage_keys.join(", "));
     let discard = async move {
@@ -1025,13 +1053,14 @@ mod tests {
     use crate::api::handlers::test_db_helpers as tdh;
     use axum::http::StatusCode;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
     use tokio::sync::Notify;
 
     const PATH: &str = "pkg/1.0.0/pkg.bin";
     const OLD: &[u8] = b"the bytes published first";
     const NEW: &[u8] = b"other bytes for the same path";
     const BOUND: Duration = Duration::from_secs(30);
+    /// The wait of a publish that is meant to give up.
+    const SHORT_WAIT: Duration = Duration::from_millis(200);
 
     /// Where a publish of these tests is made to fail.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1222,6 +1251,72 @@ mod tests {
                 Ok(id) => Ok(id),
                 Err(response) => Err(refusal(response).await),
             }
+        }
+
+        /// Run the publishes of this rig on sessions whose `setting` is
+        /// `limit`; the rig's own statements keep the server's. `false` on a
+        /// server that does not know the setting.
+        async fn limit_sessions(&mut self, setting: &str, limit: Duration) -> bool {
+            let known: Option<String> = sqlx::query_scalar("SELECT current_setting($1, true)")
+                .bind(setting)
+                .fetch_one(&self.pool)
+                .await
+                .expect("look for the setting");
+            if known.is_none() {
+                return false;
+            }
+            let url = crate::testing::require_db_url().expect("the rig has a database");
+            let options: sqlx::postgres::PgConnectOptions = url.parse().expect("DATABASE_URL");
+            let limited = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .connect_with(options.options([(setting, limit.as_millis().to_string())]))
+                .await
+                .expect("a pool of limited sessions");
+            self.state = tdh::build_state(limited, self.dir.to_str().unwrap());
+            true
+        }
+
+        /// Publish `bytes` at the coordinate into `storage`.
+        async fn publish_into(
+            &self,
+            storage: Arc<dyn StorageBackend>,
+            bytes: &'static [u8],
+        ) -> Result<Uuid, (StatusCode, String)> {
+            let checksum = sha(bytes);
+            let art = self.artifact(PATH, &self.key, (bytes, &checksum));
+            let published = async {
+                let rules = rules(TrashedRow::SameBytes);
+                let mut publish = self.begin(rules, &[(&art).into()]).await?;
+                publish.storage = storage;
+                let outcome = async {
+                    let body = Bytes::from_static(bytes);
+                    publish.put_bytes(&self.key, body).await?;
+                    publish.insert_published(art).await
+                }
+                .await;
+                publish.finish(outcome).await
+            }
+            .await;
+            match published {
+                Ok(id) => Ok(id),
+                Err(response) => Err(refusal(response).await),
+            }
+        }
+
+        /// Let storage GC collect the repository's trash.
+        async fn collect_trash(&self) {
+            let registry = self.state.storage_registry.clone();
+            crate::services::storage_gc_service::StorageGcService::new(self.pool.clone(), registry)
+                .run_gc_for_repository(self.repo.id, false)
+                .await
+                .expect("storage gc");
+            let rows: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(self.repo.id)
+                    .fetch_one(&self.pool)
+                    .await
+                    .expect("count rows");
+            assert_eq!(rows, 0, "storage GC left a row");
         }
 
         /// A publish of `key` in a task of its own, once it is in its storage
@@ -1506,6 +1601,34 @@ mod tests {
         }
     }
 
+    /// Storage GC removes a deleted release with its file. The release stays
+    /// reserved for its own bytes.
+    #[tokio::test]
+    async fn a_collected_release_takes_its_own_bytes_only_6972() {
+        for protected in [
+            TrashedRow::SameBytes,
+            TrashedRow::Released(&RepositoryFormat::Hex),
+        ] {
+            let Some(rig) = Rig::new("filesystem", 4).await else {
+                return;
+            };
+            rig.seed(rig.repo.id, &rig.key, OLD, true).await;
+            rig.collect_trash().await;
+            let refused = rig.publish(rules(protected), NEW, Fails::Never).await;
+            let written = rig.stored(&rig.key).await;
+            let accepted = rig.publish(rules(protected), OLD, Fails::Never).await;
+            let left = rig.stop().await;
+            let (status, body) = refused.expect_err("other bytes are refused");
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            let reserved = release_ledger::reserved_release_message(PATH);
+            assert!(body.contains(&reserved), "{body}");
+            assert_eq!(written, None, "the refused publish wrote its file");
+            let id = accepted.expect("its own bytes come back");
+            let want = (vec![(id, false, sha(OLD))], Some(Bytes::from_static(OLD)));
+            assert_eq!(left, want);
+        }
+    }
+
     #[tokio::test]
     async fn a_key_another_repository_claims_during_the_wait_is_refused_6972() {
         let Some(rig) = Rig::new("s3", 4).await else {
@@ -1583,7 +1706,7 @@ mod tests {
     #[derive(Default)]
     struct SlowStorage {
         ends: PutEnds,
-        inner: tdh::MemStorage,
+        inner: Arc<tdh::MemStorage>,
         started: Notify,
         go_on: Notify,
         landed: AtomicBool,
@@ -1907,6 +2030,105 @@ mod tests {
         );
     }
 
+    /// A publish sends PostgreSQL nothing while its file is stored. A server
+    /// whose `setting` ends the session for that lets go of the lock, and a
+    /// second publish commits its row before the first one's bytes land.
+    async fn assert_a_publish_outlives(setting: &str) {
+        const LIMIT: Duration = Duration::from_millis(500);
+        let Some(mut rig) = Rig::new("filesystem", 4).await else {
+            return;
+        };
+        if !rig.limit_sessions(setting, LIMIT).await {
+            rig.stop().await;
+            return;
+        }
+        let slow = Arc::new(SlowStorage::default());
+        let second = async {
+            slow.started.notified().await;
+            tokio::time::sleep(2 * LIMIT).await;
+            // The write ends once a second publish that finds the lock free has
+            // had the time to commit.
+            let first_goes_on = async {
+                tokio::time::sleep(LIMIT).await;
+                slow.go_on.notify_one();
+            };
+            tokio::join!(rig.publish_into(slow.inner.clone(), NEW), first_goes_on).0
+        };
+        let (first, second) = tokio::join!(rig.publish_into(slow.clone(), OLD), second);
+        let stored = slow.inner.get(&rig.key).await.ok();
+        let (rows, _) = rig.stop().await;
+        let whose = |found: String| if found == sha(OLD) { "first" } else { "second" };
+        let named: Vec<_> = rows.into_iter().map(|(_, _, sha)| whose(sha)).collect();
+        let stored: Vec<_> = stored.iter().map(|bytes| whose(sha(bytes))).collect();
+        let ended = format!("With {setting} the publishes ended in {first:?} and {second:?}");
+        assert_eq!(
+            (named, stored),
+            (vec!["first"], vec!["first"]),
+            "whose bytes the row names, and whose are stored. {ended}"
+        );
+        assert!(first.is_ok(), "{first:?}");
+        assert_eq!(second, Err((StatusCode::CONFLICT, "taken".to_string())));
+    }
+
+    #[tokio::test]
+    async fn an_idle_session_limit_does_not_end_a_publish_during_its_write_6972() {
+        assert_a_publish_outlives("idle_in_transaction_session_timeout").await;
+    }
+
+    /// PostgreSQL has this limit since version 17: nothing to test on a server
+    /// without it.
+    #[tokio::test]
+    async fn a_transaction_limit_does_not_end_a_publish_during_its_write_6972() {
+        assert_a_publish_outlives("transaction_timeout").await;
+    }
+
+    /// A `statement_timeout` shorter than the wait ends it as well.
+    #[tokio::test]
+    async fn a_statement_timeout_during_the_wait_asks_for_a_retry_6972() {
+        let Some(mut rig) = Rig::new("filesystem", 4).await else {
+            return;
+        };
+        let limited = rig.limit_sessions("statement_timeout", Duration::from_secs(1));
+        assert!(limited.await);
+        let holder = rig.locked().await;
+        let refused = rig.publish(replacing(true), NEW, Fails::Never).await;
+        holder.rollback().await.expect("release the key");
+        let left = rig.stop().await;
+        let (status, body) = refused.expect_err("claimed a locked key");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains(PUBLISH_BUSY_MESSAGE), "{body}");
+        assert_eq!(left, (vec![], None));
+    }
+
+    /// Uploads that all wait for a slot would pile up without an answer.
+    #[tokio::test]
+    async fn the_wait_for_a_slot_is_bounded_6972() {
+        let Some(rig) = Rig::new("filesystem", 2).await else {
+            return;
+        };
+        let slots = rig.free_slots() as u32;
+        let busy = rig.state.publish_slots.clone().acquire_many_owned(slots);
+        let busy = busy.await.expect("every slot");
+        let checksum = sha(NEW);
+        let art = rig.artifact(PATH, &rig.key, (NEW, &checksum));
+        let targets = [(&art).into()];
+        let (repo, rules) = (rig.repo.clone(), replacing(true));
+        let begun = LockedPublish::begin_waiting(&rig.state, repo, rules, &targets, SHORT_WAIT);
+        let begun = tokio::time::timeout(Duration::from_secs(5), begun).await;
+        drop(busy);
+        let accepted = rig.publish(replacing(true), NEW, Fails::Never).await;
+        rig.stop().await;
+        let refused = match begun {
+            Ok(Ok(_)) => panic!("began without a slot"),
+            Ok(Err(response)) => refusal(response).await,
+            Err(_) => panic!("still waits for a slot after 25 times its wait"),
+        };
+        let (status, body) = refused;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains(PUBLISH_SLOTS_BUSY_MESSAGE), "{body}");
+        assert!(accepted.is_ok(), "the slot is lost: {accepted:?}");
+    }
+
     /// Who holds the lock is writing the object: a publish that has waited long
     /// enough asks the client to retry, and a cleanup leaves it the object.
     #[tokio::test]
@@ -1919,12 +2141,12 @@ mod tests {
         let targets = [(&art).into()];
         let begin = || {
             let repo = rig.repo.clone();
-            LockedPublish::begin_waiting(&rig.state, repo, replacing(true), &targets, "200ms")
+            LockedPublish::begin_waiting(&rig.state, repo, replacing(true), &targets, SHORT_WAIT)
         };
         let discard = || {
             let objects = vec![rig.key.clone()];
             let (db, storage) = (rig.pool.clone(), rig.storage());
-            discard_objects(db, storage, rig.repo.clone(), objects, "200ms")
+            discard_objects(db, storage, rig.repo.clone(), objects, SHORT_WAIT)
         };
         let old = Bytes::from_static(OLD);
         rig.storage().put(&rig.key, old.clone()).await.expect("put");
@@ -2021,41 +2243,110 @@ mod tests {
 
     #[tokio::test]
     async fn one_version_is_published_once_at_any_path_6972() {
-        let Some(rig) = Rig::new("filesystem", 4).await else {
-            return;
-        };
-        let spelled = |name| {
-            replacing(true).unique(PublishIdentity {
-                name,
-                version: "1.0.0",
-                release: Some(VersionIdentity::Exact),
-            })
-        };
-        let checksum = sha(NEW);
-        let other_key = format!("{}.other", rig.key);
-        let first_art = rig.artifact(PATH, &rig.key, (NEW, &checksum));
-        let other_art = rig.artifact("PKG/1.0.0/pkg.bin", &other_key, (NEW, &checksum));
-        let mut first = rig
-            .begin(spelled("pkg"), &[(&first_art).into()])
-            .await
-            .expect("claimed");
-        first
-            .put_bytes(&rig.key, Bytes::from_static(NEW))
-            .await
-            .expect("written");
-        let id = first.insert_published(first_art).await.expect("inserted");
-        let targets = [(&other_art).into()];
-        let (second, ()) = tokio::join!(rig.begin(spelled("PKG"), &targets), async {
-            rig.until_blocked_by(first.tx().expect("open")).await;
-            first.finish(Ok(())).await.expect("committed");
-        });
-        let (rows, _) = rig.stop().await;
-        let second = match second {
-            Ok(_) => panic!("a second spelling of a published version was accepted"),
-            Err(response) => refusal(response).await,
-        };
-        assert_eq!(second, (StatusCode::CONFLICT, "taken".to_string()));
-        assert_eq!(rows, vec![(id, false, sha(NEW))]);
+        for (identity, one, other) in [
+            (VersionIdentity::Exact, ("pkg", "1.0.0"), ("PKG", "1.0.0")),
+            (
+                VersionIdentity::Composer,
+                ("pkg", "v1.0.0"),
+                ("pkg", "1.0.0"),
+            ),
+            (
+                VersionIdentity::SemverIgnoringBuild,
+                ("pkg", "1.0.0+a"),
+                ("pkg", "1.0.0+b"),
+            ),
+        ] {
+            let Some(rig) = Rig::new("filesystem", 4).await else {
+                return;
+            };
+            let spelled = |(name, version)| {
+                rules(TrashedRow::Released(&RepositoryFormat::Hex)).unique(PublishIdentity {
+                    name,
+                    version,
+                    release: Some(identity),
+                })
+            };
+            let checksum = sha(NEW);
+            let other_key = format!("{}.other", rig.key);
+            let one_art = NewArtifact {
+                name: one.0,
+                version: one.1,
+                ..rig.artifact(PATH, &rig.key, (NEW, &checksum))
+            };
+            let other_art = NewArtifact {
+                name: other.0,
+                version: other.1,
+                ..rig.artifact("other/pkg.bin", &other_key, (NEW, &checksum))
+            };
+            let mut first = rig
+                .begin(spelled(one), &[(&one_art).into()])
+                .await
+                .expect("claimed");
+            first
+                .put_bytes(&rig.key, Bytes::from_static(NEW))
+                .await
+                .expect("written");
+            let id = first.insert_published(one_art).await.expect("inserted");
+            let targets = [(&other_art).into()];
+            let (second, ()) = tokio::join!(rig.begin(spelled(other), &targets), async {
+                rig.until_blocked_by(first.tx().expect("open")).await;
+                first.finish(Ok(())).await.expect("committed");
+            });
+            let (rows, _) = rig.stop().await;
+            let second = match second {
+                Ok(_) => panic!("{identity:?}: {other:?} was accepted beside {one:?}"),
+                Err(response) => refusal(response).await,
+            };
+            let taken = (StatusCode::CONFLICT, "taken".to_string());
+            assert_eq!(second, taken, "{identity:?}");
+            assert_eq!(rows, vec![(id, false, sha(NEW))], "{identity:?}");
+        }
+    }
+
+    /// A deleted version stays taken under every spelling, in the trash and
+    /// after storage GC. Its own bytes come back at its own path only.
+    #[tokio::test]
+    async fn a_deleted_version_is_refused_at_another_path_6972() {
+        for (identity, name, version) in [
+            (VersionIdentity::Exact, "PKG", "1.0.0"),
+            (VersionIdentity::Composer, "pkg", "v1.0"),
+            (VersionIdentity::SemverIgnoringBuild, "pkg", "1.0.0+b"),
+        ] {
+            for collected in [false, true] {
+                let Some(rig) = Rig::new("filesystem", 4).await else {
+                    return;
+                };
+                rig.seed(rig.repo.id, &rig.key, OLD, true).await;
+                if collected {
+                    rig.collect_trash().await;
+                }
+                let checksum = sha(OLD);
+                let other_key = format!("{}.other", rig.key);
+                let art = rig.artifact("other/pkg.bin", &other_key, (OLD, &checksum));
+                let released = rules(TrashedRow::Released(&RepositoryFormat::Hex));
+                let spelled = released.unique(PublishIdentity {
+                    name,
+                    version,
+                    release: Some(identity),
+                });
+                let refused = match rig.begin(spelled, &[(&art).into()]).await {
+                    Ok(_) => None,
+                    Err(response) => Some(refusal(response).await),
+                };
+                rig.stop().await;
+                let case = format!("{identity:?}, collected: {collected}");
+                let Some((status, body)) = refused else {
+                    panic!("{case}: {name} {version} was accepted");
+                };
+                assert_eq!(status, StatusCode::CONFLICT, "{case}: {body}");
+                let want = if collected {
+                    release_ledger::reserved_release_message(PATH)
+                } else {
+                    super::super::TRASHED_VERSION_MESSAGE.to_string()
+                };
+                assert!(body.contains(&want), "{case}: {body}");
+            }
+        }
     }
 
     #[tokio::test]

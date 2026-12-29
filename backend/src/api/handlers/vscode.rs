@@ -31,7 +31,7 @@ use tracing::{info, warn};
 
 use crate::api::extractors::{request_base_url_from_host_header, RequestBaseUrl};
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
-use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
+use crate::api::handlers::publish_lock::{PublishIdentity, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::validation::validate_outbound_url;
 use crate::api::SharedState;
@@ -4594,6 +4594,11 @@ async fn publish_extension(
         &state,
         &repo,
         PublishRules::new(TrashedRow::Released(&RepositoryFormat::Vscode), taken)
+            .unique(PublishIdentity {
+                name: &extension_id,
+                version: &ext_version,
+                release: Some(super::VersionIdentity::Exact),
+            })
             .storage_errors(|e| crate::api::handlers::storage_err_plain(&e)),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
@@ -11097,19 +11102,36 @@ mod vsix_manifest_publish_tests {
         .await;
     }
 
+    /// A version of the extension `acme.{name}` whose archive names the
+    /// publisher.
+    fn race_vsix(key: &str, publisher: &str, name: &str) -> tdh::RacingPublish {
+        let package = vsix_with("acme", name, "1.0.0", "universal", &[publisher]);
+        let package = bytes::Bytes::from(package);
+        let request = tdh::post(
+            format!("/{key}/api/extensions"),
+            "application/octet-stream",
+            package.clone(),
+        );
+        (request, vec![package])
+    }
+
     /// #6972: two racing uploads of one extension version must leave the winner's bytes under
     /// the winner's row.
     #[tokio::test]
     async fn racing_publishes_of_one_extension_6972() {
         tdh::assert_publish_race("vscode", super::router, |key, publisher| {
-            let package = vsix_with("acme", "race", "1.0.0", "universal", &[publisher]);
-            let package = bytes::Bytes::from(package);
-            let request = tdh::post(
-                format!("/{key}/api/extensions"),
-                "application/octet-stream",
-                package.clone(),
-            );
-            (request, vec![package])
+            race_vsix(key, publisher, "race")
+        })
+        .await;
+    }
+
+    /// #6972: extension ids ignore case, but two spellings of one have their
+    /// own path and key: only one of them may become the version.
+    #[tokio::test]
+    async fn racing_publishes_of_two_spellings_of_one_extension_6972() {
+        tdh::assert_publish_race("vscode", super::router, |key, publisher| {
+            let name = if publisher == "first" { "race" } else { "Race" };
+            race_vsix(key, publisher, name)
         })
         .await;
     }

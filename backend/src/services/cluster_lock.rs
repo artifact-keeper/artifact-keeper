@@ -167,7 +167,7 @@ const CLIENT_CONNECTION_CHECK_INTERVAL: &str = "1s";
 ///
 /// `lock_timeout = 0` means "wait forever" in Postgres, so a zero (or sub-ms)
 /// timeout is rounded UP to 1 ms rather than silently becoming unbounded.
-fn lock_timeout_setting(timeout: Duration) -> String {
+pub(crate) fn lock_timeout_setting(timeout: Duration) -> String {
     let ms = timeout.as_millis().clamp(1, i32::MAX as u128);
     format!("{ms}ms")
 }
@@ -177,7 +177,7 @@ fn lock_timeout_setting(timeout: Duration) -> String {
 /// `statement_timeout` shorter than it (57014 `query_canceled`). Either way the
 /// holder is still working and the waiter should fetch on its own; neither is
 /// a lock-infrastructure failure.
-fn is_wait_expired(err: &sqlx::Error) -> bool {
+pub(crate) fn is_wait_expired(err: &sqlx::Error) -> bool {
     err.as_database_error()
         .and_then(|db| db.code())
         .is_some_and(|code| is_wait_expiry_code(&code))
