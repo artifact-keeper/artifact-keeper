@@ -6756,7 +6756,7 @@ async fn serve_tarball(
                 .await
                 .source
                 .unwrap_or_else(|| upstream_path.clone());
-                match serve_scanned_npm_tarball(
+                match Box::pin(serve_scanned_npm_tarball(
                     state,
                     proxy,
                     member.id,
@@ -6769,7 +6769,7 @@ async fn serve_tarball(
                     action,
                     severity_gate,
                     ctx,
-                )
+                ))
                 .await
                 {
                     Ok(resp) => return Ok(resp),
@@ -6813,13 +6813,18 @@ async fn serve_tarball(
         // file leaves the member on the canonical path — exactly main's
         // behavior — so an unreadable higher-priority member can never hand
         // the filename to a lower-priority one.
-        let member_fetch_urls =
-            npm_virtual_member_fetch_urls(proxy_for_virtual, &members, package_name, filename)
-                .await;
+        let member_fetch_urls = Box::pin(npm_virtual_member_fetch_urls(
+            proxy_for_virtual,
+            &members,
+            package_name,
+            filename,
+        ))
+        .await;
         // #5129: these members serve without the inline scan, so a Remote
         // member's fresh cached tarball may be answered with a presigned
-        // redirect once every fast-path gate passes.
-        let download = proxy_helpers::resolve_virtual_download_or_redirect(
+        // redirect once every fast-path gate passes. Boxed: held inline, the
+        // member walk overflowed a debug test thread's stack
+        let download = Box::pin(proxy_helpers::resolve_virtual_download_or_redirect(
             state,
             members,
             fallback,
@@ -6837,7 +6842,7 @@ async fn serve_tarball(
                     npm_local_fetch(&db, &state, member_id, &location, &upath, &pkg, &fname).await
                 }
             },
-        )
+        ))
         .await
         .map_err(|resp| {
             // A member above the refusing one refused too, or could not answer.
