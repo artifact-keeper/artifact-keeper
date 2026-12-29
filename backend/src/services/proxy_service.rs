@@ -1390,6 +1390,16 @@ impl CacheCommitDigest {
             Self::Sha1Hex(_) => CommitDigestAlgorithm::Sha1,
         }
     }
+
+    /// Whether `bytes` have this digest.
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        let observed = match self {
+            Self::Sha256Hex(_) => hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes)),
+            Self::Sha512Hex(_) => hex::encode(<sha2::Sha512 as sha2::Digest>::digest(bytes)),
+            Self::Sha1Hex(_) => hex::encode(<sha1::Sha1 as sha1::Digest>::digest(bytes)),
+        };
+        observed == self.as_hex()
+    }
 }
 
 /// The algorithm of a [`CacheCommitDigest`], without the value.

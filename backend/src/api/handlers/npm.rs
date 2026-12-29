@@ -1833,6 +1833,22 @@ struct NpmTarballUpstream {
     source: Option<String>,
 }
 
+impl NpmTarballUpstream {
+    /// What the raw upstream packument `content` states about `filename`, or
+    /// `None` when it does not parse.
+    fn from_packument(content: &[u8], filename: &str, upstream_url: &str) -> Option<Self> {
+        let packument = parse_npm_packument_dists(content)?;
+        Some(Self {
+            integrity: npm_integrity_for_filename_on_upstream(
+                &packument,
+                filename,
+                Some(upstream_url),
+            ),
+            source: npm_tarball_source_for_filename(&packument, filename, upstream_url),
+        })
+    }
+}
+
 /// Resolve the registry-published integrity for the tarball `filename` of
 /// `package_name` from the packument, so the streamed tarball fetch can gate
 /// its proxy-cache commit on it — serve-but-don't-cache on a mismatch, the
@@ -1882,12 +1898,42 @@ async fn resolve_npm_tarball_upstream(
     else {
         return NpmTarballUpstream::default();
     };
-    let Some(packument) = parse_npm_packument_dists(&body.content) else {
-        return NpmTarballUpstream::default();
-    };
-    NpmTarballUpstream {
-        integrity: npm_integrity_for_filename_on_upstream(&packument, filename, Some(upstream_url)),
-        source: npm_tarball_source_for_filename(&packument, filename, upstream_url),
+    NpmTarballUpstream::from_packument(&body.content, filename, upstream_url).unwrap_or_default()
+}
+
+/// Stream a tarball from `source_path`, caching it under `cache_path` only if
+/// its bytes match `integrity` (GHSA-qxv7-p3mq-88fv). npm's digests are
+/// SHA-512/SHA-1, which the storage layer never observes, so this goes through
+/// the digest-flexible gate rather than the SHA-256-only `proxy_helpers`
+/// wrapper. A mismatch is served to the client (npm verifies the SRI itself)
+/// but never cached.
+///
+/// #5343: a HEAD's miss is answered from an upstream HEAD of the tarball, so
+/// the GET that follows downloads it once; the integrity gate rides along for
+/// the fall-back GET of an upstream that refuses HEAD.
+async fn fetch_gated_npm_tarball(
+    proxy: &crate::services::proxy_service::ProxyService,
+    remote: &crate::models::repository::Repository,
+    source_path: &str,
+    cache_path: &str,
+    integrity: Option<crate::services::proxy_service::CacheCommitDigest>,
+    is_head: bool,
+) -> Result<crate::services::proxy_service::StreamingFetchResult, AppError> {
+    if is_head {
+        let expected =
+            integrity.map(crate::services::proxy_service::ExpectedCommitDigest::Resolved);
+        proxy
+            .head_artifact_streaming_with_cache_path(remote, source_path, cache_path, expected)
+            .await
+    } else {
+        proxy
+            .fetch_artifact_streaming_with_cache_path_gated_digest(
+                remote,
+                source_path,
+                cache_path,
+                integrity,
+            )
+            .await
     }
 }
 
@@ -6383,10 +6429,7 @@ async fn serve_tarball(
             if let Some((action, severity_gate)) =
                 proxy_helpers::remote_scan_policy(&state.db, repo.id).await?
             {
-                let source_path = resolve_tarball_upstream()
-                    .await
-                    .source
-                    .unwrap_or_else(|| fetch_path.clone());
+                let tarball_upstream = resolve_tarball_upstream().await;
                 return serve_scanned_npm_tarball(
                     state,
                     proxy,
@@ -6394,7 +6437,7 @@ async fn serve_tarball(
                     repo_key,
                     upstream_url,
                     package_name,
-                    &source_path,
+                    &tarball_upstream,
                     &fetch_path,
                     &response_filename,
                     action,
@@ -6415,11 +6458,6 @@ async fn serve_tarball(
             // packument's `dist.integrity` (SRI) / `dist.shasum` for this
             // exact tarball filename. Resolved AFTER the age gate so a
             // last-known-good substitution is gated on its OWN integrity.
-            // npm's digests are SHA-512/SHA-1, which the storage layer never
-            // observes, so the fetch goes through the digest-flexible gated
-            // variant rather than the SHA-256-only proxy_helpers wrapper; a
-            // mismatch is served to the client (npm verifies the SRI itself)
-            // but never cached.
             let result = match proxy_helpers::proxy_check_cache_streaming(
                 proxy,
                 repo.id,
@@ -6442,32 +6480,16 @@ async fn serve_tarball(
                         upstream_url,
                         RepositoryFormat::Npm,
                     );
-                    // #5343: a HEAD's miss is answered from an upstream HEAD
-                    // of the tarball, so the GET that follows downloads it
-                    // once; the integrity gate rides along for the fall-back
-                    // GET of an upstream that refuses HEAD.
-                    let fetched = if ctx.is_head {
-                        proxy
-                            .head_artifact_streaming_with_cache_path(
-                                &gated_repo,
-                                &source_path,
-                                &fetch_path,
-                                tarball_upstream.integrity.map(
-                                    crate::services::proxy_service::ExpectedCommitDigest::Resolved,
-                                ),
-                            )
-                            .await
-                    } else {
-                        proxy
-                            .fetch_artifact_streaming_with_cache_path_gated_digest(
-                                &gated_repo,
-                                &source_path,
-                                &fetch_path,
-                                tarball_upstream.integrity,
-                            )
-                            .await
-                    };
-                    fetched.map_err(IntoResponse::into_response)?
+                    fetch_gated_npm_tarball(
+                        proxy,
+                        &gated_repo,
+                        &source_path,
+                        &fetch_path,
+                        tarball_upstream.integrity,
+                        ctx.is_head,
+                    )
+                    .await
+                    .map_err(IntoResponse::into_response)?
                 }
             };
 
@@ -6627,6 +6649,15 @@ async fn serve_tarball(
                             &lkg_filename,
                         )
                         .await?;
+                        let lkg_upstream = resolve_npm_tarball_upstream(
+                            proxy,
+                            member.id,
+                            &member.key,
+                            member_upstream,
+                            package_name,
+                            &lkg_filename,
+                        )
+                        .await;
                         // GHSA-2ppw-gc2w-fc35: the substitute is a download
                         // like any other, so a member that scans (stricter of
                         // virtual and member policy) serves it through the
@@ -6637,17 +6668,6 @@ async fn serve_tarball(
                             )
                             .await?
                         {
-                            let source_path = resolve_npm_tarball_upstream(
-                                proxy,
-                                member.id,
-                                &member.key,
-                                member_upstream,
-                                package_name,
-                                &lkg_filename,
-                            )
-                            .await
-                            .source
-                            .unwrap_or_else(|| lkg_path.clone());
                             return serve_scanned_npm_tarball(
                                 state,
                                 proxy,
@@ -6655,7 +6675,7 @@ async fn serve_tarball(
                                 &member.key,
                                 member_upstream,
                                 package_name,
-                                &source_path,
+                                &lkg_upstream,
                                 &lkg_path,
                                 &lkg_filename,
                                 action,
@@ -6664,17 +6684,17 @@ async fn serve_tarball(
                             )
                             .await;
                         }
-                        let lkg = proxy_helpers::proxy_fetch_streaming_with_cache_key(
+                        let source_path = lkg_upstream.source.as_deref().unwrap_or(&lkg_path);
+                        let lkg = fetch_gated_npm_tarball(
                             proxy,
-                            member.id,
-                            &member.key,
-                            member_upstream,
+                            member,
+                            source_path,
                             &lkg_path,
-                            &lkg_path,
-                            member.format.clone(),
+                            lkg_upstream.integrity,
                             ctx.is_head,
                         )
-                        .await?;
+                        .await
+                        .map_err(|e| proxy_helpers::map_proxy_error(&member.key, source_path, e))?;
                         correct_cached_tarball_content_type(&state.db, member.id, &lkg_path).await;
                         // #4341: the last-known-good tarball is this member's
                         // serve; count it under the member like every other
@@ -6760,14 +6780,15 @@ async fn serve_tarball(
         // (upstream 404) falls through to the next member; a scan block (403
         // vulnerable / 423 inconclusive) is definitive. Members with scanning
         // disabled fall through to the untouched shared streaming resolver below
-        // (no regression). The shared `resolve_virtual_download_from_members` is
-        // deliberately left untouched so maven/hex and other formats are
-        // unaffected.
+        // (no regression); a member asked here never does, because the resolver
+        // would serve unscanned the bytes the gate just refused.
         // #5810: the virtual's member-fallback policy. In strict mode a
         // scanning member that could not answer cuts the walk there: only the
         // members ranked above it may still serve, else the answer is 503.
         let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
         let mut strict_cut = None;
+        let mut scanned = std::collections::HashSet::new();
+        let mut unanswered = None;
         if let Some(proxy) = proxy_for_virtual {
             for (rank, member) in members.iter().enumerate() {
                 if member.repo_type != RepositoryType::Remote {
@@ -6782,9 +6803,10 @@ async fn serve_tarball(
                 else {
                     continue;
                 };
+                scanned.insert(member.id);
                 // #3785: a member upstream outside the `/-/` layout (GitHub
                 // Packages) is fetched from the URL its packument advertises.
-                let source_path = resolve_npm_tarball_upstream(
+                let tarball_upstream = resolve_npm_tarball_upstream(
                     proxy,
                     member.id,
                     &member.key,
@@ -6792,9 +6814,7 @@ async fn serve_tarball(
                     package_name,
                     filename,
                 )
-                .await
-                .source
-                .unwrap_or_else(|| upstream_path.clone());
+                .await;
                 match Box::pin(serve_scanned_npm_tarball(
                     state,
                     proxy,
@@ -6802,7 +6822,7 @@ async fn serve_tarball(
                     &member.key,
                     member_upstream,
                     package_name,
-                    &source_path,
+                    &tarball_upstream,
                     &upstream_path,
                     filename,
                     action,
@@ -6821,11 +6841,14 @@ async fn serve_tarball(
                         {
                             return Err(resp);
                         }
-                        if fallback.is_strict()
-                            && proxy_helpers::is_member_unavailable_response(&resp)
-                        {
-                            strict_cut = Some(rank);
-                            break;
+                        if proxy_helpers::is_member_unavailable_response(&resp) {
+                            if fallback.is_strict() {
+                                strict_cut = Some(rank);
+                                break;
+                            }
+                            unanswered.get_or_insert_with(|| {
+                                proxy_helpers::member_unavailable_answer(&resp)
+                            });
                         }
                         debug!(
                             member_key = %member.key,
@@ -6841,6 +6864,10 @@ async fn serve_tarball(
             Some(cut) => members[..cut].to_vec(),
             None => members,
         };
+        let members: Vec<_> = members
+            .into_iter()
+            .filter(|m| !scanned.contains(&m.id))
+            .collect();
 
         // #3785: a Remote member whose upstream publishes tarballs outside the
         // registry-standard `/-/` layout (GitHub Packages' `/download/…`) is
@@ -6852,13 +6879,31 @@ async fn serve_tarball(
         // file leaves the member on the canonical path — exactly main's
         // behavior — so an unreadable higher-priority member can never hand
         // the filename to a lower-priority one.
-        let member_fetch_urls = Box::pin(npm_virtual_member_fetch_urls(
+        let mut member_fetch_urls = std::collections::HashMap::new();
+        let mut member_integrity = std::collections::HashMap::new();
+        for (member_id, upstream) in Box::pin(npm_virtual_member_upstreams(
             proxy_for_virtual,
             &members,
             package_name,
             filename,
         ))
-        .await;
+        .await
+        {
+            if let Some(url) = upstream.source {
+                member_fetch_urls.insert(member_id, url);
+            }
+            if let Some(digest) = upstream.integrity {
+                member_integrity.insert(member_id, digest);
+            }
+        }
+        // A member's cache entry is shared with its own route, so its fill is
+        // gated on the same digest here (GHSA-977m-v467-vjp6).
+        let member_digest = npm_member_commit_digest(
+            proxy_for_virtual.and(state.proxy_service.as_ref()),
+            member_integrity,
+            package_name,
+            filename,
+        );
         // #5129: these members serve without the inline scan, so a Remote
         // member's fresh cached tarball may be answered with a presigned
         // redirect once every fast-path gate passes. Boxed: held inline, the
@@ -6881,6 +6926,7 @@ async fn serve_tarball(
                     npm_local_fetch(&db, &state, member_id, &location, &upath, &pkg, &fname).await
                 }
             },
+            Some(&member_digest),
         ))
         .await
         .map_err(|resp| {
@@ -6893,9 +6939,13 @@ async fn serve_tarball(
             match (strict_cut, refused) {
                 // Nothing above the unavailable scanning member served (#5810).
                 (Some(_), _) => proxy_helpers::member_unavailable_response(),
-                // Nothing above the refusing member served.
-                (None, Some(refusal)) => refusal,
-                (None, None) => resp,
+                // Nothing above the refusing member served; a scanning one that
+                // could not answer comes first, as in the resolver.
+                (None, refused) => match unanswered.or(refused) {
+                    Some(answer) => answer,
+                    None if scanned.is_empty() => resp,
+                    None => proxy_helpers::member_miss_response(),
+                },
             }
         })?;
         let result = match download {
@@ -7102,28 +7152,29 @@ fn build_scanned_tarball_response(
 /// (canonical path) rather than holding the tarball request.
 const NPM_RELOCATION_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Per-member absolute upstream fetch URLs for a virtual npm tarball (#3785),
-/// for [`proxy_helpers::resolve_virtual_download_from_members_with_fetch_urls`].
+/// What each Remote member's own packument states about a virtual npm tarball:
+/// its digest, and its absolute upstream fetch URL (#3785).
 ///
-/// Only Remote members whose own packument advertises `filename` at a
-/// non-standard, same-origin URL (GitHub Packages) get an entry; every other
-/// member fetches the canonical path, so a failed lookup is never worse than
-/// no lookup. The lookup never contacts upstream: it reads the member's
-/// proxy-CACHED packument — warm in the normal flow, where the client fetched
-/// the virtual packument (which walks every member) just before the tarball.
-/// A cache miss, a parse failure or a lookup exceeding
-/// [`NPM_RELOCATION_LOOKUP_TIMEOUT`] all mean "canonical path", so a dead or
-/// slow member cannot delay the request. Lookups run in batches of at most
+/// Only a member whose packument advertises `filename` at a non-standard,
+/// same-origin URL (GitHub Packages) gets a URL; every other member fetches
+/// the canonical path, so a failed lookup is never worse than no lookup. The
+/// lookup never contacts upstream: it reads the member's proxy-CACHED
+/// packument — warm in the normal flow, where the client fetched the virtual
+/// packument (which walks every member) just before the tarball. A cache
+/// miss, a parse failure or a lookup exceeding
+/// [`NPM_RELOCATION_LOOKUP_TIMEOUT`] all mean "canonical path" and a digest
+/// left to [`npm_member_commit_digest`], so a dead or slow member cannot
+/// delay the request. Lookups run in batches of at most
 /// [`proxy_helpers::MAX_VIRTUAL_FANOUT`], like #4241's member walk.
-async fn npm_virtual_member_fetch_urls(
+async fn npm_virtual_member_upstreams(
     proxy: Option<&crate::services::proxy_service::ProxyService>,
     members: &[crate::models::repository::Repository],
     package_name: &str,
     filename: &str,
-) -> std::collections::HashMap<uuid::Uuid, String> {
-    let mut urls = std::collections::HashMap::new();
+) -> std::collections::HashMap<uuid::Uuid, NpmTarballUpstream> {
+    let mut upstreams = std::collections::HashMap::new();
     let Some(proxy) = proxy else {
-        return urls;
+        return upstreams;
     };
     let remotes: Vec<_> = members
         .iter()
@@ -7132,21 +7183,75 @@ async fn npm_virtual_member_fetch_urls(
     for batch in remotes.chunks(proxy_helpers::MAX_VIRTUAL_FANOUT) {
         let lookups = batch.iter().map(|member| async move {
             let upstream_url = member.upstream_url.as_deref()?;
-            let source = npm_lookup_within(
+            let upstream = npm_lookup_within(
                 NPM_RELOCATION_LOOKUP_TIMEOUT,
-                npm_cached_tarball_source(proxy, &member.key, upstream_url, package_name, filename),
+                npm_cached_tarball_upstream(
+                    proxy,
+                    &member.key,
+                    upstream_url,
+                    package_name,
+                    filename,
+                ),
             )
             .await?;
-            Some((member.id, source))
+            Some((member.id, upstream))
         });
-        urls.extend(
+        upstreams.extend(
             futures::future::join_all(lookups)
                 .await
                 .into_iter()
                 .flatten(),
         );
     }
-    urls
+    upstreams
+}
+
+/// The commit digest each Remote member's fill of the tarball is gated on when
+/// a Virtual streams it, as [`fetch_gated_npm_tarball`] gates a direct pull:
+/// the one in `known`, else the one its packument states, fetched only once
+/// the fill has started, so it delays neither the walk nor the client.
+///
+/// The tee has to hash from the first chunk, so a digest that is not known yet
+/// is taken as SHA-512 (SHA-256 needs no tee hash). A member whose packument
+/// was not cached and states only a `shasum` commits unverified.
+fn npm_member_commit_digest(
+    proxy: Option<&Arc<crate::services::proxy_service::ProxyService>>,
+    known: std::collections::HashMap<uuid::Uuid, crate::services::proxy_service::CacheCommitDigest>,
+    package_name: &str,
+    filename: &str,
+) -> impl Fn(&crate::models::repository::Repository) -> Option<proxy_helpers::MemberCommitDigest>
+       + Send
+       + Sync {
+    use crate::services::proxy_service::CommitDigestAlgorithm;
+    use futures::FutureExt;
+
+    let proxy = proxy.cloned();
+    let package_name = package_name.to_string();
+    let filename = filename.to_string();
+    move |member: &crate::models::repository::Repository| {
+        if let Some(digest) = known.get(&member.id) {
+            let resolved = futures::future::ready(Some(digest.clone()));
+            return Some((digest.algorithm(), resolved.boxed().shared()));
+        }
+        let proxy = proxy.clone()?;
+        let upstream_url = member.upstream_url.clone()?;
+        let (member_id, member_key) = (member.id, member.key.clone());
+        let (package_name, filename) = (package_name.clone(), filename.clone());
+        let digest = async move {
+            resolve_npm_tarball_upstream(
+                &proxy,
+                member_id,
+                &member_key,
+                &upstream_url,
+                &package_name,
+                &filename,
+            )
+            .await
+            .integrity
+            .filter(|digest| digest.algorithm() != CommitDigestAlgorithm::Sha1)
+        };
+        Some((CommitDigestAlgorithm::Sha512, digest.boxed().shared()))
+    }
 }
 
 /// Run an optional lookup under `limit`: a lookup that does not finish in
@@ -7161,25 +7266,24 @@ async fn npm_lookup_within<T>(
         .flatten()
 }
 
-/// Cache-only sibling of [`resolve_npm_tarball_upstream`]'s source lookup:
-/// the relocated upstream URL for `filename` from the member's proxy-cached
-/// packument (cached under the decoded package name, #3297), or `None` on a
-/// cache miss / unparseable body / canonical layout. Never contacts upstream.
-async fn npm_cached_tarball_source(
+/// Cache-only sibling of [`resolve_npm_tarball_upstream`]: what the member's
+/// proxy-cached packument (cached under the decoded package name, #3297)
+/// states about `filename`, or `None` on a cache miss / unparseable body.
+/// Never contacts upstream.
+async fn npm_cached_tarball_upstream(
     proxy: &crate::services::proxy_service::ProxyService,
     member_key: &str,
     upstream_url: &str,
     package_name: &str,
     filename: &str,
-) -> Option<String> {
+) -> Option<NpmTarballUpstream> {
     let (content, _ct, _encoding) = proxy
         .get_cached_artifact_by_path(member_key, package_name)
         .await
         .ok()
         .flatten()?
         .into_parts();
-    let packument = parse_npm_packument_dists(&content)?;
-    npm_tarball_source_for_filename(&packument, filename, upstream_url)
+    NpmTarballUpstream::from_packument(&content, filename, upstream_url)
 }
 
 /// Inline scan-and-block for an npm proxy tarball download (#3003), on the
@@ -7201,7 +7305,7 @@ async fn serve_scanned_npm_tarball(
     repo_key: &str,
     upstream_url: &str,
     package_name: &str,
-    source_path: &str,
+    upstream: &NpmTarballUpstream,
     fetch_path: &str,
     filename: &str,
     action: crate::services::proxy_scan_service::ProxyScanAction,
@@ -7216,7 +7320,7 @@ async fn serve_scanned_npm_tarball(
         repo_key,
         fetch_base: upstream_url,
         format: RepositoryFormat::Npm,
-        source_path,
+        source_path: upstream.source.as_deref().unwrap_or(fetch_path),
         cache_path: &key.cache_key,
         filename,
         action,
@@ -7226,6 +7330,7 @@ async fn serve_scanned_npm_tarball(
     let tarball = NpmScannedTarball {
         proxy,
         package_name,
+        integrity: upstream.integrity.as_ref(),
     };
     proxy_helpers::serve_scanned_proxy_file(state, proxy, &req, &tarball).await
 }
@@ -7235,6 +7340,8 @@ async fn serve_scanned_npm_tarball(
 struct NpmScannedTarball<'a> {
     proxy: &'a crate::services::proxy_service::ProxyService,
     package_name: &'a str,
+    /// [`NpmTarballUpstream::integrity`] of the served tarball.
+    integrity: Option<&'a crate::services::proxy_service::CacheCommitDigest>,
 }
 
 #[async_trait::async_trait]
@@ -7297,6 +7404,9 @@ impl proxy_helpers::ScannedProxyFile for NpmScannedTarball<'_> {
         }
     }
 
+    /// GHSA-977m-v467-vjp6: a tarball that is not the one the packument
+    /// publishes a digest for is neither cached, scanned nor served.
+    ///
     /// The upstream registry may return application/octet-stream; correct the
     /// cached record so SBOM generation / background scanners see gzip (same
     /// as the streaming path).
@@ -7304,9 +7414,14 @@ impl proxy_helpers::ScannedProxyFile for NpmScannedTarball<'_> {
         &self,
         state: &SharedState,
         req: &proxy_helpers::ScannedProxyRequest<'_>,
-        _bytes: &Bytes,
-        _digest: &str,
+        bytes: &Bytes,
+        digest: &str,
     ) -> Result<(), Response> {
+        if self.integrity.is_some_and(|sri| !sri.matches(bytes)) {
+            return Err(
+                proxy_helpers::refuse_index_mismatch(self.proxy, req, Self::LABEL, digest).await,
+            );
+        }
         correct_cached_tarball_content_type(&state.db, req.repo_id, req.cache_path).await;
         Ok(())
     }
@@ -7318,19 +7433,23 @@ impl proxy_helpers::ScannedProxyFile for NpmScannedTarball<'_> {
     ) -> Result<Response, Response> {
         // UNRECORDED-PROXY-SERVE: counted by the caller,
         // `proxy_helpers::serve_scanned_proxy_file`, which records this
-        // fail-open fallback after it resolves (#4098). Needed because the
-        // #3446 gate attributes this call to the impl method around it.
-        let result = proxy_helpers::proxy_fetch_streaming_with_cache_key(
-            self.proxy,
+        // fail-open fallback after it resolves (#4098).
+        let remote = proxy_helpers::build_remote_repo_with_format(
             req.repo_id,
             req.repo_key,
             req.fetch_base,
+            RepositoryFormat::Npm,
+        );
+        let result = fetch_gated_npm_tarball(
+            self.proxy,
+            &remote,
             req.source_path,
             req.cache_path,
-            RepositoryFormat::Npm,
+            self.integrity.cloned(),
             req.is_head(),
         )
-        .await?;
+        .await
+        .map_err(|e| proxy_helpers::map_proxy_error(req.repo_key, req.source_path, e))?;
         correct_cached_tarball_content_type(&state.db, req.repo_id, req.cache_path).await;
         Ok(build_tarball_response_stream(
             result.body,
@@ -7520,11 +7639,8 @@ fn verify_npm_publish_digests(
     version: &str,
     version_data: &serde_json::Value,
     tarball_bytes: &[u8],
-    sha256: &str,
     sha1: &str,
 ) -> Result<(), Response> {
-    use crate::services::proxy_service::CacheCommitDigest;
-
     let sent = |field: &str| version_data.get("dist")?.get(field)?.as_str();
     let mismatch = |field: &str| {
         AppError::Validation(format!(
@@ -7534,15 +7650,8 @@ fn verify_npm_publish_digests(
         .into_response()
     };
 
-    let integrity_matches = match sent("integrity").and_then(parse_npm_sri) {
-        Some(CacheCommitDigest::Sha512Hex(expected)) => {
-            format!("{:x}", sha2::Sha512::digest(tarball_bytes)) == expected
-        }
-        Some(CacheCommitDigest::Sha256Hex(expected)) => sha256 == expected,
-        Some(CacheCommitDigest::Sha1Hex(expected)) => sha1 == expected,
-        None => true,
-    };
-    if !integrity_matches {
+    let integrity = sent("integrity").and_then(parse_npm_sri);
+    if integrity.is_some_and(|sri| !sri.matches(tarball_bytes)) {
         return Err(mismatch("integrity"));
     }
 
@@ -7580,7 +7689,7 @@ fn extract_version_tarball(
     hasher.update(&tarball_bytes);
     let sha256 = format!("{:x}", hasher.finalize());
     let sha1 = compute_npm_sha1(&tarball_bytes);
-    verify_npm_publish_digests(version, &version_data, &tarball_bytes, &sha256, &sha1)?;
+    verify_npm_publish_digests(version, &version_data, &tarball_bytes, &sha1)?;
 
     Ok(NpmVersionToPublish {
         version: version.to_string(),
@@ -15812,11 +15921,12 @@ mod tests {
     }
 
     /// #3785 coverage: the virtual relocation lookup is CACHE-ONLY. A GH-shaped
-    /// Remote member whose packument is not cached must receive ZERO packument
-    /// requests while its tarball is served; the resolver still fetches the
-    /// canonical tarball path (the member's fallback).
+    /// Remote member whose packument is not cached is fetched from the canonical
+    /// tarball path (the member's fallback), without waiting for the packument:
+    /// that is requested at most once, for the digest the cache fill is gated on
+    /// (GHSA-977m-v467-vjp6), and this one stalls.
     #[tokio::test]
-    async fn test_virtual_relocation_lookup_makes_no_upstream_packument_request_3785_db() {
+    async fn test_virtual_relocation_lookup_waits_for_no_upstream_packument_3785_db() {
         use crate::api::handlers::test_db_helpers as tdh;
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -15829,10 +15939,11 @@ mod tests {
             .and(path("/@example-org%2Fexample-package"))
             .respond_with(
                 ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(30))
                     .set_body_json(ghp_packument(&upstream.uri(), "sha512-x")),
             )
-            .expect(0)
-            .named("packument (must not be requested by the lookup)")
+            .expect(0..=1)
+            .named("packument (must not be waited for)")
             .mount(&upstream)
             .await;
         Mock::given(method("GET"))
@@ -15848,12 +15959,18 @@ mod tests {
         let storage = fx.storage_dir.to_str().unwrap().to_string();
         let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
         let state = tdh::build_state_with_proxy(fx.pool.clone(), &storage, proxy);
+        let started = std::time::Instant::now();
         let served = drain_download(ghp_download(&state, &fx.repo_key).await).await;
+        let elapsed = started.elapsed();
 
         tdh::cleanup_member_repo(&fx.pool, remote_id, &remote_dir).await;
         fx.teardown().await;
         assert_priority_one_served(served);
-        // wiremock verifies expect(0) / expect(1) on drop.
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the tarball waited for the packument: took {elapsed:?}"
+        );
+        // wiremock verifies expect(0..=1) / expect(1) on drop.
     }
 
     /// #3785 coverage: more Remote members than `MAX_VIRTUAL_FANOUT` — the
@@ -23104,6 +23221,145 @@ mod proxy_scan_block_tests {
         );
     }
 
+    /// Mount `package` 1.0.0 with the `dist.integrity` of its own bytes
+    /// (`matching`) or of others, pull it once through `fx`, and return the
+    /// answer and whether the proxy cache then holds the tarball.
+    async fn pull_tarball_with_integrity(
+        fx: &tdh::Fixture,
+        upstream: &wiremock::MockServer,
+        package: &str,
+        warm_packument: bool,
+        matching: bool,
+    ) -> (StatusCode, Bytes, bool) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let filename = format!("{package}-1.0.0.tgz");
+        let tarball = tdh::npm_tarball(package, "1.0.0");
+        mount_tarball_upstream(upstream, package, &filename, &tarball, None).await;
+        let published: &[u8] = if matching { &tarball } else { b"other bytes" };
+        let sri = base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(published));
+        Mock::given(method("GET"))
+            .and(path(format!("/{package}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": package,
+                "dist-tags": {"latest": "1.0.0"},
+                "versions": {"1.0.0": {"name": package, "version": "1.0.0", "dist": {
+                    "tarball": format!("{}/{package}/-/{filename}", upstream.uri()),
+                    "integrity": format!("sha512-{sri}"),
+                }}},
+            })))
+            .mount(upstream)
+            .await;
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        let app = tdh::router_with_auth(
+            super::router(),
+            tdh::build_state_with_proxy(fx.pool.clone(), &storage, proxy),
+            tdh::admin_auth(fx.user_id, &fx.username),
+        );
+        if warm_packument {
+            let uri = format!("/{}/{package}", fx.repo_key);
+            let (status, _) = tdh::send(app.clone(), tdh::get(uri)).await;
+            assert_eq!(status, StatusCode::OK, "packument");
+        }
+        let uri = format!("/{}/{package}/-/{filename}", fx.repo_key);
+        let (status, body) = tdh::send(app, tdh::get(uri)).await;
+        // The commit runs in the background: wait for one that has to come,
+        // and long enough to see one that must not.
+        let polls = if matching { 2400 } else { 20 };
+        for _ in 0..polls {
+            if tarball_is_cached(&fx.storage_dir) {
+                return (status, body, true);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        (status, body, false)
+    }
+
+    /// Whether a proxy-cache entry with a `.tgz` path is committed under `dir`.
+    fn tarball_is_cached(dir: &std::path::Path) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            path.is_dir()
+                && ((path.to_string_lossy().ends_with(".tgz")
+                    && tdh::committed_cache_entry_exists(&path, 1))
+                    || tarball_is_cached(&path))
+        })
+    }
+
+    /// GHSA-977m-v467-vjp6: a scanning Remote, direct or behind a Virtual,
+    /// refuses a tarball that is not the one the packument publishes a digest
+    /// for. It is not cached, and the Virtual does not serve it unscanned.
+    #[tokio::test]
+    async fn a_scanned_tarball_with_another_digest_is_refused_and_not_cached() {
+        for repo_type in ["remote", "virtual"] {
+            let Some(fx) = tdh::Fixture::setup(repo_type, "npm").await else {
+                return;
+            };
+            let upstream = wiremock::MockServer::start().await;
+            let member = if repo_type == "virtual" {
+                let (id, dir) = attach_remote_npm_member(&fx.pool, fx.repo_id, &upstream).await;
+                Some((id, dir))
+            } else {
+                point_upstream(&fx, &upstream).await;
+                None
+            };
+            let scanning = member.as_ref().map_or(fx.repo_id, |(id, _)| *id);
+            enable_proxy_scan(&fx.pool, scanning, "fail_open").await;
+
+            let (status, body, cached) =
+                pull_tarball_with_integrity(&fx, &upstream, "scanned-digest", false, false).await;
+
+            if let Some((id, dir)) = &member {
+                cleanup_npm_member(&fx.pool, *id, dir).await;
+            }
+            fx.teardown().await;
+            let expected = match repo_type {
+                "virtual" => StatusCode::NOT_FOUND,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            assert_eq!(
+                status,
+                expected,
+                "{repo_type}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            assert!(!cached, "{repo_type}: the refused tarball was cached");
+        }
+    }
+
+    /// GHSA-977m-v467-vjp6: a Virtual gates its member's cache fill on the
+    /// published digest as the member's own route does, whether or not the
+    /// packument was read first. The client still gets the bytes.
+    #[tokio::test]
+    async fn a_virtual_does_not_cache_a_tarball_with_another_digest() {
+        for (warm_packument, matching) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+                return;
+            };
+            let upstream = wiremock::MockServer::start().await;
+            let (member, dir) = attach_remote_npm_member(&fx.pool, fx.repo_id, &upstream).await;
+
+            let package = "virtual-digest";
+            let (status, body, cached) =
+                pull_tarball_with_integrity(&fx, &upstream, package, warm_packument, matching)
+                    .await;
+
+            cleanup_npm_member(&fx.pool, member, &dir).await;
+            fx.teardown().await;
+            let case = format!("warm packument {warm_packument}, matching {matching}");
+            assert_eq!(status, StatusCode::OK, "{case}");
+            assert_eq!(&body[..], tdh::npm_tarball(package, "1.0.0"), "{case}");
+            assert_eq!(cached, matching, "{case}");
+        }
+    }
+
     /// GHSA-2ppw-gc2w-fc35: a Virtual over an age-gated Remote member that
     /// holds `package` 1.0.0 (old, the last-known-good) and whose upstream also
     /// lists 2.0.0, published now and so withheld.
@@ -26627,6 +26883,7 @@ mod duplicate_entry_tests {
         let file = NpmScannedTarball {
             proxy: &proxy,
             package_name: "left",
+            integrity: None,
         };
         let good: &[u8] = br#"{"name":"left","version":"1.0.0"}"#;
         let mut tar = tar_with(&[("package/package.json", good), ("package/index.js", b"1")]);
@@ -26651,6 +26908,7 @@ mod duplicate_entry_tests {
         let file = NpmScannedTarball {
             proxy: &proxy,
             package_name: "left",
+            integrity: None,
         };
         let good: &[u8] = br#"{"name":"left","version":"1.0.0"}"#;
         let other: &[u8] = br#"{"name":"right","version":"9.9.9"}"#;
@@ -26681,6 +26939,7 @@ mod duplicate_entry_tests {
         let file = NpmScannedTarball {
             proxy: &proxy,
             package_name: "agent-base",
+            integrity: None,
         };
         let manifest: &[u8] =
             br#"{"name":"agent-base","version":"7.1.4","main":"./dist/index.js"}"#;
@@ -26716,6 +26975,7 @@ mod duplicate_entry_tests {
         let file = NpmScannedTarball {
             proxy: &proxy,
             package_name: "left",
+            integrity: None,
         };
         let good: &[u8] = br#"{"name":"left","version":"1.0.0"}"#;
         let mut first = tar_with(&[("package/package.json", good), ("package/index.js", b"1")]);

@@ -2931,6 +2931,7 @@ async fn metadata_gate_on_cached_bytes(
         upstream_url,
         project,
         index_path: "",
+        expected_sha256: None,
     };
     proxy_helpers::gate_cached_proxy_bytes(state, &req, &file, &body.content, &digest).await
 }
@@ -5967,6 +5968,7 @@ async fn serve_scanned_pypi_target(
         upstream_url,
         project,
         index_path,
+        expected_sha256: target.expected_sha256.as_deref(),
     };
     proxy_helpers::serve_scanned_proxy_file(state, proxy, &req, &file).await
 }
@@ -5980,6 +5982,8 @@ struct PypiScannedFile<'a> {
     upstream_url: &'a str,
     project: &'a NormalizedProjectName,
     index_path: &'a str,
+    /// [`PypiRemoteFetchTarget::expected_sha256`] of the fetched target.
+    expected_sha256: Option<&'a str>,
 }
 
 #[async_trait::async_trait]
@@ -6026,6 +6030,23 @@ impl proxy_helpers::ScannedProxyFile for PypiScannedFile<'_> {
             // odd-but-legitimate artifact.
             None => proxy_helpers::ProxyScanIdentity::NotApplicable,
         }
+    }
+
+    /// GHSA-977m-v467-vjp6: a body that is not the one the index pins is
+    /// neither cached, scanned nor served.
+    async fn after_buffered_fetch(
+        &self,
+        _state: &SharedState,
+        req: &proxy_helpers::ScannedProxyRequest<'_>,
+        _bytes: &Bytes,
+        digest: &str,
+    ) -> Result<(), Response> {
+        if self.expected_sha256.is_some_and(|pinned| pinned != digest) {
+            return Err(
+                proxy_helpers::refuse_index_mismatch(self.proxy, req, Self::LABEL, digest).await,
+            );
+        }
+        Ok(())
     }
 
     async fn serve_unscanned_stream(
@@ -19555,6 +19576,62 @@ mod tests {
         assert_eq!(&body[..], metadata);
     }
 
+    /// GHSA-977m-v467-vjp6: a scanning Remote refuses a file that is not the
+    /// one the index pins, and does not cache it: the second pull goes back
+    /// upstream.
+    #[tokio::test]
+    async fn a_scanned_file_with_another_digest_is_refused_and_not_cached() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let (upstream, _ssrf_allowlist) = non_loopback_upstream().await;
+        let wheel = "demo-1.0-py3-none-any.whl";
+        let served = wheel_with_metadata(
+            "demo-1.0",
+            b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n",
+        );
+        let pinned = "a".repeat(64);
+        Mock::given(method("GET"))
+            .and(path("/simple/demo/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<html><body><a href=\"/packages/{wheel}#sha256={pinned}\">{wheel}</a></body></html>"
+            )))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/packages/{wheel}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(served))
+            .mount(&upstream)
+            .await;
+        tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_open").await;
+
+        let (state, _cache) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let (status, _) = tdh::send(
+                tdh::router_anon(super::router(), state.clone()),
+                tdh::get(format!("/{}/simple/demo/{wheel}", fx.repo_key)),
+            )
+            .await;
+            answers.push(status);
+        }
+        let wheel_hits = upstream
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == format!("/packages/{wheel}"))
+            .count();
+        fx.teardown().await;
+
+        assert_eq!(answers, [StatusCode::BAD_GATEWAY; 2]);
+        assert_eq!(wheel_hits, 2, "the refused wheel was cached");
+    }
+
     /// #3886 review: the wheel the metadata fallback reads must be checked
     /// against the index `#sha256=` and must never land in the proxy cache,
     /// whose key (`simple/{project}/{file}`) the distribution download serves
@@ -29877,6 +29954,7 @@ mod duplicate_entry_tests {
             upstream_url: "http://upstream.invalid",
             project: &project,
             index_path: "simple/demo/",
+            expected_sha256: None,
         };
         let good: &[u8] = b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0.0\n";
         let other: &[u8] =
@@ -29922,6 +30000,7 @@ mod duplicate_entry_tests {
             upstream_url: "http://upstream.invalid",
             project: &project,
             index_path: "simple/demo/",
+            expected_sha256: None,
         };
         let record = b"28 path=demo-1.0.0/PKG-INFO\n";
         let mut builder = tar::Builder::new(Vec::new());
