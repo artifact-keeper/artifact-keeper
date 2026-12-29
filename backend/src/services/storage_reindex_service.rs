@@ -47,7 +47,9 @@ use crate::error::{AppError, Result};
 use crate::formats::maven::MavenHandler;
 use crate::models::repository::{Repository, RepositoryFormat};
 use crate::services::cluster_lock::{lease_object_id, ClusterLock, PgAdvisoryLock};
-use crate::storage::{ListedKey, StorageBackend, StorageKeyScheme, StorageRegistry};
+use crate::storage::{
+    ListedKey, StorageBackend, StorageKeyScheme, StorageLocation, StorageRegistry,
+};
 
 /// Advisory-lock class for the per-repository reindex.
 pub const STORAGE_REINDEX_LOCK_CLASS: i32 = 0x1570;
@@ -197,9 +199,8 @@ impl StorageReindexService {
                             .into(),
                     )
                 })?;
-        let storage = self
-            .storage_registry
-            .backend_for(&repo.storage_location())?;
+        let location = repo.storage_location();
+        let storage = self.storage_registry.backend_for(&location)?;
         let keys = storage.list_keys(&prefix).await?.ok_or_else(|| {
             AppError::UnprocessableEntity(format!(
                 "storage backend '{}' cannot enumerate objects",
@@ -220,6 +221,7 @@ impl StorageReindexService {
             .reindex_keys(
                 repo.id,
                 storage.as_ref(),
+                &location,
                 &prefix,
                 keys,
                 dry_run,
@@ -237,6 +239,7 @@ impl StorageReindexService {
         &self,
         repo_id: Uuid,
         storage: &dyn StorageBackend,
+        location: &StorageLocation,
         prefix: &str,
         keys: Vec<ListedKey>,
         dry_run: bool,
@@ -300,7 +303,10 @@ impl StorageReindexService {
                 push_sample(&mut result.registered_paths, &path);
                 continue;
             }
-            match self.register(repo_id, storage, &key, &path, actor).await {
+            match self
+                .register(repo_id, storage, location, &key, &path, actor)
+                .await
+            {
                 Ok(true) => {
                     result.registered += 1;
                     push_sample(&mut result.registered_paths, &path);
@@ -318,10 +324,12 @@ impl StorageReindexService {
 
     /// Hash the object and insert its row. `Ok(false)` when a row appeared
     /// meanwhile (concurrent upload won) or the object vanished.
+    #[allow(clippy::too_many_arguments)]
     async fn register(
         &self,
         repo_id: Uuid,
         storage: &dyn StorageBackend,
+        location: &StorageLocation,
         key: &str,
         path: &str,
         actor: Option<Uuid>,
@@ -343,11 +351,17 @@ impl StorageReindexService {
         }
         let digests = hasher.finalize();
 
-        let mut tx = self
-            .db
-            .begin()
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        // #6969 RX2: GC may delete the object after we read it but before the
+        // row commits. Hold the upload commit guard across the insert so GC's
+        // re-check sees the new row and keeps the object.
+        let mut tx = match crate::services::artifact_service::begin_guarded_cas_commit(
+            &self.db, storage, location, key,
+        )
+        .await?
+        {
+            crate::services::artifact_service::GuardedCasCommit::Ready(tx) => tx,
+            crate::services::artifact_service::GuardedCasCommit::Missing => return Ok(false),
+        };
         let id: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                  checksum_sha256, checksum_sha1, checksum_md5, content_type, storage_key, \
@@ -370,6 +384,9 @@ impl StorageReindexService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
         let Some(id) = id else {
+            tx.rollback()
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
             return Ok(false);
         };
         let mut metadata = serde_json::json!({
@@ -662,6 +679,10 @@ mod db_tests {
             .reindex_keys(
                 fx.repo_id,
                 storage.as_ref(),
+                &StorageLocation {
+                    backend: "filesystem".into(),
+                    path: fx.storage_dir.to_string_lossy().into_owned(),
+                },
                 "maven/",
                 vec![ListedKey {
                     key: key.clone(),
@@ -706,5 +727,97 @@ mod db_tests {
             matches!(res, Err(AppError::UnprocessableEntity(_))),
             "{res:?}"
         );
+    }
+
+    /// #6969 RX2: a fresh GC delete lease means the object's delete may still
+    /// land, so reindex must not register a row for bytes that are about to
+    /// vanish. Once the delete finishes and releases its lease, a later run
+    /// registers the row.
+    ///
+    /// FAILS ON MAIN: without the commit guard, reindex registered the ghost
+    /// while the GC delete was in flight.
+    #[tokio::test]
+    async fn reindex_skips_a_key_with_a_fresh_gc_delete_lease_6969() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let location = StorageLocation {
+            backend: "filesystem".into(),
+            path: fx.storage_dir.to_string_lossy().into_owned(),
+        };
+        let storage = fx.state.storage_for_repo(&location).expect("storage");
+        let path = "com/example/leased/1.0/leased-1.0.jar";
+        let key = format!("maven/{path}");
+        storage
+            .put(&key, Bytes::from_static(b"leased-bytes"))
+            .await
+            .expect("put object");
+        let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(&location);
+        sqlx::query(
+            "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path, leased_at) \
+             VALUES ($1, $2, $3, NOW())",
+        )
+        .bind(&key)
+        .bind(&scope.backend)
+        .bind(&scope.path)
+        .execute(&fx.pool)
+        .await
+        .expect("seed gc delete lease");
+
+        let repo = crate::services::repository_service::RepositoryService::new(fx.pool.clone())
+            .get_by_key(&fx.repo_key)
+            .await
+            .expect("repo");
+        let svc = StorageReindexService::new(fx.pool.clone(), fx.state.storage_registry.clone());
+        let later = Utc::now() + chrono::Duration::minutes(10);
+        let leased = svc
+            .reindex_at(&repo, false, 100, Some(fx.user_id), later)
+            .await
+            .expect("reindex while leased");
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(path)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "UPDATE oci_gc_candidates SET leased_at = NULL \
+             WHERE storage_key = $1 AND storage_backend = $2 AND storage_path = $3",
+        )
+        .bind(&key)
+        .bind(&scope.backend)
+        .bind(&scope.path)
+        .execute(&fx.pool)
+        .await
+        .expect("release gc delete lease");
+        let released = svc
+            .reindex_at(&repo, false, 100, Some(fx.user_id), later)
+            .await
+            .expect("reindex after lease released");
+        let rows_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(path)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        fx.teardown().await;
+
+        assert_eq!(leased.registered, 0, "{leased:?}");
+        assert!(
+            leased
+                .errors
+                .iter()
+                .any(|e| e.contains("garbage collection")),
+            "{:?}",
+            leased.errors
+        );
+        assert_eq!(rows, 0, "the leased key must not get a row yet");
+        assert_eq!(released.registered, 1, "{released:?}");
+        assert_eq!(rows_after, 1, "the key is registered once the lease clears");
     }
 }

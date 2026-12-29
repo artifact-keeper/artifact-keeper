@@ -1486,6 +1486,7 @@ egress services/backup_service.rs::open_artifact egress-bytes
 egress services/backup_service.rs::open_sized_stream egress-bytes
 egress services/backup_service.rs::restore_objects internal-read
 egress services/backup_service.rs::restore_to internal-read
+egress services/backup_service.rs::rewrite_missing_objects internal-read
 egress services/ci_oidc_service.rs::create_mapping_with_id not-a-storage-read
 egress services/ci_oidc_service.rs::list_mappings not-a-storage-read
 egress services/ci_oidc_service.rs::resolve_provider_for_assertion not-a-storage-read
