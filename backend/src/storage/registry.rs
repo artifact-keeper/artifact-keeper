@@ -13,7 +13,7 @@ use crate::error::{AppError, Result};
 use crate::storage::filesystem::FilesystemStorage;
 
 /// A resolved storage location carrying the backend name and base path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StorageLocation {
     /// Backend identifier (e.g. "filesystem", "s3-primary", "gcs-archive").
     pub backend: String,
