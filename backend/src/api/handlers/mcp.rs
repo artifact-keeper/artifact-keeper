@@ -10508,4 +10508,156 @@ mod tests {
             env.teardown().await;
         }
     }
+
+    /// GHSA-x8m8-xf9j-gr58: a mapped Virtual is searched in all its members,
+    /// so a publisher who cannot read one of them (`hidden`) gets the same
+    /// answers for a package that member holds (`held`) and for one it does
+    /// not (`missing`), from a publish and from `/validate`, and the answers
+    /// do not name the member. Nothing is stored.
+    async fn assert_member_does_not_show(
+        env: &Env,
+        ty: &str,
+        hidden: &RepoInfo,
+        held: &serde_json::Value,
+        missing: &serde_json::Value,
+    ) {
+        sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1 AND user_id = $2")
+            .bind(hidden.id)
+            .bind(env.fx.user_id)
+            .execute(&env.fx.pool)
+            .await
+            .unwrap();
+        let mut answers = Vec::new();
+        for d in [held, missing] {
+            let (s, b) = env.publish(d).await;
+            assert_eq!(
+                (s, b["error"].as_str()),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Some("mcp_package_not_found")
+                ),
+                "{ty}: {b}"
+            );
+            let (s, v, _) = call(env.member(), "POST", &env.url("/validate"), Some(d)).await;
+            let v = json(&v);
+            assert_eq!(
+                (s, v["packages"][0]["outcome"].as_str()),
+                (StatusCode::OK, Some("unchecked")),
+                "{ty}: {v}"
+            );
+            let answer = format!("{b}{v}");
+            assert!(!answer.contains(&hidden.key), "{ty}: {answer}");
+            let version_free = ["9.9.9", "1.0.0", "1.2"]
+                .iter()
+                .fold(answer, |a, v| a.replace(v, "V"));
+            answers.push(version_free);
+        }
+        assert_eq!(
+            answers[0], answers[1],
+            "{ty}: held and missing answer alike"
+        );
+        let stored: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                .bind(env.fx.repo_id)
+                .fetch_one(&env.fx.pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, 0, "{ty}");
+    }
+
+    /// [`assert_member_does_not_show`] for npm, PyPI, NuGet and Cargo, with
+    /// the member linked directly and through a nested Virtual. Controls: an
+    /// `internal` member needs no grant, and `read` on a private one is
+    /// enough to publish.
+    #[tokio::test]
+    async fn a_private_member_of_a_mapped_virtual_does_not_show() {
+        for (case, nested) in SHADOW_CASES.iter().flat_map(|c| [(c, false), (c, true)]) {
+            let ty = case.ty;
+            let Some(mut env) = Env::new().await else {
+                return;
+            };
+            let (mut parent, _) = env.shadow_virtual(ty, &[("local", 1)]).await;
+            if nested {
+                let inner = env.repo("virtual", ty).await;
+                tdh::link_virtual_member(&env.fx.pool, parent.id, inner.id, 2).await;
+                parent = inner;
+            }
+            let hidden = env.repo("local", ty).await;
+            tdh::link_virtual_member(&env.fx.pool, parent.id, hidden.id, 3).await;
+            let held = env.publish_pkg(case, &hidden, b"hidden", None).await;
+            let pkg = |v: &str| {
+                doc(
+                    "com.acme/shadow",
+                    "1.0.0",
+                    serde_json::json!({"packages": [{"registryType": ty,
+                        "identifier": case.name, "version": v,
+                        "transport": {"type": "stdio"}}]}),
+                )
+            };
+            assert_member_does_not_show(&env, ty, &hidden, &pkg(case.pinned), &pkg("9.9.9")).await;
+
+            let set_visibility = |v: &'static str| {
+                sqlx::query(
+                    "UPDATE repositories SET visibility = $2::repository_visibility WHERE id = $1",
+                )
+                .bind(hidden.id)
+                .bind(v)
+                .execute(&env.fx.pool)
+            };
+            set_visibility("internal").await.unwrap();
+            let (s, b, _) = call(
+                env.member(),
+                "POST",
+                &env.url("/validate"),
+                Some(&pkg(case.pinned)),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{ty}");
+            assert_eq!(
+                json(&b)["packages"][0]["outcome"],
+                "pinned",
+                "{ty}: internal member: {}",
+                String::from_utf8_lossy(&b)
+            );
+            set_visibility("private").await.unwrap();
+            tdh::grant_repo_role(&env.fx.pool, hidden.id, env.fx.user_id, "reader").await;
+            let (s, b) = env.publish_shadow_server(case).await;
+            assert_eq!(s, StatusCode::OK, "{ty}: read granted: {b}");
+            assert_eq!(env.pinned_sha().await, held.sha256, "{ty}");
+            env.teardown().await;
+        }
+    }
+
+    /// [`assert_member_does_not_show`] for an image, named on a foreign host
+    /// (that refusal names the member that holds it) under both policies.
+    #[tokio::test]
+    async fn a_private_oci_member_of_a_mapped_virtual_does_not_show() {
+        let Some(mut env) = Env::new().await else {
+            return;
+        };
+        let virt = env.repo("virtual", "docker").await;
+        let hidden = env.repo("local", "docker").await;
+        tdh::link_virtual_member(&env.fx.pool, virt.id, hidden.id, 1).await;
+        seed_oci_image(&env, &hidden).await;
+        env.config(
+            mcp_packages::REPOS_KEY,
+            &serde_json::json!({"oci": virt.key}).to_string(),
+        )
+        .await;
+        let (held, missing) = (
+            oci_doc("evil.example/acme/mcp:1.2"),
+            oci_doc("evil.example/acme/mcp:9.9.9"),
+        );
+        let (_, control) = env.publish(&held).await;
+        assert_eq!(control["error"], "mcp_external_registry", "{control}");
+        assert!(control.to_string().contains(&hidden.key), "{control}");
+        for policy in ["own-repos", "open"] {
+            env.config(mcp_packages::POLICY_KEY, policy).await;
+            assert_member_does_not_show(&env, policy, &hidden, &held, &missing).await;
+        }
+        tdh::grant_repo_role(&env.fx.pool, hidden.id, env.fx.user_id, "reader").await;
+        let (s, b) = env.publish(&held).await;
+        assert_eq!(s, StatusCode::OK, "read granted: {b}");
+        env.teardown().await;
+    }
 }
