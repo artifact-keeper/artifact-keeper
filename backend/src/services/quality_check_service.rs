@@ -2166,6 +2166,95 @@ mod tests {
         );
     }
 
+    /// A suppression recalculates the health row, and that recalculation keeps
+    /// the rules of the scan verdicts: an archive the scan did not fully read
+    /// has no security component, a scan of other bytes does not bring it back,
+    /// and a scan of the bytes the artifact holds does.
+    #[tokio::test]
+    async fn test_a_suppression_does_not_grade_an_unread_archive_7411() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scan_state::ARCHIVE_UNREAD_REASON;
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO repo_security_scores (repository_id, score, grade) VALUES ($1, 100, 'A') \
+             ON CONFLICT (repository_id) DO UPDATE SET score = 100",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("score");
+        let artifact = seed_7411(&fx, "com/example/demo/1.0/demo-1.0.jar").await;
+        let svc = QualityCheckService::new(fx.pool.clone());
+        svc.persist_check_result(
+            artifact,
+            fx.repo_id,
+            "metadata_completeness",
+            "1.0.0",
+            &output_7411(vec![issue_7411("medium", "Missing license declaration")]),
+        )
+        .await
+        .expect("check");
+        svc.recalculate_artifact_health(artifact)
+            .await
+            .expect("health");
+        let issue: Uuid =
+            sqlx::query_scalar("SELECT id FROM quality_check_issues WHERE artifact_id = $1")
+                .bind(artifact)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("issue");
+        let own: String = sqlx::query_scalar("SELECT checksum_sha256 FROM artifacts WHERE id = $1")
+            .bind(artifact)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("checksum");
+        // (checksum of the scanned bytes, reason, age in seconds), oldest first.
+        let scans: [(String, Option<&str>, f64); 3] = [
+            (own.clone(), Some(ARCHIVE_UNREAD_REASON), 120.0),
+            ("0".repeat(64), None, 60.0),
+            (own, None, 0.0),
+        ];
+        let mut seen = Vec::new();
+        for (checksum, reason, age) in scans {
+            sqlx::query(
+                "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
+                     scan_completeness, scan_completeness_reason, completed_at, created_at, \
+                     checksum_sha256) \
+                 VALUES ($1, $2, $3, 'grype', 'completed', 'partial', $4, \
+                         NOW() - make_interval(secs => $5::double precision), \
+                         NOW() - make_interval(secs => $5::double precision), $6)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(artifact)
+            .bind(fx.repo_id)
+            .bind(reason)
+            .bind(age)
+            .bind(checksum)
+            .execute(&fx.pool)
+            .await
+            .expect("scan");
+            svc.suppress_issue(issue, fx.user_id, "accepted")
+                .await
+                .expect("suppress");
+            let security: Option<i32> = sqlx::query_scalar(
+                "SELECT security_score FROM artifact_health_scores WHERE artifact_id = $1",
+            )
+            .bind(artifact)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("row");
+            seen.push(security);
+        }
+        fx.teardown().await;
+        assert_eq!(
+            seen,
+            [None, None, Some(100)],
+            "unread, unread after a scan of other bytes, then read"
+        );
+    }
+
     fn issue_7411(severity: &str, title: &str) -> RawQualityIssue {
         RawQualityIssue {
             severity: severity.to_string(),
