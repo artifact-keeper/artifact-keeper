@@ -483,8 +483,8 @@ fn unchecked_packages(
 /// Which checks a caller of `/validate` gets: the version-taken check for a
 /// repository holder (it would otherwise reveal a held version), package
 /// resolution for an authenticated caller who may read every mapped backing
-/// repository (it would otherwise reveal what a private backing repository
-/// holds).
+/// repository and every member of a mapped Virtual (it would otherwise reveal
+/// what a private one holds).
 async fn validate_scope(
     state: &SharedState,
     auth: Option<&AuthExtension>,
@@ -501,10 +501,13 @@ async fn validate_scope(
         surface::audience(&state.db, Some(a), repo.id).await == fmt::GateAudience::ReasonGated;
     let mut packages = true;
     for backing in settings.repos.values() {
-        if !matches!(
-            mcp_packages::caller_may_map(&state.db, a, backing.id).await,
-            Ok(true)
-        ) {
+        let readable = match mcp_packages::caller_may_map(&state.db, a, backing.id).await {
+            Ok(true) => {
+                mcp_packages::every_member_readable(&state.db, backing, a.user_id, a.is_admin).await
+            }
+            other => other,
+        };
+        if !matches!(readable, Ok(true)) {
             packages = false;
             break;
         }
