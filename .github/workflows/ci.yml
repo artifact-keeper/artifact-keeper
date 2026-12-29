@@ -1282,7 +1282,7 @@ jobs:
       # only (see the note on check-rust's rust-cache step; a merge group's
       # ref is as unrestorable as a PR's) and from one leg only, so the legs
       # do not race to write the same key.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning]
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning] pure unit-test job, no published artifact, save-if main-only
         with:
           prefix-key: v1-rust
           shared-key: unit-shard-instrumented
@@ -1688,7 +1688,7 @@ jobs:
       # were never considered fresh (jobs 35213124311 and 35213128071,
       # 2026-09-17). Here CARGO_HOME is the runner's ~/.cargo, the path
       # rust-cache is built for.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning]
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning] pure integration-test job, no published artifact, save-if main-only
         with:
           prefix-key: v2-rust
           shared-key: integration
@@ -2212,7 +2212,7 @@ jobs:
 
       # The integration job's entry: the same uninstrumented dev-profile
       # dependency graph, dev-dependencies included. Restore only.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning]
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3 # zizmor: ignore[cache-poisoning] pure workflow-contract test job, no published artifact, restore-only
         with:
           prefix-key: v2-rust
           shared-key: integration
