@@ -247,7 +247,14 @@ Declare exactly one of these forms:
   must be one of the closed set in `backend/src/api/authz/declaration.rs`
   (`repo:key`, `artifact:id`, `project:id`, `group:id`, `instance`), and the
   permission must be applicable at the resolver's scope (`project.read` cannot
-  be checked on a repository).
+  be checked on a repository). The part after `:` is the route's path
+  parameter: `repo:key` needs a `{key}` in the path.
+- The operation must be in the OpenAPI document: listed in `paths(...)` of its
+  module's `#[derive(OpenApi)]` struct, which `module_docs()` in
+  `backend/src/api/openapi.rs` includes.
+- Register each method explicitly (`get(..).post(..)`). OpenAPI cannot describe
+  `any(..)` or a `.fallback(..)`, so the guard lists them as `ANY`, `OTHER` or
+  `FALLBACK` and they cannot be declared.
 - Unknown permissions, unknown resolvers, partial or conflicting declarations
   fail the guard with the operation named.
 
@@ -265,6 +272,14 @@ undeclared to equal `backend/src/api/authz/uncovered_api_v1_routes.txt`:
   ```bash
   AK_UPDATE_AUTHZ_BASELINE=1 cargo nextest run --lib api_v1_declarations
   ```
+
+  Only `1` turns regeneration on, and it refuses to add routes. If new
+  undeclared routes really have to go in (for example, a rebase brought them
+  in), set `AK_AUTHZ_BASELINE_ALLOW_ADDITIONS=1` too and say why in the pull
+  request.
+
+The admin diagnostics that exist only with the `profiling` feature are excluded
+by name in `backend/src/api/authz/route_inventory.rs`.
 
 The baseline file is generated, never edited by hand, and is expected to shrink
 to empty before authorization enforcement is switched on. Background and the
