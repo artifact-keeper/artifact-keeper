@@ -44,9 +44,7 @@ use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::validation::validate_outbound_url;
 use crate::api::SharedState;
 use crate::error::AppError;
-use crate::formats::pypi::{
-    is_wheel_core_metadata_entry, PkgInfo, PypiHandler, MAX_WHEEL_METADATA_LOOKUP_ENTRIES,
-};
+use crate::formats::pypi::{is_wheel_core_metadata_entry, PkgInfo, PypiHandler};
 use crate::formats::pypi_name::{NormalizedProjectName, PEP508_NAME_PATTERN};
 use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::age_gate_service::{AgeGateService, UpstreamVersionEvidence};
@@ -1951,7 +1949,7 @@ async fn repo_file_belongs_to_project(
     }
     // #7406: the row the download serves decides, when there is one.
     if let Some(row) = stored_file_of_project(db, repo.id, project, filename).await? {
-        return Ok(if row.has_no_project() { named } else { true });
+        return Ok(named || !row.has_no_project());
     }
     // Only another project's rows: the file is not this project's.
     let other = proxy_helpers::resolve_local_artifact_by_suffix(db, repo.id, filename).await?;
@@ -2307,7 +2305,7 @@ async fn serve_virtual_metadata(
             state,
             &state.db,
             &member_info,
-            Some(normalized_project),
+            normalized_project,
             filename,
             member_scan.map(|policy| (policy, normalized_project)),
         )
@@ -2494,7 +2492,7 @@ async fn remote_metadata_gate(
     filename: &str,
 ) -> Result<Option<Bytes>, Response> {
     metadata_age_gate(state, repo, project, filename, false).await?;
-    let row = proxy_helpers::resolve_local_artifact_by_suffix(&state.db, repo.id, filename).await?;
+    let row = stored_file_of_project(&state.db, repo.id, project, filename).await?;
     if let Some(row) = &row {
         crate::services::quarantine_service::enforce_download_gate(&state.db, row.id)
             .await
@@ -6262,7 +6260,7 @@ async fn stored_file_of_project(
 ) -> Result<Option<StoredPypiRow>, Response> {
     use sqlx::Row;
     let filename = filename.trim_start_matches('/');
-    let (low, high) = proxy_helpers::reverse_suffix_range(filename);
+    let (low, high) = crate::services::artifact_service::reverse_suffix_range(filename);
     let rows = sqlx::query(
         "SELECT id, path, name, version, size_bytes, checksum_sha256, storage_key FROM ( \
              SELECT id, path, name, version, size_bytes, checksum_sha256, storage_key, \
@@ -6388,7 +6386,7 @@ async fn serve_metadata(
     project: &NormalizedProjectName,
     filename: &str,
 ) -> Result<Response, Response> {
-    serve_metadata_with(state, db, repo, Some(project), filename, None).await
+    serve_metadata_with(state, db, repo, project, filename, None).await
 }
 
 /// [`serve_metadata`] for a virtual walk whose stricter-of-two scan policy
@@ -6401,55 +6399,26 @@ async fn serve_metadata_with(
     state: &SharedState,
     db: &PgPool,
     repo: &RepoInfo,
-    project: Option<&NormalizedProjectName>,
+    project: &NormalizedProjectName,
     filename: &str,
     member_scan: Option<(proxy_helpers::MemberScanPolicy, &NormalizedProjectName)>,
 ) -> Result<Response, Response> {
     let repo_id = repo.id;
     let location = &repo.storage_location();
     // Find the artifact through the SAME resolver the distribution download
-    // uses (#3405).
-    //
-    // This used to open-code `path LIKE '%/' || $2`, which requires a `/`
-    // before the filename and therefore cannot match an artifact stored at its
-    // bare path (generic uploads, imports/migrations that synthesise no
-    // `{name}/{version}/` prefix, and replicas of those). The download path
-    // resolves those through `resolve_local_artifact_by_suffix`'s exact-path
-    // fallback, so such a distribution downloaded fine while its PEP 658
-    // sidecar 404'd — a hard `pip`/`uv` failure, since the index advertises
-    // `core-metadata: true` for every `.whl`. One resolver, one rule, no drift.
-    //
-    // Under a scanning walk the row has to be the requested project's, as for its
-    // file.
-    let own = match member_scan {
-        Some((_, project)) => Some(
-            stored_file_of_project(db, repo_id, project, filename)
-                .await?
-                .ok_or_else(|| AppError::NotFound("File not found".to_string()).into_response())?,
-        ),
-        None => None,
+    // uses (#3405): the requested project's file, also one stored at its bare
+    // path. A sidecar that answers for another row, or a 404 beside a file that
+    // downloads, is a hard `pip`/`uv` failure, since the index advertises
+    // `core-metadata: true` for every `.whl`.
+    let own = stored_file_of_project(db, repo_id, project, filename)
+        .await?
+        .ok_or_else(|| AppError::NotFound("File not found".to_string()).into_response())?;
+    let artifact = proxy_helpers::ResolvedLocalArtifact {
+        id: own.id,
+        path: own.path.clone(),
+        storage_key: own.storage_key.clone(),
+        size_bytes: own.size_bytes,
     };
-    let artifact = match &own {
-        Some(row) => Some(proxy_helpers::ResolvedLocalArtifact {
-            id: row.id,
-            path: row.path.clone(),
-            storage_key: row.storage_key.clone(),
-            size_bytes: row.size_bytes,
-        }),
-        // #7406: the file of the requested project, as its download resolves it.
-        None => match project {
-            Some(project) => stored_file_of_project(db, repo_id, project, filename)
-                .await?
-                .map(|row| proxy_helpers::ResolvedLocalArtifact {
-                    id: row.id,
-                    path: row.path,
-                    storage_key: row.storage_key,
-                    size_bytes: row.size_bytes,
-                }),
-            None => proxy_helpers::resolve_local_artifact_by_suffix(db, repo_id, filename).await?,
-        },
-    }
-    .ok_or_else(|| AppError::NotFound("File not found".to_string()).into_response())?;
     // #6439: the download gate the distribution's own route runs on its row
     // (quarantine hold 409, rejection or scan policy 403), before anything
     // is read from it. The METADATA of a refused or held distribution is
@@ -6546,14 +6515,14 @@ async fn serve_metadata_with(
         &content,
     )
     .await?;
-    if let (Some((policy, project)), Some(row)) = (member_scan, &own) {
+    if let Some((policy, project)) = member_scan {
         proxy_helpers::gate_member_row_content(
             state,
             repo,
             policy,
             filename,
             &content,
-            StoredPypiFile { project, row },
+            StoredPypiFile { project, row: &own },
         )
         .await?;
     }
@@ -6586,6 +6555,19 @@ async fn serve_metadata_with(
         None => Err(AppError::NotFound("Metadata not available".to_string()).into_response()),
     }
 }
+
+/// Entry-count ceiling for locating a wheel's METADATA (#3886).
+///
+/// The shared ingest entry cap (`MAX_INGEST_ARCHIVE_ENTRIES`, 10,000 by
+/// default) is sized for walks that inflate or inspect every entry. Real wheels exceed it: `torch 2.12.0+cpu`
+/// ships 12,704 entries, so every PEP 658 sidecar for it answered "Metadata not
+/// available" (404) while the wheel itself downloaded fine. This lookup
+/// inflates exactly ONE entry, still capped at `MAX_INGEST_METADATA_ENTRY_BYTES`,
+/// and the central directory being walked is already resident (the whole
+/// wheel is in `content`), so the count only bounds a name comparison per
+/// entry. The ceiling stays finite so a crafted archive cannot make the walk
+/// unbounded.
+const MAX_WHEEL_METADATA_LOOKUP_ENTRIES: u64 = 1_000_000;
 
 fn extract_metadata_from_wheel(content: &[u8]) -> Option<String> {
     // Bound the zip decompression (#2556): a crafted wheel served via PEP 658
@@ -8559,8 +8541,7 @@ async fn upload(
     let mut content_digests: Option<crate::services::artifact_service::ContentDigests> = None;
     let mut file_name: Option<String> = None;
     let mut sha256_digest: Option<String> = None;
-    let mut md5_digest: Option<String> = None;
-    let mut blake2_256_digest: Option<String> = None;
+    let mut _md5_digest: Option<String> = None;
     let mut requires_python: Option<String> = None;
     let mut summary: Option<String> = None;
     let mut metadata_fields: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
@@ -8593,12 +8574,7 @@ async fn upload(
                 })?);
             }
             "md5_digest" => {
-                md5_digest = Some(field.text().await.map_err(|e| {
-                    AppError::Validation(format!("Invalid field: {}", e)).into_response()
-                })?);
-            }
-            "blake2_256_digest" => {
-                blake2_256_digest = Some(field.text().await.map_err(|e| {
+                _md5_digest = Some(field.text().await.map_err(|e| {
                     AppError::Validation(format!("Invalid field: {}", e)).into_response()
                 })?);
             }
@@ -8723,8 +8699,8 @@ async fn upload(
     })?;
     let normalized = normalized_project.as_str().to_string();
 
-    // #7406: the file has to be named for this project and version, before
-    // anything reads it.
+    // GHSA-wprr-wrrq-4m66: the file has to be named for this project and
+    // version, before anything reads it.
     PypiHandler::check_upload_filename(&normalized, &pkg_version, &filename)
         .map_err(|e| e.into_response())?;
 
@@ -8768,8 +8744,7 @@ async fn upload(
     let ingest_permit = crate::util::bounded_archive::acquire_ingest_extraction_waiting()
         .await
         .map_err(|e| e.into_response())?;
-    let wants_blake2 = blake2_256_digest.as_deref().is_some_and(|d| !d.is_empty());
-    let (extracted_pkg_info, computed_blake2): (Option<PkgInfo>, Option<String>) = {
+    let extracted_pkg_info: Option<PkgInfo> = {
         let expected_name = normalized.clone();
         let expected_version = pkg_version.clone();
         let dist_filename = filename.clone();
@@ -8778,21 +8753,12 @@ async fn upload(
             let file = std::fs::File::open(&staged_path).map_err(|e| {
                 AppError::Internal(format!("re-open staged upload for validation: {e}"))
             })?;
-            let pkg_info = PypiHandler::validate_upload_file(
+            PypiHandler::validate_upload_file(
                 &expected_name,
                 &expected_version,
                 &dist_filename,
                 file,
-            )?;
-            let blake2 = if wants_blake2 {
-                Some(
-                    blake2_256_file_hex(&staged_path)
-                        .map_err(|e| AppError::Internal(format!("hash staged upload: {e}")))?,
-                )
-            } else {
-                None
-            };
-            Ok::<_, AppError>((pkg_info, blake2))
+            )
         })
         .await
         .map_err(|e| {
@@ -8823,47 +8789,19 @@ async fn upload(
             .into_response());
         }
     }
-    // #7406: the other digests twine sends are checked the same way.
-    if let Some(expected) = md5_digest.as_deref().filter(|d| !d.is_empty()) {
-        if !expected.eq_ignore_ascii_case(&digests.md5) {
-            return Err(AppError::Validation(format!(
-                "MD5 mismatch: expected {} got {}",
-                expected, digests.md5
-            ))
-            .into_response());
-        }
-    }
-    if let (Some(expected), Some(computed)) = (
-        blake2_256_digest.as_deref().filter(|d| !d.is_empty()),
-        computed_blake2.as_deref(),
-    ) {
-        if !expected.eq_ignore_ascii_case(computed) {
-            return Err(AppError::Validation(format!(
-                "BLAKE2b-256 mismatch: expected {} got {}",
-                expected, computed
-            ))
-            .into_response());
-        }
-    }
 
-    // Check for duplicate: a release file keeps one set of bytes in the
-    // repository, whatever spelling, version directory or project a later upload
-    // names (#7406). The upload transaction checks again under a lock.
-    let taken = {
-        let mut conn = state.db.acquire().await.map_err(map_db_err)?;
-        crate::services::artifact_service::pypi_file_taken(
-            &mut conn,
-            repo.id,
-            &format!("{}/{}/{}", normalized, pkg_version, filename),
-            &normalized,
-            &pkg_version,
-            &computed_sha256,
-            None,
-        )
-        .await
-        .map_err(map_db_err)?
-    };
-    if taken {
+    // Check for duplicate at this path. The transaction that writes the row
+    // refuses the same release file at another path (`claim_pypi_file`).
+    let existing = sqlx::query_scalar!(
+        "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
+        repo.id,
+        format!("{}/{}/{}", normalized, pkg_version, filename)
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(map_db_err)?;
+
+    if existing.is_some() {
         return Err(AppError::Conflict("File already exists".to_string()).into_response());
     }
 
@@ -8987,15 +8925,6 @@ async fn upload(
         .status(StatusCode::OK)
         .body(Body::from("OK"))
         .unwrap())
-}
-
-/// BLAKE2b-256 of a file as lowercase hex: the `blake2_256_digest` twine sends.
-fn blake2_256_file_hex(path: &std::path::Path) -> std::io::Result<String> {
-    use blake2::digest::consts::U32;
-    use blake2::{Blake2b, Digest};
-    let mut hasher = Blake2b::<U32>::new();
-    std::io::copy(&mut std::fs::File::open(path)?, &mut hasher)?;
-    Ok(hex::encode(hasher.finalize()))
 }
 
 // ---------------------------------------------------------------------------
@@ -10571,7 +10500,7 @@ mod tests {
             "acq-6318",
             "1.0.0",
             "acq_6318-1.0.0-py3-none-any.whl",
-            &build_test_wheel("acq_6318", "1.0.0"),
+            b"fake-wheel-bytes-6318",
             "pool checkout summary 6318",
             ">=3.9",
         );
@@ -10648,27 +10577,6 @@ mod tests {
         summary: &str,
         requires_python: &str,
     ) -> (String, Bytes) {
-        pypi_upload_multipart_with(
-            project,
-            version,
-            filename,
-            content,
-            summary,
-            requires_python,
-            &[],
-        )
-    }
-
-    /// [`pypi_upload_multipart`] with extra form fields (digests, #7406).
-    fn pypi_upload_multipart_with(
-        project: &str,
-        version: &str,
-        filename: &str,
-        content: &[u8],
-        summary: &str,
-        requires_python: &str,
-        extra: &[(&str, &str)],
-    ) -> (String, Bytes) {
         let mut hasher = Sha256::new();
         hasher.update(content);
         let sha256 = format!("{:x}", hasher.finalize());
@@ -10701,7 +10609,7 @@ mod tests {
             ("requires_python", requires_python),
         ];
         let mut body = Vec::new();
-        for &(name, value) in fields.iter().chain(extra) {
+        for (name, value) in fields {
             body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
             body.extend_from_slice(
                 format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
@@ -11023,7 +10931,7 @@ mod tests {
                 upload_name,
                 "1.0.0",
                 &filename,
-                &build_test_wheel(&upload_name.replace(['.', '-'], "_"), "1.0.0"),
+                b"fake-wheel-bytes",
                 "pep508 positive control",
                 ">=3.8",
             );
@@ -11308,7 +11216,7 @@ mod tests {
             UPLOAD_CONTROL_PROJECT,
             "1.0.0",
             UPLOAD_CONTROL_WHEEL,
-            &build_test_wheel("acme_sdk", "1.0.0"),
+            b"fake-wheel-bytes-control",
             "pep508 upload control",
             ">=3.8",
         );
@@ -11476,28 +11384,15 @@ mod tests {
         cursor.into_inner()
     }
 
-    /// project, version, file name, body, extra form fields, expected status, message
-    type UploadCase7406<'a> = (
-        &'a str,
-        &'a str,
-        &'a str,
-        Vec<u8>,
-        Vec<(&'a str, String)>,
-        StatusCode,
-        &'a str,
-    );
-
     async fn upload_7406(
         fx: &crate::api::handlers::test_db_helpers::Fixture,
         project: &str,
         version: &str,
         filename: &str,
         content: &[u8],
-        extra: &[(&str, &str)],
     ) -> (StatusCode, String) {
         use crate::api::handlers::test_db_helpers as tdh;
-        let (ct, body) =
-            pypi_upload_multipart_with(project, version, filename, content, "s", ">=3.8", extra);
+        let (ct, body) = pypi_upload_multipart(project, version, filename, content, "s", ">=3.8");
         let app = fx.router_with_auth(super::router());
         let (status, body) =
             tdh::send(app, tdh::post(format!("/{}/", fx.repo_key), &ct, body)).await;
@@ -11513,217 +11408,114 @@ mod tests {
         tdh::send(app, tdh::get(uri)).await
     }
 
-    /// #7406: the twine upload names a file for a project and a version. The file
-    /// name has to be that project's and version's, the version a PEP 440 one, the
-    /// archive one that opens, and every digest the client sends has to match.
-    /// Each case is a 400 with its own message, next to the 200 controls.
+    /// GHSA-wprr-wrrq-4m66: the file name of a twine upload has to be the declared
+    /// project's and version's. What else was accepted still is: another spelling
+    /// of the version, a version outside PEP 440, an egg, an archive nothing can
+    /// be read from.
     #[tokio::test]
-    async fn upload_checks_file_name_version_archive_and_digests_7406() {
+    async fn upload_checks_the_file_name_7406() {
         use crate::api::handlers::test_db_helpers as tdh;
         let Some(fx) = tdh::Fixture::setup("local", "pypi").await else {
             return;
         };
-        let wheel = build_test_wheel("proj", "1.2");
-        let md5_of = |b: &[u8]| {
-            use md5::{Digest, Md5};
-            format!("{:x}", Md5::digest(b))
-        };
-        let blake2_of = |b: &[u8]| {
-            use blake2::digest::consts::U32;
-            use blake2::{Blake2b, Digest};
-            hex::encode(Blake2b::<U32>::digest(b))
-        };
-        let good_md5 = md5_of(&wheel);
-        let good_blake2 = blake2_of(&wheel);
-        let sdist_1_0 = build_test_sdist("proj", "1.0");
-        let cases: Vec<UploadCase7406> = vec![
+        let (bad, ok) = (StatusCode::BAD_REQUEST, StatusCode::OK);
+        let wheel = |version: &str| build_test_wheel("proj", version);
+        let random = b"random bytes".to_vec();
+        let cases = [
             (
                 "proj",
                 "1.2",
                 "proj-9.9-py3-none-any.whl",
-                build_test_wheel("proj", "1.2"),
-                vec![],
-                StatusCode::BAD_REQUEST,
-                "Filename mismatch",
+                wheel("1.2"),
+                bad,
             ),
             (
                 "proj",
                 "1.0",
-                "otherproj-1.0-py3-none-any.whl",
-                build_test_wheel("proj", "1.0"),
-                vec![],
-                StatusCode::BAD_REQUEST,
-                "Filename mismatch",
+                "other-1.0-py3-none-any.whl",
+                wheel("1.0"),
+                bad,
             ),
+            ("proj", "1.0", "whatever.whl", wheel("1.0"), bad),
+            ("proj", "1.0", "proj-5.0.tar.gz", random.clone(), bad),
+            ("proj", "1.0", "other-1.0.zip", random.clone(), bad),
+            ("proj", "1.2", "proj-1.2-py3-none-any.whl", wheel("1.2"), ok),
             (
                 "proj",
                 "1.0",
-                "whatever.whl",
-                build_test_wheel("proj", "1.0"),
-                vec![],
-                StatusCode::BAD_REQUEST,
-                "Filename mismatch",
+                "proj-1.0.0-py3-none-any.whl",
+                wheel("1.0"),
+                ok,
             ),
-            (
-                "proj",
-                "5.0",
-                "proj-5.0.tar.gz",
-                sdist_1_0.clone(),
-                vec![],
-                StatusCode::BAD_REQUEST,
-                "Version mismatch",
-            ),
+            ("foo-bar", "1.0", "foo-bar-1.0.tar.gz", random.clone(), ok),
             (
                 "proj",
                 "2.0",
                 "proj-2.0-py3-none-any.whl",
-                b"random bytes".to_vec(),
-                vec![],
-                StatusCode::BAD_REQUEST,
-                "Unreadable distribution",
+                random.clone(),
+                ok,
             ),
-            (
-                "proj",
-                "2.0",
-                "proj-2.0.tar.gz",
-                b"random bytes".to_vec(),
-                vec![],
-                StatusCode::BAD_REQUEST,
-                "Unreadable distribution",
-            ),
-            (
-                "proj",
-                "2.0",
-                "proj-2.0.zip",
-                b"random bytes".to_vec(),
-                vec![],
-                StatusCode::BAD_REQUEST,
-                "Unreadable distribution",
-            ),
-            (
-                "proj",
-                "2.0",
-                "proj-2.0-py3.8.egg",
-                b"random bytes".to_vec(),
-                vec![],
-                StatusCode::BAD_REQUEST,
-                "Unsupported distribution",
-            ),
-            (
-                "proj",
-                "banana",
-                "proj-banana.tar.gz",
-                build_test_sdist("proj", "banana"),
-                vec![],
-                StatusCode::BAD_REQUEST,
-                "PEP 440",
-            ),
-            (
-                "proj",
-                "1.0 beta",
-                "proj-1.0b.tar.gz",
-                build_test_sdist("proj", "1.0b"),
-                vec![],
-                StatusCode::BAD_REQUEST,
-                "PEP 440",
-            ),
-            (
-                "proj",
-                "1.2",
-                "proj-1.2-py3-none-any.whl",
-                wheel.clone(),
-                vec![("md5_digest", "0".repeat(32))],
-                StatusCode::BAD_REQUEST,
-                "MD5 mismatch",
-            ),
-            (
-                "proj",
-                "1.2",
-                "proj-1.2-py3-none-any.whl",
-                wheel.clone(),
-                vec![("blake2_256_digest", "0".repeat(64))],
-                StatusCode::BAD_REQUEST,
-                "BLAKE2b-256 mismatch",
-            ),
-            // Controls
-            (
-                "proj",
-                "1.2",
-                "proj-1.2-py3-none-any.whl",
-                wheel.clone(),
-                vec![("md5_digest", good_md5), ("blake2_256_digest", good_blake2)],
-                StatusCode::OK,
-                "",
-            ),
-            (
-                "proj",
-                "1.0",
-                "proj-1.0.tar.gz",
-                sdist_1_0,
-                vec![],
-                StatusCode::OK,
-                "",
-            ),
-            (
-                "proj",
-                "3.0",
-                "proj-3.0.zip",
-                build_test_zip_sdist("proj", "3.0"),
-                vec![],
-                StatusCode::OK,
-                "",
-            ),
-            (
-                "foo-bar",
-                "1.0",
-                "foo-bar-1.0.tar.gz",
-                build_test_sdist("foo-bar", "1.0"),
-                vec![],
-                StatusCode::OK,
-                "",
-            ),
-            (
-                "foo-bar",
-                "1.0",
-                "foo_bar-1.0-py3-none-any.whl",
-                build_test_wheel("foo_bar", "1.0"),
-                vec![],
-                StatusCode::OK,
-                "",
-            ),
-            (
-                "canon",
-                "1.0",
-                "canon-1.0.0-py3-none-any.whl",
-                build_test_wheel("canon", "1.0.0"),
-                vec![],
-                StatusCode::OK,
-                "",
-            ),
+            ("proj", "banana", "proj-banana.tar.gz", random.clone(), ok),
+            ("proj", "2.0", "proj-2.0-py3.8.egg", random, ok),
         ];
         let mut failures = Vec::new();
-        for (project, version, filename, content, extra, want, message) in cases {
-            let extra: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            let (status, body) =
-                upload_7406(&fx, project, version, filename, &content, &extra).await;
-            if status != want || !body.contains(message) {
-                failures.push(format!("{project} {version:?} {filename}: {status} {body}"));
+        for (project, version, filename, content, want) in cases {
+            let (status, body) = upload_7406(&fx, project, version, filename, &content).await;
+            if status != want || (want == bad && !body.contains("Filename mismatch")) {
+                failures.push(format!("{project} {version} {filename}: {status} {body}"));
             }
         }
-        let (_, index) = get_7406(&fx, format!("/{}/simple/proj/", fx.repo_key)).await;
-        let index = String::from_utf8_lossy(&index).into_owned();
         fx.teardown().await;
-        for refused in [
-            "proj-9.9-py3-none-any.whl",
-            "otherproj-1.0",
-            "whatever.whl",
-            "proj-5.0.tar.gz",
-        ] {
-            if index.contains(refused) {
-                failures.push(format!("{refused} is listed on /simple/proj/"));
-            }
-        }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// GHSA-wprr-wrrq-4m66: the other formats this index serves, and a trusted
+    /// peer's PUT, which carries no format metadata, keep the rule too. The same
+    /// bytes under another directory change nothing for a client and are stored.
+    #[tokio::test]
+    async fn generic_uploads_keep_a_poetry_release_file_7406() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "poetry").await else {
+            return;
+        };
+        let original = build_test_sdist("proj", "6.0");
+        let other = build_test_sdist("Proj", "6.0");
+        let (stored, _) = upload_7406(&fx, "proj", "6.0", "proj-6.0.tar.gz", &original).await;
+        let put = |directory: &str, bytes: &[u8], peer: bool| {
+            let mut request = tdh::put(
+                format!("/{}/artifacts/{directory}/proj-6.0.tar.gz", fx.repo_key),
+                Bytes::from(bytes.to_vec()),
+            );
+            let mut auth = tdh::make_auth(fx.user_id, &fx.username);
+            if peer {
+                auth = tdh::admin_auth(fx.user_id, &fx.username);
+                request.headers_mut().insert(
+                    "x-artifact-keeper-replication",
+                    axum::http::HeaderValue::from_static("true"),
+                );
+            }
+            let router = crate::api::handlers::repositories::router();
+            tdh::send(
+                tdh::router_with_auth(router, fx.state.clone(), auth),
+                request,
+            )
+        };
+        // Neither route finalizes a Poetry package, so the client names it.
+        let named = serde_json::json!({"artifact_name": "proj", "artifact_version": "6.0.2"});
+        let (by_put, _) = put("proj/6.0.0", &other, false).await;
+        let (by_peer, _) = put("proj/6.0.1", &other, true).await;
+        let (by_chunks, _) = fx
+            .chunked_upload("proj/6.0.2/proj-6.0.tar.gz", &other, named, false)
+            .await;
+        let (same_bytes, _) = put("proj/6.0.3", &original, false).await;
+        fx.teardown().await;
+        assert_eq!(stored, StatusCode::OK);
+        assert_eq!(
+            [by_put, by_peer, by_chunks],
+            [StatusCode::CONFLICT; 3],
+            "PUT, a peer's PUT, chunked upload"
+        );
+        assert_eq!(same_bytes, StatusCode::CREATED);
     }
 
     /// #7406: one file name keeps one set of bytes in a repository. Other bytes
@@ -11740,15 +11532,15 @@ mod tests {
         let other = build_test_sdist("Proj", "6.0");
         assert_ne!(original, other);
         let mut failures = Vec::new();
-        let (st, body) = upload_7406(&fx, "proj", "6.0", "proj-6.0.tar.gz", &original, &[]).await;
+        let (st, body) = upload_7406(&fx, "proj", "6.0", "proj-6.0.tar.gz", &original).await;
         if st != StatusCode::OK {
             failures.push(format!("control upload: {st} {body}"));
         }
-        let (st, body) = upload_7406(&fx, "proj", "6.0.0", "proj-6.0.tar.gz", &other, &[]).await;
+        let (st, body) = upload_7406(&fx, "proj", "6.0.0", "proj-6.0.tar.gz", &other).await;
         if st != StatusCode::CONFLICT {
             failures.push(format!("other bytes as 6.0.0: {st} {body}"));
         }
-        let (st, body) = upload_7406(&fx, "zz", "6.0", "proj-6.0.tar.gz", &other, &[]).await;
+        let (st, body) = upload_7406(&fx, "zz", "6.0", "proj-6.0.tar.gz", &other).await;
         if st != StatusCode::BAD_REQUEST {
             failures.push(format!("other bytes as project zz: {st} {body}"));
         }
@@ -11795,12 +11587,10 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// #7406: other spellings of a stored release file are the same file, as
-    /// Warehouse keeps them: the release's one sdist (case, a zero-padded or
-    /// zero-extended version, `.zip`), a wheel with the same build and tags, and a
-    /// file whose bytes storage GC reclaimed (the release ledger). A name part
-    /// outside `[A-Za-z0-9._-]` or starting with a separator is refused. A wheel
-    /// with a new build tag is a new file, as on Warehouse.
+    /// #7406: other spellings of a stored release file are the same file (case, a
+    /// zero-padded or zero-extended version), also when storage GC reclaimed it
+    /// (the release ledger). A `.zip` beside the `.tar.gz` and a wheel with a new
+    /// build tag are files of their own.
     #[tokio::test]
     async fn upload_refuses_other_spellings_of_a_stored_release_file_7406() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -11833,7 +11623,7 @@ mod tests {
             ),
         ];
         for (project, version, file, bytes) in &controls {
-            let (st, body) = upload_7406(&fx, project, version, file, bytes, &[]).await;
+            let (st, body) = upload_7406(&fx, project, version, file, bytes).await;
             if st != StatusCode::OK {
                 failures.push(format!("control {file}: {st} {body}"));
             }
@@ -11875,19 +11665,7 @@ mod tests {
                 build_test_sdist("proj", "6.0.0"),
                 StatusCode::CONFLICT,
             ),
-            ("6.0", "proj-6.0.zip", zip_other, StatusCode::CONFLICT),
-            (
-                "6.0",
-                ".proj-6.0.tar.gz",
-                other.clone(),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                "6.0",
-                "proj!-6.0.tar.gz",
-                other.clone(),
-                StatusCode::BAD_REQUEST,
-            ),
+            ("6.0", "proj-6.0.zip", zip_other, StatusCode::OK),
             (
                 "7.0",
                 "Proj-7.0-PY3-none-ANY.whl",
@@ -11914,39 +11692,13 @@ mod tests {
             ),
         ];
         for (version, file, bytes, want) in cases {
-            let (st, body) = upload_7406(&fx, "proj", version, file, &bytes, &[]).await;
+            let (st, body) = upload_7406(&fx, "proj", version, file, &bytes).await;
             if st != want {
                 failures.push(format!("{file} as {version}: {st} {body}"));
             }
         }
         fx.teardown().await;
         assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    /// #7406: a valid wheel with more entries than the shared ingest cap (10,000)
-    /// uploads, as torch's 12,704-entry wheels must. Only its METADATA is read.
-    #[tokio::test]
-    async fn upload_accepts_a_wheel_with_many_entries_7406() {
-        use crate::api::handlers::test_db_helpers as tdh;
-        let Some(fx) = tdh::Fixture::setup("local", "pypi").await else {
-            return;
-        };
-        let wheel = wheel_with_many_entries(
-            "bigwheel-1.0",
-            b"Metadata-Version: 2.1\nName: bigwheel\nVersion: 1.0\n",
-            10_054,
-        );
-        let (status, body) = upload_7406(
-            &fx,
-            "bigwheel",
-            "1.0",
-            "bigwheel-1.0-py3-none-any.whl",
-            &wheel,
-            &[],
-        )
-        .await;
-        fx.teardown().await;
-        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     /// Seed a hosted row of `bytes` at `path` named `name`, stored `created`.

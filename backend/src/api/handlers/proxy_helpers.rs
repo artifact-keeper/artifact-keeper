@@ -8603,24 +8603,6 @@ pub(crate) async fn gated_member_row<K: crate::api::handlers::proxy_scan_archive
 /// the reversed string so Postgres recognises it as an escape; doing
 /// it the other way puts the `\` on the wrong side and the special
 /// char would still be treated as a wildcard.
-/// The `reverse(path)` range of every path ending in `/<path_suffix>`, for
-/// `reverse(path) ~>=~ $low AND reverse(path) ~<~ $high` (#7406). Unlike
-/// `LIKE $2 || '%'`, the range is an index condition on
-/// `idx_artifacts_repo_reverse_path` under a generic plan too, where the
-/// planner cannot read a prefix out of a bound pattern. `low` ends in `/`, and
-/// `high` is `low` with that `/` raised to the next byte, `0`.
-pub(crate) fn reverse_suffix_range(path_suffix: &str) -> (String, String) {
-    let low: String = path_suffix
-        .chars()
-        .rev()
-        .chain(std::iter::once('/'))
-        .collect();
-    let mut high = low.clone();
-    high.pop();
-    high.push('0');
-    (low, high)
-}
-
 pub(super) fn reverse_suffix_for_like(path_suffix: &str) -> String {
     let mut with_slash = String::with_capacity(path_suffix.len() + 1);
     with_slash.push('/');
@@ -8638,20 +8620,14 @@ pub struct ResolvedLocalArtifact {
     pub size_bytes: i64,
 }
 
-/// Resolve a single local artifact by trailing path-suffix, with an
-/// exact-path fallback for artifacts stored at their bare (root) path.
+/// Resolve a single local artifact by its trailing path-suffix: a row stored
+/// under a directory (`path` ends in `/<suffix>`), or at its bare (root) path, as
+/// the generic upload flow stores one without a directory. Neither can match a
+/// substring (a request for `b.rpm` does not resolve a stored `ab.rpm`).
 ///
-/// The primary lookup is the indexed reverse-suffix LIKE, which matches
-/// `path` values ending in `/<suffix>` — i.e. every artifact stored under a
-/// directory. Artifacts uploaded through the generic flow are stored at their
-/// bare filename (no leading directory), so the `'/'`-anchored suffix pattern
-/// never matches them. On a suffix MISS we retry with an exact `path = $suffix`
-/// match to resolve those root-stored artifacts.
-///
-/// The fallback fires ONLY on a suffix miss, so any lookup that already
-/// succeeded returns the identical row and every currently-passing caller is
-/// unaffected. The exact match also can't produce a substring false positive
-/// (a request for `b.rpm` will not resolve a root-stored `ab.rpm`).
+/// GHSA-wprr-wrrq-4m66: when several rows end in the same name, the first stored
+/// answers, wherever it is, so a later upload under another directory is never
+/// served in place of it.
 ///
 /// #3405: this is THE filename->artifact rule for a format handler, and every
 /// resource derived from one distribution must use it. PyPI's PEP 658
@@ -8661,46 +8637,30 @@ pub struct ResolvedLocalArtifact {
 /// `core-metadata: true` for every `.whl`, pip and uv treat that 404 on an
 /// advertised sidecar as a hard install failure rather than falling back to
 /// the wheel. Route new callers here instead of re-deriving the rule.
-///
-/// #7406: when several rows end in the same name, the first stored answers, so
-/// a later upload under another directory is never served in place of it.
 pub async fn resolve_local_artifact_by_suffix(
     db: &PgPool,
     repository_id: Uuid,
     path_suffix: &str,
 ) -> Result<Option<ResolvedLocalArtifact>, Response> {
     use sqlx::Row;
-    let (low, high) = reverse_suffix_range(path_suffix);
+    let (low, high) = crate::services::artifact_service::reverse_suffix_range(path_suffix);
     let row = sqlx::query(
-        "SELECT id, path, storage_key, size_bytes FROM artifacts \
-         WHERE repository_id = $1 \
-           AND is_deleted = false \
-           AND reverse(path) ~>=~ $2 AND reverse(path) ~<~ $3 \
-         ORDER BY created_at, id \
-         LIMIT 1",
+        "SELECT id, path, storage_key, size_bytes FROM ( \
+             SELECT id, path, storage_key, size_bytes, created_at FROM artifacts \
+             WHERE repository_id = $1 AND is_deleted = false \
+               AND reverse(path) ~>=~ $2 AND reverse(path) ~<~ $3 \
+             UNION ALL \
+             SELECT id, path, storage_key, size_bytes, created_at FROM artifacts \
+             WHERE repository_id = $1 AND is_deleted = false AND path = $4 \
+         ) stored ORDER BY created_at, id LIMIT 1",
     )
     .bind(repository_id)
     .bind(&low)
     .bind(&high)
+    .bind(path_suffix)
     .fetch_optional(db)
     .await
     .map_err(|e| internal_error("Database", e))?;
-
-    let row = match row {
-        Some(r) => Some(r),
-        None => sqlx::query(
-            "SELECT id, path, storage_key, size_bytes FROM artifacts \
-             WHERE repository_id = $1 \
-               AND is_deleted = false \
-               AND path = $2 \
-             LIMIT 1",
-        )
-        .bind(repository_id)
-        .bind(path_suffix)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| internal_error("Database", e))?,
-    };
 
     Ok(row.map(|r| ResolvedLocalArtifact {
         id: r.try_get("id").unwrap_or_default(),
@@ -27328,6 +27288,61 @@ mod tests {
         );
 
         db_helpers::cleanup(&pool, repo_id, user_id).await;
+    }
+
+    #[tokio::test]
+    async fn test_find_local_by_filename_suffix_serves_the_first_stored_7406() {
+        // GHSA-wprr-wrrq-4m66: a later file of the same name, under another
+        // directory or at the root, never answers for the one stored first.
+        let Some(pool) = db_helpers::try_pool().await else {
+            return;
+        };
+        let user_id = db_helpers::create_user(&pool).await;
+        let (repo_id, _, _) = db_helpers::create_repo(&pool, "local", "helm").await;
+        let mut wrong = Vec::new();
+        for (file, first, later) in [
+            ("a-1.0.tgz", "a/1.0/a-1.0.tgz", "0/a-1.0.tgz"),
+            ("b-1.0.tgz", "b-1.0.tgz", "0/b-1.0.tgz"),
+            ("c-1.0.tgz", "c/1.0/c-1.0.tgz", "c-1.0.tgz"),
+        ] {
+            // The later one is inserted first, so heap order picks it too.
+            for (path, age) in [(later, 0), (first, 60)] {
+                let id = insert_artifact(
+                    &pool,
+                    NewArtifact {
+                        repository_id: repo_id,
+                        path,
+                        name: "chart",
+                        version: "1.0",
+                        size_bytes: 1,
+                        checksum_sha256: "x",
+                        content_type: "application/gzip",
+                        storage_key: path,
+                        uploaded_by: user_id,
+                    },
+                )
+                .await
+                .expect("insert");
+                sqlx::query(
+                    "UPDATE artifacts SET created_at = NOW() - make_interval(secs => $2) \
+                     WHERE id = $1",
+                )
+                .bind(id)
+                .bind(f64::from(age))
+                .execute(&pool)
+                .await
+                .expect("set created_at");
+            }
+            let hit = find_local_by_filename_suffix(&pool, repo_id, file)
+                .await
+                .expect("find")
+                .expect("some");
+            if hit.storage_key != first {
+                wrong.push(hit.storage_key);
+            }
+        }
+        db_helpers::cleanup(&pool, repo_id, user_id).await;
+        assert!(wrong.is_empty(), "later files served: {wrong:?}");
     }
 
     #[tokio::test]
