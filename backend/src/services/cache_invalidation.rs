@@ -165,7 +165,8 @@ pub enum InvalidationEvent {
     /// for `repo_id` (#6345). Each replica drops its memos of that
     /// repository's gate decisions and the Virtual Maven metadata merges of
     /// `virtual_ids`, the Virtuals that reach `repo_id`; `None` means every
-    /// Virtual (the list could not be read, or would not fit in a payload).
+    /// Virtual (the list could not be read, or would not fit in a payload),
+    /// and then also drops every npm packument the gate filtered (#7400).
     ///
     /// Emitted by `age_gate_service` on [`AGE_GATE_INVALIDATION_CHANNEL`].
     AgeGateDecisionChanged {
@@ -310,6 +311,11 @@ pub async fn apply_invalidation_event(
                 Some(*repo_id),
                 virtual_ids.as_deref(),
             );
+            // Unknown Virtuals: the sender's npm event names only the ones it
+            // found, so every gated packument goes (#7400).
+            if let (None, Some(cache)) = (virtual_ids, handles.npm_packument_cache.as_ref()) {
+                cache.invalidate_gated(None).await;
+            }
         }
         InvalidationEvent::CargoIndexInvalidated { repo_keys, crates } => {
             if let Some(cache) = handles.cargo_index_cache.as_ref() {
@@ -343,7 +349,9 @@ pub async fn apply_invalidation_event(
 /// non-authorization staleness (the entry ages out of its fresh window and
 /// stale-while-revalidate converges it — the pre-#2490 behavior), whereas
 /// flushing every cached packument on each listener reconnect would trade a
-/// database blip for a cold-cache burst of upstream registry refetches.
+/// database blip for a cold-cache burst of upstream registry refetches. Only
+/// the packuments the age gate filtered are dropped (#7400), since a missed
+/// review decision would keep a rejected version listed.
 pub async fn conservative_flush_all(handles: &CacheInvalidationHandles) {
     let flushed_token_entries = auth_service::flush_all_api_token_cache_entries();
     flush_repo_caches(&handles.repo_cache, &handles.repo_miss_cache).await;
@@ -356,6 +364,9 @@ pub async fn conservative_flush_all(handles: &CacheInvalidationHandles) {
     // Age-gate decisions (#6345) may have been missed too: a rejected
     // version must not stay listed for the memo windows.
     crate::services::age_gate_service::forget_decision_memos(None, None);
+    if let Some(cache) = handles.npm_packument_cache.as_ref() {
+        cache.invalidate_gated(None).await;
+    }
     counter!("ak_cache_invalidation_conservative_flushes_total").increment(1);
     tracing::info!(
         flushed_token_entries,
@@ -1395,6 +1406,54 @@ mod tests {
         assert!(
             repo_cache_contains(&handles, "repo-bystander").await,
             "a valid targeted event must not degrade into a full flush"
+        );
+    }
+
+    /// #7400: a missed review decision must not keep a gated packument, so a
+    /// reconnect, a bad payload and a decision with unknown Virtuals drop the
+    /// entries the gate filtered and keep the rest warm.
+    #[tokio::test]
+    async fn missed_decisions_drop_only_gated_packuments_7400() {
+        let cache = in_process_packument_cache();
+        let mut handles = test_handles();
+        handles.npm_packument_cache = Some(cache.clone());
+        let repo = Uuid::new_v4();
+        let plain = npm_packument_cache::cache_key(repo, "pkg", false, false, "http://a");
+        let gated = format!(
+            "{plain}:{}",
+            npm_packument_cache::gate_policy_digest(&["policy".to_string()])
+        );
+        let fill = || async {
+            cache.store(&plain, cached_packument_entry()).await;
+            cache.store(&gated, cached_packument_entry()).await;
+        };
+
+        for (what, payload) in [
+            ("reconnect", None),
+            ("bad payload", Some("{not json".to_string())),
+            (
+                "unknown Virtuals",
+                Some(age_gate_decision_changed_payload(Uuid::new_v4(), None)),
+            ),
+        ] {
+            fill().await;
+            match payload {
+                None => conservative_flush_all(&handles).await,
+                Some(payload) => handle_notification_payload(&handles, &payload).await,
+            }
+            assert!(cache.lookup(&gated).await.is_none(), "{what}");
+            assert!(cache.lookup(&plain).await.is_some(), "{what}");
+        }
+
+        fill().await;
+        handle_notification_payload(
+            &handles,
+            &age_gate_decision_changed_payload(Uuid::new_v4(), Some(vec![])),
+        )
+        .await;
+        assert!(
+            cache.lookup(&gated).await.is_some(),
+            "known Virtuals come with their own npm event"
         );
     }
 
