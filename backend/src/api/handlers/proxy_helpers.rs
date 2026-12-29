@@ -13605,8 +13605,9 @@ fn queued_scan_wait(state: &crate::api::SharedState) -> std::time::Duration {
 ///   blocking result at least as severe, under the stored pin; anything else
 ///   is [`ProxyScanInconclusive::RequestPinned`];
 /// * any other one is not replaced by a `clean` result that cataloged fewer
-///   components, and none by a less severe result of a scan that did not read
-///   the whole archive ([`ProxyScanInconclusive::ScanFailed`]).
+///   components (or cataloged nothing, when the stored count is unknown), and
+///   none by a less severe result of a scan that did not read the whole
+///   archive ([`ProxyScanInconclusive::ScanFailed`]).
 ///
 /// An inconclusive rescan leaves the stored verdict, inventory and findings
 /// as they are.
@@ -13674,7 +13675,10 @@ pub(crate) enum RescanReplacement {
 ///   any recorded scan of the digest has reported
 ///   ([`ProxyScanService::lookup_verdict_catalog`](crate::services::proxy_scan_service::ProxyScanService::lookup_verdict_catalog));
 ///   otherwise [`ProxyScanInconclusive::ScanFailed`]. A rescan
-///   that reported no catalog counts as having cataloged nothing.
+///   that reported no catalog counts as having cataloged nothing. When no scan
+///   of the digest ever recorded a catalog, the stored count is unknown rather
+///   than zero, so a `clean` rescan must report a non-empty catalog to replace
+///   the verdict (#7242).
 /// * **No blocking verdict** is replaced by a less severe one from a rescan
 ///   that did not read the whole archive, whatever the pins: a full scan volume
 ///   would turn a stored `high` into `unread:low`, which a `high` threshold
@@ -13722,9 +13726,14 @@ pub(crate) fn rescan_replacement(
             RescanReplacement::Refuse(ProxyScanInconclusive::RequestPinned)
         };
     }
-    if new_blocks
-        || new.components_cataloged.unwrap_or(0) >= stored.components_cataloged.unwrap_or(0)
-    {
+    let catalog_replaces = match stored.components_cataloged {
+        // #7242: rows from before component counts were recorded, or from a
+        // scan whose engine reported no catalog, have an unknown count. A
+        // clean rescan that cataloged nothing cannot prove it covered them.
+        None => new.components_cataloged.is_some_and(|count| count > 0),
+        Some(cataloged) => new.components_cataloged.unwrap_or(0) >= cataloged,
+    };
+    if new_blocks || catalog_replaces {
         RescanReplacement::Replace
     } else {
         RescanReplacement::Refuse(ProxyScanInconclusive::ScanFailed)
@@ -13963,7 +13972,7 @@ async fn scan_and_record(
                     rescan_severity = ?verdict.max_severity_token(),
                     rescan_components = ?verdict.components_cataloged,
                     "proxy rescan cannot overrule the stored blocking verdict (graded as a \
-                     request-pinned coordinate, on more components, or on the whole \
+                     request-pinned coordinate, on a sufficient catalog, or on the whole \
                      archive); inconclusive, stored verdict unchanged"
                 );
                 return Err(reason);
@@ -18341,13 +18350,15 @@ mod tests {
         format!("{:?}", rescan_replacement(stored, new, Some(rescan_pin)))
     }
 
-    /// GHSA-59r3-w7wc-7j42, the property the Lean model proves
+    /// GHSA-59r3-w7wc-7j42 and #7242, the property the Lean model proves
     /// (`cleared_only_by_a_rescan_as_thorough_as_any_before`): over any
     /// sequence of rescans, a blocking verdict stops blocking only on a rescan
-    /// that cataloged at least as many components as every scan before it.
+    /// that cataloged at least as many components as every scan before it, or
+    /// when no count was ever recorded, one that cataloged something.
     ///
     /// The stored row is modelled as the upsert leaves it: the verdict is
-    /// replaced, the bar is the running maximum.
+    /// replaced, the bar is the running maximum (`None` while no scan recorded
+    /// a catalog).
     mod rescan_sequence_props {
         use super::super::{rescan_replacement, RescanReplacement, StoredRescanRow};
         use crate::services::scanner_service::{aggregate_proxy_verdict, ProxyScanVerdict};
@@ -18380,15 +18391,14 @@ mod tests {
 
             #[test]
             fn a_blocking_verdict_is_cleared_only_by_a_rescan_as_thorough_as_any_before(
-                first in 0i32..40,
+                first in proptest::option::of(0i32..40),
                 rescans in proptest::collection::vec(
                     (any::<bool>(), proptest::option::of(0i32..40)),
                     0..8,
                 ),
             ) {
                 let mut verdict = "vulnerable";
-                let mut bar: Option<i32> = Some(first);
-                let mut most_seen = first;
+                let mut bar: Option<i32> = first;
                 for (vulnerable, cataloged) in rescans {
                     let new = rescan(vulnerable, cataloged);
                     let stored = StoredRescanRow {
@@ -18406,13 +18416,21 @@ mod tests {
                     let seen = cataloged.unwrap_or(0);
                     if verdict == "vulnerable" && !vulnerable {
                         prop_assert!(
-                            seen >= most_seen,
-                            "cleared by a rescan that cataloged {seen}, after one that cataloged {most_seen}"
+                            match bar {
+                                None => cataloged.is_some_and(|c| c > 0),
+                                Some(high) => seen >= high,
+                            },
+                            "cleared by a rescan that cataloged {cataloged:?}, with {bar:?} recorded before"
                         );
                     }
                     verdict = new.verdict_token();
-                    bar = Some(bar.unwrap_or(0).max(seen));
-                    most_seen = most_seen.max(seen);
+                    // The upsert's GREATEST over the stored max and both rows'
+                    // counts: NULL only when none of them recorded a catalog.
+                    bar = match (bar, cataloged) {
+                        (Some(high), Some(c)) => Some(high.max(c)),
+                        (None, Some(c)) => Some(c),
+                        (bar, None) => bar,
+                    };
                 }
             }
         }
@@ -18420,7 +18438,8 @@ mod tests {
 
     /// A rescan replaces a stored `vulnerable` verdict with `clean` only when
     /// it cataloged at least as many components as that verdict was graded
-    /// on; every other replacement stands.
+    /// on, or when the stored count is unknown (#7242) and the rescan
+    /// cataloged something; every other replacement stands.
     #[test]
     fn rescan_replaces_a_vulnerable_verdict_only_with_an_equal_or_larger_catalog() {
         use crate::models::security::Severity;
@@ -18440,13 +18459,20 @@ mod tests {
         );
         // As many or more: replaced.
         assert_eq!(decide(vuln(Some(3)), &clean(Some(3))), "Replace");
-        assert_eq!(decide(vuln(Some(0)), &clean(Some(0))), "Replace");
-        // Nothing to overrule, or nothing to compare against.
+        // Nothing to overrule, or a stored clean.
         assert_eq!(decide(None, &clean(Some(0))), "Replace");
         assert_eq!(decide(stored_clean(), &clean(Some(0))), "Replace");
-        assert_eq!(decide(vuln(None), &clean(Some(0))), "Replace");
+        // A known count of zero is still zero: an empty clean rescan matches
+        // it. A missing count is unknown (#7242), so only a non-empty catalog
+        // can replace the blocking verdict.
+        assert_eq!(decide(vuln(Some(0)), &clean(Some(0))), "Replace");
+        assert_eq!(decide(vuln(Some(0)), &clean(None)), "Replace");
+        assert_eq!(decide(vuln(None), &clean(None)), "Refuse(ScanFailed)");
+        assert_eq!(decide(vuln(None), &clean(Some(0))), "Refuse(ScanFailed)");
+        assert_eq!(decide(vuln(None), &clean(Some(1))), "Replace");
         // A rescan that finds vulnerabilities is recorded whatever it saw.
         assert_eq!(decide(vuln(Some(5)), &vulnerable), "Replace");
+        assert_eq!(decide(vuln(None), &vulnerable), "Replace");
         assert_eq!(decide(stored_clean(), &vulnerable), "Replace");
     }
 
