@@ -9674,9 +9674,9 @@ impl ProxyService {
                 // BEFORE this catalog existed has no `proxy_cache_artifacts`
                 // row. Fire-and-forget a best-effort backfill from the sidecar
                 // so pre-upgrade objects self-heal into the catalog on first
-                // access (also bumps `last_accessed_at`). Never blocks the
-                // serve; `ON CONFLICT DO NOTHING` leaves authoritative rows
-                // untouched. Bounded by `backfill_limiter` (#3xxx overload
+                // access (also keeps `last_accessed_at` current to the hour).
+                // Never blocks the serve; a complete row accessed within the
+                // hour is only read (#7571). Bounded by `backfill_limiter` (#3xxx overload
                 // fix): under a cache-hit burst this is skipped rather than
                 // spawning unbounded tasks that starve the shared DB pool —
                 // it is strictly best-effort self-healing, safe to drop.
@@ -9709,8 +9709,8 @@ impl ProxyService {
 
     /// Fire-and-forget lazy backfill of the persisted proxy-cache catalog from a
     /// cache-hit's sidecar (#2218/#2270 back-compat). Spawned so it never blocks
-    /// the serve; upserts `ON CONFLICT DO NOTHING` (existing authoritative rows
-    /// only get their `last_accessed_at` bumped). Any failure is logged at
+    /// the serve; an existing authoritative row only gets its
+    /// `last_accessed_at` bumped, at most once an hour (#7571). Any failure is logged at
     /// `debug` and swallowed — a warm-hit backfill is strictly best-effort.
     ///
     /// Takes the [`CacheMetadata`] the caller already loaded to determine the
