@@ -1,10 +1,6 @@
 ---
 section: Fixed
 issues: [#7486, #7411]
-risk: behavior-change
-migration: none
-affects: [api]
-action_required: false
 ---
 - **A quality gate with `enforce_on_promotion` off no longer blocks promotions, suppressed issues stop counting, the high and medium limits count their own severity, and a missing component score no longer reads as 0** (#7486, #7411). The flag was stored and never read, so every enabled gate ran on promotion. Both promote routes now skip the applicable gate when it is off. The flag is read on the gate that applies (the repository's, else the global one). A repository gate with it off does not fall back to the global gate, and the admin evaluate endpoint still runs it. `enforce_on_download` is still not enforced.
 
