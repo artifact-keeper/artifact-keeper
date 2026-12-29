@@ -4884,6 +4884,9 @@ pub async fn repo_visibility_middleware(
     // Insert auth extension for downstream handlers.
     record_request_user(auth_ext.as_ref());
     request.extensions_mut().insert(auth_ext.clone());
+    // The visibility this request is judged by, so a handler that needs it
+    // does not read the row again.
+    request.extensions_mut().insert(visibility);
     if authed_via_ticket {
         request.extensions_mut().insert(DownloadTicketAuth);
     } else if let (Some(_), Some(presented)) = (auth_ext.as_ref(), presented) {
