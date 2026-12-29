@@ -530,6 +530,14 @@ repository key, the not-pulled hint, `202 resolving` for a fill). `POST
 /validate` reports `outcome: unchecked` in that case instead. `mcpb` entries
 are matched by `fileSha256`, not by name, and are not checked this way.
 
+A mapped Virtual is searched in all its members, so the publisher must be able
+to read each of them too, nested ones included: `public` and `internal`
+members need no grant, a `private` one needs `read`, as for a pull through the
+Virtual. One unreadable member is enough for the refusal above (and for
+`outcome: unchecked`), also for a package in a member the publisher can read.
+Grant `read` on the member, or map a repository or Virtual its publishers can
+read completely.
+
 Server versions enter an MCP repository only through `POST .../publish`. The
 generic artifact upload routes (`PUT`/`POST /api/v1/repositories/{key}/artifacts/...`
 and `/api/v1/uploads`) refuse an MCP repository with `400`, except for a

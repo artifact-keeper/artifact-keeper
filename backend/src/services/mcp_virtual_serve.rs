@@ -362,7 +362,10 @@ fn serves_upstream(m: &Repository) -> bool {
 
 /// The leaf members of Virtual `virtual_id` in walk order (the one
 /// expansion a decision reads, #5537).
-async fn leaves_of(db: &PgPool, virtual_id: Uuid) -> Result<Vec<ExpandedMember>, McpError> {
+pub(crate) async fn leaves_of(
+    db: &PgPool,
+    virtual_id: Uuid,
+) -> Result<Vec<ExpandedMember>, McpError> {
     Ok(proxy_helpers::fetch_virtual_expansion(db, virtual_id)
         .await
         .map_err(walk_err)?
