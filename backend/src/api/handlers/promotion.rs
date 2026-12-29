@@ -1250,6 +1250,11 @@ pub(crate) enum TargetTaken {
     /// Another row (live or deleted) names the object the copy would write,
     /// with other bytes.
     StorageKey,
+    /// The artifact's own storage key has an empty, `.` or `..` segment
+    /// (stored before uploads refused those). Storage may drop the segment,
+    /// so the copy could land on the object of another row whose key does not
+    /// compare equal.
+    KeySpelling,
 }
 
 impl TargetTaken {
@@ -1265,6 +1270,11 @@ impl TargetTaken {
             Self::StorageKey => format!(
                 "Another artifact in the target repository is stored at {}",
                 storage_key
+            ),
+            Self::KeySpelling => format!(
+                "{} is stored under a path with an empty, '.' or '..' segment and cannot be \
+                 promoted; publish it again under its plain path",
+                path
             ),
         }
     }
@@ -1390,6 +1400,8 @@ async fn target_taken<'e>(
 /// * the path has no row and a deleted release with other bytes is reserved
 ///   there (storage GC may have removed its deleted row since the unlocked
 ///   checks, GHSA-2f3m-rx6c-qp6f);
+/// * the storage key has an empty or dot segment, so it may name an object
+///   under a spelling no other row's key compares equal to;
 /// * another row, live or deleted, names the object with other bytes: in the
 ///   target on a repo-isolated backend, anywhere on a shared namespace (as
 ///   [`super::publish_lock::object_still_published`] counts, deleted rows
@@ -1425,6 +1437,9 @@ async fn reserve_promotion_target_waiting(
     (path, storage_key, checksum_sha256): (&str, &str, &str),
     lock_wait: &str,
 ) -> Result<TargetReservation> {
+    if crate::services::upload_service::has_empty_or_dot_segment(storage_key) {
+        return Ok(TargetReservation::Taken(TargetTaken::KeySpelling));
+    }
     if let Some(taken) = target_taken(db, target_repo, path, storage_key, checksum_sha256)
         .await
         .map_err(AppError::from)?
@@ -11932,6 +11947,11 @@ mod promote_target_overwrite_tests {
             let r = reserve(&env, "fresh/1.0/x.bin", "k/fresh", &b).await;
             assert_eq!(taken(&r), None);
             drop(r);
+            // Another spelling of a live row's key names the same object.
+            for key in ["k//live", "/k/live", "k/live/", "k/./live"] {
+                let r = reserve(&env, "fresh/1.0/x.bin", key, &b).await;
+                assert_eq!(taken(&r), Some(super::TargetTaken::KeySpelling), "{key}");
+            }
             // GHSA-2f3m-rx6c-qp6f: no row, but storage GC recorded a release.
             sqlx::query(
                 "INSERT INTO released_artifact_ledger \

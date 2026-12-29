@@ -3588,6 +3588,10 @@ async fn store_rpm(
     } else {
         build_rpm_artifact_path(filename)
     };
+    // `POST /upload` takes the file name from a header, so it may hold a `/`:
+    // `./foo.rpm` would be a new row that overwrites the object of `foo.rpm`.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
     // Parse the (untrusted) header before anything is stored: a header over
     // the indexing limits, or with XML-forbidden control characters, is
