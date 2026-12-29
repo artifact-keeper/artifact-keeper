@@ -39,10 +39,11 @@ jobs:
     # Pinned rather than `ubuntu-latest`: the memory budget below is sized for
     # this image's 16 GB, and a silent image move should not re-size it.
     runs-on: ubuntu-24.04
-    # A release-only workflow almost never finds a warm rust-cache, so this is
-    # usually a cold build of the whole dependency graph on 4 vCPU plus the
-    # one-shard test harness. 15 was the budget for the old build, which the
-    # runner killed at ~10 min anyway (#4078).
+    # Every run is a cold build by design (#6764): this job no longer restores
+    # a shared rust-cache, because it generates the spec pushed to
+    # artifact-keeper-api. The whole dependency graph builds on 4 vCPU plus
+    # the one-shard test harness; 15 was the budget for the old build, which
+    # the runner killed at ~10 min anyway (#4078).
     timeout-minutes: 45
     # No secrets in this job (#4078): it builds the backend and runs the
     # third-party lint tools. The deploy key is confined to `push-spec`.
