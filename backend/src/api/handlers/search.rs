@@ -606,10 +606,10 @@ async fn resolve_visible_repos(
             // `r3` and `permissions` as `p`, neither of which the other arms
             // use.
             //
-            // NOTE this makes search NARROWER than `GET /api/v1/repositories`
-            // (which is tenant-only via `build_grant_predicate`) but still
-            // WIDER than the read gate, because the `role_assignments` arm
-            // above is action-blind. That arm is pre-existing and untouched.
+            // NOTE search and `GET /api/v1/repositories` now agree on the
+            // fine-grained arm: both require a `read`-carrying grant (#7259), so
+            // a `download`-only principal appears in neither. The
+            // `role_assignments` arm above is action-blind, as before.
             // The visibility arm is `visibility <> 'private'`, NOT
             // `is_public = true`: this branch is the AUTHENTICATED caller's
             // set, and `internal` grants them a read baseline with no grant at
