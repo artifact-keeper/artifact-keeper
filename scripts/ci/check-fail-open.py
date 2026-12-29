@@ -4,18 +4,22 @@
 #6819 was a `_ => Ok(())` arm in the quarantine gate that served any status it
 did not recognise. The same rule was copied into SQL predicates, and an error
 swallowed on a policy or settings read fails open the same way. This counts
-three shapes in backend/src production code, compares each count with
-scripts/ci/fail-open-baseline.json, and fails when one grows. A count that
-falls is reported so the baseline can be tightened; it never fails, so two
-pull requests that each remove one do not conflict.
+three shapes in production code, compares each count with
+scripts/ci/fail-open-baseline.json, and fails when one grows. It reads
+backend/src and, for the two Rust rules, every file of the ak-gates crate
+(GATES_CRATE), where the gate decisions live next to their Kani proofs. That
+crate has no baseline entries: its counts are 0. A count that falls is
+reported so the baseline can be tightened; it never fails, so two pull
+requests that each remove one do not conflict.
 
 Rules:
 
-    wildcard-allow  In a gate module (GATE_FILES), a catch-all match arm
-                    (`_`, `Some(_)`, `Err(_)`, alone or in an or-pattern such
-                    as `Err(_) | Ok(false)` or `Some(_) | None`, with or
-                    without a guard) whose body allows: `Ok(())`, `Ok(true)`,
-                    `true`, `Some(true)`, an empty block, or an `Allow` value.
+    wildcard-allow  In a gate module (GATE_FILES, and all of ak-gates), a
+                    catch-all match arm (`_`, `Some(_)`, `Err(_)`, alone or in
+                    an or-pattern such as `Err(_) | Ok(false)` or `Some(_) |
+                    None`, with or without a guard) whose body allows:
+                    `Ok(())`, `Ok(true)`, `true`, `Some(true)`, an empty
+                    block, or an `Allow` value.
                     Name the cases instead; on an enum clippy's
                     `wildcard_enum_match_arm` is denied in the gate modules as
                     well (it does not look inside an `Option`).
@@ -45,8 +49,9 @@ Rules:
                     Propagate it (`?`) or map it to a refusal.
 
 Production code only: test modules (as scripts/ci/test-shards.py finds them)
-and `#[cfg(test)]` items do not count, nor do comments (all three rules) and
-string literals (wildcard-allow and swallowed-read). Not counted (documented
+and `#[cfg(test)]` items do not count, nor do `#[cfg(kani)]` items in ak-gates
+(the proofs), comments (all three rules) and string literals (wildcard-allow
+and swallowed-read). Not counted (documented
 gaps): a catch-all written as a named binding (`other => Ok(())`); an error
 that falls through an `if let Ok(true) = read().await { deny }` to an allow
 after it; a closure body in braces (`unwrap_or_else(|_| { false })`); a
@@ -81,6 +86,11 @@ GATE_FILES = [
     "services/policy_service.rs",
     "services/scan_state.rs",
 ]
+
+# The crate the pure gate decisions live in, relative to backend/. Every file of
+# it is a gate module. It is found next to the scanned src tree, so the base
+# branch's copy of this script reads it from the pull request's tree too.
+GATES_CRATE = "crates/ak-gates/src"
 
 # The SQL shapes of the status rule, each tested against the download gate,
 # and the one file that may define each. A macro of the same name elsewhere is
@@ -246,8 +256,39 @@ def status_sql_sites(text):
     return sorted(set(lines))
 
 
+def shown(rel):
+    """The path from the repository root of a counted file: ak-gates files are
+    keyed by their path under backend/, the others by theirs under backend/src."""
+    return f"backend/{rel}" if rel.startswith(GATES_CRATE + "/") else f"backend/src/{rel}"
+
+
+def rust_rule_hits(found, rel, prod):
+    """Record the wildcard-allow and swallowed-read sites of `prod`."""
+    for rule, pattern in (("wildcard-allow", WILDCARD_ALLOW), ("swallowed-read", SWALLOWED)):
+        hits = [line_of(prod, m.start()) for m in pattern.finditer(prod)]
+        if hits:
+            found[rule][rel] = hits
+
+
+def scan_gates_crate(src, ts, found):
+    """Record the sites in ak-gates; False when the crate has no source there."""
+    root = os.path.normpath(os.path.join(src, "..", GATES_CRATE))
+    files = {}
+    for rel in sorted(ts.rust_files(root)):
+        with open(os.path.join(root, rel), encoding="utf-8") as fh:
+            stripped = LAYERING.strip(fh.read())
+        # A proof is no more production code than a test: blank both alike.
+        lines = stripped.replace("#[cfg(kani)]", "#[cfg(test)]").split("\n")
+        files[rel] = (lines, list(ts.find_modules(root, rel, lines)))
+    not_shipped = {m["body_file"] for _, mods in files.values() for m in mods}
+    for rel, (lines, mods) in files.items():
+        if rel not in not_shipped:
+            rust_rule_hits(found, f"{GATES_CRATE}/{rel}", LAYERING.production_text(lines, mods))
+    return bool(files)
+
+
 def scan(src):
-    """({rule: {file: [line, ...]}}, [gate files missing from the tree])."""
+    """({rule: {file: [line, ...]}}, [gate paths missing from the tree])."""
     ts = load("test_shards", "test-shards.py")
     modules, _stray, per_file = ts.scan(src)
     test_files = {m["body_file"] for m in modules if m["body_file"]}
@@ -259,11 +300,7 @@ def scan(src):
         stripped = LAYERING.strip(text)
         stripped_lines = stripped.split("\n")
         if rel in GATE_FILES:
-            prod = LAYERING.production_text(stripped_lines, mods)
-            for rule, pattern in (("wildcard-allow", WILDCARD_ALLOW), ("swallowed-read", SWALLOWED)):
-                hits = [line_of(prod, m.start()) for m in pattern.finditer(prod)]
-                if hits:
-                    found[rule][rel] = hits
+            rust_rule_hits(found, rel, LAYERING.production_text(stripped_lines, mods))
         if top_module(rel) in SQL_EXEMPT:
             continue
         mask = production_mask(stripped_lines, mods)
@@ -276,7 +313,9 @@ def scan(src):
         hits = status_sql_sites(blank(sql_text, spans))
         if hits:
             found["status-sql"][rel] = hits
-    missing = [f for f in GATE_FILES if f not in per_file]
+    missing = [shown(f) for f in GATE_FILES if f not in per_file]
+    if not scan_gates_crate(src, ts, found):
+        missing.append(f"backend/{GATES_CRATE}")
     return found, missing
 
 
@@ -310,9 +349,10 @@ def cmd_check(src, baseline_path):
     doc = load_baseline(baseline_path)
     problems, lower = [], []
     for f in missing:
-        problems.append(f"::error title=Fail-open ratchet: gate module missing::backend/src/{f} "
-                        f"is listed in GATE_FILES of scripts/ci/check-fail-open.py but is not "
-                        f"in the tree. Update GATE_FILES (and the baseline) with the rename.")
+        problems.append(f"::error title=Fail-open ratchet: gate module missing::{f} "
+                        f"is listed in GATE_FILES or GATES_CRATE of "
+                        f"scripts/ci/check-fail-open.py but is not in the tree. Update the "
+                        f"list (and the baseline) with the rename.")
     for r in RULES:
         base = doc["rules"][r]
         for f, c in now[r].items():
@@ -320,14 +360,14 @@ def cmd_check(src, baseline_path):
             if c > b:
                 where = ", ".join(str(n) for n in found[r][f])
                 problems.append(
-                    f"::error file=backend/src/{f},line={found[r][f][-1]},title=Fail-open "
-                    f"ratchet: {r}::backend/src/{f} has {c} {r} site(s) (lines {where}); the "
+                    f"::error file={shown(f)},line={found[r][f][-1]},title=Fail-open "
+                    f"ratchet: {r}::{shown(f)} has {c} {r} site(s) (lines {where}); the "
                     f"baseline allows {b}. A new one is {HOW[r]} The baseline only goes down "
                     f"(#6824).")
         for f, b in base.items():
             c = now[r].get(f, 0)
             if c < b:
-                lower.append(f"{r} backend/src/{f}: {b} -> {c}")
+                lower.append(f"{r} {shown(f)}: {b} -> {c}")
     for p in problems:
         print(p)
     if lower:
@@ -357,7 +397,7 @@ def cmd_raises(baseline_path, old_path):
                 rows.append((r, f, b, c))
     for r, f, b, c in rows:
         print(f"::error file=scripts/ci/fail-open-baseline.json,title=Fail-open baseline "
-              f"raised::{r} backend/src/{f}: {b} -> {c}. The baseline only goes down (#6824): "
+              f"raised::{r} {shown(f)}: {b} -> {c}. The baseline only goes down (#6824): "
               f"remove the new site instead.")
     if not rows:
         print("fail-open: this change raises no baseline count")
@@ -367,12 +407,12 @@ def cmd_raises(baseline_path, old_path):
 def cmd_write(src, baseline_path):
     found, missing = scan(src)
     if missing:
-        print("fail-open: GATE_FILES not in the tree: " + ", ".join(missing), file=sys.stderr)
+        print("fail-open: gate modules not in the tree: " + ", ".join(missing), file=sys.stderr)
         return 1
     now = counts(found)
     with open(baseline_path, "w", encoding="utf-8") as fh:
-        json.dump({"_comment": "Fail-open sites per rule and file in backend/src production "
-                   "code; scripts/ci/check-fail-open.py check fails when one grows and "
+        json.dump({"_comment": "Fail-open sites per rule and file in backend/src and "
+                   "ak-gates production code; scripts/ci/check-fail-open.py check fails when one grows and "
                    "`raises` when this file does (#6824). It only goes down.",
                    "rules": now}, fh, indent=1, sort_keys=True)
         fh.write("\n")
@@ -388,7 +428,7 @@ def cmd_list(src, only):
             continue
         for f, lines in found[r].items():
             for n in lines:
-                print(f"{r}\tbackend/src/{f}:{n}")
+                print(f"{r}\t{shown(f)}:{n}")
     return 0
 
 

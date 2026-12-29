@@ -20,6 +20,8 @@ on:
     branches: [main, 'release/**']
     paths:
       - 'backend/crates/ak-gates/**'
+      # The crate's edition and version come from the workspace.
+      - 'Cargo.toml'
       - 'scripts/ci/check-kani-harnesses.py'
       - 'scripts/ci/kani-mutants.py'
       - '.github/workflows/kani.yml'
@@ -27,6 +29,8 @@ on:
     branches: [main]
     paths:
       - 'backend/crates/ak-gates/**'
+      # The crate's edition and version come from the workspace.
+      - 'Cargo.toml'
       - 'scripts/ci/check-kani-harnesses.py'
       - 'scripts/ci/kani-mutants.py'
       - '.github/workflows/kani.yml'
@@ -48,8 +52,9 @@ jobs:
     # bound or a harness has become too hard for the solver.
     timeout-minutes: 20
     env:
-      # Bump together with the version in formal/README.md. A new Kani can
-      # change which checks it generates, so an upgrade is a reviewed change.
+      # Bump together with kani-version in formal.yml and the version in
+      # formal/README.md. A new Kani can change which checks it generates, so
+      # an upgrade is a reviewed change.
       KANI_VERSION: 0.68.0
     steps:
       - name: Checkout

@@ -908,9 +908,9 @@ jobs:
           fi
 
       # Fail-open ratchet (#6824): catch-all arms that allow and swallowed
-      # errors in the download gate modules, and raw SQL copies of the
-      # quarantine status rule outside the blessed macros, may not grow past
-      # scripts/ci/fail-open-baseline.json. Pure text, ~4s.
+      # errors in the download gate modules and in the ak-gates crate, and raw
+      # SQL copies of the quarantine status rule outside the blessed macros,
+      # may not grow past scripts/ci/fail-open-baseline.json. Pure text, ~4s.
       - name: Check the fail-open ratchet
         if: ${{ !cancelled() }}
         timeout-minutes: 3
