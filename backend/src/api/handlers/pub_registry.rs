@@ -754,6 +754,10 @@ async fn upload_package(
 
     let filename = format!("{}-{}.tar.gz", pkg_name, pkg_version);
     let artifact_path = format!("{}/{}/{}", pkg_name, pkg_version, filename);
+    // The name comes from the uploaded pubspec: `/foo` or `./foo` would be a
+    // new package that overwrites the archive of `foo`.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| pub_error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &e.to_string()))?;
 
     // Check for duplicate
     let existing = sqlx::query_scalar!(

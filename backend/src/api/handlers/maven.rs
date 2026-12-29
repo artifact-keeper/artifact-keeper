@@ -5805,6 +5805,12 @@ async fn upload(
     .unwrap_or(false);
     proxy_helpers::reject_direct_upload_if_promotion_only(promotion_only, auth.is_admin)?;
 
+    // Storage drops empty and `.` segments, so another spelling of a
+    // published path would pass the duplicate and checksum checks below, which
+    // compare the path as sent, and overwrite the published object.
+    crate::services::upload_service::validate_artifact_path(&path)
+        .map_err(|e| AppError::Validation(e.to_string()).into_response())?;
+
     // #2624: on shared cloud namespaces new objects are written under a
     // repository-scoped key (`maven/{repository_id}/{path}`) so the physical
     // key can never collide with — or be claimed by — another repository.

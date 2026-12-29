@@ -710,6 +710,10 @@ async fn publish_module(
     let computed_sha256 = format!("{:x}", hasher.finalize());
 
     let artifact_path = format!("{}/{}/{}", full_name, module_version, filename);
+    // Owner, name and version come from the uploaded JSON and become the
+    // storage key.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
     proxy_helpers::ensure_unique_artifact_path(
         &state.db,
