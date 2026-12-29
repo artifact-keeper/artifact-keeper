@@ -100,7 +100,7 @@ grace period  >  preStop hook (if any)  +  SHUTDOWN_DRAIN_SECS  +  max(longest r
   uploads must finish: for example a 10 s drain plus uploads of up to 2
   minutes needs at least 135 s, say 150. When the grace period runs out the
   kubelet sends SIGKILL, and the requests still in flight are cut.
-- **`HTTP_HEADER_READ_TIMEOUT_SECS`** is not part of the sum: a connection still waiting for a request head is closed on the stop, after at most 1 s for a part-sent head (#7510). Before 1.14.0 the stop waited for that timeout, so a value above the grace period ended in a SIGKILL.
+- **`HTTP_HEADER_READ_TIMEOUT_SECS`** is not part of the sum: a connection still waiting for a request head is closed on the stop, after at most 1 s for a part-sent head (#7510). Before 1.13.7 the stop waited for that timeout, so a value above the grace period ended in a SIGKILL.
 - **A preStop hook** is no longer needed for this. If one is configured (a
   `sleep 5`, say), the drain starts after it, because SIGTERM is only sent
   when the hook returns; the two add up, so either keep the hook and lower
