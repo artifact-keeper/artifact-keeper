@@ -1820,7 +1820,7 @@ enum PromotedInsertError {
     /// about to ([`guard_promoted_object`]): a retryable 503.
     ObjectUnavailable(AppError),
     /// The target PyPI repository already holds this release file with other
-    /// bytes, or holds it live (#7406): the upload's 409.
+    /// bytes ([`claim_promoted_pypi_file`]): the upload's 409.
     ReleaseFileTaken(AppError),
 }
 
@@ -1878,6 +1878,38 @@ pub(crate) async fn guard_promoted_object(
                 .to_string(),
         )),
     }
+}
+
+/// GHSA-wprr-wrrq-4m66: a PyPI release file keeps one set of bytes in the
+/// target repository too. Called by every promote path once the copy's row is
+/// written ([`claim_pypi_file`](crate::services::artifact_service::claim_pypi_file)).
+/// Only a file named like a Python distribution reads the target's format.
+pub(crate) async fn claim_promoted_pypi_file(
+    conn: &mut sqlx::PgConnection,
+    target_repo_id: Uuid,
+    (path, name, checksum_sha256): (&str, &str, &str),
+) -> Result<()> {
+    let filename = path.rsplit('/').next().unwrap_or(path);
+    if !crate::formats::pypi::PypiHandler::is_distribution_filename(filename) {
+        return Ok(());
+    }
+    let format: crate::models::repository::RepositoryFormat =
+        sqlx::query_scalar("SELECT format FROM repositories WHERE id = $1")
+            .bind(target_repo_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(AppError::from)?;
+    if format.handler_key() != "pypi" {
+        return Ok(());
+    }
+    crate::services::artifact_service::claim_pypi_file(
+        conn,
+        target_repo_id,
+        path,
+        name,
+        checksum_sha256,
+    )
+    .await
 }
 
 /// `stored` is the target storage the object was copied into, for
@@ -1973,29 +2005,13 @@ async fn insert_promoted_artifact_row(
     .execute(&mut *tx)
     .await?;
 
-    // #7406: a PyPI release file keeps one set of bytes in the target, as on
-    // an upload into it.
-    if let Some(version) = artifact.version.as_deref() {
-        let filename = artifact.path.rsplit('/').next().unwrap_or(&artifact.path);
-        let target_is_pypi: bool =
-            sqlx::query_scalar("SELECT format::text = 'pypi' FROM repositories WHERE id = $1")
-                .bind(target_repo_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if target_is_pypi && crate::formats::pypi::PypiHandler::parse_filename(filename).is_ok() {
-            crate::services::artifact_service::claim_pypi_file(
-                &mut tx,
-                target_repo_id,
-                new_artifact_id,
-                &artifact.path,
-                &crate::formats::pypi::PypiHandler::normalize_name(&artifact.name),
-                version,
-                &artifact.checksum_sha256,
-            )
-            .await
-            .map_err(PromotedInsertError::ReleaseFileTaken)?;
-        }
-    }
+    claim_promoted_pypi_file(
+        &mut tx,
+        target_repo_id,
+        (&artifact.path, &artifact.name, &artifact.checksum_sha256),
+    )
+    .await
+    .map_err(PromotedInsertError::ReleaseFileTaken)?;
 
     // Carry the format metadata document across (F9). The copy is a new
     // artifact row, and everything format handlers serve about it is read

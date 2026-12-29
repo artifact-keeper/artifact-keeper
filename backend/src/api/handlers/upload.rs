@@ -1644,30 +1644,15 @@ async fn complete_session_commit(
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
     };
-    // #7406: a PyPI distribution (a natively finalized one, or a trusted peer's
-    // copy of one) keeps one set of bytes per release file, as on the twine
-    // upload. Other files of the repository are not distributions. Refused like
-    // the upsert's own 409 above.
-    let pypi_release = (repo.format == crate::models::repository::RepositoryFormat::Pypi
-        && (native_target.is_some() || replicated_metadata)
-        && crate::formats::pypi::PypiHandler::parse_filename(
-            session
-                .artifact_path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&session.artifact_path),
-        )
-        .is_ok())
-    .then_some(())
-    .and(artifact_version);
-    if let Some(release_version) = pypi_release {
+    // GHSA-wprr-wrrq-4m66: a PyPI release file keeps one set of bytes per
+    // repository, as on the twine upload. A replay of the live row's own bytes
+    // changes nothing. Refused like the upsert's own 409 above.
+    if repo.format.handler_key() == "pypi" && !identical_replay {
         match crate::services::artifact_service::claim_pypi_file(
             &mut tx,
             session.repository_id,
-            artifact_id,
             &session.artifact_path,
-            &crate::formats::pypi::PypiHandler::normalize_name(artifact_name),
-            release_version,
+            artifact_name,
             &session.checksum_sha256,
         )
         .await
