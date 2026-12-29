@@ -900,7 +900,8 @@ impl PromotionPolicyService {
     }
 
     /// Fetch all `scan_results` rows for an artifact and classify the overall
-    /// scan state. Thin DB wrapper around the pure [`classify_scan_state`].
+    /// scan state. Thin DB wrapper around the pure
+    /// [`classify_gated_scan_state`](crate::services::scan_state::classify_gated_scan_state).
     async fn get_scan_state(&self, artifact_id: Uuid) -> Result<ScanState> {
         let rows: Vec<ScanStateRow> = sqlx::query_as(SCAN_STATE_SQL)
             .bind(artifact_id)

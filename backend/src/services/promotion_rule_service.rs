@@ -95,6 +95,20 @@ pub(crate) fn check_scan_state_for_cve_rule(state: ScanState) -> Option<String> 
     }
 }
 
+/// Whether a `max_cve_severity` rule looks at the finding counts in this state,
+/// or decides on the state alone. The match names every state, so one added
+/// later does not compile until it is given an answer here.
+fn cve_rule_reads_counts(state: ScanState) -> bool {
+    match state {
+        ScanState::Inconclusive | ScanState::ArchiveUnread => false,
+        ScanState::Completed
+        | ScanState::InProgress
+        | ScanState::Failed
+        | ScanState::NeverScanned
+        | ScanState::NotApplicable => true,
+    }
+}
+
 /// Check if the highest severity found in scan results exceeds the max allowed
 /// severity from the rule.
 ///
@@ -399,12 +413,12 @@ impl PromotionRuleService {
         // this artifact's format) and a `completed` scan both pass through to
         // the count-based check -- they must NOT be treated as unscanned.
         //
-        // A completed scan that could not grade an operating-system package
-        // records no findings, so the counts would pass it: its state is read
-        // first, and `os_release_unknown` is a violation whatever the counts say.
+        // A completed scan that could not grade the whole artifact may record
+        // no findings, so the counts would pass it: its state is read first,
+        // and is a violation whatever the counts say (`cve_rule_reads_counts`).
         if let Some(ref max_severity) = rule.max_cve_severity {
             let state = self.get_scan_state(artifact_id).await?;
-            if matches!(state, ScanState::Inconclusive | ScanState::ArchiveUnread) {
+            if !cve_rule_reads_counts(state) {
                 violations.extend(check_scan_state_for_cve_rule(state));
             } else if let Some(scan) = self
                 .get_latest_scan(artifact_id, rule.target_repo_id, promoter_may_acknowledge)
@@ -599,7 +613,7 @@ impl PromotionRuleService {
 
     /// Fetch all `scan_results` rows for an artifact and classify the overall
     /// scan state. Thin DB wrapper around the pure
-    /// [`classify_scan_state`](crate::services::scan_state::classify_scan_state),
+    /// [`classify_gated_scan_state`](crate::services::scan_state::classify_gated_scan_state),
     /// shared with `PromotionPolicyService` so both promotion paths agree on
     /// what counts as "unscanned".
     async fn get_scan_state(&self, artifact_id: Uuid) -> Result<ScanState> {
@@ -913,6 +927,23 @@ mod tests {
                 state.is_unscanned(),
                 "block decision diverged from is_unscanned for {state:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_a_state_decided_without_counts_is_a_violation() {
+        for state in [ScanState::Inconclusive, ScanState::ArchiveUnread] {
+            assert!(!cve_rule_reads_counts(state), "{state:?}");
+            assert!(check_scan_state_for_cve_rule(state).is_some(), "{state:?}");
+        }
+        for state in [
+            ScanState::Completed,
+            ScanState::InProgress,
+            ScanState::Failed,
+            ScanState::NeverScanned,
+            ScanState::NotApplicable,
+        ] {
+            assert!(cve_rule_reads_counts(state), "{state:?}");
         }
     }
 

@@ -275,6 +275,139 @@ MUTANTS = [
         "block_unscanned_fires_exactly_on_unscanned",
     ),
     (
+        # GHSA-x3mh-8r9w-7f29: the refused operating-system package is not looked at.
+        "gated-ignores-inconclusive",
+        "scan.rs",
+        "    if latest_completed_per_scan_type\n"
+        "        .iter()\n"
+        "        .any(|r| r.is_inconclusive())\n"
+        "    {\n"
+        "        return ScanState::Inconclusive;\n"
+        "    }\n",
+        "",
+        "a_refused_scan_is_never_vetted",
+    ),
+    (
+        # GHSA-66xj-rrf9-ww99: the refused archive is not looked at.
+        "gated-ignores-unread-archive",
+        "scan.rs",
+        "    if latest_completed_per_scan_type\n"
+        "        .iter()\n"
+        "        .any(|r| r.is_refused_archive_unread())\n"
+        "    {\n"
+        "        return ScanState::ArchiveUnread;\n"
+        "    }\n",
+        "",
+        "block_unscanned_passes_only_vetted_artifacts",
+    ),
+    (
+        # One scanner that graded the package hides the one that could not.
+        "inconclusive-needs-every-scanner",
+        "scan.rs",
+        ".any(|r| r.is_inconclusive())",
+        ".all(|r| r.is_inconclusive())",
+        "a_refused_scan_is_never_vetted",
+    ),
+    (
+        # One scanner that read the archive hides the one that could not.
+        "unread-archive-needs-every-scanner",
+        "scan.rs",
+        ".any(|r| r.is_refused_archive_unread())",
+        ".all(|r| r.is_refused_archive_unread())",
+        "a_refused_scan_is_never_vetted",
+    ),
+    (
+        # Each refusal is reported as the other.
+        "gated-refusals-swapped",
+        "scan.rs",
+        "    if latest_completed_per_scan_type\n"
+        "        .iter()\n"
+        "        .any(|r| r.is_inconclusive())\n"
+        "    {\n"
+        "        return ScanState::Inconclusive;\n"
+        "    }\n"
+        "    if latest_completed_per_scan_type\n"
+        "        .iter()\n"
+        "        .any(|r| r.is_refused_archive_unread())\n"
+        "    {\n"
+        "        return ScanState::ArchiveUnread;\n"
+        "    }\n",
+        "    if latest_completed_per_scan_type\n"
+        "        .iter()\n"
+        "        .any(|r| r.is_inconclusive())\n"
+        "    {\n"
+        "        return ScanState::ArchiveUnread;\n"
+        "    }\n"
+        "    if latest_completed_per_scan_type\n"
+        "        .iter()\n"
+        "        .any(|r| r.is_refused_archive_unread())\n"
+        "    {\n"
+        "        return ScanState::Inconclusive;\n"
+        "    }\n",
+        "gated_classification_follows_its_table",
+    ),
+    (
+        # A package that disagrees with the repository's release is not refused.
+        "os-release-disagreement-not-refused",
+        "scan.rs",
+        "            CompletenessReason::OsReleaseUnknown | CompletenessReason::OsReleaseDisagrees => true,\n"
+        "            CompletenessReason::OsPackageInGeneric\n",
+        "            CompletenessReason::OsReleaseUnknown => true,\n"
+        "            CompletenessReason::OsReleaseDisagrees\n"
+        "            | CompletenessReason::OsPackageInGeneric\n",
+        "a_refused_scan_is_never_vetted",
+    ),
+    (
+        # The rows the upgrade migration marks are refused.
+        "not-regraded-package-refused",
+        "scan.rs",
+        "            CompletenessReason::OsReleaseUnknown | CompletenessReason::OsReleaseDisagrees => true,\n"
+        "            CompletenessReason::OsPackageInGeneric\n"
+        "            | CompletenessReason::OsPackageNotRegraded\n",
+        "            CompletenessReason::OsReleaseUnknown\n"
+        "            | CompletenessReason::OsReleaseDisagrees\n"
+        "            | CompletenessReason::OsPackageNotRegraded => true,\n"
+        "            CompletenessReason::OsPackageInGeneric\n",
+        "without_a_refusal_the_gated_state_is_the_plain_one",
+    ),
+    (
+        # A generic repository's unread archive is refused.
+        "generic-unread-archive-refused",
+        "scan.rs",
+        "            CompletenessReason::ArchiveUnread => true,\n"
+        "            CompletenessReason::OsReleaseUnknown\n"
+        "            | CompletenessReason::OsReleaseDisagrees\n"
+        "            | CompletenessReason::OsPackageInGeneric\n"
+        "            | CompletenessReason::OsPackageNotRegraded\n"
+        "            | CompletenessReason::ArchiveUnreadInGeneric\n",
+        "            CompletenessReason::ArchiveUnread | CompletenessReason::ArchiveUnreadInGeneric => true,\n"
+        "            CompletenessReason::OsReleaseUnknown\n"
+        "            | CompletenessReason::OsReleaseDisagrees\n"
+        "            | CompletenessReason::OsPackageInGeneric\n"
+        "            | CompletenessReason::OsPackageNotRegraded\n",
+        "without_a_refusal_the_gated_state_is_the_plain_one",
+    ),
+    (
+        # A row that did not complete is read for its reason.
+        "unfinished-row-reason-read",
+        "scan.rs",
+        "            | ScanRowStatus::Unknown => CompletenessReason::Other,\n",
+        "            | ScanRowStatus::Unknown => self.completeness,\n",
+        "gated_classification_follows_its_table",
+    ),
+    (
+        # A package ungraded in a generic repository keeps its security score.
+        "generic-package-counts-as-graded",
+        "scan.rs",
+        "            | CompletenessReason::OsPackageInGeneric\n"
+        "            | CompletenessReason::OsPackageNotRegraded => true,\n"
+        "            CompletenessReason::ArchiveUnread\n",
+        "            | CompletenessReason::OsPackageNotRegraded => true,\n"
+        "            CompletenessReason::OsPackageInGeneric\n"
+        "            | CompletenessReason::ArchiveUnread\n",
+        "left_ungraded_is_exact",
+    ),
+    (
         # The gate fires with the policy switched off.
         "block-unscanned-ignores-the-policy",
         "scan.rs",

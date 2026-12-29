@@ -55,7 +55,7 @@ Status as of 2026-12-09. Each phase is one branch, stacked on the one before.
 
 ### K1: the rest of the scan, quarantine and age-gate core (branch `kani/scan-gates`; #6830, #6863)
 - [x] `status_after_scan`, composed with `download_decision`: findings never download
-- [x] `classify_scan_state`, `any_scanner_failed` over a typed scan-row status, bounded at four rows
+- [x] `classify_scan_state`, `classify_gated_scan_state`, `any_scanner_failed` over a typed scan-row status, bounded at four rows
 - [x] `block_unscanned_violated`, `block_uncataloged_violated`, `ScanState::is_unscanned`, `post_scan_gates`, the CVE rule's scan-state check
 - [x] `decide_age_gate_check` over a typed review status
 - [x] `AgeGatePolicy::is_relaxed_by`, `require_may_relax_review`
