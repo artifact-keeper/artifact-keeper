@@ -99,6 +99,7 @@ async fn restore_keeps_a_child_token_stored_before_its_parent() {
                     &content,
                     true,
                     &IdentityRemap::default(),
+                    &mut HeldBack::new(false),
                 )
                 .await;
                 if outcome.is_ok() {
@@ -112,6 +113,7 @@ async fn restore_keeps_a_child_token_stored_before_its_parent() {
                     &content,
                     false,
                     &IdentityRemap::default(),
+                    &mut HeldBack::new(false),
                 )
                 .await
             };

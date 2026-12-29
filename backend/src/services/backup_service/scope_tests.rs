@@ -194,6 +194,7 @@ async fn a_repository_scoped_backup_archives_only_its_repositories_and_their_dow
                 target_repository_id: None,
                 allow_unverified_archive: false,
                 actor: None,
+                rebind_identities_by_name: false,
             },
         )
         .await
@@ -428,6 +429,7 @@ async fn a_scoped_backup_drops_a_curation_reference_to_an_out_of_scope_repositor
                 target_repository_id: None,
                 allow_unverified_archive: false,
                 actor: None,
+                rebind_identities_by_name: false,
             },
         )
         .await
