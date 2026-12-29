@@ -14,11 +14,15 @@
 //! HTTP/2 preface. A connection that sends nothing (or only part of the
 //! preface) is therefore given the same deadline here before hyper sees it.
 //!
-//! Every connection closed by either deadline while a request head was
-//! outstanding increments `ak_http_header_read_timeouts_total`. hyper also
-//! uses the header-read timer to close idle keep-alive connections; those are
-//! normal and are not counted. `ak_http_connections_open` is the number of
-//! accepted connections whose task has not finished (#4676).
+//! HTTP/1 header reads and idle keep-alive connections have separate limits
+//! (#7509): `header_read_timeout` runs from the first byte of a request head
+//! and `keep_alive_timeout` bounds how long an idle connection waits for the
+//! next request. [`RequestHeadTracker`] enforces both; hyper's timer gets the
+//! sum of the two only as an outer backstop. Every connection closed by a
+//! header deadline increments `ak_http_header_read_timeouts_total`. Idle
+//! keep-alive closes are normal and are not counted.
+//! `ak_http_connections_open` is the number of accepted connections whose task
+//! has not finished (#4676).
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -295,11 +299,14 @@ pub fn read_somaxconn() -> Option<u32> {
 /// the requests still in flight (#7510).
 ///
 /// `header_read_timeout` bounds how long an HTTP/1 client may take to send a
-/// complete request head; `None` disables it (the `axum::serve` behaviour).
+/// complete request head from its first byte; `keep_alive_timeout` bounds how
+/// long an idle HTTP/1 keep-alive connection waits for the next request.
+/// `None` disables either (the `axum::serve` behaviour).
 pub async fn serve<M, S, F>(
     listener: TcpListener,
     mut make_service: M,
     header_read_timeout: Option<Duration>,
+    keep_alive_timeout: Option<Duration>,
     shutdown: F,
 ) -> io::Result<()>
 where
@@ -346,7 +353,14 @@ where
         let open = crate::services::metrics_service::OpenConnectionGuard::open();
         tokio::spawn(async move {
             let _open = open;
-            serve_connection(stream, tower_service, header_read_timeout, signal_tx).await;
+            serve_connection(
+                stream,
+                tower_service,
+                header_read_timeout,
+                keep_alive_timeout,
+                signal_tx,
+            )
+            .await;
             tracing::trace!("connection {remote_addr} closed");
             drop(close_rx);
         });
@@ -362,6 +376,7 @@ async fn serve_connection<S>(
     stream: TcpStream,
     service: S,
     header_read_timeout: Option<Duration>,
+    keep_alive_timeout: Option<Duration>,
     signal_tx: Arc<watch::Sender<()>>,
 ) where
     S: Service<hyper::Request<Incoming>, Response = Response, Error = Infallible>
@@ -370,7 +385,13 @@ async fn serve_connection<S>(
         + 'static,
     S::Future: Send + 'static,
 {
-    if let Some(timeout) = header_read_timeout {
+    // Protocol detection needs a deadline too when the header timeout is off
+    // but keep-alive is on, or an HTTP/2 preface would be mistaken for an
+    // HTTP/1 head.
+    let protocol_timeout = header_read_timeout
+        .map(|timeout| (timeout, true))
+        .or_else(|| keep_alive_timeout.map(|timeout| (timeout, false)));
+    let is_http2 = if let Some((timeout, counts_as_header_timeout)) = protocol_timeout {
         let protocol_bytes = tokio::time::timeout(timeout, await_protocol_bytes(&stream));
         let protocol_bytes = tokio::select! {
             biased;
@@ -379,33 +400,51 @@ async fn serve_connection<S>(
             _ = signal_tx.closed() => return,
         };
         match protocol_bytes {
-            Ok(Ok(())) => {}
+            Ok(Ok(is_http2)) => is_http2,
             Ok(Err(_)) => return,
             Err(_) => {
-                record_header_read_timeout();
+                if counts_as_header_timeout {
+                    record_header_read_timeout();
+                }
                 return;
             }
         }
-    }
+    } else {
+        false
+    };
 
     let head_pending = Arc::new(AtomicBool::new(false));
     let conn_io = Arc::new(ConnIo::default());
-    let io = TokioIo::new(StopTracker {
-        inner: RequestHeadTracker {
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let io = TokioIo::new(RequestHeadTracker {
+        inner: StopTracker {
             inner: stream,
-            head_pending: Arc::clone(&head_pending),
+            conn_io: Arc::clone(&conn_io),
+            sniff: [0; 4],
+            sniffed: 0,
         },
-        conn_io: Arc::clone(&conn_io),
-        sniff: [0; 4],
-        sniffed: 0,
+        head_pending: Arc::clone(&head_pending),
+        in_flight: Arc::clone(&in_flight),
+        http1: !is_http2,
+        header_read_timeout,
+        keep_alive_timeout,
+        phase: Phase::WaitingHead,
+        head_scan: HeadScan::default(),
+        deadline: None,
+        closed: false,
     });
 
+    // The tracker enforces both deadlines; hyper's single timer is only an
+    // outer backstop for bytes already buffered inside hyper (a pipelined
+    // partial head). When either limit is disabled, do not let it fire.
+    let hyper_backstop = header_read_timeout
+        .zip(keep_alive_timeout)
+        .map(|(header, keep_alive)| header + keep_alive);
     let mut builder = Builder::new(TokioExecutor::new());
     builder
         .http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(header_read_timeout);
-    let in_flight = Arc::new(AtomicUsize::new(0));
+        .header_read_timeout(hyper_backstop);
     let service = CountInFlight {
         inner: TowerToHyperService::new(service),
         in_flight: Arc::clone(&in_flight),
@@ -470,14 +509,21 @@ async fn serve_connection<S>(
 
 /// Wait until the client has sent enough for the auto builder to choose a
 /// protocol: one byte that rules out the HTTP/2 preface, or the whole
-/// preface. Peeks, so hyper still reads every byte. An EOF returns `Ok` and
-/// hyper sees the close.
-async fn await_protocol_bytes(stream: &TcpStream) -> io::Result<()> {
+/// preface. Returns whether the bytes are the HTTP/2 preface. Peeks, so hyper
+/// still reads every byte. An EOF returns `Ok(false)` and hyper sees the
+/// close.
+async fn await_protocol_bytes(stream: &TcpStream) -> io::Result<bool> {
     let mut buf = [0u8; H2_PREFACE.len()];
     loop {
         let n = stream.peek(&mut buf).await?;
-        if n == 0 || n == H2_PREFACE.len() || !H2_PREFACE.starts_with(&buf[..n]) {
-            return Ok(());
+        if n == 0 {
+            return Ok(false);
+        }
+        if n == H2_PREFACE.len() {
+            return Ok(&buf[..n] == H2_PREFACE);
+        }
+        if !H2_PREFACE.starts_with(&buf[..n]) {
+            return Ok(false);
         }
         tokio::time::sleep(PREFACE_PEEK_INTERVAL).await;
     }
@@ -524,13 +570,151 @@ async fn accept(listener: &TcpListener) -> Option<(TcpStream, SocketAddr)> {
     }
 }
 
-/// A `TcpStream` that records whether the client has sent bytes since the
-/// server last wrote a response. When the header-read timeout fires with that
-/// flag set, a request head was in flight (a slow or stalled client); when it
-/// is clear, the connection was an idle keep-alive one.
+/// Where an HTTP/1 connection is in the request/response cycle.
+#[derive(Clone, Copy)]
+enum Phase {
+    /// Before the first byte of the first request head.
+    WaitingHead,
+    /// Reading a request head; the header deadline is armed from its first
+    /// byte.
+    ReadingHead,
+    /// Request head complete: request body is read and the response is
+    /// written; incoming bytes are body bytes, not a new head, and the idle
+    /// deadline does not run until the response is flushed.
+    InRequest,
+    /// No request in flight and the last response flushed: waiting for the
+    /// next request head under the idle keep-alive deadline.
+    Idle,
+}
+
+#[derive(Clone, Copy)]
+enum DeadlineKind {
+    Header,
+    KeepAlive,
+}
+
+struct Deadline {
+    sleep: Pin<Box<tokio::time::Sleep>>,
+    kind: DeadlineKind,
+}
+
+/// A `TcpStream` that enforces the HTTP/1 header-read and idle keep-alive
+/// deadlines and records whether a request head is in flight since the server
+/// last wrote a response. When hyper's backstop timer fires with
+/// `head_pending` set, a request head was in flight (a slow or stalled
+/// client); when it is clear, the connection was an idle keep-alive one.
 struct RequestHeadTracker {
-    inner: TcpStream,
+    inner: StopTracker<TcpStream>,
     head_pending: Arc<AtomicBool>,
+    /// Requests hyper has dispatched and not finished ([`CountInFlight`]).
+    in_flight: Arc<AtomicUsize>,
+    /// HTTP/2 has no HTTP/1 request head and is left to hyper's HTTP/2 stack.
+    http1: bool,
+    header_read_timeout: Option<Duration>,
+    keep_alive_timeout: Option<Duration>,
+    phase: Phase,
+    head_scan: HeadScan,
+    deadline: Option<Deadline>,
+    closed: bool,
+}
+
+impl RequestHeadTracker {
+    fn arm_deadline(&mut self, timeout: Option<Duration>, kind: DeadlineKind) {
+        self.deadline = timeout.map(|timeout| Deadline {
+            sleep: Box::pin(tokio::time::sleep(timeout)),
+            kind,
+        });
+    }
+
+    fn start_head(&mut self) {
+        self.phase = Phase::ReadingHead;
+        self.head_pending.store(true, Ordering::Relaxed);
+        self.head_scan.reset();
+        self.arm_deadline(self.header_read_timeout, DeadlineKind::Header);
+    }
+
+    fn finish_head(&mut self) {
+        self.phase = Phase::InRequest;
+        self.head_pending.store(false, Ordering::Relaxed);
+        self.deadline = None;
+        // shortcut: a partial pipelined next request already buffered with
+        // this head is not scanned again; it is bounded by the keep-alive
+        // deadline. Upgrade if HTTP/1 pipelining needs the 10 s head deadline.
+    }
+
+    /// Follow what hyper did since the last call. A dispatched request, also
+    /// a pipelined one hyper took from its own buffer, ends the wait for a
+    /// head. The connection is idle only once no request is in flight and the
+    /// last response has left hyper's write buffer, so a client that reads
+    /// slowly does not lose the end of it.
+    fn sync_phase(&mut self) {
+        let busy = self.in_flight.load(Ordering::Acquire) > 0;
+        match self.phase {
+            Phase::InRequest if !busy && !self.inner.conn_io.unflushed.load(Ordering::Acquire) => {
+                self.phase = Phase::Idle;
+                self.arm_deadline(self.keep_alive_timeout, DeadlineKind::KeepAlive);
+            }
+            Phase::ReadingHead | Phase::Idle if busy => self.finish_head(),
+            _ => {}
+        }
+    }
+
+    fn on_bytes_read(&mut self, bytes: &[u8]) {
+        match self.phase {
+            Phase::WaitingHead | Phase::Idle => {
+                self.start_head();
+                if self.head_scan.feed(bytes) {
+                    self.finish_head();
+                }
+            }
+            Phase::ReadingHead => {
+                if self.head_scan.feed(bytes) {
+                    self.finish_head();
+                }
+            }
+            Phase::InRequest => {}
+        }
+    }
+
+    fn poll_deadline(&mut self, cx: &mut Context<'_>) -> Option<DeadlineKind> {
+        let deadline = self.deadline.as_mut()?;
+        if deadline.sleep.as_mut().poll(cx).is_ready() {
+            let kind = deadline.kind;
+            self.deadline = None;
+            Some(kind)
+        } else {
+            None
+        }
+    }
+}
+
+/// Finds the blank line that ends an HTTP/1 request head, accepting CRLF and
+/// bare LF line endings as hyper's parser does.
+///
+/// States: 0 = normal, 1 = after `\r`, 2 = after one line ending,
+/// 3 = after one line ending and `\r`.
+#[derive(Default)]
+struct HeadScan {
+    state: u8,
+}
+
+impl HeadScan {
+    fn reset(&mut self) {
+        self.state = 0;
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        for &b in bytes {
+            self.state = match (self.state, b) {
+                (0 | 1, b'\n') => 2,
+                (2 | 3, b'\n') => return true,
+                (2, b'\r') => 3,
+                (_, b'\r') => 1,
+                _ => 0,
+            };
+        }
+        false
+    }
 }
 
 impl AsyncRead for RequestHeadTracker {
@@ -539,10 +723,41 @@ impl AsyncRead for RequestHeadTracker {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.closed {
+            return Poll::Ready(Ok(()));
+        }
+        if !self.http1 {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
+        self.sync_phase();
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            self.head_pending.store(true, Ordering::Relaxed);
+        match &poll {
+            Poll::Ready(Ok(())) => {
+                if buf.filled().len() == before {
+                    return poll;
+                }
+                self.on_bytes_read(&buf.filled()[before..]);
+            }
+            Poll::Ready(Err(_)) => return poll,
+            Poll::Pending => {}
+        }
+        if let Some(kind) = self.poll_deadline(cx) {
+            match kind {
+                DeadlineKind::Header => {
+                    self.head_pending.store(false, Ordering::Relaxed);
+                    self.closed = true;
+                    record_header_read_timeout();
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP/1 request head read timed out",
+                    )));
+                }
+                DeadlineKind::KeepAlive => {
+                    self.closed = true;
+                    return Poll::Ready(Ok(()));
+                }
+            }
         }
         poll
     }
@@ -554,7 +769,6 @@ impl AsyncWrite for RequestHeadTracker {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.head_pending.store(false, Ordering::Relaxed);
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
@@ -563,7 +777,6 @@ impl AsyncWrite for RequestHeadTracker {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.head_pending.store(false, Ordering::Relaxed);
         Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
 
@@ -572,7 +785,18 @@ impl AsyncWrite for RequestHeadTracker {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        if self.http1 && matches!(poll, Poll::Ready(Ok(()))) {
+            self.sync_phase();
+            // hyper may not read again before the deadline, so it has to be
+            // polled here to wake the connection.
+            if let Some(deadline) = self.deadline.as_mut() {
+                if deadline.sleep.as_mut().poll(cx).is_ready() {
+                    cx.waker().wake_by_ref();
+                }
+            }
+        }
+        poll
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -745,7 +969,7 @@ impl http_body::Body for InFlightBody {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use axum::Router;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
     use std::time::Instant;
@@ -759,27 +983,81 @@ mod tests {
     const CLOSE_BOUND: Duration = Duration::from_secs(5);
 
     async fn start(timeout: Option<Duration>) -> (SocketAddr, CancellationToken) {
+        start_with(timeout, timeout).await
+    }
+
+    async fn start_with(
+        header_read_timeout: Option<Duration>,
+        keep_alive_timeout: Option<Duration>,
+    ) -> (SocketAddr, CancellationToken) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let app = Router::new()
-            .route("/", get(|| async { "ok" }))
-            .route(
-                "/peer",
-                get(
-                    |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>| async move {
-                        peer.ip().to_string()
-                    },
-                ),
-            );
+        let app =
+            Router::new()
+                .route("/", get(|| async { "ok" }))
+                .route(
+                    "/upload",
+                    post(|body: axum::body::Bytes| async move { body.len().to_string() }),
+                )
+                .route(
+                    "/stream",
+                    get(|| async {
+                        let stream = futures::stream::unfold(0u8, |step| async move {
+                            match step {
+                                0 => Some((Ok::<_, std::convert::Infallible>("first"), 1)),
+                                1 => {
+                                    tokio::time::sleep(TIMEOUT * 2).await;
+                                    Some((Ok("second"), 2))
+                                }
+                                _ => None,
+                            }
+                        });
+                        axum::body::Body::from_stream(stream)
+                    }),
+                )
+                .route(
+                    "/peer",
+                    get(
+                        |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<
+                            SocketAddr,
+                        >| async move { peer.ip().to_string() },
+                    ),
+                );
         let token = CancellationToken::new();
         let shutdown = token.clone();
         tokio::spawn(serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
-            timeout,
+            header_read_timeout,
+            keep_alive_timeout,
             async move { shutdown.cancelled().await },
         ));
         (addr, token)
+    }
+
+    /// Read one complete HTTP/1 response (headers plus `Content-Length` body).
+    async fn read_response(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(CLOSE_BOUND, stream.read(&mut chunk))
+                .await
+                .expect("response timed out")
+                .expect("response read failed");
+            assert!(n > 0, "connection closed before a response arrived");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..head_end + 4]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: "))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= head_end + 4 + length {
+                    return String::from_utf8_lossy(&buf).into_owned();
+                }
+            }
+        }
     }
 
     /// Read until EOF and report how long it took, or `None` if the server
@@ -814,7 +1092,7 @@ mod tests {
         // thread and see the local recorder.
         let _guard = metrics::set_default_local_recorder(&recorder);
 
-        let (addr, token) = start(Some(TIMEOUT)).await;
+        let (addr, token) = start_with(Some(TIMEOUT), Some(Duration::from_secs(30))).await;
         let mut stream = TcpStream::connect(addr).await.unwrap();
         stream
             .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ")
@@ -846,6 +1124,83 @@ mod tests {
         assert!(time_until_closed(&mut silent).await.is_some());
         assert!(time_until_closed(&mut partial_preface).await.is_some());
         assert_eq!(header_timeouts(&snapshotter), 2);
+        token.cancel();
+    }
+
+    /// #7509: an idle keep-alive connection must outlast the header-read
+    /// timeout so a reverse proxy can reuse it.
+    #[tokio::test]
+    async fn an_idle_keep_alive_connection_outlasts_the_header_timeout() {
+        let (addr, token) = start_with(Some(TIMEOUT), Some(Duration::from_secs(30))).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let first = read_response(&mut stream).await;
+        assert!(first.starts_with("HTTP/1.1 200"), "got {first}");
+
+        tokio::time::sleep(TIMEOUT * 2).await;
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let second = read_response(&mut stream).await;
+        assert!(second.starts_with("HTTP/1.1 200"), "got {second}");
+        token.cancel();
+    }
+
+    /// #7509: hyper writes `100 Continue` before the request body arrives.
+    /// That write must not start a header deadline on the body.
+    #[tokio::test]
+    async fn a_slow_body_with_expect_continue_outlasts_the_header_timeout() {
+        let (addr, token) = start_with(Some(TIMEOUT), Some(Duration::from_secs(30))).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\
+                  Expect: 100-continue\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let interim = read_response(&mut stream).await;
+        assert!(interim.starts_with("HTTP/1.1 100"), "got {interim}");
+
+        tokio::time::sleep(TIMEOUT * 2).await;
+        stream.write_all(b"hi").await.unwrap();
+        let response = read_response(&mut stream).await;
+        assert!(response.starts_with("HTTP/1.1 200"), "got {response}");
+        assert!(response.ends_with('2'), "got {response}");
+        token.cancel();
+    }
+
+    /// #7509: the idle keep-alive deadline must not run while a response body
+    /// is still streaming.
+    #[tokio::test]
+    async fn a_streaming_response_is_not_cut_by_the_keep_alive_timeout() {
+        let (addr, token) = start_with(Some(TIMEOUT), Some(TIMEOUT)).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(CLOSE_BOUND, stream.read(&mut chunk))
+                .await
+                .expect("stream timed out")
+                .unwrap();
+            assert!(
+                n > 0,
+                "connection closed before the stream finished: {}",
+                String::from_utf8_lossy(&buf)
+            );
+            buf.extend_from_slice(&chunk[..n]);
+            if String::from_utf8_lossy(&buf).contains("second") {
+                break;
+            }
+        }
         token.cancel();
     }
 
@@ -953,22 +1308,26 @@ mod tests {
 
     #[tokio::test]
     async fn http2_prior_knowledge_still_negotiates() {
-        let (addr, token) = start(Some(TIMEOUT)).await;
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        // Preface plus an empty SETTINGS frame; the server must answer with
-        // its own SETTINGS frame (type 0x4) rather than an HTTP/1 400.
-        stream.write_all(H2_PREFACE).await.unwrap();
-        stream
-            .write_all(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0])
-            .await
-            .unwrap();
-        let mut head = [0u8; 9];
-        tokio::time::timeout(CLOSE_BOUND, stream.read_exact(&mut head))
-            .await
-            .expect("server answers the preface")
-            .unwrap();
-        assert_eq!(head[3], 0x4, "expected a SETTINGS frame, got {head:?}");
-        token.cancel();
+        for (header_timeout, keep_alive_timeout) in
+            [(Some(TIMEOUT), Some(TIMEOUT)), (None, Some(TIMEOUT))]
+        {
+            let (addr, token) = start_with(header_timeout, keep_alive_timeout).await;
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            // Preface plus an empty SETTINGS frame; the server must answer
+            // with its own SETTINGS frame (type 0x4) rather than an HTTP/1 400.
+            stream.write_all(H2_PREFACE).await.unwrap();
+            stream
+                .write_all(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut head = [0u8; 9];
+            tokio::time::timeout(CLOSE_BOUND, stream.read_exact(&mut head))
+                .await
+                .expect("server answers the preface")
+                .unwrap();
+            assert_eq!(head[3], 0x4, "expected a SETTINGS frame, got {head:?}");
+            token.cancel();
+        }
     }
 
     #[tokio::test]
@@ -979,6 +1338,7 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             Router::new().into_make_service(),
+            Some(TIMEOUT),
             Some(TIMEOUT),
             async move { shutdown.cancelled().await },
         ));
@@ -1012,6 +1372,18 @@ mod tests {
     fn only_hyper_header_timeouts_are_classified_as_such() {
         let io_err = io::Error::new(io::ErrorKind::TimedOut, "x");
         assert!(!is_header_read_timeout(&io_err));
+    }
+
+    #[test]
+    fn head_scan_finds_the_end_of_a_request_head() {
+        let mut scan = HeadScan::default();
+        assert!(!scan.feed(b"GET / HTTP/1.1\r\nHost: x\r\n\r"));
+        assert!(scan.feed(b"\n"));
+
+        scan.reset();
+        assert!(!scan.feed(b"GET / HTTP/1.1\nHost: x"));
+        assert!(!scan.feed(b"\n"));
+        assert!(scan.feed(b"\n"));
     }
 
     /// #4647: `HTTP_LISTEN_BACKLOG` reaches the kernel. A listener nobody
@@ -1299,6 +1671,7 @@ mod tests {
             listener,
             app.into_make_service(),
             timeout,
+            timeout,
             async move { shutdown.cancelled().await },
         ));
         (addr, token, server)
@@ -1340,6 +1713,52 @@ mod tests {
             buf.extend_from_slice(&chunk[..n]);
         }
         buf
+    }
+
+    /// #7509: a client that stops reading for longer than the keep-alive
+    /// timeout still gets the end of a response that waits in hyper's write
+    /// buffer. The idle deadline starts after it, so the connection is then
+    /// closed (`read_to_end` returns).
+    #[tokio::test]
+    async fn a_slow_reader_gets_the_whole_response_before_the_idle_close_7509() {
+        let (addr, token, _server) = start_stoppable(Some(TIMEOUT)).await;
+        let mut big = TcpStream::connect(addr).await.unwrap();
+        big.write_all(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(TIMEOUT * 4).await;
+
+        let mut response = Vec::new();
+        tokio::time::timeout(CLOSE_BOUND * 4, big.read_to_end(&mut response))
+            .await
+            .expect("the idle connection is closed after the response")
+            .unwrap();
+        let body = response.iter().filter(|&&b| b == b'x').count();
+        assert_eq!(body, BIG_BODY, "the response body was cut");
+        token.cancel();
+    }
+
+    /// #7509: hyper takes a pipelined request from its own buffer, without a
+    /// read. The idle deadline must not run while it is answered.
+    #[tokio::test]
+    async fn a_pipelined_request_is_not_cut_by_the_keep_alive_timeout_7509() {
+        let (addr, token, _server) = start_stoppable(Some(TIMEOUT)).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: x\r\n\r\n\
+                  GET /slow HTTP/1.1\r\nHost: x\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let (_, responses) = time_until_closed(&mut stream)
+            .await
+            .expect("closed once idle");
+        let responses = String::from_utf8_lossy(&responses);
+        assert!(responses.contains("ok"), "got {responses}");
+        assert!(responses.ends_with("slow"), "got {responses}");
+        token.cancel();
     }
 
     /// #7510: a connection that has sent nothing, or only part of the HTTP/2

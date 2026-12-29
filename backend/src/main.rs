@@ -1743,6 +1743,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         );
         let metrics_shutdown = shutdown_token.clone();
         let header_read_timeout = config.http_header_read_timeout();
+        let keep_alive_timeout = config.http_keep_alive_timeout();
         tokio::spawn(async move {
             let metrics_app = Router::new()
                 .route(
@@ -1755,6 +1756,7 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                 metrics_listener,
                 metrics_app.into_make_service(),
                 header_read_timeout,
+                keep_alive_timeout,
                 async move { metrics_shutdown.cancelled().await },
             )
             .await
@@ -1810,13 +1812,15 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     assert_connect_info_wired(app.clone()).await;
     //
     // Served through `api::serve` rather than `axum::serve` so slow clients
-    // are bounded by HTTP_HEADER_READ_TIMEOUT_SECS (#4665): axum 0.7 sets no
+    // are bounded by HTTP_HEADER_READ_TIMEOUT_SECS (#4665) and idle keep-alive
+    // connections by HTTP_KEEP_ALIVE_TIMEOUT_SECS (#7509): axum 0.7 sets no
     // hyper timer, so a client trickling its request head held the socket
     // indefinitely.
     artifact_keeper_backend::api::serve::serve(
         listener,
         connect_info_make_service(app),
         config.http_header_read_timeout(),
+        config.http_keep_alive_timeout(),
         async move { http_shutdown_token.cancelled().await },
     )
     .await?;

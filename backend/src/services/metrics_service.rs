@@ -137,7 +137,7 @@ pub fn install_otel_recorder(otel: impl metrics::Recorder + Send + Sync + 'stati
 /// Count one HTTP connection closed because the client did not deliver a
 /// complete request head within `HTTP_HEADER_READ_TIMEOUT_SECS` (#4665): a
 /// slow or stalled client, the slow-loris shape. Idle keep-alive connections
-/// closed by the same timer are not counted.
+/// closed by `HTTP_KEEP_ALIVE_TIMEOUT_SECS` are not counted.
 pub fn record_http_header_read_timeout() {
     counter!("ak_http_header_read_timeouts_total").increment(1);
 }
