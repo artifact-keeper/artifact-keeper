@@ -5185,18 +5185,9 @@ fn unpack_tar_coded<R: std::io::Read>(
             cancel,
         ),
         TarCoding::Xz => {
-            // The stream declares how much memory its dictionary needs. The
-            // highest preset (`xz -9`) needs 65 MiB.
-            const MEMORY_LIMIT: u64 = 128 * 1024 * 1024;
-            let stream =
-                xz2::stream::Stream::new_stream_decoder(MEMORY_LIMIT, xz2::stream::CONCATENATED)
-                    .map_err(|e| AppError::Internal(format!("Failed to open xz stream: {}", e)))?;
-            unpack_tar_budgeted(
-                xz2::read::XzDecoder::new_stream(reader, stream),
-                dst,
-                budget,
-                cancel,
-            )
+            let decoder = xz_reader(reader)
+                .map_err(|e| AppError::Internal(format!("Failed to open xz stream: {}", e)))?;
+            unpack_tar_budgeted(decoder, dst, budget, cancel)
         }
         TarCoding::Zstd => {
             let decoder = zstd::Decoder::new(reader)
@@ -5204,6 +5195,17 @@ fn unpack_tar_coded<R: std::io::Read>(
             unpack_tar_budgeted(decoder, dst, budget, cancel)
         }
     }
+}
+
+/// Decode every stream of an xz file under a memory limit.
+pub(crate) fn xz_reader<R: std::io::Read>(
+    reader: R,
+) -> std::result::Result<xz2::read::XzDecoder<R>, xz2::stream::Error> {
+    // The stream declares how much memory its dictionary needs. The
+    // highest preset (`xz -9`) needs 65 MiB.
+    const MEMORY_LIMIT: u64 = 128 * 1024 * 1024;
+    let stream = xz2::stream::Stream::new_stream_decoder(MEMORY_LIMIT, xz2::stream::CONCATENATED)?;
+    Ok(xz2::read::XzDecoder::new_stream(reader, stream))
 }
 
 /// Unpack a conda v2 `.conda` container into `dst` (#4035).
@@ -5336,7 +5338,7 @@ fn hides_npm_shrinkwrap(path: &Path) -> bool {
 }
 
 /// The kind of file the scanners recognise by this name alone.
-fn kind_read_by_name(path: &Path) -> Option<&'static str> {
+pub(crate) fn kind_read_by_name(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
     let within = |suffix: &str| {
         path.parent()
