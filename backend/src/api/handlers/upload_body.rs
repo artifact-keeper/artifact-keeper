@@ -438,6 +438,11 @@ pub fn classify_body_error(
         {
             return UploadBodyError::Stalled;
         }
+        if let Some(m) = e.downcast_ref::<super::transfer_encoding::InvalidBase64Part>() {
+            return UploadBodyError::Malformed(format!(
+                "Malformed multipart/form-data request: {m}"
+            ));
+        }
         if let Some(m) = e.downcast_ref::<multer::Error>() {
             match m {
                 multer::Error::StreamSizeExceeded { limit }

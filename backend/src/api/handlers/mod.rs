@@ -1179,6 +1179,7 @@ pub mod telemetry;
 pub mod terraform;
 pub mod totp;
 pub mod transfer;
+mod transfer_encoding;
 pub mod trash;
 pub mod tree;
 pub mod upload;
