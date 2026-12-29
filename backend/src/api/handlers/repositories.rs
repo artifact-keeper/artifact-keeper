@@ -11962,6 +11962,7 @@ fn is_docker_index_content_type(content_type: &str) -> bool {
     ),
     responses(
         (status = 200, description = "Artifact metadata. `metadata` is null while the artifact's download is refused (quarantine, rejection or scan policy)", body = ArtifactResponse),
+        (status = 401, description = "Anonymous caller on a virtual repository none of whose members it may read"),
         (status = 404, description = "Artifact not found"),
     )
 )]
@@ -11972,6 +11973,7 @@ pub async fn get_artifact_metadata(
     Query(version_query): Query<ArtifactVersionQuery>,
     dl_ctx: crate::api::middleware::download_telemetry::DownloadContext,
     base: crate::api::extractors::RequestBaseUrl,
+    request_headers: HeaderMap,
 ) -> Result<Response> {
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(&key).await?;
@@ -12197,9 +12199,23 @@ pub async fn get_artifact_metadata(
         // of them scans on proxy.
         let not_found =
             || AppError::NotFound("Artifact not found in any member repository".to_string());
-        let members = proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id)
-            .await
-            .map_err(|_| not_found())?;
+        let members = match proxy_helpers::authorized_virtual_members(
+            &state.db,
+            auth.as_ref(),
+            repo.id,
+        )
+        .await
+        {
+            Ok(members) => members,
+            // #6494: an anonymous caller who may read no member is challenged
+            Err(challenge) if challenge.status() == StatusCode::UNAUTHORIZED => {
+                return Ok(crate::api::middleware::auth::negotiate_challenge_for(
+                    &request_headers,
+                    challenge,
+                ));
+            }
+            Err(_) => return Err(not_found()),
+        };
         let members = match super::generic_route_gate::virtual_walk_members(
             &state,
             &repo,
@@ -15030,6 +15046,7 @@ pub(crate) async fn generic_route_virtual_refusal(
         (status = 200, description = "Artifact binary content. A hosted artifact carries `ETag: \"<sha256>\"` (its recorded SHA-256, the value `If-Match` on the generic PUT compares against) and `X-Checksum-Sha256`.", content_type = "application/octet-stream",
             headers(("ETag" = String, description = "Strong entity tag: the quoted SHA-256 of the artifact"))),
         (status = 302, description = "Redirect to S3 presigned URL"),
+        (status = 401, description = "Anonymous caller on a virtual repository none of whose members it may read"),
         (status = 403, description = "A proxied file of a scan-on-proxy enforced format, in a Remote or Virtual repository that scans on proxy, or an `artifacts` row such a Remote holds (#5076): download it through the format's own route (`error: scan_on_proxy_route_required`). The same for a path that cannot be matched to one package version on an age-gated Remote, or on a Virtual with such a member the caller may read (`error: age_gate_route_required`), and on a repository with curation, an npm scope policy or an ownership guard active (`error: format_route_required`). A curation block answers `error: curation_blocked`"),
         (status = 451, description = "The version is withheld by the age gate, as on the format's own route (`error: age_gate_blocked`)"),
         (status = 404, description = "Artifact not found"),
@@ -15607,9 +15624,19 @@ pub async fn download_artifact(
             let not_found =
                 || AppError::NotFound("Artifact not found in any member repository".to_string());
             let members =
-                proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id)
+                match proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id)
                     .await
-                    .map_err(|_| not_found())?;
+                {
+                    Ok(members) => members,
+                    // #6494: an anonymous caller who may read no member is challenged
+                    Err(challenge) if challenge.status() == StatusCode::UNAUTHORIZED => {
+                        return Ok(crate::api::middleware::auth::negotiate_challenge_for(
+                            request.headers(),
+                            challenge,
+                        ));
+                    }
+                    Err(_) => return Err(not_found()),
+                };
             // #4442: the walk streams Remote members unscanned. When the
             // shadowing guard left them in play and one of them scans on proxy,
             // refuse instead of serving around the format route's gate.
@@ -44945,6 +44972,7 @@ mod content_encoding_forwarding_tests {
             axum::extract::Query(ArtifactVersionQuery { version: None }),
             Default::default(),
             crate::api::extractors::RequestBaseUrl("http://localhost".into()),
+            HeaderMap::new(),
         )
         .await;
         drop_member(&fx, member_id).await;
@@ -44979,6 +45007,7 @@ mod content_encoding_forwarding_tests {
             axum::extract::Query(ArtifactVersionQuery { version: None }),
             Default::default(),
             crate::api::extractors::RequestBaseUrl("http://localhost".into()),
+            HeaderMap::new(),
         )
         .await;
         drop_member(&fx, member_id).await;
@@ -45038,6 +45067,7 @@ mod content_encoding_forwarding_tests {
             axum::extract::Query(ArtifactVersionQuery { version: None }),
             Default::default(),
             crate::api::extractors::RequestBaseUrl("http://localhost".into()),
+            HeaderMap::new(),
         )
         .await;
         let by_id = crate::api::handlers::artifacts::get_artifact(
@@ -46078,6 +46108,82 @@ mod virtual_member_authz_tests {
                 let _ = std::fs::remove_dir_all(d);
             }
         }
+    }
+
+    /// #6494: both generic byte routes of a public virtual whose members are
+    /// all private challenge an anonymous caller instead of folding the
+    /// challenge into their 404, without Basic for a browser (the web UI reads
+    /// these routes). A signed-in caller without a grant keeps the 404
+    #[tokio::test]
+    async fn generic_routes_challenge_anonymous_when_no_member_is_readable_6494() {
+        let Some(fx) = Fx::setup().await else {
+            return;
+        };
+        sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+            .bind(fx.open_id)
+            .execute(&fx.pool)
+            .await
+            .expect("drop the public member");
+        fx.make_virt_public().await;
+        let mut anon = Vec::new();
+        let mut outsider = Vec::new();
+        let mut browser = Vec::new();
+        for route in ["download", "artifacts"] {
+            let uri = format!("/{}/{route}/{SECRET_PATH}", fx.virt_key);
+            let (status, _, headers) = tdh::send_with_headers(
+                tdh::router_anon(Fx::byte_routes(), fx.state.clone()),
+                tdh::get(uri.clone()),
+            )
+            .await;
+            anon.push((route, status, headers.contains_key("www-authenticate")));
+            let mut browser_req = tdh::get(uri.clone());
+            browser_req.headers_mut().insert(
+                "sec-fetch-mode",
+                axum::http::HeaderValue::from_static("cors"),
+            );
+            let (status, _, headers) = tdh::send_with_headers(
+                tdh::router_anon(Fx::byte_routes(), fx.state.clone()),
+                browser_req,
+            )
+            .await;
+            let challenges: Vec<String> = headers
+                .get_all("www-authenticate")
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_string))
+                .collect();
+            browser.push((
+                route,
+                status,
+                challenges.iter().any(|c| c.starts_with("Basic")),
+            ));
+            outsider.push((
+                route,
+                fx.fetch_as(uri, Some(fx.session(&fx.outsider))).await.0,
+            ));
+        }
+        fx.teardown().await;
+        assert_eq!(
+            anon,
+            [
+                ("download", StatusCode::UNAUTHORIZED, true),
+                ("artifacts", StatusCode::UNAUTHORIZED, true)
+            ]
+        );
+        assert_eq!(
+            browser,
+            [
+                ("download", StatusCode::UNAUTHORIZED, false),
+                ("artifacts", StatusCode::UNAUTHORIZED, false)
+            ],
+            "a browser gets no Basic challenge, so no native login dialog"
+        );
+        assert_eq!(
+            outsider,
+            [
+                ("download", StatusCode::NOT_FOUND),
+                ("artifacts", StatusCode::NOT_FOUND)
+            ]
+        );
     }
 
     /// #3178, `/download/*path`: a caller who can see the virtual PARENT but

@@ -191,7 +191,8 @@ impl From<crate::models::repository::Repository> for TreeRepo {
 
 /// A Virtual's members this caller may read, in priority order, through the
 /// same read gate as a download through the Virtual (#3163, #3325). Nested
-/// Virtuals are flattened, and a failed lookup never widens the set.
+/// Virtuals are flattened, and a failed lookup never widens the set. An
+/// anonymous caller who may read none of them is answered 401 (#6494).
 async fn virtual_members(
     state: &SharedState,
     auth: &Option<AuthExtension>,
@@ -340,6 +341,7 @@ struct FolderEntry {
     responses(
         (status = 200, description = "Virtual folder tree for the repository", body = TreeResponse),
         (status = 400, description = "Validation error (e.g. missing repository_key)", body = crate::api::openapi::ErrorResponse),
+        (status = 401, description = "Anonymous caller on a virtual repository none of whose members it may read", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Repository not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -534,6 +536,7 @@ pub async fn get_tree(
         (status = 403, description = "A path on an age-gated Remote that cannot be matched to one package version, or a file of a Remote that scans on proxy: download it through the format's own route (`error: age_gate_route_required`, `format_route_required` or `scan_on_proxy_route_required`)"),
         (status = 451, description = "The version is withheld by the age gate, as on the format's own route (`error: age_gate_blocked`)"),
         (status = 503, description = "The repository's scan-on-proxy configuration could not be read"),
+        (status = 401, description = "Anonymous caller on a virtual repository none of whose members it may read", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Artifact not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -2244,6 +2247,41 @@ mod virtual_tree_tests_7274 {
         assert_eq!(virt_scoped_tree, vec!["dup.txt", "only2.txt", "secret.txt"]);
         assert_eq!(elsewhere_tree, vec!["dup.txt", "only2.txt"]);
         assert_eq!(elsewhere_secret.0, StatusCode::NOT_FOUND);
+    }
+
+    /// #6494: the tree of a public Virtual whose members are all private asks
+    /// an anonymous caller to sign in, as its downloads do, and does not fail
+    /// with a server error. A signed-in caller without a grant sees nothing
+    #[tokio::test]
+    async fn virtual_tree_over_private_members_asks_anonymous_to_sign_in_6494() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (private, _, private_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (virt, virt_key, virt_dir) = tdh::create_repo(&pool, "virtual", "generic").await;
+        tdh::publish_repo(&pool, virt).await;
+        tdh::link_virtual_member(&pool, virt, private, 0).await;
+        let state = tdh::build_state(pool.clone(), private_dir.to_str().unwrap());
+
+        let tree = format!("/?repository_key={virt_key}");
+        let content = format!("/content?repository_key={virt_key}&path=secret.txt");
+        let mut anonymous = Vec::new();
+        let mut outsider = Vec::new();
+        for uri in [tree, content] {
+            let anon = tdh::router_anon(router(), state.clone());
+            anonymous.push(tdh::send(anon, tdh::get(uri.clone())).await.0);
+            let auth = tdh::make_auth(user_id, &username);
+            let signed_in = tdh::router_with_auth(router(), state.clone(), auth);
+            outsider.push(tdh::send(signed_in, tdh::get(uri)).await.0);
+        }
+
+        tdh::cleanup_member_repo(&pool, private, &private_dir).await;
+        tdh::cleanup(&pool, virt, user_id).await;
+        let _ = std::fs::remove_dir_all(&virt_dir);
+
+        assert_eq!(anonymous, [StatusCode::UNAUTHORIZED; 2]);
+        assert_eq!(outsider, [StatusCode::OK, StatusCode::NOT_FOUND]);
     }
 
     /// A state with a proxy service, so Remote members are in play on a
