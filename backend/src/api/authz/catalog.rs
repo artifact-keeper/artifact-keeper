@@ -4,6 +4,8 @@
 //! which a binding of it can apply. The identifiers are the contract of the
 //! IAM authorization model (#4214); the stable string is what route
 //! declarations carry in `x-required-permission`.
+//! The vocabulary is provisional until shadow evaluation shows where the model
+//! and today's handler checks disagree.
 //! Nothing here evaluates a decision.
 
 use std::fmt;

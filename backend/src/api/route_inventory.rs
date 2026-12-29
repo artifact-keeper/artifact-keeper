@@ -177,7 +177,7 @@ fn parse_path_router(
 /// Every (method, matched path) the given router answers, read from axum's
 /// `Debug` rendering of the built router, and the fallback entries that are
 /// axum's own not-found rather than a handler.
-pub(crate) fn enumerate(router: &axum::Router) -> (BTreeSet<RouteKey>, BTreeSet<RouteKey>) {
+pub(crate) fn enumerate<S>(router: &axum::Router<S>) -> (BTreeSet<RouteKey>, BTreeSet<RouteKey>) {
     let dbg = format!("{router:?}");
     let (main, fallback) = dbg
         .split_once(", fallback_router: PathRouter {")

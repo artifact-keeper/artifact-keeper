@@ -166,6 +166,11 @@ OVERRIDES = {
         "handlers-2",
         "api/handlers/pypi.rs tests import formats::pypi::tests fixtures",
     ),
+    "api/authz/route_inventory.rs": (
+        "router",
+        "the file is only compiled there: it uses api/route_inventory.rs, a "
+        "router-shard module",
+    ),
 }
 
 # The bin targets' sources: main.rs (the `artifact-keeper` binary) and

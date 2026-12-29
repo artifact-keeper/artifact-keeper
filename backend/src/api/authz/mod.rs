@@ -11,7 +11,8 @@ pub mod catalog;
 pub mod declaration;
 pub mod registry;
 
-// Shared test support: used by tests in several shards, so the module itself is
-// not shard-gated (its own tests are).
+// The route guard's comparison with the assembled router. In the router shard,
+// where the router enumeration it builds on (`api::route_inventory`) lives.
+#[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 pub(crate) mod route_inventory;

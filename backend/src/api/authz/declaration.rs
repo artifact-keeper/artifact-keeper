@@ -63,6 +63,12 @@ impl Resolver {
     pub fn lookup(id: &str) -> Option<&'static Resolver> {
         RESOLVERS.iter().find(|r| r.id == id)
     }
+
+    /// The path parameter that identifies the resource, or `None` for a
+    /// resolver that needs none (`instance`).
+    pub fn path_param(&self) -> Option<&'static str> {
+        self.id.split_once(':').map(|(_, param)| param)
+    }
 }
 
 /// What a declared operation requires.
@@ -99,6 +105,11 @@ pub enum DeclarationErrorKind {
         permission: Permission,
         resolver: &'static str,
         resolver_scope: Scope,
+    },
+    /// The route has no path parameter with the name the resolver reads.
+    MissingPathParameter {
+        resolver: &'static str,
+        param: &'static str,
     },
     /// Two operations normalize to the same method and route.
     DuplicateOperation,
@@ -146,6 +157,10 @@ impl fmt::Display for DeclarationError {
             } => write!(
                 f,
                 "permission `{permission}` cannot be evaluated at {resolver_scope:?} scope (resolver `{resolver}`)"
+            ),
+            DeclarationErrorKind::MissingPathParameter { resolver, param } => write!(
+                f,
+                "resolver `{resolver}` reads the path parameter `{param}`, which the route does not have"
             ),
             DeclarationErrorKind::DuplicateOperation => {
                 write!(f, "duplicate method and route in the OpenAPI document")
@@ -366,6 +381,10 @@ mod tests {
             assert!(ids.insert(r.id), "duplicate resolver {}", r.id);
             assert_eq!(Resolver::lookup(r.id), Some(r));
         }
+        let param = |id| Resolver::lookup(id).unwrap().path_param();
+        assert_eq!(param("repo:key"), Some("key"));
+        assert_eq!(param("project:id"), Some("id"));
+        assert_eq!(param("instance"), None);
         assert!(Resolver::lookup("repo:").is_none());
         assert!(Resolver::lookup("").is_none());
     }

@@ -38,7 +38,15 @@ pub fn normalize_template(template: &str) -> String {
         .join("/")
 }
 
-fn is_api_v1(path: &str) -> bool {
+/// Whether a normalized route has the parameter (or wildcard) `name`.
+fn has_param(route: &str, name: &str) -> bool {
+    route
+        .split('/')
+        .any(|seg| seg.strip_prefix([':', '*']) == Some(name))
+}
+
+/// Whether a path belongs to the management API.
+pub fn is_api_v1(path: &str) -> bool {
     path == API_V1_PREFIX
         || path
             .strip_prefix(API_V1_PREFIX)
@@ -56,8 +64,9 @@ impl RouteRegistry {
     /// Build from the serialized merged OpenAPI document.
     ///
     /// Every problem is collected, with its operation, rather than stopping at
-    /// the first: duplicate method/route keys and any partial, conflicting,
-    /// unknown or malformed declaration.
+    /// the first: duplicate method/route keys, a resolver whose path parameter
+    /// the route does not have, and any partial, conflicting, unknown or
+    /// malformed declaration.
     pub fn from_openapi(doc: &Value) -> Result<Self, Vec<DeclarationError>> {
         let paths = doc.get("paths").and_then(Value::as_object);
         let mut operations = Vec::new();
@@ -93,6 +102,21 @@ impl RouteRegistry {
                     continue;
                 }
             };
+            if let Some(RouteRequirement::Permission { resolver, .. }) = parsed {
+                if let Some(param) = resolver.path_param().filter(|p| !has_param(&key.1, p)) {
+                    errors.push(
+                        DeclarationError {
+                            operation: String::new(),
+                            kind: DeclarationErrorKind::MissingPathParameter {
+                                resolver: resolver.id,
+                                param,
+                            },
+                        }
+                        .in_operation(&context),
+                    );
+                    continue;
+                }
+            }
             if registry.operations.insert(key, parsed).is_some() {
                 errors.push(
                     DeclarationError {
@@ -236,6 +260,38 @@ mod tests {
             text.iter().any(|t| t.starts_with("POST /api/v1/b: ")),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn a_resolver_must_name_a_path_parameter_of_the_route() {
+        let on_repo = json!({"x-required-permission": "repository.read", "x-resource": "repo:key"});
+        let on_instance =
+            json!({"x-required-permission": "system.settings.read", "x-resource": "instance"});
+        // The parameter is present, or the resolver needs none.
+        assert!(RouteRegistry::from_operations([
+            ("get", "/api/v1/repositories/{key}/labels", &on_repo),
+            ("get", "/api/v1/system/settings", &on_instance),
+        ])
+        .is_ok());
+        // Absent, spelled differently, or only a literal segment.
+        for path in [
+            "/api/v1/repositories",
+            "/api/v1/repositories/{repo_key}",
+            "/api/v1/repositories/key",
+        ] {
+            let errors = RouteRegistry::from_operations([("get", path, &on_repo)]).unwrap_err();
+            assert_eq!(
+                errors.iter().map(|e| &e.kind).collect::<Vec<_>>(),
+                [&DeclarationErrorKind::MissingPathParameter {
+                    resolver: "repo:key",
+                    param: "key",
+                }],
+                "{path}"
+            );
+            let text = errors[0].to_string();
+            assert!(text.starts_with("GET /api/v1/repositories"), "{text}");
+            assert!(text.contains("`key`"), "{text}");
+        }
     }
 
     #[test]

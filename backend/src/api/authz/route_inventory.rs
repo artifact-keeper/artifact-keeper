@@ -1,77 +1,69 @@
-//! Test support: list the routes of an assembled Axum router.
+//! Test support for the route guard: the live `/api/v1` operations, the
+//! baseline of those that declare nothing yet, and what the guard says when
+//! the two differ.
 //!
-//! Axum 0.7 offers no public route-listing API, so this reads the router's
-//! `Debug` output. That representation is not a stable interface; the parser
-//! pins to the Axum 0.7 layout and panics, rather than returning a partial
-//! list, when the layout is not what it expects. Revisit on an Axum upgrade.
+//! The routes come from [`crate::api::route_inventory::enumerate`], which
+//! reads the built router and panics, rather than returning a partial list,
+//! when axum's rendering is not what it expects.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use axum::Router;
 
-use super::registry::RouteKey;
-
-const VERBS: &[&str] = &[
-    "get", "head", "delete", "options", "patch", "post", "put", "trace", "connect",
-];
+use super::declaration::{AUTH_REQUIREMENT_KEY, PERMISSION_KEY, RESOLVERS, RESOURCE_KEY};
+use super::registry::{is_api_v1, RouteKey};
 
 /// All `(METHOD, path)` pairs routed by `router`, paths as registered
 /// (`:param` syntax, including any `nest` prefixes).
+///
+/// Handlers that are not tied to one method are listed too, under a
+/// pseudo-method: `ANY` for `any(..)` and `route_service(..)`, `OTHER` for a
+/// method router's own `.fallback(..)`, and `FALLBACK` for a router's
+/// `.fallback(..)`.
 pub(crate) fn enumerate_routes<S>(router: &Router<S>) -> BTreeSet<RouteKey> {
-    let dbg = format!("{router:?}");
-    // Only the primary path router; the fallback router follows it.
-    let primary = &dbg[..dbg
-        .find("fallback_router:")
-        .expect("Axum Debug layout changed: no `fallback_router`")];
-    let routes_at = primary
-        .find("routes: {")
-        .expect("Axum Debug layout changed: no `routes`");
-    let node_at = primary
-        .find("node: Node { paths: {")
-        .expect("Axum Debug layout changed: no `node` paths");
-    let routes = &primary[routes_at..node_at];
-    let paths = &primary[node_at..];
-
-    let mut path_by_id = HashMap::new();
-    for chunk in paths.split("RouteId(").skip(1) {
-        let (id, rest) = chunk
-            .split_once("): \"")
-            .expect("Axum Debug layout changed: route id");
-        let (path, _) = rest
-            .split_once('"')
-            .expect("Axum Debug layout changed: route path");
-        path_by_id.insert(id.to_string(), path.to_string());
-    }
-
-    let mut out = BTreeSet::new();
-    for chunk in routes.split("RouteId(").skip(1) {
-        let (id, rest) = chunk
-            .split_once("): MethodRouter(")
-            .expect("Axum Debug layout changed: a route is not a MethodRouter");
-        // Stop before `fallback:` so it is not read as a verb.
-        let rest = &rest[..rest
-            .find("fallback:")
-            .expect("Axum Debug layout changed: no method fallback")];
-        let path = path_by_id
-            .get(id)
-            .unwrap_or_else(|| panic!("Axum Debug layout changed: no path for RouteId({id})"));
-        for verb in VERBS {
-            let needle = format!("{verb}: ");
-            let at = rest
-                .find(&needle)
-                .unwrap_or_else(|| panic!("Axum Debug layout changed: no `{verb}` slot"));
-            if !rest[at + needle.len()..].starts_with("None") {
-                out.insert((verb.to_uppercase(), path.clone()));
-            }
-        }
-    }
-    out
+    let (routes, not_found) = crate::api::route_inventory::enumerate(router);
+    // `not_found` is axum's built-in 404, which no handler serves.
+    routes
+        .difference(&not_found)
+        .map(|r| (r.method.clone(), r.path.clone()))
+        .collect()
 }
 
-/// Set to regenerate the baseline file instead of comparing against it:
-/// `AK_UPDATE_AUTHZ_BASELINE=1 cargo nextest run -p artifact-keeper-backend --lib api_v1_declarations`
+/// `/api/v1` entries that are not operations to declare.
+///
+/// The fallback is `api_v1_not_found`, the plain 404 for unknown paths.
+const NOT_OPERATIONS: &[(&str, &str)] =
+    &[("FALLBACK", "/api/v1"), ("FALLBACK", "/api/v1/*__fallback")];
+
+/// Diagnostics mounted only with the `profiling` feature. Default builds, and
+/// so CI's guard, never see them; they are listed here instead of in the
+/// baseline, which has to be the same for every feature set.
+const PROFILING_ONLY: &[(&str, &str)] = &[
+    ("GET", "/api/v1/admin/cpu-profile"),
+    ("GET", "/api/v1/admin/heap-profile"),
+    ("GET", "/api/v1/admin/memory-stats"),
+];
+
+/// The `/api/v1` operations `router` serves, without the exclusions above.
+pub(crate) fn live_api_v1_routes<S>(router: &Router<S>) -> BTreeSet<RouteKey> {
+    let excluded = |(method, path): &RouteKey| {
+        let key = (method.as_str(), path.as_str());
+        NOT_OPERATIONS.contains(&key)
+            || (cfg!(feature = "profiling") && PROFILING_ONLY.contains(&key))
+    };
+    enumerate_routes(router)
+        .into_iter()
+        .filter(|key| is_api_v1(&key.1) && !excluded(key))
+        .collect()
+}
+
+/// Set to `1` to regenerate the baseline file instead of comparing with it.
 pub(crate) const BASELINE_ENV: &str = "AK_UPDATE_AUTHZ_BASELINE";
+
+/// Set to `1` as well to let a regeneration add routes to the baseline.
+pub(crate) const ALLOW_ADDITIONS_ENV: &str = "AK_AUTHZ_BASELINE_ALLOW_ADDITIONS";
 
 const BASELINE_HEADER: &str = "\
 # Live /api/v1 operations that declare no IAM authorization yet.
@@ -105,62 +97,120 @@ pub(crate) fn parse_baseline(text: &str) -> BTreeSet<RouteKey> {
         .collect()
 }
 
+/// What to write to declare an operation, for whoever sees only the failure.
+pub(crate) fn declaration_help() -> String {
+    let resolvers: Vec<&str> = RESOLVERS.iter().map(|r| r.id).collect();
+    format!(
+        r#"To declare an operation, add ONE of these to the handler's #[utoipa::path(...)]:
+
+    // needs a permission on a resource:
+    extensions(
+        ("{PERMISSION_KEY}" = json!("repository.read")),
+        ("{RESOURCE_KEY}" = json!("repo:key")),
+    ),
+
+    // needs a signed-in caller, but no particular permission:
+    extensions(("{AUTH_REQUIREMENT_KEY}" = json!("authenticated"))),
+
+    // open to anonymous callers:
+    extensions(("{AUTH_REQUIREMENT_KEY}" = json!("public"))),
+
+- {PERMISSION_KEY}: an identifier from backend/src/api/authz/catalog.rs.
+- {RESOURCE_KEY}: one of {resolvers}.
+  The part after `:` is the name of the route's path parameter.
+- The operation must also be in the OpenAPI document: list the handler in
+  `paths(...)` of its module's #[derive(OpenApi)] struct, and a new struct in
+  `module_docs()` in backend/src/api/openapi.rs.
+- ANY, OTHER and FALLBACK stand for `any(..)`, a method router's `.fallback(..)`
+  and a router's `.fallback(..)`. OpenAPI cannot describe those: register each
+  method explicitly (`get(..).post(..)`) and declare it.
+
+See "Declaring route authorization" in CONTRIBUTING.md.
+"#,
+        resolvers = resolvers.join(", "),
+    )
+}
+
+fn list(routes: &[&RouteKey]) -> String {
+    routes.iter().map(|(m, p)| format!("  {m} {p}\n")).collect()
+}
+
 /// Describe how `actual` differs from the reviewed baseline, or `None` if equal.
 pub(crate) fn baseline_diff(
     baseline: &BTreeSet<RouteKey>,
     actual: &BTreeSet<RouteKey>,
 ) -> Option<String> {
-    if baseline == actual {
-        return None;
-    }
-    let fmt = |set: Vec<&RouteKey>| {
-        set.iter()
-            .map(|(m, p)| format!("  {m} {p}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
     let added: Vec<_> = actual.difference(baseline).collect();
     let removed: Vec<_> = baseline.difference(actual).collect();
-    let mut msg = String::new();
+    let mut parts = Vec::new();
     if !added.is_empty() {
-        msg.push_str(&format!(
-            "undeclared /api/v1 operations not in the baseline (declare their authorization in the handler's #[utoipa::path]):\n{}\n",
-            fmt(added)
+        parts.push(format!(
+            "These /api/v1 operations do not declare their authorization:\n{}\n{}",
+            list(&added),
+            declaration_help()
         ));
     }
     if !removed.is_empty() {
-        msg.push_str(&format!(
-            "baseline entries that are now declared or no longer routed (regenerate with {BASELINE_ENV}=1 and review the diff):\n{}\n",
-            fmt(removed)
+        parts.push(format!(
+            "These baseline entries are now declared or no longer routed. Regenerate the \
+             baseline and commit the diff, which should only remove lines:\n{}\n    \
+             {BASELINE_ENV}=1 cargo nextest run --lib api_v1_declarations\n",
+            list(&removed)
         ));
     }
-    Some(msg)
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+/// Only `1` switches an option on; `0`, an empty value or a typo does not.
+fn is_on(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+/// The regenerated baseline file, or why it is refused: a regeneration may
+/// drop routes, but adds undeclared ones only when `allow_additions` is set.
+pub(crate) fn updated_baseline(
+    baseline: &BTreeSet<RouteKey>,
+    actual: &BTreeSet<RouteKey>,
+    allow_additions: bool,
+) -> Result<String, String> {
+    let added: Vec<_> = actual.difference(baseline).collect();
+    if added.is_empty() || allow_additions {
+        return Ok(render_baseline(actual));
+    }
+    Err(format!(
+        "Baseline not updated: it may only shrink, and these undeclared operations are new:\n\
+         {}\n{}\nIf they really have to stay undeclared (for example, a rebase brought them in), \
+         set {ALLOW_ADDITIONS_ENV}=1 too and say why in the pull request.\n",
+        list(&added),
+        declaration_help()
+    ))
 }
 
 /// Require the uncovered set to equal the reviewed baseline file, or rewrite
-/// the file when `AK_UPDATE_AUTHZ_BASELINE` is set.
+/// the file when `AK_UPDATE_AUTHZ_BASELINE` is `1`.
 pub(crate) fn assert_matches_baseline(actual: &BTreeSet<RouteKey>) {
     let path = baseline_path();
-    if std::env::var_os(BASELINE_ENV).is_some() {
-        std::fs::write(&path, render_baseline(actual)).expect("write authz baseline");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("read {}: {e}; restore it from git", path.display()));
+    let baseline = parse_baseline(&text);
+    if is_on(std::env::var_os(BASELINE_ENV).as_deref()) {
+        let allow = is_on(std::env::var_os(ALLOW_ADDITIONS_ENV).as_deref());
+        let updated = updated_baseline(&baseline, actual, allow)
+            .unwrap_or_else(|refusal| panic!("{refusal}"));
+        std::fs::write(&path, updated).expect("write authz baseline");
         return;
     }
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-        panic!(
-            "read {}: {e}; generate it with {BASELINE_ENV}=1",
-            path.display()
-        )
-    });
-    if let Some(diff) = baseline_diff(&parse_baseline(&text), actual) {
+    if let Some(diff) = baseline_diff(&baseline, actual) {
         panic!("{diff}");
     }
 }
 
-#[cfg(ak_test_shard = "services-2")]
+#[cfg(ak_test_shard = "router")]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::routing::{get, post};
+    use crate::api::authz::declaration::parse_operation;
+    use axum::routing::{any, get, post};
 
     fn key(m: &str, p: &str) -> RouteKey {
         (m.to_string(), p.to_string())
@@ -191,6 +241,55 @@ mod tests {
     }
 
     #[test]
+    fn routes_open_to_every_method_are_listed() {
+        let router: Router = Router::new()
+            .route("/api/v1/any", any(|| async {}))
+            .route("/api/v1/mixed", get(|| async {}).fallback(|| async {}))
+            .route("/api/v1/plain", get(|| async {}));
+        assert_eq!(
+            live_api_v1_routes(&router),
+            [
+                key("ANY", "/api/v1/any"),
+                key("GET", "/api/v1/mixed"),
+                key("OTHER", "/api/v1/mixed"),
+                key("GET", "/api/v1/plain"),
+            ]
+            .into()
+        );
+    }
+
+    #[test]
+    fn only_the_api_v1_not_found_fallback_is_excluded() {
+        let nested: Router = Router::new()
+            .route("/a", get(|| async {}))
+            .fallback(|| async {});
+        let router: Router = Router::new()
+            .nest("/api/v1", nested.clone())
+            .nest("/api/v1/other", nested)
+            .route("/api/v10/a", get(|| async {}));
+        let live = live_api_v1_routes(&router);
+        assert!(live.contains(&key("GET", "/api/v1/a")), "{live:?}");
+        assert!(!live.contains(&key("GET", "/api/v10/a")), "{live:?}");
+        for (method, path) in NOT_OPERATIONS {
+            assert!(!live.contains(&key(method, path)), "{live:?}");
+        }
+        // A fallback deeper in the tree serves requests, so it is reported.
+        assert!(live.contains(&key("FALLBACK", "/api/v1/other")), "{live:?}");
+    }
+
+    /// The exclusion names exactly the routes the feature adds, and a default
+    /// build has none of them.
+    #[tokio::test]
+    async fn profiling_exclusion_matches_the_router() {
+        let live = enumerate_routes(&crate::api::route_inventory::full_router());
+        for (method, path) in PROFILING_ONLY {
+            let expected = cfg!(feature = "profiling")
+                && !(cfg!(target_os = "windows") && path.ends_with("/cpu-profile"));
+            assert_eq!(live.contains(&key(method, path)), expected, "{path}");
+        }
+    }
+
+    #[test]
     fn baseline_round_trips_and_reports_both_directions() {
         let set: BTreeSet<RouteKey> =
             [key("GET", "/api/v1/a/:id"), key("POST", "/api/v1/b")].into();
@@ -200,22 +299,71 @@ mod tests {
         let mut grown = set.clone();
         grown.insert(key("DELETE", "/api/v1/new"));
         let msg = baseline_diff(&set, &grown).unwrap();
-        assert!(msg.contains("DELETE /api/v1/new"), "{msg}");
-        assert!(msg.contains("undeclared"), "{msg}");
+        assert!(msg.contains("  DELETE /api/v1/new\n"), "{msg}");
+        assert!(msg.contains(&declaration_help()), "{msg}");
 
         let mut shrunk = set.clone();
         shrunk.remove(&key("POST", "/api/v1/b"));
         let msg = baseline_diff(&set, &shrunk).unwrap();
-        assert!(msg.contains("POST /api/v1/b"), "{msg}");
-        assert!(msg.contains(BASELINE_ENV), "{msg}");
+        assert!(msg.contains("  POST /api/v1/b\n"), "{msg}");
+        assert!(msg.contains("AK_UPDATE_AUTHZ_BASELINE=1 cargo"), "{msg}");
+        assert!(!msg.contains(&declaration_help()), "{msg}");
     }
 
     #[test]
-    fn an_added_route_changes_the_inventory() {
-        let base: Router = Router::new().route("/a", get(|| async {}));
-        let extended: Router = Router::new()
-            .route("/a", get(|| async {}))
-            .route("/b", get(|| async {}));
-        assert_ne!(enumerate_routes(&base), enumerate_routes(&extended));
+    fn the_failure_message_says_what_to_add() {
+        let help = declaration_help();
+        for needle in [
+            r#"("x-required-permission" = json!("repository.read"))"#,
+            r#"("x-resource" = json!("repo:key"))"#,
+            r#"extensions(("x-auth-requirement" = json!("authenticated")))"#,
+            r#"extensions(("x-auth-requirement" = json!("public")))"#,
+            "repo:key, artifact:id, project:id, group:id, instance",
+            "backend/src/api/authz/catalog.rs",
+            "paths(...)",
+            "backend/src/api/openapi.rs",
+            "\"Declaring route authorization\" in CONTRIBUTING.md",
+        ] {
+            assert!(help.contains(needle), "missing {needle:?} in:\n{help}");
+        }
+        // The permission example is a valid declaration.
+        let example = serde_json::json!({
+            "x-required-permission": "repository.read",
+            "x-resource": "repo:key",
+        });
+        assert!(parse_operation(&example).unwrap().is_some());
+        // The places it points to exist.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap();
+        assert!(read("../CONTRIBUTING.md").contains("\n## Declaring route authorization\n"));
+        assert!(read("src/api/openapi.rs").contains("fn module_docs("));
+    }
+
+    #[test]
+    fn regeneration_adds_routes_only_with_the_second_opt_in() {
+        let old: BTreeSet<RouteKey> = [key("GET", "/api/v1/a"), key("GET", "/api/v1/b")].into();
+        let shrunk: BTreeSet<RouteKey> = [key("GET", "/api/v1/a")].into();
+        let grown: BTreeSet<RouteKey> = [key("GET", "/api/v1/a"), key("GET", "/api/v1/new")].into();
+
+        assert_eq!(
+            updated_baseline(&old, &shrunk, false),
+            Ok(render_baseline(&shrunk))
+        );
+        let refusal = updated_baseline(&old, &grown, false).unwrap_err();
+        assert!(refusal.contains("  GET /api/v1/new\n"), "{refusal}");
+        assert!(!refusal.contains("  GET /api/v1/a\n"), "{refusal}");
+        assert!(refusal.contains(ALLOW_ADDITIONS_ENV), "{refusal}");
+        assert_eq!(
+            updated_baseline(&old, &grown, true),
+            Ok(render_baseline(&grown))
+        );
+    }
+
+    #[test]
+    fn only_the_value_one_switches_an_option_on() {
+        assert!(is_on(Some(OsStr::new("1"))));
+        for off in [None, Some("0"), Some(""), Some("true"), Some("11")] {
+            assert!(!is_on(off.map(OsStr::new)), "{off:?}");
+        }
     }
 }
