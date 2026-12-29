@@ -41,6 +41,16 @@ pub(crate) fn is_name_too_long(msg: &str) -> bool {
         || lower.contains("enametoolong")
 }
 
+/// Start of the message the Azure backend refuses an object key with. It is
+/// answered with 400: the name came from the client.
+pub(crate) const INVALID_BLOB_KEY: &str = "Invalid Azure blob key";
+
+/// A storage backend refused the object key itself ([`INVALID_BLOB_KEY`]).
+/// Matched on the text because many handlers pass storage errors on as strings.
+fn is_refused_storage_key(msg: &str) -> bool {
+    msg.contains(INVALID_BLOB_KEY)
+}
+
 /// Detect SQLx connection-pool saturation across both the typed
 /// `sqlx::Error::PoolTimedOut` and its stringified forms.
 ///
@@ -517,6 +527,9 @@ impl AppError {
             Self::Io(err) if is_name_too_long(&err.to_string()) => {
                 (StatusCode::BAD_REQUEST, "PATH_TOO_LONG")
             }
+            Self::Storage(msg) if is_refused_storage_key(msg) => {
+                (StatusCode::BAD_REQUEST, "INVALID_PATH")
+            }
             Self::Storage(_) => (StatusCode::INTERNAL_SERVER_ERROR, "STORAGE_ERROR"),
             Self::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "IO_ERROR"),
             Self::AddrParse(_) => (StatusCode::INTERNAL_SERVER_ERROR, "ADDR_PARSE_ERROR"),
@@ -612,6 +625,9 @@ impl AppError {
             }
             Self::Io(err) if is_name_too_long(&err.to_string()) => {
                 "Path segment exceeds filesystem name length limit".to_string()
+            }
+            Self::Storage(msg) if is_refused_storage_key(msg) => {
+                "The file name cannot be stored on this server's storage backend".to_string()
             }
             Self::Storage(_) => "Storage operation failed".to_string(),
             Self::Config(_) => "Server configuration error".to_string(),
@@ -1251,6 +1267,19 @@ mod tests {
         let err = AppError::Storage("storage put failed: file name too long".into());
         let (status, _) = err.status_and_code();
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_storage_refused_key_maps_to_400() {
+        let inner = AppError::Storage(format!("{INVALID_BLOB_KEY}: contains a percent escape"));
+        // Handlers often wrap the text of a storage error in a new one.
+        for err in [AppError::Storage(inner.to_string()), inner] {
+            assert_eq!(
+                err.status_and_code(),
+                (StatusCode::BAD_REQUEST, "INVALID_PATH")
+            );
+            assert!(!err.user_message().contains("Azure"));
+        }
     }
 
     #[test]

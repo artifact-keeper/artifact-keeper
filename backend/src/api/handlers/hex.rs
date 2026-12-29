@@ -934,6 +934,10 @@ async fn publish_package(
         )
             .into_response());
     }
+    // The version comes from the same file and becomes part of the storage key.
+    let release_path = build_hex_artifact_path(&pkg_name, &pkg_version);
+    crate::services::upload_service::validate_artifact_path(&release_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
     // Record the facts the signed registry has to advertise for this release:
     // the tarball's inner checksum and its declared requirements. Both are

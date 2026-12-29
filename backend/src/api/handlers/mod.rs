@@ -998,6 +998,12 @@ mod login_reset_fence_tests;
 #[cfg(test)]
 mod trashed_release_identity_tests;
 
+/// An upload to a second spelling of a published path must not reach the
+/// published object.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod upload_path_alias_tests;
+
 /// #4559: router-level tests for tokens scoped to a virtual repository.
 #[cfg(ak_test_shard = "router")]
 #[cfg(test)]
