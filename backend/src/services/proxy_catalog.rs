@@ -309,8 +309,13 @@ pub(crate) use not_placeholder_sql;
 ///
 /// Inserts the row when absent. When a row already exists the conflict arm
 /// **repairs it if it is still a placeholder** (#3305) and otherwise leaves the
-/// authoritative body fields untouched, always bumping `last_accessed_at`
-/// (which doubles as the PF-002 lifecycle seam). Fire-and-forget from the serve
+/// authoritative body fields untouched, bumping `last_accessed_at` (which
+/// doubles as the PF-002 lifecycle seam). Nothing is written when the row is
+/// already complete and was accessed within the last hour (#7571): a GET's
+/// [`record_proxy_download`] has bumped that row itself, and the second write
+/// only made the two wait on each other's row lock. The bump stays for hits
+/// that record no download (a HEAD), whose `last_accessed_at` is therefore
+/// accurate to the hour. Fire-and-forget from the serve
 /// path — never blocks the response, and safely skippable (the bounded limiter
 /// added in #3289 drops these under saturation; the next hit retries).
 ///
@@ -343,6 +348,23 @@ pub async fn backfill_from_sidecar(
     content_type: Option<&str>,
     quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<()> {
+    // A plain read: a conditional `ON CONFLICT DO UPDATE ... WHERE` would still
+    // lock the row, which is a write of its own.
+    let up_to_date: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM proxy_cache_artifacts \
+          WHERE repository_id = $1 AND path = $2 \
+            AND last_accessed_at > now() - INTERVAL '1 hour' AND ",
+        not_placeholder_sql!(),
+        ")"
+    ))
+    .bind(repository_id)
+    .bind(path)
+    .fetch_one(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if up_to_date {
+        return Ok(());
+    }
     backfill_from_sidecar_returning(
         db,
         repository_id,
@@ -1782,7 +1804,7 @@ mod tests {
         assert_eq!(rows[0].size_bytes, 500);
 
         // Present -> a second backfill must NOT clobber the authoritative body
-        // (ON CONFLICT DO NOTHING on size/checksum; only last_accessed bumps).
+        // (size and checksum are kept).
         backfill_from_sidecar(&pool, repo, path, &key, "m", 999, Some("other"), None, None)
             .await
             .unwrap();
@@ -1790,6 +1812,65 @@ mod tests {
         assert_eq!(rows.len(), 1, "still one row");
         assert_eq!(rows[0].size_bytes, 500, "backfill never overwrites size");
         assert_eq!(rows[0].checksum_sha256.as_deref(), Some("sha"));
+        cleanup_repo(&pool, repo).await;
+    }
+
+    /// #7571: a cache hit's backfill writes nothing over a complete row
+    /// accessed within the hour (`xmin` changes with every write or row
+    /// version), and still bumps one last accessed before that, which is what
+    /// keeps an entry that only gets HEAD hits from looking unused.
+    #[tokio::test]
+    async fn test_backfill_writes_a_complete_row_at_most_hourly_7571() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let path = "simple/y/y-1.0.whl";
+        let key = format!("proxy-cache/{}/y/__content__", repo.simple());
+        upsert(
+            &pool,
+            repo,
+            path,
+            &key,
+            "m",
+            42,
+            Some("c"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        for (age_minutes, writes) in [(30, false), (90, true)] {
+            sqlx::query(
+                "UPDATE proxy_cache_artifacts \
+                 SET last_accessed_at = now() - make_interval(mins => $2) \
+                 WHERE repository_id = $1",
+            )
+            .bind(repo)
+            .bind(age_minutes)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let row_state = || async {
+                sqlx::query_as::<_, (String, bool)>(
+                    "SELECT xmin::text, last_accessed_at > now() - INTERVAL '5 minutes' \
+                     FROM proxy_cache_artifacts WHERE repository_id = $1",
+                )
+                .bind(repo)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            };
+            let (before, _) = row_state().await;
+            backfill_from_sidecar(&pool, repo, path, &key, "m", 42, Some("c"), None, None)
+                .await
+                .unwrap();
+            let (after, bumped) = row_state().await;
+            assert_eq!(before != after, writes, "accessed {age_minutes} min ago");
+            assert_eq!(bumped, writes, "accessed {age_minutes} min ago");
+        }
         cleanup_repo(&pool, repo).await;
     }
 
