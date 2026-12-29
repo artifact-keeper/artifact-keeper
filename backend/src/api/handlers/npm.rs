@@ -3092,14 +3092,14 @@ const NPM_KEYS_MAX_BYTES: usize = 1024 * 1024;
 /// Local/Staging: this instance's key, else `404`.
 ///
 /// Virtual: the union of the signing keys of its Remote members and this
-/// instance's key. A Virtual only advertises keys when every member that can
-/// contribute versions publishes them: a member served without signatures on
-/// a registry that advertises keys makes `npm audit signatures` report those
-/// packages as missing (the issue this path fixes), so a keyless member
-/// degrades the whole Virtual to the `404` answer npm treats as "no
-/// verification". When a Remote member cannot answer at all, the previous
-/// `503`/`404` failure is preserved; an answer that is neither keys nor a
-/// "no keys" status is a `503` naming it, because the key set is unknown.
+/// instance's key, answering `404` only when no key at all is known. A keyless
+/// member contributes no keys to that union rather than suppressing the other
+/// members' keys: with an empty key list `npm audit signatures` aborts with
+/// `EMISSINGSIGNATUREKEY` on every signed package, whereas serving the known
+/// keys makes it report only the keyless member's packages as missing (the
+/// issue this path fixes). A `503` is returned only when no key is known and
+/// a member failed transiently, so an operator can distinguish a keyless
+/// Virtual from one whose key set could not be determined.
 async fn npm_meta_keys_answer(
     state: &SharedState,
     repo: &RepoInfo,
@@ -3113,12 +3113,8 @@ async fn npm_meta_keys_answer(
     }
 
     let members = proxy_helpers::authorized_virtual_members(&state.db, auth, repo.id).await?;
-    let has_hosted_member = members
-        .iter()
-        .any(|m| m.repo_type == RepositoryType::Local || m.repo_type == RepositoryType::Staging);
     let mut keys: Vec<serde_json::Value> = Vec::new();
     let mut seen_key_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut remote_without_keys = false;
     let mut any_unreachable = false;
     let mut unreadable: Vec<String> = Vec::new();
 
@@ -3156,9 +3152,6 @@ async fn npm_meta_keys_answer(
                             )
                         })?;
                     let member_keys = npm_keys_from_body(&bytes);
-                    if member_keys.is_empty() {
-                        remote_without_keys = true;
-                    }
                     for entry in member_keys {
                         let key_id = entry
                             .get("keyid")
@@ -3176,8 +3169,9 @@ async fn npm_meta_keys_answer(
                 // GET (405), a removed endpoint (410), an AK Local on main
                 // (501), and a keyless registry (404/400) all name the member's
                 // key state; npm only needs the keys of the other members.
-                StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST => remote_without_keys = true,
-                status @ (StatusCode::UNAUTHORIZED
+                status @ (StatusCode::BAD_REQUEST
+                | StatusCode::NOT_FOUND
+                | StatusCode::UNAUTHORIZED
                 | StatusCode::FORBIDDEN
                 | StatusCode::METHOD_NOT_ALLOWED
                 | StatusCode::GONE
@@ -3204,27 +3198,6 @@ async fn npm_meta_keys_answer(
         }
     }
 
-    if any_unreachable || !unreadable.is_empty() {
-        return Err(npm_meta_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!(
-                "cannot determine the npm signing keys of virtual repository '{repo_key}': {}",
-                if unreadable.is_empty() {
-                    "an upstream was unreachable".to_string()
-                } else {
-                    unreadable.join("; ")
-                }
-            ),
-        ));
-    }
-
-    // A hosted member's versions must carry this instance's signature, so
-    // without the key there is nothing honest to advertise for them; and a
-    // keyless Remote makes its packages unsigned.
-    if (has_hosted_member && state.npm_signing_service().is_none()) || remote_without_keys {
-        return Ok(npm_keys_not_published(repo_key));
-    }
-
     if let Some(signing) = state.npm_signing_service() {
         let entry = signing.key_entry();
         let key_id = entry
@@ -3238,7 +3211,28 @@ async fn npm_meta_keys_answer(
     }
 
     if keys.is_empty() {
+        if any_unreachable || !unreadable.is_empty() {
+            return Err(npm_meta_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "cannot determine the npm signing keys of virtual repository '{repo_key}': {}",
+                    if unreadable.is_empty() {
+                        "an upstream was unreachable".to_string()
+                    } else {
+                        unreadable.join("; ")
+                    }
+                ),
+            ));
+        }
         return Ok(npm_keys_not_published(repo_key));
+    }
+    if any_unreachable || !unreadable.is_empty() {
+        info!(
+            repo_key = %repo_key,
+            unreachable = any_unreachable,
+            unreadable = ?unreadable,
+            "serving a partial npm signing key set for a Virtual"
+        );
     }
     Ok(build_json_metadata_response(
         serde_json::json!({ "keys": keys }).to_string(),
@@ -29669,11 +29663,72 @@ mod npm_signing_6603_tests {
         );
     }
 
-    /// A Remote member without keys serves unsigned packages; advertising any
-    /// key would make `npm audit signatures` report those as missing, so the
-    /// Virtual answers the 404 npm treats as "no verification".
+    /// A keyless second member must not disable verification for an npmjs-like
+    /// first member or for hosted versions: npm reports only the keyless
+    /// member's packages as missing signatures when the union is served.
     #[tokio::test]
-    async fn virtual_with_a_keyless_remote_answers_keys_404_6603_db() {
+    async fn virtual_keeps_other_keys_when_a_member_has_no_keys_6603_db() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let upstream_keys = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/-/npm/v1/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "keys": [{
+                    "keyid": "SHA256:upstream",
+                    "keytype": "ecdsa-sha2-nistp256",
+                    "scheme": "ecdsa-sha2-nistp256",
+                    "key": "cmVtb3Rl",
+                }]
+            })))
+            .mount(&upstream_keys)
+            .await;
+        let upstream_keyless = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/-/npm/v1/keys"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream_keyless)
+            .await;
+        let (k1, _, d1) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream_keys.uri(), 1).await;
+        let (k2, _, d2) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream_keyless.uri(), 2)
+                .await;
+        let signing = signing();
+        let _ = fx.state.npm_signing.set(signing.clone());
+        let app = fx.router_with_auth(super::router());
+        let (status, body) =
+            tdh::send(app, tdh::get(format!("/{}/-/npm/v1/keys", fx.repo_key))).await;
+        remove_member(&fx, k1, d1).await;
+        remove_member(&fx, k2, d2).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let keys: serde_json::Value = serde_json::from_slice(&body).expect("keys JSON");
+        let key_ids: Vec<&str> = keys["keys"]
+            .as_array()
+            .expect("keys array")
+            .iter()
+            .filter_map(|k| k["keyid"].as_str())
+            .collect();
+        assert_eq!(key_ids.len(), 2, "{key_ids:?}");
+        assert!(key_ids.contains(&"SHA256:upstream"), "{key_ids:?}");
+        assert!(
+            key_ids.contains(&signing.key_entry()["keyid"].as_str().unwrap()),
+            "{key_ids:?}"
+        );
+    }
+
+    /// A keyless Remote must not suppress the instance key: with an empty key
+    /// list `npm audit signatures` aborts with `EMISSINGSIGNATUREKEY` on every
+    /// signed package, instead of reporting only the keyless member's packages
+    /// as missing.
+    #[tokio::test]
+    async fn virtual_with_a_keyless_remote_still_serves_the_instance_key_6603_db() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -29688,26 +29743,25 @@ mod npm_signing_6603_tests {
             .await;
         let (member_id, _member_key, member_dir) =
             tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream.uri(), 1).await;
-        let _ = fx.state.npm_signing.set(signing());
+        let signing = signing();
+        let _ = fx.state.npm_signing.set(signing.clone());
         let app = fx.router_with_auth(super::router());
         let (status, body) =
             tdh::send(app, tdh::get(format!("/{}/-/npm/v1/keys", fx.repo_key))).await;
         remove_member(&fx, member_id, member_dir).await;
         fx.teardown().await;
 
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
-        let error: serde_json::Value = serde_json::from_slice(&body).expect("error JSON");
-        assert!(
-            error["error"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("does not publish npm signing keys"),
-            "{error}"
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let keys: serde_json::Value = serde_json::from_slice(&body).expect("keys JSON");
+        assert_eq!(
+            keys["keys"][0]["keyid"],
+            signing.key_entry()["keyid"],
+            "{keys}"
         );
     }
 
-    /// A hosted member's versions are served unsigned when this instance has
-    /// no key, so the Virtual must not advertise the Remote's keys for them.
+    /// No member and no instance key publish any signing key, so the Virtual
+    /// answers the 404 npm reads as "no keys".
     #[tokio::test]
     async fn virtual_with_a_hosted_member_and_no_instance_key_answers_keys_404_6603_db() {
         let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
@@ -29758,14 +29812,9 @@ mod npm_signing_6603_tests {
             let (k1, _, d1) =
                 tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream_keys.uri(), 1)
                     .await;
-            let (k2, _, d2) = tdh::attach_remote_member(
-                &fx.pool,
-                fx.repo_id,
-                "npm",
-                &upstream_refusing.uri(),
-                2,
-            )
-            .await;
+            let (k2, _, d2) =
+                tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream_refusing.uri(), 2)
+                    .await;
             let signing = signing();
             let _ = fx.state.npm_signing.set(signing.clone());
             let app = fx.router_with_auth(super::router());
@@ -29783,7 +29832,10 @@ mod npm_signing_6603_tests {
                 .iter()
                 .filter_map(|k| k["keyid"].as_str())
                 .collect();
-            assert!(key_ids.contains(&"SHA256:upstream"), "status {status}: {key_ids:?}");
+            assert!(
+                key_ids.contains(&"SHA256:upstream"),
+                "status {status}: {key_ids:?}"
+            );
             assert!(
                 key_ids.contains(&signing.key_entry()["keyid"].as_str().unwrap()),
                 "status {status}: {key_ids:?}"
@@ -29791,9 +29843,9 @@ mod npm_signing_6603_tests {
         }
     }
 
-    /// A member that answers neither keys nor "no keys" leaves the Virtual's
-    /// key set unknown; a `503` says so instead of silently disabling (404) or
-    /// advertising an incomplete set.
+    /// A transient upstream failure with no keys known at all leaves the
+    /// Virtual's key set unknown; a `503` distinguishes it from a 404 keyless
+    /// registry.
     #[tokio::test]
     async fn virtual_with_a_member_that_cannot_answer_keys_answers_503_6603_db() {
         use wiremock::matchers::{method, path};
@@ -29810,7 +29862,6 @@ mod npm_signing_6603_tests {
             .await;
         let (member_id, _member_key, member_dir) =
             tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream.uri(), 1).await;
-        let _ = fx.state.npm_signing.set(signing());
         let app = fx.router_with_auth(super::router());
         let (status, body) =
             tdh::send(app, tdh::get(format!("/{}/-/npm/v1/keys", fx.repo_key))).await;
@@ -29825,6 +29876,63 @@ mod npm_signing_6603_tests {
                 .unwrap_or_default()
                 .contains("cannot determine the npm signing keys"),
             "{error}"
+        );
+    }
+
+    /// A transient failure on one member does not hide the keys of the others:
+    /// npm aborts on a 503 here, so serve the known union and log the gap.
+    #[tokio::test]
+    async fn virtual_serves_known_keys_when_one_member_fails_transiently_6603_db() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let upstream_keys = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/-/npm/v1/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "keys": [{
+                    "keyid": "SHA256:upstream",
+                    "keytype": "ecdsa-sha2-nistp256",
+                    "scheme": "ecdsa-sha2-nistp256",
+                    "key": "cmVtb3Rl",
+                }]
+            })))
+            .mount(&upstream_keys)
+            .await;
+        let upstream_broken = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/-/npm/v1/keys"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&upstream_broken)
+            .await;
+        let (k1, _, d1) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream_keys.uri(), 1).await;
+        let (k2, _, d2) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream_broken.uri(), 2).await;
+        let signing = signing();
+        let _ = fx.state.npm_signing.set(signing.clone());
+        let app = fx.router_with_auth(super::router());
+        let (status, body) =
+            tdh::send(app, tdh::get(format!("/{}/-/npm/v1/keys", fx.repo_key))).await;
+        remove_member(&fx, k1, d1).await;
+        remove_member(&fx, k2, d2).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let keys: serde_json::Value = serde_json::from_slice(&body).expect("keys JSON");
+        let key_ids: Vec<&str> = keys["keys"]
+            .as_array()
+            .expect("keys array")
+            .iter()
+            .filter_map(|k| k["keyid"].as_str())
+            .collect();
+        assert!(key_ids.contains(&"SHA256:upstream"), "{key_ids:?}");
+        assert!(
+            key_ids.contains(&signing.key_entry()["keyid"].as_str().unwrap()),
+            "{key_ids:?}"
         );
     }
 }
