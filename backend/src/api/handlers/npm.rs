@@ -53,7 +53,7 @@ use crate::services::npm_attestation_cache::{self as attestation_cache, CachedMe
 use crate::services::npm_packument_cache::{
     self as packument_cache, CachedPackument, NpmPackumentCache,
 };
-use crate::services::quarantine_service;
+use crate::services::quarantine_service::{self, HeldRows};
 use crate::services::upstream_tracing::send_upstream;
 
 // ---------------------------------------------------------------------------
@@ -3824,13 +3824,15 @@ async fn fetch_npm_dist_tags(
 /// member loop and the local/staged repo fallback to avoid duplicating the
 /// query and row-mapping logic.
 ///
-/// The second value is the versions whose download is held. The packument is
-/// built with them, so that a stored dist-tag naming one resolves; a hosted
+/// The second value is the versions whose download is refused
+/// ([`refused_npm_rows`]), or none when `held_rows` lists them. The packument
+/// is built with them, so that a stored dist-tag naming one resolves; a hosted
 /// repository then takes them out ([`remove_packument_versions`]).
 async fn fetch_npm_artifacts(
     db: &PgPool,
     repository_id: uuid::Uuid,
     package_name: &str,
+    held_rows: HeldRows,
 ) -> Result<(Vec<NpmMetadataArtifact>, Vec<String>), Response> {
     use sqlx::Row;
 
@@ -3852,13 +3854,13 @@ async fn fetch_npm_artifacts(
     .fetch_all(db)
     .await
     .map_err(map_db_err)?;
-    let refused = crate::services::quarantine_service::held_listing_ids(
-        db,
-        &[repository_id],
-        Some(package_name),
-    )
-    .await
-    .map_err(IntoResponse::into_response)?;
+    let refused = match held_rows {
+        HeldRows::LeftOut => {
+            let ids: Vec<uuid::Uuid> = rows.iter().map(|row| row.get("id")).collect();
+            refused_npm_rows(db, repository_id, package_name, &ids).await?
+        }
+        HeldRows::Listed => Default::default(),
+    };
     let version_of = |row: &sqlx::postgres::PgRow| row.get::<Option<String>, _>("version");
     let is_held = |row: &sqlx::postgres::PgRow| refused.contains(&row.get::<uuid::Uuid, _>("id"));
     let served: Vec<Option<String>> = rows
@@ -3885,6 +3887,39 @@ async fn fetch_npm_artifacts(
         })
         .collect();
     Ok((artifacts, held))
+}
+
+/// The rows among `ids`, all of one package, whose download the gate refuses:
+/// on hold, rejected, or refused by the repository's scan policy alone
+/// (GHSA-cp38-mf24-2h43), by the cached decision the other generated indexes
+/// use ([`listing_refusals`]).
+///
+/// [`listing_refusals`]: crate::services::quarantine_service::listing_refusals
+async fn refused_npm_rows(
+    db: &PgPool,
+    repository_id: uuid::Uuid,
+    package_name: &str,
+    ids: &[uuid::Uuid],
+) -> Result<std::collections::HashSet<uuid::Uuid>, Response> {
+    use quarantine_service::ListingCandidate;
+
+    let held = quarantine_service::held_listing_ids(db, &[repository_id], Some(package_name))
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let candidates: Vec<ListingCandidate<'_>> = ids
+        .iter()
+        .filter(|id| !held.contains(id))
+        .map(|&artifact_id| ListingCandidate {
+            artifact_id,
+            quarantine_status: None,
+            quarantine_until: None,
+        })
+        .collect();
+    let mut refused = quarantine_service::listing_refusals(db, repository_id, &candidates)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    refused.extend(held);
+    Ok(refused)
 }
 
 /// Take the held `versions` out of a packument: their entries, their `time`
@@ -4425,7 +4460,8 @@ async fn get_package_metadata(
     }
 
     // For local/staged repos, build metadata from stored artifacts
-    let (meta_artifacts, held) = fetch_npm_artifacts(&state.db, repo.id, package_name).await?;
+    let (meta_artifacts, held) =
+        fetch_npm_artifacts(&state.db, repo.id, package_name, HeldRows::LeftOut).await?;
 
     if meta_artifacts.iter().all(|a| is_held_version(a, &held)) {
         return Err(AppError::NotFound("Package not found".to_string()).into_response());
@@ -4444,7 +4480,8 @@ async fn get_package_metadata(
     // sends back as `-rev/{_rev}` (#5403). The abbreviated document carries
     // no `_rev`, as on the npm registry.
     if !want_abbreviated {
-        let rows = fetch_npm_package_rows(&state.db, repo.id, package_name).await?;
+        let mut rows = fetch_npm_package_rows(&state.db, repo.id, package_name).await?;
+        rows.retain(|row| !row.version.as_ref().is_some_and(|v| held.contains(v)));
         packument["_rev"] = serde_json::Value::String(npm_package_rev(&rows));
     }
     Ok(respond_with_packument(packument, want_abbreviated))
@@ -4479,7 +4516,8 @@ async fn get_package_version_metadata(
     } else if repo.repo_type == RepositoryType::Virtual {
         fetch_virtual_packument(state, auth, &repo, repo_key, package_name, base_url).await?
     } else {
-        let (artifacts, held) = fetch_npm_artifacts(&state.db, repo.id, package_name).await?;
+        let (artifacts, held) =
+            fetch_npm_artifacts(&state.db, repo.id, package_name, HeldRows::LeftOut).await?;
         if artifacts.iter().all(|a| is_held_version(a, &held)) {
             return Err(AppError::NotFound("Package not found".to_string()).into_response());
         }
@@ -5125,7 +5163,8 @@ async fn virtual_member_packument_contribution(
         // Held versions stay in a merge, and so does a `latest` that names one
         // (see `HeldRows`): for a range `latest` does not satisfy, npm takes
         // the highest match, which can be another member's.
-        let (meta, _) = fetch_npm_artifacts(&state.db, member.id, package_name).await?;
+        let (meta, _) =
+            fetch_npm_artifacts(&state.db, member.id, package_name, HeldRows::Listed).await?;
         if meta.is_empty() {
             return Ok(None);
         }
@@ -8465,12 +8504,15 @@ async fn unpublish_versions_for(
     if rows.is_empty() {
         return Err(npm_package_not_found(package));
     }
-    // A held version is not in the packument the client edited, so its absence
-    // from the body is not a request to remove it. It is removed with its
-    // tarball.
-    let held = held_npm_versions(state, &repo, package, &rows).await?;
+    // A refused version is not in the packument the client edited, so its
+    // absence from the body is not a request to remove it. It is removed with
+    // its tarball. The revision covers the listed versions only, so one that
+    // is listed again since that read answers 409 instead of being removed.
+    let ids: Vec<uuid::Uuid> = rows.iter().map(|row| row.id).collect();
+    let refused = refused_npm_rows(&state.db, repo.id, package, &ids).await?;
+    let rows = listed_npm_rows(rows, &refused);
     let mut removed = rows_not_kept(&rows, &kept);
-    removed.retain(|row| !row.version.as_ref().is_some_and(|v| held.contains(v)));
+    removed.retain(|row| !refused.contains(&row.id));
     if removed.is_empty() {
         return Err(AppError::Validation(
             "the packument removes no version; this registry only applies version \
@@ -8491,23 +8533,21 @@ async fn unpublish_versions_for(
     Ok(npm_ok_response())
 }
 
-/// The versions among `rows` whose download is held, which a hosted packument
-/// leaves out.
-async fn held_npm_versions(
-    state: &SharedState,
-    repo: &RepoInfo,
-    package: &str,
-    rows: &[NpmPackageRow],
-) -> Result<Vec<String>, Response> {
-    let held =
-        crate::services::quarantine_service::held_listing_ids(&state.db, &[repo.id], Some(package))
-            .await
-            .map_err(IntoResponse::into_response)?;
-    Ok(rows
+/// The rows of the versions a hosted packument lists: every version with a row
+/// the download gate serves, and rows without a version. The packument's
+/// `_rev` is over the same rows.
+fn listed_npm_rows(
+    rows: Vec<NpmPackageRow>,
+    refused: &std::collections::HashSet<uuid::Uuid>,
+) -> Vec<NpmPackageRow> {
+    let served: std::collections::HashSet<Option<String>> = rows
         .iter()
-        .filter(|row| held.contains(&row.id))
-        .map(|row| row.version.clone().unwrap_or_default())
-        .collect())
+        .filter(|row| !refused.contains(&row.id))
+        .map(|row| row.version.clone())
+        .collect();
+    rows.into_iter()
+        .filter(|row| row.version.is_none() || served.contains(&row.version))
+        .collect()
 }
 
 /// `DELETE /{pkg}/-rev/{rev}`: unpublish every version of the package.
@@ -8523,19 +8563,25 @@ async fn unpublish_package_for(
     if rows.is_empty() {
         return Err(npm_package_not_found(package));
     }
-    check_npm_unpublish_rev(&rows, rev, None)?;
     // The client asks for this when the packument it read lists no other
-    // version, and that packument leaves held versions out. Deleting the
+    // version, and that packument leaves refused versions out. Deleting the
     // package would delete versions the publisher was never shown.
-    let held = held_npm_versions(state, &repo, package, &rows).await?;
-    if !held.is_empty() {
+    let ids: Vec<uuid::Uuid> = rows.iter().map(|row| row.id).collect();
+    let refused = refused_npm_rows(&state.db, repo.id, package, &ids).await?;
+    let hidden: Vec<&str> = rows
+        .iter()
+        .filter(|row| refused.contains(&row.id))
+        .map(|row| row.version.as_deref().unwrap_or_default())
+        .collect();
+    if !hidden.is_empty() {
         return Err(AppError::Conflict(format!(
-            "{package} has versions on hold ({}), so the whole package cannot be unpublished; \
-             an administrator must release or delete the held versions first",
-            held.join(", ")
+            "{package} has versions on hold or refused by the scan policy ({}), so the whole \
+             package cannot be unpublished; an administrator must release or delete them first",
+            hidden.join(", ")
         ))
         .into_response());
     }
+    check_npm_unpublish_rev(&rows, rev, None)?;
     let all: Vec<&NpmPackageRow> = rows.iter().collect();
     refuse_unpublish_of_releases(auth, &all)?;
     unpublish_npm_rows(state, auth, &repo, package, &all).await?;
@@ -26132,6 +26178,108 @@ mod unpublish_4025_tests {
         let whole_body = String::from_utf8_lossy(&whole_body);
         assert_eq!(whole, StatusCode::CONFLICT, "{whole_body}");
         assert!(whole_body.contains("2.0.0"), "{whole_body}");
+        assert_eq!(live, vec!["1.1.0", "2.0.0"]);
+    }
+
+    /// GHSA-cp38-mf24-2h43: a version that only a scan policy refuses, with no
+    /// hold on it, is left out of the packument, the dist-tags and the version
+    /// route, as its tarball is refused. An unpublish edits that packument, so
+    /// it must not take the unlisted version along.
+    #[tokio::test]
+    async fn a_version_only_a_scan_policy_refuses_is_not_listed() {
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        make_owner(&fx).await;
+        let pkg = "policy-refused";
+        for version in ["1.0.0", "1.1.0", "2.0.0"] {
+            publish(&fx, pkg, pkg, version).await;
+        }
+        let (_, all) = packument(&fx, pkg).await;
+        // Every version but 2.0.0 has a completed scan.
+        for version in ["1.0.0", "1.1.0"] {
+            let id = tdh::artifact_id_at(
+                &fx.pool,
+                fx.repo_id,
+                &format!("{pkg}/{version}/{pkg}-{version}.tgz"),
+            )
+            .await;
+            sqlx::query(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                 findings_count, started_at, completed_at) \
+                 VALUES ($1, $2, 'dependency', 'completed', 0, NOW(), NOW())",
+            )
+            .bind(id)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("scan");
+        }
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'critical', true, false, true)",
+        )
+        .bind(format!("listing-npm-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("policy");
+        crate::services::quarantine_service::invalidate_listing_decisions();
+
+        let refused = tarball_status(&fx, &format!("{pkg}/-/{pkg}-2.0.0.tgz")).await;
+        let (_, listed) = packument(&fx, pkg).await;
+        let version_route = |segment: &str| {
+            tdh::send(
+                owner_router(&fx),
+                tdh::get(format!("/{}/{pkg}/{segment}", fx.repo_key)),
+            )
+        };
+        let (by_version, _) = version_route("2.0.0").await;
+        let (by_tag, latest) = version_route("latest").await;
+        // Read while 2.0.0 was listed: this revision is no longer current.
+        let stale_rev = all["_rev"].as_str().expect("_rev").to_string();
+        let (stale, _) = put_packument_without(
+            unpublisher_router(&fx),
+            &fx,
+            pkg,
+            all.clone(),
+            "1.0.0",
+            &stale_rev,
+        )
+        .await;
+        let (status, body) =
+            npm_unpublish_version(&fx, unpublisher_router(&fx), pkg, "1.0.0").await;
+        let live: Vec<String> = sqlx::query_scalar(
+            "SELECT version FROM artifacts \
+             WHERE repository_id = $1 AND is_deleted = false ORDER BY version",
+        )
+        .bind(fx.repo_id)
+        .fetch_all(&fx.pool)
+        .await
+        .expect("live versions");
+        for sql in [
+            "DELETE FROM scan_policies WHERE repository_id = $1",
+            "DELETE FROM scan_results WHERE repository_id = $1",
+        ] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(fx.repo_id)
+                .execute(&fx.pool)
+                .await;
+        }
+        fx.teardown().await;
+
+        assert_eq!(all["dist-tags"]["latest"], "2.0.0", "control");
+        assert_eq!(refused, StatusCode::FORBIDDEN, "control: the download gate");
+        assert_eq!(version_keys(&listed), vec!["1.0.0", "1.1.0"]);
+        assert!(listed["time"].get("2.0.0").is_none());
+        assert_eq!(listed["dist-tags"]["latest"], "1.1.0");
+        assert_eq!(by_version, StatusCode::NOT_FOUND);
+        assert_eq!(by_tag, StatusCode::OK);
+        let latest: serde_json::Value = serde_json::from_slice(&latest).expect("document");
+        assert_eq!(latest["version"], "1.1.0");
+        assert_eq!(stale, StatusCode::CONFLICT);
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert_eq!(live, vec!["1.1.0", "2.0.0"]);
     }
 
