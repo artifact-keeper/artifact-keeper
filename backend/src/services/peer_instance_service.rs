@@ -1457,7 +1457,7 @@ impl PeerInstanceService {
     /// this peer syncs), but carrying the mode so callers can render the real
     /// direction instead of guessing. Uses a runtime query (not the `query_as!`
     /// macro) so it needs no offline SQLx cache entry, mirroring
-    /// `principal_must_change_password` in `api/middleware/auth.rs`.
+    /// `must_change_password_now` in `api/middleware/auth.rs`.
     pub async fn list_subscriptions(
         &self,
         peer_instance_id: Uuid,
