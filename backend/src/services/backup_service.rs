@@ -666,7 +666,9 @@ fn archive_disk_refusal(archive: &StorageService) -> Option<crate::services::quo
 }
 
 async fn restore_to(
+    db: &PgPool,
     backend: Arc<dyn crate::storage::StorageBackend>,
+    location: &crate::storage::StorageLocation,
     key: &str,
     body: Option<BoxStream<'static, Result<Bytes>>>,
     copy_from: Option<&Arc<dyn crate::storage::StorageBackend>>,
@@ -680,6 +682,14 @@ async fn restore_to(
             ))
         }
     };
+    // #6969: wait out any fresh GC delete lease before writing, without
+    // holding a transaction across a potentially long put. A GC claim that
+    // lands after this check and deletes the object before the table pass is
+    // caught and rewritten by `BackupService::verify_restored_objects` once
+    // the restored row exists. A lease that outlasts the wait ends the object
+    // pass with an error, so no row is committed without its bytes.
+    crate::services::artifact_service::wait_for_cas_gc_delete(db, backend.as_ref(), location, key)
+        .await?;
     backend.put_stream(key, source).await?;
     Ok(backend)
 }
@@ -3218,6 +3228,7 @@ impl BackupService {
         // object whose live row no longer has the checksum the archive
         // recorded for it changed since the backup, and is kept as it is
         // (#6976).
+        let mut restored_objects = std::collections::HashSet::new();
         if options.restore_artifacts {
             if let Err(e) = self
                 .restore_objects(
@@ -3226,6 +3237,7 @@ impl BackupService {
                     &scanned.artifact_digests,
                     (limits, archive_len),
                     options.restore_database,
+                    &mut restored_objects,
                     &mut result,
                 )
                 .await
@@ -3303,6 +3315,21 @@ impl BackupService {
             }
         }
 
+        // #6969 RS2: a GC claim that ran between the object and table passes
+        // could have deleted bytes while no row named them. Now that the rows
+        // are committed, re-check each restored object behind the GC commit
+        // guard and rewrite any that GC removed from the archive.
+        if options.restore_artifacts && options.restore_database && !restored_objects.is_empty() {
+            self.verify_restored_objects(
+                storage_path,
+                (limits, archive_len),
+                &scanned.artifact_digests,
+                restored_objects,
+                &mut result,
+            )
+            .await?;
+        }
+
         // Any error above means part of the archive, or part of what the
         // operator may have expected it to hold, did not come back (#5654).
         if !result.errors.is_empty() {
@@ -3322,6 +3349,7 @@ impl BackupService {
     /// keeps that newer row.
     /// Such objects are kept as they are, are not counted as restored, and
     /// are reported in one `result.errors` entry.
+    #[allow(clippy::too_many_arguments)]
     async fn restore_objects(
         &self,
         storage_path: &str,
@@ -3329,6 +3357,7 @@ impl BackupService {
         artifact_digests: &[[u8; 32]],
         (limits, archive_len): (ExtractLimits, u64),
         restores_rows: bool,
+        restored_objects: &mut std::collections::HashSet<(StorageLocation, String)>,
         result: &mut RestoreResult,
     ) -> Result<()> {
         let mut owners = archive_artifact_owners(entries);
@@ -3421,15 +3450,35 @@ impl BackupService {
                     }
                     let write = match registry.backend_for(location) {
                         Ok(backend) => {
-                            restore_to(backend, &storage_key, body.take(), copy_from.as_ref()).await
+                            restore_to(
+                                &self.db,
+                                backend,
+                                location,
+                                &storage_key,
+                                body.take(),
+                                copy_from.as_ref(),
+                            )
+                            .await
                         }
                         Err(e) => Err(e),
                     };
                     match write {
                         Ok(backend) => {
                             copy_from.get_or_insert(backend);
+                            restored_objects.insert((location.clone(), storage_key.clone()));
                         }
                         Err(e) => {
+                            if crate::services::artifact_service::is_cas_key_busy(&e) {
+                                // A GC delete lease outlasted the guard wait:
+                                // stopping the object pass here keeps the table
+                                // pass from committing a row without bytes.
+                                return Err(AppError::ServiceUnavailable(format!(
+                                    "Storage garbage collection is still deleting {storage_key} \
+                                     in {} '{}'; retry the restore once its delete finishes \
+                                     or its lease expires",
+                                    location.backend, location.path
+                                )));
+                            }
                             restored_everywhere = false;
                             result.errors.push(format!(
                                 "Failed to restore {} to {} '{}': {}",
@@ -3460,6 +3509,160 @@ impl BackupService {
                 kept.len(),
                 capped_list(&kept, 5)
             ));
+        }
+        Ok(())
+    }
+
+    /// #6969 RS2: re-check every restored object behind the upload commit
+    /// guard once the restored rows have been committed. GC's orphan-key
+    /// re-check now sees the live row, so an object still present is safe;
+    /// one deleted in the window between the object and table passes is
+    /// rewritten from the archive. A fresh GC delete lease that outlasts the
+    /// guard wait is reported in `result.errors` rather than passed off as a
+    /// clean restore.
+    async fn verify_restored_objects(
+        &self,
+        storage_path: &str,
+        (limits, archive_len): (ExtractLimits, u64),
+        artifact_digests: &[[u8; 32]],
+        restored: std::collections::HashSet<(StorageLocation, String)>,
+        result: &mut RestoreResult,
+    ) -> Result<()> {
+        use crate::services::artifact_service::{begin_guarded_cas_commit, GuardedCasCommit};
+
+        let Some(registry) = &self.storage_registry else {
+            return Ok(());
+        };
+        let mut pending: Vec<_> = restored.into_iter().collect();
+        let mut rewrites = 0;
+        while !pending.is_empty() {
+            let mut missing = Vec::new();
+            for (location, key) in pending {
+                let outcome = match registry.backend_for(&location) {
+                    Ok(backend) => {
+                        begin_guarded_cas_commit(&self.db, backend.as_ref(), &location, &key).await
+                    }
+                    Err(e) => Err(e),
+                };
+                match outcome {
+                    Ok(GuardedCasCommit::Ready(tx)) => {
+                        tx.rollback()
+                            .await
+                            .map_err(|e| AppError::Database(e.to_string()))?;
+                    }
+                    Ok(GuardedCasCommit::Missing) => missing.push((location, key)),
+                    Err(e) => result.errors.push(format!(
+                        "Could not verify restored object {key} in {} '{}': {e}",
+                        location.backend, location.path
+                    )),
+                }
+            }
+            if missing.is_empty() {
+                return Ok(());
+            }
+            if rewrites >= 3 {
+                for (location, key) in missing {
+                    result.errors.push(format!(
+                        "Restored object {key} in {} '{}' is still absent after rewriting it from \
+                         the archive: its row was restored but its bytes were removed by storage \
+                         garbage collection",
+                        location.backend, location.path
+                    ));
+                }
+                return Ok(());
+            }
+            rewrites += 1;
+            tracing::warn!(
+                objects = missing.len(),
+                "restored objects were deleted by storage GC before their rows committed; \
+                 rewriting them from the archive"
+            );
+            self.rewrite_missing_objects(
+                registry,
+                storage_path,
+                (limits, archive_len),
+                artifact_digests,
+                &missing,
+                result,
+            )
+            .await?;
+            pending = missing;
+        }
+        Ok(())
+    }
+
+    /// Rewrite the given `(location, key)` pairs from the verified archive.
+    /// Each one is streamed to its first location and copied from there to any
+    /// other, as in the object pass; every entry is still verified by the
+    /// archive reader.
+    async fn rewrite_missing_objects(
+        &self,
+        registry: &StorageRegistry,
+        storage_path: &str,
+        (limits, archive_len): (ExtractLimits, u64),
+        artifact_digests: &[[u8; 32]],
+        missing: &[(StorageLocation, String)],
+        result: &mut RestoreResult,
+    ) -> Result<()> {
+        let wanted: std::collections::HashSet<&str> =
+            missing.iter().map(|(_, key)| key.as_str()).collect();
+        let compressed = self.archive_storage.get_stream(storage_path).await?;
+        let digests = artifact_digests.to_vec();
+        let (tx, mut restored) = mpsc::channel(1);
+        let reader = tokio::task::spawn_blocking(move || {
+            stream_artifact_entries(
+                blocking_reader(compressed),
+                limits,
+                archive_len,
+                &digests,
+                tx,
+            )
+        });
+        let mut rewritten = std::collections::HashSet::new();
+        while let Some(RestoreEntry { storage_key, body }) = restored.recv().await {
+            if !wanted.contains(storage_key.as_str()) {
+                continue;
+            }
+            let mut body = Some(body);
+            let mut copy_from = None;
+            for (location, key) in missing.iter().filter(|(_, k)| k == &storage_key) {
+                let write = match registry.backend_for(location) {
+                    Ok(backend) => {
+                        restore_to(
+                            &self.db,
+                            backend,
+                            location,
+                            key,
+                            body.take(),
+                            copy_from.as_ref(),
+                        )
+                        .await
+                    }
+                    Err(e) => Err(e),
+                };
+                match write {
+                    Ok(backend) => {
+                        copy_from.get_or_insert(backend);
+                    }
+                    Err(e) => result.errors.push(format!(
+                        "Failed to rewrite restored object {key} in {} '{}': {e}",
+                        location.backend, location.path
+                    )),
+                }
+            }
+            rewritten.insert(storage_key);
+        }
+        reader
+            .await
+            .map_err(|e| AppError::Internal(format!("restore rewrite pass: {e}")))??;
+        for (location, key) in missing {
+            if !rewritten.contains(key.as_str()) {
+                result.errors.push(format!(
+                    "Could not rewrite restored object {key} in {} '{}': it is no longer in the \
+                     archive",
+                    location.backend, location.path
+                ));
+            }
         }
         Ok(())
     }
@@ -8777,5 +8980,341 @@ mod tests {
             .await;
         let _ = std::fs::remove_dir_all(&repo_dir);
         let _ = std::fs::remove_dir_all(&global_root);
+    }
+
+    /// Craft a completed full backup carrying one archived artifact row and
+    /// its payload, owned by `repo_id` (whose live repository row supplies the
+    /// storage location for the restore).
+    async fn seed_single_artifact_backup(
+        pool: &PgPool,
+        service: &BackupService,
+        repo_id: Uuid,
+        key: &str,
+        content: &[u8],
+    ) -> Uuid {
+        let artifacts = serde_json::json!([{
+            "id": Uuid::new_v4(),
+            "repository_id": repo_id,
+            "path": format!("path/{key}"),
+            "name": "6969-race",
+            "size_bytes": content.len(),
+            "checksum_sha256": "0".repeat(64),
+            "content_type": "application/octet-stream",
+            "storage_key": key,
+            "is_deleted": false,
+            "index_pending": false,
+            "created_at": Utc::now(),
+            "updated_at": Utc::now(),
+        }]);
+        let artifacts_bytes = serde_json::to_vec(&artifacts).unwrap();
+        let tables = [("artifacts", artifacts_bytes.as_slice())];
+        let contents = [(key, content)];
+        let (_, recorded) = payload_summary(
+            tables
+                .iter()
+                .copied()
+                .chain(contents.iter().map(|(n, b)| (*n, *b))),
+        );
+        let manifest = manifest_bytes_with_checksum(&["artifacts"], &recorded);
+        let archive = build_backup_tar(&tables, &contents, &manifest).expect("build archive");
+        seed_archive_as_backup(pool, service, archive, Some(&recorded), false).await
+    }
+
+    /// #6969 blocker 2: a GC delete lease that outlasts the guard wait must
+    /// stop the object pass before any restored row is committed, so a retry
+    /// can write the bytes instead of leaving a live row with no object.
+    ///
+    /// FAILS ON `963ff84`: that version skipped the leased object, recorded a
+    /// per-object error, and went on to insert the archived row.
+    #[tokio::test]
+    async fn restore_refuses_to_commit_a_row_for_a_leased_key_6969() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::storage_service::FilesystemBackend;
+
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let archive_dir = std::env::temp_dir().join(format!("bk-6969-lease-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&archive_dir).expect("create archive dir");
+        let service = BackupService::new(
+            fx.pool.clone(),
+            Arc::new(StorageService::new(Arc::new(FilesystemBackend::new(
+                archive_dir.clone(),
+            )))),
+        )
+        .with_storage_registry(fx.state.storage_registry.clone());
+        let key = format!("generic/6969-leased/{}.bin", Uuid::new_v4().simple());
+        let content = b"leased-restore-bytes";
+        let backup_id =
+            seed_single_artifact_backup(&fx.pool, &service, fx.repo_id, &key, content).await;
+        let location = StorageLocation {
+            backend: "filesystem".into(),
+            path: fx.storage_dir.to_string_lossy().into_owned(),
+        };
+        let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(&location);
+        sqlx::query(
+            "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path, leased_at) \
+             VALUES ($1, $2, $3, NOW())",
+        )
+        .bind(&key)
+        .bind(&scope.backend)
+        .bind(&scope.path)
+        .execute(&fx.pool)
+        .await
+        .expect("seed gc delete lease");
+
+        let options = RestoreOptions {
+            restore_database: true,
+            restore_artifacts: true,
+            ..Default::default()
+        };
+        let err = service
+            .restore(backup_id, options)
+            .await
+            .expect_err("a fresh GC delete lease outlasting the guard wait stops the restore");
+        assert!(err.to_string().contains("garbage collection"), "{err}");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE storage_key = $1")
+            .bind(&key)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows, 0,
+            "no row is committed while the delete may still land"
+        );
+        assert!(
+            !crate::storage::StorageRegistry::new(
+                std::collections::HashMap::new(),
+                "filesystem".into()
+            )
+            .backend_for(&location)
+            .expect("backend")
+            .exists_at_exact_key(&key)
+            .await
+            .expect("exists"),
+            "no object is written while the delete may still land"
+        );
+
+        sqlx::query(
+            "UPDATE oci_gc_candidates SET leased_at = NULL \
+             WHERE storage_key = $1 AND storage_backend = $2 AND storage_path = $3",
+        )
+        .bind(&key)
+        .bind(&scope.backend)
+        .bind(&scope.path)
+        .execute(&fx.pool)
+        .await
+        .expect("release gc delete lease");
+        let result = service
+            .restore(
+                backup_id,
+                RestoreOptions {
+                    restore_database: true,
+                    restore_artifacts: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("retry once the lease clears");
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.artifacts_restored, 1);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE storage_key = $1")
+            .bind(&key)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(
+            fx.state
+                .storage_for_repo(&location)
+                .expect("backend")
+                .get(&key)
+                .await
+                .expect("restored bytes"),
+            Bytes::from_static(content)
+        );
+
+        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+            .bind(backup_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+        let _ = std::fs::remove_dir_all(&archive_dir);
+    }
+
+    /// A backend that runs a full storage GC for `repo_id` right after its
+    /// first `put_stream`, forcing the #6969 RS2 interleaving: the restore
+    /// writes the object, GC reclaims the soft-deleted row and deletes that
+    /// object, and only then does the restore's table pass insert the row.
+    struct GcAfterFirstPut {
+        inner: Arc<crate::storage::filesystem::FilesystemStorage>,
+        gc: crate::services::storage_gc_service::StorageGcService,
+        repo_id: Uuid,
+        fired: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::StorageBackend for GcAfterFirstPut {
+        /// A restore streams: this would hold a whole object in memory.
+        async fn put(&self, key: &str, _content: Bytes) -> Result<()> {
+            Err(AppError::Storage(format!("{key} was not streamed")))
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            crate::storage::StorageBackend::get(self.inner.as_ref(), key).await
+        }
+        async fn exists(&self, key: &str) -> Result<bool> {
+            crate::storage::StorageBackend::exists(self.inner.as_ref(), key).await
+        }
+        async fn delete(&self, key: &str) -> Result<()> {
+            crate::storage::StorageBackend::delete(self.inner.as_ref(), key).await
+        }
+        async fn get_stream(&self, key: &str) -> Result<BoxStream<'static, Result<Bytes>>> {
+            crate::storage::StorageBackend::get_stream(self.inner.as_ref(), key).await
+        }
+        async fn put_stream(
+            &self,
+            key: &str,
+            stream: BoxStream<'static, Result<Bytes>>,
+        ) -> Result<crate::storage::PutStreamResult> {
+            let result =
+                crate::storage::StorageBackend::put_stream(self.inner.as_ref(), key, stream)
+                    .await?;
+            if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let gc = self
+                    .gc
+                    .run_gc_for_repository(self.repo_id, false)
+                    .await
+                    .expect("GC runs between the restore's object and table passes");
+                assert_eq!(gc.storage_keys_deleted, 1, "{gc:?}");
+            }
+            Ok(result)
+        }
+    }
+
+    /// #6969 blocker 1: when GC claims and deletes a restored object between
+    /// the object pass and the table pass, the post-commit verification
+    /// rewrites it from the archive instead of leaving a live row with no bytes.
+    ///
+    /// FAILS ON MAIN: no verification runs after the table pass, so the object
+    /// deleted by GC stays gone while the restored row reports it as live.
+    #[tokio::test]
+    async fn restore_rewrites_an_object_deleted_by_gc_between_passes_6969() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::storage_service::FilesystemBackend;
+
+        let _gc_guard = crate::services::storage_gc_service::storage_gc_test_guard().await;
+        let _blob_gc_guard = tdh::blob_gc_serial_lock().await;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let backend_name = format!("gc-race-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        sqlx::query("UPDATE repositories SET storage_backend = $1 WHERE id = $2")
+            .bind(&backend_name)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("probe-backed repository");
+        let key = format!("generic/6969-rs2/{}.bin", Uuid::new_v4().simple());
+        let content = b"rs2-rewritten-bytes";
+        sqlx::query(
+            "INSERT INTO artifacts \
+             (repository_id, path, name, size_bytes, checksum_sha256, content_type, \
+              storage_key, updated_at, is_deleted, deleted_at) \
+             VALUES ($1, $2, 'trashed', $3, $4, 'application/octet-stream', $5, NOW(), true, \
+                     NOW() - INTERVAL '2 days')",
+        )
+        .bind(fx.repo_id)
+        .bind(format!("path/{key}"))
+        .bind(content.len() as i64)
+        .bind("0".repeat(64))
+        .bind(&key)
+        .execute(&fx.pool)
+        .await
+        .expect("seed trashed artifact row");
+        sqlx::query(
+            "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path) \
+             VALUES ($1, 'filesystem', $2)",
+        )
+        .bind(&key)
+        .bind(fx.storage_dir.to_string_lossy().into_owned())
+        .execute(&fx.pool)
+        .await
+        .expect("seed gc journal row");
+
+        let inner = Arc::new(crate::storage::filesystem::FilesystemStorage::new(
+            fx.storage_dir.clone(),
+        ));
+        let archive_dir = std::env::temp_dir().join(format!("bk-6969-rs2-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&archive_dir).expect("create archive dir");
+        let gc_registry = Arc::new(StorageRegistry::new(
+            [(
+                backend_name.clone(),
+                inner.clone() as Arc<dyn crate::storage::StorageBackend>,
+            )]
+            .into_iter()
+            .collect(),
+            "filesystem".into(),
+        ));
+        let gc = crate::services::storage_gc_service::StorageGcService::new(
+            fx.pool.clone(),
+            gc_registry.clone(),
+        );
+        let racing = Arc::new(GcAfterFirstPut {
+            inner: inner.clone(),
+            gc,
+            repo_id: fx.repo_id,
+            fired: std::sync::atomic::AtomicBool::new(false),
+        });
+        let registry = Arc::new(StorageRegistry::new(
+            [(
+                backend_name,
+                racing as Arc<dyn crate::storage::StorageBackend>,
+            )]
+            .into_iter()
+            .collect(),
+            "filesystem".into(),
+        ));
+        let service = BackupService::new(
+            fx.pool.clone(),
+            Arc::new(StorageService::new(Arc::new(FilesystemBackend::new(
+                archive_dir.clone(),
+            )))),
+        )
+        .with_storage_registry(registry.clone());
+        let backup_id =
+            seed_single_artifact_backup(&fx.pool, &service, fx.repo_id, &key, content).await;
+
+        let result = service
+            .restore(
+                backup_id,
+                RestoreOptions {
+                    restore_database: true,
+                    restore_artifacts: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("restore survives GC between its passes");
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.artifacts_restored, 1);
+        let bytes = crate::storage::StorageBackend::get(inner.as_ref(), &key)
+            .await
+            .expect("restored object survived the GC claim");
+        assert_eq!(bytes, Bytes::from_static(content));
+        let live: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM artifacts WHERE storage_key = $1 AND is_deleted = false",
+        )
+        .bind(&key)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(live, 1, "the archived row was restored");
+
+        let _ = sqlx::query("DELETE FROM backups WHERE id = $1")
+            .bind(backup_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+        let _ = std::fs::remove_dir_all(&archive_dir);
     }
 }
