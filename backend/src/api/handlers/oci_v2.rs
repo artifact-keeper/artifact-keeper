@@ -576,9 +576,11 @@ async fn validate_token(
     let token = extract_bearer_token(headers).ok_or(OciAuthError::Invalid)?;
     // Replica-safe variant (#1173): consults the DB credential-change watermark
     // so a credential change on replica A is honoured on replica B. Also
-    // returns the live user row it read (`must_change_password`).
+    // returns the live user row it read (`must_change_password`). The
+    // registry variant also accepts a per-scan token: the OCI read gates
+    // enforce its repository pin (GHSA-6cjp-mm5w-47wx).
     auth_service
-        .validate_access_token_live(&token)
+        .validate_registry_access_token_live(&token)
         .await
         .map_err(|e| OciAuthError::classify(&e))
 }
@@ -1007,8 +1009,13 @@ async fn verify_oci_credential(
             // First, try as a JWT access token. Interactive/CI JWTs carry
             // `scopes: None` (unrestricted); a JWT exchanged from a scoped API
             // token carries `Some(ceiling)` (#2430). Surface whatever the JWT
-            // carries so a laundered exchange JWT keeps its ceiling here.
-            match auth_service.validate_access_token_live(&token).await {
+            // carries so a laundered exchange JWT keeps its ceiling here. A
+            // per-scan token is accepted here, in the Bearer slot only; the
+            // read gates enforce its pin (GHSA-6cjp-mm5w-47wx).
+            match auth_service
+                .validate_registry_access_token_live(&token)
+                .await
+            {
                 Ok((claims, live)) => {
                     if oci_session_must_change(&claims, &live) {
                         return Err(OciAuthError::Invalid);
@@ -1171,12 +1178,9 @@ async fn verify_oci_credential(
                 // Repository ceiling only, like the raw-token branches: the
                 // action ceiling still rides `scopes` in the returned tuple, and
                 // `Claims.scopes` is left `None` to avoid the scope-gated-admin
-                // demotion described above. The presented JWT's `scan_pull_repo`
-                // pin (if any) is NOT carried onto the re-minted claims — as with
-                // the pre-existing `generate_tokens` here — but scan tokens reach
-                // OCI through the Bearer slot, not as a Docker password, and a
-                // dropped scan pin fails closed (the scanner bypass in the read
-                // gate simply does not engage), so this is inert.
+                // demotion described above. A per-scan token never gets here:
+                // `validate_access_token_async` refuses it, because re-minting
+                // would drop its `scan_pull_repo` pin (GHSA-6cjp-mm5w-47wx).
                 let allowed_repo_ids = claims.allowed_repo_ids.clone();
                 let user = match sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
                     .bind(claims.sub)
@@ -7392,14 +7396,19 @@ async fn token(
                 // `scan_pull_repo` and re-widen the token to pull-all. Re-issue
                 // a single-repo scan token instead. This only ever *narrows*:
                 // a normal exchange (no incoming claim) is unaffected.
+                // Capped at the presented scan token's own `exp`, as the
+                // normal swap below is (#3460): otherwise re-presenting each
+                // new scan token would renew it without limit
+                // (GHSA-6cjp-mm5w-47wx).
                 let (access_token, expires_in) =
                     if let Some(repo_key) = claims.scan_pull_repo.as_deref() {
-                        match auth_service.generate_scan_token(
+                        match auth_service.generate_scan_token_capped(
                             &user,
                             repo_key,
                             state.config.scan_token_ttl_seconds as i64,
+                            chrono::DateTime::<chrono::Utc>::from_timestamp(claims.exp, 0),
                         ) {
-                            Ok(t) => (t, state.config.scan_token_ttl_seconds),
+                            Ok(t) => t,
                             Err(_) => {
                                 return oci_error(
                                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -63415,5 +63424,320 @@ mod upstream_failure_status_7437 {
 
         env.cleanup().await;
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+}
+
+/// GHSA-6cjp-mm5w-47wx: the per-scan token is valid only on the registry
+/// pull routes, which enforce its repository pin, and a `/v2/token` swap
+/// never extends its lifetime. Every request goes through `create_router`
+/// against Postgres.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod scan_token_scope {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::api::SharedState;
+    use crate::models::user::User;
+    use crate::services::auth_service::AuthService;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use base64::Engine as _;
+    use bytes::Bytes;
+    use sqlx::PgPool;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    /// `_ak_scanner` (migration 138), a private docker repository to scan,
+    /// and an unrelated `internal` generic repository holding one artifact.
+    struct Fx {
+        pool: PgPool,
+        state: SharedState,
+        auth: AuthService,
+        scanner: User,
+        owner: Uuid,
+        target_id: Uuid,
+        target_key: String,
+        other_id: Uuid,
+        other_key: String,
+    }
+
+    const MARKER: &str = "internal artifact bytes of another repository";
+    const PATH: &str = "scan-scope/1.0.0/secret.bin";
+
+    impl Fx {
+        async fn new(pool: &PgPool) -> Self {
+            let (target_id, target_key, _) = tdh::create_repo(pool, "local", "docker").await;
+            let (other_id, other_key, other_dir) = tdh::create_repo(pool, "local", "generic").await;
+            sqlx::query(
+                "UPDATE repositories SET visibility = 'internal'::repository_visibility \
+                 WHERE id = $1",
+            )
+            .bind(other_id)
+            .execute(pool)
+            .await
+            .expect("set internal");
+            let state = tdh::build_state(pool.clone(), other_dir.to_str().unwrap());
+            let auth = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+            let scanner = auth
+                .load_scanner_identity()
+                .await
+                .expect("query scanner identity")
+                .expect("setup: _ak_scanner is seeded by migration 138");
+            let (owner, _) = tdh::create_user(pool).await;
+            let info = tdh::make_repo_info(other_id, &other_key, &other_dir, "local", None);
+            tdh::seed_artifact(
+                &state,
+                pool,
+                &info,
+                &format!("scan-scope/{other_id}"),
+                PATH,
+                "scan-scope",
+                "1.0.0",
+                "application/octet-stream",
+                Bytes::from_static(MARKER.as_bytes()),
+                owner,
+            )
+            .await;
+            Self {
+                pool: pool.clone(),
+                state,
+                auth,
+                scanner,
+                owner,
+                target_id,
+                target_key,
+                other_id,
+                other_key,
+            }
+        }
+
+        /// A scan token for the docker repository, minted exactly as the
+        /// scanners mint it.
+        fn scan_token(&self, ttl: i64) -> String {
+            self.auth
+                .generate_scan_token(&self.scanner, &self.target_key, ttl)
+                .expect("mint scan token")
+        }
+
+        async fn send(&self, req: Request<Body>) -> (StatusCode, String) {
+            let app = crate::api::routes::create_router(self.state.clone());
+            let (status, body) = tdh::send(app, req).await;
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        async fn get(&self, uri: &str, authorization: Option<String>) -> (StatusCode, String) {
+            let mut b = Request::builder().uri(uri);
+            if let Some(a) = authorization {
+                b = b.header("Authorization", a);
+            }
+            self.send(b.body(Body::empty()).unwrap()).await
+        }
+
+        async fn download(&self, bearer: Option<&str>) -> (StatusCode, String) {
+            let uri = format!("/api/v1/repositories/{}/download/{PATH}", self.other_key);
+            self.get(&uri, bearer.map(|t| format!("Bearer {t}"))).await
+        }
+
+        async fn mint_api_token(&self, bearer: &str, name: &str) -> (StatusCode, String) {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/tokens")
+                .header("Authorization", format!("Bearer {bearer}"))
+                .header("Content-Type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"name":"{name}","scopes":["read:artifacts"]}}"#
+                )))
+                .unwrap();
+            self.send(req).await
+        }
+
+        /// `GET /v2/token` with `Bearer <token>`: the token and its claims.
+        async fn swap(&self, token: &str) -> (StatusCode, Option<String>, serde_json::Value) {
+            let (status, body) = self.get("/v2/token", Some(format!("Bearer {token}"))).await;
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let tok = v["token"].as_str().map(String::from);
+            (status, tok, v)
+        }
+
+        async fn cleanup(&self) {
+            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+                .bind(self.scanner.id)
+                .execute(&self.pool)
+                .await;
+            for id in [self.target_id, self.other_id] {
+                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await;
+            }
+            tdh::cleanup_user(&self.pool, self.owner).await;
+        }
+    }
+
+    /// The audit's reproduction: a scan token pinned to one docker repository
+    /// is refused on `/api/v1`. It can neither read an unrelated `internal`
+    /// repository nor mint an API token for `_ak_scanner`. It still
+    /// authenticates on the registry routes.
+    #[tokio::test]
+    async fn scan_token_cannot_mint_an_api_token() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let _token_policy = tdh::token_policy_serial_lock().await;
+        let fx = Fx::new(&pool).await;
+        let scan = fx.scan_token(300);
+        let claims = fx.auth.scan_token_claims(&scan).expect("a scan token");
+
+        let (anon, _) = fx.download(None).await;
+        let (v2_ping, _) = fx.get("/v2/", Some(format!("Bearer {scan}"))).await;
+        let (read, read_body) = fx.download(Some(&scan)).await;
+        let (me, _) = fx
+            .get("/api/v1/auth/me", Some(format!("Bearer {scan}")))
+            .await;
+        let name = format!("scan-scope-{}", Uuid::new_v4().simple());
+        let (mint, mint_body) = fx.mint_api_token(&scan, &name).await;
+        let minted: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM api_tokens WHERE user_id = $1 AND name = $2")
+                .bind(fx.scanner.id)
+                .bind(&name)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        fx.cleanup().await;
+
+        assert_eq!(
+            claims.scan_pull_repo.as_deref(),
+            Some(fx.target_key.as_str()),
+            "setup: the token is a pinned scan token"
+        );
+        assert_eq!(
+            anon,
+            StatusCode::UNAUTHORIZED,
+            "control: the internal repository is not anonymously readable"
+        );
+        assert_eq!(
+            v2_ping,
+            StatusCode::OK,
+            "control: the scan token still authenticates on the registry"
+        );
+        assert!(
+            mint == StatusCode::UNAUTHORIZED && minted == 0,
+            "a scan token must not mint an API token for _ak_scanner: \
+             {mint} {mint_body}, rows {minted}"
+        );
+        assert_eq!(
+            (read, me),
+            (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+            "a scan token is not a session on /api/v1 (download body: {read_body})"
+        );
+        assert_ne!(read_body, MARKER);
+    }
+
+    /// Presented as a Docker password, the scan token was re-minted into a
+    /// registry token for `_ak_scanner` without its pin. It is refused there
+    /// now; only the Bearer slot takes it.
+    #[tokio::test]
+    async fn scan_token_is_not_a_docker_password() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let scan = fx.scan_token(300);
+        let basic = |user: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{scan}"))
+            )
+        };
+        let (exchange, body) = fx.get("/v2/token", Some(basic(&fx.scanner.username))).await;
+        let (ping, _) = fx.get("/v2/", Some(basic(&fx.scanner.username))).await;
+        let (bearer_swap, _, _) = fx.swap(&scan).await;
+        fx.cleanup().await;
+
+        assert_eq!(
+            bearer_swap,
+            StatusCode::OK,
+            "control: the Bearer slot still exchanges a scan token"
+        );
+        assert_eq!(
+            (exchange, ping),
+            (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+            "a scan token is not a Docker password (/v2/token body: {body})"
+        );
+    }
+
+    /// The audit's T-068: the `/v2/token` Bearer swap re-issued a scan token
+    /// with the full scan TTL, so re-presenting it renewed access without
+    /// limit. It is capped at the presented token's `exp` now, like the
+    /// non-scan swap, and keeps the pin.
+    #[tokio::test]
+    async fn v2_token_scan_swap_is_capped() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let now = chrono::Utc::now().timestamp();
+
+        // Control: a plain user JWT with 60 s left is capped on the same swap.
+        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+            .bind(fx.owner)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("load owner");
+        let short = fx
+            .auth
+            .generate_tokens_with_scope_capped(
+                &user,
+                None,
+                None,
+                chrono::DateTime::from_timestamp(now + 60, 0),
+            )
+            .unwrap()
+            .access_token;
+        let (ctl_status, ctl_tok, _) = fx.swap(&short).await;
+        let ctl_left = ctl_tok
+            .and_then(|t| fx.auth.validate_access_token(&t).ok())
+            .map(|c| c.exp - now);
+
+        let scan = fx.scan_token(60);
+        let presented = fx.auth.scan_token_claims(&scan).unwrap();
+        let (s1, t1, v1) = fx.swap(&scan).await;
+        let c1 = t1
+            .as_deref()
+            .and_then(|t| fx.auth.scan_token_claims(t).ok());
+        let (s2, t2, _) = match t1.as_deref() {
+            Some(t) => fx.swap(t).await,
+            None => (StatusCode::UNAUTHORIZED, None, serde_json::Value::Null),
+        };
+        let c2 = t2
+            .as_deref()
+            .and_then(|t| fx.auth.scan_token_claims(t).ok());
+        let ttl = fx.state.config.scan_token_ttl_seconds;
+        fx.cleanup().await;
+
+        assert_eq!(ctl_status, StatusCode::OK, "control: the user swap works");
+        assert!(
+            matches!(ctl_left, Some(l) if l <= 61),
+            "control: the non-scan swap is capped: {ctl_left:?}"
+        );
+        assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK), "{v1}");
+        let (c1, c2) = (c1.expect("a scan token"), c2.expect("a scan token"));
+        assert_eq!(
+            (c1.scan_pull_repo.as_deref(), c2.scan_pull_repo.as_deref()),
+            (Some(fx.target_key.as_str()), Some(fx.target_key.as_str())),
+            "the swap keeps the pin"
+        );
+        assert!(
+            c1.exp <= presented.exp && c2.exp <= presented.exp,
+            "a scan token with {}s left must not swap into one with {}s, then {}s left \
+             (scan_token_ttl_seconds {ttl})",
+            presented.exp - now,
+            c1.exp - now,
+            c2.exp - now
+        );
+        assert!(
+            v1["expires_in"].as_u64().is_some_and(|e| e <= 61),
+            "expires_in reports the capped lifetime: {}",
+            v1["expires_in"]
+        );
     }
 }

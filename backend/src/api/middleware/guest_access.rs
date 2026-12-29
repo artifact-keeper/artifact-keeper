@@ -31,6 +31,12 @@
 //! envelope with a `Bearer` challenge naming this registry's token endpoint, so
 //! the allowlist has nothing left to work around there.
 //!
+//! On an OCI read (`GET`/`HEAD` under `/v2`) a `Bearer` is validated the way
+//! the OCI routes validate it, which also accepts the built-in image scan's
+//! per-scan token (GHSA-6cjp-mm5w-47wx); the read routes then hold that token
+//! to the one repository it was minted for. Everywhere else the guard refuses
+//! a per-scan token, as the general validator does.
+//!
 //! **`/v2/token` is the exception, and the guard cannot decide it.** The guard
 //! resolves credentials from request headers. The token endpoint is where
 //! credentials are *exchanged*, and one of the shapes reaching it — the OAuth2
@@ -93,7 +99,7 @@ use crate::api::extractors::request_base_url_from_request;
 use crate::api::middleware::auth::{
     extract_ticket_from_query, extract_visibility_token, extracted_basic_credentials,
     is_browser_request, record_basic_refusal, service_unavailable_response,
-    try_resolve_auth_outcome_deferring_audit, AuthOutcome,
+    try_resolve_auth_outcome_deferring_audit, AuthOutcome, ExtractedToken,
 };
 use crate::api::middleware::oci_errors::{is_oci_v2_path, oci_unauthorized_response};
 use crate::services::auth_service::AuthService;
@@ -334,6 +340,12 @@ fn is_repository_download_path(path: &str) -> bool {
         .is_some_and(|(key, _)| !key.is_empty() && !key.contains('/'))
 }
 
+/// A read on the OCI Distribution surface: `GET` or `HEAD` under `/v2`.
+fn is_oci_read(method: &axum::http::Method, path: &str) -> bool {
+    (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
+        && is_oci_v2_path(path)
+}
+
 /// Middleware that blocks unauthenticated requests when guest access is
 /// disabled server-wide. See module docs for behaviour and allowlist.
 pub async fn guest_access_guard(
@@ -379,6 +391,28 @@ pub async fn guest_access_guard(
     // Inner middlewares re-resolve and populate request extensions for handlers
     // on requests that pass the guard.
     let extracted = extract_visibility_token(&request);
+    // The built-in image scan pulls with a per-scan token, which the general
+    // validator refuses (GHSA-6cjp-mm5w-47wx) and only the OCI read routes
+    // accept, holding it to its repository pin. So on an OCI read, a Bearer
+    // is checked the way those routes check it. This passes nothing the
+    // guard would not pass with guest access on: the route's own
+    // authentication still decides. Writes and every other surface keep the
+    // general validator below, which refuses a scan token.
+    if is_oci_read(request.method(), path) {
+        if let ExtractedToken::Bearer(token) = extracted {
+            match state
+                .auth_service
+                .validate_registry_access_token_live(token)
+                .await
+            {
+                Ok(_) => return next.run(request).await,
+                Err(e) if e.is_db_unavailable() => return service_unavailable_response(),
+                // Not a valid access token: resolved below like any other
+                // credential (an API token or a base64 pair in the Bearer).
+                Err(_) => {}
+            }
+        }
+    }
     // Local decision only (#4933). This global layer runs BEFORE the inner
     // middlewares and must not bind against the directory: a Basic request to
     // the management API or `/v2` would otherwise cause directory traffic and
@@ -484,6 +518,33 @@ pub async fn public_repository_count(pool: &sqlx::PgPool) -> sqlx::Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- is_oci_read (GHSA-6cjp-mm5w-47wx) --
+
+    #[test]
+    fn oci_read_is_get_or_head_under_v2_only() {
+        use axum::http::Method;
+        for p in [
+            "/v2",
+            "/v2/",
+            "/v2/repo/app/manifests/v1",
+            "/v2/repo/app/blobs/sha256:ab",
+        ] {
+            assert!(is_oci_read(&Method::GET, p), "{p}");
+            assert!(is_oci_read(&Method::HEAD, p), "{p}");
+        }
+        for m in [Method::PUT, Method::POST, Method::PATCH, Method::DELETE] {
+            assert!(!is_oci_read(&m, "/v2/repo/app/manifests/v1"), "{m}");
+        }
+        for p in [
+            "/api/v1/repositories",
+            "/v2x",
+            "/npm/repo/pkg",
+            "/api/v1/auth/me",
+        ] {
+            assert!(!is_oci_read(&Method::GET, p), "{p}");
+        }
+    }
 
     // -- is_allowlisted --
 
