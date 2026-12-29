@@ -532,25 +532,24 @@ pub(crate) async fn curation_global_serial_lock() -> CurationGlobalSerialGuard {
 /// Advisory-lock key for [`path_stats_serial_lock`] (#2601).
 ///
 /// Distinct from the other test lock keys and from the application advisory
-/// locks (including the `hashtext('repository_path_storage_stats_rebuild')`
-/// transaction lock the rebuild itself takes), so the path-stats test cluster
+/// locks (including the per-repository transaction lock the rebuild itself
+/// takes), so the path-stats test cluster
 /// serializes only against itself.
 const PATH_STATS_TEST_LOCK_KEY: i64 = 0x5053_2601; // "PS" + issue #2601
 
 /// Cross-process serialization guard for the DB-backed path-stats tests
 /// (#2601).
 ///
-/// `StorageStatsService::recompute_path_stats` rebuilds the WHOLE
-/// `repository_path_storage_stats` table (delete + reinsert in one
-/// transaction), taking row locks across every repository's rows and FK
-/// key-share locks on `repositories`. A peer test's `cleanup` (DELETE FROM
-/// repositories, which cascades into the same stats rows) ordered against a
-/// concurrent rebuild is a textbook two-table deadlock, and a repo deleted
-/// between the rebuild's snapshot and its insert surfaces as an FK violation.
-/// A Postgres *session* advisory lock — mirroring [`scan_dedup_serial_lock`]
-/// — makes every path-stats test contend for one key, so only one runs its
-/// seed → rebuild → assert → cleanup critical section at a time. The lock
-/// releases when the guard drops (connection closes), including on panic.
+/// `StorageStatsService::recompute_path_stats` rebuilds one repository at a
+/// time (delete + reinsert per repository transaction), taking row locks on
+/// that repository's stats rows and a KEY SHARE lock on its `repositories`
+/// row. A peer test's `cleanup` (DELETE FROM repositories, which cascades into
+/// the same stats rows) ordered against a concurrent rebuild can deadlock, and
+/// a repo deleted mid-rebuild is a race the service must tolerate. A Postgres
+/// *session* advisory lock — mirroring [`scan_dedup_serial_lock`] — makes every
+/// path-stats test contend for one key, so only one runs its seed → rebuild →
+/// assert → cleanup critical section at a time. The lock releases when the
+/// guard drops (connection closes), including on panic.
 pub struct PathStatsSerialGuard {
     _conn: Option<sqlx::PgConnection>,
 }
@@ -722,7 +721,7 @@ pub(crate) async fn placeholder_sweep_serial_lock() -> PlaceholderSweepSerialGua
 /// [`path_stats_serial_lock`] serializes the path-stats tests against each
 /// other, but suites that do NOT take that lock still delete repositories
 /// concurrently (their `cleanup`), which can deadlock against — or FK-abort —
-/// a whole-table rebuild that has already snapshotted the deleted repo. Both
+/// a recompute that has already snapshotted the deleted repo. Both
 /// are transient orderings (the scheduler's answer in production is simply
 /// the next tick), so the test helper retries a few times rather than letting
 /// unrelated suite noise flake these assertions. `full` additionally runs the
