@@ -2162,6 +2162,41 @@ fn go_zip_identity(
     }
 }
 
+/// The pin an on-demand rescan of a file cached in a Go repository grades as
+/// (#7574): the `module@version` its cache path names, when the bytes are that
+/// module zip by the checks a pull runs, so the scan prepares and grades it
+/// exactly as a pull does. `Ok(None)` for a cached file that is not a zip.
+///
+/// `Err` when the coordinate cannot be established, or the stored verdict was
+/// graded as another one. The rescan is then inconclusive: an unpinned scan
+/// would grade the module's `go.mod` requirements as installed packages.
+pub(crate) fn rescan_go_zip_pin(
+    path: &str,
+    bytes: &Bytes,
+    stored_pin: Option<&str>,
+) -> Result<Option<crate::services::scanner_service::ExpectedComponent>, String> {
+    use crate::api::handlers::proxy_scan_archive::ArchiveIdentity;
+    if !path.to_ascii_lowercase().ends_with(".zip") {
+        return Ok(None);
+    }
+    let Ok(GoProxyRequest::Zip { module, version }) = parse_path(path) else {
+        return Err("the cached path names no module version".to_string());
+    };
+    if let Some(entry) = crate::services::archive_entry_paths::duplicated_entry_path(path, bytes) {
+        return Err(format!("more than one entry at {entry}"));
+    }
+    match go_zip_identity(&module, &version, bytes) {
+        ArchiveIdentity::Pinned(pin) => match stored_pin {
+            Some(stored) if stored != pin.pin_identity() => {
+                Err(format!("the stored verdict was graded as {stored}"))
+            }
+            _ => Ok(Some(pin)),
+        },
+        ArchiveIdentity::Disagrees(why) | ArchiveIdentity::Unreadable(why) => Err(why),
+        ArchiveIdentity::ContentGraded => Err("the module zip has no pin".to_string()),
+    }
+}
+
 /// How `zip` fails to be the module zip of `module@version`, or `None` when
 /// it is one: a readable zip whose every entry is under `module@version/` and
 /// whose `go.mod`, if it has one, declares `module`.

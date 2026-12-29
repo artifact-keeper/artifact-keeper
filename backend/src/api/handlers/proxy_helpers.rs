@@ -13224,7 +13224,9 @@ pub(crate) enum ProxyScanInconclusive {
     /// request-pinned coordinate (an OS package of a release, a Go, Composer
     /// or Conan coordinate), and the unpinned rescan did not find it at least
     /// as severe. A rescan cannot name that coordinate, so retrying cannot
-    /// help; a pull through the proxy re-grades it.
+    /// help; a pull through the proxy re-grades it. Also an OS package with no
+    /// release, or a Go zip that is not the module version its cache path names:
+    /// neither is scanned.
     RequestPinned,
     /// Another scan recorded a verdict for the same bytes while this one ran,
     /// and this one would serve more than it, or did not read the whole archive
@@ -13594,7 +13596,9 @@ fn queued_scan_wait(state: &crate::api::SharedState) -> std::time::Duration {
 /// A rescan has no request coordinate, so it pins only an operating-system
 /// package, on the release `expected` carries (the one its stored verdict was
 /// graded on, else the one its own metadata names; see
-/// [`rescan_os_package_pin`](crate::api::handlers::proxy_scan_archive::rescan_os_package_pin)).
+/// [`rescan_os_package_pin`](crate::api::handlers::proxy_scan_archive::rescan_os_package_pin)),
+/// and a Go module zip, on the version its cache path names (#7574, see
+/// [`rescan_go_zip_pin`](crate::api::handlers::goproxy::rescan_go_zip_pin)).
 /// It records its verdict exactly as an inline scan would, except where it
 /// would overrule a stored blocking verdict it graded less of (see
 /// [`rescan_replacement`]):
@@ -13661,7 +13665,8 @@ pub(crate) enum RescanReplacement {
 ///   #5628). An OS package is graded against the release its request names
 ///   (`rpm|openssl-libs|…|rhel:9`), and a Go, Composer or Conan archive as
 ///   the coordinate its request names. A rescan that graded that same
-///   coordinate (`rescan_pin`: an OS package pinned on its stored release)
+///   coordinate (`rescan_pin`: an OS package pinned on its stored release, a
+///   Go module zip on the version its cache path names)
 ///   graded the same thing, so its verdict replaces the stored one in either
 ///   direction. Any other rescan has no request, so it grades the bytes as
 ///   no release and no coordinate: a `.rpm` still catalogs its own header
