@@ -3120,7 +3120,6 @@ async fn npm_meta_keys_answer(
     let mut seen_key_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut remote_without_keys = false;
     let mut any_unreachable = false;
-    let mut refusals: Vec<String> = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
 
     for member in &members {
@@ -3171,31 +3170,50 @@ async fn npm_meta_keys_answer(
                         }
                     }
                 }
-                // The upstream publishes no keys: its packages are unsigned.
+                // Definitive non-answers: no keys from this member, without
+                // failing the whole Virtual. A private upstream that rejects
+                // anonymous keys requests (401/403), a registry that disallows
+                // GET (405), a removed endpoint (410), an AK Local on main
+                // (501), and a keyless registry (404/400) all name the member's
+                // key state; npm only needs the keys of the other members.
                 StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST => remote_without_keys = true,
-                // Any other answer says nothing about this member's key set,
-                // so neither advertising nor denying keys would be honest.
+                status @ (StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::GONE
+                | StatusCode::NOT_IMPLEMENTED) => {
+                    debug!(
+                        member_key = %member.key,
+                        %status,
+                        "npm keys endpoint: member contributes no keys"
+                    );
+                }
+                // Any other answer is a transient failure: its key set is
+                // unknown, so fail closed with a 503 when no keys can be
+                // determined at all.
                 status => unreadable.push(format!("member '{}' answered {status}", member.key)),
             },
-            MetaUpstreamOutcome::Refused(reason) => refusals.push(reason),
+            MetaUpstreamOutcome::Refused(reason) | MetaUpstreamOutcome::Denied(reason) => {
+                debug!(
+                    member_key = %member.key,
+                    %reason,
+                    "npm keys endpoint: member contributes no keys"
+                );
+            }
             MetaUpstreamOutcome::Unreachable => any_unreachable = true,
         }
     }
 
-    if any_unreachable || !refusals.is_empty() {
-        return Err(virtual_meta_failure(
-            repo_key,
-            NPM_KEYS_ENDPOINT,
-            any_unreachable,
-            &refusals,
-        ));
-    }
-    if !unreadable.is_empty() {
+    if any_unreachable || !unreadable.is_empty() {
         return Err(npm_meta_error(
             StatusCode::SERVICE_UNAVAILABLE,
             format!(
                 "cannot determine the npm signing keys of virtual repository '{repo_key}': {}",
-                unreadable.join("; ")
+                if unreadable.is_empty() {
+                    "an upstream was unreachable".to_string()
+                } else {
+                    unreadable.join("; ")
+                }
             ),
         ));
     }
@@ -29704,6 +29722,73 @@ mod npm_signing_6603_tests {
         fx.teardown().await;
 
         assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+    }
+
+    /// A private or otherwise refusing Remote must not mask the keys of the
+    /// other members: `npm audit signatures` aborts on any keys error other
+    /// than 404/400, so definitive non-answers contribute no keys instead.
+    #[tokio::test]
+    async fn virtual_serves_other_keys_when_a_member_refuses_answers_6603_db() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for status in [401, 403, 405, 410, 501] {
+            let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+                return;
+            };
+            let upstream_keys = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/-/npm/v1/keys"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "keys": [{
+                        "keyid": "SHA256:upstream",
+                        "keytype": "ecdsa-sha2-nistp256",
+                        "scheme": "ecdsa-sha2-nistp256",
+                        "key": "cmVtb3Rl",
+                    }]
+                })))
+                .mount(&upstream_keys)
+                .await;
+            let upstream_refusing = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/-/npm/v1/keys"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&upstream_refusing)
+                .await;
+            let (k1, _, d1) =
+                tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream_keys.uri(), 1)
+                    .await;
+            let (k2, _, d2) = tdh::attach_remote_member(
+                &fx.pool,
+                fx.repo_id,
+                "npm",
+                &upstream_refusing.uri(),
+                2,
+            )
+            .await;
+            let signing = signing();
+            let _ = fx.state.npm_signing.set(signing.clone());
+            let app = fx.router_with_auth(super::router());
+            let (resp_status, body) =
+                tdh::send(app, tdh::get(format!("/{}/-/npm/v1/keys", fx.repo_key))).await;
+            remove_member(&fx, k1, d1).await;
+            remove_member(&fx, k2, d2).await;
+            fx.teardown().await;
+
+            assert_eq!(resp_status, StatusCode::OK, "status {status}: {body:?}");
+            let keys: serde_json::Value = serde_json::from_slice(&body).expect("keys JSON");
+            let key_ids: Vec<&str> = keys["keys"]
+                .as_array()
+                .expect("keys array")
+                .iter()
+                .filter_map(|k| k["keyid"].as_str())
+                .collect();
+            assert!(key_ids.contains(&"SHA256:upstream"), "status {status}: {key_ids:?}");
+            assert!(
+                key_ids.contains(&signing.key_entry()["keyid"].as_str().unwrap()),
+                "status {status}: {key_ids:?}"
+            );
+        }
     }
 
     /// A member that answers neither keys nor "no keys" leaves the Virtual's
