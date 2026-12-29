@@ -1710,7 +1710,7 @@ fn manifest_digest_reference_matches(reference: &str, computed_digest: &str) -> 
 /// Checked against the raw reference text, so a percent-escape (`a%20b`) is
 /// not a tag: this registry does not percent-decode references, so accepting
 /// one would store a name no conforming client can address (#5869).
-fn is_valid_oci_tag(tag: &str) -> bool {
+pub(crate) fn is_valid_oci_tag(tag: &str) -> bool {
     let bytes = tag.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 128

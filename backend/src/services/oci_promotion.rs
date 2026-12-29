@@ -301,13 +301,21 @@ impl PreparedOciImage {
         digests
     }
 
+    /// This image with its root recorded in the target under `tag` instead
+    /// of the promoted reference (#7507). The children keep their digests.
+    pub(crate) fn with_root_tag(mut self, tag: &str) -> Self {
+        self.reference = tag.to_string();
+        self
+    }
+
     /// Record the image for `target_repo_id` inside the caller's transaction:
     /// the `oci_blobs` rows, then every manifest through
     /// [`persist_tag_and_refs_in_tx`] (the same tag, reference and
     /// `oci_manifests` writes a push makes). Child manifests are recorded
     /// under their digest, with their own `artifacts` row, exactly as a
     /// by-digest push records them; the root is recorded under the promoted
-    /// reference and its `artifacts` row is left to the caller.
+    /// reference (or [`Self::with_root_tag`]'s) and its `artifacts` row is
+    /// left to the caller.
     pub(crate) async fn register_in_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

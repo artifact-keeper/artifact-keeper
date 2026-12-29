@@ -626,6 +626,7 @@ mod tests {
                     artifact_id: src.artifact,
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
         };
@@ -684,6 +685,7 @@ mod tests {
                 artifact_id: hidden.artifact,
                 skip_policy_check: true,
                 notes: None,
+                target_tag: None,
             }),
         )
         .await;
@@ -719,6 +721,7 @@ mod tests {
                 target_repository: Some(tgt.key.clone()),
                 skip_policy_check: false,
                 notes: None,
+                target_tag: None,
             }),
         )
         .await;
@@ -730,6 +733,7 @@ mod tests {
                 target_repository: Some(tgt.key.clone()),
                 skip_policy_check: false,
                 notes: None,
+                target_tag: None,
             }),
         )
         .await;

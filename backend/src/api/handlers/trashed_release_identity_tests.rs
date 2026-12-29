@@ -730,6 +730,7 @@ async fn run_copy(
                     target_repository,
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -745,6 +746,7 @@ async fn run_copy(
                     artifact_ids: vec![source_id],
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;

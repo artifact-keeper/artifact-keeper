@@ -64,6 +64,13 @@ pub struct ApprovalRequest {
     pub skip_policy_check: bool,
     /// Free-text justification
     pub notes: Option<String>,
+    /// Docker/OCI image manifests only: the tag the image gets in the target
+    /// when the request is approved, as `target_tag` on the single-artifact
+    /// promote route (#7507). Must match `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`
+    /// and needs a target other than the source.
+    #[serde(default)]
+    #[schema(example = "0.11.2")]
+    pub target_tag: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -96,6 +103,10 @@ pub struct ApprovalResponse {
     /// a request filed before requests recorded it; such a request cannot be
     /// approved and must be filed again.
     pub artifact_checksum_sha256: Option<String>,
+    /// The tag the image gets in the target when this request is approved
+    /// (#7507). Null for a promotion under the source's reference, and when
+    /// the caller cannot read the target repository.
+    pub target_tag: Option<String>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -158,6 +169,7 @@ struct ApprovalRow {
     policy_result: Option<serde_json::Value>,
     notes: Option<String>,
     artifact_checksum_sha256: Option<String>,
+    target_tag: Option<String>,
     // Joined columns
     source_repo_key: Option<String>,
     target_repo_key: Option<String>,
@@ -178,6 +190,7 @@ impl ApprovalRow {
         if !target_readable {
             response.target_repository = String::new();
             response.policy_result = None;
+            response.target_tag = None;
         }
         if !names_visible {
             response.requested_by_username = None;
@@ -203,6 +216,7 @@ impl ApprovalRow {
             policy_result: self.policy_result,
             notes: self.notes,
             artifact_checksum_sha256: self.artifact_checksum_sha256,
+            target_tag: self.target_tag,
         }
     }
 }
@@ -331,13 +345,17 @@ pub(crate) fn approval_required_conflict(outcome: &ApprovalConsumeOutcome) -> Ap
 /// An approval authorizes the bytes it was filed for
 /// (`artifact_checksum_sha256`), not the artifact id: once the artifact is
 /// overwritten in place (same id, new bytes) its approval no longer matches,
-/// and a request recorded without a checksum matches nothing.
+/// and a request recorded without a checksum matches nothing. It also
+/// authorizes the tag it was filed for (#7507): `target_tag` must be the
+/// request's, so a request without one (every request older than migration
+/// 515) spends only for a promotion without `target_tag`.
 pub(crate) async fn try_consume_approval(
     db: impl sqlx::PgExecutor<'_>,
     artifact_id: Uuid,
     source_repo_id: Uuid,
     target_repo_id: Uuid,
     checksum_sha256: &str,
+    target_tag: Option<&str>,
 ) -> Result<u64> {
     let result = sqlx::query(
         r#"
@@ -349,6 +367,7 @@ pub(crate) async fn try_consume_approval(
               AND source_repo_id = $2
               AND target_repo_id = $3
               AND artifact_checksum_sha256 = $4::bpchar
+              AND target_tag IS NOT DISTINCT FROM $5
               AND status = 'approved'
               AND consumed_at IS NULL
             ORDER BY reviewed_at DESC NULLS LAST
@@ -361,6 +380,7 @@ pub(crate) async fn try_consume_approval(
     .bind(source_repo_id)
     .bind(target_repo_id)
     .bind(checksum_sha256.trim())
+    .bind(target_tag)
     .execute(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -368,8 +388,9 @@ pub(crate) async fn try_consume_approval(
     Ok(result.rows_affected())
 }
 
-/// The approval rows for one `(artifact, source, target)` pair, counted
-/// against the bytes `checksum_sha256` a promotion would copy.
+/// The approval rows for one `(artifact, source, target)` pair and
+/// `target_tag`, counted against the bytes `checksum_sha256` a promotion
+/// would copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
 struct ApprovalCounts {
     /// APPROVED + unconsumed, for these bytes: consumable.
@@ -388,6 +409,7 @@ async fn approval_counts(
     source_repo_id: Uuid,
     target_repo_id: Uuid,
     checksum_sha256: &str,
+    target_tag: Option<&str>,
 ) -> Result<ApprovalCounts> {
     sqlx::query_as(
         r#"
@@ -404,12 +426,14 @@ async fn approval_counts(
         WHERE artifact_id = $1
           AND source_repo_id = $2
           AND target_repo_id = $3
+          AND target_tag IS NOT DISTINCT FROM $5
         "#,
     )
     .bind(artifact_id)
     .bind(source_repo_id)
     .bind(target_repo_id)
     .bind(checksum_sha256.trim())
+    .bind(target_tag)
     .fetch_one(db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))
@@ -436,6 +460,7 @@ pub(crate) async fn require_and_consume_approval(
     source_repo_id: Uuid,
     target_repo_id: Uuid,
     checksum_sha256: &str,
+    target_tag: Option<&str>,
 ) -> Result<()> {
     let claimed = try_consume_approval(
         &mut *conn,
@@ -443,6 +468,7 @@ pub(crate) async fn require_and_consume_approval(
         source_repo_id,
         target_repo_id,
         checksum_sha256,
+        target_tag,
     )
     .await?;
     if claimed == 1 {
@@ -458,6 +484,7 @@ pub(crate) async fn require_and_consume_approval(
         source_repo_id,
         target_repo_id,
         checksum_sha256,
+        target_tag,
     )
     .await?;
     Err(approval_required_conflict(&classify_approval_consume(
@@ -479,6 +506,7 @@ pub(crate) async fn require_consumable_approval(
     source_repo_id: Uuid,
     target_repo_id: Uuid,
     checksum_sha256: &str,
+    target_tag: Option<&str>,
 ) -> Result<()> {
     let counts = approval_counts(
         db,
@@ -486,6 +514,7 @@ pub(crate) async fn require_consumable_approval(
         source_repo_id,
         target_repo_id,
         checksum_sha256,
+        target_tag,
     )
     .await?;
     if counts.ready > 0 {
@@ -627,6 +656,7 @@ const SELECT_APPROVAL: &str = r#"
         pa.policy_result,
         pa.notes,
         pa.artifact_checksum_sha256,
+        pa.target_tag,
         sr.key AS source_repo_key,
         tr.key AS target_repo_key,
         tr.visibility AS target_visibility,
@@ -684,6 +714,7 @@ async fn require_source_grant_for_request(
     request_body = ApprovalRequest,
     responses(
         (status = 201, description = "Approval request created", body = ApprovalResponse),
+        (status = 400, description = "Validation error (repository shape, a `target_tag` that is not a valid OCI tag, names the source as the target, or is set on an artifact that is not a Docker/OCI image manifest)", body = crate::api::openapi::ErrorResponse),
         (status = 403, description = "The token has neither `write:artifacts` nor `promote:artifacts`", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Artifact not found, or the source or target repository does not exist or is not visible to the caller", body = crate::api::openapi::ErrorResponse),
         (status = 409, description = "Pending approval already exists", body = crate::api::openapi::ErrorResponse),
@@ -766,12 +797,15 @@ pub async fn request_approval(
     )
     .await?;
     validate_promotion_repos(&source_repo, &target_repo)?;
+    if let Some(tag) = req.target_tag.as_deref() {
+        super::promotion::validate_target_tag(tag, source_repo.id, target_repo.id)?;
+    }
 
     // Verify the artifact exists in the source repo, and read the bytes the
     // request is for: the request records them, and only those bytes can be
     // approved and promoted under it.
-    let (checksum_sha256,): (String,) = sqlx::query_as(
-        "SELECT checksum_sha256 FROM artifacts \
+    let (checksum_sha256, path, storage_key): (String, String, String) = sqlx::query_as(
+        "SELECT checksum_sha256, path, storage_key FROM artifacts \
          WHERE id = $1 AND repository_id = $2 AND is_deleted = false",
     )
     .bind(req.artifact_id)
@@ -781,6 +815,10 @@ pub async fn request_approval(
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("Artifact not found in source repository".to_string()))?;
     let checksum_sha256 = checksum_sha256.trim().to_string();
+    // `target_tag` is for an image (#7507): a 400 for anything else.
+    if let Some(tag) = req.target_tag.as_deref() {
+        super::promotion::oci_retag(&path, &storage_key, tag)?;
+    }
 
     // Check for an existing pending approval for the same artifact + repos
     // and the same bytes. A pending request for bytes the artifact no longer
@@ -856,9 +894,9 @@ pub async fn request_approval(
         INSERT INTO promotion_approvals (
             id, artifact_id, source_repo_id, target_repo_id,
             requested_by, requested_at, status, policy_result,
-            skip_policy_check, notes, artifact_checksum_sha256
+            skip_policy_check, notes, artifact_checksum_sha256, target_tag
         )
-        VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10)
+        VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, $11)
         "#,
     )
     .bind(id)
@@ -871,6 +909,7 @@ pub async fn request_approval(
     .bind(req.skip_policy_check)
     .bind(&req.notes)
     .bind(&checksum_sha256)
+    .bind(&req.target_tag)
     .execute(&state.db)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
@@ -903,6 +942,7 @@ pub async fn request_approval(
             policy_result,
             notes: req.notes,
             artifact_checksum_sha256: Some(checksum_sha256),
+            target_tag: req.target_tag,
         }),
     ))
 }
@@ -1067,10 +1107,11 @@ pub async fn get_approval(
     ),
     request_body = ReviewRequest,
     responses(
-        (status = 200, description = "Promotion approved and executed", body = ApprovalResponse),
+        (status = 200, description = "Promotion approved and executed. A request filed with `target_tag` registers the image in the target under that tag", body = ApprovalResponse),
+        (status = 400, description = "Validation error (an `expected_checksum_sha256` that is not a sha256, or a request with `target_tag` whose artifact is not a Docker/OCI image manifest)", body = crate::api::openapi::ErrorResponse),
         (status = 403, description = "Admin access required", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Approval request not found", body = crate::api::openapi::ErrorResponse),
-        (status = 409, description = "Approval already reviewed", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "Approval already reviewed, the artifact holds other bytes, or the request's `target_tag` already names a manifest in the target", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1096,11 +1137,12 @@ pub async fn approve_promotion(
         requested_by: Uuid,
         status: String,
         artifact_checksum_sha256: Option<String>,
+        target_tag: Option<String>,
     }
 
     let approval: SimpleRow = sqlx::query_as(
         "SELECT id, artifact_id, source_repo_id, target_repo_id, requested_by, status, \
-         artifact_checksum_sha256 FROM promotion_approvals WHERE id = $1",
+         artifact_checksum_sha256, target_tag FROM promotion_approvals WHERE id = $1",
     )
     .bind(approval_id)
     .fetch_optional(&state.db)
@@ -1213,6 +1255,27 @@ pub async fn approve_promotion(
     ) {
         return Err(refusal);
     }
+    // Where the copy lands: the source's path, or for a request filed with
+    // `target_tag` the image under that tag (#7507).
+    let retag = approval
+        .target_tag
+        .as_deref()
+        .map(|tag| {
+            crate::api::handlers::promotion::oci_retag(&artifact.path, &artifact.storage_key, tag)
+        })
+        .transpose()?;
+    let (copy_path, copy_name, copy_version) = match &retag {
+        Some(retag) => (
+            retag.path.clone(),
+            retag.name.clone(),
+            Some(retag.version.clone()),
+        ),
+        None => (
+            artifact.path.clone(),
+            artifact.name.clone(),
+            artifact.version.clone(),
+        ),
+    };
 
     // A held or rejected source (or, for a manifest, any alias of its digest)
     // is refused as a download of it would be, before anything is copied.
@@ -1333,11 +1396,30 @@ pub async fn approve_promotion(
     crate::services::rpm_layout::validate_copy(
         &state.db,
         target_repo.id,
-        &artifact.path,
+        &copy_path,
         &artifact.checksum_sha256,
         &artifact.storage_key,
     )
     .await?;
+
+    // #7507: the tag must be free in the target. One that already names this
+    // manifest leaves nothing to copy, so there is nothing to approve either.
+    if let Some(tag) = approval.target_tag.as_deref() {
+        if crate::api::handlers::promotion::target_tag_names_this_manifest(
+            &state.db,
+            target_repo.id,
+            &copy_path,
+            &artifact.checksum_sha256,
+            tag,
+        )
+        .await?
+        {
+            return Err(AppError::Conflict(format!(
+                "Tag {tag} already names this manifest in the target repository, so \
+                 approving would copy nothing. Reject the request instead."
+            )));
+        }
+    }
 
     // Cross-repository write guard (#2511): the approval-execute copy re-uses the
     // SOURCE artifact's flat storage key when writing into the TARGET repo. On a
@@ -1363,7 +1445,7 @@ pub async fn approve_promotion(
         &state.db,
         &target_repo.format,
         target_repo.id,
-        &artifact.path,
+        &copy_path,
         artifact.checksum_sha256.trim(),
     )
     .await?;
@@ -1373,7 +1455,7 @@ pub async fn approve_promotion(
         &state.db,
         &target_repo.format,
         target_repo.id,
-        (&artifact.name, artifact.version.as_deref(), &artifact.path),
+        (&copy_name, copy_version.as_deref(), &copy_path),
     )
     .await?;
 
@@ -1383,7 +1465,7 @@ pub async fn approve_promotion(
     let reserved = match crate::api::handlers::promotion::reserve_promotion_target(
         &state.db,
         &target_repo,
-        &artifact.path,
+        &copy_path,
         &artifact.storage_key,
         &artifact.checksum_sha256,
     )
@@ -1391,7 +1473,7 @@ pub async fn approve_promotion(
     {
         crate::api::handlers::promotion::TargetReservation::Free(tx) => tx,
         crate::api::handlers::promotion::TargetReservation::Taken(taken) => {
-            return Err(taken.conflict(&artifact.path, &artifact.storage_key))
+            return Err(taken.conflict(&copy_path, &artifact.storage_key))
         }
     };
 
@@ -1424,7 +1506,23 @@ pub async fn approve_promotion(
     )
     .await
     {
-        Ok(image) => image,
+        // `target_tag` names the root in the target, so an image is required.
+        Ok(None) if retag.is_some() => {
+            crate::api::handlers::promotion::journal_unrecorded_copy(
+                &state.db,
+                &target_repo,
+                &artifact.storage_key,
+                None,
+            )
+            .await;
+            return Err(AppError::Validation(
+                crate::api::handlers::promotion::NOT_AN_OCI_IMAGE.to_string(),
+            ));
+        }
+        Ok(image) => image.map(|image| match approval.target_tag.as_deref() {
+            Some(tag) => image.with_root_tag(tag),
+            None => image,
+        }),
         Err(error) => {
             crate::api::handlers::promotion::journal_unrecorded_copy(
                 &state.db,
@@ -1537,9 +1635,9 @@ pub async fn approve_promotion(
         )
         .bind(new_artifact_id)
         .bind(target_repo.id)
-        .bind(&artifact.path)
-        .bind(&artifact.name)
-        .bind(&artifact.version)
+        .bind(&copy_path)
+        .bind(&copy_name)
+        .bind(&copy_version)
         .bind(artifact.size_bytes)
         .bind(&artifact.checksum_sha256)
         .bind(&artifact.checksum_md5)
@@ -1554,7 +1652,7 @@ pub async fn approve_promotion(
             if e.to_string().contains("duplicate key") {
                 AppError::Conflict(format!(
                     "Artifact already exists in target repository: {}",
-                    artifact.path
+                    copy_path
                 ))
             } else {
                 AppError::Database(e.to_string())
@@ -1572,9 +1670,9 @@ pub async fn approve_promotion(
             r#"
             INSERT INTO promotion_history (
                 id, artifact_id, source_repo_id, target_repo_id,
-                promoted_by, policy_result, notes
+                promoted_by, policy_result, notes, source_tag, target_tag
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             "#,
         )
         .bind(promotion_id)
@@ -1584,6 +1682,8 @@ pub async fn approve_promotion(
         .bind(auth.user_id)
         .bind(build_promotion_history_metadata(&approval_id.to_string()))
         .bind(&req.notes)
+        .bind(retag.as_ref().map(|r| r.source_reference.as_str()))
+        .bind(&approval.target_tag)
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1621,7 +1721,7 @@ pub async fn approve_promotion(
         &state,
         new_artifact_id,
         target_repo.id,
-        &artifact.path,
+        &copy_path,
         artifact.size_bytes,
         auth.user_id,
     )
@@ -1649,6 +1749,7 @@ pub async fn approve_promotion(
             "artifact_id": approval.artifact_id,
             "artifact_path": artifact.path,
             "artifact_checksum_sha256": artifact.checksum_sha256.trim(),
+            "target_tag": approval.target_tag,
             "source_repository": source_repo_key.0,
             "target_repository": target_repo_key.0,
             "requested_by": approval.requested_by,
@@ -2086,7 +2187,7 @@ mod tests {
             .find("require_visible_for_action(")
             .expect("request_approval must gate the source repo's visibility (xtenant)");
         let probe = body
-            .find("SELECT checksum_sha256 FROM artifacts")
+            .find("SELECT checksum_sha256, path, storage_key FROM artifacts")
             .expect("artifact existence probe not found");
         assert!(
             gate < probe,
@@ -2401,6 +2502,7 @@ mod tests {
             policy_result: None,
             notes: Some("Test".to_string()),
             artifact_checksum_sha256: Some("a".repeat(64)),
+            target_tag: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["status"], "pending");
@@ -2427,6 +2529,7 @@ mod tests {
             policy_result: Some(serde_json::json!({"passed": true})),
             notes: None,
             artifact_checksum_sha256: None,
+            target_tag: None,
         };
         let json = serde_json::to_value(&resp).unwrap();
         assert_eq!(json["status"], "approved");
@@ -2501,6 +2604,7 @@ mod tests {
             policy_result: None,
             notes: Some("test notes".to_string()),
             artifact_checksum_sha256: Some("c".repeat(64)),
+            target_tag: None,
             source_repo_key: Some("staging-maven".to_string()),
             target_repo_key: Some("release-maven".to_string()),
             target_visibility: None,
@@ -2533,6 +2637,7 @@ mod tests {
             policy_result: Some(serde_json::json!({"passed": false})),
             notes: None,
             artifact_checksum_sha256: None,
+            target_tag: None,
             source_repo_key: None,
             target_repo_key: None,
             target_visibility: None,
@@ -3492,6 +3597,7 @@ mod tests {
                 artifact_id: artifact,
                 skip_policy_check: false,
                 notes: Some("pr3812".to_string()),
+                target_tag: None,
             };
             async fn pending(pool: &PgPool, src: Uuid) -> i64 {
                 let (n,): (i64,) = sqlx::query_as(
@@ -3582,6 +3688,7 @@ mod tests {
                     artifact_id: artifact,
                     skip_policy_check: false,
                     notes: Some("pr3812p".to_string()),
+                    target_tag: None,
                 }),
             )
             .await;
@@ -4753,6 +4860,7 @@ mod tests {
                         artifact_id: artifact,
                         skip_policy_check: true,
                         notes: None,
+                        target_tag: None,
                     }),
                 )
             };
@@ -5083,6 +5191,7 @@ mod tests {
                     target_repository: Some(tgt_key.clone()),
                     skip_policy_check: true,
                     notes: None,
+                    target_tag: None,
                 }),
             )
             .await;
@@ -5159,6 +5268,7 @@ mod tests {
                             target_repository: Some(tgt_key.clone()),
                             skip_policy_check: true,
                             notes: None,
+                            target_tag: None,
                         }),
                     )
                     .await
@@ -5854,6 +5964,7 @@ mod tests {
                 s.src,
                 s.tgt,
                 &s.checksum,
+                None,
             )
             .await;
             assert!(res.is_ok(), "an approved+unconsumed row must be consumable");
@@ -5881,6 +5992,7 @@ mod tests {
                 s.src,
                 s.tgt,
                 &s.checksum,
+                None,
             )
             .await;
             assert!(first.is_ok(), "first consume must succeed");
@@ -5891,6 +6003,7 @@ mod tests {
                 s.src,
                 s.tgt,
                 &s.checksum,
+                None,
             )
             .await;
             match second {
@@ -5917,7 +6030,7 @@ mod tests {
             let _pending =
                 make_pending_approval(&s.pool, s.artifact, s.src, s.tgt, s.requester).await;
             assert_eq!(
-                approval_counts(&s.pool, s.artifact, s.src, s.tgt, &s.checksum)
+                approval_counts(&s.pool, s.artifact, s.src, s.tgt, &s.checksum, None)
                     .await
                     .expect("count pending")
                     .pending,
@@ -5931,6 +6044,7 @@ mod tests {
                 s.src,
                 s.tgt,
                 &s.checksum,
+                None,
             )
             .await;
             match res {
@@ -5955,7 +6069,7 @@ mod tests {
                 return;
             };
             assert_eq!(
-                approval_counts(&s.pool, s.artifact, s.src, s.tgt, &s.checksum)
+                approval_counts(&s.pool, s.artifact, s.src, s.tgt, &s.checksum, None)
                     .await
                     .expect("count pending")
                     .pending,
@@ -5969,6 +6083,7 @@ mod tests {
                 s.src,
                 s.tgt,
                 &s.checksum,
+                None,
             )
             .await;
             assert!(
@@ -6007,13 +6122,15 @@ mod tests {
                     s.checksum.as_str()
                 };
                 let precheck =
-                    require_consumable_approval(&s.pool, s.artifact, s.src, s.tgt, promoting).await;
+                    require_consumable_approval(&s.pool, s.artifact, s.src, s.tgt, promoting, None)
+                        .await;
                 let consume = require_and_consume_approval(
                     &mut s.pool.acquire().await.expect("conn"),
                     s.artifact,
                     s.src,
                     s.tgt,
                     promoting,
+                    None,
                 )
                 .await;
                 outcomes.push((recorded.is_some(), precheck, consume));
@@ -6060,6 +6177,7 @@ mod tests {
                 s.src,
                 s.tgt,
                 &s.checksum,
+                None,
             )
             .await;
             assert!(
