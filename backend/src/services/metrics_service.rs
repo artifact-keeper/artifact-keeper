@@ -490,6 +490,9 @@ pub fn record_artifact_downloads(repo_key: &str, format: &str, count: u64) {
 /// every proxied `HEAD`) with `hit`, `miss` and `negative_hit`. Before
 /// #5322 only the buffered path counted, so streamed serves never moved the
 /// counter. A cache-only probe that falls through to a fetch counts once.
+/// The cache-only Maven SHA-1 probe for a JAR's checksum header does not
+/// count. A HEAD that then fetches an uncached sidecar still counts that
+/// separate buffered lookup.
 ///
 ///   * `hit` -- valid cached body returned to the caller
 ///   * `miss` -- streaming path: no servable entry (absent, evicted, or stale
