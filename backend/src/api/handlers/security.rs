@@ -4502,7 +4502,8 @@ fn rescan_inconclusive_response(
             message: "A rescan cannot grade this package. It is graded against the release \
                       or coordinate a request names, and the rescan either has none to grade \
                       it on (an operating-system package with no stored verdict graded on a \
-                      release, that names none itself) or did not find it at least as severe \
+                      release, that names none itself, or a Go zip that is not the module \
+                      version its path names) or did not find it at least as severe \
                       as the stored verdict. Pull the package through the proxy to grade it. \
                       The stored verdict, if there is one, is unchanged."
                 .to_string(),
@@ -4605,7 +4606,8 @@ fn stored_pin_for_rescan<R, C>(
             coordinate the request named -- a Go, Composer or Conan coordinate, \
             or a `.deb`, `.rpm` or `.apk` of a release -- and the rescan did not \
             grade it as that coordinate nor find it at least as severe. Or the \
-            object is a Debian, RPM or Alpine package with no release to grade \
+            object is a zip in a Go repository that is not the module version its \
+            path names, or a Debian, RPM or Alpine package with no release to grade \
             it on: no stored verdict, or one graded without a release, and a \
             package that names none; the engine is then not run. Pull the \
             package through the proxy to grade it; never carries `Retry-After`), or \
@@ -4713,7 +4715,11 @@ async fn rescan_proxy_cached_path(
     // `FileRequiringCatalog` mode: a zero-finding scan in which the engine
     // cataloged nothing is inconclusive and the stored verdict stands.
     //
-    // An operating-system package is the exception: the engine grades one only
+    // A Go module zip is an exception: its cache path names the coordinate and
+    // the zip itself confirms it, so it is graded as a pull grades it, or not at
+    // all when they do not agree (#7574, see `rescan_go_zip_pin`).
+    //
+    // An operating-system package is the other: the engine grades one only
     // against a release, so it is graded as the inline gate graded it when the
     // release can be established, and otherwise not at all. Catalog or not, an
     // unpinned scan of one finds nothing, which says nothing.
@@ -4767,23 +4773,38 @@ async fn rescan_proxy_cached_path(
     } else {
         crate::api::handlers::proxy_scan_archive::content_is_os_package_named(&path, &bytes)
     };
-    if os_pin.is_none() && names_os_package {
-        tracing::warn!(
-            repo_id = %repo.id, path = %path,
-            "proxy rescan: no distribution release for this operating-system package; \
-             inconclusive, stored verdict unchanged"
-        );
-        // No retry can succeed either, so this answers as a verdict a rescan
-        // cannot re-grade does (#5628): the next pull through the proxy
-        // names the release and grades it.
-        shorten_rescan_slot(repo.id, PROXY_RESCAN_FAILURE_COOLDOWN);
-        let retry_after = remaining_rescan_cooldown(repo.id);
-        return Ok(rescan_inconclusive_response(
-            ProxyScanInconclusive::RequestPinned,
-            retry_after,
-            budget,
-        ));
-    }
+    let go_pin = if repo.format.handler_key() == "go" {
+        super::goproxy::rescan_go_zip_pin(&path, &bytes, stored_pin.as_deref())
+    } else {
+        Ok(None)
+    };
+    let pin = match go_pin {
+        Ok(None) if os_pin.is_none() && names_os_package => {
+            Err("no distribution release for this operating-system package".to_string())
+        }
+        Ok(go_pin) => Ok(os_pin.or(go_pin)),
+        Err(why) => Err(why),
+    };
+    let pin = match pin {
+        Ok(pin) => pin,
+        Err(why) => {
+            tracing::warn!(
+                repo_id = %repo.id, path = %path, reason = %why,
+                "proxy rescan: the package cannot be graded as what a pull requests; \
+                 inconclusive, stored verdict unchanged"
+            );
+            // No retry can succeed either, so this answers as a verdict a rescan
+            // cannot re-grade does (#5628): the next pull through the proxy
+            // names the release and grades it.
+            shorten_rescan_slot(repo.id, PROXY_RESCAN_FAILURE_COOLDOWN);
+            let retry_after = remaining_rescan_cooldown(repo.id);
+            return Ok(rescan_inconclusive_response(
+                ProxyScanInconclusive::RequestPinned,
+                retry_after,
+                budget,
+            ));
+        }
+    };
     // An image is graded on its layers, never on its manifest read as a file:
     // one that also reads as a lockfile would be recorded as a clean image.
     // Only a pull, which has the layers, grades it.
@@ -4805,7 +4826,7 @@ async fn rescan_proxy_cached_path(
             budget,
         ));
     }
-    let mode = if os_pin.is_some() {
+    let mode = if pin.is_some() {
         crate::api::handlers::proxy_helpers::ProxyScanMode::File
     } else if crate::services::scanner_service::proxy_rescan_requires_catalog(
         repo.format.handler_key(),
@@ -4825,7 +4846,7 @@ async fn rescan_proxy_cached_path(
         &digest,
         &synthetic,
         &bytes,
-        os_pin.as_ref(),
+        pin.as_ref(),
         &mode,
         budget,
     )
@@ -8456,8 +8477,114 @@ mod tests {
         }
     }
 
-    /// #5628, end to end on a format whose rescan reaches the engine: a Go
-    /// module graded `vulnerable` as the coordinate its request named. The
+    /// #7574: a rescan of a cached Go module zip is graded as the module version
+    /// its path names, like a pull, so it can clear or confirm a verdict graded
+    /// as that version. When the zip is not that version, or the path names
+    /// none, the engine is not run and the stored verdict stands.
+    #[tokio::test]
+    async fn rescan_of_a_go_module_zip_is_graded_as_a_pull_grades_it_7574() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::scanner_service::test_helpers::{MockCveRescan, VersionedCveScanner};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        const PIN: &str = "go|k8s.io/api|v0.37.1";
+        let clean = MockCveRescan::Cataloged("k8s.io/api", "v0.37.1");
+        let vulnerable = MockCveRescan::CatalogedVulnerable("k8s.io/api", "v0.37.1");
+        let zip_path = "k8s.io/api/@v/v0.37.1.zip";
+        // (path, stored pin, engine result, want code, want verdict, want scans);
+        // the zip is always the one of v0.37.1.
+        let cases = [
+            (zip_path, PIN, clean, None, PROXY_STATE_CLEAN, 1),
+            (zip_path, PIN, vulnerable, None, PROXY_STATE_VULNERABLE, 1),
+            (
+                "k8s.io/api/@v/v0.38.0.zip",
+                "go|k8s.io/api|v0.38.0",
+                clean,
+                Some("RESCAN_REQUEST_PINNED"),
+                PROXY_STATE_VULNERABLE,
+                0,
+            ),
+            (
+                "k8s.io/api.zip",
+                PIN,
+                clean,
+                Some("RESCAN_REQUEST_PINNED"),
+                PROXY_STATE_VULNERABLE,
+                0,
+            ),
+        ];
+        for (path, stored, engine, want_code, want_verdict, want_scans) in cases {
+            let label = format!("{path}, want {want_verdict}");
+            let fx = ProxyScanFixture::with_format(pool.clone(), "go").await;
+            let content = bytes::Bytes::from(
+                crate::services::archive_entry_paths::test_support::zip_with(&[
+                    (
+                        "k8s.io/api@v0.37.1/go.mod",
+                        &b"module k8s.io/api\n\nrequire golang.org/x/net v0.57.0\n"[..],
+                    ),
+                    (
+                        "k8s.io/api@v0.37.1/x.go",
+                        format!("package x // {}\n", Uuid::new_v4()).as_bytes(),
+                    ),
+                ]),
+            );
+            let digest = seed_cached_verdict_3396(
+                &fx,
+                path,
+                &content,
+                None,
+                PROXY_STATE_VULNERABLE,
+                Some(3),
+                Some(stored),
+            )
+            .await;
+            // A finding at least as severe as the stored one replaces it.
+            sqlx::query(
+                "UPDATE proxy_scan_results SET max_severity = 'high' WHERE checksum_sha256 = $1",
+            )
+            .bind(&digest)
+            .execute(&pool)
+            .await
+            .expect("set the stored severity");
+            let (scanner, scans) = VersionedCveScanner::counting(Some("grype-test"), engine);
+            let scanner: std::sync::Arc<dyn crate::services::scanner_service::Scanner> =
+                std::sync::Arc::new(scanner);
+            let state = scanner_state_with(&fx, vec![scanner], path, content.clone(), |_| {}).await;
+            let resp = call_rescan(state, &fx, path)
+                .await
+                .expect("a rescan answers with a built response");
+            let status = resp.status();
+            let body = json_body(resp).await;
+            let (row, stored_pin, _) =
+                crate::services::proxy_scan_service::ProxyScanService::new(pool.clone())
+                    .lookup_verdict_with_pin(
+                        &digest,
+                        crate::api::handlers::proxy_helpers::PROXY_SCAN_TYPE,
+                    )
+                    .await
+                    .expect("read the stored verdict")
+                    .expect("a stored verdict");
+            release_rescan_slot(fx.repo_id);
+            fx.cleanup(&[digest]).await;
+            assert_eq!(
+                scans.load(std::sync::atomic::Ordering::SeqCst),
+                want_scans,
+                "{label}"
+            );
+            let want_status = match want_code {
+                Some(_) => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                None => axum::http::StatusCode::OK,
+            };
+            assert_eq!(status, want_status, "{label}: {body}");
+            assert_eq!(body["code"].as_str(), want_code, "{label}");
+            assert_eq!(row.verdict, want_verdict, "{label}");
+            assert_eq!(stored_pin.as_deref(), Some(stored), "{label}");
+        }
+    }
+
+    /// #5628, end to end on a format whose rescan reaches the engine: a Composer
+    /// package graded `vulnerable` as the coordinate its request named. The
     /// rescan cannot name the coordinate, runs the engine unpinned and finds
     /// nothing. That `clean` must not replace the verdict: 503
     /// `RESCAN_REQUEST_PINNED`, and the verdict and its pin stand.
@@ -8469,11 +8596,11 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let fx = ProxyScanFixture::with_format(pool.clone(), "go").await;
-        let pin = ExpectedComponent::new(ComponentEcosystem::Go, "golang.org/x/net", "v0.2.0")
+        let fx = ProxyScanFixture::with_format(pool.clone(), "composer").await;
+        let pin = ExpectedComponent::new(ComponentEcosystem::Composer, "acme/net", "0.2.0")
             .pin_identity();
-        let path = "golang.org/x/net/@v/v0.2.0.zip";
-        let content = bytes::Bytes::from(format!("go module zip {}", Uuid::new_v4()));
+        let path = "dist/acme/net/0.2.0/ref.zip";
+        let content = bytes::Bytes::from(format!("composer dist {}", Uuid::new_v4()));
         let digest = seed_cached_verdict_3396(
             &fx,
             path,
@@ -8488,7 +8615,7 @@ mod tests {
         // only the request pin stands between it and the stored verdict.
         let scanner = VersionedCveScanner::new(
             Some("grype-test"),
-            MockCveRescan::Cataloged("golang.org/x/net", "v0.2.0"),
+            MockCveRescan::Cataloged("acme/net", "0.2.0"),
         );
         let scans = scanner.scans.clone();
         let scanner: std::sync::Arc<dyn crate::services::scanner_service::Scanner> =
@@ -8530,8 +8657,8 @@ mod tests {
     /// at least as severe (stored `high`, rescan `high`) is recorded, under
     /// the stored pin.
     ///
-    /// On a Go coordinate: since GHSA-x3mh-8r9w-7f29 a rescan of an
-    /// operating-system package is pinned on its release or not run, so the
+    /// On a Composer coordinate: a rescan of an operating-system package
+    /// (GHSA-x3mh-8r9w-7f29) or a Go module zip (#7574) is pinned or not run, so the
     /// unpinned case is only reachable for the other request-pinned formats.
     #[tokio::test]
     async fn rescan_at_a_lower_severity_keeps_a_request_pinned_verdict_and_its_pin_5628() {
@@ -8546,15 +8673,15 @@ mod tests {
             }
             None => return,
         };
-        let fx = ProxyScanFixture::with_format(pool.clone(), "go").await;
-        let pin = ExpectedComponent::new(ComponentEcosystem::Go, "golang.org/x/net", "v0.1.0")
+        let fx = ProxyScanFixture::with_format(pool.clone(), "composer").await;
+        let pin = ExpectedComponent::new(ComponentEcosystem::Composer, "acme/net", "0.1.0")
             .pin_identity();
         let pss = crate::services::proxy_scan_service::ProxyScanService::new(pool.clone());
         let mut digests = Vec::new();
         let mut outcomes = Vec::new();
         for (n, stored_severity) in ["critical", "high"].into_iter().enumerate() {
-            let path = format!("golang.org/x/net{n}/@v/v0.1.0.zip");
-            let content = bytes::Bytes::from(format!("go module zip {}", Uuid::new_v4()));
+            let path = format!("dist/acme/net{n}/0.1.0/ref.zip");
+            let content = bytes::Bytes::from(format!("composer dist {}", Uuid::new_v4()));
             let digest = seed_cached_verdict_3396(
                 &fx,
                 &path,
@@ -8576,7 +8703,7 @@ mod tests {
             // One `High` finding, cataloged as itself.
             let scanner = std::sync::Arc::new(VersionedCveScanner::new(
                 Some("grype-test"),
-                MockCveRescan::CatalogedVulnerable("golang.org/x/net", "v0.1.0"),
+                MockCveRescan::CatalogedVulnerable("acme/net", "0.1.0"),
             ))
                 as std::sync::Arc<dyn crate::services::scanner_service::Scanner>;
             let state =
