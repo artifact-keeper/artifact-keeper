@@ -254,7 +254,15 @@ pass that finds another replica holding the lock is skipped, not queued.
 The removal scan walks `oci_manifests` in primary-key order and answers each
 row with index lookups on `oci_tags`, `oci_manifest_refs`,
 `manifest_blob_refs`, `oci_manifests` and `artifacts`, so its cost grows with
-the table, not with `artifacts`.
+the table, not with `artifacts`. One statement examines at most 1000 rows.
+
+`OCI_MANIFESTS_RECONCILE_STATEMENT_TIMEOUT_SECS` (default 30, `0` disables)
+limits each scan statement and each statement that removes a stale row, also
+when the storage GC removes it. A window of rows that times out is tried again
+with 100 rows and then skipped until the next pass; after five skipped windows
+in a row the sweep stops. If the warning `stale-row scan timed out` repeats
+for the same rows, run `ANALYZE` on the five tables above, then raise the
+limit.
 
 ## Metrics
 
@@ -262,7 +270,7 @@ the table, not with `artifacts`.
 |---|---|---|
 | `ak_oci_manifests_reconcile_rows_added_total` | counter | Rows added for manifests that had none. |
 | `ak_oci_manifests_reconcile_rows_removed_total` | counter | Rows removed for manifests that are no longer addressable, by the reconcile or by the GC's blob-ref prune. |
-| `ak_oci_manifests_reconcile_failures_total` | counter | Candidates that could not be added (unreadable or mismatching body) or rows that could not be removed. Retried next pass. |
+| `ak_oci_manifests_reconcile_failures_total` | counter | Candidates that could not be added (unreadable or mismatching body), rows that could not be removed, and scan windows skipped after a timeout. Retried next pass. |
 | `ak_oci_manifest_reads_without_row_total` | counter | Digest reads on a hosted repository served from a tag because the manifest has no row yet. |
 
 A healthy instance settles at zero additions per pass once the upgrade is
