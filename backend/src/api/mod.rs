@@ -557,11 +557,15 @@ impl AppState {
         self.proxy_service = Some(proxy_service);
     }
 
-    /// Set the age-gate service for proxy registry quality gates.
+    /// Set the age-gate service for proxy registry quality gates. Its review
+    /// decisions invalidate this state's computed npm packuments (#7400).
     pub fn set_age_gate_service(
         &mut self,
         age_gate_service: Arc<crate::services::age_gate_service::AgeGateService>,
     ) {
+        if let Some(cache) = &self.npm_packument_cache {
+            age_gate_service.attach_npm_packument_cache(cache.clone());
+        }
         self.age_gate_service = Some(age_gate_service);
     }
 
