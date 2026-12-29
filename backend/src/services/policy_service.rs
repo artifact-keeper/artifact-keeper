@@ -1117,8 +1117,12 @@ impl PolicyService {
             return Ok(PolicyResult {
                 allowed: true,
                 violations: vec![],
+                repository_policy: false,
             });
         }
+        let repository_policy = policies
+            .iter()
+            .any(|p| p.repository_id == Some(repository_id));
 
         let mut violations = Vec::new();
 
@@ -1304,6 +1308,7 @@ impl PolicyService {
         Ok(PolicyResult {
             allowed: violations.is_empty(),
             violations,
+            repository_policy,
         })
     }
 
@@ -2126,6 +2131,7 @@ mod tests {
         let result = PolicyResult {
             allowed: true,
             violations: vec![],
+            repository_policy: false,
         };
         assert!(result.allowed);
         assert!(result.violations.is_empty());
@@ -2139,6 +2145,7 @@ mod tests {
                 "Policy 'strict': artifact has not been scanned".to_string(),
                 "Policy 'no-critical': 3 findings at or above critical severity".to_string(),
             ],
+            repository_policy: false,
         };
         assert!(!result.allowed);
         assert_eq!(result.violations.len(), 2);
@@ -3205,6 +3212,7 @@ mod tests {
         let result = PolicyResult {
             allowed: false,
             violations: vec!["test violation".to_string()],
+            repository_policy: false,
         };
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["allowed"], false);
@@ -3348,6 +3356,7 @@ mod tests {
         let result = PolicyResult {
             allowed: violations.is_empty(),
             violations,
+            repository_policy: false,
         };
         assert!(result.allowed);
     }
@@ -3358,6 +3367,7 @@ mod tests {
         let result = PolicyResult {
             allowed: violations.is_empty(),
             violations,
+            repository_policy: false,
         };
         assert!(!result.allowed);
     }

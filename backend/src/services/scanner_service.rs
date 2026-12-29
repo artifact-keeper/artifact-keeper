@@ -13897,7 +13897,11 @@ pub(crate) fn post_scan_status_decision(
                 reason: Some(p.violations.join("; ")),
             };
         }
-        let state = crate::services::quarantine_service::status_after_scan(findings_count > 0);
+        // #7137: every policy allowed it and one is the repository's own
+        let state = crate::services::quarantine_service::status_after_scan(
+            findings_count > 0,
+            policy.is_some_and(|p| p.allowed && p.repository_policy),
+        );
         return PostScanDecision {
             status: state.as_str().to_string(),
             clear_until: true,
@@ -15539,6 +15543,7 @@ mod tests {
             Some(&crate::models::security::PolicyResult {
                 allowed: false,
                 violations: vec!["Policy 'demo-cve-gate': severity over threshold".into()],
+                repository_policy: true,
             }),
             false,
         );
@@ -15576,12 +15581,28 @@ mod tests {
         assert!(d.clear_until);
         assert_eq!(d.status, "rejected");
 
-        // An *allowed* policy result must not change that outcome either.
+        // An *allowed* result of global policies alone must not change that
+        // outcome either.
         let ok = crate::models::security::PolicyResult {
             allowed: true,
             violations: vec![],
+            repository_policy: false,
         };
         let d = post_scan_status_decision(Some("quarantined"), 0, Some(&ok), true);
+        assert_eq!(d.status, "released");
+        let d = post_scan_status_decision(Some("quarantined"), 1, Some(&ok), true);
+        assert_eq!(d.status, "rejected");
+    }
+
+    #[test]
+    fn test_post_scan_status_timed_hold_released_within_the_repository_policy_7137() {
+        let ok = crate::models::security::PolicyResult {
+            allowed: true,
+            violations: vec![],
+            repository_policy: true,
+        };
+        let d = post_scan_status_decision(Some("quarantined"), 3, Some(&ok), true);
+        assert!(d.clear_until);
         assert_eq!(d.status, "released");
     }
 
@@ -15597,6 +15618,7 @@ mod tests {
         let violated = crate::models::security::PolicyResult {
             allowed: false,
             violations: vec!["Policy 'sig-required': artifact is unsigned".into()],
+            repository_policy: true,
         };
         let d = post_scan_status_decision(Some("quarantined"), 0, Some(&violated), true);
         assert_eq!(d.status, "quarantined");
@@ -15636,6 +15658,7 @@ mod tests {
         let ok = crate::models::security::PolicyResult {
             allowed: true,
             violations: vec![],
+            repository_policy: true,
         };
         assert_eq!(
             post_scan_status_decision(None, 1, Some(&ok), false).status,
@@ -17269,6 +17292,207 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    /// #7137, through the scanner set's writes: a scan that ends an upload hold
+    /// releases the artifact when every applicable policy allows it and one is
+    /// the repository's own. With global policies only, a disabled own policy
+    /// or none, any finding still rejects, and a violation of any policy holds
+    /// it for good. A set is never released before its last scanner reports.
+    #[tokio::test]
+    async fn upload_hold_follows_the_repository_policy_severity_limit_7137() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::finding_acknowledgements::{AckActor, FindingAcknowledgementService};
+
+        struct Case {
+            label: &'static str,
+            own: Option<(bool, &'static str)>,
+            global: Option<&'static str>,
+            // scan type, finding severity, acknowledged
+            scans: &'static [(&'static str, &'static str, bool)],
+            expected: (&'static str, bool),
+        }
+        let cases = [
+            Case {
+                label: "own-high-low",
+                own: Some((true, "high")),
+                global: None,
+                scans: &[("dependency", "low", false)],
+                expected: ("released", false),
+            },
+            Case {
+                label: "own-high-high",
+                own: Some((true, "high")),
+                global: None,
+                scans: &[("dependency", "high", false)],
+                expected: ("quarantined", false),
+            },
+            Case {
+                label: "own-disabled-low",
+                own: Some((false, "high")),
+                global: None,
+                scans: &[("dependency", "low", false)],
+                expected: ("rejected", false),
+            },
+            Case {
+                label: "no-policy-low",
+                own: None,
+                global: None,
+                scans: &[("dependency", "low", false)],
+                expected: ("rejected", false),
+            },
+            Case {
+                label: "global-high-only-low",
+                own: None,
+                global: Some("high"),
+                scans: &[("dependency", "low", false)],
+                expected: ("rejected", false),
+            },
+            Case {
+                label: "own-high-global-low-low",
+                own: Some((true, "high")),
+                global: Some("low"),
+                scans: &[("dependency", "low", false)],
+                expected: ("quarantined", false),
+            },
+            Case {
+                label: "own-high-acknowledged-high",
+                own: Some((true, "high")),
+                global: None,
+                scans: &[("dependency", "high", true)],
+                expected: ("released", false),
+            },
+            Case {
+                label: "own-low-info",
+                own: Some((true, "low")),
+                global: None,
+                scans: &[("dependency", "info", false)],
+                expected: ("released", false),
+            },
+            Case {
+                label: "own-high-set-low-then-high",
+                own: Some((true, "high")),
+                global: None,
+                scans: &[("dependency", "low", false), ("image", "high", false)],
+                expected: ("quarantined", false),
+            },
+        ];
+
+        let mut failures = Vec::new();
+        for case in &cases {
+            let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+                return;
+            };
+            if let Some((enabled, max_severity)) = case.own {
+                sqlx::query(
+                    "INSERT INTO scan_policies (name, repository_id, max_severity, \
+                                                block_unscanned, block_on_fail, is_enabled) \
+                     VALUES ($1, $2, $3, false, false, $4)",
+                )
+                .bind(format!("own-7137-{}", case.label))
+                .bind(fx.repo_id)
+                .bind(max_severity)
+                .bind(enabled)
+                .execute(&fx.pool)
+                .await
+                .expect("insert own scan policy");
+            }
+            let artifact_id = Uuid::new_v4();
+            let until = Some(Utc::now() + chrono::Duration::hours(1));
+            insert_test_artifact(&fx, artifact_id, case.label, Some("quarantined"), until).await;
+
+            // A global policy applies to every repository, so it lives only
+            // for the few statements of this case.
+            let global_id = match case.global {
+                Some(max_severity) => Some(
+                    sqlx::query_scalar::<_, Uuid>(
+                        "INSERT INTO scan_policies (name, repository_id, max_severity, \
+                                                    block_unscanned, block_on_fail, is_enabled) \
+                         VALUES ($1, NULL, $2, false, false, true) RETURNING id",
+                    )
+                    .bind(format!("global-7137-{}-{}", case.label, Uuid::new_v4()))
+                    .bind(max_severity)
+                    .fetch_one(&fx.pool)
+                    .await
+                    .expect("insert global scan policy"),
+                ),
+                None => None,
+            };
+
+            let scanner = scanner_for_fixture(&fx);
+            let mut set = ScanSetQuarantine::default();
+            let mut during = Vec::new();
+            for (scan_type, severity, acknowledged) in case.scans {
+                let scan_id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, \
+                                               status, findings_count, completed_at) \
+                     VALUES ($1, $2, $3, $4, 'completed', 1, NOW())",
+                )
+                .bind(scan_id)
+                .bind(artifact_id)
+                .bind(fx.repo_id)
+                .bind(scan_type)
+                .execute(&fx.pool)
+                .await
+                .expect("insert completed scan");
+                let finding_id: Uuid = sqlx::query_scalar(
+                    "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, \
+                                                cve_id, affected_component, affected_version) \
+                     VALUES ($1, $2, $3, 'CVE-2026-7137 in libfoo', 'CVE-2026-7137', \
+                             'libfoo', '1.0') RETURNING id",
+                )
+                .bind(scan_id)
+                .bind(artifact_id)
+                .bind(severity)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("insert finding");
+                if *acknowledged {
+                    FindingAcknowledgementService::new(fx.pool.clone())
+                        .acknowledge_finding(
+                            finding_id,
+                            &AckActor::system(),
+                            Some("accepted for #7137"),
+                            Default::default(),
+                        )
+                        .await
+                        .expect("acknowledge finding");
+                }
+                scanner
+                    .update_quarantine_status_in_set(artifact_id, None, 1, &mut set)
+                    .await
+                    .expect("scanner report");
+                during.push(quarantine_row(&fx.pool, artifact_id).await.0);
+            }
+            scanner
+                .finish_set_quarantine(artifact_id, None, &mut set)
+                .await
+                .expect("finish set");
+            if let Some(id) = global_id {
+                sqlx::query("DELETE FROM scan_policies WHERE id = $1")
+                    .bind(id)
+                    .execute(&fx.pool)
+                    .await
+                    .expect("delete global scan policy");
+            }
+            let (status, _, has_until) = quarantine_row(&fx.pool, artifact_id).await;
+            fx.teardown().await;
+
+            if during.iter().any(|s| s.as_deref() == Some("released")) {
+                failures.push(format!(
+                    "{}: released before the set finished: {during:?}",
+                    case.label
+                ));
+            }
+            if (status.as_deref(), has_until) != (Some(case.expected.0), case.expected.1) {
+                failures.push(format!(
+                    "{}: expected {:?}, got ({status:?}, {has_until})",
+                    case.label, case.expected
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// The regression test for the headline bug (#2912): an enabled scan policy

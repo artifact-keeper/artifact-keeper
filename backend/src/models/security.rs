@@ -1203,6 +1203,11 @@ pub struct RawPackage {
 pub struct PolicyResult {
     pub allowed: bool,
     pub violations: Vec<String>,
+    /// An enabled policy of the artifact's own repository took part, not only
+    /// global ones. A scan that ends an upload hold releases the artifact
+    /// when every applicable policy allows it and one of them is this (#7137).
+    #[serde(skip)]
+    pub repository_policy: bool,
 }
 
 /// Summary statistics for the security dashboard.
