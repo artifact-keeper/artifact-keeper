@@ -54,8 +54,8 @@
 #     `storage_gc_tick_follow_on` tests, and `repositories.rs`
 #     `storage_tree_*_db` (#4004) — these run
 #     `StorageStatsService::recompute_all` / `recompute_path_stats`, which
-#     rewrite the WHOLE `repository_path_storage_stats` table, take a lock on
-#     every `repositories` row, and stamp the CLUSTER-WIDE
+#     rewrite the `repository_path_storage_stats` rows of every repository,
+#     one repository per transaction, and stamp the CLUSTER-WIDE
 #     `instance_storage_stats` singleton and `scheduler_leases` rows they then
 #     assert on. `tdh::path_stats_serial_lock()` is a Postgres *session*
 #     advisory lock and so does serialize these tests against each OTHER
