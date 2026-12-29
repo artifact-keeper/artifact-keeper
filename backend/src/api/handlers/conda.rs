@@ -7479,6 +7479,7 @@ async fn download_package(
             ),
         ],
     )
+    .await
     .map_err(|e| e.into_response())?;
     if let Some((response, start)) = ranged {
         // A resume (a window past byte 0) and a refused range are not

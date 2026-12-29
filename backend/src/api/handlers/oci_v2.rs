@@ -8617,13 +8617,7 @@ async fn serve_stored_blob(
     repo_key: &str,
     on_stream_mismatch: Option<crate::storage::verify::MismatchHook>,
 ) -> Response {
-    let base_headers = vec![
-        (
-            axum::http::header::HeaderName::from_static("docker-content-digest"),
-            digest.to_string(),
-        ),
-        (CONTENT_TYPE, "application/octet-stream".to_string()),
-    ];
+    let base_headers = stored_blob_headers(digest);
     let verify = crate::storage::verify::serve_verification_enabled_for("oci")
         .then(|| crate::storage::verify::advertised_sha256(&base_headers))
         .flatten()
@@ -8659,6 +8653,48 @@ async fn serve_stored_blob(
             "INTERNAL_ERROR",
             &e.to_string(),
         ),
+    }
+}
+
+/// The headers of a stored blob's `200` and `206`.
+fn stored_blob_headers(digest: &str) -> Vec<(axum::http::header::HeaderName, String)> {
+    vec![
+        (
+            axum::http::header::HeaderName::from_static("docker-content-digest"),
+            digest.to_string(),
+        ),
+        (CONTENT_TYPE, "application/octet-stream".to_string()),
+    ]
+}
+
+/// The answer to a proper sub-range of a stored blob (#6791), read with the
+/// backend's native ranged read, or the `503` of a store that cannot be
+/// reached (#5894). `None` leaves the request to the caller's streamed serve:
+/// the whole object is asked for, or its first piece could not be read (the
+/// object is gone, so a Remote fetches it from upstream again).
+async fn stored_blob_range_response(
+    storage: &Arc<dyn crate::storage::StorageBackend>,
+    storage_key: &str,
+    range_header: Option<&str>,
+    size_bytes: i64,
+    digest: &str,
+    repo_key: &str,
+) -> Option<Response> {
+    range_header?;
+    match crate::api::handlers::repositories::ranged_storage_response(
+        storage.clone(),
+        storage_key,
+        range_header,
+        size_bytes.max(0) as u64,
+        stored_blob_headers(digest),
+    )
+    .await
+    {
+        Ok(ranged) => ranged.map(|(resp, _)| resp),
+        Err(e) => {
+            warn!(repo = %repo_key, digest = %digest, storage_key = %storage_key, "GET blob: ranged storage read failed: {}", e);
+            oci_storage_unavailable(&e)
+        }
     }
 }
 
@@ -9292,6 +9328,20 @@ async fn handle_get_blob(
                 }
                 return redirect;
             }
+            // #6791: a proper sub-range is read with the backend's native
+            // ranged read, so a deep range does not skip through the object.
+            if let Some(resp) = stored_blob_range_response(
+                &storage,
+                &storage_key,
+                range_header,
+                size_bytes,
+                digest,
+                &repo.key,
+            )
+            .await
+            {
+                return resp;
+            }
             // Stream the blob straight from the backend instead of buffering the
             // whole (potentially multi-GiB) layer in heap. Content-Length comes
             // from the authoritative oci_blobs.size_bytes column. (#1528)
@@ -9397,6 +9447,19 @@ async fn handle_get_blob(
                             );
                         }
                         return redirect;
+                    }
+                    // #6791: a proper sub-range, as on a direct pull.
+                    if let Some(resp) = stored_blob_range_response(
+                        &storage,
+                        &storage_key,
+                        range_header,
+                        size_bytes,
+                        digest,
+                        &member.key,
+                    )
+                    .await
+                    {
+                        return resp;
                     }
                     // Stream rather than buffer the resolved member blob. (#1528)
                     match storage.get_stream(&storage_key).await {
@@ -25542,6 +25605,50 @@ mod remote_blob_streaming_fallback_tests {
         t.teardown().await;
     }
 
+    /// #6791: a Remote's `oci_blobs` row that outlived its object. A ranged
+    /// GET still fetches the blob from upstream, it does not answer a `206`
+    /// whose body breaks.
+    #[tokio::test]
+    async fn ranged_get_of_a_missing_stored_blob_asks_upstream_6791() {
+        use wiremock::matchers::{method, path as wm_path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        let (layer, digest) = layer_and_digest();
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/v2/myimage/blobs/{digest}")))
+            .respond_with(RangeUpstream {
+                layer: layer.clone(),
+                honours_range: true,
+                unranged: 200,
+                window_as_200: false,
+            })
+            .mount(&server)
+            .await;
+        let Some(t) = ColdRemote::new(&server.uri()).await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(t.repo_id)
+        .bind(&digest)
+        .bind(layer.len() as i64)
+        .bind(blob_storage_key(&digest))
+        .execute(&t.pool)
+        .await
+        .expect("insert a row without its object");
+
+        let (status, body, _) = t.get(&digest, "bytes=6000-6099").await;
+
+        tdh::drop_mock_server(server).await;
+        t.teardown().await;
+
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body[..], &layer[6000..6100]);
+    }
+
     /// #6870: a resume (`bytes=N-`) of a cold layer is served from the one
     /// whole-layer GET that fills the cache, not from a second download.
     #[tokio::test]
@@ -36835,6 +36942,8 @@ mod oci_blob_upload_streaming_tests {
     struct SpyFilesystemStorage {
         inner: Arc<dyn StorageBackend>,
         get_stream_keys: Mutex<Vec<String>>,
+        /// `(key, offset, length)` of each ranged read (#6791).
+        get_ranges: Mutex<Vec<(String, u64, usize)>>,
         put_stream_keys: Mutex<Vec<String>>,
         copy_keys: Mutex<Vec<(String, String)>>,
         promote_keys: Mutex<Vec<(String, String)>>,
@@ -36892,6 +37001,19 @@ mod oci_blob_upload_streaming_tests {
             self.inner.get_stream(key).await
         }
 
+        async fn get_range(
+            &self,
+            key: &str,
+            offset: u64,
+            length: usize,
+        ) -> crate::error::Result<Bytes> {
+            self.get_ranges
+                .lock()
+                .unwrap()
+                .push((key.to_string(), offset, length));
+            self.inner.get_range(key, offset, length).await
+        }
+
         async fn put_stream(
             &self,
             key: &str,
@@ -36935,6 +37057,7 @@ mod oci_blob_upload_streaming_tests {
         let storage = Arc::new(SpyFilesystemStorage {
             inner: f.storage(),
             get_stream_keys: Mutex::default(),
+            get_ranges: Mutex::default(),
             put_stream_keys: Mutex::default(),
             copy_keys: Mutex::default(),
             promote_keys: Mutex::default(),
@@ -37046,6 +37169,53 @@ mod oci_blob_upload_streaming_tests {
 
     fn unique_layer(label: &str) -> Bytes {
         Bytes::from(format!("{label} {}", Uuid::new_v4()))
+    }
+
+    /// #6791: a deep range of a stored blob reads only its window, a piece at
+    /// a time, and never opens the whole object.
+    #[tokio::test]
+    async fn stored_blob_range_reads_only_the_window_6791() {
+        const MIB: usize = 1024 * 1024;
+        let Some(f) = OciUploadFixture::setup().await else {
+            return;
+        };
+        let (storage, app) = spy_filesystem_app(&f).await;
+        let mut layer = unique_layer("ranged layer").to_vec();
+        layer.extend((0..3 * MIB).map(|i| (i % 251) as u8));
+        let content = Bytes::from(layer);
+        let digest = compute_sha256(&content);
+        let upload_uuid = open_empty_session(&f, &app).await;
+        let (pushed, _, body) = send(
+            app.clone(),
+            whole_body_put(&f, upload_uuid, &digest, &content),
+        )
+        .await;
+        assert_eq!(pushed, StatusCode::CREATED, "push the layer: {:?}", body);
+        let streamed_before = storage.reads().len();
+
+        let (start, end) = (MIB, 2 * MIB + 9);
+        let mut get = request(
+            Method::GET,
+            format!("/{}/image/blobs/{}", f.inner.repo_key, digest),
+            &f.authorization,
+            Bytes::new(),
+        );
+        get.headers_mut()
+            .insert(RANGE, format!("bytes={start}-{end}").parse().unwrap());
+        let (status, _, body) = send(app, get).await;
+        let ranges = storage.get_ranges.lock().unwrap().clone();
+        let streamed = storage.reads().len() - streamed_before;
+        f.teardown().await;
+
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&body[..], &content[start..=end]);
+        let key = blob_storage_key(&digest);
+        assert_eq!(
+            ranges,
+            vec![(key.clone(), start as u64, MIB), (key, 2 * MIB as u64, 10)],
+            "the window and nothing else is read"
+        );
+        assert_eq!(streamed, 0, "the whole object is never opened");
     }
 
     /// #5133: a PUT carrying the whole blob was hashed while it was streamed, so
