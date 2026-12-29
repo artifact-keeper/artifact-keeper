@@ -93,6 +93,10 @@ pub(crate) const ALLOWED_SCOPES: &[&str] = &[
     "write:artifacts",
     "delete:artifacts",
     "promote:artifacts",
+    // Lets a `promote:artifacts` token set `skip_policy_check`, the override
+    // that is otherwise admin-only (#4203). Separate from `promote:artifacts`
+    // so a routine promotion token never carries the override.
+    "promote:skip-policy",
     "read:repositories",
     "write:repositories",
     "delete:repositories",
@@ -150,6 +154,9 @@ pub(crate) fn validate_scopes_pure(scopes: &[String]) -> std::result::Result<(),
 ///     is a privileged release-management capability; only an admin may
 ///     mint a token that carries it (the holder still passes the tenant
 ///     and approval gates at promote time).
+///   * `promote:skip-policy` — lets a promotion token switch off the promotion
+///     policy checks with `skip_policy_check`; only an admin may grant that
+///     override, so only an admin may mint a token that carries it.
 ///   * `write:users` — user-management write capability.
 ///   * `write:findings` — writes security verdicts that the download gate,
 ///     promotion gates and the repository score all read (#3411); a non-admin
@@ -170,6 +177,7 @@ pub(crate) const ADMIN_ONLY_SCOPES: &[&str] = &[
     "delete:artifacts",
     "delete:repositories",
     "promote:artifacts",
+    "promote:skip-policy",
     "trigger:sync",
     "write:users",
     "write:findings",
@@ -1122,6 +1130,18 @@ mod tests {
         let res = enforce_admin_only_scopes(&scopes, false);
         assert!(res.is_err());
         assert!(res.unwrap_err().contains("promote:artifacts"));
+    }
+
+    #[test]
+    fn test_promote_skip_policy_scope_is_allowed_and_admin_only() {
+        // The override scope is grantable, but only by an admin: a non-admin
+        // minting it would hand themselves the admin-only override (#4203).
+        let scopes = vec!["promote:skip-policy".to_string()];
+        assert!(validate_scopes_pure(&scopes).is_ok());
+        assert!(ADMIN_ONLY_SCOPES.contains(&"promote:skip-policy"));
+        assert!(enforce_admin_only_scopes(&scopes, true).is_ok());
+        let res = enforce_admin_only_scopes(&scopes, false);
+        assert!(res.unwrap_err().contains("promote:skip-policy"));
     }
 
     // -----------------------------------------------------------------------
