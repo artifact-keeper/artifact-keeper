@@ -18247,15 +18247,28 @@ mod tests {
             require_nonempty_catalog: false,
             repository_format: format,
         };
-        let workspace = "/tmp/ak-manifest-lookalike".to_string();
-        let grype = GrypeScanner::new(workspace.clone());
-        let files = TrivyFsScanner::new_with_adapter("http://trivy:1".into(), workspace.clone());
-        let image = ImageScanner::new("http://trivy:1".into());
-        let openscap = crate::services::openscap_scanner::OpenScapScanner::new(
-            "http://openscap:1".into(),
-            "standard".into(),
-            workspace,
+        // Built once: each construction makes an HTTP client, and the callers ask
+        // hundreds of times.
+        type Scanners = (
+            GrypeScanner,
+            TrivyFsScanner,
+            ImageScanner,
+            crate::services::openscap_scanner::OpenScapScanner,
         );
+        static SCANNERS: std::sync::OnceLock<Scanners> = std::sync::OnceLock::new();
+        let (grype, files, image, openscap) = SCANNERS.get_or_init(|| {
+            let workspace = "/tmp/ak-manifest-lookalike".to_string();
+            (
+                GrypeScanner::new(workspace.clone()),
+                TrivyFsScanner::new_with_adapter("http://trivy:1".into(), workspace.clone()),
+                ImageScanner::new("http://trivy:1".into()),
+                crate::services::openscap_scanner::OpenScapScanner::new(
+                    "http://openscap:1".into(),
+                    "standard".into(),
+                    workspace,
+                ),
+            )
+        });
         (
             grype.is_applicable_for_target(&target),
             files.is_applicable_for_target(&target),
