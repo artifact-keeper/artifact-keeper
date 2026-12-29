@@ -47,7 +47,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::services::app_state::{flush_repo_caches, invalidate_repo_key, RepoCache, RepoMissCache};
+use crate::services::app_state::{
+    flush_repo_caches, invalidate_repo_key, RepoCache, RepoMissCache,
+};
 use crate::services::auth_service;
 use crate::services::npm_packument_cache::NpmPackumentCache;
 use crate::services::permission_service::PermissionService;

@@ -1656,8 +1656,8 @@ mod tests {
     // #5459: a proxied destination gets the same address check as a direct one
     // -------------------------------------------------------------------
 
-    use crate::util::validation::{BlockReason, OutboundUrlContext};
     use crate::services::env_proxy_guard::{EnvProxyGuard, Lookup};
+    use crate::util::validation::{BlockReason, OutboundUrlContext};
 
     /// The six case variants of the proxy variables, each with the schemes
     /// `reqwest` routes through it.

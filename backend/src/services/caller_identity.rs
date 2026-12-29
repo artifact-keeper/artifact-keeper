@@ -303,8 +303,8 @@ impl AuthExtension {
         if unrestricted && self.has_scope(WRITE_USERS_SCOPE) {
             return Ok(());
         }
-        let own = self.is_api_token
-            && crate::util::request_span::recorded_api_token() == Some(token_id);
+        let own =
+            self.is_api_token && crate::util::request_span::recorded_api_token() == Some(token_id);
         if own {
             return Ok(());
         }

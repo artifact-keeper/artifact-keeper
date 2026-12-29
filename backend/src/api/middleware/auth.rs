@@ -56,8 +56,8 @@ use crate::services::permission_service::PermissionService;
 pub(crate) fn ticket_minter(
     auth: &AuthExtension,
 ) -> Result<crate::services::auth_config_service::TicketMinter, AppError> {
-    use crate::util::request_span::{recorded_api_token, recorded_session_families};
     use crate::services::auth_config_service::TicketMinter;
+    use crate::util::request_span::{recorded_api_token, recorded_session_families};
 
     if !auth.is_api_token {
         return Ok(TicketMinter {

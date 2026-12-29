@@ -18587,7 +18587,7 @@ mod tests {
         .expect("cached entry");
 
         let job = in_memory_proxy_file_job(fx.repo_id, path, &digest, bytes.len() as i64, None);
-        let result = crate::services::scan_worker::scan_proxy_file_in_process(&state, &job).await;
+        let result = crate::api::scan_worker::scan_proxy_file_in_process(&state, &job).await;
         let stored: (String, Option<String>) = sqlx::query_as(
             "SELECT verdict, max_severity FROM proxy_scan_results WHERE checksum_sha256 = $1",
         )

@@ -6,8 +6,8 @@
 
 pub use crate::formats::oci::oci_manifest_is_runnable_image;
 pub(crate) use crate::formats::oci::{
-    bare_media_type, containerd_unpacks_layer, names_an_image_config, CONTAINER_IMAGE_CONFIG_MEDIA_TYPES,
-    NON_IMAGE_LAYER_MEDIA_TYPE_MARKERS,
+    bare_media_type, containerd_unpacks_layer, names_an_image_config,
+    CONTAINER_IMAGE_CONFIG_MEDIA_TYPES, NON_IMAGE_LAYER_MEDIA_TYPE_MARKERS,
 };
 
 use std::collections::{BTreeSet, HashMap};

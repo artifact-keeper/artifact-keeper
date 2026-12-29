@@ -8706,8 +8706,7 @@ echo '{"matches":[{"vulnerability":{"id":"CVE-2020-0001","severity":"High"},"art
                 max_attempts: 1,
                 created_at: chrono::Utc::now(),
             };
-            let outcome =
-                crate::services::scan_worker::scan_proxy_file_in_process(&state, &job).await;
+            let outcome = crate::api::scan_worker::scan_proxy_file_in_process(&state, &job).await;
             let row = crate::services::proxy_scan_service::ProxyScanService::new(pool.clone())
                 .lookup_verdict(
                     &digest,

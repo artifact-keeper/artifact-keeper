@@ -792,7 +792,9 @@ async fn rescan_tick(state: &SharedState) {
 /// `RequestPinned` names a coordinate a job cannot carry, retrying can't help.
 /// `Superseded` is a finished job: a verdict is stored, and a retry would
 /// replace it.
-fn classify_inconclusive(reason: crate::services::scan_types::ProxyScanInconclusive) -> Result<(), JobFailure> {
+fn classify_inconclusive(
+    reason: crate::services::scan_types::ProxyScanInconclusive,
+) -> Result<(), JobFailure> {
     use crate::services::scan_types::ProxyScanInconclusive;
     Err(match reason {
         ProxyScanInconclusive::Superseded => return Ok(()),

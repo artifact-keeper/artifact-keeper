@@ -1619,7 +1619,7 @@ mod tests {
             "com.other/c",
             "1.0.0",
             "review",
-            crate::services::mcp_remote::ANY_STATUS,
+            crate::api::mcp::remote::ANY_STATUS,
             "content drift",
             &serde_json::json!({"kind": "mcp_version"}),
             None,
@@ -1934,7 +1934,7 @@ mod tests {
             waited
         };
         let (synced, waited) = tokio::join!(
-            crate::services::mcp_remote::sync_repo(&env.state, &repo),
+            crate::api::mcp::remote::sync_repo(&env.state, &repo),
             commit_once_waited_for
         );
         let synced = synced.unwrap();

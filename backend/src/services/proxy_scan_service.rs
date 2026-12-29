@@ -2053,8 +2053,7 @@ pub(crate) fn stored_verdict_blocks_under_gate(
     row: Option<&ProxyScanRow>,
     severity_gate: ProxySeverityGate,
 ) -> bool {
-    stored_verdict_decision(row, severity_gate)
-        == SeverityDecision::Blocks
+    stored_verdict_decision(row, severity_gate) == SeverityDecision::Blocks
 }
 
 /// [`stored_verdict_blocks_under_gate`] with all three answers.
