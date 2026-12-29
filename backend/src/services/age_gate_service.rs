@@ -20,6 +20,7 @@ use crate::error::{AppError, Result};
 use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::event_bus::EventBus;
 use crate::services::metrics_service;
+use crate::services::npm_packument_cache::NpmPackumentCache;
 use crate::services::quarantine_service;
 use crate::services::upstream_metadata::{
     pep440_identity, PypiReleaseTimes, UpstreamMetadataCache,
@@ -616,6 +617,11 @@ pub(crate) struct MetadataListingClassification {
     pub blocked: std::collections::HashSet<String>,
     pub request_versions: Vec<String>,
     pub request_times: Vec<Option<DateTime<Utc>>>,
+    /// The first instant a withheld version reaches the threshold, so a
+    /// listing computed now is the same document until then unless a review
+    /// decision or the policy changes (#7400). `None` when nothing withheld
+    /// is released by time alone (rejected, or no known time).
+    pub next_release: Option<DateTime<Utc>>,
 }
 
 /// A version's manual approval, under the spelling it was made for.
@@ -682,6 +688,11 @@ pub(crate) fn classify_versions_for_metadata_listing(
             }
         }
 
+        if let Some(release) = published_at
+            .and_then(|at| at.checked_add_signed(chrono::Duration::days(min_age_days.into())))
+        {
+            out.next_release = Some(out.next_release.map_or(release, |next| next.min(release)));
+        }
         out.blocked.insert(version.clone());
         out.request_versions.push(version.clone());
         out.request_times.push(*published_at);
@@ -911,18 +922,42 @@ impl AgeGatePolicy {
 /// cancel any of it. [`DecisionInvalidation::settle`] then waits, bounded,
 /// for that task, so a response normally follows the merge drop.
 pub(crate) fn invalidate_decision_memos(db: &PgPool, repository_id: Uuid) -> DecisionInvalidation {
+    invalidate_decision(db, repository_id, None)
+}
+
+/// [`invalidate_decision_memos`] for a review decision on `package`, which
+/// also drops the computed npm packuments of `package` in the repository and
+/// in every Virtual reaching it (#7400), alongside the Maven merges and from
+/// the same list of Virtuals.
+fn invalidate_decision(
+    db: &PgPool,
+    repository_id: Uuid,
+    npm_packument: Option<(Arc<NpmPackumentCache>, String)>,
+) -> DecisionInvalidation {
     forget_repository_memos(Some(repository_id));
     crate::api::handlers::maven::begin_virtual_metadata_invalidation();
     let db = db.clone();
     DecisionInvalidation(tokio::spawn(async move {
         let virtual_ids = virtuals_reaching(&db, repository_id).await;
         crate::api::handlers::maven::forget_virtual_metadata_merges(virtual_ids.as_deref());
-        crate::services::cache_invalidation::notify_age_gate_decision_changed(
+        let npm = async {
+            if let Some((cache, package)) = &npm_packument {
+                crate::services::npm_packument_cache::invalidate_gate_decision(
+                    &db,
+                    cache,
+                    repository_id,
+                    virtual_ids.as_deref(),
+                    package,
+                )
+                .await;
+            }
+        };
+        let broadcast = crate::services::cache_invalidation::notify_age_gate_decision_changed(
             &db,
             repository_id,
-            virtual_ids,
-        )
-        .await;
+            virtual_ids.clone(),
+        );
+        tokio::join!(npm, broadcast);
     }))
 }
 
@@ -1019,6 +1054,8 @@ pub struct AgeGateService {
     db: PgPool,
     event_bus: Arc<EventBus>,
     metadata_cache: UpstreamMetadataCache,
+    /// The computed-packument cache a review decision invalidates (#7400).
+    npm_packument_cache: std::sync::OnceLock<Arc<NpmPackumentCache>>,
 }
 
 /// How many stored files the search for a last-known-good substitute checks
@@ -1052,11 +1089,37 @@ impl AgeGateService {
             db,
             event_bus,
             metadata_cache: UpstreamMetadataCache::new(),
+            npm_packument_cache: std::sync::OnceLock::new(),
         }
     }
 
     pub fn metadata_cache(&self) -> &UpstreamMetadataCache {
         &self.metadata_cache
+    }
+
+    /// Have review decisions drop the packuments `cache` computed through the
+    /// gate. The first cache attached is the one kept.
+    pub fn attach_npm_packument_cache(&self, cache: Arc<NpmPackumentCache>) {
+        let _ = self.npm_packument_cache.set(cache);
+    }
+
+    /// Whether review decisions invalidate `cache`. A packument the gate
+    /// filtered may only be cached where they do.
+    pub fn invalidates_npm_packument_cache(&self, cache: &Arc<NpmPackumentCache>) -> bool {
+        self.npm_packument_cache
+            .get()
+            .is_some_and(|attached| Arc::ptr_eq(attached, cache))
+    }
+
+    /// [`invalidate_decision_memos`] for a decision on `review`.
+    fn invalidate_review_decision(&self, review: &AgeGateReview) -> DecisionInvalidation {
+        invalidate_decision(
+            &self.db,
+            review.repository_id,
+            self.npm_packument_cache
+                .get()
+                .map(|cache| (cache.clone(), review.package_name.clone())),
+        )
     }
 
     /// Whether an operator has asked for gating on this repository at
@@ -1479,14 +1542,16 @@ impl AgeGateService {
     }
 
     /// Filter npm packument JSON, removing versions blocked by the age gate.
+    /// Returns the first instant a withheld version reaches the threshold
+    /// ([`MetadataListingClassification::next_release`]).
     pub async fn filter_npm_packument(
         &self,
         repo: &AgeGateRepoParams,
         package_name: &str,
         packument: &mut serde_json::Value,
-    ) -> Result<()> {
+    ) -> Result<Option<DateTime<Utc>>> {
         if !Self::gating_requested(repo) {
-            return Ok(());
+            return Ok(None);
         }
         Self::require_enforceable(repo)?;
 
@@ -1494,11 +1559,16 @@ impl AgeGateService {
         let versions = collect_npm_packument_versions(packument, &publish_times);
 
         if versions.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
-        let blocked = self
-            .evaluate_versions_batch(repo, package_name, &versions)
+        let (blocked, next_release) = self
+            .evaluate_listing(
+                repo,
+                package_name,
+                &versions,
+                &std::collections::HashSet::new(),
+            )
             .await?;
 
         if !blocked.is_empty() {
@@ -1510,7 +1580,7 @@ impl AgeGateService {
 
         apply_npm_packument_blocks(packument, &blocked);
 
-        Ok(())
+        Ok(next_release)
     }
 
     /// Filter PyPI simple index HTML, removing links for blocked versions.
@@ -1818,9 +1888,22 @@ impl AgeGateService {
         versions: &[(String, Option<DateTime<Utc>>)],
         unreviewed: &std::collections::HashSet<String>,
     ) -> Result<std::collections::HashSet<String>> {
-        let blocked = std::collections::HashSet::new();
+        self.evaluate_listing(repo, package_name, versions, unreviewed)
+            .await
+            .map(|(blocked, _)| blocked)
+    }
+
+    /// [`Self::evaluate_versions_batch_except`] that also returns
+    /// [`MetadataListingClassification::next_release`].
+    async fn evaluate_listing(
+        &self,
+        repo: &AgeGateRepoParams,
+        package_name: &str,
+        versions: &[(String, Option<DateTime<Utc>>)],
+        unreviewed: &std::collections::HashSet<String>,
+    ) -> Result<(std::collections::HashSet<String>, Option<DateTime<Utc>>)> {
         if !Self::gating_requested(repo) || versions.is_empty() {
-            return Ok(blocked);
+            return Ok(Default::default());
         }
         Self::require_enforceable(repo)?;
 
@@ -1877,7 +1960,7 @@ impl AgeGateService {
             .await?;
         }
 
-        Ok(classification.blocked)
+        Ok((classification.blocked, classification.next_release))
     }
 
     pub async fn list_reviews(
@@ -2047,7 +2130,7 @@ impl AgeGateService {
             ));
         }
         // Before the next await (#6345): see `invalidate_decision_memos`.
-        let invalidation = invalidate_decision_memos(&self.db, review.repository_id);
+        let invalidation = self.invalidate_review_decision(&review);
         self.event_bus.emit_for_repo(
             "age_gate.approved",
             id,
@@ -2113,7 +2196,7 @@ impl AgeGateService {
             ));
         }
         // Before the next await (#6345): see `invalidate_decision_memos`.
-        let invalidation = invalidate_decision_memos(&self.db, review.repository_id);
+        let invalidation = self.invalidate_review_decision(&review);
         self.event_bus.emit_for_repo(
             "age_gate.rejected",
             id,
@@ -2185,7 +2268,7 @@ impl AgeGateService {
             ));
         }
         // Before the next await (#6345): see `invalidate_decision_memos`.
-        let invalidation = invalidate_decision_memos(&self.db, review.repository_id);
+        let invalidation = self.invalidate_review_decision(&review);
         self.event_bus.emit_for_repo(
             "age_gate.reopened",
             id,
@@ -5293,6 +5376,50 @@ mod tests {
                 "6.0.0".to_string()
             ],
             "stale approvals re-enter the queue; rejections do not"
+        );
+    }
+
+    #[test]
+    fn listing_reports_when_the_first_withheld_version_is_released_7400() {
+        let now = Utc.with_ymd_and_hms(2024, 7, 1, 0, 0, 0).unwrap();
+        let fp = "current-fp";
+        let mut existing = std::collections::HashMap::new();
+        existing.insert(
+            "1.0.0".to_string(),
+            package_review("rejected", false, Some(fp)),
+        );
+        let classify = |versions: &[(&str, Option<DateTime<Utc>>)]| {
+            let versions: Vec<_> = versions
+                .iter()
+                .map(|(v, at)| (v.to_string(), *at))
+                .collect();
+            classify_versions_for_metadata_listing(
+                &versions,
+                &existing,
+                7,
+                AgeGateMode::UpstreamPublishTime,
+                fp,
+                now,
+            )
+            .next_release
+        };
+        let one_day = now - Duration::days(1);
+        let five_days = now - Duration::days(5);
+        assert_eq!(
+            classify(&[("2.0.0", Some(one_day)), ("3.0.0", Some(five_days))]),
+            Some(five_days + Duration::days(7)),
+            "the earliest release"
+        );
+        assert_eq!(
+            classify(&[("1.0.0", Some(five_days))]),
+            None,
+            "a rejection is not released by time"
+        );
+        assert_eq!(classify(&[("2.0.0", None)]), None, "no known time");
+        assert_eq!(
+            classify(&[("2.0.0", Some(now - Duration::days(30)))]),
+            None,
+            "nothing withheld"
         );
     }
 

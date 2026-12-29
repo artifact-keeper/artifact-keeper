@@ -431,70 +431,160 @@ async fn packument_response_with_cache_headers(
     Ok(Response::from_parts(parts, Body::from(body_bytes)))
 }
 
-/// How the age gate affects computed-packument cache eligibility for a repo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PackumentCacheAgeGateCheck {
-    /// No age-gate influence; the repo may use the cache.
-    Cacheable,
-    /// The gate applies to this repo directly; bypass the cache.
-    Bypass,
-    /// Virtual repo with the gate service present: eligibility depends on
-    /// whether any member repo is age-gated, which needs a DB lookup.
-    CheckVirtualMembers,
-}
-
-/// Pure part of the age-gate cache-eligibility decision.
+/// How the age gate bears on caching one repository's computed packuments.
 ///
-/// The computed-packument cache stores final response bytes served verbatim
-/// to every later client, but an age-gated repo's packument is a policy- and
-/// time-dependent VIEW of that response: storing the filtered bytes would pin
-/// one moment's view for everyone (a version stays hidden for up to the stale
-/// window after aging past the threshold, and one repo's policy could poison
-/// another's entry), while serving pre-gate cached bytes would leak unfiltered
-/// packuments through the SWR fast path. Rather than keying the cache by a
-/// decision that changes with wall-clock time, age-gated repos bypass the
-/// cache and compute per-request; repos without the gate keep the full #2162
-/// speedup.
-fn classify_packument_cache_age_gate(
-    has_age_gate_service: bool,
-    params: &crate::services::age_gate_service::AgeGateRepoParams,
-) -> PackumentCacheAgeGateCheck {
-    if !has_age_gate_service {
-        return PackumentCacheAgeGateCheck::Cacheable;
-    }
-    if AgeGateService::is_applicable(params) {
-        return PackumentCacheAgeGateCheck::Bypass;
-    }
-    if params.repo_type == RepositoryType::Virtual {
-        return PackumentCacheAgeGateCheck::CheckVirtualMembers;
-    }
-    PackumentCacheAgeGateCheck::Cacheable
+/// A gated packument is a view that moves with three things, and the cache
+/// follows each of them (#7400):
+/// - the policy of every gated Remote that filters it, named by the
+///   [`PackumentGate::Keyed`] segment of the key, so a policy change, a gate
+///   turned on or off, a repointed upstream or a changed member list makes
+///   every replica and the shared tier miss
+/// - review decisions, which drop the package's entries in the gated Remote
+///   and in every Virtual reaching it, here and over `NOTIFY` on the other
+///   replicas (`AgeGateService::attach_npm_packument_cache`). A replica that
+///   may have missed one drops its gated entries
+///   (`NpmPackumentCache::invalidate_gated`)
+/// - time: an entry expires when the first version it withholds reaches the
+///   threshold ([`NpmPackumentCache::store_guarded_until`]), so the cache never
+///   holds a version back past it
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PackumentGate {
+    /// No age gate can filter the document.
+    Ungated,
+    /// Filtered by the gated Remotes this key segment names.
+    Keyed(String),
+    /// Filtered by a gate the cache cannot follow: the member lookup failed,
+    /// or review decisions do not invalidate this cache. Computed per request.
+    Uncacheable,
 }
 
-/// Whether this repo must bypass the computed-packument cache because the age
-/// gate can filter its packuments (see [`classify_packument_cache_age_gate`]).
-/// Remote repos consult their own configuration; virtual repos bypass when
-/// ANY member has the gate enabled, because the virtual metadata path filters
-/// each member's contribution with that member's own params. A failed member
-/// lookup also bypasses: recomputing is merely slower, while serving a
-/// possibly-unfiltered cached packument is wrong.
-async fn age_gate_bypasses_packument_cache(state: &SharedState, repo: &RepoInfo) -> bool {
-    match classify_packument_cache_age_gate(
-        state.age_gate_service.is_some(),
-        &proxy_helpers::age_gate_params(repo),
-    ) {
-        PackumentCacheAgeGateCheck::Cacheable => false,
-        PackumentCacheAgeGateCheck::Bypass => true,
-        PackumentCacheAgeGateCheck::CheckVirtualMembers => {
-            proxy_helpers::virtual_has_age_gated_member(&state.db, repo.id).await
+impl PackumentGate {
+    fn key(&self) -> Option<&str> {
+        match self {
+            Self::Keyed(segment) => Some(segment),
+            Self::Ungated | Self::Uncacheable => None,
         }
     }
 }
 
+/// One gated Remote's policy as it shapes the packuments it filters: its
+/// threshold and mode, and the upstream its reviews and first-seen clocks are
+/// bound to (by [`age_gate_service::upstream_fingerprint`]).
+///
+/// No `Debug`: `upstream_url` may carry credentials (#5873).
+///
+/// [`age_gate_service::upstream_fingerprint`]: crate::services::age_gate_service::upstream_fingerprint
+#[derive(Clone, sqlx::FromRow)]
+struct GatedRemotePolicy {
+    id: uuid::Uuid,
+    age_gate_min_age_days: i32,
+    age_gate_mode: String,
+    upstream_url: Option<String>,
+}
+
+/// Pure part of [`packument_gate`]. `policies` is `None` when they could not
+/// be read, `cache_followed` whether review decisions invalidate the cache.
+fn classify_packument_gate(
+    policies: Option<Vec<GatedRemotePolicy>>,
+    cache_followed: bool,
+) -> PackumentGate {
+    let Some(mut policies) = policies else {
+        return PackumentGate::Uncacheable;
+    };
+    if policies.is_empty() {
+        return PackumentGate::Ungated;
+    }
+    if !cache_followed {
+        return PackumentGate::Uncacheable;
+    }
+    policies.sort_by_key(|p| p.id);
+    let lines: Vec<String> = policies
+        .iter()
+        .map(|p| {
+            format!(
+                "{}:{}:{}:{}",
+                p.id,
+                p.age_gate_min_age_days,
+                p.age_gate_mode,
+                crate::services::age_gate_service::upstream_fingerprint(p.upstream_url.as_deref())
+            )
+        })
+        .collect();
+    PackumentGate::Keyed(packument_cache::gate_policy_digest(&lines))
+}
+
+/// Whether, and under which policies, the age gate filters this repository's
+/// packuments. A Remote reads its own configuration, a Virtual every gated
+/// Remote it reaches, nested Virtuals included (#3840), whether or not the
+/// caller may read it: the answer keys a shared entry, so it must not vary by
+/// caller.
+async fn packument_gate(state: &SharedState, repo: &RepoInfo) -> PackumentGate {
+    let Some(svc) = state.age_gate_service.as_ref() else {
+        return PackumentGate::Ungated;
+    };
+    let policies = if repo.repo_type == RepositoryType::Remote {
+        let params = proxy_helpers::age_gate_params(repo);
+        Some(if AgeGateService::is_applicable(&params) {
+            vec![GatedRemotePolicy {
+                id: repo.id,
+                age_gate_min_age_days: repo.age_gate_min_age_days,
+                age_gate_mode: repo.age_gate_mode.clone(),
+                upstream_url: repo.upstream_url.clone(),
+            }]
+        } else {
+            Vec::new()
+        })
+    } else if repo.repo_type == RepositoryType::Virtual {
+        virtual_gated_remote_policies(&state.db, repo.id).await
+    } else {
+        Some(Vec::new())
+    };
+    let cache_followed = state
+        .npm_packument_cache
+        .as_ref()
+        .is_some_and(|cache| svc.invalidates_npm_packument_cache(cache));
+    classify_packument_gate(policies, cache_followed)
+}
+
+/// The policy of every Remote with the age gate on that a Virtual reaches,
+/// the walk of [`proxy_helpers::virtual_has_age_gated_member`]. `None` when
+/// the lookup fails.
+async fn virtual_gated_remote_policies(
+    db: &sqlx::PgPool,
+    virtual_repo_id: uuid::Uuid,
+) -> Option<Vec<GatedRemotePolicy>> {
+    sqlx::query_as::<_, GatedRemotePolicy>(
+        "WITH RECURSIVE reach(repo_id) AS ( \
+            SELECT vrm.member_repo_id FROM virtual_repo_members vrm \
+             WHERE vrm.virtual_repo_id = $1 \
+            UNION \
+            SELECT vrm.member_repo_id FROM reach \
+              JOIN repositories parent \
+                ON parent.id = reach.repo_id AND parent.repo_type = 'virtual' \
+              JOIN virtual_repo_members vrm ON vrm.virtual_repo_id = reach.repo_id \
+         ) \
+         SELECT r.id, r.age_gate_min_age_days, r.age_gate_mode, r.upstream_url \
+           FROM reach JOIN repositories r ON r.id = reach.repo_id \
+          WHERE r.age_gate_enabled = true",
+    )
+    .bind(virtual_repo_id)
+    .fetch_all(db)
+    .await
+    .map_err(|e| {
+        tracing::warn!(
+            error = %e,
+            %virtual_repo_id,
+            "npm: could not read the age gate of a Virtual's members; \
+             computing its packument per request"
+        );
+    })
+    .ok()
+}
+
 /// Whether the Package Age Policy can leave versions out of this repo's
-/// packuments (#5933). Like the age gate's, that view moves with the clock (a
-/// held version comes back when its window ends), so it is computed per
-/// request rather than cached. A Virtual checks every member it can reach.
+/// packuments (#5933). That view moves with the clock (a held version comes
+/// back when its window ends) and the cache keys and expires nothing by it, so
+/// it is computed per request. A Virtual checks every member it can reach.
 async fn hold_bypasses_packument_cache(state: &SharedState, repo: &RepoInfo) -> bool {
     if repo.repo_type == RepositoryType::Remote {
         quarantine_service::should_quarantine(
@@ -519,9 +609,9 @@ async fn curation_bypasses_packument_cache(state: &SharedState, repo: &RepoInfo)
 
 /// Pure part of the packument cache-eligibility decision.
 ///
-/// The one remaining reason to bypass the computed-packument cache is the age
-/// gate (see [`classify_packument_cache_age_gate`]), whose filtered view is
-/// time-dependent.
+/// What still bypasses the computed-packument cache is a filter it cannot
+/// follow: an age gate in [`PackumentGate::Uncacheable`], and the Package Age
+/// Policy (see [`hold_bypasses_packument_cache`]).
 ///
 /// Member visibility used to be a second one. Since #3323 the virtual merge is
 /// narrowed to the members the CALLER may read, so the merged document is
@@ -533,11 +623,12 @@ async fn curation_bypasses_packument_cache(state: &SharedState, repo: &RepoInfo)
 ///
 /// Keeping this a pure function (rather than inlining the condition at the
 /// call site) is what lets the decision be unit-tested without a database.
-fn packument_cache_eligible(repo_type: &str, age_gate_bypasses: bool) -> bool {
+fn packument_cache_eligible(repo_type: &str, filter_bypasses: bool) -> bool {
     // Remote answers purely from its own upstream; Virtual is keyed by the
-    // caller's authorized member list. Both are cacheable unless age-gated.
+    // caller's authorized member list. Both are cacheable unless a filter
+    // bypasses.
     if repo_type == RepositoryType::Remote || repo_type == RepositoryType::Virtual {
-        return !age_gate_bypasses;
+        return !filter_bypasses;
     }
     // Local/staging packuments are a cheap indexed DB read and are not cached
     // at all (read-your-writes across replicas).
@@ -573,6 +664,8 @@ struct PackumentScope {
     /// the compute path merges exactly what the key names, with no second
     /// lookup by key.
     virtual_repo: Option<(uuid::Uuid, bool)>,
+    /// The [`PackumentGate::Keyed`] segment of a gated document (#7400).
+    gate: Option<String>,
 }
 
 impl PackumentScope {
@@ -597,6 +690,22 @@ impl PackumentScope {
             want_abbreviated,
             members,
             virtual_repo: None,
+            gate: None,
+        }
+    }
+
+    /// Key the scope by the age-gate policies that filter it (#7400). Last
+    /// in the key, so every package and member-list eviction still reaches
+    /// the entry.
+    fn with_gate(mut self, gate: Option<&str>) -> Self {
+        self.gate = gate.map(str::to_string);
+        self
+    }
+
+    fn gated(&self, key: String) -> String {
+        match &self.gate {
+            Some(gate) => format!("{key}:{gate}"),
+            None => key,
         }
     }
 
@@ -618,24 +727,24 @@ impl PackumentScope {
     }
 
     fn cache_key(&self, gzip: bool) -> String {
-        packument_cache::member_scoped_cache_key(
+        self.gated(packument_cache::member_scoped_cache_key(
             self.repo_id,
             &self.package,
             self.member_list(),
             self.want_abbreviated,
             gzip,
             &self.base_url,
-        )
+        ))
     }
 
     fn flight_key(&self) -> String {
-        packument_cache::member_scoped_flight_key(
+        self.gated(packument_cache::member_scoped_flight_key(
             self.repo_id,
             &self.package,
             self.member_list(),
             self.want_abbreviated,
             &self.base_url,
-        )
+        ))
     }
 }
 
@@ -657,8 +766,8 @@ fn isolate_keyed_member_list(digest: &str, isolate: bool) -> String {
 /// a cheap indexed DB read, and caching them would break read-your-writes
 /// across replicas with the in-process backend (a publish on one pod would
 /// leave other pods serving the pre-publish entry for the fresh window).
-/// Age-gated repos bypass the cache entirely (see
-/// [`classify_packument_cache_age_gate`]).
+/// Age-gated documents are keyed by the gate's policies and expire when the
+/// gate would release a version they withhold (see [`PackumentGate`]).
 ///
 /// Fresh hits serve the pre-computed, pre-encoded response with no upstream
 /// fetch, tarball-URL rewrite, abbreviation or serialize/compress. Stale hits
@@ -678,9 +787,10 @@ async fn get_package_metadata_cached(
     // its cost is negligible next to the upstream round-trip a hit saves.
     let repo = resolve_npm_repo(&state.db, repo_key).await?;
     reject_ambiguous_npm_segments(&repo, &[package_name])?;
+    let gate = packument_gate(state, &repo).await;
     let cache_eligible = packument_cache_eligible(
         repo.repo_type.as_str(),
-        age_gate_bypasses_packument_cache(state, &repo).await
+        gate == PackumentGate::Uncacheable
             || hold_bypasses_packument_cache(state, &repo).await
             || curation_bypasses_packument_cache(state, &repo).await,
     );
@@ -707,18 +817,26 @@ async fn get_package_metadata_cached(
     // for an invalidation to miss. Stated this way because a future "serve
     // local rows when upstream is down" change would silently invalidate it,
     // and that is the change to re-check this directive against.
-    let client_cache_control = client_cache_control_for(&repo.repo_type);
+    // A gated document keeps `no-cache`: a review decision cannot reach a
+    // client's own cache.
+    let client_cache_control = match gate {
+        PackumentGate::Keyed(_) => NPM_CACHE_CONTROL_UNCACHED,
+        PackumentGate::Ungated | PackumentGate::Uncacheable => {
+            client_cache_control_for(&repo.repo_type)
+        }
+    };
     let Some(cache) = state.npm_packument_cache.clone().filter(|_| cache_eligible) else {
         // Uncached path: the merge is narrowed to the members THIS caller may
-        // read (#3323).
-        let response = get_package_metadata(
+        // read (#3323). Boxed so the merge's future is not held inline next to
+        // the cached path's, which overflowed a debug test thread's stack.
+        let response = Box::pin(get_package_metadata(
             state,
             auth,
             repo_key,
             package_name,
             base_url,
             want_abbreviated,
-        )
+        ))
         .await?;
         return packument_response_with_cache_headers(response, headers).await;
     };
@@ -752,6 +870,7 @@ async fn get_package_metadata_cached(
             .map_err(IntoResponse::into_response)?;
         scope = scope.with_virtual(repo.id, isolate);
     }
+    let scope = scope.with_gate(gate.key());
     let want_gzip = accepts_gzip(headers);
     let key = scope.cache_key(want_gzip);
     let flight = scope.flight_key();
@@ -891,31 +1010,34 @@ async fn compute_and_store_packument(
     // packument resolves no members and is caller-independent; a virtual one
     // is computed from exactly the authorized member list its key names
     // (#4240), never from a caller.
-    let computed = match (&scope.members, scope.virtual_repo) {
-        (Some((members, _)), Some(virtual_repo)) => {
-            virtual_packument_response(
-                state,
-                virtual_repo,
-                &scope.repo_key,
-                members,
-                &scope.package,
-                &scope.base_url,
-                scope.want_abbreviated,
-            )
-            .await
+    let (computed, gate_release) = packument_cache::with_gate_release(Box::pin(async {
+        match (&scope.members, scope.virtual_repo) {
+            (Some((members, _)), Some(virtual_repo)) => {
+                virtual_packument_response(
+                    state,
+                    virtual_repo,
+                    &scope.repo_key,
+                    members,
+                    &scope.package,
+                    &scope.base_url,
+                    scope.want_abbreviated,
+                )
+                .await
+            }
+            _ => {
+                get_package_metadata(
+                    state,
+                    None,
+                    &scope.repo_key,
+                    &scope.package,
+                    &scope.base_url,
+                    scope.want_abbreviated,
+                )
+                .await
+            }
         }
-        _ => {
-            get_package_metadata(
-                state,
-                None,
-                &scope.repo_key,
-                &scope.package,
-                &scope.base_url,
-                scope.want_abbreviated,
-            )
-            .await
-        }
-    };
+    }))
+    .await;
     let response = match computed {
         Ok(response) => response,
         Err(error_response) => {
@@ -946,11 +1068,29 @@ async fn compute_and_store_packument(
     // new repository under the key), the body is another repository's, and
     // storing it under this id would serve it to this repository's readers.
     // It still answers this request, which addressed the key.
-    let storable = scope.virtual_repo.is_some()
-        || matches!(
-            resolve_npm_repo(&state.db, &scope.repo_key).await,
-            Ok(current) if current.id == scope.repo_id
-        );
+    let current = if scope.virtual_repo.is_none() || scope.gate.is_some() {
+        resolve_npm_repo(&state.db, &scope.repo_key)
+            .await
+            .ok()
+            .filter(|current| current.id == scope.repo_id)
+    } else {
+        None
+    };
+    let mut storable = scope.virtual_repo.is_some() || current.is_some();
+    // A gated document is stored only under the policies it was filtered by:
+    // a policy that changed during the compute keys a different document
+    // (#7400).
+    if let Some(gate) = scope.gate.as_deref() {
+        storable &= match &current {
+            Some(current) => packument_gate(state, current).await.key() == Some(gate),
+            None => false,
+        };
+    }
+    // Nor is it served once the gate would release a version it withholds.
+    let expires_in = gate_release.map(|at| (at - chrono::Utc::now()).to_std().unwrap_or_default());
+    if expires_in.is_some_and(|left| left.is_zero()) {
+        storable = false;
+    }
 
     // STREAMING-EXEMPT: capped metadata read (a computed npm packument JSON, not an artifact blob); bounded to <=128 MiB via NPM_PACKUMENT_BUFFER_CAP so a hostile/broken upstream cannot OOM us; over-cap is surfaced as an error and left uncached; tracked under #1608
     let body_bytes = axum::body::to_bytes(response.into_body(), NPM_PACKUMENT_BUFFER_CAP)
@@ -973,10 +1113,11 @@ async fn compute_and_store_packument(
     };
     if storable {
         cache
-            .store_guarded(
+            .store_guarded_until(
                 &store_guard,
                 &scope.cache_key(false),
                 identity_entry.clone(),
+                expires_in,
             )
             .await;
     }
@@ -994,7 +1135,12 @@ async fn compute_and_store_packument(
             };
             if storable {
                 cache
-                    .store_guarded(&store_guard, &scope.cache_key(true), entry.clone())
+                    .store_guarded_until(
+                        &store_guard,
+                        &scope.cache_key(true),
+                        entry.clone(),
+                        expires_in,
+                    )
                     .await;
             }
             Some(entry)
@@ -4263,9 +4409,16 @@ async fn get_package_metadata(
     // member carried that version. Each Remote member's contribution is
     // still filtered with that member's own age-gate params before merging.
     if repo.repo_type == RepositoryType::Virtual {
-        let (merged, stale_since) =
-            collect_virtual_packument(state, auth, &repo, repo_key, package_name, base_url, true)
-                .await?;
+        let (merged, stale_since) = Box::pin(collect_virtual_packument(
+            state,
+            auth,
+            &repo,
+            repo_key,
+            package_name,
+            base_url,
+            true,
+        ))
+        .await?;
         let mut response = respond_with_packument(merged, want_abbreviated);
         proxy_helpers::mark_stale_response(&mut response, stale_since);
         return Ok(response);
@@ -4577,9 +4730,11 @@ async fn remote_member_packument_value(
                     .await
                     .map_err(|e| e.into_response())?;
             if AgeGateService::is_applicable(&params) {
-                svc.filter_npm_packument(&params, package_name, &mut json)
-                    .await
-                    .map_err(|e| e.into_response())?;
+                packument_cache::note_gate_release(
+                    svc.filter_npm_packument(&params, package_name, &mut json)
+                        .await
+                        .map_err(|e| e.into_response())?,
+                );
             }
         }
         // The member's Package Age Policy leaves its held versions out (#5933).
@@ -4854,7 +5009,7 @@ async fn merge_virtual_member_packuments(
     let limit_refusals = proxy_helpers::LimitRefusalSlot::default();
     for batch in members.chunks(packument_member_fanout()) {
         let contributions = futures::future::join_all(batch.iter().map(|member| {
-            virtual_member_packument_contribution(
+            Box::pin(virtual_member_packument_contribution(
                 state,
                 member,
                 scope_policies.get(&member.id),
@@ -4862,7 +5017,7 @@ async fn merge_virtual_member_packuments(
                 base_url,
                 repo_key,
                 apply_age_gate,
-            )
+            ))
         }))
         .await;
         for contribution in contributions {
@@ -5615,9 +5770,11 @@ async fn rewrite_and_respond_with_age_gate_params(
     if age_gate.is_some() || quarantine_service::should_quarantine(&hold) {
         if let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&content) {
             if let Some(svc) = age_gate {
-                svc.filter_npm_packument(params, package_name, &mut json)
-                    .await
-                    .map_err(|e| e.into_response())?;
+                packument_cache::note_gate_release(
+                    svc.filter_npm_packument(params, package_name, &mut json)
+                        .await
+                        .map_err(|e| e.into_response())?,
+                );
             }
             quarantine_service::hide_held_npm_versions(&hold, &mut json, chrono::Utc::now());
             filtered = Bytes::from(serde_json::to_vec(&json).unwrap_or_default());
@@ -15703,7 +15860,7 @@ mod tests {
     }
 
     /// Attach `member_id` as a public Remote member of the fixture's virtual.
-    async fn attach_public_remote(
+    pub(super) async fn attach_public_remote(
         fx: &crate::api::handlers::test_db_helpers::Fixture,
         member_id: uuid::Uuid,
         upstream: &str,
@@ -19623,47 +19780,69 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_packument_cache_age_gate() {
-        use crate::models::repository::RepositoryFormat;
-        use crate::services::age_gate_service::AgeGateRepoParams;
-
-        let params = |repo_type: RepositoryType, enabled: bool| {
-            AgeGateRepoParams::from_parts(
-                uuid::Uuid::new_v4(),
-                "cache-bypass-test",
-                repo_type,
-                RepositoryFormat::Npm,
-                enabled,
-                7,
-                Default::default(),
-                None,
-            )
+    fn classify_packument_gate_keys_by_every_policy_7400() {
+        let policy = |id: u128, days: i32, mode: &str, upstream: &str| GatedRemotePolicy {
+            id: uuid::Uuid::from_u128(id),
+            age_gate_min_age_days: days,
+            age_gate_mode: mode.to_string(),
+            upstream_url: Some(upstream.to_string()),
         };
+        let a = policy(1, 30, "upstream_publish_time", "https://registry.npmjs.org");
+        let b = policy(2, 7, "first_seen", "https://npm.example.test");
 
-        // Without the service, nothing bypasses — even a gated remote.
         assert_eq!(
-            classify_packument_cache_age_gate(false, &params(RepositoryType::Remote, true)),
-            PackumentCacheAgeGateCheck::Cacheable
-        );
-        // A gated remote bypasses directly.
-        assert_eq!(
-            classify_packument_cache_age_gate(true, &params(RepositoryType::Remote, true)),
-            PackumentCacheAgeGateCheck::Bypass
-        );
-        // An ungated remote stays cacheable.
-        assert_eq!(
-            classify_packument_cache_age_gate(true, &params(RepositoryType::Remote, false)),
-            PackumentCacheAgeGateCheck::Cacheable
-        );
-        // A virtual repo is never gated directly (is_applicable is
-        // remote-only); with the service present its members decide.
-        assert_eq!(
-            classify_packument_cache_age_gate(true, &params(RepositoryType::Virtual, true)),
-            PackumentCacheAgeGateCheck::CheckVirtualMembers
+            classify_packument_gate(None, true),
+            PackumentGate::Uncacheable
         );
         assert_eq!(
-            classify_packument_cache_age_gate(true, &params(RepositoryType::Virtual, false)),
-            PackumentCacheAgeGateCheck::CheckVirtualMembers
+            classify_packument_gate(Some(vec![]), true),
+            PackumentGate::Ungated
+        );
+        assert_eq!(
+            classify_packument_gate(Some(vec![]), false),
+            PackumentGate::Ungated
+        );
+        assert_eq!(
+            classify_packument_gate(Some(vec![a.clone()]), false),
+            PackumentGate::Uncacheable,
+            "a cache review decisions do not invalidate must not hold a gated document"
+        );
+
+        let key = |policies: Vec<GatedRemotePolicy>| {
+            classify_packument_gate(Some(policies), true)
+                .key()
+                .expect("keyed")
+                .to_string()
+        };
+        let both = key(vec![a.clone(), b.clone()]);
+        assert!(both.starts_with('g') && both.len() == 17, "{both}");
+        assert_eq!(both, key(vec![b.clone(), a.clone()]), "member order");
+        assert_ne!(both, key(vec![a.clone()]), "a second gated member");
+        for (what, changed) in ["threshold", "mode", "upstream", "member"]
+            .into_iter()
+            .zip([
+                policy(1, 31, "upstream_publish_time", "https://registry.npmjs.org"),
+                policy(1, 30, "first_seen", "https://registry.npmjs.org"),
+                policy(
+                    1,
+                    30,
+                    "upstream_publish_time",
+                    "https://mirror.example.test",
+                ),
+                policy(3, 30, "upstream_publish_time", "https://registry.npmjs.org"),
+            ])
+        {
+            assert_ne!(key(vec![a.clone()]), key(vec![changed]), "{what}");
+        }
+        // Credentials in the upstream URL are not part of its identity (#4467).
+        assert_eq!(
+            key(vec![a.clone()]),
+            key(vec![policy(
+                1,
+                30,
+                "upstream_publish_time",
+                "https://u:p@registry.npmjs.org"
+            )])
         );
     }
 
@@ -20888,7 +21067,7 @@ mod db_cov_tests {
     }
 
     // -----------------------------------------------------------------------
-    // Age-gate packument-cache bypass: virtual member lookup
+    // Age-gated member lookup of a Virtual
     // -----------------------------------------------------------------------
 
     #[tokio::test]
@@ -20911,7 +21090,7 @@ mod db_cov_tests {
         assert!(
             !crate::api::handlers::proxy_helpers::virtual_has_age_gated_member(&pool, virtual_id)
                 .await,
-            "ungated member must not force a cache bypass"
+            "an ungated member is not a gated one"
         );
 
         sqlx::query("UPDATE repositories SET age_gate_enabled = true WHERE id = $1")
@@ -20923,7 +21102,7 @@ mod db_cov_tests {
         assert!(
             crate::api::handlers::proxy_helpers::virtual_has_age_gated_member(&pool, virtual_id)
                 .await,
-            "age-gated member must force a cache bypass"
+            "an age-gated member is found"
         );
     }
 
@@ -22278,8 +22457,9 @@ mod db_cov_tests {
             key: &str,
             prefix: &str,
             entry: crate::services::npm_packument_cache::CachedPackument,
+            expires_in: Option<std::time::Duration>,
         ) {
-            self.store.set(key, prefix, entry).await
+            self.store.set(key, prefix, entry, expires_in).await
         }
         async fn invalidate_prefix(&self, prefix: &str) {
             self.store.invalidate_prefix(prefix).await
@@ -22394,9 +22574,10 @@ mod db_cov_tests {
             key: &str,
             prefix: &str,
             entry: crate::services::npm_packument_cache::CachedPackument,
+            expires_in: Option<std::time::Duration>,
         ) {
             self.sets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.store.set(key, prefix, entry).await
+            self.store.set(key, prefix, entry, expires_in).await
         }
         async fn invalidate_prefix(&self, prefix: &str) {
             self.store.invalidate_prefix(prefix).await
@@ -29230,5 +29411,299 @@ mod meta_path_tests {
         rig.teardown().await;
 
         assert!(wrong.is_empty(), "{wrong:#?}, upstream saw {asked:#?}");
+    }
+}
+
+/// #7400: a packument the age gate filters is served from the computed
+/// packument cache, and still never shows a version the gate withholds.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod packument_cache_age_gate_7400_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::api::SharedState;
+    use axum::http::StatusCode;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const PKG: &str = "gate-cache-7400";
+
+    /// 1.0.0 is old, 1.5.0 reaches a 7 day threshold at `matures`, 2.0.0
+    /// was published now.
+    async fn mount_packument(upstream: &MockServer, matures: chrono::DateTime<chrono::Utc>) {
+        let base = upstream.uri();
+        let doc = |v: &str| {
+            serde_json::json!({"name": PKG, "version": v,
+                "dist": {"tarball": format!("{base}/{PKG}/-/{PKG}-{v}.tgz")}})
+        };
+        let published = matures - chrono::Duration::days(7);
+        Mock::given(method("GET"))
+            .and(path(format!("/{PKG}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": PKG,
+                "dist-tags": {"latest": "2.0.0"},
+                "versions": {"1.0.0": doc("1.0.0"), "1.5.0": doc("1.5.0"), "2.0.0": doc("2.0.0")},
+                "time": {
+                    "1.0.0": "2020-01-01T00:00:00.000Z",
+                    "1.5.0": published.to_rfc3339(),
+                    "2.0.0": chrono::Utc::now().to_rfc3339()
+                }
+            })))
+            .mount(upstream)
+            .await;
+    }
+
+    /// Sleep until just past `at`.
+    async fn until(at: chrono::DateTime<chrono::Utc>) {
+        let left = (at - chrono::Utc::now()).to_std().unwrap_or_default();
+        tokio::time::sleep(left + std::time::Duration::from_millis(500)).await;
+    }
+
+    /// Taken once setup is done, so the first two requests run before it.
+    fn soon() -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now() + chrono::Duration::seconds(6)
+    }
+
+    async fn gate(pool: &sqlx::PgPool, repo_id: uuid::Uuid, days: i32) {
+        sqlx::query(
+            "UPDATE repositories SET age_gate_enabled = true, age_gate_min_age_days = $2, \
+             age_gate_mode = 'upstream_publish_time' WHERE id = $1",
+        )
+        .bind(repo_id)
+        .bind(days)
+        .execute(pool)
+        .await
+        .expect("gate the remote");
+    }
+
+    /// The versions a GET of the packument lists, through the npm router.
+    async fn listed(state: &SharedState, repo_key: &str) -> Vec<String> {
+        let (status, body) = tdh::send(
+            tdh::router_anon(super::router(), state.clone()),
+            tdh::get(format!("/{repo_key}/{PKG}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let doc: serde_json::Value = serde_json::from_slice(&body).expect("packument JSON");
+        let mut versions: Vec<String> = doc["versions"]
+            .as_object()
+            .expect("versions")
+            .keys()
+            .cloned()
+            .collect();
+        versions.sort();
+        versions
+    }
+
+    /// Leaves only the computed-packument cache able to answer: the proxy
+    /// cache is wiped and the upstream answers 404.
+    async fn cut_off_upstream(upstream: &MockServer, storage: &std::path::Path) {
+        upstream.reset().await;
+        std::fs::remove_dir_all(storage).expect("wipe proxy cache");
+        std::fs::create_dir_all(storage).expect("recreate storage dir");
+    }
+
+    async fn review_id(pool: &sqlx::PgPool, repo_id: uuid::Uuid, version: &str) -> uuid::Uuid {
+        sqlx::query_scalar(
+            "SELECT id FROM age_gate_reviews \
+             WHERE repository_id = $1 AND package_name = $2 AND package_version = $3",
+        )
+        .bind(repo_id)
+        .bind(PKG)
+        .bind(version)
+        .fetch_one(pool)
+        .await
+        .expect("the listing requested a review")
+    }
+
+    /// The issue's shape: a Virtual over a gated Remote and a plain one. The
+    /// second request is a cache hit, a version is listed once it reaches
+    /// the threshold, an approval lists a young one and a rejection withholds
+    /// it again.
+    #[tokio::test]
+    async fn gated_virtual_packument_is_cached_and_follows_the_gate_7400() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let gated_upstream = MockServer::start().await;
+        let plain_upstream = MockServer::start().await;
+        let (gated_id, _, gated_dir) = tdh::create_repo(&fx.pool, "remote", "npm").await;
+        let (plain_id, _, plain_dir) = tdh::create_repo(&fx.pool, "remote", "npm").await;
+        super::tests::attach_public_remote(&fx, gated_id, &gated_upstream.uri(), 1).await;
+        super::tests::attach_public_remote(&fx, plain_id, &plain_upstream.uri(), 2).await;
+        gate(&fx.pool, gated_id, 7).await;
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let state = tdh::build_state_with_proxy_and_age_gate(
+            fx.pool.clone(),
+            fx.storage_dir.to_str().unwrap(),
+            proxy,
+        );
+        let svc = state.age_gate_service.clone().expect("age gate service");
+        let matures = soon();
+        mount_packument(&gated_upstream, matures).await;
+
+        let checks = async {
+            let first = listed(&state, &fx.repo_key).await;
+            cut_off_upstream(&gated_upstream, &fx.storage_dir).await;
+            let cached = listed(&state, &fx.repo_key).await;
+            mount_packument(&gated_upstream, matures).await;
+            until(matures).await;
+            let matured = listed(&state, &fx.repo_key).await;
+            let review = review_id(&fx.pool, gated_id, "2.0.0").await;
+            svc.approve(review, fx.user_id, Some("7400"))
+                .await
+                .expect("approve");
+            let approved = listed(&state, &fx.repo_key).await;
+            svc.reject(review, fx.user_id, Some("7400"))
+                .await
+                .expect("reject");
+            let rejected = listed(&state, &fx.repo_key).await;
+            (first, cached, matured, approved, rejected)
+        };
+        let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(checks)).await;
+        tdh::cleanup_member_repo(&fx.pool, gated_id, &gated_dir).await;
+        tdh::cleanup_member_repo(&fx.pool, plain_id, &plain_dir).await;
+        fx.teardown().await;
+        let (first, cached, matured, approved, rejected) =
+            outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+
+        assert_eq!(first, ["1.0.0"], "the gate withholds 1.5.0 and 2.0.0");
+        assert_eq!(cached, first, "served from the packument cache");
+        assert_eq!(matured, ["1.0.0", "1.5.0"], "1.5.0 reached the threshold");
+        assert_eq!(
+            approved,
+            ["1.0.0", "1.5.0", "2.0.0"],
+            "an approval releases 2.0.0"
+        );
+        assert_eq!(
+            rejected,
+            ["1.0.0", "1.5.0"],
+            "a rejection withholds it again"
+        );
+    }
+
+    /// A gated Remote: the second request is a cache hit, a version is
+    /// listed once it reaches the threshold, and a raised threshold withholds
+    /// it again at once.
+    #[tokio::test]
+    async fn gated_remote_packument_is_cached_and_follows_the_policy_7400() {
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the remote at wiremock");
+        gate(&fx.pool, fx.repo_id, 7).await;
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let state = tdh::build_state_with_proxy_and_age_gate(
+            fx.pool.clone(),
+            fx.storage_dir.to_str().unwrap(),
+            proxy,
+        );
+        let matures = soon();
+        mount_packument(&upstream, matures).await;
+
+        let checks = async {
+            let first = listed(&state, &fx.repo_key).await;
+            cut_off_upstream(&upstream, &fx.storage_dir).await;
+            let cached = listed(&state, &fx.repo_key).await;
+            mount_packument(&upstream, matures).await;
+            until(matures).await;
+            let matured = listed(&state, &fx.repo_key).await;
+            gate(&fx.pool, fx.repo_id, 30).await;
+            let raised = listed(&state, &fx.repo_key).await;
+            (first, cached, matured, raised)
+        };
+        let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(checks)).await;
+        fx.teardown().await;
+        let (first, cached, matured, raised) =
+            outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+
+        assert_eq!(first, ["1.0.0"], "the gate withholds 1.5.0 and 2.0.0");
+        assert_eq!(cached, first, "served from the packument cache");
+        assert_eq!(matured, ["1.0.0", "1.5.0"], "1.5.0 reached the threshold");
+        assert_eq!(raised, ["1.0.0"], "a raised threshold withholds it again");
+    }
+
+    /// A Virtual over a Virtual over a gated Remote: both cache the gated
+    /// document, and a raised threshold withholds a version at once in both,
+    /// so the policy key reaches the gated Remote through the nesting.
+    #[tokio::test]
+    async fn nested_virtual_packument_follows_the_policy_7400() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let (inner_id, inner_key, inner_dir) = tdh::create_repo(&fx.pool, "virtual", "npm").await;
+        let (gated_id, _, gated_dir) = tdh::create_repo(&fx.pool, "remote", "npm").await;
+        tdh::publish_repo(&fx.pool, inner_id).await;
+        for (parent, member) in [(fx.repo_id, inner_id), (inner_id, gated_id)] {
+            sqlx::query(
+                "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+                 VALUES ($1, $2, 1)",
+            )
+            .bind(parent)
+            .bind(member)
+            .execute(&fx.pool)
+            .await
+            .expect("nest");
+        }
+        sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2")
+            .bind(upstream.uri())
+            .bind(gated_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the remote at wiremock");
+        gate(&fx.pool, gated_id, 7).await;
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let state = tdh::build_state_with_proxy_and_age_gate(
+            fx.pool.clone(),
+            fx.storage_dir.to_str().unwrap(),
+            proxy,
+        );
+        // 1.5.0 is 10 days old, past 7 and short of 30.
+        let matured = chrono::Utc::now() - chrono::Duration::days(3);
+        mount_packument(&upstream, matured).await;
+
+        let checks = async {
+            let both = |state: SharedState| {
+                let (outer, inner) = (fx.repo_key.clone(), inner_key.clone());
+                async move { (listed(&state, &outer).await, listed(&state, &inner).await) }
+            };
+            let first = both(state.clone()).await;
+            cut_off_upstream(&upstream, &fx.storage_dir).await;
+            let cached = both(state.clone()).await;
+            mount_packument(&upstream, matured).await;
+            gate(&fx.pool, gated_id, 30).await;
+            let raised = both(state.clone()).await;
+            (first, cached, raised)
+        };
+        let outcome = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(checks)).await;
+        tdh::cleanup_member_repo(&fx.pool, gated_id, &gated_dir).await;
+        tdh::cleanup_member_repo(&fx.pool, inner_id, &inner_dir).await;
+        fx.teardown().await;
+        let (first, cached, raised) =
+            outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+
+        let listing = |v: &[&str]| v.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let old = listing(&["1.0.0", "1.5.0"]);
+        assert_eq!(
+            first,
+            (old.clone(), old.clone()),
+            "the gate withholds 2.0.0"
+        );
+        assert_eq!(cached, first, "served from the packument cache");
+        let only = listing(&["1.0.0"]);
+        assert_eq!(
+            raised,
+            (only.clone(), only),
+            "a raised threshold withholds 1.5.0 at once"
+        );
     }
 }
