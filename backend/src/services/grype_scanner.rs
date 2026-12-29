@@ -2474,6 +2474,18 @@ impl GrypeScanner {
     }
 }
 
+/// Test-only: the token the grype scanner hands its registry client for a
+/// pull of `repo_key`, via the production minting path (GHSA-6cjp-mm5w-47wx).
+#[cfg(test)]
+impl GrypeScanner {
+    pub(crate) fn test_registry_token(&self, repo_key: &str) -> Option<String> {
+        self.registry_auth_env_for_repo(Some(repo_key))
+            .into_iter()
+            .find(|(k, _)| *k == "GRYPE_REGISTRY_AUTH_TOKEN")
+            .map(|(_, v)| v)
+    }
+}
+
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
 mod tests {
@@ -3291,8 +3303,8 @@ mod tests {
             .get("GRYPE_REGISTRY_AUTH_TOKEN")
             .expect("scoped pull must inject a token");
         let claims = auth
-            .validate_access_token(token)
-            .expect("minted token must validate");
+            .scan_token_claims(token)
+            .expect("minted token must be a scan token");
         assert_eq!(claims.scan_pull_repo.as_deref(), Some("docker-private-a"));
     }
 

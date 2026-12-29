@@ -1107,8 +1107,8 @@ mod tests {
         // The minted token must be pinned to exactly the scanned repository so
         // the OCI pull gate (enforce_scan_pull_scope) admits this repo only.
         let claims = auth
-            .validate_access_token(token)
-            .expect("minted scan token must validate");
+            .scan_token_claims(token)
+            .expect("minted token must be a scan token");
         assert_eq!(claims.scan_pull_repo.as_deref(), Some("docker-private-a"));
         assert!(!claims.is_admin);
     }
@@ -2829,5 +2829,216 @@ mod tests {
             Some(("[::1]".to_string(), 8090))
         );
         assert_eq!(url_host_port(""), None);
+    }
+}
+
+/// GHSA-6cjp-mm5w-47wx: with guest access DISABLED, the built-in image scan's
+/// own registry credential (minted through the production scanner paths) must
+/// still pull a manifest and a blob from a private OCI repository through the
+/// real router, and must still be refused everywhere else: an OCI write and a
+/// management API read. Controls: the same pulls with guest access enabled, a
+/// plain user JWT with guest access disabled, and an anonymous pull.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod guest_off_scan_pull_tests {
+    use super::*;
+    use crate::api::handlers::oci_digest::compute_sha256;
+    use crate::api::handlers::oci_v2::{blob_storage_key, manifest_storage_key};
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::grype_scanner::GrypeScanner;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+
+    const MANIFEST_BODY: &[u8] = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:6c1b6c1b","size":2},"layers":[]}"#;
+    const LAYER_BODY: &[u8] = b"proof-6cjp guest-off layer bytes";
+    const IMAGE: &str = "app";
+    const TAG: &str = "v1";
+
+    async fn get(state: &crate::api::SharedState, uri: &str, authz: &str) -> (StatusCode, String) {
+        call(state, "GET", uri, authz).await
+    }
+
+    async fn call(
+        state: &crate::api::SharedState,
+        method: &str,
+        uri: &str,
+        authz: &str,
+    ) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("Authorization", authz)
+            .body(Body::empty())
+            .unwrap();
+        let app = crate::api::routes::create_router(state.clone());
+        let (s, b) = tdh::send(app, req).await;
+        (s, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    #[tokio::test]
+    async fn scan_token_pulls_private_image_with_guest_access_disabled() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, repo_key, dir) = tdh::create_repo(&pool, "local", "docker").await;
+        let mk = |enabled: bool| {
+            tdh::build_state_with(pool.clone(), dir.to_str().unwrap(), move |c| {
+                c.guest_access_enabled = enabled;
+                c.guest_access_env_pinned = true;
+            })
+        };
+        let off = mk(false);
+        let on = mk(true);
+        assert!(
+            !off.guest_access_policy.is_enabled().await,
+            "setup: guest off"
+        );
+        assert!(on.guest_access_policy.is_enabled().await, "setup: guest on");
+
+        // Seed one tagged manifest and one layer blob.
+        let storage = off
+            .storage_for_repo(&crate::storage::StorageLocation {
+                backend: "filesystem".to_string(),
+                path: dir.to_string_lossy().into_owned(),
+            })
+            .expect("storage");
+        let md = compute_sha256(MANIFEST_BODY);
+        storage
+            .put(
+                &manifest_storage_key(&md),
+                Bytes::from_static(MANIFEST_BODY),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
+             VALUES ($1, $2, $3, $4, 'application/vnd.oci.image.manifest.v1+json')",
+        )
+        .bind(repo_id)
+        .bind(IMAGE)
+        .bind(TAG)
+        .bind(&md)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let bd = compute_sha256(LAYER_BODY);
+        storage
+            .put(&blob_storage_key(&bd), Bytes::from_static(LAYER_BODY))
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(repo_id)
+        .bind(&bd)
+        .bind(LAYER_BODY.len() as i64)
+        .bind(blob_storage_key(&bd))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // The scanner identity and token minters exactly as main.rs /
+        // scanner_service wire them.
+        let auth = Arc::new(AuthService::new(pool.clone(), Arc::new(off.config.clone())));
+        let scanner = auth
+            .load_scanner_identity()
+            .await
+            .unwrap()
+            .expect("_ak_scanner seeded by migration 138");
+        let trivy_authz = ImageScanner::new("http://trivy:8090".to_string())
+            .with_token_minter(auth.clone(), scanner.clone(), 300)
+            .registry_authorization(&repo_key)
+            .expect("trivy path mints a credential");
+        let grype_tok = GrypeScanner::new("/tmp/proof-6cjp-grype".to_string())
+            .with_token_minter(auth.clone(), scanner.clone(), 300)
+            .test_registry_token(&repo_key)
+            .expect("grype path mints a token");
+        // grype's GRYPE_REGISTRY_AUTH_TOKEN is sent by its registry client as
+        // `Authorization: Bearer <token>`.
+        let grype_authz = format!("Bearer {grype_tok}");
+
+        // Control credential: a plain user JWT with a grant on the repo.
+        let (member, _) = tdh::create_user(&pool).await;
+        sqlx::query(
+            "UPDATE users SET password_changed_at = NOW() - INTERVAL '60 seconds', \
+             privileges_changed_at = NOW() - INTERVAL '60 seconds' WHERE id = $1",
+        )
+        .bind(member)
+        .execute(&pool)
+        .await
+        .unwrap();
+        tdh::grant_repo_access(&pool, repo_id, member).await;
+        let member_authz = tdh::bearer_for(&off, member).await;
+
+        let manifest = format!("/v2/{repo_key}/{IMAGE}/manifests/{TAG}");
+        let blob = format!("/v2/{repo_key}/{IMAGE}/blobs/{bd}");
+        let mut results = Vec::new();
+        for (label, state) in [("guest_on", &on), ("guest_off", &off)] {
+            for (who, authz) in [
+                ("trivy_scan", &trivy_authz),
+                ("grype_scan", &grype_authz),
+                ("member_jwt", &member_authz),
+            ] {
+                for (what, uri) in [("manifest", &manifest), ("blob", &blob)] {
+                    let (s, _) = get(state, uri, authz).await;
+                    results.push((label, who, what, s));
+                }
+                let (s, _) = call(state, "HEAD", &manifest, authz).await;
+                results.push((label, who, "manifest HEAD", s));
+            }
+        }
+        // With guest access off, the guard still refuses a scan token on
+        // everything that is not an OCI read.
+        let manifest_put = format!("/v2/{repo_key}/{IMAGE}/manifests/v2");
+        let upload = format!("/v2/{repo_key}/{IMAGE}/blobs/uploads/");
+        let mut refused = Vec::new();
+        for (who, authz) in [("trivy_scan", &trivy_authz), ("grype_scan", &grype_authz)] {
+            for (what, method, uri) in [
+                ("manifest PUT", "PUT", manifest_put.as_str()),
+                ("blob upload POST", "POST", upload.as_str()),
+                ("manifest DELETE", "DELETE", manifest.as_str()),
+                ("repositories GET", "GET", "/api/v1/repositories"),
+                ("auth/me GET", "GET", "/api/v1/auth/me"),
+            ] {
+                let (s, _) = call(&off, method, uri, authz).await;
+                refused.push((who, what, s));
+            }
+        }
+        let (anon_off, _) = {
+            let req = Request::builder()
+                .uri(&manifest)
+                .body(Body::empty())
+                .unwrap();
+            let (s, b) = tdh::send(crate::api::routes::create_router(off.clone()), req).await;
+            (s, b)
+        };
+
+        for t in ["oci_tags", "oci_blobs"] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(&*format!(
+                "DELETE FROM {t} WHERE repository_id = $1"
+            )))
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        }
+        tdh::cleanup(&pool, repo_id, member).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            anon_off,
+            StatusCode::UNAUTHORIZED,
+            "control: the guard is engaged"
+        );
+        let bad: Vec<_> = results.iter().filter(|r| r.3 != StatusCode::OK).collect();
+        assert!(bad.is_empty(), "non-200 pulls: {bad:?}");
+        let let_through: Vec<_> = refused
+            .iter()
+            .filter(|r| r.2 != StatusCode::UNAUTHORIZED)
+            .collect();
+        assert!(
+            let_through.is_empty(),
+            "guest off: scan token not refused by the guard: {let_through:?}"
+        );
     }
 }
