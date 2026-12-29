@@ -134,6 +134,7 @@ impl AuditAction {
             | AuditAction::BackupCompleted
             | AuditAction::RestoreStarted
             | AuditAction::RestoreCompleted
+            | AuditAction::RestoreIdentityRowsSkipped
             | AuditAction::PeerRegistered
             | AuditAction::PeerUnregistered
             | AuditAction::PeerSyncStarted

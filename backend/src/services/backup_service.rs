@@ -3000,6 +3000,7 @@ impl BackupService {
                     "restore_database": options.restore_database,
                     "restore_artifacts": options.restore_artifacts,
                     "allow_unverified_archive": options.allow_unverified_archive,
+                    "rebind_identities_by_name": options.rebind_identities_by_name,
                 })),
             options.actor,
         )
@@ -3008,6 +3009,22 @@ impl BackupService {
         let result = self.do_restore(&backup, &options).await;
         match &result {
             Ok(r) => {
+                // One event per restore that held identity rows back, so the
+                // operator can see whose access did not come back.
+                if !r.identity_rows_skipped.is_empty() {
+                    self.log_audit(
+                        AuditEntry::new(
+                            AuditAction::RestoreIdentityRowsSkipped,
+                            ResourceType::Backup,
+                        )
+                        .resource(backup_id)
+                        .details(serde_json::json!({
+                            "skipped": r.identity_rows_skipped,
+                        })),
+                        options.actor,
+                    )
+                    .await;
+                }
                 self.log_audit(
                     AuditEntry::new(AuditAction::RestoreCompleted, ResourceType::Backup)
                         .resource(backup_id)
@@ -3271,17 +3288,22 @@ impl BackupService {
                 // again.
                 let (db, entries, layouts) = (&self.db, &entries, &layouts);
                 let anchor = result.integrity_anchor;
+                let rebind = options.rebind_identities_by_name;
                 let tables = crate::db::retry_on_deadlock("strict backup restore", || async move {
                     let mut attempt = RestoreResult::empty(anchor);
                     let mut tx = db.begin().await?;
                     validate_restore_layouts(&mut tx, layouts, true).await?;
-                    Self::restore_tables(&mut tx, entries, layouts, true, &mut attempt).await?;
+                    Self::restore_tables(&mut tx, entries, layouts, true, rebind, &mut attempt)
+                        .await?;
                     tx.commit().await?;
                     Ok::<_, AppError>(attempt)
                 })
                 .await?;
                 result.tables_restored.extend(tables.tables_restored);
                 result.errors.extend(tables.errors);
+                result
+                    .identity_rows_skipped
+                    .extend(tables.identity_rows_skipped);
             } else {
                 // A depth-zero (legacy) archive restores exactly as before
                 // #4216: row by row in autocommit, collecting failures. One
@@ -3290,7 +3312,15 @@ impl BackupService {
                 // on large archives, slowing every other session.
                 let mut conn = self.db.acquire().await?;
                 validate_restore_layouts(&mut conn, &layouts, false).await?;
-                Self::restore_tables(&mut conn, &entries, &layouts, false, &mut result).await?;
+                Self::restore_tables(
+                    &mut conn,
+                    &entries,
+                    &layouts,
+                    false,
+                    options.rebind_identities_by_name,
+                    &mut result,
+                )
+                .await?;
             }
             // #5793: an archive from before migration 363 carries no
             // per-image links. Its repositories go back to the
@@ -3831,12 +3861,15 @@ impl BackupService {
     /// Archived user, role and group ids that exist here under another id
     /// are mapped onto the live rows first (#5856), so a restore into a
     /// server with its own bootstrap admin and seeded roles keeps the rows
-    /// that refer to them.
+    /// that refer to them. The rows that grant such a remapped user access
+    /// are held back unless `rebind` (GHSA-mchp-g5mw-mfrx); see
+    /// [`IdentityRemap::hold_back`].
     async fn restore_tables(
         conn: &mut sqlx::PgConnection,
         entries: &[(std::path::PathBuf, Vec<u8>)],
         layouts: &std::collections::BTreeMap<Uuid, u32>,
         strict: bool,
+        rebind: bool,
         result: &mut RestoreResult,
     ) -> Result<()> {
         let remap = IdentityRemap::build(&mut *conn, |table| {
@@ -3845,6 +3878,7 @@ impl BackupService {
                 .transpose()
         })
         .await?;
+        let mut held = HeldBack::new(rebind);
         for table_name in RESTORE_TABLE_ORDER
             .iter()
             .copied()
@@ -3853,7 +3887,9 @@ impl BackupService {
             let Some(content) = backup_table(entries, table_name) else {
                 continue;
             };
-            match Self::restore_table_in(&mut *conn, table_name, content, strict, &remap).await {
+            match Self::restore_table_in(&mut *conn, table_name, content, strict, &remap, &mut held)
+                .await
+            {
                 Ok(table) => {
                     tracing::info!(
                         "Restored {} rows into table '{}'",
@@ -3892,6 +3928,15 @@ impl BackupService {
                 }
             }
         }
+        result.identity_rows_skipped.extend(held.into_skipped());
+        for skipped in &result.identity_rows_skipped {
+            tracing::warn!(
+                table = %skipped.table,
+                rows = skipped.rows,
+                "restore left out access-granting rows of users or groups that exist here only \
+                 as a namesake; set rebind_identities_by_name to carry them"
+            );
+        }
         Ok(())
     }
 
@@ -3904,7 +3949,15 @@ impl BackupService {
             return Ok(TableRestore::default());
         }
         let mut conn = self.db.acquire().await?;
-        Self::restore_table_in(&mut conn, table, content, false, &IdentityRemap::default()).await
+        Self::restore_table_in(
+            &mut conn,
+            table,
+            content,
+            false,
+            &IdentityRemap::default(),
+            &mut HeldBack::new(false),
+        )
+        .await
     }
 
     async fn restore_table_in(
@@ -3913,6 +3966,7 @@ impl BackupService {
         content: &[u8],
         strict: bool,
         remap: &IdentityRemap,
+        held: &mut HeldBack,
     ) -> Result<TableRestore> {
         let mut rows = validated_restore_rows(table, content)?;
         let mut outcome = TableRestore {
@@ -3927,6 +3981,11 @@ impl BackupService {
             "INSERT INTO {table} SELECT * FROM jsonb_populate_record(NULL::{table}, $1) ON CONFLICT DO NOTHING"
         );
         for (index, row) in rows.iter_mut().enumerate() {
+            // Decided on the archived ids, before they are rewritten.
+            if remap.hold_back(held, table, row) {
+                continue;
+            }
+            held.unlink_parent(table, row);
             remap.apply(table, row);
             let insert = sqlx::query(sqlx::AssertSqlSafe(&*query)).bind(&*row);
             if strict {
@@ -4095,6 +4154,15 @@ pub struct RestoreOptions {
     /// The user who requested the restore, recorded on the `RESTORE_*` audit
     /// events (#3011). `None` for system-initiated restores.
     pub actor: Option<Uuid>,
+    /// Hand an archived user's role, group and permission rows to the live
+    /// account that now holds the same username, and their API tokens when
+    /// the email matches too; and an archived group's memberships and
+    /// permissions to the live group with the same name
+    /// (GHSA-mchp-g5mw-mfrx). Off by default: such rows are then left out and
+    /// named in [`RestoreResult::identity_rows_skipped`], because a name
+    /// alone does not prove the live row is the archived one. Recorded on the
+    /// `RestoreStarted` audit event.
+    pub rebind_identities_by_name: bool,
 }
 
 /// Result of restore operation
@@ -4112,6 +4180,22 @@ pub struct RestoreResult {
     /// The categories of data the archive does not carry and this restore
     /// therefore did not restore (#5654), e.g. `webhook_deliveries`.
     pub excluded: Vec<String>,
+    /// Archived rows that grant access (API tokens, roles, group memberships,
+    /// permissions) and were left out because the user or group they belong
+    /// to exists here only as another row with the same name
+    /// (GHSA-mchp-g5mw-mfrx). A deliberate omission, not an error: it does
+    /// not make the restore `partial`.
+    pub identity_rows_skipped: Vec<SkippedIdentityRows>,
+}
+
+/// The access-granting rows of one table a restore left out, and the
+/// usernames and group names they were archived under (GHSA-mchp-g5mw-mfrx).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SkippedIdentityRows {
+    pub table: String,
+    pub rows: usize,
+    pub usernames: Vec<String>,
+    pub groups: Vec<String>,
 }
 
 impl RestoreResult {
@@ -4126,6 +4210,7 @@ impl RestoreResult {
             integrity_anchor,
             status: RestoreStatus::Completed,
             excluded: Vec::new(),
+            identity_rows_skipped: Vec::new(),
         }
     }
 }
@@ -4154,7 +4239,7 @@ impl std::fmt::Display for RestoreStatus {
 
 mod content_tables;
 mod identity_remap;
-use identity_remap::IdentityRemap;
+use identity_remap::{HeldBack, IdentityRemap};
 
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
@@ -4466,6 +4551,7 @@ mod tests {
             integrity_anchor: IntegrityAnchor::Recorded,
             status: RestoreStatus::Partial,
             excluded: vec!["oci_images".to_string()],
+            identity_rows_skipped: vec![],
         };
         let json = serde_json::to_string(&result).unwrap();
         assert!(json.contains("\"tables_restored\":[\"users\"]"));
@@ -5604,6 +5690,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -6726,6 +6813,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -6819,6 +6907,7 @@ mod tests {
             target_repository_id: None,
             allow_unverified_archive: false,
             actor: None,
+            rebind_identities_by_name: false,
         }
     }
 
@@ -7187,6 +7276,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await;
@@ -7262,6 +7352,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -7534,6 +7625,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -8144,6 +8236,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -8170,6 +8263,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: true,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -8247,6 +8341,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -8264,6 +8359,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: true,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -8289,6 +8385,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -8362,6 +8459,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: true,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -8418,6 +8516,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -8474,6 +8573,7 @@ mod tests {
                     target_repository_id: Some(Uuid::new_v4()),
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -8493,6 +8593,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -8783,6 +8884,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await
@@ -8958,6 +9060,7 @@ mod tests {
                     target_repository_id: None,
                     allow_unverified_archive: false,
                     actor: None,
+                    rebind_identities_by_name: false,
                 },
             )
             .await

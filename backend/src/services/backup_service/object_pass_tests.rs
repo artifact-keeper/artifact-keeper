@@ -13,6 +13,7 @@ fn options() -> RestoreOptions {
         target_repository_id: None,
         allow_unverified_archive: false,
         actor: None,
+        rebind_identities_by_name: false,
     }
 }
 
