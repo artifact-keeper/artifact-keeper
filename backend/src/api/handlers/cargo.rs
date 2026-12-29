@@ -3317,6 +3317,7 @@ async fn resolve_unscanned_crate_members(
             )
             .await
         },
+        None,
     )
     .await?;
     Ok(match download {

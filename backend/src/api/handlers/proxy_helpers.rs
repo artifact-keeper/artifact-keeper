@@ -5173,6 +5173,8 @@ impl VirtualDownload {
 ///
 /// Callers pass only members the format route serves without an inline scan
 /// (Cargo and npm send scanning members through their scan gate first).
+/// `member_digest` gates each Remote member's cache fill, as in
+/// [`resolve_virtual_download_from_members_with_origin`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_virtual_download_or_redirect<F, Fut>(
     state: &AppState,
@@ -5183,6 +5185,7 @@ pub(crate) async fn resolve_virtual_download_or_redirect<F, Fut>(
     member_fetch_urls: &std::collections::HashMap<Uuid, String>,
     ctx: &crate::api::middleware::download_telemetry::DownloadContext,
     local_fetch: F,
+    member_digest: Option<MemberCommitDigestFn<'_>>,
 ) -> Result<VirtualDownload, Response>
 where
     F: Fn(Uuid, StorageLocation) -> Fut,
@@ -5198,7 +5201,7 @@ where
         local_fetch,
         None,
         Some(state),
-        None,
+        member_digest,
     )
     .await
     .map(|(download, _origin)| download)
@@ -5432,26 +5435,22 @@ where
                         // member's `dl`-template download host) fetches upstream bytes
                         // from that absolute URL while the cache stays keyed on `path`.
                         Some(proxy) => {
-                            let fetch = match member_fetch_urls.get(&member.id) {
-                                Some(absolute_url) => {
+                            let fetch_path = member_fetch_urls
+                                .get(&member.id)
+                                .map_or(path, String::as_str);
+                            let fetch = match member_digest.and_then(|digest| digest(member)) {
+                                Some((algorithm, digest)) => proxy
+                                    .fetch_artifact_streaming_with_cache_path_gated_deferred_digest(
+                                        member, fetch_path, path, algorithm, digest,
+                                    )
+                                    .await,
+                                None => {
                                     proxy
                                         .fetch_artifact_streaming_with_cache_path(
-                                            member,
-                                            absolute_url,
-                                            path,
+                                            member, fetch_path, path,
                                         )
                                         .await
                                 }
-                                None => match member_digest.and_then(|digest| digest(member)) {
-                                    Some((algorithm, digest)) => {
-                                        proxy
-                                            .fetch_artifact_streaming_with_cache_path_gated_deferred_digest(
-                                                member, path, path, algorithm, digest,
-                                            )
-                                            .await
-                                    }
-                                    None => proxy.fetch_artifact_streaming(member, path).await,
-                                },
                             };
                             // #5810: the member's answer, for its download breaker.
                             proxy
@@ -15993,6 +15992,36 @@ pub(crate) async fn gate_cached_proxy_bytes<F: ScannedProxyFile>(
     }
 }
 
+/// The answer for a buffered package whose bytes are not the ones the upstream
+/// index publishes a digest for: its proxy-cache entry is evicted, so it is
+/// never served warm, and the pull is refused with `502`. For a format's
+/// [`ScannedProxyFile::after_buffered_fetch`].
+pub(crate) async fn refuse_index_mismatch(
+    proxy: &ProxyService,
+    req: &ScannedProxyRequest<'_>,
+    label: &str,
+    digest: &str,
+) -> Response {
+    tracing::warn!(
+        repo_id = %req.repo_id, file = %req.filename, digest = %digest, format = %label,
+        "proxied package disagrees with the digest its index publishes; evicting it and refusing the pull"
+    );
+    if let Err(e) = proxy
+        .invalidate_cache_by_key(req.repo_key, req.cache_path)
+        .await
+    {
+        tracing::warn!(
+            repo_id = %req.repo_id, file = %req.filename, error = %e,
+            "failed to evict a digest-mismatched package from the proxy cache"
+        );
+    }
+    AppError::BadGateway(format!(
+        "upstream {} does not match the repository index checksum",
+        req.filename
+    ))
+    .into_response()
+}
+
 /// The identity the gate acts on for `bytes`: the format's own
 /// [`ScannedProxyFile::identity`], unless the bytes are an archive with two
 /// entries at one path. The format readers take the first such entry and the
@@ -23537,6 +23566,7 @@ mod tests {
                         &std::collections::HashMap::new(),
                         &ctx,
                         no_local,
+                        None,
                     )
                     .await
                 }
@@ -23665,6 +23695,7 @@ mod tests {
                     |_: Uuid, _: StorageLocation| async {
                         Err::<StreamingFetchResult, Response>(StatusCode::NOT_FOUND.into_response())
                     },
+                    None,
                 )
                 .await,
                 Ok(VirtualDownload::Redirect(_))
