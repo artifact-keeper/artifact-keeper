@@ -1260,15 +1260,25 @@ pub(crate) async fn route_repo_to_storage(
     repo_id: Uuid,
     failing: FailingStorage,
 ) -> SharedState {
+    route_repo_to_backend(pool, state, repo_id, Arc::new(failing)).await
+}
+
+/// `state` with the repository moved onto `backend`, which a test keeps a
+/// handle on to observe what the request wrote.
+pub(crate) async fn route_repo_to_backend(
+    pool: &PgPool,
+    state: &SharedState,
+    repo_id: Uuid,
+    backend: Arc<dyn crate::storage::StorageBackend>,
+) -> SharedState {
     sqlx::query("UPDATE repositories SET storage_backend = 's3', storage_path = key WHERE id = $1")
         .bind(repo_id)
         .execute(pool)
         .await
-        .expect("move repository onto the failing backend");
-    let failing: Arc<dyn crate::storage::StorageBackend> = Arc::new(failing);
+        .expect("move repository onto the backend");
     let mut backends: std::collections::HashMap<String, Arc<dyn crate::storage::StorageBackend>> =
         std::collections::HashMap::new();
-    backends.insert("s3".to_string(), failing);
+    backends.insert("s3".to_string(), backend);
     let mut next = (**state).clone();
     next.storage_registry = Arc::new(crate::storage::StorageRegistry::new(
         backends,
