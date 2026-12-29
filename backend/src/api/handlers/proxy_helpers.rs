@@ -407,6 +407,9 @@ pub struct RepoInfo {
     pub age_gate_mode: String,
     pub curation_enabled: bool,
     pub curation_default_action: String,
+    /// Per-repository mutability (#5188). When true, a file-drop upload to an
+    /// occupied path replaces the content instead of returning 409.
+    pub allow_overwrite: bool,
 }
 
 impl RepoInfo {
@@ -427,6 +430,50 @@ impl RepoInfo {
     pub fn reject_if_promotion_only(&self, is_admin: bool) -> Result<(), Response> {
         reject_direct_upload_if_promotion_only(self.promotion_only, is_admin)
     }
+
+    /// Whether an upload may replace the live file at its path (#5188): the
+    /// repository opted in and its format and type pass
+    /// [`overwrite_supported`](crate::services::artifact_service::overwrite_supported),
+    /// the gate `overwrite_applies` puts on the generic upload paths. A flag
+    /// left on a repository the allowlist rejects (a Poetry or Conda repo on
+    /// the PyPI route) is ignored.
+    pub fn overwrite_allowed(&self) -> bool {
+        self.allow_overwrite
+            && matches!(
+                (
+                    crate::services::repository_service::parse_format_str(&self.format),
+                    RepositoryType::from_db_str(&self.repo_type),
+                ),
+                (Some(format), Some(repo_type))
+                    if crate::services::artifact_service::overwrite_supported(&format, &repo_type)
+            )
+    }
+}
+
+/// Mark a file served from a mutable repository (#5188) as revalidate-before-
+/// reuse: `Cache-Control: no-cache` and its SHA-256 as a strong `ETag`. A
+/// Remote or HTTP cache in front of the repository then checks the ETag
+/// before reusing its copy, instead of keeping a replaced file forever. A
+/// write-once repository's response is returned unchanged.
+pub(crate) fn revalidate_if_mutable(
+    repo: &RepoInfo,
+    checksum_sha256: &str,
+    mut resp: Response,
+) -> Response {
+    if !repo.overwrite_allowed() {
+        return resp;
+    }
+    let headers = resp.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    if let Ok(etag) = axum::http::HeaderValue::from_str(
+        &crate::api::handlers::repositories::artifact_etag(checksum_sha256),
+    ) {
+        headers.insert(axum::http::header::ETAG, etag);
+    }
+    resp
 }
 
 /// Look up a repository by key and verify that its format matches one of the
@@ -454,7 +501,8 @@ pub async fn resolve_repo_by_key(
         "SELECT id, key, storage_backend, storage_path, format::text as format, \
          repo_type::text as repo_type, upstream_url, promotion_only, \
          age_gate_enabled, age_gate_min_age_days, age_gate_mode, \
-         curation_enabled, curation_default_action \
+         curation_enabled, curation_default_action, \
+         (immutability = 'mutable') AS allow_overwrite \
          FROM repositories WHERE key = $1",
     )
     .bind(repo_key)
@@ -497,6 +545,7 @@ pub async fn resolve_repo_by_key(
         curation_default_action: repo
             .try_get("curation_default_action")
             .unwrap_or_else(|_| "allow".to_string()),
+        allow_overwrite: repo.try_get("allow_overwrite").unwrap_or(false),
     })
 }
 
@@ -2606,6 +2655,9 @@ pub(crate) fn build_streaming_response_with_disposition(
     }
     if let Some(ref etag) = result.etag {
         builder = builder.header("etag", etag);
+    }
+    if result.revalidate {
+        builder = builder.header("cache-control", "no-cache");
     }
     // Upstream's modification date, verbatim, next to the validator it belongs
     // to. A value that is no valid header value is dropped, not an error.
@@ -6707,6 +6759,8 @@ pub fn repo_info_from_member(m: &crate::models::repository::Repository) -> RepoI
         age_gate_mode: "upstream_publish_time".to_string(),
         curation_enabled: m.curation_enabled,
         curation_default_action: m.curation_default_action.clone(),
+        allow_overwrite: m.immutability
+            == crate::models::repository::RepositoryImmutability::Mutable,
     }
 }
 
@@ -6935,7 +6989,7 @@ const VIRTUAL_MEMBER_EDGES_SQL: &str = r#"
         r.replication_priority,
         r.curation_enabled, r.curation_source_repo_id, r.curation_target_repo_id,
         r.curation_default_action, r.curation_sync_interval_secs, r.curation_auto_fetch,
-        r.age_gate_enabled, r.age_gate_min_age_days, r.versioning_enabled,
+        r.age_gate_enabled, r.age_gate_min_age_days, r.versioning_enabled, r.immutability,
         r.project_id, r.created_at, r.updated_at
       FROM reach
       JOIN repositories r ON r.id = reach.member_repo_id
@@ -7950,6 +8004,11 @@ pub(crate) struct LocalArtifactRow {
     pub checksum_sha256: String,
     #[sqlx(default)]
     pub path: String,
+    /// The row's repository is mutable (#5188): its file is served as
+    /// `no-cache` with its SHA-256 as `ETag`. A query that does not select it
+    /// reads as write-once.
+    #[sqlx(default)]
+    pub mutable: bool,
 }
 
 /// Check quarantine status on a fetched artifact row of `repo_id`, mapping
@@ -8002,25 +8061,29 @@ impl LocalLookup<'_> {
     pub(crate) fn select_sql(&self) -> &'static str {
         match self {
             LocalLookup::Path(_) => {
-                "SELECT id, storage_key, content_type, size_bytes, quarantine_status, quarantine_until, checksum_sha256, path \
+                "SELECT id, storage_key, content_type, size_bytes, quarantine_status, quarantine_until, checksum_sha256, path, \
+                 (SELECT immutability = 'mutable' FROM repositories WHERE id = $1) AS mutable \
                  FROM artifacts \
                  WHERE repository_id = $1 AND path = $2 AND is_deleted = false \
                  LIMIT 1"
             }
             LocalLookup::NameVersion(_, _) => {
-                "SELECT id, storage_key, content_type, size_bytes, quarantine_status, quarantine_until, checksum_sha256, path \
+                "SELECT id, storage_key, content_type, size_bytes, quarantine_status, quarantine_until, checksum_sha256, path, \
+                 (SELECT immutability = 'mutable' FROM repositories WHERE id = $1) AS mutable \
                  FROM artifacts \
                  WHERE repository_id = $1 AND name = $2 AND version = $3 AND is_deleted = false \
                  LIMIT 1"
             }
             LocalLookup::NameVersionSuffix(_, _, _) => {
-                "SELECT id, storage_key, content_type, size_bytes, quarantine_status, quarantine_until, checksum_sha256, path \
+                "SELECT id, storage_key, content_type, size_bytes, quarantine_status, quarantine_until, checksum_sha256, path, \
+                 (SELECT immutability = 'mutable' FROM repositories WHERE id = $1) AS mutable \
                  FROM artifacts \
                  WHERE repository_id = $1 AND name = $2 AND version = $3 AND path LIKE $4 AND is_deleted = false \
                  LIMIT 1"
             }
             LocalLookup::NameVersionCaseInsensitive(_, _) => {
-                "SELECT id, storage_key, content_type, size_bytes, quarantine_status, quarantine_until, checksum_sha256, path \
+                "SELECT id, storage_key, content_type, size_bytes, quarantine_status, quarantine_until, checksum_sha256, path, \
+                 (SELECT immutability = 'mutable' FROM repositories WHERE id = $1) AS mutable \
                  FROM artifacts \
                  WHERE repository_id = $1 AND LOWER(name) = $2 AND version = $3 AND is_deleted = false \
                  LIMIT 1"
@@ -8212,7 +8275,10 @@ async fn open_local_stream(
         // Local artifact row resolved: surface its id so the virtual-member
         // streaming resolver can record the download exactly once (#2260).
         artifact_id: Some(artifact.id),
-        etag: None,
+        etag: artifact
+            .mutable
+            .then(|| crate::api::handlers::repositories::artifact_etag(&artifact.checksum_sha256)),
+        revalidate: artifact.mutable,
         last_modified: None,
         stale_since: None,
     })
@@ -8449,6 +8515,7 @@ pub(crate) async fn gated_member_row<K: crate::api::handlers::proxy_scan_archive
             etag: None,
             last_modified: None,
             stale_since: None,
+            revalidate: false,
         },
         &artifact.content_type,
         None,
@@ -10509,6 +10576,56 @@ pub async fn put_artifact_bytes(
     Ok(())
 }
 
+/// [`super::publish_quota::begin_admitted_publish`] for a publish whose bytes
+/// [`put_artifact_bytes`] wrote at `storage_key`, opened behind storage GC's
+/// commit guard (#4980). A mutable-repository replacement (#5188) hands the
+/// old row's key to GC, so a later publish can write a key GC has queued: the
+/// guard makes GC see this row before it deletes, and writes `body` again if
+/// GC already took it.
+pub async fn begin_guarded_publish(
+    state: &crate::api::SharedState,
+    repo: &RepoInfo,
+    path: &str,
+    storage_key: &str,
+    body: &Bytes,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, Response> {
+    use crate::services::artifact_service::{begin_guarded_cas_commit, GuardedCasCommit};
+    let location = repo.storage_location();
+    let storage = state
+        .storage_for_repo(&location)
+        .map_err(|e| e.into_response())?;
+    for rewrite in 0..=3 {
+        match begin_guarded_cas_commit(&state.db, storage.as_ref(), &location, storage_key)
+            .await
+            .map_err(IntoResponse::into_response)?
+        {
+            GuardedCasCommit::Ready(mut tx) => {
+                super::publish_quota::admit_publish_in_tx(
+                    &mut tx,
+                    &state.db,
+                    repo.id,
+                    path,
+                    body.len() as i64,
+                )
+                .await?;
+                return Ok(tx);
+            }
+            GuardedCasCommit::Missing if rewrite < 3 => {
+                tracing::warn!(
+                    storage_key,
+                    "Publish's object was removed by storage GC before its row committed; writing it again"
+                );
+                storage.put(storage_key, body.clone()).await.map_err(|e| {
+                    super::upload_body::storage_failure_response(&e)
+                        .unwrap_or_else(|| internal_error("Storage", e))
+                })?;
+            }
+            GuardedCasCommit::Missing => break,
+        }
+    }
+    Err(crate::services::artifact_service::cas_key_busy_error().into_response())
+}
+
 // ---------------------------------------------------------------------------
 // Streaming artifact uploads (#1608 Phase 2)
 // ---------------------------------------------------------------------------
@@ -11256,8 +11373,45 @@ pub async fn ensure_unique_artifact_path(
     checksum_sha256: &str,
     conflict_message: &str,
 ) -> Result<(), Response> {
-    let existing: Option<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
+    ensure_unique_artifact_path_mutable(
+        db,
+        format,
+        repo_id,
+        artifact_path,
+        checksum_sha256,
+        conflict_message,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// [`ensure_unique_artifact_path`] for file-drop formats that carry their own
+/// publish-time 409 (RPM, Pacman). On a mutable repository (#5188,
+/// `allow_overwrite`) a live row at the path is not a conflict: `Ok(true)`
+/// tells the caller it is replacing one. Nothing is removed here. The caller
+/// retires the live row inside its publish transaction
+/// ([`retire_overwritten_artifact`](crate::services::artifact_service::retire_overwritten_artifact)),
+/// so a publish that fails on quota, storage or the INSERT leaves the old
+/// package, its scan results and its approvals untouched.
+///
+/// `replacement_sha256` is `Some` (the new file's SHA-256) when the repository
+/// allows overwrite, `None` when it is write-once. Identical bytes are not a
+/// replacement: they answer the same 409 as a write-once repository, so the
+/// live row keeps its id and approvals instead of being retired for nothing.
+#[allow(clippy::result_large_err)]
+pub async fn ensure_unique_artifact_path_mutable(
+    db: &PgPool,
+    format: crate::models::repository::RepositoryFormat,
+    repo_id: Uuid,
+    artifact_path: &str,
+    checksum_sha256: &str,
+    conflict_message: &str,
+    replacement_sha256: Option<&str>,
+) -> Result<bool, Response> {
+    let existing: Option<String> = sqlx::query_scalar(
+        "SELECT checksum_sha256 FROM artifacts \
+         WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
     )
     .bind(repo_id)
     .bind(artifact_path)
@@ -11265,11 +11419,16 @@ pub async fn ensure_unique_artifact_path(
     .await
     .map_err(|e| internal_error("Database", e))?;
 
-    if existing.is_some() {
+    let replaceable = |live: &str| {
+        replacement_sha256.is_some_and(|new| !live.trim().eq_ignore_ascii_case(new.trim()))
+    };
+    if existing.as_deref().is_some_and(|live| !replaceable(live)) {
         return Err((StatusCode::CONFLICT, conflict_message.to_string()).into_response());
     }
 
-    super::purge_tombstone_for_republish(db, format, repo_id, artifact_path, checksum_sha256).await
+    super::purge_tombstone_for_republish(db, format, repo_id, artifact_path, checksum_sha256)
+        .await?;
+    Ok(existing.is_some())
 }
 
 /// Upsert format-specific metadata for a freshly-uploaded artifact and bump
@@ -12806,6 +12965,7 @@ pub(crate) fn build_remote_repo_with_format(
         age_gate_enabled: false,
         age_gate_min_age_days: 7,
         versioning_enabled: false,
+        immutability: crate::models::repository::RepositoryImmutability::WriteOnce,
         project_id: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
@@ -18558,6 +18718,7 @@ mod tests {
             content_encoding: content_encoding.map(str::to_string),
             commit_sha: None,
             stale_since: None,
+            revalidate: false,
         }
     }
 
@@ -22838,6 +22999,7 @@ mod tests {
             etag: None,
             last_modified: None,
             stale_since: None,
+            revalidate: false,
         }
     }
 
@@ -24035,6 +24197,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled: false,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         }
     }
 
@@ -24064,6 +24227,37 @@ mod tests {
         let repo = promo_repo_info(false);
         assert!(repo.reject_if_promotion_only(false).is_ok());
         assert!(repo.reject_if_promotion_only(true).is_ok());
+    }
+
+    #[test]
+    fn test_repoinfo_overwrite_allowed_follows_overwrite_supported() {
+        let repo = |format: &str, repo_type: &str, allow_overwrite: bool| RepoInfo {
+            format: format.to_string(),
+            repo_type: repo_type.to_string(),
+            allow_overwrite,
+            ..promo_repo_info(false)
+        };
+        for format in ["pypi", "debian", "rpm", "alpine", "pacman", "generic"] {
+            assert!(repo(format, "local", true).overwrite_allowed(), "{format}");
+            assert!(
+                repo(format, "staging", true).overwrite_allowed(),
+                "{format}"
+            );
+            assert!(
+                !repo(format, "local", false).overwrite_allowed(),
+                "{format}"
+            );
+            assert!(
+                !repo(format, "remote", true).overwrite_allowed(),
+                "{format}"
+            );
+        }
+        // The PyPI and Debian routes also serve these formats, the allowlist
+        // does not.
+        for format in ["poetry", "conda", "jupyter", "apt", "npm", ""] {
+            assert!(!repo(format, "local", true).overwrite_allowed(), "{format}");
+        }
+        assert!(!repo("pypi", "", true).overwrite_allowed());
     }
 
     // ── promotion_only direct-delete gate ───────────────────────────
@@ -24804,6 +24998,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled: false,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         };
         let loc = info.storage_location();
         assert_eq!(loc.backend, "filesystem");
@@ -27050,6 +27245,164 @@ mod tests {
         db_helpers::cleanup(&pool, repo_id, user_id).await;
     }
 
+    // #5188 / #4980: a file-drop publish commits behind storage GC's guard. A
+    // key a replacement queued for GC is refused (retryably) while a GC delete
+    // holds it, and bytes GC already removed are written again before the row
+    // commits, so the live row never points at a missing object.
+    #[tokio::test]
+    async fn test_begin_guarded_publish_respects_storage_gc() {
+        let Some(fx) =
+            crate::api::handlers::test_db_helpers::Fixture::setup("local", "alpine").await
+        else {
+            return;
+        };
+        let repo = crate::api::handlers::test_db_helpers::make_repo_info(
+            fx.repo_id,
+            &fx.repo_key,
+            &fx.storage_dir,
+            "local",
+            None,
+        );
+        let location = repo.storage_location();
+        let storage = fx.state.storage_for_repo(&location).expect("storage");
+        let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(&location);
+        let (path, key) = ("main/x86_64/a-1.0-r0.apk", "alpine/a.apk.sha256-bb");
+        let body = Bytes::from_static(b"apk-bytes");
+        storage.put(key, body.clone()).await.expect("put");
+
+        // A GC delete holds the key: no publish transaction opens.
+        sqlx::query(
+            "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path, leased_at) \
+             VALUES ($1, $2, $3, NOW())",
+        )
+        .bind(key)
+        .bind(&scope.backend)
+        .bind(&scope.path)
+        .execute(&fx.pool)
+        .await
+        .expect("lease");
+        let err = begin_guarded_publish(&fx.state, &repo, path, key, &body)
+            .await
+            .expect_err("a leased key must not commit");
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // The delete ran and released its lease: the bytes are written again.
+        sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+            .bind(key)
+            .execute(&fx.pool)
+            .await
+            .expect("release");
+        storage.delete(key).await.expect("gc delete");
+        let tx = begin_guarded_publish(&fx.state, &repo, path, key, &body)
+            .await
+            .expect("guarded publish");
+        drop(tx);
+        assert_eq!(storage.get(key).await.expect("rewritten"), body);
+    }
+
+    // #5188: a mutable file-drop repo must NOT 409 on a
+    // re-upload to an occupied path, and must NOT remove the live row either:
+    // the caller retires it inside its publish transaction, so a publish that
+    // fails afterwards leaves the old package in place.
+    #[tokio::test]
+    async fn test_ensure_unique_artifact_path_mutable_keeps_live_row_for_the_publish() {
+        let Some(pool) = db_helpers::try_pool().await else {
+            return;
+        };
+        let user_id = db_helpers::create_user(&pool).await;
+        let (repo_id, _, _) = db_helpers::create_repo(&pool, "local", "alpine").await;
+
+        let path = "x86_64/pkg-1.0.0.apk";
+        let live = insert_artifact(
+            &pool,
+            NewArtifact {
+                repository_id: repo_id,
+                path,
+                name: "pkg",
+                version: "1.0.0",
+                size_bytes: 1,
+                checksum_sha256: "a",
+                content_type: "application/vnd.alpine.package",
+                storage_key: "alpine/pkg/1.0.0",
+                uploaded_by: user_id,
+            },
+        )
+        .await
+        .expect("insert");
+
+        // Write-once → still 409.
+        let err = ensure_unique_artifact_path_mutable(
+            &pool,
+            crate::models::repository::RepositoryFormat::Alpine,
+            repo_id,
+            path,
+            "a",
+            "Package already exists",
+            None,
+        )
+        .await
+        .expect_err("conflict expected when immutable");
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+
+        // Mutable, identical bytes → 409 too: nothing to replace.
+        let same = ensure_unique_artifact_path_mutable(
+            &pool,
+            crate::models::repository::RepositoryFormat::Alpine,
+            repo_id,
+            path,
+            "A",
+            "Package already exists",
+            Some("A"),
+        )
+        .await
+        .expect_err("identical bytes are not a replacement");
+        assert_eq!(same.status(), StatusCode::CONFLICT);
+
+        // Mutable, new bytes → passes, reports a replacement, removes nothing.
+        let replacing = ensure_unique_artifact_path_mutable(
+            &pool,
+            crate::models::repository::RepositoryFormat::Alpine,
+            repo_id,
+            path,
+            "b",
+            "Package already exists",
+            Some("b"),
+        )
+        .await
+        .expect("mutable repo must not conflict");
+        assert!(replacing, "a live row at the path is a replacement");
+
+        let still_live: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
+        )
+        .bind(repo_id)
+        .bind(path)
+        .fetch_optional(&pool)
+        .await
+        .expect("query");
+        assert_eq!(
+            still_live,
+            Some(live),
+            "the live row must survive until the publish transaction retires it"
+        );
+        assert!(
+            !ensure_unique_artifact_path_mutable(
+                &pool,
+                crate::models::repository::RepositoryFormat::Alpine,
+                repo_id,
+                "x86_64/other.apk",
+                "b",
+                "x",
+                Some("b")
+            )
+            .await
+            .expect("free path"),
+            "a free path is not a replacement"
+        );
+
+        db_helpers::cleanup(&pool, repo_id, user_id).await;
+    }
+
     /// GHSA-2f3m-rx6c-qp6f: a trashed release at the path is purged for a
     /// re-upload of its own bytes only; other bytes are a 409 that keeps the
     /// tombstone restorable.
@@ -27142,6 +27495,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled: false,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         };
 
         let bytes = Bytes::from_static(b"package-data");
@@ -27264,6 +27618,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled: false,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         };
 
         let payload = b"streamed-artifact-body".repeat(64);
@@ -27433,6 +27788,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled: false,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         };
 
         let opts = DownloadResponseOpts {
@@ -27485,6 +27841,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled: false,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         };
 
         // state.proxy_service is None: should short-circuit to Ok(None).
@@ -27538,6 +27895,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled: false,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         };
 
         let opts = DownloadResponseOpts {
@@ -27592,6 +27950,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled: false,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         };
         let bytes = Bytes::from_static(b"abc123");
         put_artifact_bytes(&state, &repo, "pypi/foo/1.0/foo.whl", bytes.clone())
@@ -27659,6 +28018,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled: false,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         };
         let bytes = Bytes::from_static(b"rpmbytes");
         put_artifact_bytes(&state, &repo, "rpm/ab.rpm", bytes.clone())
@@ -27727,6 +28087,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled: false,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         };
         let bytes = Bytes::from_static(b"dirbytes");
         put_artifact_bytes(&state, &repo, "rpm/packages/hello.rpm", bytes.clone())
@@ -27876,6 +28237,7 @@ mod tests {
             etag: None,
             last_modified: None,
             stale_since: None,
+            revalidate: false,
         };
         let response = build_streaming_response(result, "application/octet-stream")
             .expect("response build must succeed");
@@ -27901,6 +28263,7 @@ mod tests {
             etag: None,
             last_modified: None,
             stale_since: None,
+            revalidate: false,
         };
         let response =
             build_streaming_response(result, "text/xml").expect("response build must succeed");
@@ -27928,6 +28291,7 @@ mod tests {
             etag: None,
             last_modified: None,
             stale_since: None,
+            revalidate: false,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
         assert_eq!(
@@ -27956,6 +28320,7 @@ mod tests {
             etag: None,
             last_modified: None,
             stale_since: None,
+            revalidate: false,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
         assert!(
@@ -27978,6 +28343,7 @@ mod tests {
             etag: None,
             last_modified: None,
             stale_since: None,
+            revalidate: false,
         };
         let response = build_streaming_response(result, "application/octet-stream").unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -27985,6 +28351,7 @@ mod tests {
 
     fn result_with_last_modified(last_modified: Option<&str>) -> StreamingFetchResult {
         StreamingFetchResult {
+            revalidate: false,
             commit_sha: None,
             content_encoding: None,
             body: empty_body(),
@@ -28054,6 +28421,7 @@ mod tests {
             etag: None,
             last_modified: None,
             stale_since: None,
+            revalidate: false,
         };
         let response = build_streaming_response(result, weird).unwrap();
         assert_eq!(
@@ -28080,6 +28448,7 @@ mod tests {
             etag: None,
             last_modified: None,
             stale_since: None,
+            revalidate: false,
         };
         let response = stream_fetch_result(result, "application/octet-stream", Some("pkg.whl"))
             .expect("stream_fetch_result must build a response");
@@ -28113,6 +28482,7 @@ mod tests {
             etag: None,
             last_modified: None,
             stale_since: None,
+            revalidate: false,
         };
         let response = stream_fetch_result(result, "application/octet-stream", None)
             .expect("stream_fetch_result must build a response");
@@ -28916,6 +29286,7 @@ mod tests {
                     content_type: Some("application/octet-stream".to_string()),
                     size_bytes: 9,
                     checksum_sha256: "deadbeef".to_string(),
+                    revalidate: false,
                 };
                 Ok(Bytes::from(serde_json::to_vec(&meta).unwrap()))
             } else {
@@ -29220,6 +29591,7 @@ mod tests {
                     content_type: Some("application/octet-stream".to_string()),
                     size_bytes: 9,
                     checksum_sha256: "deadbeef".to_string(),
+                    revalidate: false,
                 };
                 Ok(Bytes::from(serde_json::to_vec(&meta).unwrap()))
             } else {
@@ -29957,6 +30329,7 @@ mod tests {
             let now = Utc::now();
             Bytes::from(
                 serde_json::to_vec(&CacheMetadata {
+                    revalidate: false,
                     cached_at: now,
                     upstream_etag: None,
                     storage_etag: None,
@@ -32820,6 +33193,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled: false,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         };
         let params = age_gate_params(&info);
         assert!(params.age_gate_enabled);
@@ -33513,6 +33887,7 @@ mod tests {
             age_gate_mode: "upstream_publish_time".to_string(),
             curation_enabled,
             curation_default_action: "allow".to_string(),
+            allow_overwrite: false,
         }
     }
 
@@ -34900,11 +35275,40 @@ mod scan_on_upload_coverage_tests {
             "locked_quota_denial(",
             // The chunked-upload completion admits through the service call.
             "check_quota_locked(",
+            // #5188: `begin_admitted_publish` behind storage GC's commit
+            // guard. It runs `admit_publish_in_tx` on the transaction it
+            // returns; `begin_guarded_publish_admits_quota_5188` pins that.
+            "begin_guarded_publish(",
         ],
         marker: QUOTA_MARKER,
         self_covering: &["insert_artifact("],
     };
     const QUOTA_MARKER: &str = "NO-QUOTA-ADMISSION:";
+
+    /// `begin_guarded_publish(` is a quota-gate trigger only because it admits
+    /// the publish on the transaction it hands back. If it ever stops calling
+    /// `admit_publish_in_tx` before returning that transaction, the gate would
+    /// vouch for unadmitted inserts, so this fails first.
+    #[test]
+    fn begin_guarded_publish_admits_quota_5188() {
+        let source = include_str!("proxy_helpers.rs");
+        let marker = "pub async fn begin_guarded_publish(";
+        let start = source
+            .find(marker)
+            .expect("begin_guarded_publish not found");
+        let rest = &source[start..];
+        let body = &rest[..rest.find("\n}\n").expect("end of begin_guarded_publish")];
+        let admit = body
+            .find("admit_publish_in_tx(")
+            .expect("begin_guarded_publish must call admit_publish_in_tx (#4422)");
+        let ret = body
+            .find("return Ok(tx)")
+            .expect("begin_guarded_publish returns the admitted transaction");
+        assert!(
+            admit < ret,
+            "the transaction must be admitted before it is returned (#4422)"
+        );
+    }
 
     /// #4422: the same gate over the `oci_blobs` rows a `docker push` writes.
     const OCI_BLOB_QUOTA_GATE: InsertGate = InsertGate {

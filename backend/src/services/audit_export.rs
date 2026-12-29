@@ -130,6 +130,7 @@ impl AuditAction {
             | AuditAction::ArtifactMetadataUpdated
             | AuditAction::ArtifactRestored
             | AuditAction::ArtifactPurged
+            | AuditAction::ArtifactOverwritten
             | AuditAction::BackupStarted
             | AuditAction::BackupCompleted
             | AuditAction::RestoreStarted
@@ -534,6 +535,17 @@ pub mod details {
         /// both limits before and after (`null` is no limit).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub upstream_limits_change: Option<UpstreamLimitsChangeAudit>,
+        /// An immutability-mode change on update (#5188), before and after.
+        /// `mutable` lets published content change under the same coordinate.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub immutability_change: Option<ImmutabilityChangeAudit>,
+    }
+
+    /// Before/after of a repository's immutability mode (#5188).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct ImmutabilityChangeAudit {
+        pub previous_immutability: crate::models::repository::RepositoryImmutability,
+        pub immutability: crate::models::repository::RepositoryImmutability,
     }
 
     /// Before/after of a Remote's upstream limits (#6400).
@@ -699,6 +711,47 @@ pub mod details {
         /// Original uploader, when known (not necessarily the delete actor).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub uploaded_by: Option<Uuid>,
+    }
+
+    /// `ARTIFACT_OVERWRITTEN` (#5188): a mutable repository replaced the
+    /// content at `path`. The retired row is gone (its scan state cascaded
+    /// away), so this event is what keeps its id, digest, verdict and scan
+    /// results.
+    #[derive(Debug, Clone, Serialize)]
+    pub struct ArtifactOverwriteDetails {
+        pub repository_id: Uuid,
+        pub path: String,
+        /// The artifact id the replacement was written under.
+        pub artifact_id: Uuid,
+        pub retired_artifact_id: Uuid,
+        /// `sha256:<hex>` of the content that was replaced.
+        pub previous_digest: String,
+        /// `sha256:<hex>` of the replacement.
+        pub digest: String,
+        /// The retired row's `quarantine_status`, if it had one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub previous_scan_verdict: Option<String>,
+        /// The retired row's most recent scan result of each scan type, as it
+        /// stood when the row was removed. Empty (and omitted) when it was
+        /// never scanned.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub previous_scan_results: Vec<OverwrittenScanResult>,
+    }
+
+    /// One scan result of a retired artifact, in [`ArtifactOverwriteDetails`].
+    #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+    pub struct OverwrittenScanResult {
+        pub scan_type: String,
+        /// `pending`, `running`, `completed`, `failed`, ...
+        pub status: String,
+        pub findings_count: i32,
+        pub critical_count: i32,
+        pub high_count: i32,
+        pub medium_count: i32,
+        pub low_count: i32,
+        pub info_count: i32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
     }
 
     /// `SETTING_CHANGED` — a security/system configuration change. Secret-bearing
@@ -1405,6 +1458,7 @@ mod tests {
             upstream_auth_change: None,
             age_gate_change: None,
             upstream_mode_change: None,
+            immutability_change: None,
             upstream_limits_change: None,
         };
         let v = serde_json::to_value(&d).unwrap();

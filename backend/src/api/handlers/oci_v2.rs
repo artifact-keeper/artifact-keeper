@@ -23172,6 +23172,7 @@ mod tests {
         use crate::models::repository::{ReplicationPriority, Repository, RepositoryFormat};
         Repository {
             versioning_enabled: false,
+            immutability: crate::models::repository::RepositoryImmutability::WriteOnce,
             id: Uuid::new_v4(),
             key: "test-repo".to_string(),
             name: "test-repo".to_string(),
@@ -51477,6 +51478,7 @@ mod virtual_scan_gate_tests {
             age_gate_enabled: false,
             age_gate_min_age_days: 7,
             versioning_enabled: false,
+            immutability: crate::models::repository::RepositoryImmutability::WriteOnce,
             project_id: None,
             created_at: now,
             updated_at: now,
@@ -52586,6 +52588,7 @@ mod content_encoding_forwarding_tests {
             content_encoding: encoding.map(str::to_owned),
             commit_sha: None,
             stale_since: None,
+            revalidate: false,
         }
     }
 
