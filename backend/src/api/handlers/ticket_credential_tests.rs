@@ -250,6 +250,100 @@ mod tests {
         assert!(!spent, "a consumed ticket is gone");
     }
 
+    /// The ticket on a Terraform module's `X-Terraform-Get` location (#7339) is
+    /// bound to the credential that asked for the location, for the `HEAD`
+    /// that keeps the ticket as for the `GET` that uses it: after the API token
+    /// is revoked, or the session signs out, neither authenticates.
+    #[tokio::test]
+    async fn a_module_archive_ticket_ends_with_the_credential_that_minted_it() {
+        let Some(fx) = tdh::Fixture::setup("local", "terraform").await else {
+            return;
+        };
+        let auth = AuthService::new(fx.pool.clone(), Arc::new(fx.state.config.clone()));
+        let rig = Rig { fx, auth };
+        let user = rig.fx.user_id;
+        let module = format!(
+            "/terraform/{}/v1/modules/dtf/net/aws/1.0.0",
+            rig.fx.repo_key
+        );
+        // Through the production router: the status and the advertised location.
+        let ask =
+            |method: &'static str, bearer: Option<String>, uri: String, body: &'static [u8]| {
+                let app = crate::api::routes::create_router(rig.fx.state.clone());
+                async move {
+                    let mut req = Request::builder().method(method).uri(uri);
+                    if let Some(bearer) = bearer {
+                        req = req.header("authorization", bearer);
+                    }
+                    let req = req.body(Body::from(body)).expect("request");
+                    let (status, _, headers) =
+                        with_request_span(tracing::Span::none(), tdh::send_with_headers(app, req))
+                            .await;
+                    let location = headers
+                        .get("X-Terraform-Get")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    (status, location)
+                }
+            };
+
+        let login = tdh::bearer_for(&rig.fx.state, user).await;
+        let (published, _) = ask(
+            "PUT",
+            Some(login.clone()),
+            module.clone(),
+            b"\x1f\x8b module bytes",
+        )
+        .await;
+        let (revoked_bearer, revoked_id) = rig.token().await;
+        let (live_bearer, _) = rig.token().await;
+        let mut locations = Vec::new();
+        for bearer in [&revoked_bearer, &login, &live_bearer] {
+            let doc = format!("{module}/download");
+            locations.push(ask("GET", Some(bearer.clone()), doc, b"").await.1);
+        }
+        let mut before = Vec::new();
+        for location in &locations {
+            before.push(ask("HEAD", None, location.clone(), b"").await.0);
+        }
+
+        rig.auth
+            .revoke_api_token(revoked_id, user)
+            .await
+            .expect("revoke");
+        let (logout, _) = rig
+            .send(
+                "POST",
+                Some(&login),
+                "/api/v1/auth/logout",
+                serde_json::json!({}),
+            )
+            .await;
+        let mut after = Vec::new();
+        for location in &locations {
+            let head = ask("HEAD", None, location.clone(), b"").await.0;
+            let get = ask("GET", None, location.clone(), b"").await.0;
+            let again = ask("GET", None, location.clone(), b"").await.0;
+            after.push((head, get, again));
+        }
+        rig.teardown().await;
+
+        assert_eq!(published, StatusCode::CREATED);
+        assert_eq!(logout, StatusCode::OK);
+        for location in &locations {
+            assert!(location.contains("&ticket="), "no ticket in {location:?}");
+        }
+        assert_eq!(before, [StatusCode::OK; 3], "live credentials");
+        for (name, (head, get, _)) in ["revoked token", "signed-out session"].iter().zip(&after) {
+            assert_ne!(*head, StatusCode::OK, "{name}: HEAD still authenticates");
+            assert_ne!(*get, StatusCode::OK, "{name}: GET still reads");
+        }
+        let (head, get, again) = after[2];
+        assert_eq!((head, get), (StatusCode::OK, StatusCode::OK), "live token");
+        assert_ne!(again, StatusCode::OK, "single use");
+    }
+
     /// A family of the minting access token can be the id of an API token, which
     /// is how a token from a credential exchange names its root. The ticket then
     /// ends with that API token, next to the token's own session.
