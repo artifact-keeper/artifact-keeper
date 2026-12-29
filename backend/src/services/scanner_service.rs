@@ -2153,11 +2153,15 @@ impl ScanWorkspace {
             // agrees with the pin — is what the engine catalogs it from; see
             // [`ComponentEcosystem::Maven`].
             ComponentEcosystem::Maven => Ok(()),
-            // Go, Composer, Conan (#4952): the archive is graded on its
-            // contents as before (a shipped lockfile stays where it is), and
-            // the pin adds the requested coordinate itself, under
-            // [`SCAN_PIN_SUBDIR`] where no shipped file can displace it.
+            // Go, Composer, Conan (#4952): the pin adds the requested
+            // coordinate itself, under [`SCAN_PIN_SUBDIR`] where no shipped
+            // file can displace it, and the archive is graded on its contents
+            // (a shipped lockfile stays where it is). Go is the exception: a
+            // module zip loses its own `go.mod` and every other dependency
+            // file first, because the go command installs from none of them
+            // (#7574, see [`Self::drop_bundled_dependency_files`]).
             ComponentEcosystem::Go => {
+                Self::drop_bundled_dependency_files(extract_root, pin).await;
                 Self::write_pin_file(
                     workspace,
                     &PathBuf::from(SCAN_PIN_SUBDIR).join(GO_MOD_NAME),
@@ -2486,9 +2490,11 @@ impl ScanWorkspace {
         }
     }
 
-    /// Remove the dependency lockfiles and manifests the crate itself ships, so
-    /// a pinned `.crate` is graded on its own coordinate and nothing else
-    /// (#5143, #6440). Its own `Cargo.lock` always goes. The other ecosystems'
+    /// Remove the dependency lockfiles and manifests a pinned crate or Go
+    /// module zip itself ships, so it is graded on its own coordinate and not
+    /// on them (#5143, #6440, #7574).
+    ///
+    /// For a crate, its own `Cargo.lock` always goes. The other ecosystems'
     /// files ([`BUNDLED_DEPENDENCY_FILE_NAMES`]) go only when the crate runs no
     /// code while a dependent builds it ([`crate_runs_code_at_build`]).
     ///
@@ -2518,10 +2524,19 @@ impl ScanWorkspace {
     /// `.jar`, a prebuilt library) are on no list and stay graded, because a
     /// build script can run or link them.
     ///
-    /// The crate's identity was already checked against its own `Cargo.toml`
-    /// ([`pin_agrees_with_content`]) before a pin exists, and the pin is
-    /// written right after this. Only the archive namespace
-    /// ([`SCAN_ARCHIVE_SUBDIR`]) is walked, so the pin under
+    /// For a Go module zip every file on the list goes, and so do its GitHub
+    /// Actions files ([`is_github_actions_file`]). A `require` line in its
+    /// `go.mod` names a minimum version, not something the zip ships: the
+    /// consumer's build selects one version of each module for its whole graph
+    /// and downloads that zip through the same registry, where it is graded
+    /// under its own pin. `k8s.io/api@v0.37.1` was refused for the
+    /// `golang.org/x/net` and `golang.org/x/text` minimums it declares (#7574).
+    /// The go command runs no code of a dependency while it builds, so unlike
+    /// a crate no module needs its foreign lockfiles kept.
+    ///
+    /// The identity was already checked against the archive's own manifest
+    /// before a pin exists, and the pin is written right after this. Only the
+    /// archive namespace ([`SCAN_ARCHIVE_SUBDIR`]) is walked, so the pin under
     /// [`SCAN_PIN_SUBDIR`] is out of reach. Extraction never materialises
     /// symlinks, and the walk does not follow them.
     ///
@@ -2533,6 +2548,11 @@ impl ScanWorkspace {
         let root = extract_root.to_path_buf();
         let pin = pin.clone();
         let removed = tokio::task::spawn_blocking(move || {
+            if pin.ecosystem == ComponentEcosystem::Go {
+                return remove_files_where(&root, |path| {
+                    has_name_in(path, BUNDLED_DEPENDENCY_FILE_NAMES) || is_github_actions_file(path)
+                });
+            }
             let names: &[&str] = if crate_runs_code_at_build(&root, &pin) {
                 &[CARGO_LOCK_NAME]
             } else {
@@ -2544,7 +2564,7 @@ impl ScanWorkspace {
         match removed {
             Ok(Ok(0)) => {}
             Ok(Ok(n)) => debug!(
-                "Removed {} bundled dependency lockfile(s)/manifest(s) from {} before pinning (#5143, #6440)",
+                "Removed {} bundled dependency lockfile(s)/manifest(s) from {} before pinning (#5143, #6440, #7574)",
                 n,
                 extract_root.display()
             ),
@@ -3220,15 +3240,37 @@ fn manifest_declares_install_script(manifest: &Path) -> bool {
 /// `names`, at any depth, and return how many were removed. Symlinks are
 /// neither followed nor removed. Blocking; run it off the async workers.
 fn remove_files_named(root: &Path, names: &[&str]) -> std::io::Result<usize> {
+    remove_files_where(root, |path| has_name_in(path, names))
+}
+
+/// [`remove_files_named`] for the files `drop` selects by their path relative
+/// to `root`.
+fn remove_files_where(root: &Path, drop: impl Fn(&Path) -> bool) -> std::io::Result<usize> {
     let mut removed = 0;
     for entry in walkdir::WalkDir::new(root) {
         let entry = entry.map_err(std::io::Error::from)?;
-        if entry.file_type().is_file() && names.iter().any(|n| entry.file_name() == *n) {
+        let relative = entry.path().strip_prefix(root).unwrap_or(entry.path());
+        if entry.file_type().is_file() && drop(relative) {
             std::fs::remove_file(entry.path())?;
             removed += 1;
         }
     }
     Ok(removed)
+}
+
+/// Whether the file name of `path` is exactly one of `names`.
+fn has_name_in(path: &Path, names: &[&str]) -> bool {
+    path.file_name()
+        .is_some_and(|name| names.iter().any(|n| name == *n))
+}
+
+/// Whether `path` is a YAML file under a `.github` directory: a workflow or a
+/// composite action, whose `uses:` lines the CVE engine catalogs as packages
+/// (#7574).
+fn is_github_actions_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext == "yml" || ext == "yaml")
+        && path.components().any(|c| c.as_os_str() == ".github")
 }
 
 /// The lockfile name the npm component pin is written under. syft catalogs
@@ -3262,15 +3304,17 @@ pub(crate) const GEMFILE_LOCK_NAME: &str = "Gemfile.lock";
 /// one that does ship it has it removed before the pin is written (#5143).
 pub(crate) const CARGO_LOCK_NAME: &str = "Cargo.lock";
 
-/// Dependency lockfiles and manifests that a pinned `.crate` with no build
-/// script and no proc-macro has removed from its scan workspace before the pin
-/// is written (#5143, #6440, [`ScanWorkspace::drop_bundled_dependency_files`];
-/// a crate that runs code at build time loses only its `Cargo.lock`). Each is a
-/// file the bundled engines catalog in directory mode, and none is ever read
-/// by cargo on a dependent's behalf: the crate's own `Cargo.lock`, then the
-/// lockfiles and dependency manifests of other ecosystems that crates ship as
-/// test fixtures, examples or bindings. Names match exactly, at any depth.
-/// Binaries and archives are deliberately absent: they stay graded.
+/// Dependency lockfiles and manifests removed from the scan workspace of a
+/// pinned Go module zip (#7574), and of a pinned `.crate` with no build script
+/// and no proc-macro, before the pin is written (#5143, #6440,
+/// [`ScanWorkspace::drop_bundled_dependency_files`]; a crate that runs code at
+/// build time loses only its `Cargo.lock`). Each is a file the bundled engines
+/// catalog in directory mode, and neither cargo nor the go command installs
+/// from any of them on a dependent's behalf: the crate's own `Cargo.lock`, the
+/// module's own `go.mod`, then the lockfiles and dependency manifests of other
+/// ecosystems that packages ship as test fixtures, examples or bindings. Names
+/// match exactly, at any depth. Binaries and archives are deliberately absent:
+/// they stay graded.
 pub(crate) const BUNDLED_DEPENDENCY_FILE_NAMES: &[&str] = &[
     CARGO_LOCK_NAME,
     // Go
@@ -21995,10 +22039,10 @@ mod tests {
                 BUNDLED_CARGO_LOCK.as_bytes().to_vec(),
             ),
         ]));
-        let go =
-            ExpectedComponent::coordinate_pin(ComponentEcosystem::Go, "example.com/m", "v1.0.0")
-                .expect("a module path is pinnable");
-        let ws = pinned_workspace(&tmp.path().join("go"), "v1.0.0.zip", &zip, &go).await;
+        let composer =
+            ExpectedComponent::coordinate_pin(ComponentEcosystem::Composer, "acme/m", "1.0.0")
+                .expect("vendor/package is pinnable");
+        let ws = pinned_workspace(&tmp.path().join("composer"), "m.zip", &zip, &composer).await;
         assert_eq!(
             cargo_locks_under(&ws),
             vec![PathBuf::from(SCAN_ARCHIVE_SUBDIR).join("example.com/m@v1.0.0/rust/Cargo.lock")]
@@ -22112,7 +22156,7 @@ mod tests {
         }
     }
 
-    /// #6440 scope: like #5143, the removal applies ONLY to a Cargo pin. An
+    /// #6440 scope: like #5143, the removal does not apply to every pin. An
     /// unpinned scan and an archive pinned as another ecosystem keep grading
     /// every lockfile they ship, exactly as before.
     #[tokio::test]
@@ -22155,10 +22199,10 @@ mod tests {
                 br#"{"name":"w","lockfileVersion":3,"packages":{}}"#.to_vec(),
             ),
         ]));
-        let go =
-            ExpectedComponent::coordinate_pin(ComponentEcosystem::Go, "example.com/m", "v1.0.0")
-                .expect("a module path is pinnable");
-        let ws = pinned_workspace(&tmp.path().join("go"), "v1.0.0.zip", &zip, &go).await;
+        let composer =
+            ExpectedComponent::coordinate_pin(ComponentEcosystem::Composer, "acme/m", "1.0.0")
+                .expect("vendor/package is pinnable");
+        let ws = pinned_workspace(&tmp.path().join("composer"), "m.zip", &zip, &composer).await;
         let found = bundled_dependency_files_under(&ws);
         assert!(
             found.contains(
@@ -22171,6 +22215,57 @@ mod tests {
             found.contains(&PathBuf::from(SCAN_ARCHIVE_SUBDIR).join("example.com/m@v1.0.0/go.mod")),
             "{found:?}"
         );
+    }
+
+    /// #7574: a pinned Go module zip drops the dependency files it ships, so
+    /// the minimum versions in its `go.mod` are not graded as installed
+    /// packages. The module itself stays graded through the pin, and every
+    /// other file it ships, a bundled binary or archive included, is kept.
+    #[tokio::test]
+    async fn test_prepare_pinned_go_drops_bundled_dependency_files_7574() {
+        let entry = |path: &str, body: &[u8]| (format!("k8s.io/api@v0.37.1/{path}"), body.to_vec());
+        let files = [
+            entry(
+                "go.mod",
+                b"module k8s.io/api\n\nrequire golang.org/x/net v0.57.0 // indirect\n",
+            ),
+            entry("go.sum", b"golang.org/x/net v0.57.0 h1:x=\n"),
+            entry("docs/Gemfile.lock", b"GEM\n  specs:\n    rubyzip (1.0.0)\n"),
+            entry(
+                ".github/workflows/ci.yml",
+                b"jobs:\n  a:\n    steps:\n      - uses: actions/download-artifact@v4.1.0\n",
+            ),
+        ];
+        let kept = [
+            entry("types.go", b"package api\n"),
+            entry("config/ci.yml", b"a: 1\n"),
+            entry("testdata/helper.jar", b"PK\x03\x04"),
+            entry("testdata/tool", b"\x7fELF"),
+        ];
+        let entries: Vec<(&str, Vec<u8>)> = files
+            .iter()
+            .chain(&kept)
+            .map(|(path, body)| (path.as_str(), body.clone()))
+            .collect();
+        let zip = Bytes::from(build_zip(&entries));
+        let module =
+            ExpectedComponent::coordinate_pin(ComponentEcosystem::Go, "k8s.io/api", "v0.37.1")
+                .expect("a module path is pinnable");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws = pinned_workspace(&tmp.path().join("ws"), "v0.37.1.zip", &zip, &module).await;
+
+        let archive = ws.join(SCAN_ARCHIVE_SUBDIR);
+        for (path, _) in &files {
+            assert!(!archive.join(path).exists(), "{path} must not be graded");
+        }
+        for (path, _) in &kept {
+            assert!(archive.join(path).exists(), "{path} must stay graded");
+        }
+        let body = tokio::fs::read_to_string(ws.join(SCAN_PIN_SUBDIR).join(GO_MOD_NAME))
+            .await
+            .expect("go.mod pin");
+        assert!(body.contains("\nrequire k8s.io/api v0.37.1\n"), "{body}");
+        assert!(!body.contains("golang.org/x/net"), "{body}");
     }
 
     /// #6440 guard: a crate that can run code while a dependent builds it (a
@@ -22322,7 +22417,8 @@ mod tests {
     /// engine catalogs for that ecosystem (measured with the bundled grype
     /// 0.120.1: `golang.org/x/text v0.3.0` 5 matches, `guzzlehttp/guzzle
     /// 6.5.0` 14, `openssl/1.1.1k` 49; each 0 without the pin). The archive
-    /// is still unpacked into its own namespace and graded on its contents.
+    /// is still unpacked into its own namespace and graded on its contents,
+    /// except for a module zip's own dependency files (#7574).
     #[tokio::test]
     async fn test_prepare_pinned_writes_go_composer_and_conan_pins_4952() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -22349,10 +22445,11 @@ mod tests {
             !body.contains("module golang.org/x/text"),
             "the pin is never the scanned module's own manifest: {body}"
         );
-        assert!(ws
-            .join(SCAN_ARCHIVE_SUBDIR)
-            .join("golang.org/x/text@v0.3.0/go.mod")
-            .exists());
+        assert_eq!(
+            bundled_dependency_files_under(&ws),
+            vec![PathBuf::from(SCAN_PIN_SUBDIR).join(GO_MOD_NAME)],
+            "the pin is the only go.mod graded"
+        );
 
         let composer = ExpectedComponent::coordinate_pin(
             ComponentEcosystem::Composer,

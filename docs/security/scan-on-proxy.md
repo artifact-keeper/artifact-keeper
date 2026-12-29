@@ -177,10 +177,16 @@ zip, blocks it), and it must catalog it before a `clean` verdict counts.
 A coordinate the pin file cannot carry exactly (a space, a quote, a newline)
 is inconclusive and not scanned.
 
-The archive is still graded on what it contains too: the requirements in a
-module's `go.mod`, a `composer.lock` or `installed.json` shipped in a dist,
-a `conanfile.txt` or `conan.lock` in a recipe's sources, a binary in a
-package, a vendored package of any ecosystem the engine recognises. CocoaPods
+The archive is still graded on what it contains too: a `composer.lock` or
+`installed.json` shipped in a dist, a `conanfile.txt` or `conan.lock` in a
+recipe's sources, a binary in a package, a vendored package of any ecosystem
+the engine recognises. A Go module zip is the exception for dependency files
+(#7574): its `go.mod`, `go.sum`, any other ecosystem's lockfile or manifest and
+its `.github` YAML files are removed from the scan workspace first. A `require`
+line names a minimum version, not a package the zip ships. The consumer's build
+selects the version of each module, and the zip of that version is graded on
+its own coordinate when it is pulled through the Remote. A module zip is still
+graded on its own coordinate and on the binaries and archives it bundles. CocoaPods
 and Swift have no pin and are graded on their contents alone: a scan that ran
 to completion and found nothing is `clean`, recorded with how many components
 were cataloged (often `0`) and reused like any other verdict. See
@@ -893,6 +899,13 @@ coordinate: an operating-system package of a release, or a Go, Composer or Conan
 coordinate. For the other formats (npm, PyPI, Cargo and the rest) a rescan's `clean`
 replaces a blocking verdict when it cataloged at least as many components as any
 earlier scan of the same bytes.
+
+A Go module zip in a Go Remote is rescanned as the `module@version` its cache path
+names, prepared exactly as for a pull, so its own `go.mod` requirements are not
+graded and a rescan can clear a verdict that counted them (#7574). When the zip is
+not that module version, the rescan is inconclusive (`RESCAN_REQUEST_PINNED`) and
+the engine is not run. A Go module zip cached by a Remote of another format is still
+rescanned as an ordinary file.
 
 **Hosted operating-system packages.** An upload to a hosted Debian, RPM or Alpine
 repository is graded on a release from one of these, in this order:
