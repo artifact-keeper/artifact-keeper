@@ -17,6 +17,8 @@ DELETE /api/v1/admin/telemetry/crashes/:id
 DELETE /api/v1/admin/trash/:id
 DELETE /api/v1/artifacts/:id/labels/:label_key
 DELETE /api/v1/auth/tokens/:token_id
+DELETE /api/v1/builds/:id
+DELETE /api/v1/conda/:key/warm/:id
 DELETE /api/v1/curation/rules/:id
 DELETE /api/v1/groups/:id
 DELETE /api/v1/groups/:id/members
@@ -37,6 +39,7 @@ DELETE /api/v1/quality/gates/:id
 DELETE /api/v1/quality/issues/:id/suppress
 DELETE /api/v1/repositories/:key
 DELETE /api/v1/repositories/:key/allowlist
+DELETE /api/v1/repositories/:key/artifacts-by-sha256/:sha256/*path
 DELETE /api/v1/repositories/:key/artifacts/*path
 DELETE /api/v1/repositories/:key/email-subscriptions/:subscription_id
 DELETE /api/v1/repositories/:key/environments/:id
@@ -98,8 +101,12 @@ GET /api/v1/admin/proxy-scan-verdicts/:digest
 GET /api/v1/admin/quality-checks
 GET /api/v1/admin/security/artifact/:artifact_id/accessible-users
 GET /api/v1/admin/security/artifact/:artifact_id/blast-radius
+GET /api/v1/admin/security/conda-alias-map
 GET /api/v1/admin/security/cve/:cve_id/accessible-users
 GET /api/v1/admin/security/cve/:cve_id/blast-radius
+GET /api/v1/admin/security/findings
+GET /api/v1/admin/security/scan-queue
+GET /api/v1/admin/security/vuln-db
 GET /api/v1/admin/settings
 GET /api/v1/admin/settings/system
 GET /api/v1/admin/settings/token-policy
@@ -130,6 +137,7 @@ GET /api/v1/artifacts/:id/package-analysis
 GET /api/v1/artifacts/:id/stats
 GET /api/v1/attestations/policy
 GET /api/v1/auth/me
+GET /api/v1/auth/sso/complete
 GET /api/v1/auth/sso/oidc/:id/callback
 GET /api/v1/auth/sso/oidc/:id/login
 GET /api/v1/auth/sso/oidc/callback
@@ -143,6 +151,8 @@ GET /api/v1/bundles/format
 GET /api/v1/bundles/jobs
 GET /api/v1/bundles/jobs/:id
 GET /api/v1/bundles/jobs/:id/items
+GET /api/v1/conda/:key/warm
+GET /api/v1/conda/:key/warm/:id
 GET /api/v1/curation/packages
 GET /api/v1/curation/packages/:id
 GET /api/v1/curation/repos/:repo_key/packages/search
@@ -179,6 +189,7 @@ GET /api/v1/migrations/:id/stream
 GET /api/v1/migrations/connections
 GET /api/v1/migrations/connections/:id
 GET /api/v1/migrations/connections/:id/repositories
+GET /api/v1/openapi.json
 GET /api/v1/packages
 GET /api/v1/packages/:id
 GET /api/v1/packages/:id/versions
@@ -255,6 +266,8 @@ GET /api/v1/repositories/:key/proxy-cache-cap
 GET /api/v1/repositories/:key/pypi-tracks
 GET /api/v1/repositories/:key/routing-rules
 GET /api/v1/repositories/:key/security
+GET /api/v1/repositories/:key/security/coverage/artifacts
+GET /api/v1/repositories/:key/security/os-release
 GET /api/v1/repositories/:key/security/proxy-sbom
 GET /api/v1/repositories/:key/security/proxy-scans
 GET /api/v1/repositories/:key/security/scans
@@ -264,6 +277,7 @@ GET /api/v1/repositories/:key/storage/tree
 GET /api/v1/repositories/:key/tokens
 GET /api/v1/repositories/:key/tokens/:token_id
 GET /api/v1/repositories/:key/upstream-filter
+GET /api/v1/repositories/:key/upstream-limits
 GET /api/v1/repositories/:key/upstream-mode
 GET /api/v1/repositories/:key/versions/*path
 GET /api/v1/repositories/_/capabilities
@@ -311,6 +325,7 @@ GET /api/v1/signing/repositories/:repo_id/public-key
 GET /api/v1/sync-policies
 GET /api/v1/sync-policies/:id
 GET /api/v1/system/config
+GET /api/v1/system/quota
 GET /api/v1/tree
 GET /api/v1/tree/content
 GET /api/v1/uploads/:session_id
@@ -363,6 +378,7 @@ POST /api/v1/admin/repositories/:key/backfill-debian
 POST /api/v1/admin/repositories/:key/reindex-storage
 POST /api/v1/admin/rescan-for-inventory
 POST /api/v1/admin/search/reindex
+POST /api/v1/admin/security/conda-alias-map/reload
 POST /api/v1/admin/settings
 POST /api/v1/admin/smtp/test
 POST /api/v1/admin/sso/ldap
@@ -402,9 +418,11 @@ POST /api/v1/auth/totp/setup
 POST /api/v1/auth/totp/verify
 POST /api/v1/builds
 POST /api/v1/builds/:id/artifacts
+POST /api/v1/builds/delete
 POST /api/v1/bundles/exports
 POST /api/v1/bundles/imports
 POST /api/v1/bundles/manifest/validate
+POST /api/v1/conda/:key/warm
 POST /api/v1/curation/packages/:id/approve
 POST /api/v1/curation/packages/:id/block
 POST /api/v1/curation/packages/bulk-approve
@@ -572,9 +590,12 @@ PUT /api/v1/repositories/:key/on-upstream-not-found
 PUT /api/v1/repositories/:key/proxy-cache-cap
 PUT /api/v1/repositories/:key/pypi-tracks/:project
 PUT /api/v1/repositories/:key/security
+PUT /api/v1/repositories/:key/security/os-release
+PUT /api/v1/repositories/:key/security/uncataloged-policy
 PUT /api/v1/repositories/:key/stale-if-error-grace
 PUT /api/v1/repositories/:key/upstream-auth
 PUT /api/v1/repositories/:key/upstream-filter
+PUT /api/v1/repositories/:key/upstream-limits
 PUT /api/v1/repositories/:key/upstream-mode
 PUT /api/v1/security/policies/:id
 PUT /api/v1/sync-policies/:id
