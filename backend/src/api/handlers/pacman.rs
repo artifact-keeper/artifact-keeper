@@ -44,7 +44,7 @@ use crate::api::handlers::publish_lock::{LockedPublish, PublishRules, TrashedRow
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::pacman::{self as fmt, PkgInfo, RepoFile};
-use crate::models::repository::RepositoryType;
+use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::signing_service::SigningService;
 
 /// Content type of package downloads.
@@ -762,7 +762,7 @@ async fn store_package(
         storage_key: &key,
         uploaded_by: user_id,
     };
-    let rules = PublishRules::new(TrashedRow::AnyBytes, || {
+    let rules = PublishRules::new(TrashedRow::Released(&RepositoryFormat::Pacman), || {
         (StatusCode::CONFLICT, taken).into_response()
     });
     let mut publish = LockedPublish::begin(state, repo, rules, &[(&artifact).into()]).await?;
@@ -1736,17 +1736,23 @@ mod db_tests {
         assert_eq!(deleted, signed);
         assert_eq!(renders(), 3);
 
-        // Re-uploading the same version with different content is a new
-        // artifact (the soft-deleted row and its list are swept first), so it
-        // renders again and lists the new file.
-        let (again_file, again_pkg) =
+        // The trashed version is immutable (GHSA-2f3m-rx6c-qp6f): uploading it
+        // again with different content is refused. A new release is a new
+        // artifact, so it renders again and lists the new file.
+        let (swapped_file, swapped_pkg) =
             build_package_with("tool", "1.0-1", "x86_64", "usr/bin/tool2");
-        assert_eq!(again_file, tool_file);
+        assert_eq!(swapped_file, tool_file);
+        assert_eq!(
+            put(&fx, &swapped_file, swapped_pkg).await,
+            StatusCode::CONFLICT
+        );
+        let (again_file, again_pkg) =
+            build_package_with("tool", "1.0-2", "x86_64", "usr/bin/tool2");
         assert_eq!(put(&fx, &again_file, again_pkg).await, StatusCode::CREATED);
         let (_, reuploaded) = get(&fx, "x86_64/myrepo.files").await;
         let tool = db_members(&reuploaded)
             .into_iter()
-            .find(|(p, _)| p == "tool-1.0-1/files")
+            .find(|(p, _)| p == "tool-1.0-2/files")
             .expect("re-uploaded package listed");
         assert_eq!(tool.1, "%FILES%\nusr/bin/tool2\n");
         assert_eq!(renders(), 4);

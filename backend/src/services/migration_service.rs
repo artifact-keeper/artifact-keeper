@@ -14,6 +14,7 @@ use crate::services::artifactory_client::{
     ArtifactoryAuth, ArtifactoryClient, ArtifactoryClientConfig, RepositoryConfig,
     RepositoryListItem,
 };
+use crate::services::migration_credentials::MigrationKeys;
 use crate::services::source_registry::SourceRegistry;
 
 /// Most failed items a migration report lists by path; the summary's
@@ -284,27 +285,10 @@ impl MigrationService {
 
         let (url, auth_type, credentials_enc) = connection;
 
-        // Decrypt credentials using the migration encryption key. Falls
-        // back to the dev passphrase if the env var is unset so we can
-        // decrypt rows written by `migration::create_connection` under
-        // the same fallback (see issue #1439 / Bug A).
-        let encryption_key = match crate::config::secret_or_env("MIGRATION_ENCRYPTION_KEY") {
-            Ok(Some(v)) if !v.is_empty() => v,
-            Ok(_) => {
-                tracing::warn!(
-                    "MIGRATION_ENCRYPTION_KEY is not set; using built-in fallback to \
-                     decrypt source-connection credentials."
-                );
-                "artifact-keeper-default-migration-key-dev-only".to_string()
-            }
-            // A configured-but-unreadable file is a hard error (#4142):
-            // decrypting under the dev fallback would fail with a confusing
-            // "decryption failed" instead of naming the broken mount.
-            Err(e) => return Err(MigrationError::ConfigError(e)),
-        };
-        let credentials_json =
-            crate::services::encryption::decrypt_credentials(&credentials_enc, &encryption_key)
-                .map_err(|e| MigrationError::ConfigError(format!("Decryption failed: {}", e)))?;
+        let credentials_json = MigrationKeys::from_env()
+            .map_err(MigrationError::ConfigError)?
+            .decrypt(&credentials_enc)
+            .map_err(|e| MigrationError::ConfigError(format!("Decryption failed: {}", e)))?;
 
         #[derive(serde::Deserialize)]
         struct Credentials {

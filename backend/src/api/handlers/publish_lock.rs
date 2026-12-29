@@ -15,6 +15,13 @@
 //!   gives way but names the key with other bytes is purged, and the purge is
 //!   committed, before those bytes are overwritten. A failed publish keeps
 //!   its objects when any row names one of them.
+//! * A deleted release takes only its own bytes back, also when nothing but its
+//!   entry in [`release_ledger`] is left of it. A publish here never has to
+//!   write such an entry: the row of a release is deleted only in the
+//!   transaction that inserts the same bytes again, and a row whose purge is
+//!   committed on its own is not a release.
+//! * A format whose clients match a release by name and version has it once,
+//!   whatever path each spelling gives it ([`PublishRules::unique`]).
 //! * The lock covers the whole storage call, also when the request is dropped
 //!   while the call is running (a client that disconnects).
 //! * One pooled connection at a time. A second one checked out while the
@@ -53,10 +60,12 @@ use uuid::Uuid;
 
 use super::proxy_helpers::{self, NewArtifact, RepoInfo};
 use super::repositories::StagedWrite;
+use super::{VersionIdentity, VersionTaken};
 use crate::api::SharedState;
 use crate::error::AppError;
 use crate::models::repository::{Repository, RepositoryFormat};
 use crate::services::artifact_service::guard_foreign_storage_key_for_backend;
+use crate::services::{cache_classifier, release_ledger};
 use crate::storage::{StorageBackend, StorageLocation};
 
 /// Lock-name namespace of the hosted Maven publish (#4837).
@@ -231,13 +240,10 @@ impl<'a> From<&NewArtifact<'a>> for PublishTarget<'a> {
 /// stays.
 #[derive(Clone, Copy)]
 pub(crate) enum TrashedRow<'a> {
-    /// Any: the format lets a deleted version be published again with other
-    /// bytes.
-    AnyBytes,
-    /// Any, unless the row is a released coordinate of the format
-    /// ([`super::is_released_coordinate`]), which takes its own bytes only.
+    /// Its own bytes only when it is a release of the format
+    /// ([`release_ledger::is_release_row`]), any bytes otherwise.
     Released(&'a RepositoryFormat),
-    /// Its own bytes only.
+    /// Its own bytes only: every file of the format is a release.
     SameBytes,
     /// It stays, and the handler's own upsert revives it, so it keeps its id and
     /// an administrator's hold ([`LockedPublish::admit_row`]).
@@ -245,29 +251,43 @@ pub(crate) enum TrashedRow<'a> {
 }
 
 impl TrashedRow<'_> {
-    fn refuses_other_bytes(self, path: &str, versioned: bool) -> bool {
+    fn refuses_other_bytes(self, path: &str, version: Option<&str>) -> bool {
         match self {
-            Self::AnyBytes | Self::Stays => false,
-            Self::Released(format) => super::is_released_coordinate(format, path, versioned),
+            Self::Released(format) => release_ledger::is_release_row(format, path, version),
             Self::SameBytes => true,
+            Self::Stays => false,
+        }
+    }
+
+    /// Whether a deleted release can still be reserved at `path` when no row is
+    /// left there.
+    fn may_be_reserved(self, path: &str) -> bool {
+        match self {
+            Self::Released(format) => !cache_classifier::is_explicitly_mutable_index(format, path),
+            Self::SameBytes => true,
+            Self::Stays => false,
         }
     }
 }
 
-/// The name and version of a format that refuses a second live row for one
-/// version even at another path, which the key locks do not see.
+/// The name and version of a format that has one version once even at another
+/// path, which the key locks do not see.
 #[derive(Clone, Copy)]
 pub(crate) struct PublishIdentity<'a> {
     pub name: &'a str,
     pub version: &'a str,
-    /// Two names that differ only in case are one package.
-    pub ignore_case: bool,
+    /// How the format's clients match a release: every spelling of it is this
+    /// version, and a trashed or reserved one keeps it taken. `None` compares
+    /// both as they are written, with live rows only.
+    pub release: Option<VersionIdentity>,
 }
 
 impl PublishIdentity<'_> {
     /// Serialise the publishes of this version. The name is folded in SQL, by
-    /// the same `LOWER` that [`Self::is_published`] compares with.
+    /// the same `LOWER` that [`super::version_taken_at_other_path`] compares
+    /// with.
     async fn lock(&self, conn: &mut PgConnection, repo: &PublishRepo) -> Result<(), sqlx::Error> {
+        let version = self.release.map(|identity| identity.key(self.version));
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtextextended(concat_ws(chr(31), \
                  $1::text, 'identity', $2::text, \
@@ -276,32 +296,36 @@ impl PublishIdentity<'_> {
         .bind(repo.namespace)
         .bind(repo.id.to_string())
         .bind(self.name)
-        .bind(self.version)
-        .bind(self.ignore_case)
+        .bind(version.as_deref().unwrap_or(self.version))
+        .bind(self.release.is_some())
         .execute(conn)
         .await?;
         Ok(())
     }
 
-    async fn is_published(
+    /// What already has this version, beside the row at `path`, the publish's
+    /// own.
+    async fn taken(
         &self,
         conn: &mut PgConnection,
         repository_id: Uuid,
-    ) -> Result<bool, sqlx::Error> {
-        // Two statements rather than one condition, so that each uses its index.
-        let sql = if self.ignore_case {
+        path: &str,
+    ) -> Result<Option<VersionTaken>, sqlx::Error> {
+        if let Some(identity) = self.release {
+            let release = (self.name, self.version, path);
+            return super::version_taken_at_other_path(conn, repository_id, release, identity)
+                .await;
+        }
+        let live: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM artifacts WHERE repository_id = $1 \
-                 AND LOWER(name) = LOWER($2) AND version = $3 AND is_deleted = false)"
-        } else {
-            "SELECT EXISTS (SELECT 1 FROM artifacts WHERE repository_id = $1 \
-                 AND name = $2 AND version = $3 AND is_deleted = false)"
-        };
-        sqlx::query_scalar(sql)
-            .bind(repository_id)
-            .bind(self.name)
-            .bind(self.version)
-            .fetch_one(conn)
-            .await
+                 AND name = $2 AND version = $3 AND is_deleted = false)",
+        )
+        .bind(repository_id)
+        .bind(self.name)
+        .bind(self.version)
+        .fetch_one(conn)
+        .await?;
+        Ok(live.then_some(VersionTaken::Live))
     }
 }
 
@@ -368,7 +392,7 @@ impl<'a> PublishRules<'a> {
         self
     }
 
-    /// Refuse a version that is live under `identity` at any path.
+    /// Refuse a version that `identity` finds taken at any path.
     pub(crate) fn unique(mut self, identity: PublishIdentity<'a>) -> Self {
         self.identity = Some(identity);
         self
@@ -448,7 +472,7 @@ struct RowAtPath {
     is_deleted: bool,
     storage_key: String,
     checksum_sha256: String,
-    versioned: bool,
+    version: Option<String>,
 }
 
 /// Read the row at `path` and keep it from being collected, purged or restored
@@ -464,7 +488,7 @@ async fn row_at_path(
     path: &str,
 ) -> Result<Option<RowAtPath>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, is_deleted, storage_key, checksum_sha256, version IS NOT NULL AS versioned \
+        "SELECT id, is_deleted, storage_key, checksum_sha256, version \
          FROM artifacts WHERE repository_id = $1 AND path = $2 FOR KEY SHARE",
     )
     .bind(repository_id)
@@ -494,7 +518,8 @@ struct GivesWay {
     overwritten: Vec<(String, Uuid)>,
 }
 
-/// Decide about every row at the paths of a publish, under its locks.
+/// Decide about every row at the paths of a publish, and about the version it
+/// publishes, under its locks.
 #[allow(clippy::result_large_err)]
 async fn decide(
     conn: &mut PgConnection,
@@ -502,40 +527,39 @@ async fn decide(
     rules: &PublishRules<'_>,
     targets: &[PublishTarget<'_>],
 ) -> Result<GivesWay, Response> {
-    if let Some(identity) = &rules.identity {
-        if identity
-            .is_published(conn, repo.id)
-            .await
-            .map_err(|e| rules.failed_statement(e, db_error))?
-        {
-            return Err((rules.taken)());
-        }
-    }
     let mut gives_way = GivesWay::default();
     for target in targets {
-        let row = match target.path {
-            Some(path) => row_at_path(conn, repo.id, path)
+        if let Some(path) = target.path {
+            let row = row_at_path(conn, repo.id, path)
                 .await
-                .map_err(|e| rules.failed_statement(e, db_error))?
-                .filter(|row| !rules.keeps(row))
-                .map(|row| (path, row)),
-            None => None,
-        };
-        if let Some((path, row)) = row {
-            if !row.is_deleted && rules.live == LiveRow::Taken {
-                return Err((rules.taken)());
-            }
-            let same_bytes = row
-                .checksum_sha256
-                .trim()
-                .eq_ignore_ascii_case(target.checksum_sha256);
-            if !same_bytes && rules.trashed.refuses_other_bytes(path, row.versioned) {
-                return Err(super::release_is_immutable().into_response());
-            }
-            if row.storage_key == target.storage_key && !same_bytes {
-                gives_way.overwritten.push((row.storage_key, row.id));
-            } else {
-                gives_way.superseded.push((path.to_string(), row.id));
+                .map_err(|e| rules.failed_statement(e, db_error))?;
+            match row {
+                Some(row) if rules.keeps(&row) => {}
+                Some(row) => {
+                    if !row.is_deleted && rules.live == LiveRow::Taken {
+                        return Err((rules.taken)());
+                    }
+                    let same_bytes = row
+                        .checksum_sha256
+                        .trim()
+                        .eq_ignore_ascii_case(target.checksum_sha256);
+                    let version = row.version.as_deref();
+                    if !same_bytes && rules.trashed.refuses_other_bytes(path, version) {
+                        return Err(super::release_is_immutable().into_response());
+                    }
+                    if row.storage_key == target.storage_key && !same_bytes {
+                        gives_way.overwritten.push((row.storage_key, row.id));
+                    } else {
+                        gives_way.superseded.push((path.to_string(), row.id));
+                    }
+                }
+                None if rules.trashed.may_be_reserved(path) => {
+                    let checksum = target.checksum_sha256;
+                    release_ledger::refuse_other_bytes(&mut *conn, repo.id, path, checksum)
+                        .await
+                        .map_err(IntoResponse::into_response)?;
+                }
+                None => {}
             }
         }
         // The unlocked look came before the lock wait; another repository may
@@ -543,6 +567,20 @@ async fn decide(
         rules
             .refuse_foreign_key(&mut *conn, repo, target.storage_key)
             .await?;
+    }
+    // After the rows at the publish's own paths, whose answer comes first.
+    if let Some(identity) = &rules.identity {
+        let path = targets.iter().find_map(|target| target.path);
+        let taken = identity
+            .taken(conn, repo.id, path.unwrap_or_default())
+            .await
+            .map_err(|e| rules.failed_statement(e, db_error))?;
+        if let Some(taken) = taken {
+            return Err(match taken.refusal() {
+                Some(refusal) => refusal.into_response(),
+                None => (rules.taken)(),
+            });
+        }
     }
     Ok(gives_way)
 }
@@ -1011,12 +1049,14 @@ mod tests {
         PublishRules::new(trashed, || (StatusCode::CONFLICT, "taken").into_response())
     }
 
-    /// The rules under which a row in either state gives way.
+    /// The rules under which a row in either state gives way to any bytes: no
+    /// Conan path is a release.
     fn replacing(trashed: bool) -> PublishRules<'static> {
+        let rules = rules(TrashedRow::Released(&RepositoryFormat::Conan));
         if trashed {
-            rules(TrashedRow::AnyBytes)
+            rules
         } else {
-            rules(TrashedRow::AnyBytes).replacing_live()
+            rules.replacing_live()
         }
     }
 
@@ -1951,7 +1991,7 @@ mod tests {
     #[tokio::test]
     async fn a_trashed_row_cannot_be_collected_during_the_write_6972() {
         for (trashed, bytes) in [
-            (TrashedRow::AnyBytes, OLD),
+            (TrashedRow::Released(&RepositoryFormat::Hex), OLD),
             (TrashedRow::Stays, OLD),
             (TrashedRow::Stays, NEW),
         ] {
@@ -1988,7 +2028,7 @@ mod tests {
             replacing(true).unique(PublishIdentity {
                 name,
                 version: "1.0.0",
-                ignore_case: true,
+                release: Some(VersionIdentity::Exact),
             })
         };
         let checksum = sha(NEW);

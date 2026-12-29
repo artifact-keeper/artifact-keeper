@@ -1110,6 +1110,33 @@ async fn enforce_go_zip_age_gate(
     Ok(())
 }
 
+/// This format's decision for a generic route's path, read by the same [`parse_path`]
+/// this route parses with. The `.zip` is the gated artifact, here as on this route, and
+/// `.info` and `.mod` are served by it ungated. `None` for a listing, which this route
+/// filters, and for anything else that names no version.
+///
+/// A Virtual member with no such version cannot be told from one that is withheld or
+/// unreadable, since the gate has only "no evidence" for all three. All of them end the
+/// request, so a member without the module blocks a sibling on this route.
+pub(crate) async fn generic_route_age_gate(
+    state: &SharedState,
+    repo: &crate::models::repository::Repository,
+    path: &str,
+) -> Option<Result<proxy_helpers::AgeGateOutcome<()>, Response>> {
+    use proxy_helpers::AgeGateOutcome;
+    match parse_path(path).ok()? {
+        GoProxyRequest::Zip { module, version } => Some(
+            enforce_go_zip_age_gate(state, repo.id, &module, &version)
+                .await
+                .map(|()| AgeGateOutcome::Allowed),
+        ),
+        GoProxyRequest::Info { .. } | GoProxyRequest::Mod { .. } => {
+            Some(Ok(AgeGateOutcome::Allowed))
+        }
+        _ => None,
+    }
+}
+
 /// Positive existence evidence for `module@version`: the upstream serves its
 /// `.info` document. Failures are treated as "no evidence" — the gate then
 /// blocks without starting a clock, never the reverse. The body (and hence
@@ -1726,6 +1753,8 @@ async fn get_mod_file(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, repo, artifact.id, ctx.is_head, stream).await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
@@ -1976,8 +2005,10 @@ async fn download_zip(
         &proxy_helpers::StoredRow {
             repo,
             filename: &filename,
+            artifact_id: artifact.id,
             storage_key: &artifact.storage_key,
             size_bytes: artifact.size_bytes,
+            is_head: ctx.is_head,
         },
         GoModuleZip { module, version },
     )

@@ -27,7 +27,7 @@ use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::chef::ChefHandler;
-use crate::models::repository::RepositoryType;
+use crate::models::repository::{RepositoryFormat, RepositoryType};
 
 // ---------------------------------------------------------------------------
 // Router
@@ -367,6 +367,9 @@ async fn download_cookbook(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
+            .await?;
 
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
 
@@ -508,6 +511,17 @@ async fn upload_cookbook(
     if existing.is_some() {
         return Err(taken());
     }
+    // GHSA-2f3m-rx6c-qp6f: the path keeps the name's case while downloads
+    // match it case-insensitively, so a case variant of a live or trashed
+    // version is the same release at another path.
+    super::refuse_version_at_other_path(
+        &state.db,
+        repo.id,
+        (&cookbook_name, &cookbook_version, &artifact_path),
+        super::VersionIdentity::Exact,
+        taken,
+    )
+    .await?;
 
     // Repo-scoped on a shared cloud namespace (#5662), so two repositories
     // holding the same cookbook version do not collide on one key; reads go
@@ -540,7 +554,7 @@ async fn upload_cookbook(
     let artifact_id = proxy_helpers::publish_artifact(
         &state,
         &repo,
-        PublishRules::new(TrashedRow::AnyBytes, taken),
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Chef), taken),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,

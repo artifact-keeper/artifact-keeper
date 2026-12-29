@@ -604,8 +604,13 @@ async fn model_info_impl(
     let repo = resolve_huggingface_repo(&state.db, &repo_key).await?;
     validate_model_coordinates(&model_id, revision.as_deref())?;
 
-    let artifact =
-        proxy_helpers::find_artifact_by_name_lowercase(&state.db, repo.id, &model_id).await?;
+    let artifact = proxy_helpers::find_artifact_by_name_lowercase(
+        &state.db,
+        repo.id,
+        &model_id,
+        crate::services::quarantine_service::HeldRows::LeftOut,
+    )
+    .await?;
 
     // Not cached locally: for a Remote repo, proxy the upstream Hugging Face
     // model-info JSON instead of 404ing immediately. This mirrors the
@@ -1894,10 +1899,11 @@ async fn upload_file_impl(
 
     // Stream (or copy server-side) the staged bytes to the final key and
     // insert the artifact record.
+    let trashed = TrashedRow::Released(&crate::models::repository::RepositoryFormat::Huggingface);
     let artifact_id = proxy_helpers::publish_artifact(
         &state,
         &repo,
-        PublishRules::new(TrashedRow::AnyBytes, path_taken),
+        PublishRules::new(trashed, path_taken),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,

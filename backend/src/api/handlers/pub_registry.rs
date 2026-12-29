@@ -27,7 +27,7 @@ use crate::api::handlers::proxy_helpers::{self, RepoInfo};
 use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
-use crate::models::repository::RepositoryType;
+use crate::models::repository::{RepositoryFormat, RepositoryType};
 
 use uuid::Uuid;
 
@@ -611,8 +611,10 @@ async fn download_archive(
         &proxy_helpers::StoredRow {
             repo: &repo,
             filename: &filename,
+            artifact_id: artifact.id,
             storage_key: &artifact.storage_key,
             size_bytes: artifact.size_bytes,
+            is_head: ctx.is_head,
         },
         PubArchive {
             name: pkg_name,
@@ -774,6 +776,30 @@ async fn upload_package(
     if existing.is_some() {
         return Err(taken());
     }
+    // GHSA-2f3m-rx6c-qp6f: the path keeps the name's case while downloads
+    // match it case-insensitively, so a case variant of a live or trashed
+    // version is the same release at another path.
+    let at_other_path = super::version_taken_at_other_path(
+        &state.db,
+        repo.id,
+        (pkg_name, pkg_version, &artifact_path),
+        super::VersionIdentity::Exact,
+    )
+    .await
+    .map_err(crate::api::handlers::db_err)?;
+    if let Some(version_taken) = at_other_path {
+        return Err(pub_error_response(
+            StatusCode::CONFLICT,
+            "CONFLICT",
+            &match version_taken {
+                super::VersionTaken::Live => "Package version already exists".to_string(),
+                super::VersionTaken::Trashed => super::TRASHED_VERSION_MESSAGE.to_string(),
+                super::VersionTaken::Reserved(path) => {
+                    crate::services::release_ledger::reserved_release_message(&path)
+                }
+            },
+        ));
+    }
 
     // The key is repo-scoped on a shared cloud namespace (#5662), so two
     // repositories holding the same version do not collide on one key; reads
@@ -797,7 +823,7 @@ async fn upload_package(
     let artifact_id = proxy_helpers::publish_artifact(
         &state,
         &repo,
-        PublishRules::new(TrashedRow::AnyBytes, taken),
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Pub), taken),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,
@@ -2775,6 +2801,8 @@ mod scan_on_proxy_4107 {
             for uri in [
                 format!("/{key}/packages/{NAME}/versions/1.0.0%3Fx.tar.gz"),
                 format!("/{key}/packages/{NAME}%3B/versions/1.0.0.tar.gz"),
+                // Encoded twice: the upstream would decode what is left.
+                format!("/{key}/packages/{NAME}/versions/1%252e0.0.tar.gz"),
             ] {
                 let (status, _, _) = crate::api::handlers::test_db_helpers::send_with_headers(
                     crate::api::handlers::test_db_helpers::router_anon(

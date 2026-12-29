@@ -604,6 +604,17 @@ mod tests {
              upload route cannot produce, to pin the conda cursor render; not a \
              publish path",
         ),
+        (
+            "deleted_hold_tests.rs",
+            "test-only module (handlers/oci_v2): seeds one held row that no push \
+             writes, a generic file in an OCI repository; not a publish path",
+        ),
+        (
+            "trashed_release_identity_tests.rs",
+            "test-only module: seeds the deleted row a concurrent transaction \
+             commits while a chunked upload waits for the path; not a publish \
+             path",
+        ),
     ];
 
     /// What counts as an `artifact.uploaded` producer reference in a handler:

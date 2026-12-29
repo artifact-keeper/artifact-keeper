@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use artifact_keeper_backend::models::access_scope::AccessScope;
 use artifact_keeper_backend::services::image_build_service::{
     render_containerfile, run_build, BuildJob, ImageBuildSettings, ImageBuildSpec, ImageBuildStore,
     NewImageBuild, PackageGroup, PackageManager,
@@ -161,6 +162,7 @@ impl Scenario {
             repository_key: self.repo_key.clone(),
             user_id: self.user_id,
             username: "ib-user".into(),
+            access: AccessScope::Admin,
         })
         .await;
     }
@@ -405,5 +407,80 @@ async fn an_unconfigured_or_missing_buildctl_fails_without_minting_a_token_that_
         s.tokens().await,
         vec![(format!("image-build {}", s.record_id), true)]
     );
+    s.finish().await;
+}
+
+/// Replace the scenario's build with a Dockerfile override, and give it a
+/// `buildctl` whose daemon reports `version`. The build call, if there is one,
+/// keeps a copy of its source policy.
+async fn run_override(s: &Scenario, dockerfile: &str, version: &str) {
+    let spec = ImageBuildSpec {
+        dockerfile: Some(dockerfile.into()),
+        ..Default::default()
+    };
+    sqlx::query("UPDATE image_builds SET spec = $2, containerfile = $3 WHERE id = $1")
+        .bind(s.record_id)
+        .bind(serde_json::to_value(&spec).unwrap())
+        .bind(render_containerfile(&spec))
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    let body = format!(
+        "if [ \"$3 $4\" = 'debug info' ]; then echo 'BuildKit: github.com/moby/buildkit {version} abc'; exit 0; fi\nfor last in \"$@\"; do :; done\ncp \"$last\" '{}/policy.json'",
+        s.dir.path().display()
+    );
+    let mut st = settings(&fake_buildctl(s.dir.path(), &body, 0));
+    st.allow_dockerfile = true;
+    s.run(st).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_dockerfile_override_is_built_under_a_source_policy() {
+    let s = Scenario::new("team/app", "policy").await;
+    run_override(&s, "FROM python:3.12\n", "v0.33.1").await;
+
+    let rec = s.record().await;
+    assert_eq!(rec.status, "succeeded", "error: {:?}", rec.error);
+    let args = std::fs::read_to_string(s.dir.path().join("args")).unwrap();
+    assert!(args.contains("--source-policy-file\n"));
+    let policy = std::fs::read_to_string(s.dir.path().join("policy.json")).unwrap();
+    let policy: serde_json::Value = serde_json::from_str(&policy).unwrap();
+    assert_eq!(policy["rules"][0]["action"], "DENY");
+    // The rules are patterns, and BuildKit applies the last one that matches.
+    let action = |image: &str| {
+        let source = format!("docker-image://{image}");
+        policy["rules"]
+            .as_array()
+            .expect("rules")
+            .iter()
+            .rfind(|rule| {
+                let pattern = rule["selector"]["identifier"].as_str().expect("identifier");
+                regex::Regex::new(pattern)
+                    .expect("pattern")
+                    .is_match(&source)
+            })
+            .map(|rule| rule["action"].clone())
+            .expect("a rule for every source")
+    };
+    assert_eq!(action("docker.io/library/python:3.12"), "ALLOW");
+    assert_eq!(action("docker.io/library/python:3.13"), "DENY");
+    assert_eq!(action("docker.io/library/node:3.12"), "DENY");
+    s.finish().await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn a_daemon_that_ignores_source_policies_is_refused() {
+    let s = Scenario::new("team/app", "old").await;
+    run_override(&s, "FROM python:3.12\n", "v0.10.6").await;
+
+    let rec = s.record().await;
+    assert_eq!(rec.status, "failed");
+    let error = rec.error.unwrap_or_default();
+    assert!(error.contains("needs buildkitd 0.11 or newer"), "{error}");
+    let args = std::fs::read_to_string(s.dir.path().join("args")).unwrap();
+    assert!(args.ends_with("debug\ninfo\n"), "no build was started");
+    assert!(s.tokens().await.is_empty(), "no push token was minted");
     s.finish().await;
 }

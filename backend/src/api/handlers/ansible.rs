@@ -98,7 +98,7 @@ use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::ansible::AnsibleHandler;
-use crate::models::repository::RepositoryType;
+use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::proxy_service::ProxyService;
 
 // ---------------------------------------------------------------------------
@@ -996,6 +996,7 @@ struct GalaxySource {
     key: String,
     is_remote: bool,
     upstream_url: Option<String>,
+    held: crate::services::quarantine_service::HeldRows,
 }
 
 /// The sources the metadata routes read for `repo` on behalf of `auth`.
@@ -1004,8 +1005,12 @@ async fn galaxy_sources(
     auth: Option<&AuthExtension>,
     repo: &RepoInfo,
 ) -> Result<Vec<GalaxySource>, Response> {
+    let held = crate::services::quarantine_service::HeldRows::in_index_of(
+        repo.repo_type == RepositoryType::Virtual,
+    );
     if repo.repo_type != RepositoryType::Virtual {
         return Ok(vec![GalaxySource {
+            held,
             id: repo.id,
             key: repo.key.clone(),
             is_remote: repo.repo_type == RepositoryType::Remote,
@@ -1019,6 +1024,7 @@ async fn galaxy_sources(
     Ok(members
         .into_iter()
         .map(|m| GalaxySource {
+            held,
             id: m.id,
             is_remote: m.repo_type == RepositoryType::Remote,
             key: m.key,
@@ -1178,9 +1184,13 @@ async fn collection_info_from(
     name: &str,
 ) -> Result<Option<serde_json::Value>, Response> {
     let collection_name = format!("{}-{}", namespace, name);
-    let local =
-        proxy_helpers::find_artifact_by_name_lowercase(&state.db, source.id, &collection_name)
-            .await?;
+    let local = proxy_helpers::find_artifact_by_name_lowercase(
+        &state.db,
+        source.id,
+        &collection_name,
+        source.held,
+    )
+    .await?;
 
     // Remote (proxy) repository: answering 404 here does not merely omit a
     // detail page, it silently empties the VERSION LIST. When the client has a
@@ -1319,9 +1329,13 @@ async fn versions_from(
     name: &str,
 ) -> Result<Vec<serde_json::Value>, Response> {
     let collection_name = format!("{}-{}", namespace, name);
-    let artifacts =
-        proxy_helpers::list_artifacts_by_name_lowercase(&state.db, source.id, &collection_name)
-            .await?;
+    let artifacts = proxy_helpers::list_artifacts_by_name_lowercase(
+        &state.db,
+        source.id,
+        &collection_name,
+        source.held,
+    )
+    .await?;
 
     let mut versions: Vec<serde_json::Value> = artifacts
         .iter()
@@ -1850,7 +1864,7 @@ async fn upload_collection(
     let artifact_id = proxy_helpers::publish_artifact(
         &state,
         &repo,
-        PublishRules::new(TrashedRow::AnyBytes, || {
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Ansible), || {
             (StatusCode::CONFLICT, taken).into_response()
         }),
         proxy_helpers::NewArtifact {

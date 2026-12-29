@@ -31,7 +31,7 @@ use crate::api::handlers::proxy_helpers::{self, RepoInfo};
 use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
-use crate::models::repository::RepositoryType;
+use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::signing_service::SigningService;
 use crate::storage::StorageBackend;
 
@@ -1598,8 +1598,10 @@ async fn download_package(
                     &proxy_helpers::StoredRow {
                         repo: &repo,
                         filename: &filename,
+                        artifact_id: artifact.id,
                         storage_key: &artifact.storage_key,
                         size_bytes: artifact.size_bytes,
+                        is_head: ctx.is_head,
                     },
                     ApkPackage {
                         arch: &arch,
@@ -1635,6 +1637,7 @@ async fn download_package(
                 &*storage,
             )
             .await?;
+            proxy_helpers::verify_served_row(&state.db, &repo, artifact.id, &content).await?;
 
             crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
 
@@ -2123,7 +2126,7 @@ async fn store_apk(
     let artifact_id = proxy_helpers::publish_artifact(
         state,
         repo,
-        PublishRules::new(TrashedRow::AnyBytes, taken)
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Alpine), taken)
             .own_keys()
             .storage_errors(|e| crate::api::handlers::storage_err_plain(&e)),
         proxy_helpers::NewArtifact {
@@ -5479,6 +5482,8 @@ mod scan_on_proxy_4113 {
                 format!("/{key}/{DIR}/libdtf-1.0-r0%3F.apk"),
                 format!("/{key}/v3.19%23/main/x86_64/{FILE}"),
                 format!("/{key}/v3.19/main%3B/x86_64/{FILE}"),
+                // Encoded twice: the upstream would decode what is left.
+                format!("/{key}/{DIR}/{}", FILE.replace(".apk", "%252eapk")),
             ] {
                 let (status, _, _) = tdh::send_with_headers(
                     tdh::router_anon(super::router(), rig.state.clone()),

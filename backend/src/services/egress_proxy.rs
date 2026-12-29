@@ -486,7 +486,10 @@ pub fn repo_client_builder(config: &EgressProxyConfig) -> Result<reqwest::Client
             // The proxy's own address must be reachable or every fetch for this
             // repository fails closed at the SSRF DNS guard (#2570). Exempt
             // exactly this host — full-host equality, no suffix matching — and
-            // nothing else.
+            // nothing else. The guard still holds its answers to the class
+            // `validate_proxy_url` checks when the URL is saved, on every
+            // lookup: the name may resolve elsewhere by then, or may not have
+            // resolved at all when it was saved.
             let mut exempt = HashSet::new();
             if let Some(host) = proxy_host(&sanitized) {
                 exempt.insert(host);
@@ -991,6 +994,42 @@ mod tests {
     #[test]
     fn inherit_builds_the_environment_following_client() {
         assert!(build_repo_client(&EgressProxyConfig::inherit()).is_ok());
+    }
+
+    /// The name `localhost` stands for a proxy name whose DNS answer became
+    /// loopback after the URL was saved: the client must not connect to it.
+    #[tokio::test]
+    async fn a_proxy_name_answering_loopback_is_refused_at_connect_time() {
+        assert!(
+            validate_proxy_url("http://localhost:3128").is_err(),
+            "control: the save-time check refuses the same address"
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let client = build_repo_client(&EgressProxyConfig {
+            mode: EgressProxyMode::Explicit,
+            proxy_url: Some(format!("http://localhost:{port}")),
+            no_proxy: None,
+        })
+        .expect("client");
+
+        // An IP literal destination, so only the proxy's name is resolved.
+        let request = client
+            .get("http://203.0.113.10/simple/")
+            .timeout(std::time::Duration::from_secs(10))
+            .send();
+        tokio::select! {
+            result = request => {
+                let err = result.expect_err("nothing may answer as the proxy");
+                assert!(
+                    crate::services::ssrf_refusal::is_ssrf_refusal_error(&err),
+                    "expected the connect-time refusal, got {err:?}"
+                );
+            }
+            _ = listener.accept() => panic!("the client connected to the loopback listener"),
+        }
     }
 
     // ---- DB-backed round trip -----------------------------------------
