@@ -3,7 +3,7 @@
 //! Provides key generation, storage (encrypted), and signing operations
 //! for Debian/APT, RPM/YUM, Alpine/APK, and Conda repositories.
 
-use crate::error::{AppError, Result};
+use crate::error::{is_fk_violation, AppError, Result};
 use crate::models::signing_key::{
     RepositorySigningConfig, SigningKey, SigningKeyPublic, SigningKeyTrustAttestation,
 };
@@ -25,6 +25,10 @@ use sha2::{Digest, Sha256, Sha512};
 use sqlx::PgPool;
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+/// The refusal for a key id that names no key. A key the caller may not see
+/// answers with the same words.
+pub const SIGNING_KEY_NOT_FOUND: &str = "Signing key not found";
 
 /// `signing_keys.name` of the dedicated key that signs a hosted hex
 /// repository's registry resources. Also the discriminator for the partial
@@ -964,6 +968,31 @@ where
         .map_err(|e| AppError::Internal(format!("{label} task panicked: {e}")))?
 }
 
+/// Foreign key from a repository's signing config to the key it signs with.
+const SIGNING_CONFIG_KEY_FK: &str = "repository_signing_config_signing_key_id_fkey";
+/// Foreign key from a rotation successor to the key it replaced.
+const ROTATED_FROM_FK: &str = "signing_keys_rotated_from_fkey";
+
+/// Turn the foreign-key violation of a refused key delete into a conflict that
+/// names what still references the key (#7428). Any other error is passed on.
+fn map_delete_key_error(err: sqlx::Error) -> AppError {
+    if !is_fk_violation(&err) {
+        return err.into();
+    }
+    let message = match err.as_database_error().and_then(|db| db.constraint()) {
+        Some(SIGNING_CONFIG_KEY_FK) => {
+            "Signing key is in use by a repository signing config; \
+             point that config at another key or delete the repository first"
+        }
+        Some(ROTATED_FROM_FK) => {
+            "Signing key was rotated and its successor still references it; \
+             delete the successor first, or revoke this key if it must stop signing"
+        }
+        _ => "Signing key is still in use",
+    };
+    AppError::Conflict(message.to_string())
+}
+
 /// Service for managing signing keys and signing operations.
 pub struct SigningService {
     db: PgPool,
@@ -1015,6 +1044,15 @@ pub struct SigningKeyTrustChallenge {
     pub key_fingerprint: Option<String>,
     pub key_type: String,
     pub algorithm: String,
+}
+
+/// One repository and the key that signs its metadata.
+#[derive(Debug, sqlx::FromRow)]
+pub struct KeyBinding {
+    pub signing_key_id: Uuid,
+    pub repository_id: Uuid,
+    /// The repository is public, so its signing configuration is too.
+    pub is_public: bool,
 }
 
 /// Input used to verify and persist an external trust attestation.
@@ -1250,7 +1288,7 @@ impl SigningService {
         )
         .fetch_optional(&self.db)
         .await?
-        .ok_or_else(|| AppError::NotFound("Signing key not found".to_string()))?;
+        .ok_or_else(|| AppError::NotFound(SIGNING_KEY_NOT_FOUND.to_string()))?;
 
         Ok(key.into())
     }
@@ -1281,7 +1319,7 @@ created_at:{created_at}\n",
             .bind(key_id)
             .fetch_optional(&self.db)
             .await?
-            .ok_or_else(|| AppError::NotFound("Signing key not found".to_string()))?;
+            .ok_or_else(|| AppError::NotFound(SIGNING_KEY_NOT_FOUND.to_string()))?;
         Ok(key)
     }
 
@@ -1540,6 +1578,25 @@ created_at:{created_at}\n",
         Ok(keys.into_iter().map(|k| k.into()).collect())
     }
 
+    /// Which repositories are signed with which key: all of them, or those of
+    /// `key_id`.
+    pub async fn key_bindings(&self, key_id: Option<Uuid>) -> Result<Vec<KeyBinding>> {
+        sqlx::query_as::<_, KeyBinding>(
+            r#"
+            SELECT rsc.signing_key_id, rsc.repository_id,
+                   r.visibility = 'public' AS is_public
+            FROM repository_signing_config rsc
+            JOIN repositories r ON r.id = rsc.repository_id
+            WHERE rsc.signing_key_id IS NOT NULL
+              AND ($1::uuid IS NULL OR rsc.signing_key_id = $1)
+            "#,
+        )
+        .bind(key_id)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
     /// Deactivate (revoke) a signing key.
     pub async fn revoke_key(&self, key_id: Uuid, user_id: Option<Uuid>) -> Result<()> {
         // Also pull `expires_at` in to now: a revoked rotation predecessor must
@@ -1568,10 +1625,19 @@ created_at:{created_at}\n",
     }
 
     /// Delete a signing key permanently.
+    ///
+    /// A key that is still referenced is refused with a conflict (#7428). The
+    /// foreign keys decide that, not a lookup before the delete, which a
+    /// concurrent bind or rotation could get past.
     pub async fn delete_key(&self, key_id: Uuid) -> Result<()> {
-        sqlx::query!("DELETE FROM signing_keys WHERE id = $1", key_id)
+        let result = sqlx::query!("DELETE FROM signing_keys WHERE id = $1", key_id)
             .execute(&self.db)
-            .await?;
+            .await
+            .map_err(map_delete_key_error)?;
+
+        if result.rows_affected() == 0 {
+            return Err(AppError::NotFound("Signing key not found".to_string()));
+        }
         Ok(())
     }
 
@@ -1669,6 +1735,9 @@ created_at:{created_at}\n",
         };
 
         let signature_sha256 = hex::encode(Sha256::digest(&signature));
+        // The marker names the bytes it signed: the gates accept it only
+        // while the artifact row still holds them (GHSA-g5cx-gp8x-3whr).
+        let content_sha256 = hex::encode(Sha256::digest(content));
 
         self.record_artifact_signature(
             key.id,
@@ -1676,6 +1745,7 @@ created_at:{created_at}\n",
             performed_by,
             &algorithm,
             &signature_sha256,
+            &content_sha256,
         )
         .await?;
         self.mark_key_used(key.id).await?;
@@ -1687,10 +1757,13 @@ created_at:{created_at}\n",
         }))
     }
 
-    /// Insert the single `used_for_signing` audit row that attests `artifact_id`
-    /// under `key_id` (#2535). Idempotent on `(key_id, artifact_id)`: re-signing
-    /// the same artifact with the same active key does not accumulate duplicate
-    /// markers.
+    /// Insert the single `used_for_signing` audit row that attests the bytes
+    /// `checksum_sha256` of `artifact_id` under `key_id` (#2535). The
+    /// `require_signature` gates accept a marker only while the artifact row
+    /// still holds the bytes it names (GHSA-g5cx-gp8x-3whr). Idempotent on
+    /// `(key_id, artifact_id, checksum_sha256)`: re-signing the same bytes with
+    /// the same active key does not accumulate duplicate markers, and signing
+    /// new bytes written under the same row records a marker for them.
     async fn record_artifact_signature(
         &self,
         key_id: Uuid,
@@ -1698,6 +1771,7 @@ created_at:{created_at}\n",
         performed_by: Option<Uuid>,
         algorithm: &str,
         signature_sha256: &str,
+        checksum_sha256: &str,
     ) -> Result<()> {
         sqlx::query(
             r#"
@@ -1706,13 +1780,15 @@ created_at:{created_at}\n",
                    jsonb_build_object(
                        'artifact_id', $3::text,
                        'algorithm', $4::text,
-                       'signature_sha256', $5::text
+                       'signature_sha256', $5::text,
+                       'checksum_sha256', $6::text
                    )
             WHERE NOT EXISTS (
                 SELECT 1 FROM signing_key_audit ska
                 WHERE ska.signing_key_id = $1
                   AND ska.action = 'used_for_signing'
                   AND ska.details->>'artifact_id' = $3::text
+                  AND ska.details->>'checksum_sha256' = $6::text
             )
             "#,
         )
@@ -1721,6 +1797,7 @@ created_at:{created_at}\n",
         .bind(artifact_id)
         .bind(algorithm)
         .bind(signature_sha256)
+        .bind(checksum_sha256)
         .execute(&self.db)
         .await?;
         Ok(())
@@ -2192,6 +2269,11 @@ created_at:{created_at}\n",
     }
 
     /// Update signing configuration for a repository.
+    ///
+    /// A newly bound key of a repository that is being deleted is refused: its
+    /// delete job would fail on the binding (#7522). The key's repository row is locked
+    /// first, the row `delete_job::enqueue` locks before its own binding
+    /// check, so the two cannot both pass.
     pub async fn update_signing_config(
         &self,
         repo_id: Uuid,
@@ -2200,6 +2282,45 @@ created_at:{created_at}\n",
         sign_packages: bool,
         require_signatures: bool,
     ) -> Result<RepositorySigningConfig> {
+        let mut tx = self.db.begin().await?;
+        if let Some(key_id) = signing_key_id {
+            let owner: Option<Option<Uuid>> =
+                sqlx::query_scalar("SELECT repository_id FROM signing_keys WHERE id = $1")
+                    .bind(key_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(owner) = owner else {
+                return Err(AppError::NotFound(SIGNING_KEY_NOT_FOUND.to_string()));
+            };
+            let already_bound: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM repository_signing_config \
+                  WHERE repository_id = $1 AND signing_key_id = $2)",
+            )
+            .bind(repo_id)
+            .bind(key_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if let Some(owner) = owner.filter(|_| !already_bound) {
+                // Locked in its own statement: the check below then reads with a
+                // snapshot taken after any delete that held the row committed.
+                sqlx::query("SELECT 1 FROM repositories WHERE id = $1 FOR KEY SHARE")
+                    .bind(owner)
+                    .execute(&mut *tx)
+                    .await?;
+                let owner_deleting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM repository_delete_jobs \
+                      WHERE repository_id = $1 AND status IN ('pending', 'running'))",
+                )
+                .bind(owner)
+                .fetch_one(&mut *tx)
+                .await?;
+                if owner_deleting {
+                    return Err(AppError::Conflict(
+                        "The signing key belongs to a repository that is being deleted".to_string(),
+                    ));
+                }
+            }
+        }
         let config = sqlx::query_as!(
             RepositorySigningConfig,
             r#"
@@ -2220,8 +2341,9 @@ created_at:{created_at}\n",
             sign_packages,
             require_signatures,
         )
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(config)
     }
 
@@ -4339,9 +4461,9 @@ mod tests {
             "signing an artifact must record exactly one marker"
         );
 
-        // Re-signing the same artifact with the same active key is idempotent.
+        // Re-signing the same bytes with the same active key is idempotent.
         service
-            .sign_artifact_content(repo, artifact_id, b"artifact-bytes-again", None)
+            .sign_artifact_content(repo, artifact_id, b"artifact-bytes", None)
             .await
             .expect("sign_artifact_content failed")
             .expect("still signable");
@@ -4349,6 +4471,40 @@ mod tests {
             used_for_signing_count(&pool, key_id, artifact_id).await,
             1,
             "repeated signing must not duplicate the marker"
+        );
+
+        // GHSA-g5cx-gp8x-3whr: other bytes written under the same row are
+        // signed with a marker of their own, naming them.
+        service
+            .sign_artifact_content(repo, artifact_id, b"artifact-bytes-again", None)
+            .await
+            .expect("sign_artifact_content failed")
+            .expect("still signable");
+        assert_eq!(
+            used_for_signing_count(&pool, key_id, artifact_id).await,
+            2,
+            "signing new bytes must record a marker for them"
+        );
+        let named: Vec<String> = sqlx::query_scalar(
+            "SELECT details->>'checksum_sha256' FROM signing_key_audit \
+             WHERE signing_key_id = $1 AND action = 'used_for_signing' \
+               AND details->>'artifact_id' = $2::text ORDER BY created_at, id",
+        )
+        .bind(key_id)
+        .bind(artifact_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read markers");
+        let mut expected = vec![
+            hex::encode(Sha256::digest(b"artifact-bytes")),
+            hex::encode(Sha256::digest(b"artifact-bytes-again")),
+        ];
+        let mut named_sorted = named.clone();
+        named_sorted.sort();
+        expected.sort();
+        assert_eq!(
+            named_sorted, expected,
+            "each marker names the bytes it signed"
         );
     }
 

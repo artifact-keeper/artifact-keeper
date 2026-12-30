@@ -422,6 +422,22 @@ pub async fn guest_access_guard(
     {
         return next.run(request).await;
     }
+    // GHSA-fgc8-hm6g-q68p: a correct password refused only because the
+    // account must change it is still a known principal to the management API,
+    // which answers it with 428 and lets it reach its recovery routes
+    // (`POST /api/v1/users/me/password`). This guard resolves with the format
+    // routes' policy, which refuses that password; on a non-package path,
+    // defer to the inner layer instead of answering 401 GUEST_ACCESS_DISABLED.
+    // The inner middleware re-resolves the credential and audits it.
+    if matches!(outcome, AuthOutcome::InvalidCredential)
+        && oci_base_url.is_none()
+        && !defers_to_package_route(path)
+        && refused
+            .as_ref()
+            .is_some_and(|r| r.is_password_change_required())
+    {
+        return next.run(request).await;
+    }
     record_basic_refusal(&state.auth_service, refused, None).await;
     match guard_short_circuit(&outcome, for_browser, oci_base_url.as_deref()) {
         Some(response) => response,

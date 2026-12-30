@@ -486,13 +486,22 @@ async fn get_package_analysis(
     // content under a trusted origin.
     let auth =
         auth.ok_or_else(|| AppError::Authentication("Authentication required".to_string()))?;
+    let not_analyzed =
+        || AppError::NotFound("No package analysis recorded for this artifact".to_string());
     let auth = Some(auth);
-    check_artifact_visibility(&auth, id, &state.db, "read").await?;
+    // A hidden artifact answers as a missing one: a missing id reaches the
+    // analysis lookup below and answers `not_analyzed`, so the visibility
+    // refusal must too. Its own `Artifact not found` told a private artifact
+    // from an id that names nothing.
+    check_artifact_visibility(&auth, id, &state.db, "read")
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) => not_analyzed(),
+            other => other,
+        })?;
     // #5253: a held MCP server version answers as an artifact never analyzed.
     if !super::artifacts::mcp_servable(&state, auth.as_ref(), id).await? {
-        return Err(AppError::NotFound(
-            "No package analysis recorded for this artifact".to_string(),
-        ));
+        return Err(not_analyzed());
     }
 
     let db = &state.db;
@@ -510,9 +519,7 @@ async fn get_package_analysis(
     .map_err(|e| AppError::Database(e.to_string()))?;
 
     let Some(analysis) = analysis else {
-        return Err(AppError::NotFound(
-            "No package analysis recorded for this artifact".to_string(),
-        ));
+        return Err(not_analyzed());
     };
 
     let components: Vec<ComponentRow> = sqlx::query_as(

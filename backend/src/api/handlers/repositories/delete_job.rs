@@ -211,10 +211,16 @@ fn db_err(e: sqlx::Error) -> AppError {
 /// Record a delete job for `repo` and rename the repository to
 /// [`deleting_key`] in one transaction. Returns the job, and `false` when a
 /// job for the repository was already in flight (that job is returned).
+///
+/// Refused with 409 while another repository's signing config uses one of
+/// `repo`'s signing keys: the keys go with the repository and the job would
+/// fail on that binding (#7522). `name_bindings` names those repositories in
+/// the refusal, for a caller who may see them.
 pub(crate) async fn enqueue(
     db: &PgPool,
     repo: &crate::models::repository::Repository,
     requested_by: Uuid,
+    name_bindings: bool,
 ) -> Result<(RepositoryDeleteJobRow, bool)> {
     let mut tx = db.begin().await.map_err(db_err)?;
     // Serialise concurrent deletes of one repository on its row.
@@ -240,6 +246,7 @@ pub(crate) async fn enqueue(
     {
         return Ok((existing, false));
     }
+    refuse_while_keys_bound_elsewhere(&mut tx, repo.id, name_bindings).await?;
     // A repository a failed job left renamed keeps the key it had when its
     // delete was first requested, so the new job still purges that key's
     // proxy-cache subtree and still answers a `DELETE` of that key.
@@ -289,6 +296,43 @@ pub(crate) async fn enqueue(
         .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
     Ok((job, true))
+}
+
+/// The 409 for a repository whose signing keys another repository's signing
+/// config uses. Runs under the repository row lock `enqueue` takes, which a
+/// bind of one of its keys (`SigningService::update_signing_config`) waits
+/// for, so that bind either committed before this check or sees the job.
+async fn refuse_while_keys_bound_elsewhere(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo_id: Uuid,
+    name_bindings: bool,
+) -> Result<()> {
+    let bound_by: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT r.key FROM repository_signing_config rsc \
+           JOIN signing_keys sk ON sk.id = rsc.signing_key_id \
+           JOIN repositories r ON r.id = rsc.repository_id \
+          WHERE sk.repository_id = $1 AND rsc.repository_id <> $1 \
+          ORDER BY r.key",
+    )
+    .bind(repo_id)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db_err)?;
+    if bound_by.is_empty() {
+        return Ok(());
+    }
+    let message = if name_bindings {
+        format!(
+            "The signing config of {} uses a signing key of this repository, \
+             unbind it there first (\"signing_key_id\": null)",
+            bound_by.join(", ")
+        )
+    } else {
+        "Another repository's signing config uses a signing key of this repository, \
+         a signing administrator has to unbind it there first"
+            .to_string()
+    };
+    Err(AppError::Conflict(message))
 }
 
 /// The repository a delete job is still working on, or that a failed job
@@ -675,11 +719,78 @@ async fn delete_rows(
         }
     }
     check(lost)?;
-    match state.create_repository_service().delete(repo_id).await {
-        Ok(()) | Err(AppError::NotFound(_)) => {}
-        Err(e) => return Err(Stop::Failed(e)),
+    let late = crate::db::retry_on_deadlock("repository delete", || {
+        delete_repository_row(&state.db, job, &scope)
+    })
+    .await?;
+    if let Some((rows, bytes)) = late {
+        if rows > 0 {
+            add_counts(&state.db, job, rows, bytes, 0, 0).await?;
+        }
+        state
+            .create_repository_service()
+            .remove_from_search_index(repo_id);
     }
     Ok(())
+}
+
+/// Delete the repository row, after journaling every row that still names
+/// one of its objects (#6968 RD4).
+///
+/// The row is locked first. An upload that already inserted a row into the
+/// repository holds a key-share lock on it through the foreign key, so the
+/// lock waits for that upload to commit, and an upload that inserts later
+/// waits for this transaction and then fails its foreign key. Every row the
+/// repository has at this point is therefore journaled here, with the OCI
+/// keys, before the delete cascades it away. Without the lock, an upload
+/// that committed after the last batch (a replica with a stale repository
+/// cache keeps accepting uploads under the old key for up to a minute) was
+/// cascaded with no journal row, and its bytes leaked.
+///
+/// `None` when the repository row is already gone (a resumed job).
+async fn delete_repository_row(
+    db: &PgPool,
+    job: &ClaimedJob,
+    scope: &StorageLocation,
+) -> Result<Option<(i64, i64)>> {
+    let repo_id = job.row.repository_id;
+    let mut tx = db.begin().await.map_err(db_err)?;
+    let locked: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM repositories WHERE id = $1 FOR UPDATE")
+            .bind(repo_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    if locked.is_none() {
+        return Ok(None);
+    }
+    crate::services::storage_gc_service::record_oci_gc_candidates(
+        &mut *tx,
+        repo_id,
+        &job.row.location(),
+    )
+    .await?;
+    let (mut rows, mut bytes) = (0, 0);
+    for table in ["artifacts", "artifact_versions"] {
+        loop {
+            let (deleted, size) =
+                delete_batch_in(&mut tx, table, repo_id, &job.row.repository_key, scope).await?;
+            if table == "artifacts" {
+                rows += deleted;
+                bytes += size;
+            }
+            if deleted == 0 {
+                break;
+            }
+        }
+    }
+    sqlx::query("DELETE FROM repositories WHERE id = $1")
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(Some((rows, bytes)))
 }
 
 /// One batch: journal the keys of up to [`DELETE_BATCH`] rows of `table` and
@@ -697,6 +808,19 @@ async fn delete_batch(
     scope: &StorageLocation,
 ) -> Result<(i64, i64)> {
     let mut tx = db.begin().await.map_err(db_err)?;
+    let deleted = delete_batch_in(&mut tx, table, repo_id, repository_key, scope).await?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(deleted)
+}
+
+/// [`delete_batch`] in the caller's transaction.
+async fn delete_batch_in(
+    tx: &mut sqlx::PgConnection,
+    table: &'static str,
+    repo_id: Uuid,
+    repository_key: &str,
+    scope: &StorageLocation,
+) -> Result<(i64, i64)> {
     let ids: Option<Vec<Uuid>> = if table == "artifacts" {
         let ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM artifacts WHERE repository_id = $1 ORDER BY id LIMIT $2 FOR UPDATE",
@@ -707,7 +831,7 @@ async fn delete_batch(
         .await
         .map_err(db_err)?;
         crate::services::peer_instance_service::PeerInstanceService::queue_deletes_before_removal(
-            &mut tx,
+            &mut *tx,
             repo_id,
             repository_key,
             &ids,
@@ -742,7 +866,6 @@ async fn delete_batch(
         .fetch_one(&mut *tx)
         .await
         .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
     Ok((rows, bytes))
 }
 
@@ -891,6 +1014,15 @@ pub(crate) enum PurgeOutcome {
 ///
 /// A failed delete clears the lease so uploads are not held for its 15
 /// minutes, and leaves the row for the candidate sweep.
+///
+/// Every write to the slot after the transaction is guarded by the lease it
+/// stamped (#6968 RD1): a worker whose job claim lapsed while it stalled must
+/// not drop or clear the lease of the worker that resumed the job, or of a GC
+/// pass that took the slot over. The delete itself runs only within that
+/// lease ([`delete_within_lease`], RD3, RD5), so a worker that stalled past
+/// it leaves the key to the worker or the sweep that holds the slot now.
+///
+/// [`delete_within_lease`]: crate::services::storage_gc_service::delete_within_lease
 pub(crate) async fn purge_key_unless_referenced(
     db: &PgPool,
     storage: &dyn StorageBackend,
@@ -901,13 +1033,13 @@ pub(crate) async fn purge_key_unless_referenced(
     let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(location);
     let leased = async {
         let mut tx = db.begin().await.map_err(db_err)?;
-        let id: i64 = sqlx::query_scalar(
+        let (id, lease): (i64, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
             "INSERT INTO oci_gc_candidates \
                  (storage_key, storage_backend, storage_path, source_repository_id, leased_at) \
              VALUES ($1, $2, $3, $4, NOW()) \
              ON CONFLICT (storage_backend, storage_path, storage_key) \
                  DO UPDATE SET recorded_at = NOW() \
-             RETURNING id",
+             RETURNING id, leased_at",
         )
         .bind(key)
         .bind(&scope.backend)
@@ -929,17 +1061,18 @@ pub(crate) async fn purge_key_unless_referenced(
             .await
             .map_err(db_err)?;
         if referenced {
-            sqlx::query("UPDATE oci_gc_candidates SET leased_at = NULL WHERE id = $1")
+            sqlx::query(RELEASE_LEASE_SQL)
                 .bind(id)
+                .bind(lease)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
         }
         tx.commit().await.map_err(db_err)?;
-        Result::Ok((id, referenced))
+        Result::Ok((id, lease, referenced))
     }
     .await;
-    let (id, referenced) = match leased {
+    let (id, lease, referenced) = match leased {
         Ok(leased) => leased,
         Err(e) => {
             tracing::warn!(storage_key = %key, error = %e, "Could not lease an object for repository-delete purge; leaving it to storage GC");
@@ -949,20 +1082,63 @@ pub(crate) async fn purge_key_unless_referenced(
     if referenced {
         return PurgeOutcome::Kept;
     }
-    match storage.delete(key).await {
-        Ok(()) | Err(AppError::NotFound(_)) => {
-            let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE id = $1")
+    finish_purge(db, storage, key, id, lease).await
+}
+
+/// Clear a purge's lease on its slot, only if it is still the purge's own.
+const RELEASE_LEASE_SQL: &str =
+    "UPDATE oci_gc_candidates SET leased_at = NULL WHERE id = $1 AND leased_at = $2";
+
+/// The delete half of [`purge_key_unless_referenced`], after its lease and
+/// reference check committed: delete the object within the lease `lease`
+/// stamped on slot `id`, then drop the slot, or release the lease on failure.
+/// Every step is guarded by that lease (#6968 RD1, RD3).
+pub(crate) async fn finish_purge(
+    db: &PgPool,
+    storage: &dyn StorageBackend,
+    key: &str,
+    id: i64,
+    lease: Option<chrono::DateTime<chrono::Utc>>,
+) -> PurgeOutcome {
+    use crate::services::storage_gc_service::{
+        candidate_lease_time_left, delete_within_lease, LeasedDelete,
+    };
+    let time_left = match candidate_lease_time_left(db, id, lease).await {
+        Ok(left) => left,
+        Err(e) => {
+            tracing::warn!(storage_key = %key, error = %e, "Could not read the repository-delete purge's lease; leaving the object to storage GC");
+            return PurgeOutcome::Failed;
+        }
+    };
+    let release = || async {
+        let _ = sqlx::query(RELEASE_LEASE_SQL)
+            .bind(id)
+            .bind(lease)
+            .execute(db)
+            .await;
+    };
+    match delete_within_lease(storage, key, time_left).await {
+        LeasedDelete::Deleted => {
+            let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE id = $1 AND leased_at = $2")
                 .bind(id)
+                .bind(lease)
                 .execute(db)
                 .await;
             PurgeOutcome::Deleted
         }
-        Err(e) => {
+        LeasedDelete::LeaseLost => {
+            tracing::warn!(storage_key = %key, "Repository-delete purge lost its lease before the delete; leaving the object to whoever holds the slot");
+            release().await;
+            PurgeOutcome::Failed
+        }
+        LeasedDelete::Failed(e) => {
             tracing::warn!(storage_key = %key, error = %e, "Failed to purge artifact object for repository delete");
-            let _ = sqlx::query("UPDATE oci_gc_candidates SET leased_at = NULL WHERE id = $1")
-                .bind(id)
-                .execute(db)
-                .await;
+            release().await;
+            PurgeOutcome::Failed
+        }
+        // The request may still land: the lease stays until it lapses.
+        LeasedDelete::TimedOut(e) => {
+            tracing::warn!(storage_key = %key, error = %e, "Repository-delete purge abandoned a slow delete");
             PurgeOutcome::Failed
         }
     }
@@ -1197,7 +1373,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let done = run_to_completion(&fx.state, job.id).await;
         let mut counts = Vec::new();
         for peer_id in &peers {
@@ -1256,7 +1432,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, created) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, created) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         assert!(created);
         // Another replica claimed it, reached `delete_rows`, and died.
         sqlx::query(
@@ -1299,10 +1475,10 @@ mod tests {
         };
         let service = fx.state.create_repository_service();
         let repo = service.get_by_id(fx.repo_id).await.unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let renamed = service.get_by_id(fx.repo_id).await.unwrap();
         assert_eq!(renamed.key, deleting_key(job.id));
-        let (again, created) = enqueue(&fx.pool, &renamed, fx.user_id).await.unwrap();
+        let (again, created) = enqueue(&fx.pool, &renamed, fx.user_id, true).await.unwrap();
         assert!(!created);
         assert_eq!(again.id, job.id);
         let (listed, _) = service
@@ -1344,6 +1520,119 @@ mod tests {
         )
     }
 
+    /// #7522: a repository whose signing key another repository's signing
+    /// config uses is refused with 409, untouched (not renamed, no job, its
+    /// artifacts kept). A signing administrator is told which repository, a
+    /// caller who is not one is not. Once that config unbinds the key, the
+    /// delete goes through.
+    #[tokio::test]
+    async fn a_repository_whose_key_another_config_binds_is_refused_7522() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        seed(&fx, 2, 0).await;
+        let (other, other_key, other_dir) = tdh::create_repo(&fx.pool, "local", "generic").await;
+        let signing = crate::services::signing_service::SigningService::new(
+            fx.pool.clone(),
+            &fx.state.config.jwt_secret,
+        );
+        let key = signing
+            .create_key(crate::services::signing_service::CreateKeyRequest {
+                repository_id: Some(fx.repo_id),
+                name: format!("rd-7522-{}", Uuid::new_v4()),
+                key_type: "rsa".to_string(),
+                algorithm: "rsa2048".to_string(),
+                uid_name: None,
+                uid_email: None,
+                created_by: None,
+            })
+            .await
+            .expect("create signing key")
+            .id;
+        signing
+            .update_signing_config(other, Some(key), true, false, false)
+            .await
+            .expect("bind the key in the other repository");
+
+        let (status, refused) = delete_key(&fx, &fx.repo_key).await;
+        let repo = fx
+            .state
+            .create_repository_service()
+            .get_by_id(fx.repo_id)
+            .await
+            .unwrap();
+        let jobs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM repository_delete_jobs WHERE repository_id = $1",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        let artifacts: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                .bind(fx.repo_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        // A repository-restricted admin token is not a signing administrator.
+        let mut scoped = admin(&fx);
+        scoped.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![fx.repo_id]);
+        let unnamed_app = tdh::router_with_auth(super::super::router(), fx.state.clone(), scoped);
+        let (unnamed_status, unnamed_body) = tdh::send(
+            unnamed_app,
+            axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!("/{}", fx.repo_key))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let unnamed = String::from_utf8_lossy(&unnamed_body).into_owned();
+
+        signing
+            .update_signing_config(other, None, true, false, false)
+            .await
+            .expect("unbind");
+        let (accepted_status, accepted) = delete_key(&fx, &fx.repo_key).await;
+        let finished = match accepted["id"].as_str().and_then(|id| id.parse().ok()) {
+            Some(job_id) => Some(run_to_completion(&fx.state, job_id).await),
+            None => None,
+        };
+
+        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
+            .bind(other)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(other)
+            .execute(&fx.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&other_dir);
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert!(
+            refused.to_string().contains(&other_key),
+            "a signing administrator is told which repository: {refused}"
+        );
+        assert_eq!(repo.key, fx.repo_key, "the repository is not renamed");
+        assert_eq!(jobs, 0, "no job is recorded");
+        assert_eq!(artifacts, 2, "no artifact is deleted");
+        assert_eq!(unnamed_status, StatusCode::CONFLICT, "{unnamed}");
+        assert!(
+            !unnamed.contains(&other_key),
+            "a caller who is not a signing administrator is not told: {unnamed}"
+        );
+        assert_eq!(accepted_status, StatusCode::ACCEPTED, "{accepted}");
+        let finished = finished.expect("a job");
+        assert_eq!(finished.status, "completed", "{finished:?}");
+    }
+
     /// #4311: a repeated `DELETE` of the key the repository had answers with
     /// the job in flight instead of 404; after a failed job it starts a new
     /// one that keeps the original key (whose proxy-cache subtree it purges
@@ -1362,7 +1651,7 @@ mod tests {
             .await
             .unwrap();
         // Recorded but not started, as if its worker had not run yet.
-        let (first, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (first, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
 
         let (status, again) = delete_key(&fx, &fx.repo_key).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{again}");
@@ -1392,6 +1681,113 @@ mod tests {
             .execute(&fx.pool)
             .await;
         fx.teardown().await;
+    }
+
+    /// #6968 RD1, RD3: after its lease and reference check, a purge deletes
+    /// only while that lease is still its own and fresh. A worker whose job
+    /// claim lapsed while it stalled finds the slot re-leased by the worker
+    /// that resumed the job (or by GC), or its own lease lapsed: it deletes
+    /// nothing and leaves the newer lease alone. Its unguarded delete and
+    /// slot drop let an upload commit a row for bytes about to be removed.
+    ///
+    /// FAILS WITHOUT THE FIX: the stale purges delete the object and drop
+    /// the newer lease.
+    #[tokio::test]
+    async fn a_purge_deletes_only_within_its_own_lease_6968() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (state, mem) = tdh::build_state_with_cloud(pool.clone(), "s3");
+        let location = StorageLocation {
+            backend: "s3".to_string(),
+            path: String::new(),
+        };
+        let storage = state.storage_for_repo(&location).unwrap();
+        let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(&location);
+        type Lease = Option<chrono::DateTime<chrono::Utc>>;
+        let mut slots: Vec<(String, i64, Lease)> = Vec::new();
+        for _ in 0..3 {
+            let key = format!("rd1/{}", Uuid::new_v4().simple());
+            storage
+                .put(&key, bytes::Bytes::from_static(b"x"))
+                .await
+                .unwrap();
+            let (id, lease): (i64, Lease) = sqlx::query_as(
+                "INSERT INTO oci_gc_candidates (storage_key, storage_backend, storage_path) \
+                 VALUES ($1, $2, $3) RETURNING id, leased_at",
+            )
+            .bind(&key)
+            .bind(&scope.backend)
+            .bind(&scope.path)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(lease.is_some(), "the slot is leased");
+            slots.push((key, id, lease));
+        }
+        // 0: the resumed worker re-leased the slot (the trigger moves the
+        // lease with `recorded_at`).
+        let newer: Lease = sqlx::query_scalar(
+            "UPDATE oci_gc_candidates SET recorded_at = NOW() + INTERVAL '1 second' \
+             WHERE id = $1 RETURNING leased_at",
+        )
+        .bind(slots[0].1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // 1: this worker stalled past its own 15-minute lease.
+        slots[1].2 = sqlx::query_scalar(
+            "UPDATE oci_gc_candidates SET leased_at = leased_at - INTERVAL '16 minutes' \
+             WHERE id = $1 RETURNING leased_at",
+        )
+        .bind(slots[1].1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // 2: a fresh lease of its own.
+
+        let mut outcomes = Vec::new();
+        for (key, id, lease) in &slots {
+            outcomes.push(finish_purge(&pool, storage.as_ref(), key, *id, *lease).await);
+        }
+        let held: Vec<bool> = {
+            let objects = mem.objects.lock().unwrap();
+            slots
+                .iter()
+                .map(|(k, _, _)| objects.contains_key(k))
+                .collect()
+        };
+        let mut leases_after = Vec::new();
+        for (_, id, _) in &slots {
+            let lease: Option<Lease> =
+                sqlx::query_scalar("SELECT leased_at FROM oci_gc_candidates WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap();
+            leases_after.push(lease);
+        }
+        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE id = ANY($1)")
+            .bind(slots.iter().map(|s| s.1).collect::<Vec<_>>())
+            .execute(&pool)
+            .await;
+
+        assert_eq!(
+            outcomes,
+            vec![
+                PurgeOutcome::Failed,
+                PurgeOutcome::Failed,
+                PurgeOutcome::Deleted
+            ]
+        );
+        assert_eq!(held, vec![true, true, false]);
+        assert_eq!(
+            leases_after[0],
+            Some(newer),
+            "the resumed worker's lease must survive"
+        );
+        assert_eq!(leases_after[1], Some(None), "a lapsed lease is released");
+        assert_eq!(leases_after[2], None, "a finished purge drops its slot");
     }
 
     /// #4311: the job's own purge (not only the per-key helper) keeps an
@@ -1454,7 +1850,7 @@ mod tests {
             .get_by_id(repo_a)
             .await
             .unwrap();
-        let (job, _) = enqueue(&pool, &repo, user_id).await.unwrap();
+        let (job, _) = enqueue(&pool, &repo, user_id, true).await.unwrap();
         let claimed = claim(&pool, Some(job.id)).await.unwrap().expect("claimed");
         let lost = CancellationToken::new();
         assert!(collect(&state, &claimed).await.is_ok());
@@ -1506,6 +1902,276 @@ mod tests {
         assert!(!own_left, "an object only A held is purged");
     }
 
+    /// The cloud double, which holds a streamed write of the armed key once the
+    /// object is stored: `copied` is signalled, and the write returns after
+    /// `resume`.
+    #[derive(Default)]
+    struct PausingStorage {
+        inner: std::sync::Arc<tdh::MemStorage>,
+        armed: std::sync::Mutex<Option<String>>,
+        copied: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::StorageBackend for PausingStorage {
+        async fn put(&self, key: &str, content: bytes::Bytes) -> crate::error::Result<()> {
+            self.inner.put(key, content).await
+        }
+
+        async fn get(&self, key: &str) -> crate::error::Result<bytes::Bytes> {
+            self.inner.get(key).await
+        }
+
+        async fn exists(&self, key: &str) -> crate::error::Result<bool> {
+            self.inner.exists(key).await
+        }
+
+        async fn delete(&self, key: &str) -> crate::error::Result<()> {
+            self.inner.delete(key).await
+        }
+
+        async fn put_stream(
+            &self,
+            key: &str,
+            stream: futures::stream::BoxStream<'static, crate::error::Result<bytes::Bytes>>,
+        ) -> crate::error::Result<crate::storage::PutStreamResult> {
+            let stored = self.inner.put_stream(key, stream).await?;
+            let armed = self.armed.lock().unwrap().as_deref() == Some(key);
+            if armed {
+                self.copied.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(stored)
+        }
+
+        fn supports_streamed_assembly(&self) -> bool {
+            true
+        }
+    }
+
+    /// A promotion out of a repository whose delete finishes between the copy
+    /// and the insert is refused and records nothing: the copy keeps the
+    /// source's storage key, so on shared storage its object went with the
+    /// repository. The target storage holds the promotion right after its copy.
+    /// Control: a promotion before the delete is served afterwards.
+    #[tokio::test]
+    async fn a_promotion_does_not_record_an_object_the_source_delete_purged() {
+        use crate::api::handlers::promotion::{promote_artifact, PromoteArtifactRequest};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (state, mem) = tdh::build_state_with_cloud(pool.clone(), "s3");
+        let gate = std::sync::Arc::new(PausingStorage {
+            inner: mem.clone(),
+            ..Default::default()
+        });
+        let mut state =
+            std::sync::Arc::try_unwrap(state).unwrap_or_else(|_| unreachable!("fresh state"));
+        let backend: std::sync::Arc<dyn crate::storage::StorageBackend> = gate.clone();
+        state.storage_registry = std::sync::Arc::new(crate::storage::StorageRegistry::new(
+            std::collections::HashMap::from([("s3".to_string(), backend)]),
+            "s3".to_string(),
+        ));
+        let state = std::sync::Arc::new(state);
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_a, key_a, dir_a) = tdh::create_repo(&pool, "local", "generic").await;
+        let (repo_b, key_b, dir_b) = tdh::create_repo(&pool, "local", "generic").await;
+        for repo in [repo_a, repo_b] {
+            tdh::grant_repo_access(&pool, repo, user_id).await;
+        }
+        sqlx::query(
+            "UPDATE repositories SET storage_backend = 's3', storage_path = '' WHERE id = ANY($1)",
+        )
+        .bind(vec![repo_a, repo_b])
+        .execute(&pool)
+        .await
+        .unwrap();
+        let location = StorageLocation {
+            backend: "s3".to_string(),
+            path: String::new(),
+        };
+        let service = state.create_artifact_service(state.storage_for_repo(&location).unwrap());
+        let mut uploaded = Vec::new();
+        for path in ["early.bin", "late.bin"] {
+            uploaded.push(
+                service
+                    .upload(
+                        repo_a,
+                        path,
+                        path,
+                        None,
+                        "application/octet-stream",
+                        bytes::Bytes::from(format!("{path} {}", Uuid::new_v4())),
+                        Some(user_id),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        let (early, late) = (&uploaded[0], &uploaded[1]);
+        let mut auth = tdh::make_auth(user_id, &username);
+        auth.is_admin = true;
+        let promote = |artifact_id: Uuid| {
+            promote_artifact(
+                State(state.clone()),
+                Extension(auth.clone()),
+                Path((key_a.clone(), artifact_id)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(key_b.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+        };
+        let before = promote(early.id).await;
+        *gate.armed.lock().unwrap() = Some(late.storage_key.clone());
+        let promotion = tokio::spawn(promote(late.id));
+        let paused =
+            tokio::time::timeout(std::time::Duration::from_secs(30), gate.copied.notified())
+                .await
+                .is_ok();
+
+        let repo = state
+            .create_repository_service()
+            .get_by_id(repo_a)
+            .await
+            .unwrap();
+        let (job, _) = enqueue(&pool, &repo, user_id, true).await.unwrap();
+        let done = run_to_completion(&state, job.id).await;
+        let purged = !mem.objects.lock().unwrap().contains_key(&late.storage_key);
+        gate.resume.notify_one();
+        let after = tokio::time::timeout(std::time::Duration::from_secs(60), promotion)
+            .await
+            .expect("the promotion ends")
+            .expect("join");
+
+        let live: Vec<String> = sqlx::query_scalar(
+            "SELECT path FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+        )
+        .bind(repo_b)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let early_served = service
+            .download(repo_b, "early.bin", None, None, None)
+            .await
+            .is_ok();
+        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = ANY($1)")
+            .bind(vec![early.storage_key.clone(), late.storage_key.clone()])
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+            .bind(job.id)
+            .execute(&pool)
+            .await;
+        tdh::cleanup(&pool, repo_b, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        assert!(before.is_ok(), "control: {:?}", before.err());
+        assert!(paused, "precondition: the promotion waited after its copy");
+        assert_eq!(done.status, "completed");
+        assert!(purged, "precondition: the source delete removed the object");
+        assert_eq!(live, ["early.bin"], "no copy without an object is recorded");
+        assert!(early_served, "control: the earlier copy keeps its object");
+        assert!(
+            matches!(after, Err(AppError::Conflict(_))),
+            "{:?}",
+            after.err()
+        );
+    }
+
+    /// #6968 RD4: a row an upload commits after the job's last delete batch
+    /// is journaled before the repository row goes, so its object is purged
+    /// instead of leaking. The upload holds its uncommitted row (and with it
+    /// a key-share lock on the repository row) until the job waits on the
+    /// repository row, then commits.
+    ///
+    /// FAILS WITHOUT THE FIX: the repository delete cascaded the late row
+    /// with no journal row, and its object stayed forever.
+    #[tokio::test]
+    async fn a_row_committed_after_the_last_batch_is_journaled_6968() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let repo = fx
+            .state
+            .create_repository_service()
+            .get_by_id(fx.repo_id)
+            .await
+            .unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
+        let claimed = claim(&fx.pool, Some(job.id))
+            .await
+            .unwrap()
+            .expect("claimed");
+        let lost = CancellationToken::new();
+        assert!(collect(&fx.state, &claimed).await.is_ok());
+
+        let late_key = format!("bulk/late-{}", Uuid::new_v4().simple());
+        let mut upload = fx.pool.begin().await.expect("begin upload");
+        sqlx::query(
+            "INSERT INTO artifacts \
+                 (repository_id, path, name, size_bytes, checksum_sha256, content_type, storage_key) \
+             VALUES ($1, 'late.bin', 'late.bin', 3, md5($2), 'application/octet-stream', $2)",
+        )
+        .bind(fx.repo_id)
+        .bind(&late_key)
+        .execute(&mut *upload)
+        .await
+        .expect("late upload row");
+        let pool = fx.pool.clone();
+        let (deleted, waited) = tokio::join!(delete_rows(&fx.state, &claimed, &lost), async {
+            let mut waited = false;
+            for _ in 0..500 {
+                waited = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                     WHERE wait_event_type = 'Lock' \
+                       AND query LIKE '%FROM repositories WHERE id = $1%')",
+                )
+                .fetch_one(&pool)
+                .await
+                .expect("poll job");
+                if waited {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            upload.commit().await.expect("commit late upload");
+            waited
+        });
+        let journaled: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM oci_gc_candidates \
+             WHERE storage_key = $1 AND source_repository_id = $2)",
+        )
+        .bind(&late_key)
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        let repo_left: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM repositories WHERE id = $1)")
+                .bind(fx.repo_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+            .bind(&late_key)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+            .bind(job.id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert!(deleted.is_ok());
+        assert!(waited, "the job waited for the upload's row");
+        assert!(!repo_left, "the repository row is gone");
+        assert!(journaled, "the late row's key is journaled for the purge");
+    }
+
     /// #4311: a job one replica holds the claim on is not claimed by another
     /// until that claim lapses.
     #[tokio::test]
@@ -1519,7 +2185,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let held = claim(&fx.pool, Some(job.id)).await.unwrap();
         assert!(held.is_some(), "the first claim takes the job");
         assert!(
@@ -1571,7 +2237,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let members: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM virtual_repo_members WHERE member_repo_id = $1",
         )
@@ -1623,7 +2289,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let done = run_to_completion(&fx.state, job.id).await;
         assert_eq!(done.status, "completed", "{done:?}");
         let key = format!(
@@ -1725,7 +2391,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let done = run_to_completion(&state, job.id).await;
         let status_app = tdh::router_with_auth(super::router(), state.clone(), admin(&fx));
         let (status, body) = tdh::send(status_app, tdh::get(format!("/{}", job.id))).await;
@@ -1799,7 +2465,7 @@ mod tests {
             .get_by_id(fx.repo_id)
             .await
             .unwrap();
-        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id).await.unwrap();
+        let (job, _) = enqueue(&fx.pool, &repo, fx.user_id, true).await.unwrap();
         let (other_id, other_name) = tdh::create_user(&fx.pool).await;
         let get = |auth: AuthExtension| {
             let app = tdh::router_with_auth(super::router(), fx.state.clone(), auth);
@@ -1824,5 +2490,187 @@ mod tests {
             .await;
         tdh::cleanup_user(&fx.pool, other_id).await;
         fx.teardown().await;
+    }
+
+    /// #7217: the repository delete removes the permission rules that target
+    /// the repository, through the issue's path: a group rule created with
+    /// `POST /api/v1/permissions`, `DELETE /api/v1/repositories/{key}`, the
+    /// job run to `done`, then `GET /api/v1/permissions`. Rules on another
+    /// repository, on a project, and a project rule that happens to carry the
+    /// deleted repository's id stay, and so does the group. A repository
+    /// created under the freed key starts without the old rules.
+    #[tokio::test]
+    async fn deleting_a_repository_removes_its_permission_rules_7217() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let (other_repo, _, _) = tdh::create_repo(&fx.pool, "local", "docker").await;
+        let (group_id, _) = tdh::create_group(&fx.pool).await;
+        let project_id: Uuid =
+            sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id")
+                .bind(format!("p7217-{}", Uuid::new_v4()))
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        let permissions = || {
+            tdh::router_with_auth(
+                crate::api::handlers::permissions::router(),
+                fx.state.clone(),
+                admin(&fx),
+            )
+        };
+        let create = |target_type: &'static str, target_id: Uuid| {
+            let body = serde_json::json!({
+                "principal_type": "group",
+                "principal_id": group_id,
+                "target_type": target_type,
+                "target_id": target_id,
+                "actions": ["read"],
+            });
+            let req = tdh::post(
+                "/".to_string(),
+                "application/json",
+                bytes::Bytes::from(body.to_string()),
+            );
+            async move {
+                let (status, body) = tdh::send(permissions(), req).await;
+                assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+                let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                created["id"].as_str().unwrap().to_string()
+            }
+        };
+        let doomed = create("repository", fx.repo_id).await;
+        let other = create("repository", other_repo).await;
+        let on_project = create("project", project_id).await;
+        // No project has the repository's id, so the API refuses this rule
+        // (#7228). Seeded, it stands for one restored from an older backup.
+        let same_id_project = tdh::grant_permission(
+            &fx.pool,
+            "group",
+            group_id,
+            "project",
+            fx.repo_id,
+            &["read"],
+        )
+        .await
+        .to_string();
+        let listed = || async {
+            let (status, body) = tdh::send(
+                permissions(),
+                tdh::get(format!("/?principal_id={group_id}&per_page=100")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed().await.len(), 4);
+
+        let (status, body) = delete_key(&fx, &fx.repo_key).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job_id: Uuid = body["id"].as_str().unwrap().parse().unwrap();
+        let job = run_to_completion(&fx.state, job_id).await;
+        assert_eq!(
+            (job.status.as_str(), job.phase.as_str()),
+            ("completed", "done")
+        );
+
+        let after = listed().await;
+        assert!(
+            !after.contains(&doomed),
+            "the deleted repository's rule is still listed: {after:?}"
+        );
+        for kept in [&other, &on_project, &same_id_project] {
+            assert!(after.contains(kept), "rule {kept} must stay: {after:?}");
+        }
+        let (status, _) = tdh::send(permissions(), tdh::get(format!("/{doomed}"))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let group_kept: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM groups WHERE id = $1)")
+                .bind(group_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        assert!(group_kept, "the group itself is not deleted");
+
+        // Rules name the repository id, not its key.
+        let (reused, _, _) = tdh::create_repo(&fx.pool, "local", "docker").await;
+        sqlx::query("UPDATE repositories SET key = $2 WHERE id = $1")
+            .bind(reused)
+            .bind(&fx.repo_key)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let (status, body) =
+            tdh::send(permissions(), tdh::get(format!("/?target_id={reused}"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 0, "{page}");
+
+        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            .bind(group_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repository_delete_jobs WHERE id = $1")
+            .bind(job_id)
+            .execute(&fx.pool)
+            .await;
+        for sql in [
+            "DELETE FROM repositories WHERE id = ANY($1)",
+            "DELETE FROM projects WHERE id = ANY($1)",
+            "DELETE FROM groups WHERE id = ANY($1)",
+        ] {
+            let _ = sqlx::query(sql)
+                .bind(vec![other_repo, reused, project_id, group_id])
+                .execute(&fx.pool)
+                .await;
+        }
+        fx.teardown().await;
+    }
+
+    /// #7217: the rules go with the repository row on any delete path, a
+    /// multi-row delete included, not only through the delete job.
+    #[tokio::test]
+    async fn any_repository_row_delete_removes_its_permission_rules_7217() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (a, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (b, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (kept, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (group_id, _) = tdh::create_group(&pool).await;
+        for repo in [a, b, kept] {
+            tdh::grant_permission(&pool, "group", group_id, "repository", repo, &["read"]).await;
+        }
+        sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+            .bind(vec![a, b])
+            .execute(&pool)
+            .await
+            .unwrap();
+        let left: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT target_id FROM permissions WHERE principal_id = $1 ORDER BY target_id",
+        )
+        .bind(group_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            .bind(group_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(kept)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM groups WHERE id = $1")
+            .bind(group_id)
+            .execute(&pool)
+            .await;
+        assert_eq!(left, vec![kept]);
     }
 }

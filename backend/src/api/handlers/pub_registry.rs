@@ -610,8 +610,10 @@ async fn download_archive(
         &proxy_helpers::StoredRow {
             repo: &repo,
             filename: &filename,
+            artifact_id: artifact.id,
             storage_key: &artifact.storage_key,
             size_bytes: artifact.size_bytes,
+            is_head: ctx.is_head,
         },
         PubArchive {
             name: pkg_name,
@@ -752,6 +754,10 @@ async fn upload_package(
 
     let filename = format!("{}-{}.tar.gz", pkg_name, pkg_version);
     let artifact_path = format!("{}/{}/{}", pkg_name, pkg_version, filename);
+    // The name comes from the uploaded pubspec: `/foo` or `./foo` would be a
+    // new package that overwrites the archive of `foo`.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| pub_error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &e.to_string()))?;
 
     // Check for duplicate
     let existing = sqlx::query_scalar!(
@@ -770,8 +776,40 @@ async fn upload_package(
             "Package version already exists",
         ));
     }
+    // GHSA-2f3m-rx6c-qp6f: the path keeps the name's case while downloads
+    // match it case-insensitively, so a case variant of a live or trashed
+    // version is the same release at another path.
+    let taken = super::version_taken_at_other_path(
+        &state.db,
+        repo.id,
+        (pkg_name, pkg_version, &artifact_path),
+        super::VersionIdentity::Exact,
+    )
+    .await
+    .map_err(crate::api::handlers::db_err)?;
+    if let Some(taken) = taken {
+        return Err(pub_error_response(
+            StatusCode::CONFLICT,
+            "CONFLICT",
+            &match taken {
+                super::VersionTaken::Live => "Package version already exists".to_string(),
+                super::VersionTaken::Trashed => super::TRASHED_VERSION_MESSAGE.to_string(),
+                super::VersionTaken::Reserved(path) => {
+                    crate::services::release_ledger::reserved_release_message(&path)
+                }
+            },
+        ));
+    }
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
+    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
+    super::purge_tombstone_for_republish(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Pub,
+        repo.id,
+        &artifact_path,
+        &digests.sha256,
+    )
+    .await?;
 
     // Stream the staged archive into the repo's StorageBackend, from local
     // scratch or by copying the object the backend already staged (#4990).
@@ -833,10 +871,11 @@ async fn upload_package(
     .fetch_one(&mut *tx)
     .await
     .map_err(crate::api::handlers::db_err)?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(axum::response::IntoResponse::into_response)?;
     tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -2786,6 +2825,8 @@ mod scan_on_proxy_4107 {
             for uri in [
                 format!("/{key}/packages/{NAME}/versions/1.0.0%3Fx.tar.gz"),
                 format!("/{key}/packages/{NAME}%3B/versions/1.0.0.tar.gz"),
+                // Encoded twice: the upstream would decode what is left.
+                format!("/{key}/packages/{NAME}/versions/1%252e0.0.tar.gz"),
             ] {
                 let (status, _, _) = crate::api::handlers::test_db_helpers::send_with_headers(
                     crate::api::handlers::test_db_helpers::router_anon(
@@ -2903,5 +2944,39 @@ mod duplicate_entry_tests {
         assert!(unestablished(&gate));
         let single = tar_gz_with(&[("pubspec.yaml", good), ("lib/demo.dart", b"")]);
         assert!(matches!(check(&single).1, ProxyScanIdentity::NotApplicable));
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates `api/packages/<name>` at the last release, so on
+    /// main one young version held it. The young archive stays held
+    #[tokio::test]
+    async fn age_policy_serves_the_pub_listing_and_holds_the_young_archive_7237() {
+        tdh::assert_age_policy_statuses(
+            "pub",
+            super::router,
+            vec![
+                file("api/packages/http", br#"{"name":"http","latest":{"version":"1.2.0","archive_url":"https://pub.dev/packages/http/versions/1.2.0.tar.gz","pubspec":{"name":"http","version":"1.2.0"}},"versions":[{"version":"1.2.0","archive_url":"https://pub.dev/packages/http/versions/1.2.0.tar.gz","pubspec":{"name":"http","version":"1.2.0"}}]}"#, true),
+                file("packages/http/versions/1.2.0.tar.gz", b"young archive", true),
+            ],
+            &[
+                ("api/packages/http", StatusCode::OK),
+                ("packages/http/versions/1.2.0.tar.gz", StatusCode::CONFLICT),
+            ],
+        )
+        .await;
     }
 }

@@ -31,6 +31,7 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::curation_service::version_compare;
+use crate::services::quarantine_service::HeldRows;
 use crate::storage::StorageLocation;
 
 // ---------------------------------------------------------------------------
@@ -128,6 +129,11 @@ async fn effective_local_repo_ids(
         .map(|m| m.id)
         .collect();
     Ok((local_ids, members))
+}
+
+/// What the indexes of `repo` do with the rows on hold.
+fn held_rows(repo: &RepoInfo) -> HeldRows {
+    HeldRows::in_index_of(repo.repo_type == RepositoryType::Virtual)
 }
 
 /// Caller-authorized form of [`effective_local_repo_ids`] for BYTE-serving
@@ -531,14 +537,31 @@ fn rewrite_v3_registration(
     repo_key: &str,
 ) -> String {
     let (ak_reg, ak_flat) = ak_v3_bases(ak_base, repo_key);
-    let mut out = body.to_string();
-    if let Some(pkg) = &resources.package_base {
-        out = out.replace(pkg, &ak_flat);
+    match (
+        resources.registration_base.as_deref(),
+        resources.package_base.as_deref(),
+    ) {
+        (Some(reg), Some(pkg)) => {
+            // Some feeds nest one base under the other. Split on the more
+            // specific base first so a package-base match cannot consume the
+            // prefix of a registration link. Only rewrite the original text.
+            let (specific, specific_proxy, other, other_proxy) = if reg.len() > pkg.len() {
+                (reg, &ak_reg, pkg, &ak_flat)
+            } else {
+                (pkg, &ak_flat, reg, &ak_reg)
+            };
+            let mut parts = body.split(specific);
+            let mut out = parts.next().unwrap_or_default().replace(other, other_proxy);
+            for part in parts {
+                out.push_str(specific_proxy);
+                out.push_str(&part.replace(other, other_proxy));
+            }
+            out
+        }
+        (Some(reg), None) => body.replace(reg, &ak_reg),
+        (None, Some(pkg)) => body.replace(pkg, &ak_flat),
+        (None, None) => body.to_string(),
     }
-    if let Some(reg) = &resources.registration_base {
-        out = out.replace(reg, &ak_reg);
-    }
-    out
 }
 
 /// True when `resource_url`'s origin (host + effective port) matches the
@@ -1272,7 +1295,12 @@ async fn local_autocomplete_data(
     db: &PgPool,
     repo_ids: &[uuid::Uuid],
     params: &AutocompleteQuery,
+    held: HeldRows,
 ) -> Result<(Vec<String>, i64), Response> {
+    let refused = held
+        .left_out(db, repo_ids, params.id.as_deref())
+        .await
+        .map_err(IntoResponse::into_response)?;
     if let Some(package_id) = params.id.as_deref() {
         let mut versions: Vec<String> = sqlx::query_scalar(
             r#"
@@ -1280,12 +1308,14 @@ async fn local_autocomplete_data(
             FROM artifacts
             WHERE repository_id = ANY($1::uuid[])
               AND is_deleted = false
+              AND id <> ALL($3)
               AND LOWER(name) = LOWER($2)
               AND version IS NOT NULL
             "#,
         )
         .bind(repo_ids)
         .bind(package_id)
+        .bind(&refused)
         .fetch_all(db)
         .await
         .map_err(crate::api::handlers::db_err)?;
@@ -1305,6 +1335,7 @@ async fn local_autocomplete_data(
         FROM artifacts
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
+          AND id <> ALL($5)
           AND LOWER(name) LIKE $2 ESCAPE '\'
         GROUP BY LOWER(name)
         ORDER BY LOWER(name)
@@ -1315,6 +1346,7 @@ async fn local_autocomplete_data(
     .bind(&pattern)
     .bind(take)
     .bind(skip)
+    .bind(&refused)
     .fetch_all(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -1324,11 +1356,13 @@ async fn local_autocomplete_data(
         FROM artifacts
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
+          AND id <> ALL($3)
           AND LOWER(name) LIKE $2 ESCAPE '\'
         "#,
     )
     .bind(repo_ids)
     .bind(&pattern)
+    .bind(&refused)
     .fetch_one(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -2571,7 +2605,8 @@ impl crate::api::handlers::proxy_scan_archive::ArchiveKind for StoredNupkg<'_> {
         match nupkg_identity(filename, self.id_lower, self.version, bytes) {
             proxy_helpers::ProxyScanIdentity::Established(pin) => ArchiveIdentity::Pinned(pin),
             proxy_helpers::ProxyScanIdentity::NotApplicable => ArchiveIdentity::ContentGraded,
-            proxy_helpers::ProxyScanIdentity::Unestablished => ArchiveIdentity::Disagrees(
+            proxy_helpers::ProxyScanIdentity::Unestablished
+            | proxy_helpers::ProxyScanIdentity::Misnamed => ArchiveIdentity::Disagrees(
                 "the package's .nuspec does not declare the requested id and version".to_string(),
             ),
         }
@@ -3136,6 +3171,11 @@ async fn search_packages(
     // otherwise query the repo itself.
     let (repo_ids, members) = effective_local_repo_ids(&state.db, auth.as_ref(), &repo).await?;
 
+    let refused = held_rows(&repo)
+        .left_out(&state.db, &repo_ids, None)
+        .await
+        .map_err(IntoResponse::into_response)?;
+
     // Pull the latest-by-created_at description per package via a LATERAL
     // join so the search payload carries the package summary instead of a
     // hardcoded empty string.
@@ -3149,6 +3189,7 @@ async fn search_packages(
                    LEFT JOIN artifact_metadata am ON am.artifact_id = a2.id
                    WHERE a2.repository_id = ANY($1::uuid[])
                      AND a2.is_deleted = false
+                     AND a2.id <> ALL($5)
                      AND LOWER(a2.name) = LOWER(a.name)
                    ORDER BY a2.created_at DESC
                    LIMIT 1
@@ -3157,6 +3198,7 @@ async fn search_packages(
         WHERE a.repository_id = ANY($1::uuid[])
           AND a.is_deleted = false
           AND a.version IS NOT NULL
+          AND a.id <> ALL($5)
           AND LOWER(a.name) LIKE $2 ESCAPE '\'
         GROUP BY LOWER(a.name), a.name
         ORDER BY LOWER(a.name)
@@ -3167,6 +3209,7 @@ async fn search_packages(
     .bind(&search_pattern)
     .bind(take)
     .bind(skip)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -3179,11 +3222,13 @@ async fn search_packages(
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
           AND version IS NOT NULL
+          AND id <> ALL($3)
           AND LOWER(name) LIKE $2 ESCAPE '\'
         "#,
     )
     .bind(&repo_ids)
     .bind(&search_pattern)
+    .bind(&refused)
     .fetch_one(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -3380,7 +3425,7 @@ async fn autocomplete_packages(
     }
 
     let (mut data, mut total_hits) =
-        local_autocomplete_data(&state.db, &local_repo_ids, &params).await?;
+        local_autocomplete_data(&state.db, &local_repo_ids, &params, held_rows(&repo)).await?;
 
     // A virtual repository merges each remote member's answer into the local
     // one, deduped case-insensitively with local entries winning. As in
@@ -3654,6 +3699,15 @@ async fn registration_index(
         }
     }
 
+    let refused = held_rows(&repo)
+        .left_out(&state.db, &repo_ids, Some(&package_id_lower))
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let artifacts: Vec<_> = artifacts
+        .into_iter()
+        .filter(|a| !refused.contains(&a.id))
+        .collect();
+
     // A virtual repository merges its remote members' registrations with its
     // hosted members' rows, rather than serving whichever half answered first:
     // a package id published by one hosted member used to hide every upstream
@@ -3917,18 +3971,24 @@ async fn flatcontainer_versions(
     // local/staging members for a virtual repo.
     let (repo_ids, members) = effective_local_repo_ids(&state.db, auth.as_ref(), &repo).await?;
 
+    let refused = held_rows(&repo)
+        .left_out(&state.db, &repo_ids, Some(&package_id_lower))
+        .await
+        .map_err(IntoResponse::into_response)?;
     let mut versions: Vec<String> = sqlx::query_scalar(
         r#"
         SELECT DISTINCT version
         FROM artifacts
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
+          AND id <> ALL($3)
           AND LOWER(name) = $2
           AND version IS NOT NULL
         "#,
     )
     .bind(&repo_ids)
     .bind(&package_id_lower)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -4112,6 +4172,16 @@ async fn virtual_member_download(
     if members.is_empty() {
         return Err(proxy_helpers::no_accessible_members_response());
     }
+    // GHSA-hm87-38mh-69vr: both routes read the Virtual's own curation only;
+    // each Remote member's rules decide whether it serves.
+    let members = proxy_helpers::curation_allowed_members(
+        &state.db,
+        members,
+        package_id_lower,
+        Some(version),
+    )
+    .await
+    .map_err(|block| block.into_rest_response())?;
     let db = state.db.clone();
     let sub_path = flatcontainer_package_sub_path(package_id_lower, version, filename);
     let upstream_path = flatcontainer_cache_path(&sub_path);
@@ -4524,18 +4594,9 @@ async fn flatcontainer_download(
     let body: futures::stream::BoxStream<'static, crate::error::Result<bytes::Bytes>> =
         match storage.get_stream(&artifact.storage_key).await {
             Ok(stream) => {
-                // #4989: the stored object is verified against the row (#4323).
-                let stream = crate::storage::verify::verify_row_serve(
-                    stream,
-                    &artifact.checksum_sha256,
-                    &filename,
-                    artifact.size_bytes,
-                    ctx.is_head,
-                    || format!("{repo_key}/{package_id_lower}/{version}/{filename}"),
-                )
-                .await?;
                 // #5076: a row a scanning Remote holds goes through the scan
-                // gate, graded as the proxied package would be. The repair
+                // gate, graded as the proxied package would be. The bytes are
+                // verified against the row there (#4989, #4323). The repair
                 // arms below gate (or digest-pin) their own bytes.
                 let gate_name = stored_nupkg_gate_name(&filename, &package_id_lower, &version);
                 let gated = proxy_helpers::gate_opened_stored_row(
@@ -4544,8 +4605,10 @@ async fn flatcontainer_download(
                     &proxy_helpers::StoredRow {
                         repo: &repo,
                         filename: &gate_name,
+                        artifact_id: artifact.id,
                         storage_key: &artifact.storage_key,
                         size_bytes: artifact.size_bytes,
+                        is_head: ctx.is_head,
                     },
                     StoredNupkg {
                         id_lower: &package_id_lower,
@@ -4609,17 +4672,26 @@ async fn flatcontainer_download(
                         // exactly that digest is known before any fetch. A
                         // scanning repository refuses it rather than serve
                         // known-bad bytes (they are not otherwise scanned).
-                        if let Some((_, severity_gate)) = repair_scan {
-                            if proxy_helpers::stored_vulnerable_verdict_blocks(
+                        if let Some((action, severity_gate)) = repair_scan {
+                            use crate::services::proxy_scan_service::SeverityDecision;
+                            match proxy_helpers::stored_vulnerable_verdict_decision(
                                 &state.db,
                                 &expected,
                                 severity_gate,
                             )
                             .await
                             {
-                                return Err(proxy_helpers::audited_scan_blocked_response(
-                                    &state.db, repo.id, &filename, &expected,
-                                ));
+                                Some(SeverityDecision::Blocks) => {
+                                    return Err(proxy_helpers::audited_scan_blocked_response(
+                                        &state.db, repo.id, &filename, &expected,
+                                    ));
+                                }
+                                Some(SeverityDecision::Inconclusive) if action.is_fail_closed() => {
+                                    return Err(proxy_helpers::scan_pending_locked_response(
+                                        &filename,
+                                    ));
+                                }
+                                _ => {}
                             }
                         }
 
@@ -4959,6 +5031,16 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// GET /nuget/{repo_key}/v2/*odata — OData query, `$metadata`, or download.
+/// Whether the path part of `odata` has a `.` or `..` segment, also spelled
+/// with `%2e`, which URL parsing resolves.
+fn has_dot_segment(odata: &str) -> bool {
+    let path = odata.split_once('?').map_or(odata, |(path, _)| path);
+    path.split('/').any(|segment| {
+        let segment = segment.to_ascii_lowercase().replace("%2e", ".");
+        segment == "." || segment == ".."
+    })
+}
+
 async fn v2_odata(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
@@ -4970,6 +5052,11 @@ async fn v2_odata(
     let repo = resolve_nuget_repo(&state.db, &repo_key).await?;
     let ak_v2_base = format!("{}/nuget/{}/v2", base_url.as_str(), repo_key);
     let odata = odata.trim_end_matches('/').to_string();
+    // A dot segment would make the upstream resolve a different resource than
+    // the cache key names (`FindPackagesById()/../package/<id>/<ver>`).
+    if has_dot_segment(&odata) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid OData path").into_response());
+    }
 
     // OData $metadata document (static; sufficient for choco/nuget to bind).
     if odata.eq_ignore_ascii_case("$metadata") {
@@ -5166,6 +5253,16 @@ fn bounded_cache_segment(raw: &str) -> String {
     )
 }
 
+/// One hosted row of a V2 feed ([`load_hosted_v2_entries`]).
+#[derive(sqlx::FromRow)]
+struct HostedV2Row {
+    name: String,
+    version: Option<String>,
+    size_bytes: i64,
+    checksum_sha256: Option<String>,
+    metadata: Option<serde_json::Value>,
+}
+
 /// Load hosted V2 feed entries for a repo, optionally filtered by package
 /// id/version. Federates over virtual local members like the V3 handlers.
 async fn load_hosted_v2_entries(
@@ -5177,11 +5274,13 @@ async fn load_hosted_v2_entries(
 ) -> Result<Vec<V2Entry>, Response> {
     let (repo_ids, _members) = effective_local_repo_ids(&state.db, auth, repo).await?;
     let id_lower = id_filter.map(|s| s.to_lowercase());
-    let rows = sqlx::query!(
+    let refused = held_rows(repo)
+        .left_out(&state.db, &repo_ids, id_filter)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let rows: Vec<HostedV2Row> = sqlx::query_as(
         r#"
-        SELECT a.name AS name, a.version AS "version?", a.size_bytes AS size_bytes,
-               a.checksum_sha256 AS "checksum_sha256?",
-               am.metadata AS "metadata?"
+        SELECT a.name, a.version, a.size_bytes, a.checksum_sha256, am.metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = ANY($1::uuid[])
@@ -5189,13 +5288,15 @@ async fn load_hosted_v2_entries(
           AND a.version IS NOT NULL
           AND ($2::text IS NULL OR LOWER(a.name) = $2)
           AND ($3::text IS NULL OR a.version = $3)
+          AND a.id <> ALL($4)
         ORDER BY a.name ASC, a.created_at ASC
         LIMIT 500
         "#,
-        &repo_ids,
-        id_lower.as_deref(),
-        version_filter,
     )
+    .bind(&repo_ids)
+    .bind(id_lower.as_deref())
+    .bind(version_filter)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -5354,19 +5455,10 @@ async fn v2_download(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
-    // #4989: the stored object is verified against the row (#4323).
-    let stream = crate::storage::verify::verify_row_serve(
-        stream,
-        &artifact.checksum_sha256,
-        &filename,
-        artifact.size_bytes,
-        ctx.is_head,
-        || format!("{}/{filename}", artifact.repository_id),
-    )
-    .await?;
     // #5076: a row of a scanning Remote (one with no upstream to proxy, the
     // only Remote that reaches this lookup) goes through the scan gate. A
-    // Virtual's ids are its hosted members, which are never gated.
+    // Virtual's ids are its hosted members, which are never gated. The bytes
+    // are verified against the row there (#4989, #4323).
     let proxy_helpers::StoredRowBody { body: stream, scan } =
         proxy_helpers::gate_opened_stored_row(
             state,
@@ -5374,8 +5466,10 @@ async fn v2_download(
             &proxy_helpers::StoredRow {
                 repo,
                 filename: &filename,
+                artifact_id: artifact.id,
                 storage_key: &artifact.storage_key,
                 size_bytes: artifact.size_bytes,
+                is_head: ctx.is_head,
             },
             StoredNupkg {
                 id_lower: &id_lower,
@@ -6070,8 +6164,10 @@ mod tests {
             token_type: "access".to_string(),
             jti: None,
             family_id: None,
+            root_family_id: None,
             scan_pull_repo: None,
             scopes: None,
+            session: false,
         };
         encode(
             &Header::default(),
@@ -8601,6 +8697,51 @@ mod read_db_tests {
             !out.contains("api.nuget.org"),
             "no upstream host may remain in the rewritten document: {out}"
         );
+    }
+
+    #[test]
+    fn test_rewrite_v3_registration_keeps_links_distinct_with_overlapping_bases_7041() {
+        for (reg, pkg) in [
+            (
+                "https://feed.example/v3/registration",
+                "https://feed.example/v3",
+            ),
+            (
+                "https://feed.example/v3",
+                "https://feed.example/v3/flatcontainer",
+            ),
+            // A second replacement would rewrite the proxy URL itself.
+            (
+                "https://ak.example/nuget/registration",
+                "https://ak.example/nuget",
+            ),
+        ] {
+            let resources = NugetUpstreamResources {
+                registration_base: Some(reg.into()),
+                package_base: Some(pkg.into()),
+                search_base: None,
+                autocomplete_base: None,
+            };
+            let doc = serde_json::json!({
+                "items": [{"@id": format!("{reg}/probe/page/1.0/2.0.json")}],
+                "packageContent": format!("{pkg}/probe/1.0/probe.1.0.nupkg")
+            });
+            let out: serde_json::Value = serde_json::from_str(&rewrite_v3_registration(
+                &doc.to_string(),
+                &resources,
+                "https://ak.example",
+                "myfeed",
+            ))
+            .unwrap();
+            assert_eq!(
+                out["items"][0]["@id"],
+                "https://ak.example/nuget/myfeed/v3/registration/probe/page/1.0/2.0.json",
+            );
+            assert_eq!(
+                out["packageContent"],
+                "https://ak.example/nuget/myfeed/v3/flatcontainer/probe/1.0/probe.1.0.nupkg",
+            );
+        }
     }
 
     #[test]
@@ -15147,5 +15288,336 @@ mod hosted_serve_verification_4989_tests {
         assert_eq!(head_0, StatusCode::OK, "a HEAD reads and verifies nothing");
         tdh::assert_integrity_refusal(get_1, &body_1, b"stored bytes 498X");
         assert_eq!(head_1, StatusCode::OK, "a HEAD reads and verifies nothing");
+    }
+}
+
+/// #7232: the Package Age Policy holds a Remote's package files, never the
+/// documents a client resolves versions from.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod age_policy_listing_7232_tests {
+    use axum::body::to_bytes;
+    use axum::http::StatusCode;
+    use axum::response::Response;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use crate::api::handlers::test_db_helpers as tdh;
+
+    fn http_date(at: chrono::DateTime<chrono::Utc>) -> String {
+        at.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    }
+
+    async fn mount_json(upstream: &MockServer, at: &str, body: serde_json::Value, modified: &str) {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(body.to_string())
+                    .insert_header("content-type", "application/json")
+                    .insert_header("last-modified", modified),
+            )
+            .mount(upstream)
+            .await;
+    }
+
+    async fn enable_age_policy(fx: &tdh::Fixture, upstream_url: &str) {
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream_url)
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the remote at wiremock");
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', 'true'), \
+                    ($1, 'quarantine_duration_minutes', '43200')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable the Package Age Policy");
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+    }
+
+    async fn teardown(fx: tdh::Fixture) {
+        let _ = sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await;
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        fx.teardown().await;
+    }
+
+    async fn status_and_body(resp: Result<Response, Response>) -> (StatusCode, String) {
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap_or_default();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn state_for(fx: &tdh::Fixture) -> crate::api::SharedState {
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        tdh::build_state_with_proxy(fx.pool.clone(), &storage, proxy)
+    }
+
+    /// nuget.org stamps the flat-container list and the registration with the
+    /// newest release, so `awssdk.core` (a release a day) was never listed.
+    #[tokio::test]
+    async fn v3_version_list_and_registration_are_served_the_young_nupkg_held_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let now = http_date(chrono::Utc::now());
+        let old = "Thu, 10 Sep 2020 02:30:11 GMT";
+        let index = serde_json::json!({"version": "3.0.0", "resources": [
+            {"@id": format!("{}/reg/", upstream.uri()), "@type": "RegistrationsBaseUrl"},
+            {"@id": format!("{}/flat/", upstream.uri()), "@type": "PackageBaseAddress/3.0.0"},
+        ]});
+        mount_json(&upstream, "/v3/index.json", index, old).await;
+        let versions = serde_json::json!({"versions": ["1.0.0", "2.0.0"]});
+        mount_json(&upstream, "/flat/agepkg/index.json", versions, &now).await;
+        let page = serde_json::json!({"count": 2, "items": []});
+        mount_json(&upstream, "/reg/agepkg/index.json", page.clone(), &now).await;
+        mount_json(&upstream, "/reg/agepkg/page/1.0.0/2.0.0.json", page, &now).await;
+        Mock::given(method("GET"))
+            .and(path("/flat/agepkg/2.0.0/agepkg.2.0.0.nupkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"PK\x03\x04-young".as_ref())
+                    .insert_header("content-type", "application/octet-stream")
+                    .insert_header("last-modified", now.as_str()),
+            )
+            .mount(&upstream)
+            .await;
+        enable_age_policy(&fx, &format!("{}/v3/index.json", upstream.uri())).await;
+        let state = state_for(&fx);
+        let base = || crate::api::extractors::RequestBaseUrl("https://ak.example".to_string());
+
+        let list = status_and_body(
+            super::flatcontainer_versions(
+                axum::extract::State(state.clone()),
+                axum::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), "agepkg".to_string())),
+            )
+            .await,
+        )
+        .await;
+        let registration = status_and_body(
+            super::registration_index(
+                axum::extract::State(state.clone()),
+                axum::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), "agepkg".to_string())),
+                base(),
+            )
+            .await,
+        )
+        .await;
+        let page = status_and_body(
+            super::registration_subresource(
+                axum::extract::State(state.clone()),
+                axum::Extension(None),
+                axum::extract::Path((
+                    fx.repo_key.clone(),
+                    "agepkg".to_string(),
+                    "page/1.0.0/2.0.0.json".to_string(),
+                )),
+                base(),
+            )
+            .await,
+        )
+        .await;
+        let nupkg = status_and_body(
+            super::flatcontainer_download(
+                axum::extract::State(state.clone()),
+                axum::Extension(tdh::admin_auth_ext()),
+                axum::extract::Path((
+                    fx.repo_key.clone(),
+                    "agepkg".to_string(),
+                    "2.0.0".to_string(),
+                    "agepkg.2.0.0.nupkg".to_string(),
+                )),
+                Default::default(),
+            )
+            .await,
+        )
+        .await;
+        teardown(fx).await;
+
+        assert_eq!(list.0, StatusCode::OK, "{}", list.1);
+        assert!(list.1.contains("1.0.0"), "{}", list.1);
+        assert_eq!(registration.0, StatusCode::OK, "{}", registration.1);
+        assert_eq!(page.0, StatusCode::OK, "{}", page.1);
+        assert_eq!(
+            nupkg.0,
+            StatusCode::CONFLICT,
+            "the young package stays held"
+        );
+    }
+
+    /// A service index the upstream redeployed inside the window held every
+    /// request the remote answers.
+    #[tokio::test]
+    async fn v3_service_index_is_not_held_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let now = http_date(chrono::Utc::now());
+        let index = serde_json::json!({"version": "3.0.0", "resources": [
+            {"@id": format!("{}/flat/", upstream.uri()), "@type": "PackageBaseAddress/3.0.0"},
+        ]});
+        mount_json(&upstream, "/v3/index.json", index, &now).await;
+        let versions = serde_json::json!({"versions": ["1.0.0"]});
+        let old = "Thu, 10 Sep 2020 02:30:11 GMT";
+        mount_json(&upstream, "/flat/agepkg/index.json", versions, old).await;
+        enable_age_policy(&fx, &format!("{}/v3/index.json", upstream.uri())).await;
+        let state = state_for(&fx);
+
+        let list = status_and_body(
+            super::flatcontainer_versions(
+                axum::extract::State(state),
+                axum::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), "agepkg".to_string())),
+            )
+            .await,
+        )
+        .await;
+        teardown(fx).await;
+
+        assert_eq!(list.0, StatusCode::OK, "{}", list.1);
+    }
+
+    /// Chocolatey and the PowerShell Gallery speak V2, where the version list
+    /// is a `FindPackagesById()` feed the upstream dates with its last publish.
+    #[tokio::test]
+    async fn v2_find_packages_by_id_is_not_held_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "chocolatey").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let now = http_date(chrono::Utc::now());
+        let feed = format!(
+            r#"<feed xml:base="{up}/"><entry><id>{up}/Packages(Id='agepkg',Version='1.0.0')</id><content type="application/zip" src="{up}/package/agepkg/1.0.0"/><m:properties xmlns:m="m" xmlns:d="d"><d:Id>agepkg</d:Id><d:Version>1.0.0</d:Version></m:properties></entry></feed>"#,
+            up = upstream.uri()
+        );
+        Mock::given(method("GET"))
+            .and(path("/FindPackagesById()"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(feed)
+                    .insert_header("content-type", "application/atom+xml")
+                    .insert_header("last-modified", now.as_str()),
+            )
+            .mount(&upstream)
+            .await;
+        enable_age_policy(&fx, &upstream.uri()).await;
+        let state = state_for(&fx);
+
+        let feed = status_and_body(
+            super::v2_odata(
+                axum::extract::State(state.clone()),
+                axum::extract::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), "FindPackagesById()".to_string())),
+                axum::extract::RawQuery(Some("id='agepkg'".to_string())),
+                crate::api::extractors::RequestBaseUrl("https://ak.example".to_string()),
+                Default::default(),
+            )
+            .await,
+        )
+        .await;
+        let list = status_and_body(
+            super::flatcontainer_versions(
+                axum::extract::State(state),
+                axum::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), "agepkg".to_string())),
+            )
+            .await,
+        )
+        .await;
+        teardown(fx).await;
+
+        assert_eq!(feed.0, StatusCode::OK, "{}", feed.1);
+        assert_eq!(list.0, StatusCode::OK, "{}", list.1);
+        assert!(list.1.contains("1.0.0"), "{}", list.1);
+    }
+
+    /// The V2 feed key is exempt, so a dot segment must not let the upstream
+    /// answer with a package under it.
+    #[tokio::test]
+    async fn v2_odata_refuses_dot_segments_db() {
+        let Some(fx) = tdh::Fixture::setup("remote", "chocolatey").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/package/agepkg/2.0.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"PK-young".as_ref()))
+            .expect(0)
+            .mount(&upstream)
+            .await;
+        enable_age_policy(&fx, &upstream.uri()).await;
+        let state = state_for(&fx);
+        let mut statuses = Vec::new();
+        for odata in [
+            "FindPackagesById()/../package/agepkg/2.0.0",
+            "FindPackagesById()/%2E%2E/package/agepkg/2.0.0",
+            "FindPackagesById()/./x",
+        ] {
+            let resp = super::v2_odata(
+                axum::extract::State(state.clone()),
+                axum::extract::Extension(None),
+                axum::extract::Path((fx.repo_key.clone(), odata.to_string())),
+                axum::extract::RawQuery(Some("id='agepkg'".to_string())),
+                crate::api::extractors::RequestBaseUrl("https://ak.example".to_string()),
+                Default::default(),
+            )
+            .await;
+            statuses.push(status_and_body(resp).await.0);
+        }
+        teardown(fx).await;
+
+        assert_eq!(statuses, vec![StatusCode::BAD_REQUEST; 3]);
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod curation_version_order_tests {
+    use crate::api::handlers::test_db_helpers::assert_block_rule_covers_prerelease;
+
+    #[tokio::test]
+    async fn a_block_rule_below_a_release_covers_its_prereleases_v3() {
+        assert_block_rule_covers_prerelease(
+            "nuget",
+            super::router,
+            "acme.widget",
+            |key, version| {
+                format!("/{key}/v3/flatcontainer/acme.widget/{version}/acme.widget.{version}.nupkg")
+            },
+            "2.0.0",
+            "2.0.0-beta1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_block_rule_below_a_release_covers_its_prereleases_v2() {
+        for format in ["nuget", "chocolatey", "powershell"] {
+            assert_block_rule_covers_prerelease(
+                format,
+                super::router,
+                "acme.widget",
+                |key, version| format!("/{key}/v2/package/Acme.Widget/{version}"),
+                "2.0.0",
+                "2.0.0-beta1",
+            )
+            .await;
+        }
     }
 }

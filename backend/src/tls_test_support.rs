@@ -169,7 +169,7 @@ impl PeerSpec {
         let (mut provider, all): (CryptoProvider, &[&'static dyn SupportedKxGroup]) =
             match self.backend {
                 PeerBackend::Ring => (
-                    rustls::crypto::ring::default_provider(),
+                    crate::tls_provider::ring_provider(),
                     rustls::crypto::ring::ALL_KX_GROUPS,
                 ),
                 PeerBackend::AwsLcRs => (

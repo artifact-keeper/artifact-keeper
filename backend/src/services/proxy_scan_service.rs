@@ -49,6 +49,47 @@ pub fn verdict_blocks(verdict: &str) -> bool {
     verdict == VERDICT_VULNERABLE
 }
 
+/// Marks a stored `max_severity` as only the worst severity KNOWN, because the
+/// scan did not read the whole archive: `unread:low`. Kept in that column so
+/// every reader of the verdict sees it without a migration. To a reader that
+/// does not know it (an older replica) it is an unparseable severity, which
+/// blocks at every threshold.
+///
+/// Never compare or sort that column in SQL, and show it only through
+/// [`shown_severity`].
+pub const UNREAD_SEVERITY_PREFIX: &str = "unread:";
+
+/// The known severity of a stored `max_severity` marked with
+/// [`UNREAD_SEVERITY_PREFIX`]; `None` when it is not marked.
+pub fn unread_archive_severity(stored: Option<&str>) -> Option<Severity> {
+    stored?
+        .strip_prefix(UNREAD_SEVERITY_PREFIX)
+        .and_then(Severity::from_str_loose)
+}
+
+/// A stored `max_severity` as API responses and audit entries show it: the
+/// severity token, without the mark.
+pub fn shown_severity(stored: Option<String>) -> Option<String> {
+    stored.map(|s| {
+        s.strip_prefix(UNREAD_SEVERITY_PREFIX)
+            .map(str::to_string)
+            .unwrap_or(s)
+    })
+}
+
+/// What a [`ProxySeverityGate`] makes of a `vulnerable` verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeverityDecision {
+    /// Refuse (`403`).
+    Blocks,
+    /// The whole package was graded and its worst severity is below the
+    /// threshold, or the repository only records.
+    Serves,
+    /// The known findings are below the threshold, but part of the archive was
+    /// not read. Handled like any inconclusive scan ([`decide_inconclusive`]).
+    Inconclusive,
+}
+
 /// The severity policy a repo applies to a BLOCKING (`vulnerable`) verdict on
 /// the inline proxy/OCI scan gate (#3243 stage 3 / #3246).
 ///
@@ -108,6 +149,29 @@ impl ProxySeverityGate {
                 None => true,
                 Some(s) => s.meets_threshold(t),
             },
+        }
+    }
+
+    /// Decide a `vulnerable` verdict by its STORED `max_severity`. Every reader
+    /// of an archive's stored verdict goes through this, so none of them
+    /// mistakes a minor finding in a partly read archive for a graded package.
+    /// The OCI blob checks parse the column themselves: an image verdict never
+    /// carries the mark, and there it would block.
+    pub fn decide_stored(self, max_severity: Option<&str>) -> SeverityDecision {
+        let unread = unread_archive_severity(max_severity);
+        let severity = unread.or_else(|| max_severity.and_then(Severity::from_str_loose));
+        self.decide(severity, unread.is_some())
+    }
+
+    /// Decide a `vulnerable` verdict whose worst known severity is
+    /// `max_severity`.
+    pub fn decide(self, max_severity: Option<Severity>, archive_unread: bool) -> SeverityDecision {
+        if self.blocks(max_severity) {
+            SeverityDecision::Blocks
+        } else if archive_unread && !self.is_record_only() {
+            SeverityDecision::Inconclusive
+        } else {
+            SeverityDecision::Serves
         }
     }
 
@@ -847,10 +911,17 @@ pub fn verdict_is_reusable_under(
     if !fresh {
         return false;
     }
-    if action.is_fail_closed() && verdict == VERDICT_CLEAN {
+    if action.is_fail_closed() {
+        // A stored `error` is no verdict at all: the gate scans again rather
+        // than serving it as clean.
+        if verdict == VERDICT_ERROR {
+            return false;
+        }
         // Fail-closed: "not provably stale" is not good enough for a clean
         // verdict; require provably-current provenance.
-        return matches!((stored_version, current_version), (Some(_), Some(_)));
+        if verdict == VERDICT_CLEAN {
+            return matches!((stored_version, current_version), (Some(_), Some(_)));
+        }
     }
     true
 }
@@ -1057,16 +1128,12 @@ pub fn decide_cache_scan_gate(
     });
     if let Some(s) = reusable {
         if verdict_blocks(&s.row.verdict) {
-            let max_severity = s
-                .row
-                .max_severity
-                .as_deref()
-                .and_then(Severity::from_str_loose);
-            return if severity_gate.blocks(max_severity) {
-                CacheScanGate::Block
-            } else {
-                CacheScanGate::Serve
-            };
+            match severity_gate.decide_stored(s.row.max_severity.as_deref()) {
+                SeverityDecision::Blocks => return CacheScanGate::Block,
+                SeverityDecision::Serves => return CacheScanGate::Serve,
+                // As without a verdict: see below.
+                SeverityDecision::Inconclusive => {}
+            }
         }
     }
     if !action.is_fail_closed() {
@@ -1286,6 +1353,25 @@ impl ProxyScanService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(row.map(|r| (r.row, r.pin_identity, r.components_cataloged)))
+    }
+
+    /// Whether `row` was recorded for a container repository, so by an image
+    /// scan. `false` when that repository is gone, or another verdict has
+    /// replaced the row since it was read.
+    pub async fn recorded_for_container_repository(&self, row: &ProxyScanRow) -> Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM proxy_scan_results p \
+                              JOIN repositories r ON r.id = p.repository_id \
+                             WHERE p.checksum_sha256 = $1 AND p.scan_type = $2 \
+                               AND p.scanned_at = $3 AND r.format::text = ANY($4))",
+        )
+        .bind(&row.checksum_sha256)
+        .bind(&row.scan_type)
+        .bind(row.scanned_at)
+        .bind(crate::services::scanner_service::oci_format_keys())
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
     }
 
     /// [`lookup_verdict_with_pin`](Self::lookup_verdict_with_pin) through the
@@ -2502,6 +2588,52 @@ mod tests {
     /// format: fresh-clean serves, fresh-vulnerable blocks, and every
     /// no-reusable-verdict case forks on the action (fail-closed scans
     /// inline, fail-open serves pending + async scan).
+    /// A stored `error` is no verdict at all, so `fail_closed` must not serve it
+    /// as clean. The gate scans again, and an inconclusive result is `423`.
+    /// Nothing writes this token today; the schema's CHECK still admits it.
+    #[test]
+    fn decide_serve_does_not_serve_a_stored_error_under_fail_closed() {
+        let now = Utc::now();
+        let live = Some("grype-0.84.0");
+        let fresh = now - Duration::days(1);
+        let mut errored = row(VERDICT_CLEAN, fresh, live);
+        errored.verdict = VERDICT_ERROR.to_string();
+        assert_eq!(
+            decide_serve(Some(&errored), live, ProxyScanAction::FailClosed, 30, now),
+            ServeDecision::ScanInline
+        );
+        assert!(!verdict_is_reusable(
+            VERDICT_ERROR,
+            fresh,
+            live,
+            live,
+            ProxyScanAction::FailClosed,
+            30,
+            now
+        ));
+        // A verdict the write path does produce is untouched.
+        assert_eq!(
+            decide_serve(
+                Some(&row(VERDICT_CLEAN, fresh, live)),
+                live,
+                ProxyScanAction::FailClosed,
+                30,
+                now
+            ),
+            ServeDecision::ServeCached
+        );
+        assert_eq!(
+            decide_serve(
+                Some(&row(VERDICT_VULNERABLE, fresh, live)),
+                live,
+                ProxyScanAction::FailClosed,
+                30,
+                now
+            ),
+            ServeDecision::BlockCached
+        );
+    }
+
     #[test]
     fn decide_serve_truth_table() {
         let now = Utc::now();
@@ -2946,6 +3078,14 @@ mod tests {
         let high_threshold = ProxySeverityGate::Threshold(Severity::High);
         assert_eq!(gate(Some(&low), live, closed, high_threshold), Serve);
         assert_eq!(gate(Some(&vulnerable), live, closed, high_threshold), Block);
+        // The same finding in a partly read archive is not a graded package.
+        low.row.max_severity = Some("unread:low".to_string());
+        assert_eq!(
+            gate(Some(&low), live, closed, high_threshold),
+            NotForFastPath
+        );
+        assert_eq!(gate(Some(&low), live, open, high_threshold), Serve);
+        assert_eq!(gate(Some(&low), live, open, any), Block);
 
         // Record-only never refuses, whatever is stored.
         for record_only in [

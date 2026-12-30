@@ -717,6 +717,66 @@ pub fn register_conda_index_counters() {
     counter!("ak_conda_index_remark_failures_total").increment(0);
 }
 
+/// The `reason` values of `ak_ldap_reconcile_refused_total` (#7505).
+pub const LDAP_RECONCILE_REFUSAL_REASONS: [&str; 5] = [
+    "deactivate_cap",
+    "deactivate_last_admin",
+    "demote_cap",
+    "demote_last_admin",
+    "group_removal_cap",
+];
+
+/// An LDAP reconcile pass left a provider's batch unapplied (#7505). The pass
+/// refuses again every hour until someone acts, so any increase is worth an
+/// alert. `reason` is one of [`LDAP_RECONCILE_REFUSAL_REASONS`], `provider`
+/// is the LDAP provider's name, bounded by the configured providers.
+pub fn record_ldap_reconcile_refusal(provider: &str, reason: &'static str) {
+    counter!(
+        "ak_ldap_reconcile_refused_total",
+        "provider" => provider.to_string(),
+        "reason" => reason
+    )
+    .increment(1);
+}
+
+/// A successful group sync of one user by an LDAP reconcile pass (#7505),
+/// whether or not it changed a membership.
+pub fn record_ldap_reconcile_users_resynced(provider: &str) {
+    counter!(
+        "ak_ldap_reconcile_users_resynced_total",
+        "provider" => provider.to_string()
+    )
+    .increment(1);
+}
+
+/// Publish a provider's LDAP reconcile series at 0 at the start of a pass
+/// (#7505), so an alert on `increase()` sees the first refusal.
+/// `increment(0)` creates a series without changing it.
+pub fn register_ldap_reconcile_counters(provider: &str) {
+    metrics::describe_counter!(
+        "ak_ldap_reconcile_refused_total",
+        "Provider batches an LDAP reconcile pass refused to apply (deactivations, admin \
+         demotions or group membership removals), by provider and reason."
+    );
+    metrics::describe_counter!(
+        "ak_ldap_reconcile_users_resynced_total",
+        "Successful group syncs of a user by an LDAP reconcile pass, changed or not, by provider."
+    );
+    for reason in LDAP_RECONCILE_REFUSAL_REASONS {
+        counter!(
+            "ak_ldap_reconcile_refused_total",
+            "provider" => provider.to_string(),
+            "reason" => reason
+        )
+        .increment(0);
+    }
+    counter!(
+        "ak_ldap_reconcile_users_resynced_total",
+        "provider" => provider.to_string()
+    )
+    .increment(0);
+}
+
 /// Record a lookup against the npm attestation negative cache (#3764),
 /// which memoises the `404`s that `npm audit signatures` provokes on the
 /// `/-/npm/v1/attestations/{pkg}@{ver}` proxy path.

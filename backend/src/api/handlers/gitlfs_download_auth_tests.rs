@@ -151,6 +151,55 @@ mod tests {
             (status, json)
         }
 
+        /// A batch naming `count` objects: this repository's object first,
+        /// then distinct oids it doesn't hold, or `count` copies of its object
+        /// when `duplicates` is set. Returns the `Content-Type` too.
+        async fn batch_of(
+            &self,
+            operation: &str,
+            count: usize,
+            duplicates: bool,
+            authorization: Option<&str>,
+        ) -> (StatusCode, serde_json::Value, String) {
+            let objects: Vec<_> = (0..count)
+                .map(|i| {
+                    let oid = if i == 0 || duplicates {
+                        self.oid.clone()
+                    } else {
+                        format!("{i:064x}")
+                    };
+                    serde_json::json!({"oid": oid, "size": OBJECT.len()})
+                })
+                .collect();
+            let body = serde_json::json!({
+                "operation": operation,
+                "transfers": ["basic"],
+                "objects": objects,
+            });
+            let app = crate::api::routes::create_router(self.state.clone());
+            let mut req = Request::builder()
+                .method("POST")
+                .uri(format!("/lfs/{}/objects/batch", self.repo_key))
+                .header("host", HOST)
+                .header("accept", "application/vnd.git-lfs+json")
+                .header("content-type", "application/vnd.git-lfs+json");
+            if let Some(a) = authorization {
+                req = req.header("authorization", a);
+            }
+            let (status, bytes, headers) = tdh::send_with_headers(
+                app,
+                req.body(Body::from(body.to_string())).expect("request"),
+            )
+            .await;
+            let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            let content_type = headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            (status, json, content_type)
+        }
+
         /// `method` on `/lfs/<repo>/<tail>` through the production router.
         async fn send(
             &self,
@@ -404,6 +453,86 @@ mod tests {
             ("reader", &reader_upload),
         ] {
             assert_eq!(*status, StatusCode::FORBIDDEN, "{who}: {json}");
+            assert!(json.get("objects").is_none(), "{who}: {json}");
+        }
+    }
+
+    /// #7163: a batch resolves each object with its own query, and the
+    /// anonymous download batch on a public repository is open since #6757.
+    /// Up to 1000 objects are answered, one more is refused with 413 and the
+    /// LFS error body before any object is looked up, for anonymous and
+    /// authenticated callers, download and upload alike. The cap comes before
+    /// the upload's credential check, so an anonymous upload over it is 413.
+    #[tokio::test]
+    async fn batch_is_capped_at_1000_objects_7163() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let rig = Rig::new(pool).await;
+        tdh::publish_repo(&rig.pool, rig.repo_id).await;
+        let (writer, writer_name) = tdh::create_user(&rig.pool).await;
+        tdh::grant_repo_role(&rig.pool, rig.repo_id, writer, "developer").await;
+        let rw = ["read:artifacts", "write:artifacts"];
+        let writer_auth = rig.basic_with(writer, &writer_name, &rw, None).await;
+        let reader_auth = rig.basic(rig.reader, &rig.reader_name).await;
+
+        let anon_at_cap = rig.batch_of("download", 1000, false, None).await;
+        let writer_upload_at_cap = rig
+            .batch_of("upload", 1000, false, Some(&writer_auth))
+            .await;
+        let over_cap = [
+            (
+                "anonymous download",
+                rig.batch_of("download", 1001, false, None).await,
+            ),
+            (
+                "anonymous download, one oid repeated",
+                rig.batch_of("download", 1001, true, None).await,
+            ),
+            (
+                "reader download",
+                rig.batch_of("download", 1001, false, Some(&reader_auth))
+                    .await,
+            ),
+            (
+                "anonymous upload",
+                rig.batch_of("upload", 1001, false, None).await,
+            ),
+            (
+                "writer upload",
+                rig.batch_of("upload", 1001, false, Some(&writer_auth))
+                    .await,
+            ),
+        ];
+        let oid = rig.oid.clone();
+        let pool = rig.pool.clone();
+        rig.teardown().await;
+        tdh::cleanup_user(&pool, writer).await;
+
+        let (status, json, _) = &anon_at_cap;
+        assert_eq!(*status, StatusCode::OK, "anonymous download at the cap");
+        let objects = json["objects"].as_array().expect("objects");
+        assert_eq!(objects.len(), 1000);
+        assert_eq!(objects[0]["oid"], serde_json::json!(oid));
+        assert!(
+            objects[0]["actions"]["download"].is_object(),
+            "{}",
+            objects[0]
+        );
+        assert_eq!(objects[1]["error"]["code"], serde_json::json!(404));
+
+        let (status, json, _) = &writer_upload_at_cap;
+        assert_eq!(*status, StatusCode::OK, "writer upload at the cap");
+        assert_eq!(json["objects"].as_array().map(Vec::len), Some(1000));
+
+        for (who, (status, json, content_type)) in &over_cap {
+            assert_eq!(*status, StatusCode::PAYLOAD_TOO_LARGE, "{who}: {json}");
+            assert_eq!(content_type, "application/vnd.git-lfs+json", "{who}");
+            assert_eq!(
+                json["message"],
+                serde_json::json!("Too many objects in batch: 1001 (max 1000)"),
+                "{who}: {json}"
+            );
             assert!(json.get("objects").is_none(), "{who}: {json}");
         }
     }
