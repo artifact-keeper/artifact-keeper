@@ -30,8 +30,9 @@ promoted row and its history, and commits; a refusal or failure drops the
 transaction, which rolls the claim back, and the copied objects are
 journalled for storage GC. The checks and the copy change no row, so they
 are not steps of the model: an approve that loses the claim after copying
-answers 409 like one that lost it before. `reject_promotion` is one
-`UPDATE ... SET status = 'rejected' WHERE id = $1 AND status = 'pending'`.
+answers 409 like one that lost it before. `reject_promotion` reads the
+approval's two repository ids (which never change) for its access checks, then
+runs one `UPDATE ... SET status = 'rejected' WHERE id = $1 AND status = 'pending'`.
 While an approve's claim is uncommitted it holds the row lock: a concurrent
 guarded UPDATE waits for it and then runs against the committed row (no
 longer pending) or, after a rollback, the original one, and the /promote

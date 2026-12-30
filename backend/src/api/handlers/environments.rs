@@ -117,7 +117,7 @@ pub struct AdvisoryTransitionsQuery {
         (status = 201, description = "Environment stored", body = Object),
         (status = 400, description = "Unrecognized, unhandled or unparseable lockfile", body = crate::api::openapi::ErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::openapi::ErrorResponse),
-        (status = 403, description = "Repository write permission required", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Repository write permission, and the `write:artifacts` scope on a token, required", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Repository not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -131,6 +131,7 @@ async fn ingest_environment(
 ) -> Result<(StatusCode, Json<serde_json::Value>)> {
     let auth =
         auth.ok_or_else(|| AppError::Authentication("Authentication required".to_string()))?;
+    auth.require_scope("write:artifacts")?;
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(&key).await?;
     // #5458: a refusal to a caller who cannot read the repository is the
@@ -285,7 +286,7 @@ async fn get_environment(
     responses(
         (status = 204, description = "Environment deleted"),
         (status = 401, description = "Authentication required", body = crate::api::openapi::ErrorResponse),
-        (status = 403, description = "Repository delete permission required", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Repository delete permission, and the `delete:artifacts` scope on a token, required", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Repository or environment not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -297,6 +298,7 @@ async fn delete_environment(
 ) -> Result<StatusCode> {
     let auth =
         auth.ok_or_else(|| AppError::Authentication("Authentication required".to_string()))?;
+    auth.require_scope("delete:artifacts")?;
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(&key).await?;
     // #5458: a refusal to a caller who cannot read the repository is the

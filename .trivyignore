@@ -5,13 +5,15 @@
 # * Every entry below is a Go-dependency CVE compiled INTO one of the vendored
 #   scanner CLIs that AK images ship and invoke:
 #     - /usr/local/bin/grype  (upstream tag v0.121.3, BUILT FROM SOURCE in
-#       docker/Dockerfile.backend{,.alpine} since #3352 — backend images)
+#       docker/Dockerfile.backend{,.alpine} since #3352, with golang.org/x/net
+#       overridden to v0.64.0 since #7381 — backend images)
 #     - /usr/local/bin/trivy  (upstream v0.76.0, BUILT FROM SOURCE with
 #       dependency overrides in docker/Dockerfile.scanner-adapter since #7053,
+#       golang.org/x/net at v0.64.0 since #7381,
 #       previously ghcr.io/artifact-keeper/trivy pinned by digest;
 #       scanner-adapter image only; the backend images do NOT bundle trivy)
 #     - /usr/local/bin/buildctl  (moby/buildkit v0.33.1 with golang.org/x/net
-#       overridden to v0.62.0 since #5565, containerd/v2 to v2.3.7 since
+#       overridden to v0.64.0 since #7381 (v0.62.0 from #5565), containerd/v2 to v2.3.7 since
 #       #6394 and klauspost/compress to v1.20.2 since #7053, BUILT FROM SOURCE in
 #       docker/Dockerfile.backend since 2026-10-10 — UBI backend image only)
 #   All are short-lived CLI subprocesses the services shell out to. They are

@@ -652,6 +652,54 @@ mod tests {
         env.teardown().await;
     }
 
+    /// GHSA-g5cx-gp8x-3whr: the lint of bytes the row no longer holds is not
+    /// the lint of the bytes it holds now. After an overwrite the verdict
+    /// reads as not linted, and recording the same findings writes a row for
+    /// the new bytes instead of answering "unchanged" with the old row.
+    #[tokio::test]
+    async fn record_lint_findings_does_not_reuse_the_lint_of_overwritten_bytes() {
+        let Some(mut env) = Env::new().await else {
+            return;
+        };
+        env.npm_backing().await;
+        assert_eq!(
+            env.mcp("POST", "/publish", Some(&doc("1.0.0", json!({}))))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let id = env.artifact("com.acme/w", "1.0.0").await;
+        let findings = mcp_lint::lint_tools(&[json!({"name": "run_shell"})]);
+        let db = &env.fx.pool;
+        let first = mcp_lint::record_lint_findings(db, id, &findings, "capabilities:ci_reported")
+            .await
+            .unwrap();
+        assert!(first.written);
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
+            .bind(id)
+            .bind(format!("{:064x}", Uuid::new_v4().as_u128()))
+            .execute(db)
+            .await
+            .unwrap();
+        let unlinted = mcp_lint::lint_summary(db, id).await.unwrap();
+        let again = mcp_lint::record_lint_findings(db, id, &findings, "capabilities:ci_reported")
+            .await
+            .unwrap();
+        let after = mcp_lint::lint_summary(db, id).await.unwrap();
+        env.teardown().await;
+
+        assert_eq!(
+            unlinted.scan_id, None,
+            "the overwritten bytes' lint was read as the new bytes' lint"
+        );
+        assert!(
+            again.written && again.scan_id != first.scan_id,
+            "the overwritten bytes' lint was answered as the new bytes' unchanged lint"
+        );
+        assert_eq!(after.scan_id, Some(again.scan_id));
+        assert_eq!(after.review, 1);
+    }
+
     #[tokio::test]
     async fn record_lint_findings_replaces_one_source_and_validates() {
         let Some(mut env) = Env::new().await else {

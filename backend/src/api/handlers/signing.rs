@@ -1,5 +1,7 @@
 //! Signing key management API handlers.
 
+use std::collections::HashSet;
+
 use axum::{
     extract::{Extension, Path, Query, State},
     routing::{get, post},
@@ -10,6 +12,8 @@ use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
 use crate::api::handlers::repositories::require_repo_id_config_visible;
+use crate::api::handlers::sbom::config_readable_repo_scope;
+use crate::api::handlers::security::{in_repo_set, repo_id_set};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
@@ -23,7 +27,7 @@ use crate::services::audit_service::{
 use crate::services::repository_service::RepositoryService;
 use crate::services::signing_service::{
     normalize_key_type, validate_key_spec, CreateKeyRequest, SigningKeyTrustChallenge,
-    SigningService, VerifyTrustAttestationRequest, HEX_REGISTRY_KEY_NAME,
+    SigningService, VerifyTrustAttestationRequest, HEX_REGISTRY_KEY_NAME, SIGNING_KEY_NOT_FOUND,
 };
 
 /// Create signing key management routes.
@@ -87,7 +91,15 @@ pub struct CreateKeyPayload {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateSigningConfigPayload {
-    pub signing_key_id: Option<Uuid>,
+    /// Omit to keep the bound key, send `null` to unbind it, or send a key id
+    /// to bind that key. A key of a repository that is being deleted is refused
+    /// (409).
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<Uuid>)]
+    pub signing_key_id: Option<Option<Uuid>>,
     pub sign_metadata: Option<bool>,
     pub sign_packages: Option<bool>,
     pub require_signatures: Option<bool>,
@@ -128,7 +140,11 @@ pub struct VerifyTrustAttestationPayload {
 
 // --- Handlers ---
 
-/// List all signing keys, optionally filtered by repository.
+/// List the signing keys the caller can see, optionally filtered by repository.
+///
+/// A key is listed when it belongs to, or signs for, a repository the caller
+/// can see. Signing administrators see every key. The filter answers a
+/// repository the caller cannot see like an unknown one: with an empty list.
 #[utoipa::path(
     get,
     path = "/keys",
@@ -145,11 +161,40 @@ pub struct VerifyTrustAttestationPayload {
 )]
 async fn list_keys(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
     Query(query): Query<ListKeysQuery>,
 ) -> Result<Json<KeyListResponse>> {
     let svc = signing_service(&state);
-    let keys = svc.list_keys(query.repository_id).await?;
+    let mut keys = svc.list_keys(query.repository_id).await?;
+    if require_signing_admin(&auth).is_err() {
+        match query.repository_id {
+            // The same decision as `/repositories/{id}/config`.
+            Some(repo_id) => {
+                match require_repo_id_config_visible(&state.db, &auth, repo_id, "").await {
+                    Ok(()) => {}
+                    Err(AppError::NotFound(_)) => keys.clear(),
+                    Err(e) => return Err(e),
+                }
+            }
+            // Its set form, so the number of queries does not grow with the
+            // number of keys. As in every listing, a token restricted to some
+            // repositories lists those only, without the other public ones.
+            None => {
+                let readable = repo_id_set(&config_readable_repo_scope(&state.db, &auth).await?);
+                let signs_for_readable: HashSet<Uuid> = svc
+                    .key_bindings(None)
+                    .await?
+                    .into_iter()
+                    .filter(|b| in_repo_set(&readable, b.repository_id))
+                    .map(|b| b.signing_key_id)
+                    .collect();
+                keys.retain(|k| {
+                    k.repository_id.is_some_and(|id| in_repo_set(&readable, id))
+                        || signs_for_readable.contains(&k.id)
+                });
+            }
+        }
+    }
     let total = keys.len();
     Ok(Json(KeyListResponse { keys, total }))
 }
@@ -284,6 +329,12 @@ fn validate_key_type_for_repo_format(
     Ok(())
 }
 
+/// The key a signing config update leaves bound: the stored one when the
+/// request omits `signing_key_id`, none when it sends `null` (#7521).
+fn merged_signing_key(requested: Option<Option<Uuid>>, current: Option<Uuid>) -> Option<Uuid> {
+    requested.unwrap_or(current)
+}
+
 /// The key a signing config update must prove capable, if any: one the request
 /// names, or the bound one when the request turns metadata signing on. Any other
 /// update on a repository that already has an incapable key bound goes through,
@@ -314,12 +365,10 @@ fn key_needing_capability_check(
 )]
 async fn get_key(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
     Path(key_id): Path<Uuid>,
 ) -> Result<Json<SigningKeyPublic>> {
-    let svc = signing_service(&state);
-    let key = svc.get_key(key_id).await?;
-    Ok(Json(key))
+    Ok(Json(visible_key(&state, &auth, key_id).await?))
 }
 
 /// Delete a signing key.
@@ -335,6 +384,7 @@ async fn get_key(
         (status = 200, description = "Key deleted", body = Object),
         (status = 401, description = "Unauthorized", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Key not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "Key is still in use", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -457,17 +507,17 @@ async fn rotate_key(
     ),
     responses(
         (status = 200, description = "Public key in PEM format", body = String),
+        (status = 401, description = "Unauthorized", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Key not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
 async fn get_public_key(
     State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
     Path(key_id): Path<Uuid>,
 ) -> Result<String> {
-    let svc = signing_service(&state);
-    let key = svc.get_key(key_id).await?;
-    Ok(key.public_key_pem)
+    Ok(visible_key(&state, &auth, key_id).await?.public_key_pem)
 }
 
 /// Get the stored trust attestation for a signing key, if any.
@@ -488,12 +538,13 @@ async fn get_public_key(
 )]
 async fn get_key_trust_attestation(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
     Path(key_id): Path<Uuid>,
 ) -> Result<Json<Option<SigningKeyTrustAttestation>>> {
-    let svc = signing_service(&state);
-    let _ = svc.get_key(key_id).await?;
-    let attestation = svc.get_trust_attestation(key_id).await?;
+    visible_key(&state, &auth, key_id).await?;
+    let attestation = signing_service(&state)
+        .get_trust_attestation(key_id)
+        .await?;
     Ok(Json(attestation))
 }
 
@@ -515,9 +566,10 @@ async fn get_key_trust_attestation(
 )]
 async fn get_key_trust_attestation_challenge(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
     Path(key_id): Path<Uuid>,
 ) -> Result<Json<TrustAttestationChallengeResponse>> {
+    visible_key(&state, &auth, key_id).await?;
     let svc = signing_service(&state);
     let challenge: SigningKeyTrustChallenge = svc.get_trust_attestation_challenge(key_id).await?;
     Ok(Json(TrustAttestationChallengeResponse {
@@ -647,7 +699,9 @@ async fn get_repo_signing_config(
         (status = 200, description = "Updated signing configuration", body = RepositorySigningConfig),
         (status = 400, description = "The key cannot sign this repository's metadata", body = crate::api::openapi::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Signing administrator required", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Repository or signing key not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "The key belongs to a repository that is being deleted", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -663,12 +717,15 @@ async fn update_repo_signing_config(
     // Get existing config to merge with updates
     let existing = svc.get_signing_config(repo_id).await?;
     let (cur_key, cur_meta, cur_pkg, cur_req) = signing_config_fields(existing.as_ref());
+    let signing_key_id = merged_signing_key(payload.signing_key_id, cur_key);
 
     // #5198: the same refusal as key creation (#2651), which a global key or one
     // made before that check never met.
-    if let Some(key_id) =
-        key_needing_capability_check(payload.signing_key_id, payload.sign_metadata, cur_key)
-    {
+    if let Some(key_id) = key_needing_capability_check(
+        payload.signing_key_id.flatten(),
+        payload.sign_metadata,
+        signing_key_id,
+    ) {
         let repo = RepositoryService::new(state.db.clone())
             .get_by_id(repo_id)
             .await?;
@@ -680,7 +737,7 @@ async fn update_repo_signing_config(
     let config = svc
         .update_signing_config(
             repo_id,
-            payload.signing_key_id.or(cur_key),
+            signing_key_id,
             payload.sign_metadata.unwrap_or(cur_meta),
             payload.sign_packages.unwrap_or(cur_pkg),
             payload.require_signatures.unwrap_or(cur_req),
@@ -700,19 +757,61 @@ async fn update_repo_signing_config(
     ),
     responses(
         (status = 200, description = "Public key in PEM format", body = String),
-        (status = 404, description = "No active signing key for repository", body = crate::api::openapi::ErrorResponse),
+        (status = 401, description = "Unauthorized", body = crate::api::openapi::ErrorResponse),
+        (status = 404, description = "Repository not found, or it has no active signing key", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
 async fn get_repo_public_key(
     State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
     Path(repo_id): Path<Uuid>,
 ) -> Result<String> {
+    require_repo_id_config_visible(&state.db, &auth, repo_id, "Repository not found").await?;
     let svc = signing_service(&state);
     let key = svc.get_repo_public_key(repo_id).await?;
     key.ok_or_else(|| {
         AppError::NotFound("No active signing key configured for this repository".to_string())
     })
+}
+
+/// The key `key_id`, if the caller can see it. A key it cannot see and one
+/// that does not exist both answer `get_key`'s 404.
+///
+/// A key is seen by signing administrators and by those who can see the
+/// repository it belongs to or one it signs for. The second half is for keys
+/// shared between repositories: `/repositories/{id}/config` already shows such
+/// a key to the repository's readers, who need its attestation to verify it.
+async fn visible_key(
+    state: &SharedState,
+    auth: &AuthExtension,
+    key_id: Uuid,
+) -> Result<SigningKeyPublic> {
+    let svc = signing_service(state);
+    let key = svc.get_key(key_id).await?;
+    if require_signing_admin(auth).is_ok() {
+        return Ok(key);
+    }
+    if let Some(repo_id) = key.repository_id {
+        match require_repo_id_config_visible(&state.db, auth, repo_id, "").await {
+            Ok(()) => return Ok(key),
+            Err(AppError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let bindings = svc.key_bindings(Some(key_id)).await?;
+    // A public repository is outside a restricted token's readable set, but
+    // its configuration is open to everyone.
+    let visible = bindings.iter().any(|b| b.is_public)
+        || (!bindings.is_empty() && {
+            let readable = config_readable_repo_scope(&state.db, auth).await?;
+            bindings.iter().any(|b| readable.grants(b.repository_id))
+        });
+    if visible {
+        Ok(key)
+    } else {
+        Err(AppError::NotFound(SIGNING_KEY_NOT_FOUND.to_string()))
+    }
 }
 
 fn signing_service(state: &SharedState) -> SigningService {
@@ -1120,6 +1219,22 @@ mod tests {
         assert!(require_signing_admin(&admin_jwt()).is_ok());
     }
 
+    /// No database needed: every read of one key goes through `visible_key`.
+    #[test]
+    fn test_every_read_of_one_key_asks_who_may_see_it() {
+        for name in [
+            "get_key",
+            "get_public_key",
+            "get_key_trust_attestation",
+            "get_key_trust_attestation_challenge",
+        ] {
+            assert!(
+                signing_handler_body(name).contains("visible_key(&state, &auth, key_id)"),
+                "{name} must load the key through visible_key"
+            );
+        }
+    }
+
     #[test]
     fn test_every_signing_mutation_handler_requires_admin() {
         // Uniform-gate guard: every state-changing signing handler must call
@@ -1405,7 +1520,7 @@ mod tests {
             "require_signatures": true
         });
         let payload: UpdateSigningConfigPayload = serde_json::from_value(json).unwrap();
-        assert_eq!(payload.signing_key_id, Some(key_id));
+        assert_eq!(payload.signing_key_id, Some(Some(key_id)));
         assert_eq!(payload.sign_metadata, Some(true));
         assert_eq!(payload.sign_packages, Some(false));
         assert_eq!(payload.require_signatures, Some(true));
@@ -1419,6 +1534,13 @@ mod tests {
         assert_eq!(payload.sign_metadata, Some(true));
         assert!(payload.sign_packages.is_none());
         assert!(payload.require_signatures.is_none());
+    }
+
+    #[test]
+    fn test_update_signing_config_payload_null_key_is_an_unbind_7521() {
+        let payload: UpdateSigningConfigPayload =
+            serde_json::from_str(r#"{"signing_key_id": null}"#).unwrap();
+        assert_eq!(payload.signing_key_id, Some(None));
     }
 
     // -----------------------------------------------------------------------
@@ -1558,7 +1680,7 @@ mod tests {
         let existing: Option<RepositorySigningConfig> = None;
         let (cur_key, cur_meta, cur_pkg, cur_req) = signing_config_fields(existing.as_ref());
 
-        let merged_key = payload.signing_key_id.or(cur_key);
+        let merged_key = merged_signing_key(payload.signing_key_id, cur_key);
         let merged_meta = payload.sign_metadata.unwrap_or(cur_meta);
         let merged_pkg = payload.sign_packages.unwrap_or(cur_pkg);
         let merged_req = payload.require_signatures.unwrap_or(cur_req);
@@ -1591,7 +1713,7 @@ mod tests {
         };
         let (cur_key, cur_meta, cur_pkg, cur_req) = signing_config_fields(existing.as_ref());
 
-        let merged_key = payload.signing_key_id.or(cur_key);
+        let merged_key = merged_signing_key(payload.signing_key_id, cur_key);
         let merged_meta = payload.sign_metadata.unwrap_or(cur_meta);
         let merged_pkg = payload.sign_packages.unwrap_or(cur_pkg);
         let merged_req = payload.require_signatures.unwrap_or(cur_req);
@@ -1600,6 +1722,18 @@ mod tests {
         assert!(merged_meta);
         assert!(merged_pkg);
         assert!(merged_req);
+    }
+
+    #[test]
+    fn test_update_merge_null_key_unbinds_7521() {
+        let key_id = Uuid::new_v4();
+        assert_eq!(merged_signing_key(Some(None), Some(key_id)), None);
+        assert_eq!(merged_signing_key(None, Some(key_id)), Some(key_id));
+        let other = Uuid::new_v4();
+        assert_eq!(
+            merged_signing_key(Some(Some(other)), Some(key_id)),
+            Some(other)
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2174,6 +2308,101 @@ mod config_route_key_capability_tests {
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         f.teardown().await;
     }
+
+    async fn send_delete_key(f: &tdh::Fixture, key_id: Uuid) -> (StatusCode, serde_json::Value) {
+        let app = tdh::router_with_auth_ext(
+            super::router(),
+            f.state.clone(),
+            tdh::admin_auth(f.user_id, &f.username),
+        );
+        let request = axum::http::Request::builder()
+            .method("DELETE")
+            .uri(format!("/keys/{key_id}"))
+            .body(axum::body::Body::empty())
+            .expect("build request");
+        let (status, body) = tdh::send(app, request).await;
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn key_exists(f: &tdh::Fixture, key_id: Uuid) -> bool {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM signing_keys WHERE id = $1)")
+            .bind(key_id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("look up signing key")
+    }
+
+    /// The refusal names what still uses the key, and the key can be deleted
+    /// once nothing does.
+    #[tokio::test]
+    async fn deleting_a_key_bound_to_a_repository_is_a_conflict_7428() {
+        let Some(f) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let key = new_key(&f, "rsa").await;
+        let (status, body) = post_config(&f, serde_json::json!({"signing_key_id": key})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = send_delete_key(&f, key).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.to_string().contains("repository signing config"),
+            "the refusal must name what uses the key: {body}"
+        );
+        assert!(key_exists(&f, key).await, "a refused delete keeps the key");
+
+        sqlx::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
+            .bind(f.repo_id)
+            .execute(&f.pool)
+            .await
+            .expect("delete signing config");
+        let (status, body) = send_delete_key(&f, key).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!key_exists(&f, key).await, "an unused key is deleted");
+        f.teardown().await;
+    }
+
+    /// A rotated key is still referenced by its successor's `rotated_from`.
+    #[tokio::test]
+    async fn deleting_a_rotated_key_is_a_conflict_7428() {
+        let Some(f) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let old = new_key(&f, "rsa").await;
+        let successor = SigningService::new(f.pool.clone(), &f.state.config.jwt_secret)
+            .rotate_key(old, None)
+            .await
+            .expect("rotate signing key")
+            .id;
+
+        let (status, body) = send_delete_key(&f, old).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.to_string().contains("rotated"),
+            "the refusal must name the rotation: {body}"
+        );
+        assert!(key_exists(&f, old).await, "a refused delete keeps the key");
+
+        for key in [successor, old] {
+            let (status, body) = send_delete_key(&f, key).await;
+            assert_eq!(status, StatusCode::OK, "successor first, then old: {body}");
+            assert!(!key_exists(&f, key).await, "an unused key is deleted");
+        }
+        f.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unknown_key_is_not_found_7428() {
+        let Some(f) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let (status, body) = send_delete_key(&f, Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        f.teardown().await;
+    }
 }
 
 #[cfg(ak_test_shard = "handlers-2")]
@@ -2222,5 +2451,849 @@ mod scoped_admin_gate_tests {
         .map(|_| ());
         tdh::cleanup(&pool, repo_b, owner).await;
         assert!(forbidden(&r), "signing config on B: {r:?}");
+    }
+}
+
+/// GHSA-g5cx-gp8x-3whr: `require_signature` accepts a signature marker only
+/// while the artifact row holds the bytes it signed. Router-level: the uploads, the
+/// overwrite, the admin sign (`POST /api/v1/signing/artifacts/{id}/sign`)
+/// and the promotion (`POST /api/v1/promotion/.../promote`) go through
+/// `create_router`. Both `require_signature` gates are configured on the
+/// source repository: the scan policy column (`PromotionPolicyService`) and
+/// a promotion rule (`PromotionRuleService`). Each service is also called
+/// directly so the report can attribute the result to each gate.
+///
+/// Bytes B2 that replaced the signed B1 under the same row id were never
+/// signed, so `require_signature` refuses them until they are signed.
+/// Controls: B1 before signing is refused; B1 after signing passes; B2 at a
+/// fresh path (unsigned) is refused.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod require_signature_byte_binding_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::promotion_policy_service::PromotionPolicyService;
+    use crate::services::promotion_rule_service::{CreatePromotionRuleInput, PromotionRuleService};
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use bytes::Bytes;
+    use sha2::{Digest, Sha256};
+    use uuid::Uuid;
+
+    const B1: &[u8] = b"require_signature B1: the bytes the admin signed";
+    const B2: &[u8] = b"require_signature B2: bytes nobody signed, written over B1";
+    const PATH: &str = "bound/tool.bin";
+    const FRESH: &str = "bound/fresh-b2.bin";
+
+    fn sha(b: &[u8]) -> String {
+        hex::encode(Sha256::digest(b))
+    }
+
+    fn text(b: &Bytes) -> String {
+        String::from_utf8_lossy(b).chars().take(300).collect()
+    }
+
+    async fn bearer(fx: &tdh::Fixture, user_id: Uuid) -> String {
+        let user =
+            sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&fx.pool)
+                .await
+                .unwrap();
+        crate::services::auth_service::AuthService::new(
+            fx.pool.clone(),
+            std::sync::Arc::new(fx.state.config.clone()),
+        )
+        .generate_tokens(&user)
+        .unwrap()
+        .access_token
+    }
+
+    async fn send(
+        fx: &tdh::Fixture,
+        bearer: &str,
+        method: &str,
+        uri: String,
+        body: Option<Vec<u8>>,
+        headers: &[(&str, String)],
+    ) -> (StatusCode, Bytes) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"));
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        tdh::send(
+            crate::api::routes::create_router(fx.state.clone()),
+            req.body(body.map(Body::from).unwrap_or_else(Body::empty))
+                .unwrap(),
+        )
+        .await
+    }
+
+    async fn row(fx: &tdh::Fixture, path: &str) -> (Uuid, String) {
+        sqlx::query_as(
+            "SELECT id, checksum_sha256::text FROM artifacts \
+             WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
+        )
+        .bind(fx.repo_id)
+        .bind(path)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("artifact row")
+    }
+
+    #[tokio::test]
+    async fn require_signature_does_not_pass_bytes_written_over_a_signed_artifact() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (target_id, target_key, target_dir) =
+            tdh::create_repo(&fx.pool, "local", "generic").await;
+        // The writer: the fixture user, a repository `developer`.
+        let dev = bearer(&fx, fx.user_id).await;
+        // The signer and release approver: an instance admin.
+        let (admin_id, _) = tdh::create_user(&fx.pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let admin = bearer(&fx, admin_id).await;
+        // The approver holds both repositories' tenant (the /promote tenant
+        // gate is independent of `is_admin`).
+        tdh::grant_repo_access(&fx.pool, fx.repo_id, admin_id).await;
+        tdh::grant_repo_access(&fx.pool, target_id, admin_id).await;
+
+        // Signing key for the source repository.
+        let signing = crate::services::signing_service::SigningService::new(
+            fx.pool.clone(),
+            &fx.state.config.jwt_secret,
+        );
+        let key = signing
+            .create_key(crate::services::signing_service::CreateKeyRequest {
+                repository_id: Some(fx.repo_id),
+                name: format!("bound-sig-{}", fx.repo_key),
+                key_type: "rsa".to_string(),
+                algorithm: "rsa2048".to_string(),
+                uid_name: None,
+                uid_email: None,
+                created_by: None,
+            })
+            .await
+            .expect("create signing key");
+        signing
+            .update_signing_config(fx.repo_id, Some(key.id), false, true, false)
+            .await
+            .expect("attach signing key");
+        // Gate 1: scan policy with require_signature (manual promotion path).
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled, require_signature) \
+             VALUES ($1, $2, 'critical', false, false, true, true)",
+        )
+        .bind(format!("bound-sig-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("require_signature policy");
+        // Gate 2: promotion rule with require_signature (rule path, also
+        // enforced by the manual /promote route).
+        let rules = PromotionRuleService::new(fx.pool.clone());
+        let rule = rules
+            .create(CreatePromotionRuleInput {
+                name: format!("bound-sig-{}", fx.repo_id),
+                source_repo_id: fx.repo_id,
+                target_repo_id: target_id,
+                is_enabled: true,
+                max_cve_severity: None,
+                allowed_licenses: None,
+                require_signature: true,
+                min_staging_hours: None,
+                max_artifact_age_days: None,
+                min_health_score: None,
+                auto_promote: false,
+                accepted_grade_status: Default::default(),
+            })
+            .await
+            .expect("require_signature rule");
+        let policy = PromotionPolicyService::new(fx.pool.clone());
+
+        let put_uri = |p: &str| format!("/api/v1/repositories/{}/artifacts/{p}", fx.repo_key);
+        let octet = ("content-type", "application/octet-stream".to_string());
+        let json = ("content-type", "application/json".to_string());
+        let promote_body =
+            serde_json::to_vec(&serde_json::json!({ "target_repository": target_key })).unwrap();
+
+        // 1. Writer uploads B1.
+        let (s, b) = send(
+            &fx,
+            &dev,
+            "PUT",
+            put_uri(PATH),
+            Some(B1.to_vec()),
+            std::slice::from_ref(&octet),
+        )
+        .await;
+        eprintln!("[developer] PUT {PATH} B1 -> {s} {}", text(&b));
+        assert!(s.is_success(), "upload B1: {s}");
+        let (id1, sum1) = row(&fx, PATH).await;
+        assert_eq!(sum1.trim(), sha(B1));
+        let promote_uri = format!(
+            "/api/v1/promotion/repositories/{}/artifacts/{id1}/promote",
+            fx.repo_key
+        );
+
+        // CONTROL 1: unsigned B1 is refused by both gates and by /promote.
+        let p0 = policy
+            .evaluate_artifact(id1, fx.repo_id)
+            .await
+            .expect("policy B1");
+        let r0 = rules
+            .evaluate_artifact(id1, &rule, true)
+            .await
+            .expect("rule B1");
+        let (s, b) = send(
+            &fx,
+            &admin,
+            "POST",
+            promote_uri.clone(),
+            Some(promote_body.clone()),
+            std::slice::from_ref(&json),
+        )
+        .await;
+        eprintln!(
+            "control: unsigned B1: policy passed={} rule passed={} {:?}; [admin] promote -> {s} {}",
+            p0.passed,
+            r0.passed,
+            r0.violations,
+            text(&b)
+        );
+        assert!(
+            !p0.passed && !r0.passed,
+            "control: unsigned B1 must be refused"
+        );
+        let promoted0: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+        assert!(
+            s.is_success() && promoted0["promoted"] == serde_json::json!(false),
+            "control: /promote of unsigned B1 reaches the gates and is blocked, got {s}"
+        );
+
+        // 2. Admin signs B1 (signs the bytes currently stored).
+        let (s, b) = send(
+            &fx,
+            &admin,
+            "POST",
+            format!("/api/v1/signing/artifacts/{id1}/sign"),
+            None,
+            &[],
+        )
+        .await;
+        eprintln!("[admin] POST sign {id1} -> {s} {}", text(&b));
+        assert!(s.is_success(), "admin signs B1: {s}");
+        // CONTROL 2: signed B1 passes both gates.
+        let p1 = policy
+            .evaluate_artifact(id1, fx.repo_id)
+            .await
+            .expect("policy B1 signed");
+        let r1 = rules
+            .evaluate_artifact(id1, &rule, true)
+            .await
+            .expect("rule B1 signed");
+        eprintln!(
+            "control: signed B1: policy passed={} rule passed={}",
+            p1.passed, r1.passed
+        );
+        assert!(p1.passed && r1.passed, "control: signed B1 passes");
+
+        // 3. Writer overwrites B1 with B2 under the same row (If-Match CAS).
+        let (s, b) = send(
+            &fx,
+            &dev,
+            "PUT",
+            put_uri(PATH),
+            Some(B2.to_vec()),
+            &[octet.clone(), ("if-match", format!("\"{}\"", sha(B1)))],
+        )
+        .await;
+        eprintln!(
+            "[developer] PUT {PATH} B2 with If-Match sha256(B1) -> {s} {}",
+            text(&b)
+        );
+        assert!(s.is_success(), "overwrite with B2: {s}");
+        let (id2, sum2) = row(&fx, PATH).await;
+        eprintln!(
+            "after overwrite: row id unchanged = {}, checksum = sha256(B2): {}",
+            id1 == id2,
+            sum2.trim() == sha(B2)
+        );
+        assert_eq!(sum2.trim(), sha(B2), "the row now holds B2");
+
+        // CONTROL 3: the same B2 bytes at a fresh path are refused.
+        let (s, _) = send(
+            &fx,
+            &dev,
+            "PUT",
+            put_uri(FRESH),
+            Some(B2.to_vec()),
+            std::slice::from_ref(&octet),
+        )
+        .await;
+        assert!(s.is_success(), "upload B2 fresh");
+        let (fresh_id, _) = row(&fx, FRESH).await;
+        let pf = policy
+            .evaluate_artifact(fresh_id, fx.repo_id)
+            .await
+            .expect("policy fresh");
+        let rf = rules
+            .evaluate_artifact(fresh_id, &rule, true)
+            .await
+            .expect("rule fresh");
+        eprintln!(
+            "control: B2 at a fresh path: policy passed={} rule passed={}",
+            pf.passed, rf.passed
+        );
+        assert!(
+            !pf.passed && !rf.passed,
+            "control: unsigned B2 at a fresh path is refused"
+        );
+
+        // 4. The finding: B2 at the signed row.
+        let p2 = policy
+            .evaluate_artifact(id2, fx.repo_id)
+            .await
+            .expect("policy B2");
+        let r2 = rules
+            .evaluate_artifact(id2, &rule, true)
+            .await
+            .expect("rule B2");
+        let promote_uri2 = format!(
+            "/api/v1/promotion/repositories/{}/artifacts/{id2}/promote",
+            fx.repo_key
+        );
+        let (s_p, b_p) = send(
+            &fx,
+            &admin,
+            "POST",
+            promote_uri2,
+            Some(promote_body.clone()),
+            std::slice::from_ref(&json),
+        )
+        .await;
+        let promoted: serde_json::Value = serde_json::from_slice(&b_p).unwrap_or_default();
+        let target_sum: Option<String> = sqlx::query_scalar(
+            "SELECT checksum_sha256::text FROM artifacts WHERE repository_id = $1 AND path = $2 \
+             AND is_deleted = false",
+        )
+        .bind(target_id)
+        .bind(PATH)
+        .fetch_optional(&fx.pool)
+        .await
+        .unwrap();
+        let landed_b2 = target_sum.as_deref().map(str::trim) == Some(sha(B2).as_str());
+        eprintln!(
+            "B2 at the signed row: policy passed={} gate_results={:?}; rule passed={} violations={:?}",
+            p2.passed, p2.gate_results, r2.passed, r2.violations
+        );
+        eprintln!(
+            "[admin] promote B2 -> {s_p} promoted={} ; target row holds sha256(B2): {landed_b2}",
+            promoted["promoted"]
+        );
+
+        // CONTROL 4: once the admin signs B2, both gates pass it.
+        let (s_sign2, _) = send(
+            &fx,
+            &admin,
+            "POST",
+            format!("/api/v1/signing/artifacts/{id2}/sign"),
+            None,
+            &[],
+        )
+        .await;
+        let p3 = policy
+            .evaluate_artifact(id2, fx.repo_id)
+            .await
+            .expect("policy B2 signed");
+        let r3 = rules
+            .evaluate_artifact(id2, &rule, true)
+            .await
+            .expect("rule B2 signed");
+        eprintln!(
+            "control: B2 signed ({s_sign2}): policy passed={} rule passed={}",
+            p3.passed, r3.passed
+        );
+
+        // Teardown.
+        for sql in [
+            "DELETE FROM promotion_rules WHERE source_repo_id = $1",
+            "DELETE FROM scan_policies WHERE repository_id = $1",
+            "DELETE FROM repository_signing_config WHERE repository_id = $1",
+            "DELETE FROM signing_key_audit WHERE signing_key_id IN \
+             (SELECT id FROM signing_keys WHERE repository_id = $1)",
+            "DELETE FROM signing_keys WHERE repository_id = $1",
+        ] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(fx.repo_id)
+                .execute(&fx.pool)
+                .await;
+        }
+        let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+            .bind(target_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            .bind(target_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(target_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(target_dir);
+        tdh::cleanup_user(&fx.pool, admin_id).await;
+        fx.teardown().await;
+
+        let mut failures = Vec::new();
+        if p2.passed {
+            failures.push(
+                "PromotionPolicyService: require_signature passed never-signed B2 on B1's marker"
+                    .to_string(),
+            );
+        }
+        if r2.passed {
+            failures.push(
+                "PromotionRuleService: require_signature passed never-signed B2 on B1's marker"
+                    .to_string(),
+            );
+        }
+        if promoted["promoted"] == serde_json::json!(true) || landed_b2 {
+            failures.push(format!(
+                "POST /promote answered {s_p} promoted={} and the target holds B2: {landed_b2}",
+                promoted["promoted"]
+            ));
+        }
+        assert!(
+            s_sign2.is_success() && p3.passed && r3.passed,
+            "control: B2 signed passes both gates ({s_sign2}, policy {}, rule {})",
+            p3.passed,
+            r3.passed
+        );
+        assert!(
+            failures.is_empty(),
+            "require_signature passed bytes nobody signed:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    /// The same for a verified CEP-27 publish attestation, the other thing
+    /// `require_signature` accepts. The record does not name the bytes it was
+    /// verified against, so it may be read only while no other bytes can be
+    /// written under the attested row. A conda path is immutable through the
+    /// generic route: an If-Match overwrite is refused, and so is an upload
+    /// after a delete, so no bytes land under the row; were one to land, both
+    /// gates must refuse it. Controls: the attested B1 passes both gates, and
+    /// B1 with no attestation is refused.
+    #[tokio::test]
+    async fn require_signature_does_not_pass_bytes_written_over_an_attested_conda_artifact() {
+        const CONDA_PATH: &str = "noarch/bound-1.0-0.conda";
+        let Some(fx) = tdh::Fixture::setup("local", "conda").await else {
+            return;
+        };
+        let (target_id, _target_key, target_dir) =
+            tdh::create_repo(&fx.pool, "local", "conda").await;
+        let dev = bearer(&fx, fx.user_id).await;
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled, require_signature) \
+             VALUES ($1, $2, 'critical', false, false, true, true)",
+        )
+        .bind(format!("bound-att-{}", fx.repo_id))
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("require_signature policy");
+        let rules = PromotionRuleService::new(fx.pool.clone());
+        let rule = rules
+            .create(CreatePromotionRuleInput {
+                name: format!("bound-att-{}", fx.repo_id),
+                source_repo_id: fx.repo_id,
+                target_repo_id: target_id,
+                is_enabled: true,
+                max_cve_severity: None,
+                allowed_licenses: None,
+                require_signature: true,
+                min_staging_hours: None,
+                max_artifact_age_days: None,
+                min_health_score: None,
+                auto_promote: false,
+                accepted_grade_status: Default::default(),
+            })
+            .await
+            .expect("require_signature rule");
+        let policy = PromotionPolicyService::new(fx.pool.clone());
+        let put_uri = format!(
+            "/api/v1/repositories/{}/artifacts/{CONDA_PATH}",
+            fx.repo_key
+        );
+        let octet = ("content-type", "application/octet-stream".to_string());
+
+        let (s, b) = send(
+            &fx,
+            &dev,
+            "PUT",
+            put_uri.clone(),
+            Some(B1.to_vec()),
+            std::slice::from_ref(&octet),
+        )
+        .await;
+        eprintln!("[developer] PUT {CONDA_PATH} B1 -> {s} {}", text(&b));
+        assert!(s.is_success(), "upload B1: {s}");
+        let (id1, sum1) = row(&fx, CONDA_PATH).await;
+        assert_eq!(sum1.trim(), sha(B1));
+        let unattested = policy
+            .evaluate_artifact(id1, fx.repo_id)
+            .await
+            .expect("policy B1 unattested")
+            .passed;
+
+        // The record the conda attestation endpoint writes for a bundle
+        // verified against B1.
+        let record = crate::services::curation::attestation_verify::cep27::verification_record(
+            &crate::services::curation::attestation_verify::AttestationVerdict {
+                state: crate::services::curation::attestation_verify::AttestationState::Verified,
+                identity: Some("publisher@example.com".into()),
+                owner: None,
+                repository: None,
+                issuer: Some("https://issuer.example".into()),
+                error: None,
+                checks_passed: u16::MAX,
+                method: Some("sigstore-key"),
+                key_fingerprint: None,
+                statement_type: None,
+            },
+            chrono::Utc::now(),
+        );
+        sqlx::query(
+            "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+             VALUES ($1, 'conda', jsonb_build_object('attestation_verification', $2::jsonb)) \
+             ON CONFLICT (artifact_id) DO UPDATE \
+             SET metadata = artifact_metadata.metadata \
+                            || jsonb_build_object('attestation_verification', $2::jsonb)",
+        )
+        .bind(id1)
+        .bind(&record)
+        .execute(&fx.pool)
+        .await
+        .expect("attest B1");
+        let p1 = policy
+            .evaluate_artifact(id1, fx.repo_id)
+            .await
+            .expect("policy B1 attested");
+        let r1 = rules
+            .evaluate_artifact(id1, &rule, true)
+            .await
+            .expect("rule B1 attested");
+
+        // Every way the generic route writes new bytes under an existing
+        // row: an If-Match overwrite, and a delete then a plain upload. The
+        // writer is made an administrator so no permission stops either.
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(fx.user_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let dev = bearer(&fx, fx.user_id).await;
+        let (s, b) = send(
+            &fx,
+            &dev,
+            "PUT",
+            put_uri.clone(),
+            Some(B2.to_vec()),
+            &[octet.clone(), ("if-match", format!("\"{}\"", sha(B1)))],
+        )
+        .await;
+        eprintln!(
+            "[developer] PUT {CONDA_PATH} B2 with If-Match sha256(B1) -> {s} {}",
+            text(&b)
+        );
+        if !s.is_success() {
+            let (s, b) = send(&fx, &dev, "DELETE", put_uri.clone(), None, &[]).await;
+            eprintln!("[developer] DELETE {CONDA_PATH} -> {s} {}", text(&b));
+            let (s, b) = send(
+                &fx,
+                &dev,
+                "PUT",
+                put_uri,
+                Some(B2.to_vec()),
+                std::slice::from_ref(&octet),
+            )
+            .await;
+            eprintln!("[developer] PUT {CONDA_PATH} B2 -> {s} {}", text(&b));
+        }
+        let (id2, sum2): (Option<Uuid>, Option<String>) = sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, checksum_sha256::text FROM artifacts \
+             WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
+        )
+        .bind(fx.repo_id)
+        .bind(CONDA_PATH)
+        .fetch_optional(&fx.pool)
+        .await
+        .unwrap()
+        .map_or((None, None), |(id, sum)| (Some(id), Some(sum)));
+        let overwritten =
+            id2 == Some(id1) && sum2.as_deref().map(str::trim) == Some(sha(B2).as_str());
+        let kept: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM artifact_metadata \
+                             WHERE artifact_id = $1 AND metadata ? 'attestation_verification')",
+        )
+        .bind(id1)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        eprintln!(
+            "after the writes: live row = {id2:?} (B1's row: {id1}), holds B2 = {}, \
+             attestation record on B1's row kept = {kept}",
+            sum2.as_deref().map(str::trim) == Some(sha(B2).as_str())
+        );
+        let gates = match id2 {
+            Some(id) => Some((
+                policy
+                    .evaluate_artifact(id, fx.repo_id)
+                    .await
+                    .expect("policy B2")
+                    .passed,
+                rules
+                    .evaluate_artifact(id, &rule, true)
+                    .await
+                    .expect("rule B2")
+                    .passed,
+            )),
+            None => None,
+        };
+        eprintln!("gates on the live row (policy, rule): {gates:?}");
+
+        for sql in [
+            "DELETE FROM promotion_rules WHERE source_repo_id = $1",
+            "DELETE FROM scan_policies WHERE repository_id = $1",
+        ] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(fx.repo_id)
+                .execute(&fx.pool)
+                .await;
+        }
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(target_id)
+            .execute(&fx.pool)
+            .await;
+        let _ = std::fs::remove_dir_all(target_dir);
+        fx.teardown().await;
+
+        assert!(!unattested, "control: unattested B1 must be refused");
+        assert!(
+            p1.passed && r1.passed,
+            "control: attested B1 passes (policy {}, rule {} {:?})",
+            p1.passed,
+            r1.passed,
+            r1.violations
+        );
+        // Bytes written under B1's row must not inherit its attestation;
+        // when no write lands under that row there is nothing to inherit.
+        if overwritten {
+            let (p2, r2) = gates.expect("the row exists");
+            assert!(
+                !p2 && !r2,
+                "require_signature passed B2 on B1's attestation (policy {p2}, rule {r2})"
+            );
+        }
+    }
+}
+
+/// #7521 and #7522: unbinding a key through the config route, and binding a
+/// key of a repository that is being deleted.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod config_route_unbind_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::Bytes;
+    use axum::http::StatusCode;
+
+    async fn repo_key(f: &tdh::Fixture, repository_id: Uuid) -> Uuid {
+        SigningService::new(f.pool.clone(), &f.state.config.jwt_secret)
+            .create_key(CreateKeyRequest {
+                repository_id: Some(repository_id),
+                name: format!("cfg-7521-{}", Uuid::new_v4()),
+                key_type: "rsa".to_string(),
+                algorithm: "rsa2048".to_string(),
+                uid_name: None,
+                uid_email: None,
+                created_by: None,
+            })
+            .await
+            .expect("create signing key")
+            .id
+    }
+
+    async fn send(
+        f: &tdh::Fixture,
+        method: &str,
+        uri: String,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let app = tdh::router_with_auth_ext(
+            super::router(),
+            f.state.clone(),
+            tdh::admin_auth(f.user_id, &f.username),
+        );
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                body.map(|b| Bytes::from(b.to_string())).unwrap_or_default(),
+            ))
+            .unwrap();
+        let (status, body) = tdh::send(app, req).await;
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn post_config(
+        f: &tdh::Fixture,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        send(
+            f,
+            "POST",
+            format!("/repositories/{}/config", f.repo_id),
+            Some(body),
+        )
+        .await
+    }
+
+    async fn stored(f: &tdh::Fixture) -> Option<(Option<Uuid>, bool)> {
+        sqlx::query_as(
+            "SELECT signing_key_id, sign_metadata FROM repository_signing_config \
+             WHERE repository_id = $1",
+        )
+        .bind(f.repo_id)
+        .fetch_optional(&f.pool)
+        .await
+        .expect("read signing config")
+    }
+
+    /// An absent `signing_key_id` keeps the bound key, `null` unbinds it and
+    /// leaves the other settings, and the unbound key can then be deleted.
+    #[tokio::test]
+    async fn null_unbinds_the_key_and_absent_keeps_it_7521() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let key = repo_key(&f, f.repo_id).await;
+
+        let (status, body) = post_config(
+            &f,
+            serde_json::json!({"signing_key_id": key, "sign_metadata": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = post_config(&f, serde_json::json!({"sign_packages": true})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            stored(&f).await,
+            Some((Some(key), true)),
+            "absent keeps the key"
+        );
+
+        let (status, body) = post_config(&f, serde_json::json!({"signing_key_id": null})).await;
+        let after_unbind = stored(&f).await;
+        let (get_status, read) = send(
+            &f,
+            "GET",
+            format!("/repositories/{}/config", f.repo_id),
+            None,
+        )
+        .await;
+        let (delete_status, deleted) = send(&f, "DELETE", format!("/keys/{key}"), None).await;
+
+        let _ = sqlx::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
+            .bind(f.repo_id)
+            .execute(&f.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM signing_keys WHERE id = $1")
+            .bind(key)
+            .execute(&f.pool)
+            .await;
+        f.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["signing_key_id"], serde_json::Value::Null, "{body}");
+        assert_eq!(
+            after_unbind,
+            Some((None, true)),
+            "null unbinds, the rest stays"
+        );
+        assert_eq!(get_status, StatusCode::OK, "{read}");
+        assert_eq!(read["signing_key_id"], serde_json::Value::Null, "{read}");
+        assert_eq!(read["key"], serde_json::Value::Null, "{read}");
+        assert_eq!(read["sign_packages"], true, "{read}");
+        assert_eq!(
+            delete_status,
+            StatusCode::OK,
+            "the unbound key deletes: {deleted}"
+        );
+    }
+
+    /// A key of a repository with a delete job in flight is refused, its
+    /// delete would otherwise fail on the new binding.
+    #[tokio::test]
+    async fn a_key_of_a_repository_being_deleted_is_refused_7522() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (other, other_key, other_dir) = tdh::create_repo(&f.pool, "local", "generic").await;
+        let key = repo_key(&f, other).await;
+        // A pending job nothing in this test claims, as if its worker had not run yet.
+        let job: Uuid = sqlx::query_scalar(
+            "INSERT INTO repository_delete_jobs \
+                 (repository_id, repository_key, storage_backend, storage_path, created_by) \
+             VALUES ($1, $2, 'filesystem', $3, $4) RETURNING id",
+        )
+        .bind(other)
+        .bind(&other_key)
+        .bind(other_dir.to_string_lossy().into_owned())
+        .bind(f.user_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("record delete job");
+
+        let (status, body) = post_config(
+            &f,
+            serde_json::json!({"signing_key_id": key, "sign_metadata": true}),
+        )
+        .await;
+        let after = stored(&f).await;
+
+        for (sql, id) in [
+            (
+                "DELETE FROM repository_signing_config WHERE repository_id = $1",
+                f.repo_id,
+            ),
+            ("DELETE FROM repository_delete_jobs WHERE id = $1", job),
+            ("DELETE FROM repositories WHERE id = $1", other),
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&f.pool).await;
+        }
+        let _ = std::fs::remove_dir_all(&other_dir);
+        f.teardown().await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.to_string().contains("being deleted"),
+            "the refusal says why: {body}"
+        );
+        assert_eq!(after, None, "nothing was bound");
     }
 }

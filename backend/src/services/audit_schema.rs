@@ -419,7 +419,8 @@ mod tests {
                 details::TokenDetails::new(Uuid::new_v4(), Some("ci"), "profile")
                     // Exercise the #3460 mint fields so the drift canary keeps
                     // covering every published property.
-                    .with_expiry(Some(chrono::Utc::now()), true),
+                    .with_expiry(Some(chrono::Utc::now()), true)
+                    .with_owner(Uuid::new_v4()),
             )
             .unwrap(),
         );

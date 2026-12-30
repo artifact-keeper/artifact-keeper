@@ -29,7 +29,7 @@
 use crate::formats::maven::PomProject;
 use crate::services::sbom_service::DependencyInfo;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Inventory completeness verdict for a generated SBOM (#870), extending the
 /// #1153 scan-completeness signal. Rendered into the SBOM as a
@@ -346,7 +346,9 @@ pub fn helm_deps_from_chart(chart: &Value) -> Vec<DependencyInfo> {
 /// found, e.g. `MIT AND PSF-2.0`. When the kept row's license is exactly the
 /// wrapped form of the colliding row's, the unwrapped text is kept, so the
 /// SBOM can emit it as an expression whichever row the query returned first.
-/// Licenses that differ in substance are never swapped.
+/// Licenses that differ in substance are never swapped, but when one scanner's
+/// conjunctive terms are a strict subset of another's (#6458, #7417), the
+/// fuller expression is kept so license policy sees every reported term.
 pub fn merge_dependencies(
     scanner: Vec<DependencyInfo>,
     declared: Vec<DependencyInfo>,
@@ -364,11 +366,7 @@ pub fn merge_dependencies(
         };
         match seen.get(&key) {
             Some(&i) => {
-                if let (Some(kept), Some(other)) = (&out[i].license, &dep.license) {
-                    if is_wrapped_form_of(kept, other) || is_canonical_form_of(kept, other) {
-                        out[i].license = dep.license;
-                    }
-                }
+                merge_license(&mut out[i].license, &dep.license);
             }
             None => {
                 seen.insert(key, out.len());
@@ -377,6 +375,42 @@ pub fn merge_dependencies(
         }
     }
     out
+}
+
+/// Prefer the fuller license expression on a collision (#7417).
+///
+/// Equivalent wrapped/canonical forms are swapped first (#5629, #6379). Then
+/// a missing license is filled in, or a license whose canonical conjunctive
+/// terms are a strict subset of the other's is replaced by the fuller
+/// expression, whichever row came first. Disjoint licenses, and `OR`
+/// alternatives, are never widened: doing so could change a policy verdict.
+fn merge_license(kept: &mut Option<String>, other: &Option<String>) {
+    match (kept.as_ref(), other.as_ref()) {
+        (Some(kept_license), Some(other_license)) => {
+            if is_wrapped_form_of(kept_license, other_license)
+                || is_canonical_form_of(kept_license, other_license)
+            {
+                *kept = other.clone();
+                return;
+            }
+            let kept_terms = license_terms(kept_license);
+            let other_terms = license_terms(other_license);
+            if kept_terms.len() < other_terms.len() && kept_terms.is_subset(&other_terms) {
+                *kept = other.clone();
+            }
+        }
+        (None, Some(_)) => *kept = other.clone(),
+        _ => {}
+    }
+}
+
+/// Canonical conjunctive terms of `license`, or the whole field as one opaque
+/// term when it is not a plain conjunction (#7417).
+fn license_terms(license: &str) -> BTreeSet<String> {
+    crate::services::spdx_licenses::conjunctive_terms(license)
+        .unwrap_or_else(|| vec![license.trim().to_string()])
+        .into_iter()
+        .collect()
 }
 
 /// Whether `wrapped` is the `LicenseRef-` form that
@@ -1008,6 +1042,80 @@ mod tests {
     #[test]
     fn merge_empty_inputs() {
         assert!(merge_dependencies(vec![], vec![]).is_empty());
+    }
+
+    /// #7417 (part 2 of #6458): when two scanners report the same component,
+    /// a row whose conjunctive terms are a strict subset of another's must not
+    /// hide the additional terms from license policy.
+    #[test]
+    fn merge_prefers_the_fuller_conjunctive_license_7417() {
+        let full = "MIT AND LicenseRef-PSF-2.0 AND ISC";
+        let short = "ISC";
+        let purl = "pkg:composer/dtf/joined@1.0.0";
+        for (first, second) in [(full, short), (short, full)] {
+            let out = merge_dependencies(
+                vec![
+                    DependencyInfo {
+                        cpe: Some("cpe:2.3:a:dtf:joined:1.0.0:*:*:*:*:*:*:*".to_string()),
+                        ..licensed(purl, first)
+                    },
+                    licensed(purl, second),
+                ],
+                vec![],
+            );
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].license.as_deref(), Some(full));
+            assert_eq!(
+                out[0].cpe.as_deref(),
+                Some("cpe:2.3:a:dtf:joined:1.0.0:*:*:*:*:*:*:*"),
+                "the kept row's non-license fields stay intact"
+            );
+            assert_eq!(
+                crate::services::spdx_licenses::license_standing(
+                    out[0].license.as_deref().unwrap(),
+                    &["LicenseRef-PSF-2.0".to_string()],
+                    &[]
+                ),
+                crate::services::spdx_licenses::LicenseStanding::Denied,
+                "license policy sees every term"
+            );
+        }
+        // Canonicalisation, parentheses and WITH are handled too.
+        let out = merge_dependencies(
+            vec![
+                licensed("pkg:npm/p@1.0.0", "ISC"),
+                licensed(
+                    "pkg:npm/p@1.0.0",
+                    "(mit WITH Classpath-exception-2.0) AND isc",
+                ),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            out[0].license.as_deref(),
+            Some("(mit WITH Classpath-exception-2.0) AND isc")
+        );
+    }
+
+    #[test]
+    fn merge_does_not_widen_disjoint_or_alternative_licenses_7417() {
+        let purl = "pkg:npm/p@1.0.0";
+        for (first, second) in [
+            ("LicenseRef-Proprietary", "MIT"),
+            ("MIT AND LicenseRef-Acme", "MIT AND ISC"),
+            ("MIT", "MIT OR Apache-2.0"),
+            ("MIT AND ISC", "MIT"),
+        ] {
+            let out =
+                merge_dependencies(vec![licensed(purl, first), licensed(purl, second)], vec![]);
+            assert_eq!(out[0].license.as_deref(), Some(first));
+        }
+        // An absent license is filled in when another scanner reported one.
+        let out = merge_dependencies(
+            vec![dep("p", Some("1.0.0"), Some(purl)), licensed(purl, "ISC")],
+            vec![],
+        );
+        assert_eq!(out[0].license.as_deref(), Some("ISC"));
     }
 
     // ---- declared_deps_from_manifest ----

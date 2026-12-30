@@ -202,10 +202,12 @@ async fn age_hold(
         {
             Some(GateOutcome::AgeGate {
                 review_id,
+                review_status,
                 min_age_days,
                 requested_age_days,
             }) => Some(HoldKind::AgeGate {
                 review_id,
+                review_status,
                 min_age_days,
                 requested_age_days,
             }),

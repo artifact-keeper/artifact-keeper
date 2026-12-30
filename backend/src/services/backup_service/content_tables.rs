@@ -152,6 +152,9 @@ pub(super) const CONTENT_TABLES: &[ContentTable] = &[
     table("sbom_documents", Scope::Artifact),
     table("sbom_components", Scope::SbomDocument),
     table("finding_acknowledgements", Scope::Repository),
+    // Deleted releases storage GC keeps reserved (GHSA-2f3m-rx6c-qp6f): a
+    // restored repository refuses other bytes for them as the source did.
+    table("released_artifact_ledger", Scope::Repository),
 ];
 
 /// Whether `table` is a content table the restore may write (the restore's
@@ -333,6 +336,8 @@ mod tests {
             .contains("t.virtual_repo_id = ANY($1) AND t.member_repo_id = ANY($1)"));
         assert!(export_sql(find("scan_results")).contains("source_scan_id IS NOT NULL"));
         assert!(export_sql(find("sbom_components")).contains("FROM sbom_documents d"));
+        // GHSA-2f3m-rx6c-qp6f: reserved releases travel with their repository.
+        assert!(export_sql(find("released_artifact_ledger")).contains("t.repository_id = ANY($1)"));
     }
 
     #[test]

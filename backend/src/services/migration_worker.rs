@@ -227,6 +227,9 @@ pub struct MigrationWorker {
     /// Optional Cargo sparse-index cache, so retiring a crate row drops its
     /// cached index file as a delete does (#6581).
     index_cache: Option<crate::api::IndexCache>,
+    /// Optional scanner, so an imported artifact is scanned in a target that
+    /// scans uploads (#7403). `None` skips only that step
+    scanner: Option<Arc<crate::services::scanner_service::ScannerService>>,
     /// Repositories this run retired rows in, whose delete steps are owed
     /// and run once at the end of the job (#6581).
     fanout_debt: std::sync::Mutex<std::collections::BTreeSet<Uuid>>,
@@ -252,6 +255,7 @@ impl MigrationWorker {
             search_service: None,
             event_bus: None,
             index_cache: None,
+            scanner: None,
             fanout_debt: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         }
     }
@@ -260,6 +264,15 @@ impl MigrationWorker {
     /// invalidate (#6581). `None` skips only that step.
     pub fn with_index_cache(mut self, index_cache: Option<crate::api::IndexCache>) -> Self {
         self.index_cache = index_cache;
+        self
+    }
+
+    /// Attach the scanner an imported artifact is scanned with (#7403)
+    pub fn with_scanner(
+        mut self,
+        scanner: Option<Arc<crate::services::scanner_service::ScannerService>>,
+    ) -> Self {
+        self.scanner = scanner;
         self
     }
 
@@ -2966,10 +2979,13 @@ impl MigrationWorker {
                         // native publish has since typed (e.g. a `.whl` stored
                         // as `application/zip`).
                         let id: Uuid = sqlx::query_scalar(
-                            r#"
+                            concat!(
+r#"
                             INSERT INTO artifacts (repository_id, path, name, version, size_bytes, checksum_sha256, checksum_sha1, storage_key, content_type, origin)
                             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                            ON CONFLICT (repository_id, path) DO UPDATE SET
+                            ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+crate::services::quarantine_service::upsert_hold_reset_sql!(),
+r#"
                                 name = EXCLUDED.name,
                                 version = EXCLUDED.version,
                                 size_bytes = EXCLUDED.size_bytes,
@@ -2989,6 +3005,7 @@ impl MigrationWorker {
                                 index_pending = false
                             RETURNING id
                             "#,
+),
                         )
                         .bind(repository_id)
                         .bind(&identity.path)
@@ -3002,6 +3019,17 @@ impl MigrationWorker {
                         .bind(&origin)
                         .fetch_one(&mut *tx)
                         .await?;
+                        // GHSA-7jgx-44vm-93pr: an import is not an upload and
+                        // is not held, but other bytes imported over a row
+                        // whose upload hold was still running keep a hold (a
+                        // fresh window) instead of being served at once.
+                        crate::services::quarantine_service::renew_hold_lapsed_by_reset(
+                            &mut tx,
+                            repository_id,
+                            id,
+                        )
+                        .await
+                        .map_err(|e| MigrationError::Other(e.to_string()))?;
                         // #3654: a repository imported before the fix holds
                         // this artifact under the version-less fallback's
                         // `<repo_key>/<source path>` row. Now that the
@@ -3298,6 +3326,20 @@ impl MigrationWorker {
                 if let Some(identity) = &identity {
                     self.index_migrated_artifact(repository_id, &identity.path)
                         .await;
+                }
+
+                // #7403: an import brings no scan of its own, so a target that
+                // scans uploads scans it, behind new uploads, or a
+                // `block_unscanned` policy there refuses it for good
+                if let Some(id) = artifact_id {
+                    crate::services::scanner_service::trigger_scan_of_unscanned_arrival(
+                        &self.db,
+                        self.scanner.clone(),
+                        repository_id,
+                        id,
+                        crate::services::scan_queue::PRIORITY_BACKFILL,
+                    )
+                    .await;
                 }
             }
         }
@@ -10246,6 +10288,112 @@ mod tests {
             .await
     }
 
+    /// #7403: an imported artifact brings no scan, so a target that scans
+    /// uploads scans it. With the durable queue on it waits in the backfill
+    /// band, behind new uploads. In process it is scanned at once. `_queued`
+    /// keeps the queue rows away from other tests' workers
+    #[tokio::test]
+    async fn an_imported_artifact_is_scanned_in_a_target_that_scans_uploads_7403_queued() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut failures = Vec::new();
+        for queued in [true, false] {
+            let (worker, storage, tmp, repo_id, repo_key) =
+                setup_repo_for_import(&pool, "mig7403", "generic").await;
+            sqlx::query(
+                "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
+                     scan_on_proxy, block_on_policy_violation, severity_threshold) \
+                 VALUES ($1, true, true, false, true, 'high')",
+            )
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("scan config");
+            let base = tmp.path().to_string_lossy().into_owned();
+            let registry = Arc::new(
+                StorageRegistry::new(std::collections::HashMap::new(), "filesystem".to_string())
+                    .with_filesystem_bucket_root(&base),
+            );
+            let scanner =
+                crate::services::scanner_service::ScannerService::new_for_test_with_scanners(
+                    pool.clone(),
+                    vec![tdh::upload_probe_scanner()],
+                    storage.clone(),
+                    registry,
+                    base.clone(),
+                    tmp.path()
+                        .join("scan-workspace")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            scanner.set_scan_queue_enabled(queued);
+            let worker = worker.with_scanner(Some(Arc::new(scanner)));
+            let path = "pkg/7403/tool-1.0.bin";
+            let mut files = std::collections::HashMap::new();
+            files.insert(
+                path.to_string(),
+                bytes::Bytes::from_static(b"mig7403-imported"),
+            );
+            transfer_one(&worker, &storage, &files, &repo_key, "generic", path)
+                .await
+                .expect("import");
+            let artifact: Uuid = sqlx::query_scalar(
+                "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+            )
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("imported row");
+            if queued {
+                let jobs: Vec<(String, i16)> =
+                    sqlx::query_as("SELECT kind, priority FROM scan_queue WHERE artifact_id = $1")
+                        .bind(artifact)
+                        .fetch_all(&pool)
+                        .await
+                        .expect("queue rows");
+                let want = vec![(
+                    "hosted_upload".to_string(),
+                    crate::services::scan_queue::PRIORITY_BACKFILL,
+                )];
+                if jobs != want {
+                    failures.push(format!("queued: jobs {jobs:?}, want {want:?}"));
+                }
+            } else {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let scanned = loop {
+                    let done: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM scan_results WHERE artifact_id = $1 \
+                             AND scan_type = 'malware' AND status = 'completed')",
+                    )
+                    .bind(artifact)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("scan rows");
+                    if done || std::time::Instant::now() >= deadline {
+                        break done;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                };
+                if !scanned {
+                    failures.push("in process: the import was never scanned".to_string());
+                }
+            }
+            for sql in [
+                "DELETE FROM scan_queue WHERE artifact_id IN \
+                     (SELECT id FROM artifacts WHERE repository_id = $1)",
+                "DELETE FROM scan_results WHERE repository_id = $1",
+                "DELETE FROM scan_configs WHERE repository_id = $1",
+                "DELETE FROM artifacts WHERE repository_id = $1",
+                "DELETE FROM repositories WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(repo_id).execute(&pool).await;
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// A renamed repo (`repo_mappings`) reads from the source key but must
     /// land under the *target* repo. `process_single_artifact` is the method
     /// that threads the source/target split through the duplicate check,
@@ -12332,6 +12480,83 @@ mod tests {
         );
 
         fx.teardown().await;
+    }
+
+    /// GHSA-7jgx-44vm-93pr (rv-7jgx-a N1, rv-7jgx-b NIT 1): an import is not
+    /// held, but other bytes imported over a row whose upload hold is still
+    /// running get a fresh hold instead of being served at once. Imports
+    /// over a row with no running hold (a first import, a lapsed hold) stay
+    /// unheld, as before.
+    #[tokio::test]
+    async fn test_import_over_a_running_upload_hold_keeps_a_hold() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 60).await;
+        let storage: Arc<dyn StorageBackend> = Arc::new(
+            crate::storage::filesystem::FilesystemStorage::new(fx.storage_dir.to_str().unwrap()),
+        );
+        let worker = MigrationWorker::new(
+            fx.pool.clone(),
+            Arc::new(StorageRegistry::new(
+                std::collections::HashMap::new(),
+                "filesystem".to_string(),
+            )),
+            WorkerConfig::default(),
+            CancellationToken::new(),
+        );
+        let path = "corp/1.0/held.bin";
+        let import = |body: &'static [u8]| {
+            let mut files = std::collections::HashMap::new();
+            files.insert(path.to_string(), bytes::Bytes::from_static(body));
+            let (worker, storage, key) = (&worker, &storage, fx.repo_key.clone());
+            async move {
+                transfer_one(worker, storage, &files, &key, "generic", path)
+                    .await
+                    .expect("import");
+            }
+        };
+        let hold = || async {
+            tdh::live_hold_at(&fx.pool, fx.repo_id, path)
+                .await
+                .expect("the imported row")
+        };
+        let set_upload_hold = |id: Uuid, secs: i64| {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = 'quarantined', \
+                 quarantine_source = 'upload', \
+                 quarantine_until = NOW() + make_interval(secs => $2) WHERE id = $1",
+            )
+            .bind(id)
+            .bind(secs as f64)
+            .execute(&fx.pool)
+        };
+
+        import(b"import-v1").await;
+        let (id, first, _) = hold().await;
+        set_upload_hold(id, 3000)
+            .await
+            .expect("a running upload hold");
+        import(b"import-v2").await;
+        let (_, over_running, until) = hold().await;
+        set_upload_hold(id, -60)
+            .await
+            .expect("a lapsed upload hold");
+        import(b"import-v3").await;
+        let (_, over_lapsed, _) = hold().await;
+        fx.teardown().await;
+
+        assert_eq!(first, None, "a first import is not held");
+        assert_eq!(over_running.as_deref(), Some("quarantined"));
+        assert!(
+            tdh::is_fresh_hour_hold(until),
+            "other bytes over a running hold get a fresh window, got {until:?}"
+        );
+        assert_eq!(
+            over_lapsed, None,
+            "an import over a lapsed hold is not held"
+        );
     }
 
     /// A Nexus npm tarball whose version is a numeric prerelease

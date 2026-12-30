@@ -475,6 +475,9 @@ async fn download_by_path(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
+            .await?;
 
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
 
@@ -523,6 +526,12 @@ async fn upload_artifact(
         return Err((StatusCode::BAD_REQUEST, "Empty artifact file").into_response());
     }
 
+    // Storage drops empty and `.` segments, so another spelling of a
+    // published path would pass the duplicate check below and overwrite the
+    // published object.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
+
     // Validate path via format handler
     let path_info = SbtHandler::parse_path(&artifact_path).map_err(|e| {
         (StatusCode::BAD_REQUEST, format!("Invalid SBT path: {}", e)).into_response()
@@ -558,8 +567,6 @@ async fn upload_artifact(
         return Err((StatusCode::CONFLICT, "Artifact already exists at this path").into_response());
     }
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
-
     // Determine content type
     let content_type = if path_info.is_ivy_descriptor {
         "application/xml"
@@ -572,6 +579,16 @@ async fn upload_artifact(
         repo.id,
         super::publish_quota::PublishAt::Path(&artifact_path),
         body.len() as i64,
+    )
+    .await?;
+
+    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
+    super::purge_tombstone_for_republish(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Sbt,
+        repo.id,
+        &artifact_path,
+        &computed_sha256,
     )
     .await?;
 
@@ -640,10 +657,11 @@ async fn upload_artifact(
     .fetch_one(&mut *tx)
     .await
     .map_err(crate::api::handlers::db_err)?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(axum::response::IntoResponse::into_response)?;
     tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -726,33 +744,33 @@ async fn check_exists(
 
     let artifact_path = artifact_path.trim_start_matches('/');
 
-    let artifact = sqlx::query!(
-        r#"
-        SELECT size_bytes, content_type
-        FROM artifacts
-        WHERE repository_id = $1
-          AND is_deleted = false
-          AND path = $2
-        LIMIT 1
-        "#,
-        repo.id,
-        artifact_path
+    let (artifact_id, size_bytes, stored_content_type): (uuid::Uuid, i64, String) = sqlx::query_as(
+        "SELECT id, size_bytes, content_type FROM artifacts \
+         WHERE repository_id = $1 AND is_deleted = false AND path = $2 LIMIT 1",
     )
+    .bind(repo.id)
+    .bind(artifact_path)
     .fetch_optional(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?
     .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
 
-    let content_type = if artifact.content_type.is_empty() {
+    // The same gate as the GET, so a HEAD does not report a file the GET
+    // refuses.
+    crate::services::quarantine_service::check_artifact_download(&state.db, artifact_id)
+        .await
+        .map_err(|e| e.into_response())?;
+
+    let content_type = if stored_content_type.is_empty() {
         "application/octet-stream"
     } else {
-        &artifact.content_type
+        &stored_content_type
     };
 
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, content_type)
-        .header(CONTENT_LENGTH, artifact.size_bytes.to_string())
+        .header(CONTENT_LENGTH, size_bytes.to_string())
         .body(Body::empty())
         .unwrap())
 }
@@ -928,6 +946,76 @@ mod tests {
              row, 'make everything under a -SNAPSHOT directory mutable' passes and \
              Maven's unique-snapshot behaviour is silently destroyed."
         );
+    }
+
+    /// `HEAD /ivy/{repo}/{path}` answers as the GET does: a held or rejected
+    /// file is refused, and a file with no hold (or one that lapsed) is not.
+    #[tokio::test]
+    async fn head_follows_the_download_gate() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        const PATH: &str = "org.example/held/1.0/jars/held-1.0.jar";
+        const JAR: &[u8] = b"a published jar";
+        let Some(fx) = tdh::Fixture::setup("local", "sbt").await else {
+            return;
+        };
+        let artifact_id = tdh::seed_artifact(
+            &fx.state,
+            &fx.pool,
+            &fx.repo_info("local", None),
+            &format!("sbt/{}/{PATH}", fx.repo_id),
+            PATH,
+            "held",
+            "1.0",
+            "application/java-archive",
+            bytes::Bytes::from_static(JAR),
+            fx.user_id,
+        )
+        .await;
+        let uri = format!("/{}/{PATH}", fx.repo_key);
+        let mut seen = Vec::new();
+        for (status, until) in [
+            (None, None),
+            (Some("quarantined"), None),
+            (Some("rejected"), None),
+            (Some("quarantined"), Some(-60_i64)),
+        ] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2, \
+                 quarantine_until = NOW() + $3 * interval '1 second' WHERE id = $1",
+            )
+            .bind(artifact_id)
+            .bind(status)
+            .bind(until)
+            .execute(&fx.pool)
+            .await
+            .expect("set the hold");
+            let (head, _, headers) =
+                tdh::send_with_headers(fx.router_anon(super::router()), tdh::head(uri.clone()))
+                    .await;
+            let (get, _) = tdh::send(fx.router_anon(super::router()), tdh::get(uri.clone())).await;
+            let length = headers
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            seen.push((head, get, length));
+        }
+        fx.teardown().await;
+
+        let size = Some(JAR.len().to_string());
+        assert_eq!(seen[0], (StatusCode::OK, StatusCode::OK, size.clone()));
+        assert_eq!(
+            (seen[1].0, seen[1].1),
+            (StatusCode::CONFLICT, StatusCode::CONFLICT)
+        );
+        assert_ne!(seen[1].2, size, "a held file's size is not reported");
+        assert_eq!(
+            (seen[2].0, seen[2].1),
+            (StatusCode::FORBIDDEN, StatusCode::FORBIDDEN)
+        );
+        assert_ne!(seen[2].2, size, "a rejected file's size is not reported");
+        assert_eq!(seen[3], (StatusCode::OK, StatusCode::OK, size));
     }
 
     #[test]
@@ -1256,6 +1344,59 @@ mod db_cov_tests {
             let _ = tdh::send(app, tdh::get(uri)).await;
         }
         fx.teardown().await;
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: a trashed jar is not published again with other
+    /// bytes, and the refused publish leaves the trashed object untouched.
+    #[tokio::test]
+    async fn publish_of_trashed_jar_with_different_bytes_is_refused() {
+        let Some(fx) = tdh::Fixture::setup("local", "sbt").await else {
+            return;
+        };
+        let uri = format!(
+            "/{}/com.example/trashed_2.13/1.0.0/jars/trashed_2.13-1.0.0.jar",
+            fx.repo_key
+        );
+        let outcome = tdh::republish_over_trashed_release(
+            &fx,
+            super::router,
+            &|body| tdh::put(uri.clone(), bytes::Bytes::copy_from_slice(body)),
+            b"original-trashed-jar-bytes",
+            b"swapped-trashed-jar-bytes!",
+        )
+        .await;
+        fx.teardown().await;
+        outcome.assert_refused_untouched();
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: a trashed Ivy descriptor is not published again
+    /// with other bytes. The classifier does not list `.xml`, which before
+    /// made every Ivy descriptor a mutable index to the trash guard.
+    #[tokio::test]
+    async fn publish_of_trashed_ivy_descriptor_with_different_bytes_is_refused() {
+        let fx = tdh::Fixture::setup("local", "sbt")
+            .await
+            .expect("database required");
+        let uri = format!(
+            "/{}/com.example/trashed_2.13/1.0.0/ivy-1.0.0.xml",
+            fx.repo_key
+        );
+        let original: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ivy-module version="2.0"><info organisation="com.example" module="trashed_2.13" revision="1.0.0"/><dependencies/></ivy-module>
+"#;
+        let swapped: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ivy-module version="2.0"><info organisation="com.example" module="trashed_2.13" revision="1.0.0"/><dependencies><dependency org="evil" name="payload" rev="6.6.6"/></dependencies></ivy-module>
+"#;
+        let outcome = tdh::republish_over_trashed_release(
+            &fx,
+            super::router,
+            &|body| tdh::put(uri.clone(), bytes::Bytes::copy_from_slice(body)),
+            original,
+            swapped,
+        )
+        .await;
+        fx.teardown().await;
+        outcome.assert_refused_untouched();
     }
 }
 

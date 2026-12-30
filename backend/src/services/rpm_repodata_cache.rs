@@ -119,11 +119,16 @@ pub const RPM_REPODATA_CACHE_MAX_MEMBER_SETS: usize = 4;
 ///   delete and promotion.
 /// * `latest_update`: `MAX(updated_at)` over those rows; moves on upload
 ///   and on any row-touching mutation. `None` for an empty repository.
+/// * `row_digest`: a sum of per-row hashes of id and checksum. `updated_at`
+///   is the writing transaction's start time, so an overwrite that commits
+///   after a later-started write moves neither the count nor the maximum
+///   (#6975 FC1). Its checksum moves this sum.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RepodataFingerprint {
     pub repo_ids: Vec<Uuid>,
     pub live_rpm_count: i64,
     pub latest_update: Option<DateTime<Utc>>,
+    pub row_digest: i64,
 }
 
 impl Fingerprint for RepodataFingerprint {
@@ -173,6 +178,10 @@ impl CachedRender for RenderedRepodata {
 
     fn valid_until(&self) -> Option<Instant> {
         self.valid_until
+    }
+
+    fn same_documents(&self, other: &Self) -> bool {
+        self.repomd_xml == other.repomd_xml
     }
 }
 
@@ -251,7 +260,22 @@ impl RpmRepodataCache {
             max_partitions_per_scope: RPM_REPODATA_CACHE_MAX_MEMBER_SETS,
             lock_stripes: RPM_REPODATA_CACHE_MAX_ENTRIES,
             incomplete_ttl: INCOMPLETE_RENDER_TTL,
+            // `repomd.xml` names its documents by checksum (#6975): a client
+            // holding the previous one still fetches the documents it names.
+            keep_previous: true,
         })
+    }
+
+    /// The renders held for `root` of `repo_id` and the member set
+    /// `repo_ids` (the fingerprint's), current first, then the one it
+    /// replaced. For content-addressed documents only (#6975).
+    pub async fn retained_at(
+        &self,
+        repo_id: Uuid,
+        root: &str,
+        repo_ids: Vec<Uuid>,
+    ) -> Vec<Arc<RenderedRepodata>> {
+        self.retained_scoped(repo_id, root, repo_ids).await
     }
 
     /// The cached set for `repo_id`, but only when it was rendered from
@@ -359,6 +383,7 @@ mod tests {
             repo_ids,
             live_rpm_count: count,
             latest_update: chrono::DateTime::from_timestamp(secs, 0),
+            row_digest: 0,
         }
     }
 
@@ -389,6 +414,64 @@ mod tests {
             cacheable: true,
             valid_until: None,
         }
+    }
+
+    async fn retained_tags(cache: &RpmRepodataCache, repo: Uuid) -> Vec<String> {
+        cache
+            .retained_at(repo, "", vec![repo])
+            .await
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.repomd_xml).into_owned())
+            .collect()
+    }
+
+    /// #6975: the render a state change replaced is kept, and a re-render
+    /// of the same documents (an incomplete render retried) does not push
+    /// it out.
+    #[tokio::test]
+    async fn the_replaced_render_is_kept_across_a_same_document_rerender_6975() {
+        let cache = RpmRepodataCache::new();
+        let repo = Uuid::new_v4();
+        for (count, tag, cacheable) in [(1, "a", true), (2, "b", false), (2, "b", true)] {
+            let mut r = rendered(tag);
+            r.cacheable = cacheable;
+            cache
+                .insert(
+                    (repo, String::new(), vec![repo]),
+                    fp(count, 1, vec![repo]),
+                    Arc::new(r),
+                )
+                .await;
+        }
+        assert_eq!(retained_tags(&cache, repo).await, ["repomd-b", "repomd-a"]);
+    }
+
+    /// #6975: over the byte budget, previous renders go before another
+    /// repository's current one.
+    #[tokio::test]
+    async fn previous_renders_are_dropped_before_current_ones_6975() {
+        let one = rendered("a").total_bytes();
+        // Three renders of equal size, one byte over the budget.
+        let cache = RpmRepodataCache::with_limits(8, 3 * one - 1);
+        let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+        for (count, tag) in [(1, "a"), (2, "b")] {
+            cache
+                .insert(
+                    (first, String::new(), vec![first]),
+                    fp(count, 1, vec![first]),
+                    Arc::new(rendered(tag)),
+                )
+                .await;
+        }
+        cache
+            .insert(
+                (second, String::new(), vec![second]),
+                fp(1, 1, vec![second]),
+                Arc::new(rendered("c")),
+            )
+            .await;
+        assert_eq!(retained_tags(&cache, first).await, ["repomd-b"]);
+        assert_eq!(retained_tags(&cache, second).await, ["repomd-c"]);
     }
 
     /// A render carrying a retry deadline is re-rendered once it passes,

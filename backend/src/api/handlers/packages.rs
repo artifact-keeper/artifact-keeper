@@ -93,11 +93,40 @@ impl ResolvedRepoFilter {
         }
     }
 
-    fn visibility(&self, auth: Option<&AuthExtension>) -> RepoVisibility {
+    /// The repositories whose packages this caller is shown.
+    ///
+    /// GHSA-gj2p-hv3v-g2cr: a token's repository list is confinement, not a
+    /// grant. A selector may name any repository when the token is minted, so
+    /// the list alone used to show a restricted token the packages (names,
+    /// versions, metadata, checksums) of private repositories its owner cannot
+    /// read. It is narrowed here to the repositories the owner READS: the
+    /// action-carrying set `sbom::readable_repo_scope` decides, not the
+    /// listing predicate, because this is content metadata. A virtual's
+    /// members were authorized one by one in `resolve_package_filter`.
+    async fn visibility(
+        &self,
+        db: &sqlx::PgPool,
+        auth: Option<&AuthExtension>,
+    ) -> Result<RepoVisibility> {
         if self.report_key.is_some() {
-            RepoVisibility::Ids(self.repo_ids.clone().unwrap_or_default())
-        } else {
-            repo_visibility_for(auth)
+            return Ok(RepoVisibility::Ids(
+                self.repo_ids.clone().unwrap_or_default(),
+            ));
+        }
+        match (repo_visibility_for(auth), auth) {
+            (RepoVisibility::Ids(_), Some(a)) => {
+                let readable = super::sbom::readable_repo_scope(db, a).await?;
+                // `readable` is already within the token's list; an
+                // unrestricted answer cannot come back for a restricted
+                // credential, and reads as nothing if it ever did.
+                Ok(RepoVisibility::Ids(
+                    readable
+                        .as_allowed_repo_ids()
+                        .map(<[Uuid]>::to_vec)
+                        .unwrap_or_default(),
+                ))
+            }
+            (visibility, _) => Ok(visibility),
         }
     }
 }
@@ -272,9 +301,8 @@ pub async fn list_packages(
     Extension(auth): Extension<Option<AuthExtension>>,
     Query(query): Query<ListPackagesQuery>,
 ) -> Result<Json<PackageListResponse>> {
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(24).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 24, 0, 100);
 
     // #3557: the free-text term is a literal substring, so `%`/`_`/`\` in it
     // must match themselves; escaped here and matched under `ESCAPE '\'`.
@@ -302,7 +330,7 @@ pub async fn list_packages(
     // owns. `None` means "no repository filter".
     let filter =
         resolve_package_filter(&state.db, query.repository_key.as_deref(), auth.as_ref()).await?;
-    let visibility = filter.visibility(auth.as_ref());
+    let visibility = filter.visibility(&state.db, auth.as_ref()).await?;
 
     // Per-user repository visibility. The page query binds the visibility
     // parameter at $6 (after repo ids/format/search/offset/limit); the
@@ -502,7 +530,7 @@ pub async fn get_package(
         auth.as_ref(),
     )
     .await?;
-    let visibility = filter.visibility(auth.as_ref());
+    let visibility = filter.visibility(&state.db, auth.as_ref()).await?;
 
     // The visibility parameter is bound at $3, after the package id and context.
     let (clause, bind) = build_visibility_clause_for(&visibility, "r", 3);
@@ -629,7 +657,7 @@ pub async fn get_package_versions(
 
     let filter =
         resolve_package_filter(&state.db, context.repository_key.as_deref(), auth.as_ref()).await?;
-    let visibility = filter.visibility(auth.as_ref());
+    let visibility = filter.visibility(&state.db, auth.as_ref()).await?;
     // Verify the package exists and belongs to a repository visible to the
     // caller. The visibility parameter is bound at $3, after id and context.
     let (clause, bind) = build_visibility_clause_for(&visibility, "r", 3);
@@ -1870,6 +1898,36 @@ mod tests {
             f.teardown().await;
         }
 
+        /// GHSA-gj2p-hv3v-g2cr: a token's repository list is confinement, not
+        /// a grant. A token naming a private repository its owner holds no
+        /// grant on (a selector may name any repository) shows none of its
+        /// packages, on the listing, by id, or by version.
+        #[tokio::test]
+        async fn test_repo_scoped_token_shows_only_what_its_owner_reads() {
+            let Some(f) = tdh::Fixture::setup("local", "npm").await else {
+                return;
+            };
+            let pkg = seed_package(&f.pool, f.repo_id).await;
+            let (outsider, _) = tdh::create_user(&f.pool).await;
+            let token = |user: Uuid| Some(make_auth(user, false, Some(vec![f.repo_id])));
+
+            let listed_to_outsider = visible_total(&f, token(outsider)).await;
+            let by_id = status_of(&f, token(outsider), format!("/{pkg}")).await;
+            let versions = status_of(&f, token(outsider), format!("/{pkg}/versions")).await;
+            // Control: the same token shape for the fixture's user, who
+            // holds a grant.
+            let listed_to_member = visible_total(&f, token(f.user_id)).await;
+            let member_versions = status_of(&f, token(f.user_id), format!("/{pkg}/versions")).await;
+            tdh::cleanup_user(&f.pool, outsider).await;
+            f.teardown().await;
+
+            assert_eq!(listed_to_outsider, 0, "the listing");
+            assert_eq!(by_id, StatusCode::NOT_FOUND, "by id");
+            assert_eq!(versions, StatusCode::NOT_FOUND, "versions");
+            assert_eq!(listed_to_member, 1, "a member's token still lists it");
+            assert_eq!(member_versions, StatusCode::OK);
+        }
+
         // -------------------------------------------------------------------
         // resolve_package_filter: repository_key -> repo id set + report key
         // -------------------------------------------------------------------
@@ -2601,6 +2659,46 @@ mod tests {
                 "untracked package is null, not 0"
             );
             assert!(untracked_listed.is_null());
+        }
+
+        /// #7246: a Docker Hub Remote holding one image under two names counts
+        /// each name's own pulls. A single-name image is recorded under
+        /// `library/<name>`, and both the digest arm and the older path arm
+        /// stay with the pulled name.
+        #[tokio::test]
+        async fn docker_hub_remote_counts_each_names_own_pulls_7246() {
+            let Some(f) = tdh::Fixture::setup("remote", "docker").await else {
+                return;
+            };
+            let digest = "d".repeat(64);
+            seed_remote_version(&f.pool, f.repo_id, "dl-hub", "1", &digest).await;
+            seed_remote_version(&f.pool, f.repo_id, "dl-org/dl-hub", "1", &digest).await;
+            let hub = "v2/library/dl-hub/manifests/1";
+            let org = "v2/dl-org/dl-hub/manifests/1";
+            for path in [hub, org] {
+                sqlx::query(
+                    "INSERT INTO proxy_cache_artifacts \
+                     (repository_id, path, storage_key, metadata_key, size_bytes, checksum_sha256) \
+                     VALUES ($1, $2, $2, $2, 1, $3)",
+                )
+                .bind(f.repo_id)
+                .bind(path)
+                .bind(&digest)
+                .execute(&f.pool)
+                .await
+                .expect("seed proxy cache row");
+            }
+            record_proxy_download(&f.pool, f.repo_id, hub, Some(&digest), None).await;
+            record_proxy_download(&f.pool, f.repo_id, hub, Some(&digest), None).await;
+            record_proxy_download(&f.pool, f.repo_id, hub, None, None).await;
+            record_proxy_download(&f.pool, f.repo_id, org, Some(&digest), None).await;
+
+            let hub_listed = listed_count(&f, "dl-hub").await;
+            let org_listed = listed_count(&f, "dl-org/dl-hub").await;
+            f.teardown().await;
+
+            assert_eq!(hub_listed, 3, "the library/ path counts for dl-hub");
+            assert_eq!(org_listed, 1, "dl-org/dl-hub counts only its own pull");
         }
     }
 }
