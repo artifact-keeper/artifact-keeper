@@ -4502,6 +4502,7 @@ async fn get_package_metadata(
     remove_packument_versions(&mut packument, &held);
     sign_hosted_packument(
         &mut packument,
+        package_name,
         state.npm_signing_service().map(|s| s.as_ref()),
     );
     // The revision `npm unpublish` reads from `GET /{pkg}?write=true` and
@@ -4603,7 +4604,7 @@ async fn get_package_version_metadata(
     // versions keep the signature their upstream gave them.
     if repo.repo_type == RepositoryType::Local || repo.repo_type == RepositoryType::Staging {
         if let Some(signing) = state.npm_signing_service() {
-            sign_npm_version_entry(&mut version_obj, signing);
+            sign_npm_version_entry(&mut version_obj, package_name, version, signing);
         }
     }
 
@@ -5206,6 +5207,7 @@ async fn virtual_member_packument_contribution(
         // (and its cache entry) is stored as one document.
         sign_hosted_packument(
             &mut contribution,
+            package_name,
             state.npm_signing_service().map(|s| s.as_ref()),
         );
         return Ok(Some((contribution, None)));
@@ -9079,7 +9081,11 @@ fn build_npm_version_entry(info: &NpmArtifactInfo) -> serde_json::Value {
 /// Add `dist.signatures` to every version of a packument built from this
 /// instance's hosted artifacts (#6603). Remote packuments are never passed
 /// here: their signatures belong to the upstream key.
-fn sign_hosted_packument(packument: &mut serde_json::Value, signing: Option<&NpmSigningService>) {
+fn sign_hosted_packument(
+    packument: &mut serde_json::Value,
+    package_name: &str,
+    signing: Option<&NpmSigningService>,
+) {
     let Some(signing) = signing else {
         return;
     };
@@ -9089,28 +9095,38 @@ fn sign_hosted_packument(packument: &mut serde_json::Value, signing: Option<&Npm
     else {
         return;
     };
-    for entry in versions.values_mut() {
-        sign_npm_version_entry(entry, signing);
+    for (version_key, entry) in versions.iter_mut() {
+        sign_npm_version_entry(entry, package_name, version_key, signing);
     }
 }
 
 /// Add this instance's signature to one hosted version document, unless it
 /// already carries `dist.signatures` (a proxied version). npm verifies the
 /// base64 DER signature over `{name}@{version}:{integrity}`.
-fn sign_npm_version_entry(entry: &mut serde_json::Value, signing: &NpmSigningService) {
+fn sign_npm_version_entry(
+    entry: &mut serde_json::Value,
+    package_name: &str,
+    version: &str,
+    signing: &NpmSigningService,
+) {
     let Some(obj) = entry.as_object_mut() else {
         return;
     };
-    let name = obj
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let version = obj
+    let doc_name = obj.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+    let doc_version = obj
         .get("version")
         .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+        .unwrap_or_default();
+    if doc_name != package_name || doc_version != version {
+        debug!(
+            route_package = %package_name,
+            route_version = %version,
+            doc_name,
+            doc_version,
+            "skipping npm signature for a version document that disagrees with its route"
+        );
+        return;
+    }
     let Some(integrity) = obj
         .get("dist")
         .and_then(|dist| dist.get("integrity"))
@@ -9126,7 +9142,7 @@ fn sign_npm_version_entry(entry: &mut serde_json::Value, signing: &NpmSigningSer
     {
         return;
     }
-    match signing.sign_version(&name, &version, &integrity) {
+    match signing.sign_version(package_name, version, &integrity) {
         Ok(signature) => {
             if let Some(dist) = obj.get_mut("dist").and_then(|d| d.as_object_mut()) {
                 dist.insert(
@@ -9136,7 +9152,7 @@ fn sign_npm_version_entry(entry: &mut serde_json::Value, signing: &NpmSigningSer
             }
         }
         Err(err) => debug!(
-            package = %name,
+            package = %package_name,
             version = %version,
             error = %err,
             "could not sign a hosted npm version"
@@ -29510,7 +29526,7 @@ mod npm_signing_6603_tests {
             "npm-local",
             &serde_json::Map::new(),
         );
-        super::sign_hosted_packument(&mut packument, Some(signing.as_ref()));
+        super::sign_hosted_packument(&mut packument, "widget", Some(signing.as_ref()));
 
         let version = &packument["versions"]["1.0.0"];
         let signatures = version["dist"]["signatures"]
@@ -29543,7 +29559,7 @@ mod npm_signing_6603_tests {
                 "signatures": [{"keyid": "SHA256:upstream", "sig": "sig"}],
             },
         });
-        super::sign_npm_version_entry(&mut version, signing.as_ref());
+        super::sign_npm_version_entry(&mut version, "widget", "1.0.0", signing.as_ref());
         assert_eq!(
             version["dist"]["signatures"],
             serde_json::json!([{"keyid": "SHA256:upstream", "sig": "sig"}])
