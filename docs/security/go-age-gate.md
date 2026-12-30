@@ -34,16 +34,21 @@ before the local delay expires with a successful HEAD request for that
 version's ZIP under the public proxy's `/cached-only` endpoint. A listing
 alone cannot establish that the ZIP was cached. The index must advance
 past the confirmation before the gate can infer age from an absent entry.
-A list request probes at most one candidate per remote, preferring the
-newest release. A direct ZIP request probes the requested version.
+A list request probes at most one candidate per remote, even if the local
+list is filtered to empty and the upstream list is fetched. Each list
+prefers the newest release. A direct ZIP request probes the requested
+version. Concurrent requests for the same version on one replica share
+the probe and wait for its result to be recorded.
 Both the ordinary ZIP path and the `cached-only/` path must pass the
 remote's upstream filters. Cache-only remotes send no probes. Failed
 probes have a one-minute retry delay. For unknown versions, this delay
 is local to the process and does not start the age clock.
 
 The first request can still return HTTP 451. Retry after the next refresh.
-The worker polls every minute when caught up. Pending reviews are reconciled
-on requests and during the background review sweep.
+Replicas share a PostgreSQL lease for the public index. They fetch one
+page per second while catching up and poll once a minute when caught up.
+If a worker stops during a fetch, another replica can take over after the
+lease expires. Requests and the background sweep reconcile pending reviews.
 
 If coverage is insufficient or the cursor falls more than ten minutes behind,
 the local first observation supplies the fallback clock. A later known

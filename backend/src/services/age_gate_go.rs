@@ -9,12 +9,17 @@ use serde::Deserialize;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use super::cluster_work::{try_acquire_scheduler_lease, SchedulerLease, WorkerIdentity};
 use super::upstream_mode::{instance_forces_cache_only, UpstreamMode};
 
 type Time = DateTime<Utc>;
 type Window = (Time, Time);
 const PROXY: &str = "https://proxy.golang.org";
 const PAGE: usize = 2000;
+const POLL_JOB: &str = "go_module_index";
+const IDLE_SECS: u64 = 60;
+const BACKFILL_SECS: u64 = 1;
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn supports_upstream(url: Option<&str>) -> bool {
     url.is_some_and(|s| s.strip_suffix('/').unwrap_or(s) == PROXY)
@@ -136,18 +141,59 @@ async fn prepare_poll(
     Ok(poll)
 }
 
+// A lease covers the whole poll interval, including empty responses, errors
+// and cancellation. Its TTL exceeds the HTTP timeout. Use a distinct owner per
+// attempt so even a second local poll cannot self-renew past the interval.
+async fn claim_poll(db: &PgPool) -> anyhow::Result<Option<SchedulerLease>> {
+    let owner = format!(
+        "{}:{}",
+        WorkerIdentity::for_process().as_str(),
+        Uuid::new_v4()
+    );
+    Ok(try_acquire_scheduler_lease(db, POLL_JOB, &owner, IDLE_SECS as f64).await?)
+}
+
 /// Poll only when explicitly configured. A short page does not prove coverage
 /// through wall time. Advance only to a timestamp actually seen on the feed.
-async fn poll(db: &PgPool, client: &reqwest::Client) -> anyhow::Result<bool> {
-    let Some((days, window)) = prepare_poll(db, instance_forces_cache_only()).await? else {
+async fn poll<F>(db: &PgPool, fetch: impl FnOnce(Time) -> F) -> anyhow::Result<bool>
+where
+    F: std::future::Future<Output = anyhow::Result<Vec<Entry>>>,
+{
+    // Keep inactive and cache-only deployments out of the lease table.
+    let cache_only = instance_forces_cache_only();
+    if prepare_poll(db, cache_only).await?.is_none() {
+        return Ok(false);
+    }
+    let started = std::time::Instant::now();
+    let Some(lease) = claim_poll(db).await? else {
         return Ok(false);
     };
+    // A previous holder could have advanced the cursor before we claimed,
+    // or a policy could have changed. Only use the post-claim snapshot.
+    let Some((days, window)) = prepare_poll(db, cache_only).await? else {
+        lease.release(db).await;
+        return Ok(false);
+    };
+    // A long wait for a connection or the window lock can consume the lease.
+    // Leave room for the entire request, counting from before the claim.
+    if started.elapsed() + HTTP_TIMEOUT >= Duration::from_secs(IDLE_SECS) {
+        return Ok(false);
+    }
     let floor = Utc::now() - TimeDelta::days(i64::from(days) + 1);
     // Rebuild coverage on a larger policy. Never stretch an existing window
     // backwards without replaying the intervening pages.
     let since = window
         .filter(|(start, _)| *start <= floor)
         .map_or(floor, |(_, end)| end.max(floor));
+    let entries = fetch(since).await?;
+    let Some(end) = checkpoint(&entries) else {
+        ensure!(entries.is_empty(), "Go index page cannot advance safely");
+        return Ok(false);
+    };
+    store_page(db, &lease, window, floor, since, end, &entries).await
+}
+
+async fn fetch_page(client: &reqwest::Client, since: Time) -> anyhow::Result<Vec<Entry>> {
     let mut url = reqwest::Url::parse("https://index.golang.org/index?include=all&limit=2000")?;
     url.query_pairs_mut()
         .append_pair("since", &since.to_rfc3339());
@@ -165,16 +211,12 @@ async fn poll(db: &PgPool, client: &reqwest::Client) -> anyhow::Result<bool> {
         );
         bytes.extend_from_slice(&chunk);
     }
-    let entries = parse_page(&bytes, since, Utc::now())?;
-    let Some(end) = checkpoint(&entries) else {
-        ensure!(entries.is_empty(), "Go index page cannot advance safely");
-        return Ok(false);
-    };
-    store_page(db, window, floor, since, end, &entries).await
+    parse_page(&bytes, since, Utc::now())
 }
 
 async fn store_page(
     db: &PgPool,
+    lease: &SchedulerLease,
     window: Option<Window>,
     floor: Time,
     since: Time,
@@ -225,13 +267,32 @@ async fn store_page(
     .bind(end)
     .execute(&mut *tx)
     .await?;
+    // Fence a slow response after takeover, even if the new worker saw an
+    // empty page and the window did not move. Only a committed full page
+    // shortens the cluster's wait to the backfill interval.
+    let backfill = entries.len() == PAGE;
+    let delay = if backfill { BACKFILL_SECS } else { IDLE_SECS };
+    let updated = sqlx::query(
+        "UPDATE scheduler_leases
+         SET lease_expires_at = statement_timestamp() + make_interval(secs => $3),
+             updated_at = statement_timestamp()
+         WHERE job_name = $1 AND claim_token = $2 AND lease_expires_at > clock_timestamp()",
+    )
+    .bind(POLL_JOB)
+    .bind(lease.lease_claim_token())
+    .bind(delay as f64)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
     tx.commit().await?;
-    Ok(entries.len() == PAGE)
+    Ok(backfill)
 }
 
 pub async fn run(db: PgPool) {
     let client = match super::http_client::base_client_builder()
-        .timeout(Duration::from_secs(20))
+        .timeout(HTTP_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
     {
@@ -242,12 +303,12 @@ pub async fn run(db: PgPool) {
         }
     };
     loop {
-        let seconds = match poll(&db, &client).await {
-            Ok(true) => 1,
-            Ok(false) => 60,
+        let seconds = match poll(&db, |since| fetch_page(&client, since)).await {
+            Ok(true) => BACKFILL_SECS,
+            Ok(false) => IDLE_SECS,
             Err(error) => {
                 tracing::warn!(%error, "Go index refresh failed");
-                60
+                IDLE_SECS
             }
         };
         tokio::time::sleep(Duration::from_secs(seconds)).await;
@@ -258,10 +319,11 @@ pub async fn run(db: PgPool) {
 #[cfg(test)]
 mod poll_tests;
 
-// A failed HEAD for a never-seen name cannot create an observation.
-// Bound these negative results locally until a real observation exists.
+// Share the HEAD and its database write within this process. A failed HEAD
+// for a never-seen name has no observation on which to store its cooldown.
+// Cache only completion here. Age evidence always comes from PostgreSQL.
 type ProbeKey = (Uuid, String, String, String);
-fn cold_failures() -> &'static moka::future::Cache<ProbeKey, ()> {
+fn recent_probes() -> &'static moka::future::Cache<ProbeKey, ()> {
     static CACHE: std::sync::OnceLock<moka::future::Cache<ProbeKey, ()>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| {
@@ -272,9 +334,69 @@ fn cold_failures() -> &'static moka::future::Cache<ProbeKey, ()> {
     })
 }
 
+/// One remote's local and upstream listings share this request budget.
+/// A pass with no candidate leaves the budget available for the next pass.
+#[derive(Default)]
+pub(crate) struct ZipProbeBudget {
+    spent: bool,
+}
+
+impl ZipProbeBudget {
+    pub(crate) async fn confirm<F, Fut>(
+        &mut self,
+        db: &PgPool,
+        repo_id: Uuid,
+        fingerprint: &str,
+        module: &str,
+        versions: &[&str],
+        head: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        if self.spent {
+            return Ok(());
+        }
+        let Some(version) = probe_candidate(db, repo_id, fingerprint, module, versions).await?
+        else {
+            return Ok(());
+        };
+        self.spent = true;
+        confirm_selected(db, repo_id, fingerprint, module, &version, async {
+            head(version.clone()).await
+        })
+        .await
+    }
+}
+
+// Concurrent callers must wait until the evidence is visible. An error
+// or a cancelled initializer leaves the key open for retry.
+async fn confirm_selected(
+    db: &PgPool,
+    repo_id: Uuid,
+    fingerprint: &str,
+    module: &str,
+    version: &str,
+    head: impl std::future::Future<Output = bool>,
+) -> anyhow::Result<()> {
+    let key = (
+        repo_id,
+        fingerprint.to_owned(),
+        module.to_owned(),
+        version.to_owned(),
+    );
+    recent_probes()
+        .try_get_with(key, async {
+            record_probe(db, repo_id, fingerprint, module, version, head.await).await
+        })
+        .await?;
+    Ok(())
+}
+
 /// Try unseen candidates before retrying failed probes. A newest tag which
 /// isn't cached must not starve older releases on every list request.
-pub(crate) async fn probe_candidate(
+async fn probe_candidate(
     db: &PgPool,
     repo_id: Uuid,
     fingerprint: &str,
@@ -285,7 +407,7 @@ pub(crate) async fn probe_candidate(
         .iter()
         .copied()
         .filter(|v| {
-            !cold_failures().contains_key(&(
+            !recent_probes().contains_key(&(
                 repo_id,
                 fingerprint.to_owned(),
                 module.to_owned(),
@@ -313,7 +435,7 @@ pub(crate) async fn probe_candidate(
     .await
 }
 
-pub(crate) async fn record_probe(
+async fn record_probe(
     db: &PgPool,
     repo_id: Uuid,
     fingerprint: &str,
@@ -338,24 +460,11 @@ pub(crate) async fn record_probe(
         .await?;
     } else {
         // A failed probe never creates an observation for a requested name.
-        let updated = sqlx::query("UPDATE age_gate_version_observations SET go_zip_probe_failed_at = now()
+        sqlx::query("UPDATE age_gate_version_observations SET go_zip_probe_failed_at = now()
             WHERE repository_id = $1 AND upstream_fingerprint = $2 AND package_name = $3
               AND package_version = $4 AND go_zip_cached_at IS NULL
               AND (go_zip_probe_failed_at IS NULL OR go_zip_probe_failed_at < now() - interval '1 minute')")
             .bind(repo_id).bind(fingerprint).bind(module).bind(version).execute(db).await?;
-        if updated.rows_affected() == 0 {
-            cold_failures()
-                .insert(
-                    (
-                        repo_id,
-                        fingerprint.to_owned(),
-                        module.to_owned(),
-                        version.to_owned(),
-                    ),
-                    (),
-                )
-                .await;
-        }
     }
     Ok(())
 }
@@ -548,6 +657,162 @@ pub(super) async fn resolve(
 mod tests {
     use super::*;
 
+    async fn probe_pool() -> Option<PgPool> {
+        let db = crate::testing::try_pool_with(1).await?;
+        sqlx::query(
+            "CREATE TEMP TABLE go_module_index (LIKE public.go_module_index INCLUDING ALL)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("CREATE TEMP TABLE age_gate_version_observations (LIKE public.age_gate_version_observations INCLUDING ALL)")
+            .execute(&db).await.unwrap();
+        Some(db)
+    }
+
+    async fn mirror_head(server: &wiremock::MockServer, version: String) -> bool {
+        crate::services::http_client::base_client_builder_without_env_proxy()
+            .build()
+            .unwrap()
+            .head(format!(
+                "{}/cached-only/example.org/m/@v/{version}.zip",
+                server.uri()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    }
+
+    #[tokio::test]
+    async fn local_and_upstream_lists_share_one_zip_probe() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let Some(db) = probe_pool().await else { return };
+        let repo = Uuid::new_v4();
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let head = |version| mirror_head(&server, version);
+        let mut budget = ZipProbeBudget::default();
+        // An empty pass consumes nothing. A miss for the hydrated version
+        // spends the budget even when the upstream lists a different tag.
+        for versions in [&[][..], &["v1.0.0"], &["v2.0.0", "v1.0.0"]] {
+            budget
+                .confirm(&db, repo, "fp", "example.org/m", versions, head)
+                .await
+                .unwrap();
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].url.path().ends_with("/v1.0.0.zip"));
+        assert_eq!(
+            probe_candidate(&db, repo, "fp", "example.org/m", &["v2.0.0"])
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("v2.0.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_zip_requests_share_the_head_and_wait_for_its_evidence() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let Some(db) = probe_pool().await else { return };
+        let repo = Uuid::new_v4();
+        let server = MockServer::start().await;
+        Mock::given(method("HEAD"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let mut leader = Box::pin(confirm_selected(
+            &db,
+            repo,
+            "fp",
+            "example.org/m",
+            "v1.0.0",
+            async {
+                entered.send(()).unwrap();
+                paused.await.unwrap();
+                mirror_head(&server, "v1.0.0".into()).await
+            },
+        ));
+        tokio::select! {
+            result = &mut leader => panic!("unexpected completion: {result:?}"),
+            result = waiting => result.unwrap(),
+        }
+        // Both requests already selected the same version. Force the second
+        // into the shared operation before allowing the first HEAD to run.
+        let mut waiter = Box::pin(confirm_selected(
+            &db,
+            repo,
+            "fp",
+            "example.org/m",
+            "v1.0.0",
+            mirror_head(&server, "v1.0.0".into()),
+        ));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        resume.send(()).unwrap();
+        let read_after_wait = async {
+            waiter.await.unwrap();
+            let confirmed: bool = sqlx::query_scalar("SELECT go_zip_cached_at IS NOT NULL FROM age_gate_version_observations WHERE repository_id = $1")
+                .bind(repo).fetch_one(&db).await.unwrap();
+            assert!(confirmed);
+        };
+        let (result, ()) = tokio::join!(leader, read_after_wait);
+        result.unwrap();
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_probe_allows_a_waiter_to_retry() {
+        let Some(db) = probe_pool().await else { return };
+        let repo = Uuid::new_v4();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let mut leader = Box::pin(confirm_selected(
+            &db,
+            repo,
+            "fp",
+            "example.org/m",
+            "v1.0.0",
+            async {
+                entered.send(()).unwrap();
+                std::future::pending::<bool>().await
+            },
+        ));
+        tokio::select! {
+            result = &mut leader => panic!("unexpected completion: {result:?}"),
+            result = waiting => result.unwrap(),
+        }
+        let mut waiter = Box::pin(confirm_selected(
+            &db,
+            repo,
+            "fp",
+            "example.org/m",
+            "v1.0.0",
+            async { true },
+        ));
+        assert!(futures::poll!(&mut waiter).is_pending());
+        drop(leader);
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM age_gate_version_observations WHERE go_zip_cached_at IS NOT NULL",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+
     #[test]
     fn only_the_public_proxy_can_use_index_evidence() {
         assert!(supports_upstream(Some(PROXY)));
@@ -670,7 +935,8 @@ mod tests {
             timestamp: now,
         };
         super::poll_tests::enable_test_policy(&db).await;
-        store_page(&db, None, floor, floor, now, &[entry])
+        let lease = claim_poll(&db).await.unwrap().unwrap();
+        store_page(&db, &lease, None, floor, floor, now, &[entry])
             .await
             .unwrap();
         sqlx::query("CREATE TEMP TABLE age_gate_version_observations (LIKE public.age_gate_version_observations INCLUDING ALL)").execute(&db).await.unwrap();
@@ -705,7 +971,8 @@ mod tests {
         .unwrap();
         let module = "example.org/M";
         let candidates = ["v4.0.0", "v3.0.0", "v2.0.0", "v1.0.0"];
-        record_probe(&db, repo, "fp", module, "v0.0.1", false)
+        ZipProbeBudget::default()
+            .confirm(&db, repo, "fp", module, &["v0.0.1"], |_| async { false })
             .await
             .unwrap();
         assert_eq!(
