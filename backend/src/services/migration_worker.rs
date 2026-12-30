@@ -224,6 +224,9 @@ pub struct MigrationWorker {
     /// Optional Cargo sparse-index cache, so retiring a crate row drops its
     /// cached index file as a delete does (#6581).
     index_cache: Option<crate::api::IndexCache>,
+    /// Optional scanner, so an imported artifact is scanned in a target that
+    /// scans uploads (#7403). `None` skips only that step
+    scanner: Option<Arc<crate::services::scanner_service::ScannerService>>,
     /// Repositories this run retired rows in, whose delete steps are owed
     /// and run once at the end of the job (#6581).
     fanout_debt: std::sync::Mutex<std::collections::BTreeSet<Uuid>>,
@@ -249,6 +252,7 @@ impl MigrationWorker {
             search_service: None,
             event_bus: None,
             index_cache: None,
+            scanner: None,
             fanout_debt: std::sync::Mutex::new(std::collections::BTreeSet::new()),
         }
     }
@@ -257,6 +261,15 @@ impl MigrationWorker {
     /// invalidate (#6581). `None` skips only that step.
     pub fn with_index_cache(mut self, index_cache: Option<crate::api::IndexCache>) -> Self {
         self.index_cache = index_cache;
+        self
+    }
+
+    /// Attach the scanner an imported artifact is scanned with (#7403)
+    pub fn with_scanner(
+        mut self,
+        scanner: Option<Arc<crate::services::scanner_service::ScannerService>>,
+    ) -> Self {
+        self.scanner = scanner;
         self
     }
 
@@ -3188,6 +3201,20 @@ r#"
                 if let Some(identity) = &identity {
                     self.index_migrated_artifact(repository_id, &identity.path)
                         .await;
+                }
+
+                // #7403: an import brings no scan of its own, so a target that
+                // scans uploads scans it, behind new uploads, or a
+                // `block_unscanned` policy there refuses it for good
+                if let Some(id) = artifact_id {
+                    crate::services::scanner_service::trigger_scan_of_unscanned_arrival(
+                        &self.db,
+                        self.scanner.clone(),
+                        repository_id,
+                        id,
+                        crate::services::scan_queue::PRIORITY_BACKFILL,
+                    )
+                    .await;
                 }
             }
         }
@@ -10120,6 +10147,112 @@ mod tests {
                 None,
             )
             .await
+    }
+
+    /// #7403: an imported artifact brings no scan, so a target that scans
+    /// uploads scans it. With the durable queue on it waits in the backfill
+    /// band, behind new uploads. In process it is scanned at once. `_queued`
+    /// keeps the queue rows away from other tests' workers
+    #[tokio::test]
+    async fn an_imported_artifact_is_scanned_in_a_target_that_scans_uploads_7403_queued() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut failures = Vec::new();
+        for queued in [true, false] {
+            let (worker, storage, tmp, repo_id, repo_key) =
+                setup_repo_for_import(&pool, "mig7403", "generic").await;
+            sqlx::query(
+                "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
+                     scan_on_proxy, block_on_policy_violation, severity_threshold) \
+                 VALUES ($1, true, true, false, true, 'high')",
+            )
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("scan config");
+            let base = tmp.path().to_string_lossy().into_owned();
+            let registry = Arc::new(
+                StorageRegistry::new(std::collections::HashMap::new(), "filesystem".to_string())
+                    .with_filesystem_bucket_root(&base),
+            );
+            let scanner =
+                crate::services::scanner_service::ScannerService::new_for_test_with_scanners(
+                    pool.clone(),
+                    vec![tdh::upload_probe_scanner()],
+                    storage.clone(),
+                    registry,
+                    base.clone(),
+                    tmp.path()
+                        .join("scan-workspace")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            scanner.set_scan_queue_enabled(queued);
+            let worker = worker.with_scanner(Some(Arc::new(scanner)));
+            let path = "pkg/7403/tool-1.0.bin";
+            let mut files = std::collections::HashMap::new();
+            files.insert(
+                path.to_string(),
+                bytes::Bytes::from_static(b"mig7403-imported"),
+            );
+            transfer_one(&worker, &storage, &files, &repo_key, "generic", path)
+                .await
+                .expect("import");
+            let artifact: Uuid = sqlx::query_scalar(
+                "SELECT id FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+            )
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("imported row");
+            if queued {
+                let jobs: Vec<(String, i16)> =
+                    sqlx::query_as("SELECT kind, priority FROM scan_queue WHERE artifact_id = $1")
+                        .bind(artifact)
+                        .fetch_all(&pool)
+                        .await
+                        .expect("queue rows");
+                let want = vec![(
+                    "hosted_upload".to_string(),
+                    crate::services::scan_queue::PRIORITY_BACKFILL,
+                )];
+                if jobs != want {
+                    failures.push(format!("queued: jobs {jobs:?}, want {want:?}"));
+                }
+            } else {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let scanned = loop {
+                    let done: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM scan_results WHERE artifact_id = $1 \
+                             AND scan_type = 'malware' AND status = 'completed')",
+                    )
+                    .bind(artifact)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("scan rows");
+                    if done || std::time::Instant::now() >= deadline {
+                        break done;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                };
+                if !scanned {
+                    failures.push("in process: the import was never scanned".to_string());
+                }
+            }
+            for sql in [
+                "DELETE FROM scan_queue WHERE artifact_id IN \
+                     (SELECT id FROM artifacts WHERE repository_id = $1)",
+                "DELETE FROM scan_results WHERE repository_id = $1",
+                "DELETE FROM scan_configs WHERE repository_id = $1",
+                "DELETE FROM artifacts WHERE repository_id = $1",
+                "DELETE FROM repositories WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(repo_id).execute(&pool).await;
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// A renamed repo (`repo_mappings`) reads from the source key but must

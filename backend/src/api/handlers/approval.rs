@@ -1522,7 +1522,8 @@ pub async fn approve_promotion(
         .await?;
 
         // NO-SCAN-ON-UPLOAD: an approved promotion copies an artifact whose own
-        // scans gated the approval; it is not an upload (#4166 scope).
+        // scans gated the approval; it is not an upload (#4166 scope). A copy
+        // without a carried verdict is scanned in `carry_scan_state_to_promoted`
         // NO-QUOTA-ADMISSION: a promotion copy, not a client publish; whether a
         // promotion is bounded by the target's storage quota is open (#4422).
         sqlx::query(
@@ -1609,7 +1610,7 @@ pub async fn approve_promotion(
     }
 
     let scan_state = super::promotion::carry_scan_state_to_promoted(
-        &state.db,
+        &state,
         artifact.id,
         new_artifact_id,
         target_repo.id,
