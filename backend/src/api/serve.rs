@@ -25,7 +25,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -49,6 +49,11 @@ const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// preface. Peeking returns at once when bytes are buffered, so without a
 /// pause that wait would spin.
 const PREFACE_PEEK_INTERVAL: Duration = Duration::from_millis(5);
+
+/// How long a stop waits for a client that has sent part of a request head
+/// to send the rest (#7510). A connection with no request in flight and no
+/// part of a head is closed at once
+const SHUTDOWN_HEAD_GRACE: Duration = Duration::from_secs(1);
 
 /// What the make-service is called with for each accepted connection. The
 /// `Connected` impl below lets `into_make_service_with_connect_info::<SocketAddr>()`
@@ -286,7 +291,8 @@ pub fn read_somaxconn() -> Option<u32> {
 }
 
 /// Serve `make_service` on `listener` until `shutdown` resolves, then stop
-/// accepting and wait for in-flight connections to finish.
+/// accepting, close every connection with no request in flight and wait for
+/// the requests still in flight (#7510).
 ///
 /// `header_read_timeout` bounds how long an HTTP/1 client may take to send a
 /// complete request head; `None` disables it (the `axum::serve` behaviour).
@@ -365,7 +371,14 @@ async fn serve_connection<S>(
     S::Future: Send + 'static,
 {
     if let Some(timeout) = header_read_timeout {
-        match tokio::time::timeout(timeout, await_protocol_bytes(&stream)).await {
+        let protocol_bytes = tokio::time::timeout(timeout, await_protocol_bytes(&stream));
+        let protocol_bytes = tokio::select! {
+            biased;
+            waited = protocol_bytes => waited,
+            // Nothing to serve yet, so a stop closes the connection (#7510)
+            _ = signal_tx.closed() => return,
+        };
+        match protocol_bytes {
             Ok(Ok(())) => {}
             Ok(Err(_)) => return,
             Err(_) => {
@@ -376,9 +389,15 @@ async fn serve_connection<S>(
     }
 
     let head_pending = Arc::new(AtomicBool::new(false));
-    let io = TokioIo::new(RequestHeadTracker {
-        inner: stream,
-        head_pending: Arc::clone(&head_pending),
+    let conn_io = Arc::new(ConnIo::default());
+    let io = TokioIo::new(StopTracker {
+        inner: RequestHeadTracker {
+            inner: stream,
+            head_pending: Arc::clone(&head_pending),
+        },
+        conn_io: Arc::clone(&conn_io),
+        sniff: [0; 4],
+        sniffed: 0,
     });
 
     let mut builder = Builder::new(TokioExecutor::new());
@@ -386,17 +405,52 @@ async fn serve_connection<S>(
         .http1()
         .timer(TokioTimer::new())
         .header_read_timeout(header_read_timeout);
-    let conn = builder.serve_connection_with_upgrades(io, TowerToHyperService::new(service));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let service = CountInFlight {
+        inner: TowerToHyperService::new(service),
+        in_flight: Arc::clone(&in_flight),
+    };
+    let conn = builder.serve_connection_with_upgrades(io, service);
     tokio::pin!(conn);
 
+    // On a stop hyper closes an idle keep-alive connection but keeps one that
+    // waits for its first request head, or holds part of one, until the
+    // header-read timeout (#7510). Such an HTTP/1 connection is closed here
+    // instead: at once when nothing of a head has arrived, after
+    // `SHUTDOWN_HEAD_GRACE` when part of one has. A request in flight or a
+    // response hyper has not flushed yet keeps it open. HTTP/2 is left to
+    // hyper's GOAWAY
+    let nothing_to_finish =
+        || in_flight.load(Ordering::Acquire) == 0 && !conn_io.unflushed.load(Ordering::Acquire);
     let mut signal_closed = std::pin::pin!(signal_tx.closed());
     let mut shutting_down = false;
+    let mut head_deadline: Option<tokio::time::Instant> = None;
     let result = loop {
         tokio::select! {
             result = conn.as_mut() => break result,
             _ = &mut signal_closed, if !shutting_down => {
                 shutting_down = true;
                 conn.as_mut().graceful_shutdown();
+                // One more poll lets hyper dispatch a head it already holds
+                if let Poll::Ready(result) =
+                    std::future::poll_fn(|cx| Poll::Ready(conn.as_mut().poll(cx))).await
+                {
+                    break result;
+                }
+                if !conn_io.http2.load(Ordering::Relaxed) && nothing_to_finish() {
+                    if !head_pending.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    head_deadline = Some(tokio::time::Instant::now() + SHUTDOWN_HEAD_GRACE);
+                }
+            }
+            _ = tokio::time::sleep_until(head_deadline.unwrap_or_else(tokio::time::Instant::now)),
+                if head_deadline.is_some() =>
+            {
+                head_deadline = None;
+                if nothing_to_finish() {
+                    return;
+                }
             }
         }
     };
@@ -523,6 +577,167 @@ impl AsyncWrite for RequestHeadTracker {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// What a stop needs to know about a connection's IO (#7510)
+#[derive(Default)]
+struct ConnIo {
+    /// The client opened with the HTTP/2 preface
+    http2: AtomicBool,
+    /// hyper has written since it last flushed with nothing left to write,
+    /// so part of a response may still sit in its write buffer
+    unflushed: AtomicBool,
+}
+
+/// Feeds [`ConnIo`] from the reads and writes hyper makes
+struct StopTracker<T> {
+    inner: T,
+    conn_io: Arc<ConnIo>,
+    sniff: [u8; 4],
+    sniffed: usize,
+}
+
+impl<T> StopTracker<T> {
+    fn note_read(&mut self, bytes: &[u8]) {
+        if self.sniffed == self.sniff.len() {
+            return;
+        }
+        let take = (self.sniff.len() - self.sniffed).min(bytes.len());
+        self.sniff[self.sniffed..self.sniffed + take].copy_from_slice(&bytes[..take]);
+        self.sniffed += take;
+        if self.sniffed == self.sniff.len() {
+            let http2 = H2_PREFACE.starts_with(&self.sniff);
+            self.conn_io.http2.store(http2, Ordering::Relaxed);
+        }
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for StopTracker<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) {
+            let this = &mut *self;
+            this.note_read(&buf.filled()[before..]);
+        }
+        poll
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for StopTracker<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.conn_io.unflushed.store(true, Ordering::Release);
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.conn_io.unflushed.store(true, Ordering::Release);
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    /// hyper flushes the socket only once its own write buffer is empty
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let poll = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(poll, Poll::Ready(Ok(()))) {
+            self.conn_io.unflushed.store(false, Ordering::Release);
+        }
+        poll
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// The service hyper calls, counting the requests on a connection that are
+/// still being answered, from the call until their response body is sent or
+/// dropped (#7510)
+struct CountInFlight<S> {
+    inner: TowerToHyperService<S>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl<S> hyper::service::Service<hyper::Request<Incoming>> for CountInFlight<S>
+where
+    S: Service<hyper::Request<Incoming>, Response = Response, Error = Infallible>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = Response;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Response, Infallible>> + Send>>;
+
+    fn call(&self, request: hyper::Request<Incoming>) -> Self::Future {
+        let guard = InFlightGuard::start(&self.in_flight);
+        let response = hyper::service::Service::call(&self.inner, request);
+        Box::pin(async move {
+            let response = response.await?;
+            Ok(response.map(|body| {
+                axum::body::Body::new(InFlightBody {
+                    body,
+                    _guard: guard,
+                })
+            }))
+        })
+    }
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl InFlightGuard {
+    fn start(in_flight: &Arc<AtomicUsize>) -> Self {
+        in_flight.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(in_flight))
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct InFlightBody {
+    body: axum::body::Body,
+    _guard: InFlightGuard,
+}
+
+impl http_body::Body for InFlightBody {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        http_body::Body::poll_frame(Pin::new(&mut self.body), cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        http_body::Body::is_end_stream(&self.body)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::Body::size_hint(&self.body)
     }
 }
 
@@ -1033,5 +1248,252 @@ mod tests {
         assert!(bound.grpc.is_none() && bound.metrics.is_none());
         let err = bind_planned_listeners(&plan, true).await.unwrap_err();
         assert!(err.to_string().contains("GRPC_PORT"), "{err}");
+    }
+
+    /// The header-read timeout of the #7510 tests, far above any bound they
+    /// assert, so only a close on the stop itself passes them
+    const LONG_TIMEOUT: Duration = Duration::from_secs(60);
+    const SLOW_RESPONSE: Duration = Duration::from_millis(500);
+    /// Far more than the socket buffers hold, so most of it waits in hyper's
+    /// write buffer while the client does not read
+    const BIG_BODY: usize = 32 * 1024 * 1024;
+
+    async fn start_stoppable(
+        timeout: Option<Duration>,
+    ) -> (
+        SocketAddr,
+        CancellationToken,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(SLOW_RESPONSE).await;
+                    "slow"
+                }),
+            )
+            .route("/big", get(|| async { vec![b'x'; BIG_BODY] }))
+            .route(
+                "/stream",
+                get(|| async {
+                    let chunks = futures::stream::unfold(0u8, |step| async move {
+                        match step {
+                            0 => Some((Ok::<_, Infallible>("first"), 1)),
+                            1 => {
+                                tokio::time::sleep(SLOW_RESPONSE).await;
+                                Some((Ok("second"), 2))
+                            }
+                            _ => None,
+                        }
+                    });
+                    axum::body::Body::from_stream(chunks)
+                }),
+            );
+        let token = CancellationToken::new();
+        let shutdown = token.clone();
+        let server = tokio::spawn(serve(
+            listener,
+            app.into_make_service(),
+            timeout,
+            async move { shutdown.cancelled().await },
+        ));
+        (addr, token, server)
+    }
+
+    /// Give the server time to accept the test's connections and read what
+    /// they sent, so the stop finds them in its connection tasks
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    /// Stop the server and return how long `serve` took to return.
+    async fn stop(
+        token: CancellationToken,
+        server: tokio::task::JoinHandle<io::Result<()>>,
+    ) -> Duration {
+        let started = Instant::now();
+        token.cancel();
+        tokio::time::timeout(CLOSE_BOUND, server)
+            .await
+            .expect("serve must return soon after the stop, not at the header-read timeout")
+            .unwrap()
+            .unwrap();
+        started.elapsed()
+    }
+
+    /// Read until `needle` arrives, or panic after `CLOSE_BOUND`.
+    async fn read_until(stream: &mut TcpStream, needle: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let deadline = Instant::now() + CLOSE_BOUND;
+        while !String::from_utf8_lossy(&buf).contains(needle) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let n = tokio::time::timeout(left, stream.read(&mut chunk))
+                .await
+                .expect("timed out waiting for the response")
+                .unwrap();
+            assert!(n > 0, "closed before {needle:?}: {buf:?}");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf
+    }
+
+    /// #7510: a connection that has sent nothing, or only part of the HTTP/2
+    /// preface, is closed by a stop instead of holding it until the
+    /// header-read timeout
+    #[tokio::test]
+    async fn a_stop_closes_connections_that_sent_nothing_7510() {
+        let (addr, token, server) = start_stoppable(Some(LONG_TIMEOUT)).await;
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        let mut partial_preface = TcpStream::connect(addr).await.unwrap();
+        partial_preface.write_all(b"PRI * HT").await.unwrap();
+        settle().await;
+
+        stop(token, server).await;
+        assert!(time_until_closed(&mut silent).await.is_some());
+        assert!(time_until_closed(&mut partial_preface).await.is_some());
+    }
+
+    /// #7510: half a request head, on a new connection and on a keep-alive
+    /// connection after a served request, gets a short grace on a stop, not
+    /// the header-read timeout
+    #[tokio::test]
+    async fn a_stop_closes_half_sent_request_heads_after_a_short_grace_7510() {
+        let (addr, token, server) = start_stoppable(Some(LONG_TIMEOUT)).await;
+        let mut half = TcpStream::connect(addr).await.unwrap();
+        half.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
+        let mut reused = TcpStream::connect(addr).await.unwrap();
+        reused
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut reused, "ok").await;
+        reused.write_all(b"GET / HTTP/1.1\r\nHo").await.unwrap();
+        settle().await;
+
+        let took = stop(token, server).await;
+        assert!(
+            took >= SHUTDOWN_HEAD_GRACE / 2,
+            "a half-sent head gets the grace: {took:?}"
+        );
+        assert!(time_until_closed(&mut half).await.is_some());
+        assert!(time_until_closed(&mut reused).await.is_some());
+    }
+
+    /// #7510: with the header-read timeout off, a half-sent head held the
+    /// stop for good
+    #[tokio::test]
+    async fn without_a_timeout_a_stop_still_closes_waiting_connections_7510() {
+        let (addr, token, server) = start_stoppable(None).await;
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        let mut half = TcpStream::connect(addr).await.unwrap();
+        half.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
+        settle().await;
+
+        stop(token, server).await;
+        assert!(time_until_closed(&mut silent).await.is_some());
+        assert!(time_until_closed(&mut half).await.is_some());
+    }
+
+    /// #7510: a head completed within the grace is still answered. Passes on
+    /// the old code too, which waited for any head
+    #[tokio::test]
+    async fn a_head_finished_within_the_grace_is_served_7510() {
+        let (addr, token, server) = start_stoppable(Some(LONG_TIMEOUT)).await;
+        let mut half = TcpStream::connect(addr).await.unwrap();
+        half.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
+        settle().await;
+
+        token.cancel();
+        tokio::time::sleep(SHUTDOWN_HEAD_GRACE / 4).await;
+        half.write_all(b"\r\n").await.unwrap();
+        let (_, response) = time_until_closed(&mut half)
+            .await
+            .expect("closed after the response");
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.ends_with("ok"),
+            "got {response}"
+        );
+        tokio::time::timeout(CLOSE_BOUND, server)
+            .await
+            .expect("serve returns")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// #7510: requests in flight on a stop still finish, a slow handler and
+    /// a response body still streaming after its handler returned. Passes on
+    /// the old code too
+    #[tokio::test]
+    async fn a_stop_lets_requests_in_flight_finish_7510() {
+        let (addr, token, server) = start_stoppable(Some(LONG_TIMEOUT)).await;
+        let mut slow = TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut streaming = TcpStream::connect(addr).await.unwrap();
+        streaming
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        read_until(&mut streaming, "first").await;
+
+        let took = stop(token, server).await;
+        assert!(
+            took >= SLOW_RESPONSE / 2,
+            "returned before the drain: {took:?}"
+        );
+        let (_, slow_response) = time_until_closed(&mut slow).await.unwrap();
+        let slow_response = String::from_utf8_lossy(&slow_response);
+        assert!(
+            slow_response.starts_with("HTTP/1.1 200") && slow_response.ends_with("slow"),
+            "got {slow_response}"
+        );
+        let (_, rest) = time_until_closed(&mut streaming).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&rest).contains("second"),
+            "the streamed body was cut: {rest:?}"
+        );
+    }
+
+    /// #7510: a response hyper holds in its write buffer, after the body is
+    /// done but before a slow client has read it, is not cut by a stop.
+    /// Passes on the old code too
+    #[tokio::test]
+    async fn a_stop_does_not_cut_a_response_still_being_written_7510() {
+        let (addr, token, server) = start_stoppable(Some(LONG_TIMEOUT)).await;
+        let mut big = TcpStream::connect(addr).await.unwrap();
+        big.write_all(b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let mut head = [0u8; 1024];
+        big.read_exact(&mut head).await.unwrap();
+        settle().await;
+
+        token.cancel();
+        let mut rest = Vec::new();
+        tokio::time::timeout(CLOSE_BOUND * 4, big.read_to_end(&mut rest))
+            .await
+            .expect("the response arrives")
+            .unwrap();
+        let body = rest.iter().filter(|&&b| b == b'x').count()
+            + head.iter().filter(|&&b| b == b'x').count();
+        assert_eq!(body, BIG_BODY, "the response body was cut");
+        tokio::time::timeout(CLOSE_BOUND, server)
+            .await
+            .expect("serve returns")
+            .unwrap()
+            .unwrap();
     }
 }

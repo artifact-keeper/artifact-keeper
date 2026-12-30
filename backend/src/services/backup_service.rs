@@ -436,6 +436,24 @@ const REPOSITORIES_SCOPED_EXPORT_SQL: &str =
        CASE WHEN t.curation_target_repo_id = ANY($1) THEN t.curation_target_repo_id END) \
      FROM repositories t";
 
+/// The `api_tokens` export, every parent before the tokens it minted
+/// (`parent_token_id`, GHSA-756c-4f93-5cmr). Restore inserts rows one by one
+/// in export order and the foreign key is checked per row (a non-strict
+/// restore commits each row on its own, so a deferred constraint would not
+/// help), while a plain scan returns rows in heap order, where a parent that
+/// was used or revoked after minting can sit after its child. Ordered by
+/// generation, computed from the links themselves, not by `created_at`, so
+/// the order does not depend on the clock. A LEFT JOIN, so a row the walk
+/// cannot reach from a root (only a hand-made cycle of links could be one)
+/// is still exported, last, instead of silently dropped.
+const API_TOKENS_EXPORT_SQL: &str = "WITH RECURSIVE generation(id, depth) AS ( \
+       SELECT id, 0 FROM api_tokens WHERE parent_token_id IS NULL \
+       UNION ALL \
+       SELECT t.id, g.depth + 1 FROM api_tokens t JOIN generation g ON t.parent_token_id = g.id \
+     ) \
+     SELECT row_to_json(t) FROM api_tokens t LEFT JOIN generation g ON g.id = t.id \
+     ORDER BY g.depth NULLS LAST, t.created_at, t.id";
+
 /// Validate that a table name is in the export allowlist.
 fn validate_export_table(table: &str) -> Result<()> {
     if !ALLOWED_EXPORT_TABLES.contains(&table) {
@@ -1145,11 +1163,9 @@ impl ExtractLimits {
 /// * S3 — `object_store`'s `PathPart` percent-encodes `.` and `..`, so the
 ///   segments stay literal;
 /// * GCS — the key goes through `urlencoding::encode`;
-/// * **Azure — `blob_url` interpolates the raw key into the blob URL with no
-///   encoding at all (`storage/azure.rs`), and URL parsing removes dot
-///   segments, so `../../other-container/x` resolves out of the configured
-///   container.** On that backend a traversal entry is a cross-container write,
-///   not a theoretical one.
+/// * Azure — `validate_blob_key` (`storage/azure.rs`) refuses a key with a dot
+///   segment. The key goes into the blob URL as written, and before that check
+///   `../../other-container/x` resolved out of the configured container.
 ///
 /// Refusing the shape here covers every consumer of the entries at once and
 /// stops the guarantee depending on which backend a deployment happens to run.
@@ -2577,6 +2593,8 @@ impl BackupService {
         // Export table data as JSON array
         let query = if table == "repositories" {
             REPOSITORIES_EXPORT_SQL.to_string()
+        } else if table == "api_tokens" {
+            API_TOKENS_EXPORT_SQL.to_string()
         } else {
             format!("SELECT row_to_json(t) FROM {} t", table)
         };
@@ -3958,6 +3976,10 @@ mod rpm_depth_tests;
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
 mod scope_tests;
+
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod api_token_order_tests;
 
 #[cfg(test)]
 mod test_archives;
@@ -5617,6 +5639,146 @@ mod tests {
     /// The storage keys of the objects the backup read path would capture.
     fn object_keys(objects: Vec<ArtifactObject>) -> Vec<String> {
         objects.into_iter().map(|o| o.storage_key).collect()
+    }
+
+    /// GHSA-g5cx-gp8x-3whr: a restored scan row that names no bytes and is
+    /// older than the artifact's last write is not attributed to the bytes
+    /// the artifact holds now (the rule migration 492 applies to such rows),
+    /// so under `block_unscanned` the artifact still reads as unscanned. A
+    /// restored row written after the artifact's last write is stamped.
+    #[tokio::test]
+    async fn backup_restore_keeps_an_unknown_bytes_scan_unbound() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let _ = std::fs::remove_dir_all(dir);
+        let artifact_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                                    content_type, storage_key) \
+             VALUES ($1, $2, 'restored', 10, $3, 'application/octet-stream', $2) RETURNING id",
+        )
+        .bind(repo_id)
+        .bind(format!("restore-scan/{}", Uuid::new_v4()))
+        .bind(format!("{:064x}", Uuid::new_v4().as_u128()))
+        .fetch_one(&pool)
+        .await
+        .expect("insert artifact");
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'critical', true, false, true)",
+        )
+        .bind(format!("restore-scan-{repo_id}"))
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("policy");
+        // A backup's row: shaped by the table itself, then made to name no
+        // bytes. `old` was created a day before the artifact's last write.
+        let backup_row = |created: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let id: Uuid = sqlx::query_scalar(
+                    "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                               findings_count, completed_at) \
+                     VALUES ($1, $2, 'external', 'completed', 0, NOW()) RETURNING id",
+                )
+                .bind(artifact_id)
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("shape a scan row");
+                let row: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT to_jsonb(sr) || jsonb_build_object('checksum_sha256', NULL, \
+                                                               'created_at', {created}) \
+                     FROM scan_results sr WHERE id = $1"
+                )))
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("row as json");
+                sqlx::query("DELETE FROM scan_results WHERE id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .expect("delete the shaped row");
+                (id, row)
+            }
+        };
+        let (old_id, old_row) = backup_row("NOW() - interval '1 day'").await;
+        let service = service_for(pool.clone());
+        let restored = service
+            .restore_table(
+                "scan_results",
+                serde_json::to_vec(&serde_json::json!([old_row]))
+                    .unwrap()
+                    .as_slice(),
+            )
+            .await
+            .expect("restore the old row");
+        let old_stamp: Option<String> =
+            sqlx::query_scalar("SELECT checksum_sha256 FROM scan_results WHERE id = $1")
+                .bind(old_id)
+                .fetch_one(&pool)
+                .await
+                .expect("old row");
+        let allowed_after_old = crate::services::policy_service::PolicyService::new(pool.clone())
+            .evaluate_artifact(artifact_id, repo_id)
+            .await
+            .expect("evaluate")
+            .allowed;
+
+        let (new_id, new_row) = backup_row("NOW() + interval '1 second'").await;
+        service
+            .restore_table(
+                "scan_results",
+                serde_json::to_vec(&serde_json::json!([new_row]))
+                    .unwrap()
+                    .as_slice(),
+            )
+            .await
+            .expect("restore the newer row");
+        let new_stamped: bool = sqlx::query_scalar(
+            "SELECT sr.checksum_sha256 = a.checksum_sha256 FROM scan_results sr \
+             JOIN artifacts a ON a.id = sr.artifact_id WHERE sr.id = $1",
+        )
+        .bind(new_id)
+        .fetch_one(&pool)
+        .await
+        .expect("new row");
+
+        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM scan_results WHERE artifact_id = $1")
+            .bind(artifact_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM artifacts WHERE id = $1")
+            .bind(artifact_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+
+        assert_eq!(restored.restored, 1, "control: the old row was restored");
+        assert_eq!(
+            old_stamp, None,
+            "a restored scan of unknown bytes was attributed to the current bytes"
+        );
+        assert!(
+            !allowed_after_old,
+            "block_unscanned served the current bytes on a scan of unknown bytes"
+        );
+        assert!(
+            new_stamped,
+            "control: a restored scan written after the artifact's last write is stamped"
+        );
     }
 
     #[tokio::test]

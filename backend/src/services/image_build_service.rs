@@ -11,7 +11,9 @@
 //!
 //! The build runs as the requesting user: a short-lived API token is minted
 //! for them and used as the push credential, then revoked, so repository
-//! permissions apply to the push exactly as they would to `docker push`.
+//! permissions apply to the push exactly as they would to `docker push`. It
+//! keeps the repository restriction of the credential that started the build,
+//! which also bounds the base images the build can pull from this registry.
 //!
 //! Configuration is read from the environment at request time (this keeps
 //! the feature entirely opt-in and leaves `Config` untouched):
@@ -19,7 +21,7 @@
 //! - `AK_BUILDKIT_ADDR`            — buildkitd address (`tcp://buildkitd.image-builder.svc:1234`); unset = builds disabled
 //! - `AK_IMAGE_BUILD_PUSH_REGISTRY` — how buildkitd reaches THIS registry (`artifact-keeper-backend.artifact-keeper.svc:8080`); unset = builds disabled
 //! - `AK_IMAGE_BUILD_REGISTRY_INSECURE` — `true` when that address is plain HTTP (default `true` for a `:8080`-style in-cluster address)
-//! - `AK_IMAGE_BUILD_BASE_ALLOWLIST` — comma-separated base image prefixes; empty = any base image
+//! - `AK_IMAGE_BUILD_BASE_ALLOWLIST` — comma-separated base image prefixes; empty = any base image. With one set, a build with user-written Dockerfile text needs buildkitd 0.11 or newer, which enforces the list (`source_policy`)
 //! - `AK_IMAGE_BUILD_ALLOW_RUN`     — `true` lets a spec carry raw `RUN` lines (default `false`)
 //! - `AK_IMAGE_BUILD_TIMEOUT_SECS`  — per-build wall clock (default 1800)
 //! - `AK_IMAGE_BUILD_MAX_CONCURRENT` — concurrent builds this backend drives (default 2)
@@ -28,6 +30,7 @@
 //! - `AK_IMAGE_BUILD_PIP_INDEX_URL`  — a PyPI index every generated `pip install` uses (this instance's PyPI proxy, so package egress never leaves the registry); unset = pip's default
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -43,7 +46,9 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
+use crate::models::access_scope::AccessScope;
 use crate::services::auth_service::AuthService;
+use crate::services::repo_selector_service::{inherited_token_selector, store_token_selector};
 
 pub const STATUS_QUEUED: &str = "queued";
 pub const STATUS_RUNNING: &str = "running";
@@ -134,7 +139,7 @@ pub struct PackageGroup {
 pub struct ImageBuildSpec {
     /// The image to build on (`python:3.12-slim`); must match the
     /// administrator's base allowlist when one is configured. Ignored when
-    /// `dockerfile` is set (its FROM lines are checked instead).
+    /// `dockerfile` is set (the images it names are checked instead).
     #[serde(default)]
     pub base_image: String,
     /// Install steps, rendered in order.
@@ -145,9 +150,11 @@ pub struct ImageBuildSpec {
     #[serde(default)]
     pub multistage: bool,
     /// A complete Dockerfile replacing the structured fields; accepted only
-    /// when `AK_IMAGE_BUILD_ALLOW_DOCKERFILE=true`. Every FROM must match the
-    /// base allowlist; the spec label is appended so inspection still knows
-    /// what the image came from.
+    /// when `AK_IMAGE_BUILD_ALLOW_DOCKERFILE=true`. Every image it names
+    /// (`FROM`, `COPY --from=`, `RUN --mount=…,from=`) must match the base
+    /// allowlist. It may contain `RUN` whatever `AK_IMAGE_BUILD_ALLOW_RUN`
+    /// says. The spec label is appended so inspection still knows what the
+    /// image came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dockerfile: Option<String>,
     /// Environment variables baked into the image.
@@ -163,7 +170,8 @@ pub struct ImageBuildSpec {
     /// Working directory the image starts in.
     #[serde(default)]
     pub workdir: Option<String>,
-    /// Raw `RUN` lines. Refused unless `AK_IMAGE_BUILD_ALLOW_RUN=true`.
+    /// Raw `RUN` lines added to a structured spec. Refused unless
+    /// `AK_IMAGE_BUILD_ALLOW_RUN=true`.
     #[serde(default)]
     pub run: Vec<String>,
     // --- Legacy shorthand fields, still accepted (and folded into groups by
@@ -230,7 +238,8 @@ pub struct ImageBuildSettings {
     pub registry_insecure: bool,
     pub base_allowlist: Vec<String>,
     pub allow_run: bool,
-    /// Accept whole-Dockerfile specs (default false).
+    /// Accept whole-Dockerfile specs (default false). This includes their
+    /// `RUN` lines: `allow_run` governs structured specs only.
     pub allow_dockerfile: bool,
     pub timeout: Duration,
     pub max_concurrent: usize,
@@ -335,6 +344,8 @@ static USER_RE: OnceLock<Regex> = OnceLock::new();
 static NAME_RE: OnceLock<Regex> = OnceLock::new();
 static TAG_RE: OnceLock<Regex> = OnceLock::new();
 static FROM_RE: OnceLock<Regex> = OnceLock::new();
+static HEREDOC_RE: OnceLock<Regex> = OnceLock::new();
+static SYNTAX_IMAGE_RE: OnceLock<Regex> = OnceLock::new();
 
 fn image_ref_re() -> &'static Regex {
     re(
@@ -406,6 +417,20 @@ fn from_re() -> &'static Regex {
         r"(?im)^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?\s*$",
     )
 }
+/// A heredoc marker in its plain form: `<<EOF`, `<<-EOF`, `<<"EOF"`, `3<<EOF`.
+fn heredoc_re() -> &'static Regex {
+    re(
+        &HEREDOC_RE,
+        r#"^[0-9]*<<(-?)(["']?)([A-Za-z0-9_]+)(["']?)$"#,
+    )
+}
+/// Docker's own Dockerfile frontend, which rendered specs use too.
+fn syntax_image_re() -> &'static Regex {
+    re(
+        &SYNTAX_IMAGE_RE,
+        r"^(?:docker\.io/)?docker/dockerfile(?::[A-Za-z0-9_][A-Za-z0-9._-]*)?(?:@sha256:[a-f0-9]{64})?$",
+    )
+}
 
 fn invalid(msg: impl Into<String>) -> AppError {
     AppError::Validation(msg.into())
@@ -413,9 +438,15 @@ fn invalid(msg: impl Into<String>) -> AppError {
 
 /// Maximum Dockerfile override size.
 const MAX_DOCKERFILE_BYTES: usize = 64 * 1024;
+/// Maximum lines of a Dockerfile override that is checked against an
+/// allowlist. [`dockerfile_images`] reads on from every line, so its cost
+/// grows with the square of this.
+const MAX_DOCKERFILE_LINES: usize = 4000;
 
 /// The base images a Dockerfile override builds on: every `FROM` that does
-/// not name an earlier stage's alias (and is not `scratch`).
+/// not name an earlier stage's alias (and is not `scratch`). A quick read of
+/// single lines, for when no allowlist has to be enforced; see
+/// [`dockerfile_images`].
 pub fn dockerfile_base_images(dockerfile: &str) -> Vec<String> {
     let mut aliases: Vec<String> = Vec::new();
     let mut bases = Vec::new();
@@ -430,6 +461,309 @@ pub fn dockerfile_base_images(dockerfile: &str) -> Vec<String> {
         }
     }
     bases
+}
+
+/// Blanks inside a Dockerfile line, as BuildKit splits it.
+fn is_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\u{b}' | '\u{c}')
+}
+
+/// The instruction starting at `lines[start]` with its continuation lines
+/// joined the way BuildKit joins them (blank and comment lines in between are
+/// dropped), and the index of the line after it.
+fn join_instruction(lines: &[&str], start: usize) -> (String, usize) {
+    let mut joined = String::new();
+    let mut next = start;
+    while let Some(line) = lines.get(next) {
+        next += 1;
+        let text = line.trim();
+        if next > start + 1 && (text.is_empty() || text.starts_with('#')) {
+            continue;
+        }
+        match line.trim_end().strip_suffix('\\') {
+            Some(head) => joined.push_str(head),
+            None => {
+                joined.push_str(line);
+                break;
+            }
+        }
+    }
+    (joined, next)
+}
+
+/// Split an instruction into its keyword and the rest of the line.
+fn split_keyword(instruction: &str) -> (&str, &str) {
+    let instruction = instruction.trim();
+    let (keyword, rest) = instruction
+        .split_once(is_blank)
+        .unwrap_or((instruction, ""));
+    (keyword, rest.trim())
+}
+
+/// The `--name=value` flags in front of an instruction's arguments, and the
+/// arguments. Quotes and backslashes are resolved as BuildKit resolves them,
+/// so `--from="image"` and `--fr\om=image` both read `--from=image`.
+fn split_flags(line: &str) -> (Vec<String>, &str) {
+    let mut flags = Vec::new();
+    let mut rest = line.trim_start();
+    while rest.starts_with("--") {
+        let mut flag = String::new();
+        let mut quote: Option<char> = None;
+        let mut end = rest.len();
+        let mut chars = rest.char_indices();
+        while let Some((at, c)) = chars.next() {
+            if c == '\\' {
+                flag.extend(chars.next().map(|(_, escaped)| escaped));
+            } else if quote == Some(c) {
+                quote = None;
+            } else if quote.is_none() && (c == '"' || c == '\'') {
+                quote = Some(c);
+            } else if quote.is_none() && c.is_whitespace() {
+                end = at;
+                break;
+            } else {
+                flag.push(c);
+            }
+        }
+        flags.push(flag);
+        rest = rest[end..].trim_start();
+    }
+    (flags, rest)
+}
+
+/// The value of `flag` when it is `--<name>=<value>`.
+fn flag_value<'a>(flag: &'a str, name: &str) -> Option<&'a str> {
+    let (key, value) = flag.strip_prefix("--")?.split_once('=')?;
+    key.eq_ignore_ascii_case(name).then_some(value)
+}
+
+/// The image and the stage name of a `FROM` instruction.
+fn parse_from(instruction: &str) -> Option<(String, Option<String>)> {
+    let (keyword, rest) = split_keyword(instruction);
+    if !keyword.eq_ignore_ascii_case("FROM") {
+        return None;
+    }
+    let (_, args) = split_flags(rest);
+    let args: Vec<&str> = args.split(is_blank).filter(|a| !a.is_empty()).collect();
+    // BuildKit refuses every other argument count.
+    match args[..] {
+        [image] => Some((image.to_string(), None)),
+        [image, keyword, stage] if keyword.eq_ignore_ascii_case("AS") => {
+            Some((image.to_string(), Some(stage.to_string())))
+        }
+        _ => None,
+    }
+}
+
+/// How an image reference may name an earlier stage instead.
+#[derive(Clone, Copy, PartialEq)]
+enum StageRef {
+    Never,
+    Name,
+    NameOrIndex,
+}
+
+/// The instruction behind any `ONBUILD`, and whether there was one.
+fn strip_onbuild(mut instruction: &str) -> (&str, bool) {
+    let mut onbuild = false;
+    loop {
+        let (keyword, rest) = split_keyword(instruction);
+        if !keyword.eq_ignore_ascii_case("ONBUILD") {
+            return (instruction, onbuild);
+        }
+        (instruction, onbuild) = (rest, true);
+    }
+}
+
+/// What an instruction names as an image or an earlier stage: the base of a
+/// `FROM`, `COPY --from=` and the `from=` of a `RUN --mount=`.
+///
+/// Non-ASCII text among the flags is refused. BuildKit reads flags byte by
+/// byte, so part of such a character can end a flag there and not here.
+fn image_sources(instruction: &str) -> Result<Vec<(String, StageRef)>> {
+    let (instruction, onbuild) = strip_onbuild(instruction);
+    let (keyword, rest) = split_keyword(instruction);
+    let is = |name: &str| keyword.eq_ignore_ascii_case(name);
+    if !(is("FROM") || is("COPY") || is("ADD") || is("RUN")) {
+        return Ok(Vec::new());
+    }
+    let (flags, args) = split_flags(rest);
+    if !rest[..rest.len() - args.len()].is_ascii() {
+        return Err(invalid(format!(
+            "the flags of a {} instruction contain a non-ASCII character",
+            keyword.to_uppercase()
+        )));
+    }
+
+    let mut sources: Vec<(String, StageRef)> = if is("FROM") {
+        parse_from(instruction)
+            .map(|(image, _)| (image, StageRef::Name))
+            .into_iter()
+            .collect()
+    } else if is("RUN") {
+        flags
+            .iter()
+            .filter_map(|flag| flag_value(flag, "mount"))
+            // The value is one CSV record, in which a field may be quoted.
+            .flat_map(|mount| mount.split(','))
+            .filter_map(|field| field.split_once('='))
+            .map(|(key, value)| (key.replace('"', ""), value.replace('"', "")))
+            .filter(|(key, _)| key.trim().eq_ignore_ascii_case("from"))
+            .map(|(_, from)| (from.trim().to_string(), StageRef::Name))
+            .collect()
+    } else {
+        flags
+            .iter()
+            .filter_map(|flag| flag_value(flag, "from"))
+            .map(|from| (from.to_string(), StageRef::NameOrIndex))
+            .collect()
+    };
+    if onbuild {
+        // The trigger runs in a later build that starts from this image, where
+        // the stages of this file do not exist.
+        for (_, stage_ref) in &mut sources {
+            *stage_ref = StageRef::Never;
+        }
+    }
+    Ok(sources)
+}
+
+/// A heredoc an instruction may open: the line that ends it and whether that
+/// line may be indented with tabs. `None` when its end is not known.
+type HeredocEnd = Option<(String, bool)>;
+
+/// The heredocs an instruction opens, in order. Unless each `<<` is a marker
+/// in its plain form, and the line has nothing BuildKit's shell lexer would
+/// rewrite first (`$` or a backslash), the answer is one with an unknown end.
+fn heredoc_ends(instruction: &str) -> Vec<HeredocEnd> {
+    if !instruction.contains("<<") {
+        return Vec::new();
+    }
+    if instruction.contains(['$', '\\']) {
+        return vec![None];
+    }
+    instruction
+        .split(is_blank)
+        .filter(|word| word.contains("<<"))
+        .map(|word| {
+            let marker = heredoc_re().captures(word)?;
+            (marker[2] == marker[4]).then(|| (marker[3].to_string(), &marker[1] == "-"))
+        })
+        .collect()
+}
+
+/// Every image a Dockerfile override makes BuildKit pull: each `FROM`,
+/// `COPY --from=` and `RUN --mount=…,from=` that does not name an earlier stage
+/// (and is not `scratch`).
+///
+/// This gives an early, readable error. What it misses, BuildKit refuses to
+/// load: see `source_policy`.
+///
+/// The builder does not have BuildKit's parser, so where the two could read a
+/// file differently this errs towards reporting an image. An image is looked
+/// for on every line, inside heredocs and continued lines too. A stage name
+/// only counts when its `FROM` is certainly an instruction, because a name
+/// that is not a stage is pulled as an image.
+pub fn dockerfile_images(dockerfile: &str) -> Result<Vec<String>> {
+    let lines: Vec<&str> = dockerfile
+        .trim_start_matches('\u{feff}')
+        .split('\n')
+        .collect();
+    if lines.len() > MAX_DOCKERFILE_LINES {
+        return Err(invalid(format!(
+            "dockerfile has more than {MAX_DOCKERFILE_LINES} lines"
+        )));
+    }
+    let mut images = Vec::new();
+    let mut stages: Vec<Option<String>> = Vec::new();
+    let mut open_heredocs: Vec<HeredocEnd> = Vec::new();
+    // Lines before this one continue an instruction that was already read.
+    let mut next_instruction = 0;
+
+    for (i, line) in lines.iter().enumerate() {
+        let text = line.trim();
+        let is_code = !text.is_empty() && !text.starts_with('#');
+        let (instruction, after) = if is_code {
+            join_instruction(&lines, i)
+        } else {
+            (String::new(), i + 1)
+        };
+
+        for (image, stage_ref) in image_sources(&instruction)? {
+            let named = || {
+                stages
+                    .iter()
+                    .flatten()
+                    .any(|stage| stage.eq_ignore_ascii_case(&image))
+            };
+            let numbered = || image.parse::<usize>().is_ok_and(|n| n < stages.len());
+            let is_stage = match stage_ref {
+                StageRef::Never => false,
+                StageRef::Name => named(),
+                StageRef::NameOrIndex => named() || numbered(),
+            };
+            if !is_stage && image != "scratch" {
+                images.push(image);
+            }
+        }
+
+        if i < next_instruction {
+            continue;
+        }
+        if let Some(end) = open_heredocs.first() {
+            // Exact, so a line that ends in `\r` closes nothing.
+            let ends_here = end.as_ref().is_some_and(|(name, tabs)| {
+                name == if *tabs {
+                    line.trim_start_matches('\t')
+                } else {
+                    *line
+                }
+            });
+            if ends_here {
+                open_heredocs.remove(0);
+            }
+            continue;
+        }
+        next_instruction = after;
+        open_heredocs = heredoc_ends(&instruction);
+        if let Some((_, stage)) = parse_from(&instruction) {
+            stages.push(stage);
+        }
+    }
+    Ok(images)
+}
+
+/// Refuse parser directives that would make the image check meaningless: a
+/// `syntax` frontend is an image that builds whatever it likes, and `escape`
+/// changes which lines are joined.
+fn check_directives(dockerfile: &str) -> Result<()> {
+    let text = dockerfile.trim_start_matches('\u{feff}').trim_start();
+    // BuildKit also reads `syntax` from a `//` comment and from a JSON file.
+    if text.starts_with('{') {
+        return Err(invalid("dockerfile must not be a JSON document"));
+    }
+    let header = text
+        .split('\n')
+        .map(str::trim)
+        .take_while(|l| l.is_empty() || l.starts_with('#') || l.starts_with("//"));
+    for line in header {
+        let comment = line.trim_start_matches(['#', '/']);
+        let Some((name, value)) = comment.split_once('=') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.eq_ignore_ascii_case("syntax") && !syntax_image_re().is_match(value) {
+            return Err(invalid(format!(
+                "syntax {value:?} is not allowed; only docker/dockerfile may be the frontend"
+            )));
+        }
+        if name.eq_ignore_ascii_case("escape") && value != "\\" {
+            return Err(invalid(
+                "the escape directive is not allowed; continue lines with a backslash",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_package(manager: PackageManager, p: &str) -> Result<()> {
@@ -488,25 +822,29 @@ pub fn validate_spec(spec: &ImageBuildSpec, settings: &ImageBuildSettings) -> Re
         if text.contains('\0') {
             return Err(invalid("dockerfile must not contain NUL bytes"));
         }
-        let bases = dockerfile_base_images(text);
-        if bases.is_empty() {
+        let images = if settings.base_allowlist.is_empty() {
+            dockerfile_base_images(text)
+        } else {
+            check_directives(text)?;
+            dockerfile_images(text)?
+        };
+        if images.is_empty() {
             return Err(invalid("dockerfile has no FROM instruction"));
         }
-        for base in &bases {
-            let unpinned = base.trim_start_matches('$');
-            if base.contains('$') {
+        for image in &images {
+            if image.contains('$') {
                 return Err(invalid(format!(
-                    "FROM {base:?} uses a variable; name the base image literally so it can be checked"
+                    "image {image:?} uses a variable; name the image literally so it can be checked"
                 )));
             }
-            if !image_ref_re().is_match(unpinned) {
+            if !image_ref_re().is_match(image) {
                 return Err(invalid(format!(
-                    "FROM {base:?} is not a valid image reference"
+                    "image {image:?} is not a valid image reference"
                 )));
             }
-            if !settings.base_allowed(unpinned) {
+            if !settings.base_allowed(image) {
                 return Err(invalid(format!(
-                    "FROM {base:?} is not under an allowed prefix ({})",
+                    "image {image:?} is neither an earlier stage nor under an allowed prefix ({})",
                     settings.base_allowlist.join(", ")
                 )));
             }
@@ -623,6 +961,20 @@ pub fn validate_spec(spec: &ImageBuildSpec, settings: &ImageBuildSettings) -> Re
         for r in &spec.run {
             if r.contains('\n') || r.trim().is_empty() {
                 return Err(invalid("RUN lines must be single non-empty lines"));
+            }
+            if settings.base_allowlist.is_empty() {
+                continue;
+            }
+            // An early error; BuildKit enforces it (`source_policy`).
+            for (image, _) in image_sources(&format!("RUN {}", r.trim()))? {
+                // The stage a multistage render adds.
+                let is_stage = spec.multistage && image.eq_ignore_ascii_case("builder");
+                if !is_stage && image != "scratch" && !settings.base_allowed(&image) {
+                    return Err(invalid(format!(
+                        "RUN line mounts image {image:?}, which is not under an allowed prefix ({})",
+                        settings.base_allowlist.join(", ")
+                    )));
+                }
             }
         }
         warnings.push(
@@ -984,6 +1336,8 @@ pub struct BuildJob {
     pub repository_key: String,
     pub user_id: Uuid,
     pub username: String,
+    /// The repositories the credential that started the build may touch.
+    pub access: AccessScope,
 }
 
 /// The image reference buildkitd pushes to, as this registry's OCI API
@@ -1027,6 +1381,140 @@ pub fn buildctl_args(
         "--output".to_string(),
         output,
     ]
+}
+
+/// The first BuildKit release, as (major, minor), whose daemon enforces a
+/// source policy. An older one ignores the policy and reports no error.
+const MIN_POLICY_BUILDKIT: (u64, u64) = (0, 11);
+
+/// The images BuildKit may load for a build, or `None` when nothing has to be
+/// enforced: no allowlist, or a file rendered without any user-written
+/// Dockerfile text, whose only image was checked when it was submitted.
+fn permitted_images(
+    spec: &serde_json::Value,
+    containerfile: &str,
+    settings: &ImageBuildSettings,
+) -> Result<Option<Vec<String>>> {
+    let user_written = ImageBuildSpec::deserialize(spec)
+        .map_or(true, |s| s.is_dockerfile_override() || !s.run.is_empty());
+    if settings.base_allowlist.is_empty() || !user_written {
+        return Ok(None);
+    }
+    let mut images = dockerfile_images(containerfile)?;
+    images.retain(|image| settings.base_allowed(image));
+    Ok(Some(images))
+}
+
+/// An image reference as BuildKit names it: with the registry, the `library/`
+/// of a Docker official image, and a tag or digest.
+fn full_reference(image: &str) -> String {
+    let (registry, path) = match image.split_once('/') {
+        Some((first, rest)) if first.contains(['.', ':']) || first == "localhost" => (first, rest),
+        _ => ("docker.io", image),
+    };
+    let registry = if registry == "index.docker.io" {
+        "docker.io"
+    } else {
+        registry
+    };
+    let library = if registry == "docker.io" && !path.contains('/') {
+        "library/"
+    } else {
+        ""
+    };
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let tag = if name.contains([':', '@']) {
+        ""
+    } else {
+        ":latest"
+    };
+    format!("{registry}/{library}{path}{tag}")
+}
+
+/// The BuildKit source policy that lets a build load `images` and no other.
+///
+/// The daemon applies it to every source of the build, after its own parser has
+/// read the Dockerfile, so it holds where [`dockerfile_images`] misreads a
+/// file. That includes the image a `# syntax=` line names. The last matching
+/// rule wins, so everything the later rules do not name is denied.
+///
+/// `ADD` from a URL or a Git repository stays allowed: neither is an image, and
+/// a `RUN` line can download the same.
+fn source_policy(images: &[String]) -> serde_json::Value {
+    const DIGEST: &str = "(@sha256:[a-f0-9]{64})?$";
+    let rule = |action: &str, pattern: String| {
+        serde_json::json!({
+            "action": action,
+            "selector": { "identifier": pattern, "match_type": "REGEX" },
+        })
+    };
+    let mut rules = vec![
+        rule("DENY", ".*".to_string()),
+        rule("ALLOW", "^local://".to_string()),
+        rule("ALLOW", "^(https?|git)://".to_string()),
+        // The frontend `check_directives` accepts.
+        rule(
+            "ALLOW",
+            format!(r"^docker-image://docker\.io/docker/dockerfile(:[A-Za-z0-9_.-]+)?{DIGEST}"),
+        ),
+    ];
+    rules.extend(images.iter().map(|image| {
+        let reference = full_reference(image);
+        // Dockerfile frontends before 1.6 leave out an implied `:latest` once
+        // they have added the digest.
+        let (name, tag) = match reference.strip_suffix(":latest") {
+            Some(name) => (name, "(:latest)?"),
+            None => (reference.as_str(), ""),
+        };
+        let name = regex::escape(name);
+        rule("ALLOW", format!("^docker-image://{name}{tag}{DIGEST}"))
+    }));
+    serde_json::json!({ "version": 1, "rules": rules })
+}
+
+/// The daemon's version from `buildctl debug info`, whose first line reads
+/// `BuildKit: github.com/moby/buildkit v0.33.1 <commit>`.
+fn buildkit_version(info: &str) -> Option<(u64, u64)> {
+    let line = info.lines().find_map(|l| l.strip_prefix("BuildKit:"))?;
+    let version = line.split_whitespace().nth(1)?.strip_prefix('v')?;
+    let mut parts = version.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Refuse a daemon that would ignore a source policy, or whose version is not
+/// known. (A daemon older than 0.11 does not answer `debug info` at all.)
+async fn require_policy_support(settings: &ImageBuildSettings) -> Result<()> {
+    let mut cmd = tokio::process::Command::new(&settings.buildctl_path);
+    cmd.arg("--addr")
+        .arg(settings.buildkit_addr.as_deref().unwrap_or_default())
+        .args(["debug", "info"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .map_err(|_| {
+            AppError::ServiceUnavailable(
+                "buildkitd did not report its version within 30 seconds".to_string(),
+            )
+        })?
+        .map_err(|e| {
+            AppError::ServiceUnavailable(format!("could not start {}: {e}", settings.buildctl_path))
+        })?;
+    let version = buildkit_version(&String::from_utf8_lossy(&output.stdout));
+    if output.status.success() && version.is_some_and(|v| v >= MIN_POLICY_BUILDKIT) {
+        return Ok(());
+    }
+    let (major, minor) = MIN_POLICY_BUILDKIT;
+    let found = match version {
+        Some((major, minor)) => format!("it reports {major}.{minor}"),
+        None => format!(
+            "its version could not be read: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    };
+    Err(AppError::ServiceUnavailable(format!(
+        "AK_IMAGE_BUILD_BASE_ALLOWLIST needs buildkitd {major}.{minor} or newer for this build; {found}"
+    )))
 }
 
 /// Spawn `cmd` and stream its stdout and stderr, line by line, to `sink`
@@ -1187,6 +1675,34 @@ fn failure_message(e: &AppError) -> String {
     }
 }
 
+/// How long the push credential outlives the build timeout, for the steps
+/// around the `buildctl` run.
+const PUSH_TOKEN_MARGIN: Duration = Duration::from_secs(300);
+
+/// Narrow a freshly minted push token to the build it is for: the repository
+/// restriction of the credential that started it (GHSA-9g9h-4hm3-qrq5), and an
+/// expiry just past the build timeout, so that a token whose revocation never
+/// ran (the backend stopped) does not stay live for a day.
+async fn narrow_push_token(job: &BuildJob, token_id: Uuid) -> Result<()> {
+    if let AccessScope::Restricted(ids) = &job.access {
+        // An empty selector would mean "unrestricted".
+        if ids.is_empty() {
+            return Err(AppError::Authorization(
+                "the credential that started this build may not access any repository".to_string(),
+            ));
+        }
+        store_token_selector(&job.db, token_id, &inherited_token_selector(ids)).await?;
+    }
+    let lifetime = job.settings.timeout.min(Duration::from_secs(86_400)) + PUSH_TOKEN_MARGIN;
+    let expires_at = Utc::now() + chrono::Duration::seconds(lifetime.as_secs() as i64);
+    sqlx::query("UPDATE api_tokens SET expires_at = LEAST(expires_at, $1) WHERE id = $2")
+        .bind(expires_at)
+        .bind(token_id)
+        .execute(&job.db)
+        .await?;
+    Ok(())
+}
+
 async fn run_build_inner(job: &BuildJob, store: &ImageBuildStore<'_>) -> Result<Option<String>> {
     let settings = &job.settings;
     let push_registry = settings.push_registry.as_deref().ok_or_else(|| {
@@ -1206,6 +1722,14 @@ async fn run_build_inner(job: &BuildJob, store: &ImageBuildStore<'_>) -> Result<
     )
     .await?;
 
+    // Beside the context, not in it: the build must not see or change it.
+    let policy_file = workdir.path().join("source-policy.json");
+    let images = permitted_images(&job.record.spec, &job.record.containerfile, settings)?;
+    if let Some(images) = &images {
+        require_policy_support(settings).await?;
+        tokio::fs::write(&policy_file, source_policy(images).to_string()).await?;
+    }
+
     // The push credential: a short-lived API token for the requesting user,
     // revoked when the build ends whatever happened.
     let auth_service = AuthService::new(job.db.clone(), job.config.clone());
@@ -1217,14 +1741,44 @@ async fn run_build_inner(job: &BuildJob, store: &ImageBuildStore<'_>) -> Result<
             Some(1),
         )
         .await?;
-    let revoke = || async {
-        if let Err(e) = auth_service.revoke_api_token(token_id, job.user_id).await {
-            tracing::warn!(build = %job.record.id, "image build: could not revoke push token: {e}");
+    let result = match narrow_push_token(job, token_id).await {
+        Ok(()) => {
+            let policy_file = images.is_some().then_some(policy_file.as_path());
+            build_and_push(
+                job,
+                store,
+                push_registry,
+                &context_dir,
+                &config_dir,
+                policy_file,
+                &token,
+            )
+            .await
         }
+        Err(e) => Err(e),
     };
+    if let Err(e) = auth_service.revoke_api_token(token_id, job.user_id).await {
+        tracing::warn!(build = %job.record.id, "image build: could not revoke push token: {e}");
+    }
+    result
+}
+
+/// The part of a build that runs while its push credential is live: hand
+/// `token` to `buildctl` and wait for it. The caller revokes the token whatever
+/// this returns.
+async fn build_and_push(
+    job: &BuildJob,
+    store: &ImageBuildStore<'_>,
+    push_registry: &str,
+    context_dir: &Path,
+    config_dir: &Path,
+    policy_file: Option<&Path>,
+    token: &str,
+) -> Result<Option<String>> {
+    let settings = &job.settings;
     tokio::fs::write(
         config_dir.join("config.json"),
-        docker_config_json(push_registry, &job.username, &token),
+        docker_config_json(push_registry, &job.username, token),
     )
     .await?;
 
@@ -1234,7 +1788,11 @@ async fn run_build_inner(job: &BuildJob, store: &ImageBuildStore<'_>) -> Result<
         &job.record.image,
         &job.record.tag,
     );
-    let args = buildctl_args(settings, &context_dir.to_string_lossy(), &push_ref);
+    let mut args = buildctl_args(settings, &context_dir.to_string_lossy(), &push_ref);
+    if let Some(policy_file) = policy_file {
+        args.push("--source-policy-file".to_string());
+        args.push(policy_file.to_string_lossy().into_owned());
+    }
     store
         .append_log(
             job.record.id,
@@ -1253,7 +1811,7 @@ async fn run_build_inner(job: &BuildJob, store: &ImageBuildStore<'_>) -> Result<
         .await?;
 
     let mut cmd = tokio::process::Command::new(&settings.buildctl_path);
-    cmd.args(&args).env("DOCKER_CONFIG", &config_dir).env(
+    cmd.args(&args).env("DOCKER_CONFIG", config_dir).env(
         "BUILDKIT_HOST",
         settings.buildkit_addr.as_deref().unwrap_or_default(),
     );
@@ -1261,9 +1819,7 @@ async fn run_build_inner(job: &BuildJob, store: &ImageBuildStore<'_>) -> Result<
     let status = stream_child(&mut cmd, settings.timeout, |chunk| async move {
         store.append_log(build_id, &chunk).await
     })
-    .await;
-    revoke().await;
-    let status = status?;
+    .await?;
     if !status.success() {
         return Err(AppError::Internal(format!(
             "buildctl exited with {}",
@@ -1576,6 +2132,101 @@ FROM python:3.12-slim
         assert!(validate_spec(&empty, &open).is_err());
     }
 
+    /// `validate_spec` on a Dockerfile override, with only `python:` and
+    /// `registry:8080/` images allowed.
+    fn check_override(dockerfile: &str) -> std::result::Result<(), String> {
+        let mut st = settings();
+        st.allow_dockerfile = true;
+        let s = ImageBuildSpec {
+            dockerfile: Some(dockerfile.into()),
+            ..Default::default()
+        };
+        validate_spec(&s, &st).map(drop).map_err(|e| e.to_string())
+    }
+
+    /// GHSA-r66r-2rg7-w2vq: the allowlist covers every image an override makes
+    /// BuildKit pull, not only the ones on a plain `FROM` line.
+    #[test]
+    fn dockerfile_override_checks_every_image_source() {
+        for refused in [
+            // The control: this one was always refused.
+            "FROM evil.example/x:1",
+            "FROM python:3.12\nCOPY --from=evil.example/x:1 / /opt",
+            "FROM python:3.12\nCOPY --chown=1:1 --from=evil.example/x:1 / /opt",
+            "FROM python:3.12\nCOPY --from=\"evil.example/x:1\" / /opt",
+            "FROM python:3.12\nCOPY --fr\\om=evil.example/x:1 / /opt",
+            "FROM python:3.12\nCOPY --from=$IMAGE / /opt",
+            "FROM python:3.12\nCOPY --from=1 / /opt",
+            "FROM python:3.12\ncopy \\\n  # note\n\n  --from=evil.example/x:1 / /opt",
+            "FROM python:3.12\nRUN --mount=type=bind,from=evil.example/x:1,target=/x true",
+            "FROM python:3.12\nRUN --mount='type=bind,\"from=evil.example/x:1\",target=/x' true",
+            "FROM python:3.12\nRUN --network=none --mount=target=/a\\ b,from=evil.example/x:1 true",
+            "FROM python:3.12\nONBUILD COPY --from=evil.example/x:1 / /opt",
+            "FROM python:3.12 AS ok\nFR\\\nOM evil.example/x:1",
+            "FROM python:3.12 AS ok\r\nFR\\ \r\nOM evil.example/x:1\r\n",
+            "FROM python:3.12 AS ok\nFROM --platform=\"linux/amd64\" evil.example/x:1",
+            // Not a stage: the FROM that seems to name it is not an instruction.
+            "FROM python:3.12\nRUN <<EOF\nFROM python:3.12 AS nginx\nEOF\nFROM nginx",
+            "FROM python:3.12\nRUN echo \\\nFROM python:3.12 AS nginx\nFROM nginx",
+            // An instruction, although the line above it ends in a backslash.
+            "FROM python:3.12\nRUN <<'A\\'\nA\\\nFR\\\nOM evil.example/x:1",
+            // BuildKit reads flags byte by byte: 0xA0, the second byte of
+            // "\u{e0}", ends a flag there, and U+2003 does not.
+            "FROM python:3.12\nRUN --mount=type=cache,target=/c,id=\u{e0}--mount=from=evil.example/x:1,type=bind,target=/x true",
+            "FROM python:3.12\nRUN --mount=type=cache,target=/c,id=a\u{2003}b --mount=type=bind,from=evil.example/x:1,target=/x true",
+            // BuildKit opens a heredoc here, so its FROM names no stage.
+            "FROM python:3.12\nRUN echo ${X:- \\<\\<EOF } <<<x\nFROM python:3.12 AS nginx\nEOF\nFROM nginx",
+            "FROM python:3.12\nRUN cat <<<x\nFROM python:3.12 AS nginx\nFROM nginx",
+            "FROM python:3.12\nRUN <<EOF\nEOF\r\nFROM python:3.12 AS nginx\nEOF\nFROM nginx",
+            // The trigger runs in a build that has no stage of that name.
+            "FROM python:3.12 AS nginx\nFROM python:3.12\nONBUILD COPY --from=nginx / /opt",
+            "FROM python:3.12\nONBUILD COPY --from=0 / /opt",
+            // A stage is only visible to the instructions after it.
+            "FROM python:3.12\nCOPY --from=nginx / /opt\nFROM python:3.12 AS nginx",
+            "# syntax=evil.example/frontend:1\nFROM python:3.12",
+            "#!/bin/x\n#SYNTAX = evil.example/frontend:1\nFROM python:3.12",
+            "\u{feff}# syntax=python:3.12\nFROM python:3.12",
+            "// syntax=evil.example/frontend:1\nFROM python:3.12",
+            "{\"syntax\": \"evil.example/frontend:1\"}\nFROM python:3.12",
+            "# escape=`\nFROM python:3.12",
+        ] {
+            assert!(check_override(refused).is_err(), "accepted:\n{refused}");
+        }
+    }
+
+    #[test]
+    fn dockerfile_override_accepts_ordinary_dockerfiles() {
+        for accepted in [
+            "# syntax=docker/dockerfile:1\nFROM python:3.12",
+            "# syntax=docker.io/docker/dockerfile:1.7-labs\n# escape=\\\nFROM python:3.12",
+            "ARG X=1\nFROM --platform=linux/amd64 python:3.12 AS Build\nRUN make\nFROM scratch\nCOPY --from=build /a /a\nCOPY --from=0 /b /b",
+            "FROM python:3.12\nCOPY --from=registry:8080/tools:1 /t /t",
+            "FROM python:3.12\nCOPY --chown=1:1 caf\u{e9}.txt /t\nLABEL who=\"Ren\u{e9}\"\nONBUILD RUN make",
+            "FROM python:3.12 AS deps\nFROM deps\nRUN --mount=type=cache,target=/c --mount=type=bind,from=deps,target=/d make",
+            "FROM python:3.12 AS build\nRUN <<EOF\nfrom os import path\n# syntax=x\nEOF\nFROM python:3.12\nCOPY --from=build /a /a",
+            "FROM python:3.12\nRUN <<-\"EOF\" cat\n\tx\n\tEOF\nFROM python:3.12 AS late\nFROM late",
+            "FROM python:3.12\nRUN apt-get update \\\n    && apt-get install -y git\nCMD [\"python\"]",
+        ] {
+            assert_eq!(check_override(accepted), Ok(()), "refused:\n{accepted}");
+        }
+    }
+
+    /// Without an allowlist any image and any frontend may be used.
+    #[test]
+    fn dockerfile_override_without_an_allowlist_is_unrestricted() {
+        let mut st = settings();
+        st.allow_dockerfile = true;
+        st.base_allowlist.clear();
+        let s = ImageBuildSpec {
+            dockerfile: Some(
+                "# syntax=example.com/frontend:1\nFROM nginx:1\nCOPY --from=$TOOLS / /x\nRUN <<EOF\nFROM \"Users\" u\nEOF"
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        assert!(validate_spec(&s, &st).is_ok());
+    }
+
     fn sh(script: &str) -> tokio::process::Command {
         let mut c = tokio::process::Command::new("sh");
         c.arg("-c").arg(script);
@@ -1826,6 +2477,180 @@ FROM python:3.12-slim
         assert!(args.contains(&"attest:provenance=mode=max".to_string()));
         assert!(args.last().unwrap().contains("registry.insecure=true"));
         assert!(args.last().unwrap().contains("push=true"));
+    }
+
+    /// What BuildKit's policy engine decides: the last matching rule wins.
+    fn policy_allows(policy: &serde_json::Value, source: &str) -> bool {
+        let mut allowed = true;
+        for rule in policy["rules"].as_array().unwrap() {
+            assert_eq!(rule["selector"]["match_type"], "REGEX");
+            let pattern = rule["selector"]["identifier"].as_str().unwrap();
+            if Regex::new(pattern).unwrap().is_match(source) {
+                allowed = rule["action"] == "ALLOW";
+            }
+        }
+        allowed
+    }
+
+    #[test]
+    fn source_policy_allows_only_the_checked_images() {
+        let digest = format!("@sha256:{}", "a".repeat(64));
+        let policy = source_policy(&[
+            "python:3.12".to_string(),
+            "registry:8080/team/base".to_string(),
+        ]);
+        for source in [
+            "local://context".to_string(),
+            "local://dockerfile".to_string(),
+            "https://example.com/file.tar.gz".to_string(),
+            "git://github.com/org/repo.git".to_string(),
+            "docker-image://docker.io/docker/dockerfile:1".to_string(),
+            format!("docker-image://docker.io/docker/dockerfile:1{digest}"),
+            format!("docker-image://docker.io/docker/dockerfile{digest}"),
+            "docker-image://docker.io/library/python:3.12".to_string(),
+            format!("docker-image://docker.io/library/python:3.12{digest}"),
+            format!("docker-image://registry:8080/team/base:latest{digest}"),
+            format!("docker-image://registry:8080/team/base{digest}"),
+        ] {
+            assert!(policy_allows(&policy, &source), "must be allowed: {source}");
+        }
+        for source in [
+            "docker-image://docker.io/library/alpine:3".to_string(),
+            "docker-image://docker.io/library/python:3.12-evil".to_string(),
+            "docker-image://registry:8080/team/base:other".to_string(),
+            format!("docker-image://docker.io/library/python{digest}"),
+            "docker-image://docker.io/library/python:3.12@sha256:short".to_string(),
+            // Every special character of a reference is matched literally.
+            "docker-image://docker.io/library/python:3x12".to_string(),
+            "docker-image://evil.example/docker.io/library/python:3.12".to_string(),
+            "docker-image://docker.io/docker/dockerfile-upstream:1".to_string(),
+            "docker-image://evil.example/docker/dockerfile:1".to_string(),
+            "docker-image+blob://docker.io/library/python:3.12".to_string(),
+            "oci-layout://store/image".to_string(),
+            "oci-layout+blob://store/image".to_string(),
+            "some-future-scheme://anything".to_string(),
+        ] {
+            assert!(!policy_allows(&policy, &source), "must be denied: {source}");
+        }
+    }
+
+    #[test]
+    fn references_are_completed_the_way_buildkit_does() {
+        let digest = format!("@sha256:{}", "a".repeat(64));
+        let by_digest = format!("python{digest}");
+        for (image, full) in [
+            ("python", "docker.io/library/python:latest".to_string()),
+            ("python:3.12", "docker.io/library/python:3.12".to_string()),
+            ("team/app", "docker.io/team/app:latest".to_string()),
+            (
+                "docker.io/python:3",
+                "docker.io/library/python:3".to_string(),
+            ),
+            (
+                "index.docker.io/team/app:1",
+                "docker.io/team/app:1".to_string(),
+            ),
+            ("localhost/app", "localhost/app:latest".to_string()),
+            ("registry:8080/app", "registry:8080/app:latest".to_string()),
+            ("ghcr.io/org/app:v1", "ghcr.io/org/app:v1".to_string()),
+            (
+                by_digest.as_str(),
+                format!("docker.io/library/python{digest}"),
+            ),
+        ] {
+            assert_eq!(full_reference(image), full, "{image}");
+        }
+    }
+
+    #[test]
+    fn a_source_policy_is_used_for_user_written_text_under_an_allowlist() {
+        let permitted = |spec: &ImageBuildSpec, settings: &ImageBuildSettings| {
+            let json = serde_json::to_value(spec).unwrap();
+            permitted_images(&json, &render_containerfile(spec), settings).unwrap()
+        };
+        let file = ImageBuildSpec {
+            dockerfile: Some("FROM python:3.12\nCOPY --from=registry:8080/a:1 /a /a\n".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            permitted(&file, &settings()),
+            Some(vec![
+                "python:3.12".to_string(),
+                "registry:8080/a:1".to_string()
+            ])
+        );
+
+        // A raw RUN line can mount an image too.
+        let mut raw_run = spec();
+        raw_run.run = vec!["--mount=type=bind,from=alpine:3,target=/a true".into()];
+        assert_eq!(
+            permitted(&raw_run, &settings()),
+            Some(vec!["python:3.12-slim".to_string()])
+        );
+
+        assert_eq!(permitted(&spec(), &settings()), None);
+        let open = ImageBuildSettings {
+            base_allowlist: vec![],
+            ..settings()
+        };
+        assert_eq!(permitted(&file, &open), None);
+        // A spec that cannot be read back counts as user-written.
+        assert!(
+            permitted_images(&serde_json::json!(1), "FROM python:3\n", &settings())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_raw_run_line_may_mount_only_allowed_images() {
+        let mut settings = settings();
+        settings.allow_run = true;
+        let check = |line: &str, settings: &ImageBuildSettings| {
+            let spec = ImageBuildSpec {
+                run: vec![line.to_string()],
+                multistage: true,
+                ..spec()
+            };
+            validate_spec(&spec, settings)
+        };
+        for line in [
+            "true",
+            "--mount=type=cache,target=/c true",
+            "--mount=type=bind,from=python:3,target=/a true",
+            "--mount=type=bind,from=builder,target=/a true",
+        ] {
+            assert!(check(line, &settings).is_ok(), "{line}");
+        }
+        let denied = "--mount=type=bind,from=alpine:3,target=/a true";
+        let err = check(denied, &settings).unwrap_err().to_string();
+        assert!(err.contains("alpine:3"), "{err}");
+
+        settings.base_allowlist.clear();
+        assert!(check(denied, &settings).is_ok(), "no allowlist, no check");
+    }
+
+    #[test]
+    fn the_daemon_version_is_read_from_debug_info() {
+        let supported =
+            |info: &str| buildkit_version(info).is_some_and(|v| v >= MIN_POLICY_BUILDKIT);
+        for info in [
+            "BuildKit:   github.com/moby/buildkit v0.33.1 8c91502c\nDockerfile: 1.20\n",
+            "BuildKit: github.com/moby/buildkit v0.11.0 830288a\n",
+            "BuildKit: github.com/moby/buildkit v0.34.0-rc1 abc\n",
+            "BuildKit: github.com/moby/buildkit v1.0.0 abc\n",
+        ] {
+            assert!(supported(info), "{info}");
+        }
+        for info in [
+            "",
+            "BuildKit: github.com/moby/buildkit v0.10.6 0c9b5ae\n",
+            "BuildKit: github.com/moby/buildkit v0.0.0+unknown \n",
+            "BuildKit: github.com/moby/buildkit master abc\n",
+            "NAME: buildctl debug - debug utilities\n",
+        ] {
+            assert!(!supported(info), "{info}");
+        }
     }
 
     #[test]

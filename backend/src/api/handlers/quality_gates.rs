@@ -1,5 +1,7 @@
 //! Quality gates and health score handlers.
 
+use std::collections::HashMap;
+
 use axum::{
     extract::{Extension, Path, Query, State},
     routing::{delete, get, post},
@@ -10,7 +12,7 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
 use crate::api::handlers::artifacts::check_artifact_visibility;
-use crate::api::handlers::repositories::require_visible;
+use crate::api::handlers::repositories::{require_repo_id_config_visible, require_visible};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
@@ -182,7 +184,7 @@ pub(crate) fn checks_page_bounds(page: Option<u32>, per_page: Option<u32>) -> (i
     let per_page = per_page
         .unwrap_or(CHECKS_DEFAULT_PER_PAGE)
         .clamp(1, CHECKS_MAX_PER_PAGE);
-    let offset = i64::from(page - 1) * i64::from(per_page);
+    let offset = ak_gates::bounds::offset_for(page, per_page);
     (offset, i64::from(per_page), page, per_page)
 }
 
@@ -231,6 +233,7 @@ pub struct CreateGateRequest {
     pub required_checks: Vec<String>,
     #[serde(default = "default_true")]
     pub enforce_on_promotion: bool,
+    /// Stored only: no download path evaluates a gate yet.
     #[serde(default)]
     pub enforce_on_download: bool,
     #[serde(default = "default_warn")]
@@ -266,6 +269,7 @@ pub struct UpdateGateRequest {
     pub max_medium_issues: Option<i32>,
     pub required_checks: Option<Vec<String>>,
     pub enforce_on_promotion: Option<bool>,
+    /// Stored only: no download path evaluates a gate yet.
     pub enforce_on_download: Option<bool>,
     pub action: Option<String>,
     pub is_enabled: Option<bool>,
@@ -431,23 +435,30 @@ async fn get_artifact_health(
     Extension(auth): Extension<AuthExtension>,
     Path(artifact_id): Path<Uuid>,
 ) -> Result<Json<ArtifactHealthResponse>> {
-    let qc_service = QualityCheckService::new(state.db.clone());
+    let no_score = || AppError::NotFound("No health score found for artifact".to_string());
+    // Cross-repo authorization: the caller must be allowed to see this
+    // artifact's repository (token scope + admin bypass + private-repo
+    // membership), else existence-hiding NotFound (#2437). It runs BEFORE the
+    // score lookup and refuses with the missing-score answer: a hidden artifact
+    // answered `Artifact not found` only when it had a score, so the two
+    // answers told a scored private artifact from a missing id.
+    let auth = Some(auth);
+    check_artifact_visibility(&auth, artifact_id, &state.db, "read")
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) => no_score(),
+            other => other,
+        })?;
+    // #5253: a held MCP server version answers as one with no health score.
+    if !super::artifacts::mcp_servable(&state, auth.as_ref(), artifact_id).await? {
+        return Err(no_score());
+    }
 
+    let qc_service = QualityCheckService::new(state.db.clone());
     let health = qc_service
         .get_artifact_health(artifact_id)
         .await?
-        .ok_or_else(|| AppError::NotFound("No health score found for artifact".to_string()))?;
-    // Cross-repo authorization: the caller must be allowed to see this
-    // artifact's repository (token scope + admin bypass + private-repo
-    // membership), else existence-hiding NotFound (#2437).
-    let auth = Some(auth);
-    check_artifact_visibility(&auth, artifact_id, &state.db, "read").await?;
-    // #5253: a held MCP server version answers as one with no health score.
-    if !super::artifacts::mcp_servable(&state, auth.as_ref(), artifact_id).await? {
-        return Err(AppError::NotFound(
-            "No health score found for artifact".to_string(),
-        ));
-    }
+        .ok_or_else(no_score)?;
     let checks = qc_service.list_checks(artifact_id).await?;
 
     let check_summaries: Vec<CheckSummary> = checks
@@ -500,14 +511,13 @@ async fn get_repo_health(
 ) -> Result<Json<RepoHealthResponse>> {
     // Cross-repo authorization (#2443): a repository's aggregate health score
     // exposes private-repo posture (grades, artifact counts). Gate on the
-    // canonical repo-visibility check before reading. Resolve the repo and
-    // collapse missing/hidden to the SAME existence-hiding 404 body so the key
-    // cannot be used as a cross-tenant existence oracle.
+    // canonical repo-visibility check before reading. A missing key and a
+    // hidden one answer the SAME 404 body, `get_by_key`'s and
+    // `require_visible`'s, so the key cannot be used as a cross-tenant
+    // existence oracle. Naming the key in the missing answer only (#4498)
+    // told the two apart.
     let repo_service = RepositoryService::new(state.db.clone());
-    let repo = repo_service.get_by_key(&key).await.map_err(|e| match e {
-        AppError::NotFound(_) => AppError::NotFound(format!("Repository '{}' not found", key)),
-        other => other,
-    })?;
+    let repo = repo_service.get_by_key(&key).await?;
     require_visible(&repo, &Some(auth.clone()), &repo_service).await?;
     let repo_id = repo.id;
 
@@ -834,9 +844,7 @@ async fn get_check(
     let check = qc_service.get_check(id).await?;
     // Enforce cross-repo authorization on the check's artifact before
     // returning any check metadata (#2437).
-    let auth = Some(auth);
-    check_artifact_visibility(&auth, check.artifact_id, &state.db, "read").await?;
-    require_check_artifact_servable(&state, &auth, check.artifact_id).await?;
+    require_check_readable(&state, &Some(auth), check.artifact_id).await?;
     Ok(Json(CheckResponse::from(check)))
 }
 
@@ -863,27 +871,32 @@ async fn list_check_issues(
     // Resolve the check (404s if missing) so we can authorize its artifact
     // before returning any issue metadata (#2437).
     let check = qc_service.get_check(check_id).await?;
-    let auth = Some(auth);
-    check_artifact_visibility(&auth, check.artifact_id, &state.db, "read").await?;
-    require_check_artifact_servable(&state, &auth, check.artifact_id).await?;
+    require_check_readable(&state, &Some(auth), check.artifact_id).await?;
     let issues = qc_service.list_check_issues(check_id).await?;
     let response: Vec<IssueResponse> = issues.into_iter().map(IssueResponse::from).collect();
     Ok(Json(response))
 }
 
-/// #5253: a check of an MCP server version readers are not served answers
-/// as a missing check for a caller who does not hold the registry.
-async fn require_check_artifact_servable(
+/// The read gate on a check, through the artifact it belongs to. A check of an
+/// artifact the caller may not read, or of an MCP server version it is not
+/// served (#5253), answers as a missing check: `Artifact not found` told the
+/// caller that the check exists.
+async fn require_check_readable(
     state: &SharedState,
     auth: &Option<AuthExtension>,
     artifact_id: Uuid,
 ) -> Result<()> {
+    let not_found = || AppError::NotFound("Quality check result not found".to_string());
+    check_artifact_visibility(auth, artifact_id, &state.db, "read")
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) => not_found(),
+            other => other,
+        })?;
     if super::artifacts::mcp_servable(state, auth.as_ref(), artifact_id).await? {
         Ok(())
     } else {
-        Err(AppError::NotFound(
-            "Quality check result not found".to_string(),
-        ))
+        Err(not_found())
     }
 }
 
@@ -899,6 +912,7 @@ async fn require_check_artifact_servable(
     responses(
         (status = 200, description = "Issue suppressed", body = IssueResponse),
         (status = 404, description = "Issue not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "The issue belongs to an older run of its check", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -928,6 +942,7 @@ async fn suppress_issue(
     responses(
         (status = 200, description = "Issue unsuppressed", body = IssueResponse),
         (status = 404, description = "Issue not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "The issue belongs to an older run of its check", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -942,6 +957,29 @@ async fn unsuppress_issue(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
+/// The refusal for a quality gate of a repository the caller may not read:
+/// the answer `QualityCheckService::get_gate` gives an unknown id.
+const GATE_NOT_FOUND: &str = "Quality gate not found";
+
+/// Require that the caller may read `gate`. A repository's gate follows the
+/// configuration read of that repository and is otherwise answered like a
+/// missing one. An instance-wide gate (no repository) applies to every
+/// repository and is readable by every signed-in caller.
+async fn require_gate_visible(
+    state: &SharedState,
+    auth: &AuthExtension,
+    repository_id: Option<Uuid>,
+) -> Result<()> {
+    match repository_id {
+        Some(id) => require_repo_id_config_visible(&state.db, auth, id, GATE_NOT_FOUND).await,
+        None => Ok(()),
+    }
+}
+
+/// List quality gates
+///
+/// Returns the instance-wide gates and the gates of the repositories the
+/// caller may read.
 #[utoipa::path(
     get,
     path = "/gates",
@@ -954,11 +992,30 @@ async fn unsuppress_issue(
 )]
 async fn list_gates(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
 ) -> Result<Json<Vec<GateResponse>>> {
     let qc_service = QualityCheckService::new(state.db.clone());
     let gates = qc_service.list_gates(None).await?;
-    let response: Vec<GateResponse> = gates.into_iter().map(GateResponse::from).collect();
+    // One decision per repository, however many gates it has.
+    let mut decided: HashMap<Option<Uuid>, bool> = HashMap::new();
+    let mut response: Vec<GateResponse> = Vec::with_capacity(gates.len());
+    for gate in gates {
+        let visible = match decided.get(&gate.repository_id) {
+            Some(visible) => *visible,
+            None => {
+                let visible = match require_gate_visible(&state, &auth, gate.repository_id).await {
+                    Ok(()) => true,
+                    Err(AppError::NotFound(_)) => false,
+                    Err(e) => return Err(e),
+                };
+                decided.insert(gate.repository_id, visible);
+                visible
+            }
+        };
+        if visible {
+            response.push(GateResponse::from(gate));
+        }
+    }
     Ok(Json(response))
 }
 
@@ -1021,11 +1078,12 @@ async fn create_gate(
 )]
 async fn get_gate(
     State(state): State<SharedState>,
-    Extension(_auth): Extension<AuthExtension>,
+    Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<GateResponse>> {
     let qc_service = QualityCheckService::new(state.db.clone());
     let gate = qc_service.get_gate(id).await?;
+    require_gate_visible(&state, &auth, gate.repository_id).await?;
     Ok(Json(GateResponse::from(gate)))
 }
 
@@ -2641,14 +2699,30 @@ mod tests {
         .await;
         let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
         let auth = tdh::make_auth(outsider_id, &outsider);
-        let (status, body) = raw_get(
-            quality_app(state, auth),
+        let hidden = raw_get(
+            quality_app(state.clone(), auth.clone()),
             &format!("/health/artifacts/{}", art),
         )
         .await;
-        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
-        assert_no_qc_leak(&body);
+        let missing = raw_get(
+            quality_app(state, auth),
+            &format!("/health/artifacts/{}", Uuid::new_v4()),
+        )
+        .await;
         tdh::cleanup(&pool, repo_id, outsider_id).await;
+        // The refusal is the answer for an id with no score, word for word, so
+        // it says nothing the missing id does not (it names no score, only that
+        // there is none).
+        assert_eq!(hidden.0, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            hidden, missing,
+            "a hidden scored artifact must answer like a missing id"
+        );
+        assert!(
+            !hidden.1.contains("health_score"),
+            "no score leaks: {}",
+            hidden.1
+        );
     }
 
     // ----------------------------------------------------------------------
@@ -2757,5 +2831,399 @@ mod tests {
             "admin sees the dashboard"
         );
         tdh::cleanup(&pool, repo_id, user_id).await;
+    }
+
+    /// An artifact with one completed check whose issues have the given
+    /// severities, its health row computed, and a blocking gate on its
+    /// repository with no rule set. Returns (repo, artifact, gate, issue ids).
+    async fn seed_issues_and_gate(
+        pool: &sqlx::PgPool,
+        repo_id: Uuid,
+        severities: &[&str],
+    ) -> (Uuid, Uuid, Vec<Uuid>) {
+        let art = seed_artifact(pool, repo_id).await;
+        let count = |sev: &str| severities.iter().filter(|s| **s == sev).count() as i32;
+        let check: Uuid = sqlx::query_scalar(
+            "INSERT INTO quality_check_results (artifact_id, repository_id, check_type, status, \
+                 score, passed, issues_count, critical_count, high_count, medium_count, \
+                 low_count, completed_at) \
+             VALUES ($1, $2, 'metadata_completeness', 'completed', 70, false, $3, $4, $5, $6, \
+                 $7, NOW()) RETURNING id",
+        )
+        .bind(art)
+        .bind(repo_id)
+        .bind(severities.len() as i32)
+        .bind(count("critical"))
+        .bind(count("high"))
+        .bind(count("medium"))
+        .bind(count("low"))
+        .fetch_one(pool)
+        .await
+        .expect("check");
+        let mut issues = Vec::new();
+        for sev in severities {
+            issues.push(
+                sqlx::query_scalar(
+                    "INSERT INTO quality_check_issues (check_result_id, artifact_id, severity, \
+                         category, title) VALUES ($1, $2, $3, 'metadata', 'missing field') \
+                     RETURNING id",
+                )
+                .bind(check)
+                .bind(art)
+                .bind(*sev)
+                .fetch_one(pool)
+                .await
+                .expect("issue"),
+            );
+        }
+        QualityCheckService::new(pool.clone())
+            .recalculate_artifact_health(art)
+            .await
+            .expect("health");
+        let gate: Uuid = sqlx::query_scalar(
+            "INSERT INTO quality_gates (repository_id, name, min_health_score, max_critical_issues, \
+                 action, is_enabled) VALUES ($1, $2, NULL, NULL, 'block', true) RETURNING id",
+        )
+        .bind(repo_id)
+        .bind(format!("gate-7411-{repo_id}"))
+        .fetch_one(pool)
+        .await
+        .expect("gate");
+        (art, gate, issues)
+    }
+
+    async fn set_gate_max_issues(
+        pool: &sqlx::PgPool,
+        gate: Uuid,
+        critical: Option<i32>,
+        high: Option<i32>,
+        medium: Option<i32>,
+    ) {
+        sqlx::query(
+            "UPDATE quality_gates SET max_critical_issues = $2, max_high_issues = $3, \
+                 max_medium_issues = $4 WHERE id = $1",
+        )
+        .bind(gate)
+        .bind(critical)
+        .bind(high)
+        .bind(medium)
+        .execute(pool)
+        .await
+        .expect("gate rules");
+    }
+
+    /// The violated rules of `POST /gates/evaluate/{artifact}`.
+    async fn evaluate_rules(app: axum::Router, art: Uuid) -> Vec<String> {
+        let req = tdh::post(
+            format!("/gates/evaluate/{art}"),
+            "application/json",
+            bytes::Bytes::new(),
+        );
+        let (status, body) = tdh::send(app, req).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body:?}");
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        v["violations"]
+            .as_array()
+            .expect("violations")
+            .iter()
+            .map(|x| x["rule"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// #7411: `max_high_issues` counts high issues and `max_medium_issues`
+    /// medium ones, not every issue below critical or the total.
+    #[tokio::test]
+    async fn test_issue_limits_count_their_own_severity_7411_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _k, dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (art, gate, _) =
+            seed_issues_and_gate(&pool, repo_id, &["medium", "low", "low", "low"]).await;
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let app = || quality_app(state.clone(), tdh::admin_auth(user_id, &username));
+
+        set_gate_max_issues(&pool, gate, Some(0), Some(0), Some(1)).await;
+        assert_eq!(evaluate_rules(app(), art).await, Vec::<String>::new());
+
+        set_gate_max_issues(&pool, gate, None, None, Some(0)).await;
+        assert_eq!(evaluate_rules(app(), art).await, vec!["max_medium_issues"]);
+
+        tdh::cleanup(&pool, repo_id, user_id).await;
+    }
+
+    /// #7411: a suppressed issue leaves the health row's counts and the gate,
+    /// and comes back when unsuppressed.
+    #[tokio::test]
+    async fn test_suppressed_issues_leave_health_and_gate_7411_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _k, dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (art, gate, issues) =
+            seed_issues_and_gate(&pool, repo_id, &["critical", "high", "medium"]).await;
+        set_gate_max_issues(&pool, gate, Some(0), Some(0), Some(0)).await;
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let app = || quality_app(state.clone(), tdh::admin_auth(user_id, &username));
+        let health = || async {
+            let (status, v) = json_body(app(), &format!("/health/artifacts/{art}")).await;
+            assert_eq!(status, axum::http::StatusCode::OK);
+            (v["total_issues"].as_i64(), v["critical_issues"].as_i64())
+        };
+        let suppress = |issue: Uuid, on: bool| {
+            let req = axum::http::Request::builder()
+                .method(if on { "POST" } else { "DELETE" })
+                .uri(format!("/issues/{issue}/suppress"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"reason":"accepted"}"#))
+                .unwrap();
+            tdh::send(app(), req)
+        };
+
+        assert_eq!(health().await, (Some(3), Some(1)));
+        assert_eq!(
+            evaluate_rules(app(), art).await,
+            vec![
+                "max_critical_issues",
+                "max_high_issues",
+                "max_medium_issues"
+            ]
+        );
+
+        for issue in &issues {
+            let (status, body) = suppress(*issue, true).await;
+            assert_eq!(status, axum::http::StatusCode::OK, "{body:?}");
+        }
+        assert_eq!(health().await, (Some(0), Some(0)));
+        assert_eq!(evaluate_rules(app(), art).await, Vec::<String>::new());
+
+        let (status, _) = suppress(issues[0], false).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(health().await, (Some(1), Some(1)));
+        assert_eq!(
+            evaluate_rules(app(), art).await,
+            vec!["max_critical_issues"]
+        );
+
+        tdh::cleanup(&pool, repo_id, user_id).await;
+    }
+
+    /// #7411: a minimum on a component the artifact has no score for is a
+    /// "not scored" violation, not a comparison against 0.
+    #[tokio::test]
+    async fn test_a_missing_component_score_is_not_scored_7411_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _k, dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (art, gate, _) = seed_issues_and_gate(&pool, repo_id, &["low"]).await;
+        sqlx::query(
+            "UPDATE quality_gates SET min_quality_score = 1, min_metadata_score = 1 WHERE id = $1",
+        )
+        .bind(gate)
+        .execute(&pool)
+        .await
+        .expect("gate rules");
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let req = tdh::post(
+            format!("/gates/evaluate/{art}"),
+            "application/json",
+            bytes::Bytes::new(),
+        );
+        let (status, body) =
+            tdh::send(quality_app(state, tdh::admin_auth(user_id, &username)), req).await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let got: Vec<(String, String)> = v["violations"]
+            .as_array()
+            .expect("violations")
+            .iter()
+            .map(|x| {
+                (
+                    x["rule"].as_str().unwrap().to_string(),
+                    x["actual"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![("min_quality_score".to_string(), "not scored".to_string())],
+            "the metadata score (70) meets its minimum, the absent quality score does not"
+        );
+    }
+
+    /// #7411: `enforce_on_promotion` only skips the gate on promotion, the
+    /// admin evaluation still runs it.
+    #[tokio::test]
+    async fn test_admin_evaluate_runs_a_gate_not_enforced_on_promotion_7411_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _k, dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (art, gate, _) = seed_issues_and_gate(&pool, repo_id, &["medium"]).await;
+        set_gate_max_issues(&pool, gate, None, None, Some(0)).await;
+        sqlx::query("UPDATE quality_gates SET enforce_on_promotion = false WHERE id = $1")
+            .bind(gate)
+            .execute(&pool)
+            .await
+            .expect("flag off");
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let rules =
+            evaluate_rules(quality_app(state, tdh::admin_auth(user_id, &username)), art).await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        assert_eq!(rules, vec!["max_medium_issues"]);
+    }
+
+    /// #7411: a minimum of 0 is how a minimum is switched off (an update can't
+    /// clear it), so a missing component meets it.
+    #[tokio::test]
+    async fn test_a_zero_minimum_on_a_missing_component_is_met_7411_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _k, dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (art, gate, _) = seed_issues_and_gate(&pool, repo_id, &["low"]).await;
+        sqlx::query("UPDATE quality_gates SET min_quality_score = 0 WHERE id = $1")
+            .bind(gate)
+            .execute(&pool)
+            .await
+            .expect("gate rules");
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let rules =
+            evaluate_rules(quality_app(state, tdh::admin_auth(user_id, &username)), art).await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        assert_eq!(rules, Vec::<String>::new());
+    }
+
+    /// #7411: only the latest run of a check counts, so suppressing an issue of
+    /// an older run is refused with 409, and an issue that is gone is a 404.
+    #[tokio::test]
+    async fn test_suppressing_an_issue_of_an_older_run_is_refused_7411_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, _k, dir) = tdh::create_repo(&pool, "local", "maven").await;
+        let (art, _gate, old_issues) = seed_issues_and_gate(&pool, repo_id, &["medium"]).await;
+        let _newer: Uuid = sqlx::query_scalar(
+            "INSERT INTO quality_check_results (artifact_id, repository_id, check_type, status, \
+                 score, passed, created_at, completed_at) \
+             VALUES ($1, $2, 'metadata_completeness', 'completed', 90, true, \
+                 NOW() + INTERVAL '1 second', NOW()) RETURNING id",
+        )
+        .bind(art)
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .expect("newer run");
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let app = || quality_app(state.clone(), tdh::admin_auth(user_id, &username));
+        let suppress = |issue: Uuid| {
+            tdh::send(
+                app(),
+                tdh::post(
+                    format!("/issues/{issue}/suppress"),
+                    "application/json",
+                    bytes::Bytes::from_static(br#"{"reason":"accepted"}"#),
+                ),
+            )
+        };
+        let (stale, _) = suppress(old_issues[0]).await;
+        let (gone, _) = suppress(Uuid::new_v4()).await;
+        let suppressed: bool =
+            sqlx::query_scalar("SELECT is_suppressed FROM quality_check_issues WHERE id = $1")
+                .bind(old_issues[0])
+                .fetch_one(&pool)
+                .await
+                .expect("issue");
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        assert_eq!(stale, axum::http::StatusCode::CONFLICT);
+        assert!(!suppressed, "a refused suppression changes nothing");
+        assert_eq!(gone, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    /// A gate of a private repository is read by members and administrators
+    /// only. Anyone else, a token restricted to another repository included,
+    /// gets the answer of a missing gate and does not see it in the list.
+    #[tokio::test]
+    async fn test_quality_gate_reads_follow_repository_visibility_db() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (member_id, member) = tdh::create_user(&pool).await;
+        let (outsider_id, outsider) = tdh::create_user(&pool).await;
+        let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "rpm").await;
+        tdh::grant_repo_access(&pool, repo_id, member_id).await;
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+
+        // Disabled, so the instance-wide gate cannot affect other tests.
+        let insert = "INSERT INTO quality_gates (repository_id, name, action, is_enabled) \
+                      VALUES ($1, $2, 'allow', false) RETURNING id";
+        let repo_gate: Uuid = sqlx::query_scalar(insert)
+            .bind(repo_id)
+            .bind(format!("gate-visibility-{repo_id}"))
+            .fetch_one(&pool)
+            .await
+            .expect("insert repository gate");
+        let instance_gate: Uuid = sqlx::query_scalar(insert)
+            .bind(None::<Uuid>)
+            .bind(format!("gate-visibility-instance-{repo_id}"))
+            .fetch_one(&pool)
+            .await
+            .expect("insert instance-wide gate");
+
+        let mut restricted = tdh::make_auth(member_id, &member);
+        restricted.is_api_token = true;
+        restricted.scopes = Some(vec!["read:artifacts".to_string()]);
+        restricted.allowed_repo_ids =
+            crate::models::access_scope::AccessScope::Restricted(vec![Uuid::new_v4()]);
+
+        let mut results = Vec::new();
+        for (caller, auth, reads) in [
+            ("member", tdh::make_auth(member_id, &member), true),
+            ("admin", tdh::admin_auth(outsider_id, &outsider), true),
+            ("outsider", tdh::make_auth(outsider_id, &outsider), false),
+            ("token for another repository", restricted, false),
+        ] {
+            let app = || quality_app(state.clone(), auth.clone());
+            let list = raw_get(app(), "/gates").await;
+            let own = raw_get(app(), &format!("/gates/{repo_gate}")).await;
+            let instance = raw_get(app(), &format!("/gates/{instance_gate}")).await;
+            let missing = raw_get(app(), &format!("/gates/{}", Uuid::new_v4())).await;
+            results.push((caller, reads, list, own, instance, missing));
+        }
+        let _ = sqlx::query("DELETE FROM quality_gates WHERE id = ANY($1)")
+            .bind(vec![repo_gate, instance_gate])
+            .execute(&pool)
+            .await;
+        tdh::cleanup_user(&pool, outsider_id).await;
+        tdh::cleanup(&pool, repo_id, member_id).await;
+
+        let ok = axum::http::StatusCode::OK;
+        for (caller, reads, list, own, instance, missing) in results {
+            assert_eq!(list.0, ok, "{caller}");
+            assert_eq!(
+                list.1.contains(&repo_gate.to_string()),
+                reads,
+                "{caller}: the repository's gate in the list"
+            );
+            assert!(
+                list.1.contains(&instance_gate.to_string()),
+                "{caller}: control, instance-wide gates stay listed"
+            );
+            assert_eq!(instance.0, ok, "{caller}: control, instance-wide gate");
+            assert_eq!(missing.0, axum::http::StatusCode::NOT_FOUND, "{caller}");
+            if reads {
+                assert_eq!(own.0, ok, "{caller}");
+            } else {
+                assert_eq!(own, missing, "{caller}: hidden and missing must match");
+            }
+        }
     }
 }

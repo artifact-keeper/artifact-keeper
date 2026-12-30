@@ -1836,7 +1836,9 @@ pub(crate) enum CandidateWalk {
     /// A candidate passed every gate; `all` is every version of the server
     /// (for the `isLatest` computation).
     Served {
-        row: VersionRow,
+        // Boxed so the enum stays small next to `Refused(Response)`
+        // (clippy::large_enum_variant).
+        row: Box<VersionRow>,
         all: Vec<VersionRow>,
     },
     /// Every candidate is held: the first refusal for `audience` (or the
@@ -1883,7 +1885,7 @@ pub(crate) async fn walk_candidates(
         match decide_row(ctx, row, include_deleted, audience, instance).await {
             ServeDecision::Serve => {
                 return Ok(CandidateWalk::Served {
-                    row: row.clone(),
+                    row: Box::new(row.clone()),
                     all: rows,
                 })
             }
@@ -2545,12 +2547,19 @@ async fn publish_server(
     if trashed_version_exists(&state.db, repo.id, &path).await? {
         return Err(mcp_error(McpError::VersionExists));
     }
-    proxy_helpers::ensure_unique_artifact_path(&state.db, repo.id, &path, "exists")
-        .await
-        .map_err(|resp| match resp.status() {
-            StatusCode::CONFLICT => mcp_error(McpError::VersionExists),
-            _ => reproblem(resp),
-        })?;
+    proxy_helpers::ensure_unique_artifact_path(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Mcp,
+        repo.id,
+        &path,
+        &sha256,
+        "exists",
+    )
+    .await
+    .map_err(|resp| match resp.status() {
+        StatusCode::CONFLICT => mcp_error(McpError::VersionExists),
+        _ => reproblem(resp),
+    })?;
     let key = fmt::storage_key(
         fmt::KeyScope::of(&repo.storage_backend, repo.id),
         &server.name,
@@ -3433,6 +3442,7 @@ mod tests {
         }
         async fn npm_backing(&mut self, versions: &[&str]) -> (RepoInfo, Vec<Uuid>) {
             let npm = self.repo("local", "npm").await;
+            let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"tgz"));
             let mut ids = Vec::new();
             for v in versions {
                 ids.push(
@@ -3447,7 +3457,7 @@ mod tests {
                         "application/octet-stream",
                         Bytes::from_static(b"tgz"),
                         self.fx.user_id,
-                        &"e".repeat(64),
+                        &sha256,
                     )
                     .await,
                 );
@@ -3854,7 +3864,7 @@ mod tests {
                 "com.acme/npm-ok",
                 foreign("npm", "@acme/echo", "1.0.0", "https://npm.evil.test"),
                 &npm.key,
-                "e",
+                fmt::sha256_hex(b"tgz"),
             ),
             (
                 "com.acme/pypi-ok",
@@ -3865,7 +3875,7 @@ mod tests {
                     "https://pypi.evil.test/simple",
                 ),
                 &pypi.key,
-                "f",
+                "f".repeat(64),
             ),
         ] {
             let ty = p["registryType"].as_str().unwrap().to_string();
@@ -3884,7 +3894,7 @@ mod tests {
             );
             let pins = stored_pins(&env, name, "1.0.0").await;
             assert_eq!(pins[0]["resolved"]["repository"], repo_key.as_str());
-            assert_eq!(pins[0]["resolved"]["sha256"], sha.repeat(64));
+            assert_eq!(pins[0]["resolved"]["sha256"], sha.as_str());
             assert_eq!(
                 pins[0]["resolved"]["warnings"],
                 serde_json::json!([mcp_packages::FOREIGN_COORDINATES_WARNING])
@@ -4987,10 +4997,10 @@ mod tests {
     }
 
     /// #5253: the security scan listings leave out the scans of a version a
-    /// non-holder is not served. The repository listings (`total` included),
-    /// the artifact-scoped listing (empty, as for a missing artifact) and the
-    /// scan and findings reads (`404`) of the held 2.0.0's `mcp_lint` row;
-    /// a holder sees both rows.
+    /// non-holder is not served: the repository listings (`total` included).
+    /// The artifact-scoped listings of the held 2.0.0 answer the empty list of
+    /// a missing one, and the scan and findings reads of its `mcp_lint` row the
+    /// missing scan's `404`; a holder sees both rows.
     #[tokio::test]
     async fn scan_listings_follow_the_serve_decision() {
         let Some((env, name, _held)) = held_second_version("scan").await else {
@@ -5053,32 +5063,87 @@ mod tests {
         .await;
         assert_eq!(list["total"], served_scans, "{list}");
         assert!(!list.to_string().contains(&held_id.to_string()), "{list}");
-        for uri in [
-            format!("/artifacts/{held_id}/scans"),
-            format!("/scans?artifact_id={held_id}"),
-        ] {
-            let list = get_json(as_caller(&env, &reader, security()), uri.clone()).await;
-            assert_eq!(list["total"], 0, "{uri}: {list}");
-            assert_eq!(list["items"].as_array().unwrap().len(), 0, "{uri}: {list}");
-        }
         let missing = Uuid::new_v4();
-        for (uri, missing_uri) in [
-            (format!("/scans/{held_scan}"), format!("/scans/{missing}")),
+        for (uri, missing_uri, status) in [
+            (
+                format!("/artifacts/{held_id}/scans"),
+                format!("/artifacts/{missing}/scans"),
+                StatusCode::OK,
+            ),
+            (
+                format!("/scans?artifact_id={held_id}"),
+                format!("/scans?artifact_id={missing}"),
+                StatusCode::OK,
+            ),
+            (
+                format!("/scans/{held_scan}"),
+                format!("/scans/{missing}"),
+                StatusCode::NOT_FOUND,
+            ),
             (
                 format!("/scans/{held_scan}/findings"),
                 format!("/scans/{missing}/findings"),
+                StatusCode::NOT_FOUND,
             ),
         ] {
-            let (s, b, _) = call(as_caller(&env, &reader, security()), "GET", &uri, None).await;
-            let (ms, mb, _) = call(
+            let (s, b, h) = call(as_caller(&env, &reader, security()), "GET", &uri, None).await;
+            let (ms, mb, mh) = call(
                 as_caller(&env, &reader, security()),
                 "GET",
                 &missing_uri,
                 None,
             )
             .await;
-            assert_eq!(s, StatusCode::NOT_FOUND, "{uri}");
-            assert_eq!((s, b), (ms, mb), "{uri} must read as a missing scan");
+            assert_eq!(s, status, "{uri}");
+            if status == StatusCode::OK {
+                let list = json(&b);
+                assert_eq!(list, serde_json::json!({"items": [], "total": 0}), "{uri}");
+            }
+            assert_eq!((s, b, h), (ms, mb, mh), "{uri} must read as a missing one");
+        }
+        // An unknown filter value is refused, not answered with an empty list,
+        // so an early empty list for the held version would show. `page=0` is
+        // page 1 for both.
+        for (route, sep, query, status) in [
+            (
+                "/artifacts/{id}/scans",
+                '?',
+                "scan_type=no-such-type",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/scans?artifact_id={id}",
+                '&',
+                "scan_type=no-such-type",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("/artifacts/{id}/scans", '?', "page=0", StatusCode::OK),
+            ("/scans?artifact_id={id}", '&', "page=0", StatusCode::OK),
+        ] {
+            let uri = |id: Uuid| format!("{}{sep}{query}", route.replace("{id}", &id.to_string()));
+            let held = call(
+                as_caller(&env, &reader, security()),
+                "GET",
+                &uri(held_id),
+                None,
+            )
+            .await;
+            let absent = call(
+                as_caller(&env, &reader, security()),
+                "GET",
+                &uri(missing),
+                None,
+            )
+            .await;
+            assert_eq!(absent.0, status, "{route} with {query}");
+            assert_eq!(held, absent, "{route} with {query}");
+        }
+        for uri in [
+            format!("/artifacts/{held_id}/scans"),
+            format!("/scans?artifact_id={held_id}"),
+        ] {
+            let list = get_json(as_caller(&env, &holder, security()), uri.clone()).await;
+            assert_eq!(list["total"], all_scans - served_scans, "{uri}: {list}");
         }
 
         let list = get_json(
@@ -5124,7 +5189,7 @@ mod tests {
         // (router, uri template with `{}` for the id, holder status,
         // whether the body of a missing id is id-free and must match).
         let cases: [(Mk, &str, StatusCode, bool); 7] = [
-            (artifacts, "/{}/labels", StatusCode::OK, false),
+            (artifacts, "/{}/labels", StatusCode::OK, true),
             (quarantine, "/{}", StatusCode::OK, true),
             (quality, "/checks?artifact_id={}", StatusCode::OK, true),
             (quality, "/health/artifacts/{}", StatusCode::NOT_FOUND, true),
@@ -5612,6 +5677,49 @@ mod tests {
         let (s, _, _) = get(member, format!("/{key}/download/{path}")).await;
         assert_eq!(s, StatusCode::CONFLICT);
         env.teardown().await;
+    }
+
+    /// #7274: the tree content applies the quarantine gate before it serves
+    /// the pinned document, as the download does. A holder of a quarantined
+    /// server.json got it with 200 there while the download answered 409
+    #[tokio::test]
+    async fn tree_content_refuses_a_quarantined_server_json_7274() {
+        let Some(mut env) = Env::new().await else {
+            return;
+        };
+        tdh::publish_repo(&env.fx.pool, env.fx.repo_id).await;
+        env.config(mcp_packages::POLICY_KEY, "open").await;
+        let (npm, _) = env.npm_backing(&["1.0.0"]).await;
+        let d = doc(
+            "com.acme/held",
+            "1.0.0",
+            serde_json::json!({"packages": [npm_pkg("@acme/echo", Some("1.0.0"))]}),
+        );
+        assert_eq!(env.publish(&d).await.0, StatusCode::OK);
+        let _ = npm;
+        let key = env.fx.repo_key.clone();
+        let path = "servers/com.acme/held/1.0.0/server.json";
+        let id = env.server_artifact("com.acme/held", "1.0.0").await;
+        env.hold(id, Some("quarantined")).await;
+        let tree = || crate::api::handlers::tree::router();
+        let (s, b, _) = call(
+            env.fx.router_with_auth(tree()),
+            "GET",
+            &format!("/content?repository_key={key}&path={path}"),
+            None,
+        )
+        .await;
+        let downloads = || crate::api::handlers::repositories::download_router();
+        let (download, _, _) = call(
+            env.fx.router_with_auth(downloads()),
+            "GET",
+            &format!("/{key}/download/{path}"),
+            None,
+        )
+        .await;
+        env.teardown().await;
+        assert_eq!(download, StatusCode::CONFLICT);
+        assert_eq!(s, StatusCode::CONFLICT, "{}", String::from_utf8_lossy(&b));
     }
 
     /// The tree browser (`/api/v1/tree`, `/api/v1/tree/content`) applies
@@ -6581,6 +6689,12 @@ mod tests {
                 assert_eq!(body["min_age_days"], 7);
                 assert_eq!(body["requested_age_days"], 0);
                 assert!(body["review_id"].is_null(), "{body}");
+                assert_eq!(body["status"], 404, "{body}");
+                assert_eq!(body["review_status"], "pending", "{body}");
+                assert_eq!(
+                    body["detail"],
+                    "A package this server version runs is newer than the age policy allows"
+                );
             }
             ServeDecision::Serve => panic!("a package younger than the age gate must hold"),
         }
@@ -6648,10 +6762,20 @@ mod tests {
             .execute(&env.fx.pool)
             .await
             .unwrap();
-        assert!(matches!(
-            decide(ctx(false), GateAudience::ReasonGated).await,
-            ServeDecision::Refuse { body, .. } if body["error"] == "mcp_age_gate_blocked"
-        ));
+        match decide(ctx(false), GateAudience::ReasonGated).await {
+            ServeDecision::Refuse { status, body, .. } => {
+                assert_eq!(status, 404);
+                assert_eq!(body["error"], "mcp_age_gate_blocked");
+                assert_eq!(body["status"], 404, "{body}");
+                assert_eq!(body["review_status"], "rejected", "{body}");
+                assert_eq!(
+                    body["detail"],
+                    "A package this server version runs was rejected by a reviewer"
+                );
+                assert_eq!(body["review_id"], review_id, "{body}");
+            }
+            ServeDecision::Serve => panic!("a rejection holds"),
+        }
         // No review, cached 30 days ago: old enough.
         sqlx::query("DELETE FROM age_gate_reviews WHERE repository_id = $1")
             .bind(remote.id)
@@ -7473,15 +7597,20 @@ mod tests {
             ))
         );
         let carried = rig.row_id(&d1).await;
+        let mut grading =
+            crate::services::quarantine_service::Grading::begin(&rig.env.fx.pool, carried)
+                .await
+                .expect("grading");
+        let released = crate::services::quarantine_service::release_cleared_scan_policy_hold(
+            &mut grading,
+            carried,
+            None,
+            "acknowledgement",
+            d1.trim_start_matches("sha256:"),
+        )
+        .await;
         assert!(
-            !crate::services::quarantine_service::release_cleared_scan_policy_hold(
-                &rig.env.fx.pool,
-                carried,
-                None,
-                "acknowledgement"
-            )
-            .await
-            .unwrap(),
+            !grading.finish(released).await.unwrap(),
             "the acknowledgement release must not lift the carried hold"
         );
         assert_eq!(rig.native(&rig.docker.key, &d1).await, StatusCode::CONFLICT);
@@ -10122,6 +10251,194 @@ mod tests {
         assert_eq!(env.pinned_sha().await, fmt::sha256_hex(b"walked upstream"));
         assert_eq!(env.view().await, View::Served);
         env.teardown().await;
+    }
+
+    /// Turn on Remote `repo`'s own curation with a rule that blocks `pattern`.
+    async fn block_package(env: &Env, repo: Uuid, pattern: &str) {
+        enable_curation(env, repo).await;
+        sqlx::query(
+            "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
+             architecture, action, priority, reason, created_by) \
+             VALUES ($1, $2, '*', '*', 'block', 1, 'member rule', $3)",
+        )
+        .bind(repo)
+        .bind(pattern)
+        .bind(env.fx.user_id)
+        .execute(&env.fx.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn enable_curation(env: &Env, repo: Uuid) {
+        sqlx::query(
+            "UPDATE repositories SET curation_enabled = true, \
+             curation_default_action = 'allow' WHERE id = $1",
+        )
+        .bind(repo)
+        .execute(&env.fx.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn drop_rules(env: &Env, repo: Uuid) {
+        sqlx::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
+            .bind(repo)
+            .execute(&env.fx.pool)
+            .await
+            .unwrap();
+    }
+
+    /// GHSA-hm87-38mh-69vr: a Virtual leaves out a Remote member whose own
+    /// rules block the package, so a version pinned from that member's cache
+    /// is held while another member serves the coordinate. It serves again,
+    /// with the same pin, once the rule is gone. The pin names the member, not
+    /// only the bytes (its scan and quarantine gates read that member's row),
+    /// so a second upstream with the same bytes holds it too. A rule on
+    /// another package changes nothing.
+    #[tokio::test]
+    async fn a_member_that_blocks_the_package_no_longer_backs_its_pin() {
+        use crate::services::mcp_virtual_serve::fill_remote;
+        for case in SHADOW_CASES.iter().filter(|c| c.ty != "pypi") {
+            let ty = case.ty;
+            for second in [&b"upstream B"[..], &b"upstream A"[..]] {
+                let Some(mut env) = Env::new().await else {
+                    return;
+                };
+                let (virt, _) = env.shadow_virtual(ty, &[]).await;
+                let (a, a_key, up) = env.upstream_member(case, &virt, 1, b"upstream A").await;
+                let (b, b_key, b_dir) =
+                    tdh::attach_remote_member(&env.fx.pool, virt.id, ty, "http://unset", 2).await;
+                env.extra_repos.push((b, b_dir));
+                tdh::grant_repo_role(&env.fx.pool, b, env.fx.user_id, "reader").await;
+                let _second =
+                    sf::second_upstream(&up, &env.fx, ty, b, case.name, case.published, second)
+                        .await;
+                pull_through(&env, case, &up, a, &a_key, b"upstream A").await;
+                let (s, body) = env.publish_shadow_server(case).await;
+                assert_eq!(s, StatusCode::OK, "{ty}: {body}");
+                let pinned = fmt::sha256_hex(b"upstream A");
+                assert_eq!(env.pinned_sha().await, pinned, "{ty}");
+                block_package(&env, a, "some-other-package").await;
+                assert_eq!(env.view().await, View::Served, "{ty}: another package");
+
+                let through_virtual = format!(
+                    "/{}{}",
+                    virt.key,
+                    sf::download_tail(ty, case.name, case.published, None)
+                );
+                block_package(&env, a, case.name).await;
+                assert_eq!(
+                    sf::native_get_with_state(&up.state, &env.fx, ty, &through_virtual).await,
+                    (StatusCode::OK, Some(fmt::sha256_hex(second))),
+                    "{ty}: the Virtual serves the second member"
+                );
+                assert_eq!(env.view().await, shadowed(), "{ty}: the pin is held");
+                assert_eq!(
+                    fill_remote(&env.fx.pool, virt.id, ty, case.name, Some(case.pinned))
+                        .await
+                        .unwrap(),
+                    Some((b, b_key)),
+                    "{ty}: a new publish fills through the member that serves"
+                );
+
+                drop_rules(&env, a).await;
+                assert_eq!(env.view().await, View::Served, "{ty}: the hold clears");
+                assert_eq!(env.pinned_sha().await, pinned, "{ty}: the pin never moved");
+                assert_eq!(
+                    sf::native_get_with_state(&up.state, &env.fx, ty, &through_virtual).await,
+                    (StatusCode::OK, Some(pinned)),
+                    "{ty}: the Virtual serves the pinned bytes again"
+                );
+
+                // With no other member the download is refused, so the version
+                // is held as well.
+                sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+                    .bind(b)
+                    .execute(&env.fx.pool)
+                    .await
+                    .unwrap();
+                assert_eq!(env.view().await, View::Served, "{ty}: one member");
+                block_package(&env, a, case.name).await;
+                assert_eq!(env.view().await, shadowed(), "{ty}: no member serves");
+                drop_rules(&env, a).await;
+                env.teardown().await;
+            }
+        }
+    }
+
+    /// GHSA-hm87-38mh-69vr: a hosted package below a Remote that blocks it is
+    /// what the Virtual serves, so it can be pinned. Removing the rule puts
+    /// the Remote in front again, and the version is held.
+    #[tokio::test]
+    async fn a_hosted_pin_is_held_when_the_remote_above_it_stops_blocking() {
+        let case = &SHADOW_CASES[2];
+        let Some(mut env) = Env::new().await else {
+            return;
+        };
+        let (virt, m) = env.shadow_virtual(case.ty, &[("local", 2)]).await;
+        env.publish_pkg(case, &m[0], b"hosted A", None).await;
+        let (remote, _, _up) = env.upstream_member(case, &virt, 1, b"upstream B").await;
+        block_package(&env, remote, case.name).await;
+        let (s, body) = env.publish_shadow_server(case).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(env.view().await, View::Served);
+        drop_rules(&env, remote).await;
+        assert_eq!(env.view().await, shadowed());
+        env.teardown().await;
+    }
+
+    /// GHSA-hm87-38mh-69vr: when a member's rules cannot be read, which member
+    /// serves is unknown. The version answers `503` and is not listed. Without
+    /// curation the same database serves it, so the rules are the cause.
+    #[tokio::test]
+    async fn an_unreadable_member_policy_holds_the_pin() {
+        let case = &SHADOW_CASES[0];
+        let Some(mut env) = Env::new().await else {
+            return;
+        };
+        let (virt, _) = env.shadow_virtual(case.ty, &[]).await;
+        let (remote, remote_key, up) = env.upstream_member(case, &virt, 1, b"upstream A").await;
+        pull_through(&env, case, &up, remote, &remote_key, b"upstream A").await;
+        let (s, body) = env.publish_shadow_server(case).await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(env.view().await, View::Served);
+
+        // Connections whose `curation_rules` is a temporary table without the
+        // columns the rules are read from: only that read fails.
+        let broken = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(3)
+            .after_connect(|conn, _meta| {
+                Box::pin(async move {
+                    sqlx::query("CREATE TEMPORARY TABLE curation_rules (id integer)")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect_with((*env.fx.pool.connect_options()).clone())
+            .await
+            .expect("pool without readable curation rules");
+        let state = tdh::build_state(
+            broken.clone(),
+            env.fx.storage_dir.to_str().expect("utf-8 storage dir"),
+        );
+        let app = || tdh::router_anon(super::router(), state.clone());
+        let (uncurated, _, _) = env.get(app(), SHADOW_TAIL).await;
+        enable_curation(&env, remote).await;
+        assert_eq!(env.view().await, View::Served, "no rule blocks it");
+        let (unreadable, body, _) = env.get(app(), SHADOW_TAIL).await;
+        let (_, list, _) = env.get(app(), "/servers").await;
+        broken.close().await;
+        env.teardown().await;
+
+        assert_eq!(uncurated, StatusCode::OK, "nothing to read");
+        assert_eq!(unreadable, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(json(&body)["error"], "mcp_gate_unavailable");
+        assert!(
+            !String::from_utf8_lossy(&list).contains("com.acme/shadow"),
+            "held but listed: {}",
+            String::from_utf8_lossy(&list)
+        );
     }
 
     /// #5537: PyPI is per file, so a Remote member ranked BELOW the Local

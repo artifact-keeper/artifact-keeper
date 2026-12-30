@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::models::curation::{CurationDecision, CurationPackage, CurationRule};
 use crate::services::version_order::{compare_digit_runs, compare_natural_segment};
-use crate::services::version_semantics::VersionSemantics;
+use crate::services::version_semantics::{evaluated_version, VersionSemantics};
 
 /// Result of evaluating a package against curation rules.
 #[derive(Debug, Clone, Serialize)]
@@ -187,6 +187,38 @@ impl CurationService {
         ))
     }
 
+    /// [`Self::evaluate_pep503_package`] for one package that has several
+    /// spellings, without a version: the first rule, in priority order, that
+    /// matches any of `names` decides. Evaluating the names one by one would
+    /// let a catch-all block win over an allow rule written for the other one.
+    pub async fn evaluate_pep503_spellings(
+        &self,
+        staging_repo_id: Uuid,
+        default_action: &str,
+        names: &[&str],
+    ) -> Result<RuleEvaluation, sqlx::Error> {
+        let rules = self.fetch_applicable_rules(staging_repo_id).await?;
+        let evaluate = |rules: &[CurationRule], name: &str| {
+            Self::evaluate_proxy_rules_with(
+                rules,
+                default_action,
+                None,
+                VersionSemantics::Generic,
+                name,
+                None,
+            )
+        };
+        for rule in &rules {
+            for name in names {
+                let eval = evaluate(std::slice::from_ref(rule), name);
+                if eval.rule_id.is_some() {
+                    return Ok(eval);
+                }
+            }
+        }
+        Ok(evaluate(&[], names.first().copied().unwrap_or_default()))
+    }
+
     /// [`Self::evaluate_pep503_package`] for many names with no version, on
     /// ONE read of the rule set (the Composer upstream search, #6332, which
     /// curates a page of hits at once). One evaluation per name, in order.
@@ -202,6 +234,62 @@ impl CurationService {
             .iter()
             .map(|name| Self::evaluate_proxy_rules(&rules, default_action, format, name, None))
             .collect())
+    }
+
+    /// The versions of one package that [`Self::evaluate_pep503_package`]
+    /// blocks, on ONE read of the rule set, for a caller that filters a
+    /// version listing.
+    pub async fn blocked_pep503_versions(
+        &self,
+        staging_repo_id: Uuid,
+        default_action: &str,
+        format: Option<&str>,
+        package_name: &str,
+        versions: Vec<String>,
+    ) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+        let rules = self.fetch_applicable_rules(staging_repo_id).await?;
+        let semantics = if rules.iter().any(|r| r.version_constraint.trim() != "*") {
+            self.repository_version_semantics(staging_repo_id).await?
+        } else {
+            VersionSemantics::Generic
+        };
+        Ok(versions
+            .into_iter()
+            .filter(|version| {
+                Self::evaluate_proxy_rules_with(
+                    &rules,
+                    default_action,
+                    format,
+                    semantics,
+                    package_name,
+                    Some(version),
+                )
+                .action
+                    == "block"
+            })
+            .collect())
+    }
+
+    /// Whether any Remote a virtual repository reaches, nested virtuals
+    /// included, has curation enabled. Its rules can filter the aggregated
+    /// listing, so that listing must not come from a cache that outlives a
+    /// rule change. `true` (bypass the cache) if the lookup fails.
+    pub async fn virtual_has_curated_member(&self, virtual_repo_id: Uuid) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "WITH RECURSIVE reach(repo_id) AS ( \
+                SELECT member_repo_id FROM virtual_repo_members WHERE virtual_repo_id = $1 \
+                UNION \
+                SELECT vrm.member_repo_id FROM reach \
+                  JOIN virtual_repo_members vrm ON vrm.virtual_repo_id = reach.repo_id \
+             ) \
+             SELECT EXISTS( \
+                SELECT 1 FROM reach JOIN repositories r ON r.id = reach.repo_id \
+                WHERE r.repo_type = 'remote' AND r.curation_enabled)",
+        )
+        .bind(virtual_repo_id)
+        .fetch_one(&self.db)
+        .await
+        .unwrap_or(true)
     }
 
     /// First-match evaluation of a proxy download against a pre-fetched,
@@ -1034,7 +1122,7 @@ impl CurationService {
     ///
     /// `semantics` chooses the ordering a version constraint is evaluated
     /// with ([`VersionSemantics`]): conda's for conda-format repositories
-    /// (#4040), PEP 440 for PyPI and SemVer for npm, so a rule and the
+    /// (#4040), PEP 440 for PyPI, SemVer for npm and so on, so a rule and the
     /// client's resolver draw the line in the same place; every format-less
     /// caller keeps the generic comparator. An unparseable conda version
     /// fails closed (the rule does not match), the same disposition the
@@ -1200,12 +1288,18 @@ impl CurationService {
                 );
             }
             let context = Self::context_metadata(&metadata, pkg.architecture.as_deref());
+            let version = evaluated_version(
+                &pkg.format,
+                &pkg.version,
+                pkg.release.as_deref(),
+                pkg.primary_metadata.as_ref(),
+            );
             let (decision, rule_id) = Self::evaluate_typed_rules(
                 &rules,
                 Self::default_decision(default_action),
                 &pkg.format,
                 &pkg.package_name,
-                &pkg.version,
+                &version,
                 &context,
                 &popularity_source,
             )
@@ -1569,7 +1663,42 @@ mod tests {
         // No format, or a format without its own ordering: the generic
         // comparator, which ranks a pre-release above its release.
         assert_eq!(action(None, "2.0.0-rc.1"), "allow");
-        assert_eq!(action(Some("maven"), "2.0.0-rc.1"), "allow");
+        assert_eq!(action(Some("docker"), "2.0.0-rc.1"), "allow");
+    }
+
+    /// GHSA-483p-hm66-v5qh: a package version that starts with a `v` or a word
+    /// passes neither a block rule from a number nor an allow rule below it.
+    #[test]
+    fn a_version_with_a_v_or_a_word_does_not_slip_past_a_numbered_rule() {
+        let block_from_2 = [make_rule("pkg", ">= 2.0", "*", "block")];
+        let allow_below_2 = [
+            make_rule("pkg", "< 2.0", "*", "allow"),
+            make_rule("pkg", "*", "*", "block"),
+        ];
+        for (format, version, action) in [
+            ("maven", "v3.0", "block"),
+            ("maven", "r09", "block"),
+            ("maven", "Finchley.SR2", "block"),
+            ("maven", "v1.9", "allow"),
+            ("rpm", "1:v3.0-1", "block"),
+            ("rpm", "r09-1", "block"),
+            ("rpm", "1:v1.9-1", "allow"),
+        ] {
+            for rules in [&block_from_2[..], &allow_below_2[..]] {
+                let got = CurationService::evaluate_proxy_rules(
+                    rules,
+                    "allow",
+                    Some(format),
+                    "pkg",
+                    Some(version),
+                );
+                assert_eq!(
+                    got.action, action,
+                    "{format} {version}: {}",
+                    rules[0].version_constraint
+                );
+            }
+        }
     }
 
     // -- the laws proved in formal/ArtifactKeeper/Curation/RuleEvaluation.lean --
@@ -2529,11 +2658,23 @@ mod tests {
             ("npm", "< 2.0", "2.0.0-rc.1", true),
             ("npm", "< 2.0.0", "2.0.0-nightly.1", true),
             ("npm", "< 2.0", "2.0.0", false),
-            // Every other format keeps the generic ordering it had: Maven's
-            // `1.0-preview` is still at or above `1.0`.
-            ("maven", ">= 1.0", "1.0-preview", true),
+            // GHSA-483p-hm66-v5qh: the other formats that enforce curation on
+            // a download, and the formats that share their handlers.
+            ("maven", "< 2.15.0", "2.15.0-rc1", true),
+            ("maven", "< 2.15.0", "2.15.0", false),
+            ("maven", ">= 1.0", "1.0-SNAPSHOT", false),
+            ("gradle", "< 2.15.0", "2.15.0-rc1", true),
+            ("nuget", "< 2.0.0", "2.0.0-beta1", true),
+            ("nuget", "< 2.0.0", "2.0.0", false),
+            ("chocolatey", "< 2.0.0", "2.0.0-beta1", true),
+            ("powershell", "< 2.0.0", "2.0.0-beta1", true),
+            ("cargo", "< 2.0.0", "2.0.0-rc.1", true),
             ("cargo", ">= 1.0", "1.0.0", true),
             ("cargo", "< 1.0", "1.0.0", false),
+            ("vscode", "< 2.0.0", "2.0.0-beta.1", true),
+            ("bower", "< 2.0.0", "2.0.0-rc.1", true),
+            // A format without an ordering of its own keeps the generic one.
+            ("docker", ">= 1.0", "1.0-preview", true),
         ];
         let mut repos: std::collections::HashMap<(&str, &str), Uuid> = Default::default();
         let mut got = Vec::new();

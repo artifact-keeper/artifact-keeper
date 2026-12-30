@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Regression gate for #4480: the default stock compose stack publishes only
-# the reverse proxy on all host interfaces.
+# Regression gate for #4480: the stock compose stack publishes only the
+# reverse proxy on all host interfaces.
 #
 # A `ports:` entry without an address binds 0.0.0.0 (and ::), and on Docker
 # it also bypasses host firewalld/ufw rules. docker-compose.yml published
@@ -11,10 +11,9 @@
 # search index to the network. The backend reaches all four on the compose
 # network and needs none of those ports.
 #
-# Invariant: in every service that starts by default (no `profiles:`), other
-# than `caddy`, each published port is bound to a loopback address
-# (127.0.0.1, ::1 or localhost). Opt-in profiles (Dependency-Track) are out of
-# scope.
+# Invariant: in every service other than `caddy`, each published port is bound
+# to a loopback address (127.0.0.1, ::1 or localhost). That includes services
+# behind an opt-in profile (Dependency-Track).
 #
 # Usage: check-compose-published-ports.sh [compose-file]
 
@@ -53,7 +52,7 @@ if "postgres" not in services:
     errors.append(f"{path}: no postgres service; the gate would check nothing")
 for name, service in services.items():
     service = service or {}
-    if name in PUBLIC_SERVICES or service.get("profiles"):
+    if name in PUBLIC_SERVICES:
         continue
     for port in service.get("ports") or []:
         ip = host_ip(port)
@@ -67,5 +66,5 @@ if errors:
     for e in errors:
         print(f"FAIL: {e}", file=sys.stderr)
     sys.exit(1)
-print("OK: only the reverse proxy is published beyond loopback by default")
+print("OK: only the reverse proxy is published beyond loopback")
 PY

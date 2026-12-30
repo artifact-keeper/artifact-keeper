@@ -27,7 +27,15 @@ set -e
 DT_URL="${DEPENDENCY_TRACK_URL:-http://dependency-track-apiserver:8080}"
 DT_ADMIN_USER="admin"
 DT_DEFAULT_PASS="admin"
-DT_NEW_PASS="${DEPENDENCY_TRACK_ADMIN_PASSWORD:-ArtifactKeeper2026!}"
+DT_NEW_PASS="${DEPENDENCY_TRACK_ADMIN_PASSWORD:-}"
+# The password this script used to set when none was given. It is public, so it
+# is never set any more: it only recognises an existing install that still has
+# it, to keep that install working and to replace the password once
+# DEPENDENCY_TRACK_ADMIN_PASSWORD is set (GHSA-69f9-mff2-rqmg).
+DT_OLD_DEFAULT_PASS='ArtifactKeeper2026!'
+if [ "$DT_NEW_PASS" = "$DT_OLD_DEFAULT_PASS" ]; then
+  DT_NEW_PASS=""
+fi
 DT_TEAM_NAME="Automation"
 
 API_KEY_FILE="/shared/dtrack-api-key"
@@ -69,6 +77,16 @@ dt_login() {
   curl -sf -X POST "$DT_URL/api/v1/user/login" \
     -H "Content-Type: application/x-www-form-urlencoded" \
     -d "username=${DT_ADMIN_USER}&password=$1" 2>/dev/null || true
+}
+
+# dt_change_password <current> : set the admin password to DT_NEW_PASS and
+# print the HTTP status. Dependency-Track accepts this for any account whose
+# current password is right, not only for one it forces to change.
+dt_change_password() {
+  curl -sf -o /dev/null -w "%{http_code}" \
+    -X POST "$DT_URL/api/v1/user/forceChangePassword" \
+    -H "Content-Type: application/x-www-form-urlencoded" \
+    -d "username=${DT_ADMIN_USER}&password=$1&newPassword=${DT_NEW_PASS}&confirmPassword=${DT_NEW_PASS}" || true
 }
 
 ensure_team_permissions() {
@@ -153,8 +171,27 @@ for i in $(seq 1 60); do
 done
 echo "[dtrack-init] Dependency-Track is up"
 
-# Try login with the new password first.
-TOKEN=$(dt_login "$DT_NEW_PASS")
+# Try login with the configured password first.
+TOKEN=""
+if [ -n "$DT_NEW_PASS" ]; then
+  TOKEN=$(dt_login "$DT_NEW_PASS")
+fi
+
+# An install made by an earlier release may still have the old built-in one.
+if [ -z "$TOKEN" ]; then
+  TOKEN=$(dt_login "$DT_OLD_DEFAULT_PASS")
+  if [ -n "$TOKEN" ] && [ -n "$DT_NEW_PASS" ]; then
+    CHANGE_RESULT=$(dt_change_password "$DT_OLD_DEFAULT_PASS")
+    if [ "$CHANGE_RESULT" = "200" ]; then
+      echo "[dtrack-init] Replaced the old built-in admin password with DEPENDENCY_TRACK_ADMIN_PASSWORD"
+      TOKEN=$(dt_login "$DT_NEW_PASS")
+    else
+      echo "[dtrack-init] WARNING: replacing the old built-in admin password returned HTTP $CHANGE_RESULT; it is still in use" >&2
+    fi
+  elif [ -n "$TOKEN" ]; then
+    echo "[dtrack-init] WARNING: Dependency-Track still uses the publicly known admin password of earlier releases. Set DEPENDENCY_TRACK_ADMIN_PASSWORD to a private value and start the stack again to replace it." >&2
+  fi
+fi
 
 if [ -z "$TOKEN" ] || echo "$TOKEN" | grep -qi "FORCE_PASSWORD_CHANGE"; then
   if [ "$API_KEY_ALREADY_PROVISIONED" = "true" ]; then
@@ -162,12 +199,14 @@ if [ -z "$TOKEN" ] || echo "$TOKEN" | grep -qi "FORCE_PASSWORD_CHANGE"; then
     finish_existing_key_path
   fi
 
+  if [ -z "$DT_NEW_PASS" ]; then
+    echo "[dtrack-init] ERROR: DEPENDENCY_TRACK_ADMIN_PASSWORD is not set (or is the old public default). Put a private value in .env, for example the output of: openssl rand -hex 24" >&2
+    exit 1
+  fi
+
   echo "[dtrack-init] Changing default admin password..."
 
-  CHANGE_RESULT=$(curl -sf -o /dev/null -w "%{http_code}" \
-    -X POST "$DT_URL/api/v1/user/forceChangePassword" \
-    -H "Content-Type: application/x-www-form-urlencoded" \
-    -d "username=${DT_ADMIN_USER}&password=${DT_DEFAULT_PASS}&newPassword=${DT_NEW_PASS}&confirmPassword=${DT_NEW_PASS}" || true)
+  CHANGE_RESULT=$(dt_change_password "$DT_DEFAULT_PASS")
 
   if [ "$CHANGE_RESULT" != "200" ]; then
     echo "[dtrack-init] WARNING: Password change returned HTTP $CHANGE_RESULT (may already be changed)"

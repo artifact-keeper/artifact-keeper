@@ -207,7 +207,14 @@ fn storage_err(e: impl std::fmt::Display) -> UploadError {
 /// chunked sessions, replication).
 pub const MAX_ARTIFACT_PATH_LEN: usize = 2048;
 
-/// Validate that an artifact path is safe (no traversal, not empty).
+/// Whether a path or storage key has an empty, `.` or `..` segment.
+pub fn has_empty_or_dot_segment(path: &str) -> bool {
+    path.split('/')
+        .any(|segment| segment.is_empty() || matches!(segment.trim(), "." | ".."))
+}
+
+/// Validate that an artifact path is safe (no traversal, not empty) and is
+/// the only spelling of the object it names.
 pub fn validate_artifact_path(path: &str) -> Result<(), UploadError> {
     if path.is_empty() {
         return Err(UploadError::InvalidChunk(
@@ -238,14 +245,13 @@ pub fn validate_artifact_path(path: &str) -> Result<(), UploadError> {
         ));
     }
 
-    // Check each path component for traversal (handles .., ., and variations)
-    for component in path.split('/') {
-        let component = component.trim();
-        if component == ".." || component == "." || component.is_empty() && path.contains("//") {
-            return Err(UploadError::InvalidChunk(
-                "artifact_path contains path traversal".into(),
-            ));
-        }
+    // Filesystem and S3 storage drop an empty segment (filesystem a `.` too),
+    // so a path with one, a trailing `/` included, would be a second name for
+    // the object of the plain path.
+    if has_empty_or_dot_segment(path) {
+        return Err(UploadError::InvalidChunk(
+            "artifact_path contains an empty, '.' or '..' segment (path traversal)".into(),
+        ));
     }
 
     // Also reject percent-encoded traversal patterns. A lone `%2e` is
@@ -2665,6 +2671,13 @@ mod tests {
     #[test]
     fn test_validate_path_double_slash() {
         assert!(validate_artifact_path("a//b").is_err());
+    }
+
+    #[test]
+    fn test_validate_path_trailing_slash() {
+        assert!(validate_artifact_path("a/").is_err());
+        assert!(validate_artifact_path("a/b.jar/").is_err());
+        assert!(validate_artifact_path("a/b.jar").is_ok());
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //!   GET  /rpm/{repo_key}/repodata/filelists.xml.gz  - File lists (stub)
 //!   GET  /rpm/{repo_key}/repodata/other.xml.gz      - Other metadata (stub)
 //!   GET  /rpm/{repo_key}/repodata/updateinfo.xml.gz - Update advisories (stub)
+//!   GET  /rpm/{repo_key}/repodata/<sha256>-<kind>    - The documents repomd.xml names
 //!   GET  /rpm/{repo_key}/repodata/repomd.xml.asc    - Detached OpenPGP signature
 //!   GET  /rpm/{repo_key}/repodata/repomd.xml.key    - OpenPGP public key
 //!   GET  /rpm/{repo_key}/packages/*path              - Download RPM package
@@ -56,6 +57,14 @@ mod depth_tests;
 #[cfg(test)]
 mod precomputed_tests;
 
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod content_href_tests;
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod promotion_only_tests;
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -86,9 +95,15 @@ async fn root_repodata(
     // caller at all.
     auth: Option<Extension<Option<AuthExtension>>>,
     Path((repo_key, path)): Path<(String, String)>,
+    ctx: crate::api::middleware::download_telemetry::DownloadContext,
 ) -> Result<Response, Response> {
     let auth = auth.and_then(|Extension(auth)| auth);
     let repo = resolve_rpm_repo(&state.db, &repo_key).await?;
+    // #4365 item 3, as on the package routes.
+    proxy_helpers::reject_ambiguous_client_segments(
+        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual,
+        &[&path],
+    )?;
     if rpm_layout::depth(&state.db, repo.id)
         .await
         .map_err(IntoResponse::into_response)?
@@ -100,6 +115,18 @@ async fn root_repodata(
         )
             .into_response());
     }
+    // The arms below stream a Remote's files as metadata, past the scan gate.
+    // A package lying under `repodata/` is served as one.
+    if repo.repo_type == RepositoryType::Remote && rpm_path_names_package(&path) {
+        let upstream_path = format!("repodata/{path}");
+        return upstream_proxy(
+            State(state),
+            Extension(auth),
+            Path((repo_key, upstream_path)),
+            ctx,
+        )
+        .await;
+    }
     // A virtual's generated repodata depends on the caller (#4346).
     let caller_dependent = repo.repo_type == RepositoryType::Virtual;
     let auth = auth.as_ref();
@@ -109,6 +136,9 @@ async fn root_repodata(
         "filelists.xml.gz" => filelists_xml_gz(State(state), auth, Path(repo_key)).await,
         "other.xml.gz" => other_xml_gz(State(state), auth, Path(repo_key)).await,
         "repomd.xml.asc" => repomd_xml_asc(State(state), auth, Path(repo_key)).await,
+        file if content_addressed_kind(file).is_some() => {
+            content_addressed_xml_gz(State(state), auth, Path(repo_key), file).await
+        }
         _ => return root_repodata_static(state, repo_key, path).await,
     };
     generated.map(|resp| {
@@ -173,7 +203,8 @@ async fn depth_response(
                 | "filelists.xml.gz"
                 | "other.xml.gz"
                 | "updateinfo.xml.gz"
-        ) {
+        ) && content_addressed_kind(file).is_none()
+        {
             return Err((StatusCode::NOT_FOUND, "Metadata not found").into_response());
         }
         if file == "updateinfo.xml.gz" {
@@ -219,8 +250,8 @@ async fn depth_response(
         repo,
         path,
         path.rsplit('/').next().unwrap_or(path),
-        &storage_key,
-        size_bytes,
+        (id, storage_key.as_str(), size_bytes),
+        ctx.is_head,
         stream,
     )
     .await?;
@@ -346,6 +377,9 @@ async fn fetch_active_publication_prefix(
 /// `Ok(None)` when the blob is absent (caller falls through / keeps its live
 /// path), `Err` on a real storage failure. Metadata blobs are frozen at publish
 /// time, so this never proxies upstream.
+///
+/// A content-addressed `repodata/<sha256>-<kind>` (#6975) is the stored
+/// `repodata/<kind>` of this publication when its `repomd.xml` names it.
 async fn serve_stored_publication_blob(
     state: &SharedState,
     repo: &RepoInfo,
@@ -355,7 +389,23 @@ async fn serve_stored_publication_blob(
     let storage = state
         .storage_for_repo(&repo.storage_location())
         .map_err(|e| e.into_response())?;
-    let key = format!("{prefix}/{sub_path}");
+    let named = sub_path
+        .strip_prefix("repodata/")
+        .and_then(|file| Some((file, content_addressed_kind(file)?)));
+    let key = match named {
+        Some((file, kind)) => {
+            let repomd = match storage.get(&format!("{prefix}/repodata/repomd.xml")).await {
+                Ok(repomd) => repomd,
+                Err(crate::error::AppError::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(crate::api::handlers::storage_err_plain(&e)),
+            };
+            if !repomd_names(&repomd, file) {
+                return Ok(None);
+            }
+            format!("{prefix}/repodata/{kind}")
+        }
+        None => format!("{prefix}/{sub_path}"),
+    };
     match storage.get(&key).await {
         Ok(bytes) => Ok(Some(
             Response::builder()
@@ -373,6 +423,11 @@ async fn serve_stored_publication_blob(
 /// Active-publication passthrough for the no-`@N` repodata routes: if the repo
 /// has an active publication, serve the frozen blob for `sub_path`; otherwise
 /// (`Ok(None)`) the caller keeps its unchanged live-generation / proxy path.
+///
+/// A content-addressed document the active publication does not name comes
+/// from the newest other published version (#6975): a client that read
+/// `repomd.xml` just before a publish (or a rollback) switched the active
+/// one still gets the documents that `repomd.xml` names.
 async fn try_serve_active_publication(
     state: &SharedState,
     repo: &RepoInfo,
@@ -382,7 +437,29 @@ async fn try_serve_active_publication(
         Some(p) => p,
         None => return Ok(None),
     };
-    serve_stored_publication_blob(state, repo, &prefix, sub_path).await
+    let served = serve_stored_publication_blob(state, repo, &prefix, sub_path).await?;
+    let content_addressed = sub_path
+        .strip_prefix("repodata/")
+        .and_then(content_addressed_kind)
+        .is_some();
+    if served.is_some() || !content_addressed {
+        return Ok(served);
+    }
+    let other: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT storage_prefix FROM repository_versions \
+         WHERE repository_id = $1 AND published_at IS NOT NULL \
+           AND storage_prefix IS DISTINCT FROM $2 \
+         ORDER BY version_number DESC LIMIT 1",
+    )
+    .bind(repo.id)
+    .bind(&prefix)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(super::db_err)?;
+    match other.and_then(|(p,)| p) {
+        Some(other) => serve_stored_publication_blob(state, repo, &other, sub_path).await,
+        None => Ok(None),
+    }
 }
 
 /// Reject RPM uploads to non-hosted (Remote/Virtual) repositories.
@@ -647,7 +724,8 @@ async fn serve_version_package(
         remote_id,
         &remote_key,
         &upstream_url,
-        &upstream_path,
+        // An href may be written `./Packages/x.rpm`; a dot segment is refused.
+        upstream_path.trim_start_matches("./"),
     )
     .await?;
 
@@ -1046,9 +1124,10 @@ async fn collect_repodata_artifacts_at(
 }
 
 /// The current [`RepodataFingerprint`] for `repo_ids`: one aggregate query
-/// (count + latest `updated_at` over the live `.rpm` rows — an index scan
-/// with no row transfer and no metadata join), revalidated on every repodata
-/// request so a publish/delete/promotion is visible on the very next read.
+/// (count, latest `updated_at` and a sum of row hashes over the live `.rpm`
+/// rows, with no row transfer and no metadata join), revalidated on every
+/// repodata request so a publish/delete/promotion is visible on the very
+/// next read.
 ///
 /// The `.rpm` scoping matches `collect_repodata_artifacts` exactly: the
 /// fingerprint must move if and only if the rendered row set can change.
@@ -1057,26 +1136,32 @@ async fn repodata_fingerprint(
     repo_ids: Vec<uuid::Uuid>,
     prefix: &str,
 ) -> Result<RepodataFingerprint, Response> {
-    let (live_rpm_count, latest_update): (i64, Option<chrono::DateTime<chrono::Utc>>) =
-        sqlx::query_as(
-            r#"
-        SELECT COUNT(*), MAX(a.updated_at)
+    let (live_rpm_count, latest_update, row_digest): (
+        i64,
+        Option<chrono::DateTime<chrono::Utc>>,
+        i64,
+    ) = sqlx::query_as(
+        r#"
+        SELECT COUNT(*), MAX(a.updated_at),
+               (COALESCE(SUM(hashtextextended(a.id::text || ':' || a.checksum_sha256, 0)), 0)
+                   % 9223372036854775807)::bigint
         FROM artifacts a
         WHERE a.repository_id = ANY($1) AND a.is_deleted = false
           AND a.path LIKE '%.rpm'
           AND starts_with(a.path, $2)
         "#,
-        )
-        .bind(&repo_ids)
-        .bind(prefix)
-        .fetch_one(db)
-        .await
-        .map_err(super::db_err)?;
+    )
+    .bind(&repo_ids)
+    .bind(prefix)
+    .fetch_one(db)
+    .await
+    .map_err(super::db_err)?;
 
     Ok(RepodataFingerprint {
         repo_ids,
         live_rpm_count,
         latest_update,
+        row_digest,
     })
 }
 
@@ -1188,6 +1273,9 @@ async fn repodata_document(
     root: &str,
     file: &str,
 ) -> Result<Response, Response> {
+    if let Some(kind) = content_addressed_kind(file) {
+        return content_addressed_document(state, auth, repo, root, file, kind).await;
+    }
     let set = repodata_set_at(state, auth, repo, root).await?;
     let rendered = match (&set, file) {
         (_, "repomd.xml") => return Ok(repodata_bytes_response(file, set.repomd_xml())),
@@ -1195,17 +1283,158 @@ async fn repodata_document(
         // rotation (#1329) applies at once to stored revisions too.
         (_, "repomd.xml.asc") => return sign_repomd(state, repo, set.repomd_xml()).await,
         (RepodataSet::Stored(stored), _) => {
-            return stored_repodata_response(state, auth, repo, root, stored, file).await
+            return stored_repodata_response(state, auth, repo, root, stored, file, None).await
         }
         (RepodataSet::Rendered(rendered), _) => rendered,
     };
-    let bytes = match file {
-        "primary.xml.gz" => rendered.primary_gz.clone(),
-        "filelists.xml.gz" => rendered.filelists_gz.clone(),
-        "other.xml.gz" => rendered.other_gz.clone(),
-        _ => return Err((StatusCode::NOT_FOUND, "Metadata not found").into_response()),
-    };
+    let bytes = rendered_document(rendered, file)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Metadata not found").into_response())?;
     Ok(repodata_bytes_response(file, bytes))
+}
+
+fn rendered_document(rendered: &RenderedRepodata, kind: &str) -> Option<Bytes> {
+    match kind {
+        "primary.xml.gz" => Some(rendered.primary_gz.clone()),
+        "filelists.xml.gz" => Some(rendered.filelists_gz.clone()),
+        "other.xml.gz" => Some(rendered.other_gz.clone()),
+        _ => None,
+    }
+}
+
+/// The documents `repomd.xml` names by checksum (#6975), as
+/// `repodata/<sha256>-<kind>`.
+const CONTENT_ADDRESSED_KINDS: [&str; 4] = [
+    "primary.xml.gz",
+    "filelists.xml.gz",
+    "other.xml.gz",
+    "updateinfo.xml.gz",
+];
+
+/// The document kind of a content-addressed name `<sha256>-<kind>`
+/// (lowercase hex), or `None`.
+fn content_addressed_kind(file: &str) -> Option<&'static str> {
+    let (digest, kind) = file.split_once('-')?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    CONTENT_ADDRESSED_KINDS.into_iter().find(|k| *k == kind)
+}
+
+/// Whether `repomd` names `file`, a [`content_addressed_kind`] name, as one
+/// of its documents.
+fn repomd_names(repomd: &[u8], file: &str) -> bool {
+    let needle = format!("href=\"repodata/{file}\"");
+    repomd
+        .windows(needle.len())
+        .any(|window| window == needle.as_bytes())
+}
+
+/// A content-addressed document of `root` (#6975): served from whichever
+/// revision still held here names it, so a client that read `repomd.xml`
+/// before a rebuild gets the documents that `repomd.xml` describes, or a
+/// 404 once that revision is gone. Never another revision's bytes.
+///
+/// Held revisions: the current one, the previous stored revision of a
+/// precomputed root (kept by the builder's GC), and the current and
+/// previous on-request renders of this process for the caller's member set.
+async fn content_addressed_document(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
+    repo: &RepoInfo,
+    root: &str,
+    file: &str,
+    kind: &str,
+) -> Result<Response, Response> {
+    let not_found = || (StatusCode::NOT_FOUND, "Metadata not found").into_response();
+    if kind == "updateinfo.xml.gz" {
+        // Constant, so every revision names the same bytes.
+        let doc = updateinfo_document();
+        if file == format!("{}-{kind}", doc.sha256) {
+            return Ok(repodata_bytes_response(kind, Bytes::from(doc.gz)));
+        }
+        return Err(not_found());
+    }
+    match repodata_set_at(state, auth, repo, root).await? {
+        RepodataSet::Stored(stored) => {
+            if repomd_names(&stored.repomd_xml, file) {
+                return stored_repodata_response(
+                    state,
+                    auth,
+                    repo,
+                    root,
+                    &stored,
+                    kind,
+                    Some(file),
+                )
+                .await;
+            }
+            if let Some(resp) = previous_stored_document(state, repo, root, file, kind).await? {
+                return Ok(resp);
+            }
+        }
+        RepodataSet::Rendered(rendered) => {
+            if repomd_names(&rendered.repomd_xml, file) {
+                if let Some(bytes) = rendered_document(&rendered, kind) {
+                    return Ok(repodata_bytes_response(kind, bytes));
+                }
+            }
+        }
+    }
+    let repo_ids = repodata_repo_ids(&state.db, auth, repo).await?;
+    for rendered in state
+        .rpm_repodata_cache
+        .retained_at(repo.id, root, repo_ids)
+        .await
+    {
+        if repomd_names(&rendered.repomd_xml, file) {
+            if let Some(bytes) = rendered_document(&rendered, kind) {
+                return Ok(repodata_bytes_response(kind, bytes));
+            }
+        }
+    }
+    Err(not_found())
+}
+
+/// `kind` of the revision a precomputed root served before its current one,
+/// when that revision's `repomd.xml` names `file`.
+async fn previous_stored_document(
+    state: &SharedState,
+    repo: &RepoInfo,
+    root: &str,
+    file: &str,
+    kind: &str,
+) -> Result<Option<Response>, Response> {
+    let Some(previous) = rpm_repodata_builder::previous_revision(&state.db, repo.id, root)
+        .await
+        .map_err(IntoResponse::into_response)?
+    else {
+        return Ok(None);
+    };
+    let storage = state.storage_for_repo_or_500(&previous.location)?;
+    let repomd = match storage.get(&previous.key("repomd.xml")).await {
+        Ok(repomd) => repomd,
+        Err(crate::error::AppError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(crate::api::handlers::storage_err_plain(&e)),
+    };
+    if !repomd_names(&repomd, file) {
+        return Ok(None);
+    }
+    match storage.get_stream(&previous.key(kind)).await {
+        Ok(stream) => Ok(Some(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, publication_content_type(kind))
+                .body(Body::from_stream(stream))
+                .unwrap(),
+        )),
+        // The GC removed this revision.
+        Err(crate::error::AppError::NotFound(_)) => Ok(None),
+        Err(e) => Err(crate::api::handlers::storage_err_plain(&e)),
+    }
 }
 
 fn repodata_bytes_response(file: &str, bytes: Bytes) -> Response {
@@ -1219,7 +1448,8 @@ fn repodata_bytes_response(file: &str, bytes: Bytes) -> Response {
 
 /// Stream a compressed document of a stored revision. A document missing
 /// from storage (removed by hand, or a storage reset) is rendered on request
-/// instead and the root is marked for a rebuild.
+/// instead and the root is marked for a rebuild. For a content-addressed
+/// request (`named`), the render is served only when it names that file.
 async fn stored_repodata_response(
     state: &SharedState,
     auth: Option<&AuthExtension>,
@@ -1227,6 +1457,7 @@ async fn stored_repodata_response(
     root: &str,
     stored: &StoredRepodata,
     file: &str,
+    named: Option<&str>,
 ) -> Result<Response, Response> {
     if !matches!(file, "primary.xml.gz" | "filelists.xml.gz" | "other.xml.gz") {
         return Err((StatusCode::NOT_FOUND, "Metadata not found").into_response());
@@ -1252,11 +1483,11 @@ async fn stored_repodata_response(
             );
             let _ = rpm_repodata_builder::mark_dirty(&state.db, repo.id, root).await;
             let rendered = cached_repodata_at(state, auth, repo, root).await?;
-            let bytes = match file {
-                "primary.xml.gz" => rendered.primary_gz.clone(),
-                "filelists.xml.gz" => rendered.filelists_gz.clone(),
-                _ => rendered.other_gz.clone(),
-            };
+            if named.is_some_and(|named| !repomd_names(&rendered.repomd_xml, named)) {
+                return Err((StatusCode::NOT_FOUND, "Metadata not found").into_response());
+            }
+            let bytes = rendered_document(&rendered, file)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "Metadata not found").into_response())?;
             Ok(repodata_bytes_response(file, bytes))
         }
         Err(e) => Err(crate::api::handlers::storage_err_plain(&e)),
@@ -2390,7 +2621,9 @@ fn updateinfo_document() -> UpdateinfoDoc {
 
 /// `repomd.xml` for one rendered set: the checksums and sizes of the
 /// primary, filelists and other documents (in that order) and of
-/// `updateinfo.xml.gz`.
+/// `updateinfo.xml.gz`. Each is named by its checksum, as createrepo's
+/// unique metadata file names are (#6975): a client that read this
+/// `repomd.xml` gets these bytes or a 404, never a later render's.
 fn repomd_document<W>(
     timestamp: i64,
     [primary, filelists, other]: [&FinishedDoc<W>; 3],
@@ -2415,7 +2648,7 @@ fn repomd_document<W>(
 <repomd xmlns="http://linux.duke.edu/metadata/repo" xmlns:rpm="http://linux.duke.edu/metadata/rpm">
   <revision>{timestamp}</revision>
   <data type="primary">
-    <location href="repodata/primary.xml.gz"/>
+    <location href="repodata/{primary_sha256}-primary.xml.gz"/>
     <checksum type="sha256">{primary_sha256}</checksum>
     <open-checksum type="sha256">{primary_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2423,7 +2656,7 @@ fn repomd_document<W>(
     <open-size>{primary_open_size}</open-size>
   </data>
   <data type="filelists">
-    <location href="repodata/filelists.xml.gz"/>
+    <location href="repodata/{filelists_sha256}-filelists.xml.gz"/>
     <checksum type="sha256">{filelists_sha256}</checksum>
     <open-checksum type="sha256">{filelists_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2431,7 +2664,7 @@ fn repomd_document<W>(
     <open-size>{filelists_open_size}</open-size>
   </data>
   <data type="other">
-    <location href="repodata/other.xml.gz"/>
+    <location href="repodata/{other_sha256}-other.xml.gz"/>
     <checksum type="sha256">{other_sha256}</checksum>
     <open-checksum type="sha256">{other_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2439,7 +2672,7 @@ fn repomd_document<W>(
     <open-size>{other_open_size}</open-size>
   </data>
   <data type="updateinfo">
-    <location href="repodata/updateinfo.xml.gz"/>
+    <location href="repodata/{updateinfo_sha256}-updateinfo.xml.gz"/>
     <checksum type="sha256">{updateinfo_sha256}</checksum>
     <open-checksum type="sha256">{updateinfo_open_sha256}</open-checksum>
     <timestamp>{timestamp}</timestamp>
@@ -2811,6 +3044,35 @@ async fn other_xml_gz(
 }
 
 // ---------------------------------------------------------------------------
+// GET /rpm/{repo_key}/repodata/<sha256>-<kind>: the documents repomd.xml
+// names by checksum (#6975)
+// ---------------------------------------------------------------------------
+
+async fn content_addressed_xml_gz(
+    State(state): State<SharedState>,
+    auth: Option<&AuthExtension>,
+    Path(repo_key): Path<String>,
+    file: &str,
+) -> Result<Response, Response> {
+    let repo = resolve_rpm_repo(&state.db, &repo_key).await?;
+    let sub_path = format!("repodata/{file}");
+
+    if let Some(resp) = try_serve_active_publication(&state, &repo, &sub_path).await? {
+        return Ok(resp);
+    }
+
+    // A Remote's upstream names its own documents, proxied as before.
+    if let Some(resp) = try_proxy_repodata(&state, &repo, &sub_path, "application/gzip").await? {
+        return Ok(resp);
+    }
+    if repo.repo_type == RepositoryType::Remote {
+        return Err((StatusCode::NOT_FOUND, "Not found").into_response());
+    }
+
+    repodata_document(&state, auth, &repo, "", file).await
+}
+
+// ---------------------------------------------------------------------------
 // GET /rpm/{repo_key}/repodata/*path — Catch-all for hash-prefixed
 // repodata files. Upstream RPM repositories typically reference their
 // real metadata payloads via checksum-prefixed names listed inside
@@ -3007,8 +3269,12 @@ async fn upstream_proxy(
             &repo,
             &upstream_path,
             filename,
-            &artifact.storage_key,
-            artifact.size_bytes,
+            (
+                artifact.id,
+                artifact.storage_key.as_str(),
+                artifact.size_bytes,
+            ),
+            ctx.is_head,
             stream,
         )
         .await?;
@@ -3071,13 +3337,25 @@ async fn upstream_proxy(
 // Scan-on-proxy (#4112)
 // ---------------------------------------------------------------------------
 
+/// Whether a path names an RPM or delta RPM, wherever it lies.
+fn rpm_path_names_package(path: &str) -> bool {
+    crate::services::proxy_service::path_names_package(path, &[".rpm", ".drpm"])
+}
+
 /// Whether a proxied RPM path is repository metadata or signing material,
 /// which streams unscanned like the Maven POM control: anything under a
 /// `repodata/` directory, `repomd.xml` and its signature and key, the
 /// installer tree descriptors, and key and signature files. Every other
 /// file is gated: a package is graded as itself, and a file that is not an
 /// RPM package is inconclusive.
+///
+/// A path that names a package is never metadata: neither a `.rpm` stored
+/// under `repodata/` nor `x.rpm/y.asc`, which an upstream may answer with
+/// `x.rpm`.
 fn rpm_path_is_metadata(path: &str) -> bool {
+    if rpm_path_names_package(path) {
+        return false;
+    }
     let path = path.trim_start_matches('/');
     let file = path.rsplit('/').next().unwrap_or(path);
     path.split('/').any(|segment| segment == "repodata")
@@ -3185,11 +3463,13 @@ async fn gate_stored_rpm(
     repo: &RepoInfo,
     path: &str,
     filename: &str,
-    storage_key: &str,
-    size_bytes: i64,
+    (artifact_id, storage_key, size_bytes): (uuid::Uuid, &str, i64),
+    is_head: bool,
     body: futures::stream::BoxStream<'static, crate::error::Result<Bytes>>,
 ) -> Result<proxy_helpers::StoredRowBody, Response> {
     if rpm_path_is_metadata(path) {
+        let body =
+            proxy_helpers::verify_opened_row(&state.db, repo, artifact_id, is_head, body).await?;
         return Ok(proxy_helpers::StoredRowBody { body, scan: None });
     }
     proxy_helpers::gate_opened_stored_row(
@@ -3198,8 +3478,10 @@ async fn gate_stored_rpm(
         &proxy_helpers::StoredRow {
             repo,
             filename,
+            artifact_id,
             storage_key,
             size_bytes,
+            is_head,
         },
         RpmPackage,
         body,
@@ -3393,8 +3675,12 @@ async fn download_package(
         &repo,
         &format!("packages/{pkg_path}"),
         filename,
-        &artifact.storage_key,
-        artifact.size_bytes,
+        (
+            artifact.id,
+            artifact.storage_key.as_str(),
+            artifact.size_bytes,
+        ),
+        ctx.is_head,
         stream,
     )
     .await?;
@@ -3508,6 +3794,8 @@ async fn store_rpm(
     content: Bytes,
     user_id: uuid::Uuid,
 ) -> Result<Response, Response> {
+    // Here, not in the three routes, so every native upload passes it.
+    repo.reject_if_promotion_only(false)?;
     let depth = rpm_layout::validate_upload(&state.db, repo.id, path)
         .await
         .map_err(IntoResponse::into_response)?;
@@ -3539,6 +3827,10 @@ async fn store_rpm(
     } else {
         build_rpm_artifact_path(filename)
     };
+    // `POST /upload` takes the file name from a header, so it may hold a `/`:
+    // `./foo.rpm` would be a new row that overwrites the object of `foo.rpm`.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
     // Parse the (untrusted) header before anything is stored: a header over
     // the indexing limits, or with XML-forbidden control characters, is
@@ -3569,8 +3861,10 @@ async fn store_rpm(
 
     proxy_helpers::ensure_unique_artifact_path(
         &state.db,
+        crate::models::repository::RepositoryFormat::Rpm,
         repo.id,
         &artifact_path,
+        &computed_sha256,
         "Package already exists",
     )
     .await?;
@@ -3643,11 +3937,13 @@ async fn store_rpm(
         write_rpm_metadata_in_tx(&mut tx, id, &rpm_metadata)
             .await
             .map_err(|e| proxy_helpers::internal_error("Database", e))?;
+        // As `proxy_helpers::insert_artifact` does: the hold commits with the row.
+        crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, id)
+            .await
+            .map_err(IntoResponse::into_response)?;
         tx.commit()
             .await
             .map_err(|e| proxy_helpers::internal_error("Database", e))?;
-        // As `proxy_helpers::insert_artifact` does once its row commits.
-        crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, id).await;
         // #4166: the ArtifactService branch above scans via finalize_upload;
         // this direct insert has to trigger scan-on-upload itself.
         crate::services::scanner_service::trigger_scan_on_upload(
@@ -9365,6 +9661,110 @@ mod scan_on_proxy_4112 {
         rig.teardown().await;
     }
 
+    /// A package stored under a nested `repodata/` directory.
+    fn nested_repodata_case(_mock: &str) -> ArchiveCase {
+        let path = format!("9/BaseOS/x86_64/os/repodata/{FILE}");
+        ArchiveCase {
+            format: "rpm",
+            router: super::router,
+            uri: Box::new(|key| format!("/{key}/9/BaseOS/x86_64/os/repodata/{FILE}")),
+            package_path: format!("/{path}"),
+            extra: Vec::new(),
+            body: rpm(),
+            recorded_path: path,
+            file: FILE.to_string(),
+            pin: pin(),
+        }
+    }
+
+    /// A package under the root `repodata/`, which has a route of its own.
+    fn root_repodata_case(_mock: &str) -> ArchiveCase {
+        let path = format!("repodata/{FILE}");
+        ArchiveCase {
+            format: "rpm",
+            router: super::router,
+            uri: Box::new(|key| format!("/{key}/repodata/{FILE}")),
+            package_path: format!("/{path}"),
+            extra: Vec::new(),
+            body: rpm(),
+            recorded_path: path,
+            file: FILE.to_string(),
+            pin: pin(),
+        }
+    }
+
+    /// Without the rule both streamed as metadata: 200 and no `X-AK-Scan`,
+    /// under `fail_closed` too.
+    #[tokio::test]
+    async fn a_package_under_repodata_is_gated() {
+        for case in [
+            nested_repodata_case as ts::CaseFn,
+            root_repodata_case as ts::CaseFn,
+        ] {
+            ts::vulnerable_is_blocked(case).await;
+            ts::fail_closed_without_a_verdict_is_locked(case).await;
+            ts::fail_open_first_pull_is_served_pending(case).await;
+        }
+        ts::virtual_member_is_gated(nested_repodata_case).await;
+        ts::without_scan_on_proxy_streams_unscanned(nested_repodata_case).await;
+    }
+
+    /// The control: the files a client reads from `repodata/` still stream
+    /// through a `fail_closed` Remote, on both routes.
+    #[tokio::test]
+    async fn files_under_repodata_are_not_gated() {
+        let Some(rig) = Rig::new(nested_repodata_case, Some("fail_closed")).await else {
+            return;
+        };
+        for rel in [
+            "9/BaseOS/x86_64/os/repodata/repomd.xml",
+            "9/BaseOS/x86_64/os/repodata/repomd.xml.asc",
+            "9/BaseOS/x86_64/os/repodata/abc-primary.xml.zst",
+            "repodata/abc-primary.xml.zst",
+            "repodata/abc-filelists.xml.gz",
+        ] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!("/{rel}")))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(rel))
+                .mount(&rig.server)
+                .await;
+            let (status, body, headers) = tdh::send_with_headers(
+                tdh::router_anon(super::router(), rig.state.clone()),
+                tdh::get(format!("/{}/{rel}", rig.fx.repo_key)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{rel}");
+            assert_eq!(&body[..], rel.as_bytes(), "{rel}");
+            assert!(headers.get("X-AK-Scan").is_none(), "{rel}");
+        }
+        rig.teardown().await;
+    }
+
+    /// A `repodata/` prefix with a way out of it does not make a package
+    /// metadata: refused, and the package is not fetched.
+    #[tokio::test]
+    async fn a_dot_segment_after_repodata_does_not_reach_a_package() {
+        let Some(rig) = Rig::new(catchall_case, Some("fail_closed")).await else {
+            return;
+        };
+        for rel in [
+            format!("repodata/%2e%2e%2f9/BaseOS/x86_64/os/Packages/d/{FILE}"),
+            format!("repodata/%2e%2e/9/BaseOS/x86_64/os/Packages/d/{FILE}"),
+            format!("repodata/%252e%252e%252f9/BaseOS/x86_64/os/Packages/d/{FILE}"),
+            format!("repodata/..%252f9%252fBaseOS%252fx86_64%252fos%252fPackages%252fd%252f{FILE}"),
+            format!("9/BaseOS/x86_64/os/repodata/%2e%2e%2fPackages/d/{FILE}"),
+        ] {
+            let (status, _, _) = tdh::send_with_headers(
+                tdh::router_anon(super::router(), rig.state.clone()),
+                tdh::get(format!("/{}/{rel}", rig.fx.repo_key)),
+            )
+            .await;
+            assert!(status.is_client_error(), "{rel}: {status}");
+        }
+        assert_eq!(rig.package_fetches().await, 0);
+        rig.teardown().await;
+    }
+
     /// #4365 item 3: an ambiguous segment on a proxying repository is a 400
     /// before anything is fetched, on both routes.
     #[tokio::test]
@@ -9377,6 +9777,9 @@ mod scan_on_proxy_4112 {
                 format!("/{key}/packages/{FILE}%3F.xml"),
                 format!("/{key}/9/BaseOS/x86_64/os/Packages/d/{FILE}%23x"),
                 format!("/{key}/9/BaseOS/x86_64/os/repodata/repomd.xml%3Bx"),
+                // Encoded twice: the upstream would decode what is left.
+                format!("/{key}/packages/{}", FILE.replace(".rpm", "%252erpm")),
+                format!("/{key}/9/BaseOS/x86_64/os/Packages/d/{FILE}%252e"),
             ] {
                 let (status, _, _) = tdh::send_with_headers(
                     tdh::router_anon(super::router(), rig.state.clone()),
@@ -9469,6 +9872,20 @@ mod serve_key_4365_tests {
             ("9/BaseOS/x86_64/os/.treeinfo", false),
             ("9/BaseOS/x86_64/os/media.repo", false),
             ("repodata/repomd.xml?x", true),
+            // Metadata in every compression, and a package's own signature.
+            ("9/BaseOS/x86_64/os/repodata/abc-primary.xml.zst", false),
+            ("repodata/abc-filelists.sqlite.bz2", false),
+            ("repodata/abc-prestodelta.xml.xz", false),
+            ("packages/x-1.0-1.x86_64.rpm.asc", false),
+            // A package is one wherever it lies and however it is spelled.
+            ("repodata/x-1.0-1.x86_64.rpm", true),
+            ("9/os/repodata/x-1.0-1.x86_64.RPM", true),
+            ("9/os/repodata/x-1.0-1.x86_64.drpm", true),
+            ("9/os/repodata/x-1.0-1.x86_64%2erpm", true),
+            ("repodata/../Packages/x-1.0-1.x86_64.rpm", true),
+            ("repodata/%2e%2e%2fPackages%2fx-1.0-1.x86_64.rpm", true),
+            ("packages/x-1.0-1.x86_64.rpm/y.asc", true),
+            ("packages/x-1.0-1.x86_64.rpm/repodata/repomd.xml", true),
         ] {
             let key = rpm_serve_key(path);
             assert_eq!(key.scannable, scannable, "{path}");
