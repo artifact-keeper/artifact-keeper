@@ -91,6 +91,15 @@ debug = false
 [profile.dev.package.sqlx-macros]
 opt-level = 3
 
+# RSA key generation is prime search on big integers. Unoptimised, single
+# signing tests took up to nine minutes on a CI runner and starved the tests
+# beside them into the nextest timeout.
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
 # The lib test harness is one crate with ~17.5k inline tests, and its rustc
 # is the process that hits the unit job's memory ceiling. 256 codegen units
 # (what incremental builds use anyway) keep fewer LLVM modules live at once.

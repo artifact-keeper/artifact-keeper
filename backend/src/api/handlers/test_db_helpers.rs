@@ -2391,9 +2391,11 @@ pub(crate) async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
             .bind(repo_id)
             .execute(pool)
             .await;
+    // Read the ids once: with `IN`, a plan made before the tables have
+    // statistics repeats the read for every metadata row (#6841).
     let _ = sqlx::query(
-        "DELETE FROM artifact_metadata WHERE artifact_id IN \
-         (SELECT id FROM artifacts WHERE repository_id = $1)",
+        "DELETE FROM artifact_metadata WHERE artifact_id = ANY \
+         (ARRAY(SELECT id FROM artifacts WHERE repository_id = $1))",
     )
     .bind(repo_id)
     .execute(pool)
@@ -2441,8 +2443,8 @@ pub(crate) async fn cleanup_member_repo(pool: &PgPool, member_id: Uuid, dir: &st
     for sql in [
         "DELETE FROM virtual_repo_members WHERE member_repo_id = $1",
         "DELETE FROM role_assignments WHERE repository_id = $1",
-        "DELETE FROM artifact_metadata WHERE artifact_id IN \
-         (SELECT id FROM artifacts WHERE repository_id = $1)",
+        "DELETE FROM artifact_metadata WHERE artifact_id = ANY \
+         (ARRAY(SELECT id FROM artifacts WHERE repository_id = $1))",
         "DELETE FROM artifacts WHERE repository_id = $1",
         "DELETE FROM repositories WHERE id = $1",
     ] {
