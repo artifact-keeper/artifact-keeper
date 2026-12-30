@@ -99,6 +99,9 @@ pub struct PromotionScanState {
     pub acknowledgements_carried: usize,
     /// Decisions the promoter could not carry: the finding is open in the target.
     pub acknowledgements_left_behind: usize,
+    /// Whether a scan of the copy, arriving without a verdict, was started or
+    /// queued in the target because the target scans uploads (#7403)
+    pub scan_queued: bool,
 }
 
 pub use crate::services::promotion_policy_service::GateResult;
@@ -1703,14 +1706,6 @@ fn screen_bulk_item(
     }
 }
 
-/// Give a promoted copy its source's scan verdict and, when the promoter could
-/// acknowledge in the target, its acknowledgements (#5153).
-///
-/// The bytes are already in the target and the promotion is already recorded, so
-/// a failure here does not undo it. The carry is one transaction, so a failure
-/// leaves the copy with no scan rows and its findings unacknowledged: a target
-/// policy with `block_unscanned` refuses it, and one without serves it, as for any
-/// promotion before verdicts travelled.
 /// Whether this principal could itself acknowledge a finding in `target_repo_id`.
 /// A promotion gate counts a source decision only if it would reach the target, and
 /// the carry moves one only for such a promoter, so the two ask the same question.
@@ -1730,7 +1725,47 @@ pub(crate) async fn promoter_may_acknowledge(
             .is_ok()
 }
 
+/// Give a promoted copy its source's scan verdict and, when the promoter could
+/// acknowledge in the target, its acknowledgements (#5153).
+///
+/// The bytes are already in the target and the promotion is already recorded, so
+/// a failure here does not undo it. The carry is one transaction, so a failure
+/// leaves the copy with no scan rows and its findings unacknowledged. A copy that
+/// gets no verdict, carried or failed, is scanned in the target when the target
+/// scans uploads (#7403), and until that scan completes a target policy with
+/// `block_unscanned` refuses it
 pub(super) async fn carry_scan_state_to_promoted(
+    state: &SharedState,
+    source_artifact_id: Uuid,
+    new_artifact_id: Uuid,
+    target_repo_id: Uuid,
+    auth: &AuthExtension,
+) -> PromotionScanState {
+    let mut scan_state = carry_source_scan_state(
+        &state.db,
+        source_artifact_id,
+        new_artifact_id,
+        target_repo_id,
+        auth,
+    )
+    .await;
+    // A copy with no verdict is unscanned in the target, so it is scanned there
+    // the way an upload is (#7403)
+    if !scan_state.verdict_carried {
+        scan_state.scan_queued =
+            crate::services::scanner_service::trigger_scan_of_unscanned_arrival(
+                &state.db,
+                state.scanner_service.clone(),
+                target_repo_id,
+                new_artifact_id,
+                crate::services::scan_queue::PRIORITY_HOSTED,
+            )
+            .await;
+    }
+    scan_state
+}
+
+async fn carry_source_scan_state(
     db: &sqlx::PgPool,
     source_artifact_id: Uuid,
     new_artifact_id: Uuid,
@@ -1755,6 +1790,7 @@ pub(super) async fn carry_scan_state_to_promoted(
             verdict_not_carried_reason: outcome.verdict_not_carried_reason,
             acknowledgements_carried: outcome.acknowledgements_carried,
             acknowledgements_left_behind: outcome.acknowledgements_left_behind,
+            scan_queued: false,
         },
         Err(e) => {
             tracing::warn!(
@@ -1920,8 +1956,9 @@ async fn insert_promoted_artifact_row(
     }
     // NO-SCAN-ON-UPLOAD: promotion copies an existing artifact whose own scans
     // gated the promotion; it is not an upload (#4166 scope). Those scans and the
-    // acknowledgements on them travel with the copy (#5153,
-    // `carry_scan_state_to_promoted`).
+    // acknowledgements on them travel with the copy (#5153), and a copy they
+    // cannot travel with is scanned in the target (#7403), both in
+    // `carry_scan_state_to_promoted`
     // NO-QUOTA-ADMISSION: a promotion copy, not a client publish; whether a
     // promotion is bounded by the target's storage quota is open (#4422).
     sqlx::query!(
@@ -2584,14 +2621,9 @@ pub async fn promote_artifact(
     .await
     .map_err(|e: sqlx::Error| AppError::Database(e.to_string()))?;
 
-    let scan_state = carry_scan_state_to_promoted(
-        &state.db,
-        artifact_id,
-        new_artifact_id,
-        target_repo.id,
-        &auth,
-    )
-    .await;
+    let scan_state =
+        carry_scan_state_to_promoted(&state, artifact_id, new_artifact_id, target_repo.id, &auth)
+            .await;
 
     announce_promoted_copy(
         &state,
@@ -3223,7 +3255,7 @@ pub async fn promote_artifacts_bulk(
         .await;
 
         let scan_state = carry_scan_state_to_promoted(
-            &state.db,
+            &state,
             *artifact_id,
             new_artifact_id,
             target_repo.id,
@@ -11468,6 +11500,264 @@ mod promote_target_overwrite_tests {
             let _ = std::fs::remove_dir_all(&self.src.2);
             let _ = std::fs::remove_dir_all(&self.tgt.2);
         }
+    }
+
+    /// #7403: a target that scans uploads and refuses unscanned artifacts. The
+    /// state scans with the clean upload probe, and `queued` turns the durable
+    /// scan queue on with no worker
+    async fn scanning_target(env: &mut Env, scan_on_upload: bool, queued: bool) {
+        sqlx::query(
+            "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
+                 scan_on_proxy, block_on_policy_violation, severity_threshold) \
+             VALUES ($1, true, $2, false, true, 'high')",
+        )
+        .bind(env.tgt.0)
+        .bind(scan_on_upload)
+        .execute(&env.pool)
+        .await
+        .expect("target scan config");
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'high', true, true, true)",
+        )
+        .bind(format!("pto-7403-{}", env.tgt.0))
+        .bind(env.tgt.0)
+        .execute(&env.pool)
+        .await
+        .expect("target policy");
+        let state = tdh::build_state_with_scanners(
+            env.pool.clone(),
+            env.src.2.to_str().unwrap(),
+            vec![tdh::upload_probe_scanner()],
+        );
+        env.state = if queued {
+            tdh::with_scan_queue(state)
+        } else {
+            state
+        };
+    }
+
+    async fn drop_scanning_target(env: &Env) {
+        for sql in [
+            "DELETE FROM scan_queue WHERE artifact_id IN \
+                 (SELECT id FROM artifacts WHERE repository_id = $1)",
+            "DELETE FROM scan_results WHERE repository_id = $1",
+            "DELETE FROM scan_policies WHERE repository_id = $1",
+            "DELETE FROM scan_configs WHERE repository_id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(env.tgt.0).execute(&env.pool).await;
+        }
+    }
+
+    /// The copy of `filename` in the target: its id and its probe scan rows
+    async fn copy_scans(env: &Env, filename: &str) -> (Uuid, Vec<String>) {
+        let (id, _, _, _) = env.row(env.tgt.0, filename).await;
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT status FROM scan_results WHERE artifact_id = $1 AND scan_type = 'malware'",
+        )
+        .bind(id)
+        .fetch_all(&env.pool)
+        .await
+        .expect("copy scans");
+        (id, rows)
+    }
+
+    /// Poll until the copy of `filename` has a completed probe scan
+    async fn copy_scanned_eventually(env: &Env, filename: &str) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let (_, rows) = copy_scans(env, filename).await;
+            if rows.iter().any(|s| s == "completed") {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    fn scan_state_of(body: &[u8]) -> serde_json::Value {
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+        v.get("scan_state")
+            .cloned()
+            .or_else(|| v["results"][0].get("scan_state").cloned())
+            .unwrap_or_default()
+    }
+
+    /// #7403: a source that was never scanned has no verdict to carry. Through
+    /// each promote route (single, bulk, approval) the copy is scanned in a
+    /// target that scans uploads, and once scanned its `block_unscanned`
+    /// policy serves it instead of refusing it for good
+    #[tokio::test]
+    async fn an_unscanned_copy_is_scanned_in_a_block_unscanned_target_7403() {
+        let Some(mut env) = Env::setup("helm").await else {
+            return;
+        };
+        scanning_target(&mut env, true, false).await;
+        let mut failures = Vec::new();
+        for route in ["single", "bulk", "approval"] {
+            let name = format!("pto7403-{route}");
+            let filename = format!("{name}-1.0.0.tgz");
+            env.helm_upload(
+                &env.src.1.clone(),
+                &name,
+                "1.0.0",
+                &chart(&name, "1.0.0", route),
+            )
+            .await;
+            let (source, _, _, _) = env.row(env.src.0, &filename).await;
+            let (status, body) = match route {
+                "single" => env.promote_single(admin_ext(env.admin), source).await,
+                "bulk" => env.promote_bulk(source).await,
+                _ => env.approve(source).await,
+            };
+            if !status.is_success() {
+                failures.push(format!("{route}: promotion answered {status}"));
+                continue;
+            }
+            if route != "approval" {
+                let state = scan_state_of(&body);
+                if state["verdict_carried"] != false || state["scan_queued"] != true {
+                    failures.push(format!("{route}: scan_state {state}"));
+                }
+            }
+            if !copy_scanned_eventually(&env, &filename).await {
+                failures.push(format!("{route}: the copy was never scanned"));
+                continue;
+            }
+            let (status, _) = env.helm_download(&env.tgt.1, &filename).await;
+            if status != StatusCode::OK {
+                failures.push(format!("{route}: the scanned copy answers {status}"));
+            }
+        }
+        drop_scanning_target(&env).await;
+        env.teardown().await;
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// #7403: a clean verdict past its 1-day carry limit stays behind, and the
+    /// copy is scanned in the target instead
+    #[tokio::test]
+    async fn a_copy_whose_verdict_is_too_old_to_carry_is_scanned_7403() {
+        let Some(mut env) = Env::setup("helm").await else {
+            return;
+        };
+        scanning_target(&mut env, true, false).await;
+        let name = "pto7403-soaked";
+        let filename = format!("{name}-1.0.0.tgz");
+        env.helm_upload(
+            &env.src.1.clone(),
+            name,
+            "1.0.0",
+            &chart(name, "1.0.0", "soaked"),
+        )
+        .await;
+        let (source, _, _, _) = env.row(env.src.0, &filename).await;
+        sqlx::query(
+            "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                       findings_count, completed_at, checksum_sha256) \
+             SELECT $1, $2, 'dependency', 'completed', 0, NOW() - INTERVAL '2 days', checksum_sha256 \
+             FROM artifacts WHERE id = $1",
+        )
+        .bind(source)
+        .bind(env.src.0)
+        .execute(&env.pool)
+        .await
+        .expect("old clean scan");
+        let (status, body) = env.promote_single(admin_ext(env.admin), source).await;
+        let state = scan_state_of(&body);
+        let scanned = copy_scanned_eventually(&env, &filename).await;
+        let download = if scanned {
+            Some(env.helm_download(&env.tgt.1, &filename).await.0)
+        } else {
+            None
+        };
+        let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+            .bind(env.src.0)
+            .execute(&env.pool)
+            .await;
+        drop_scanning_target(&env).await;
+        env.teardown().await;
+        assert!(status.is_success(), "{status}");
+        assert_eq!(state["verdict_carried"], false, "{state}");
+        assert_eq!(state["scan_queued"], true, "{state}");
+        assert!(scanned, "the copy was never scanned");
+        assert_eq!(download, Some(StatusCode::OK));
+    }
+
+    /// #7403: with the durable scan queue on, the copy is queued in the hosted
+    /// band like an upload, and nothing is scanned in the request. `_queued`
+    /// puts it in nextest's `db-serial` group, so no other test's worker claims
+    /// the job first
+    #[tokio::test]
+    async fn an_unscanned_copy_is_queued_in_the_hosted_band_7403_queued() {
+        let Some(mut env) = Env::setup("helm").await else {
+            return;
+        };
+        scanning_target(&mut env, true, true).await;
+        let name = "pto7403-queued";
+        let filename = format!("{name}-1.0.0.tgz");
+        env.helm_upload(
+            &env.src.1.clone(),
+            name,
+            "1.0.0",
+            &chart(name, "1.0.0", "queued"),
+        )
+        .await;
+        let (source, _, _, _) = env.row(env.src.0, &filename).await;
+        let (status, body) = env.promote_single(admin_ext(env.admin), source).await;
+        let state = scan_state_of(&body);
+        let (copy, scans) = copy_scans(&env, &filename).await;
+        let jobs: Vec<(String, i16)> = sqlx::query_as(
+            "SELECT kind, priority FROM scan_queue WHERE artifact_id = $1 AND state = 'pending'",
+        )
+        .bind(copy)
+        .fetch_all(&env.pool)
+        .await
+        .expect("queue rows");
+        drop_scanning_target(&env).await;
+        env.teardown().await;
+        assert!(status.is_success(), "{status}");
+        assert_eq!(state["scan_queued"], true, "{state}");
+        assert_eq!(
+            jobs,
+            vec![(
+                "hosted_upload".to_string(),
+                crate::services::scan_queue::PRIORITY_HOSTED
+            )]
+        );
+        assert!(scans.is_empty(), "{scans:?}");
+    }
+
+    /// #7403: a target that does not scan uploads gets no scan of the copy, as
+    /// for an upload
+    #[tokio::test]
+    async fn a_copy_into_a_target_without_scan_on_upload_is_not_scanned_7403() {
+        let Some(mut env) = Env::setup("helm").await else {
+            return;
+        };
+        scanning_target(&mut env, false, false).await;
+        let name = "pto7403-off";
+        let filename = format!("{name}-1.0.0.tgz");
+        env.helm_upload(
+            &env.src.1.clone(),
+            name,
+            "1.0.0",
+            &chart(name, "1.0.0", "off"),
+        )
+        .await;
+        let (source, _, _, _) = env.row(env.src.0, &filename).await;
+        let (status, body) = env.promote_single(admin_ext(env.admin), source).await;
+        let state = scan_state_of(&body);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let (_, scans) = copy_scans(&env, &filename).await;
+        drop_scanning_target(&env).await;
+        env.teardown().await;
+        assert!(status.is_success(), "{status}");
+        assert_eq!(state["scan_queued"], false, "{state}");
+        assert!(scans.is_empty(), "{scans:?}");
     }
 
     /// Target R holds Helm chart x-1.0.0 with bytes A; staging S holds
