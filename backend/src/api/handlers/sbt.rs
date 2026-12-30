@@ -527,6 +527,12 @@ async fn upload_artifact(
         return Err((StatusCode::BAD_REQUEST, "Empty artifact file").into_response());
     }
 
+    // Storage drops empty and `.` segments, so another spelling of a
+    // published path would pass the duplicate check below and overwrite the
+    // published object.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
+
     // Validate path via format handler
     let path_info = SbtHandler::parse_path(&artifact_path).map_err(|e| {
         (StatusCode::BAD_REQUEST, format!("Invalid SBT path: {}", e)).into_response()

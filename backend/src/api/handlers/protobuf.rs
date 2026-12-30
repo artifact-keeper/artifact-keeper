@@ -1936,6 +1936,15 @@ async fn upload(
 
     for content in &body.contents {
         let module_name = module_name_from_ref(&content.module_ref)?;
+        // The name is part of the bundle's storage key: `/acme/x` would be a
+        // new module that overwrites the bundles of `acme/x`.
+        crate::services::upload_service::validate_artifact_path(&module_name).map_err(|e| {
+            connect_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+                &format!("Invalid module name '{module_name}': {e}"),
+            )
+        })?;
 
         // Decode and hash all files to compute the commit digest. The decoded
         // files outlive the digest: they are also what the b5 digest hashes.

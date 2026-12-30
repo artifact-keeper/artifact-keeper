@@ -13335,12 +13335,19 @@ async fn record_oci_manifest_pull(
         proxy_helpers::record_proxy_download(state, repo.id, &repo.key, &path, ctx).await;
         return;
     }
-    record_oci_manifest_download(state, repo.id, manifest_digest, ctx).await;
+    record_oci_manifest_download(state, repo.id, &repo.image, reference, manifest_digest, ctx)
+        .await;
 }
 
+/// Every name holding the same manifest has a row with its storage key, so
+/// the pull lands on the pulled image's row (#7246): the reference's own row
+/// first, then any of the image, and only then another name's, for a pull of
+/// an image whose rows predate per-image paths.
 async fn record_oci_manifest_download(
     state: &SharedState,
     repo_id: Uuid,
+    image: &str,
+    reference: &str,
     manifest_digest: &str,
     ctx: &crate::api::middleware::download_telemetry::DownloadContext,
 ) {
@@ -13348,10 +13355,18 @@ async fn record_oci_manifest_download(
     match sqlx::query_scalar::<_, Uuid>(
         "SELECT id FROM artifacts \
          WHERE repository_id = $1 AND storage_key = $2 AND is_deleted = false \
+         ORDER BY CASE \
+             WHEN path = $3 THEN 0 \
+             WHEN starts_with(path, $4) OR starts_with(path, $5) THEN 1 \
+             ELSE 2 END, \
+             created_at \
          LIMIT 1",
     )
     .bind(repo_id)
     .bind(&manifest_key)
+    .bind(upstream_manifest_path(image, reference))
+    .bind(format!("v2/{image}/manifests/"))
+    .bind(format!("v2/-/{image}/manifests/"))
     .fetch_optional(&state.db)
     .await
     {
@@ -14643,6 +14658,9 @@ async fn handle_get_manifest(
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    // `/v2` authenticates here, not in a middleware, so the extracted context
+    // has no user yet (#7460).
+    let ctx = &ctx.attributed_to(claims.as_ref().map(|c| c.sub));
 
     // Anonymous tokens may only access public repositories, and a key naming
     // no repository answers them with the same challenge (#3730).
@@ -30081,6 +30099,87 @@ mod manifest_digest_db_tests {
         assert_eq!(
             after_repush, only_a,
             "and stays out when the other name pushes the same index"
+        );
+    }
+
+    /// `download_count` of every package `GET /api/v1/packages` lists for
+    /// the repository under `search`, by name.
+    async fn listed_package_downloads(
+        rig: &ScopeRig,
+        search: &str,
+    ) -> std::collections::BTreeMap<String, Option<i64>> {
+        let app = tdh::router_with_auth(
+            crate::api::handlers::packages::router(),
+            rig.fx.state.clone(),
+            tdh::admin_auth(rig.fx.user_id, &rig.fx.username),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!(
+                "/?repository_key={}&search={search}",
+                rig.fx.repo_key
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let v: serde_json::Value = serde_json::from_slice(&body).expect("packages json");
+        v["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|p| {
+                (
+                    p["name"].as_str().unwrap().to_string(),
+                    p["download_count"].as_i64(),
+                )
+            })
+            .collect()
+    }
+
+    /// #7246: with one image under two names, each name counts only its own
+    /// pulls, where a digest match gave each the pulls of both
+    #[tokio::test]
+    async fn an_image_under_two_names_counts_its_own_pulls_7246() {
+        let Some(rig) = ScopeRig::setup().await else {
+            return;
+        };
+        push_two_platform_image(&rig, "dl-repro/a", "1").await;
+        push_two_platform_image(&rig, "dl-repro/b", "1").await;
+        for image in ["dl-repro/a", "dl-repro/a", "dl-repro/a", "dl-repro/b"] {
+            assert_eq!(
+                rig.status(Method::GET, image, "manifests/1").await,
+                StatusCode::OK
+            );
+        }
+        // The download rows are written off the request path.
+        let mut recorded = 0i64;
+        for _ in 0..100 {
+            recorded = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM download_statistics ds \
+                 JOIN artifacts a ON a.id = ds.artifact_id \
+                 WHERE a.repository_id = $1",
+            )
+            .bind(rig.fx.repo_id)
+            .fetch_one(&rig.fx.pool)
+            .await
+            .expect("count downloads");
+            if recorded >= 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let listed = listed_package_downloads(&rig, "dl-repro").await;
+        rig.teardown().await;
+
+        assert_eq!(recorded, 4, "four pulls recorded");
+        assert_eq!(
+            listed,
+            [
+                ("dl-repro/a".to_string(), Some(3)),
+                ("dl-repro/b".to_string(), Some(1))
+            ]
+            .into(),
+            "each name counts its own pulls only"
         );
     }
 
@@ -48210,6 +48309,96 @@ mod proxy_scan_block_tests {
         );
     }
 
+    /// #7246: one image pulled through a Remote under two names counts each
+    /// name's own pulls. A serve records the digest, so a digest match alone
+    /// gave each name the pulls of both.
+    #[tokio::test]
+    async fn remote_image_under_two_names_counts_its_own_pulls_7246() {
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let config = unique_fixture_bytes("cfg-7246");
+        let layer = unique_fixture_bytes("layer-7246");
+        let (manifest, _, _) = image_manifest(&config, &layer);
+
+        let upstream = wiremock::MockServer::start().await;
+        for image in ["dl-7246/a", "dl-7246/b"] {
+            mount_upstream_manifest(&upstream, image, "1", &manifest, IMAGE_MANIFEST_MT, None)
+                .await;
+        }
+        wire_public_remote(&fx, &upstream).await;
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+
+        let mut statuses = Vec::new();
+        for image in ["dl-7246/a", "dl-7246/a", "dl-7246/a", "dl-7246/b"] {
+            let req = Request::builder()
+                .uri(format!("/{}/{image}/manifests/1", fx.repo_key))
+                .header(AUTHORIZATION, format!("Bearer {ANONYMOUS_TOKEN}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = tdh::router_anon(router(None), state.clone())
+                .oneshot(req)
+                .await
+                .expect("oneshot");
+            statuses.push(resp.status());
+        }
+        let mut recorded = 0i64;
+        for _ in 0..100 {
+            recorded = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM proxy_download_statistics WHERE repository_id = $1",
+            )
+            .bind(fx.repo_id)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("count proxy downloads");
+            if recorded >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let app = tdh::router_with_auth(
+            crate::api::handlers::packages::router(),
+            state.clone(),
+            tdh::admin_auth(fx.user_id, "admin-7246"),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!("/?repository_key={}&search=dl-7246", fx.repo_key)),
+        )
+        .await;
+        fx.teardown().await;
+
+        assert!(
+            statuses.iter().all(|s| *s == StatusCode::OK),
+            "{statuses:?}"
+        );
+        assert_eq!(recorded, 4, "four pulls recorded");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("packages json");
+        let listed: std::collections::BTreeMap<String, Option<i64>> = json["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|p| {
+                (
+                    p["name"].as_str().unwrap().to_string(),
+                    p["download_count"].as_i64(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("dl-7246/a".to_string(), Some(3)),
+                ("dl-7246/b".to_string(), Some(1))
+            ]
+            .into(),
+            "each name counts its own pulls only"
+        );
+    }
+
     /// #3441, the noise control: a multi-manifest format must not turn one
     /// `docker pull` into a pile of catalog rows. `docker pull image:tag`
     /// fetches the index by TAG and then each architecture's child manifest BY
@@ -50764,6 +50953,331 @@ mod proxy_scan_block_tests {
             StatusCode::CONFLICT,
             "every other caller stays refused while the image is held"
         );
+    }
+
+    /// `(user agent, user)` of each `proxy_download_statistics` row of
+    /// `repo_id`, sorted by user agent: each pull sends its own agent.
+    async fn proxy_download_users_7460(
+        pool: &sqlx::PgPool,
+        repo_id: Uuid,
+    ) -> Vec<(Option<String>, Option<Uuid>)> {
+        sqlx::query_as::<_, (Option<String>, Option<Uuid>)>(
+            "SELECT user_agent, user_id FROM proxy_download_statistics \
+             WHERE repository_id = $1 ORDER BY user_agent",
+        )
+        .bind(repo_id)
+        .fetch_all(pool)
+        .await
+        .expect("read proxy download users")
+    }
+
+    /// Manifest GET through the `/v2` router with `authorization`, the way a
+    /// registry mirror sends it. No layer injects an auth extension, as in
+    /// production.
+    async fn pull_manifest_as_7460(
+        state: &SharedState,
+        repo_key: &str,
+        reference: &str,
+        authorization: &str,
+        agent: &str,
+    ) -> StatusCode {
+        let app = router(None).with_state(state.clone());
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/{repo_key}/app/manifests/{reference}"))
+            .header(AUTHORIZATION, authorization)
+            .header(axum::http::header::USER_AGENT, agent)
+            .body(Body::empty())
+            .unwrap();
+        app.oneshot(req).await.expect("oneshot").status()
+    }
+
+    /// A user with a bcrypt password and a service account with a
+    /// `read:artifacts` API token, both able to mint and present tokens now.
+    async fn pull_principals_7460(fx: &tdh::Fixture) -> (String, (Uuid, String, String)) {
+        let secret = Uuid::new_v4().to_string();
+        let hash = bcrypt::hash(&secret, 4).expect("bcrypt hash");
+        let (sa_id, sa_name) = tdh::create_service_account(&fx.pool).await;
+        sqlx::query(
+            "UPDATE users SET password_hash = $1, \
+             password_changed_at = NOW() - INTERVAL '60 seconds', \
+             privileges_changed_at = NOW() - INTERVAL '60 seconds' WHERE id = $2",
+        )
+        .bind(&hash)
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("set user password");
+        let auth_service = AuthService::new(fx.pool.clone(), Arc::new(fx.state.config.clone()));
+        let (sa_token, _) = auth_service
+            .generate_api_token(sa_id, "pull-7460", vec!["read:artifacts".to_string()], None)
+            .await
+            .expect("service account API token");
+        (secret, (sa_id, sa_name, sa_token))
+    }
+
+    async fn delete_user_7460(pool: &sqlx::PgPool, user_id: Uuid) {
+        let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .execute(pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(pool)
+            .await;
+    }
+
+    /// #7460: `/v2` authenticates in the handler, so the download context
+    /// extracted before it never had a user and every pull of a public
+    /// Remote was recorded as anonymous. Each credential shape a client sends
+    /// must land on its principal, on the cold pull and on cache hits, and
+    /// the anonymous pull token must stay anonymous.
+    #[tokio::test]
+    async fn authenticated_pulls_of_a_public_remote_are_attributed_7460() {
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let (manifest, _, _) = image_manifest(
+            &unique_fixture_bytes("cfg-7460"),
+            &unique_fixture_bytes("layer-7460"),
+        );
+        let upstream = wiremock::MockServer::start().await;
+        mount_upstream_manifest(&upstream, "app", "v1", &manifest, IMAGE_MANIFEST_MT, None).await;
+        wire_public_remote(&fx, &upstream).await;
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+        let (secret, (sa_id, sa_name, sa_token)) = pull_principals_7460(&fx).await;
+
+        let cases = [
+            (
+                "user Basic password",
+                tdh::basic_auth(&fx.username, &secret),
+                Some(fx.user_id),
+            ),
+            (
+                "service account Basic API token",
+                tdh::basic_auth(&sa_name, &sa_token),
+                Some(sa_id),
+            ),
+            (
+                "user Bearer JWT",
+                tdh::bearer_for(&state, fx.user_id).await,
+                Some(fx.user_id),
+            ),
+            (
+                "service account Bearer API token",
+                format!("Bearer {sa_token}"),
+                Some(sa_id),
+            ),
+            (
+                "anonymous pull token",
+                format!("Bearer {ANONYMOUS_TOKEN}"),
+                None,
+            ),
+        ];
+        let mut statuses = Vec::new();
+        for (what, authorization, _) in &cases {
+            statuses.push((
+                *what,
+                pull_manifest_as_7460(&state, &fx.repo_key, "v1", authorization, what).await,
+            ));
+        }
+        let users = proxy_download_users_7460(&fx.pool, fx.repo_id).await;
+
+        delete_user_7460(&fx.pool, sa_id).await;
+        fx.teardown().await;
+
+        for (what, status) in statuses {
+            assert_eq!(status, StatusCode::OK, "{what}: pull must succeed");
+        }
+        let mut expected: Vec<(Option<String>, Option<Uuid>)> = cases
+            .iter()
+            .map(|(what, _, user)| (Some(what.to_string()), *user))
+            .collect();
+        expected.sort();
+        assert_eq!(
+            users, expected,
+            "each pull must be recorded against the principal that authenticated it"
+        );
+    }
+
+    /// #7460 through a Virtual: the pull is recorded on the Remote member,
+    /// still against the caller.
+    #[tokio::test]
+    async fn authenticated_pull_through_a_virtual_is_attributed_7460() {
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let (_upstream, state, (virt_id, virt_key), _manifest, _digest) =
+            virtual_cold_rig(&fx, "v1", "7460-virtual").await;
+        let (_secret, (sa_id, sa_name, sa_token)) = pull_principals_7460(&fx).await;
+
+        let status = pull_manifest_as_7460(
+            &state,
+            &virt_key,
+            "v1",
+            &tdh::basic_auth(&sa_name, &sa_token),
+            "virtual",
+        )
+        .await;
+        let users = proxy_download_users_7460(&fx.pool, fx.repo_id).await;
+
+        cleanup_virtual(&fx.pool, virt_id).await;
+        delete_user_7460(&fx.pool, sa_id).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "pull through the Virtual");
+        assert_eq!(
+            users,
+            vec![(Some("virtual".to_string()), Some(sa_id))],
+            "the member's row names the caller"
+        );
+    }
+
+    /// #7460: a wrong password on a public repository is refused, not served
+    /// as anonymous, and records nothing.
+    #[tokio::test]
+    async fn invalid_credential_pull_records_no_download_7460() {
+        let Some(fx) = tdh::Fixture::setup("remote", "docker").await else {
+            return;
+        };
+        let (manifest, _, _) = image_manifest(
+            &unique_fixture_bytes("cfg-7460-bad"),
+            &unique_fixture_bytes("layer-7460-bad"),
+        );
+        let upstream = wiremock::MockServer::start().await;
+        mount_upstream_manifest(&upstream, "app", "v1", &manifest, IMAGE_MANIFEST_MT, None).await;
+        wire_public_remote(&fx, &upstream).await;
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage_path.as_str());
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), storage_path.as_str(), proxy);
+        let (_secret, (sa_id, _, _)) = pull_principals_7460(&fx).await;
+
+        let wrong = Uuid::new_v4().to_string();
+        let status = pull_manifest_as_7460(
+            &state,
+            &fx.repo_key,
+            "v1",
+            &tdh::basic_auth(&fx.username, &wrong),
+            "wrong password",
+        )
+        .await;
+        let users = proxy_download_users_7460(&fx.pool, fx.repo_id).await;
+
+        delete_user_7460(&fx.pool, sa_id).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            users.is_empty(),
+            "a refused pull is not a download: {users:?}"
+        );
+    }
+
+    /// #7460 on a hosted repository: the pull is counted on the manifest's
+    /// `artifacts` row in `download_statistics` (written by the download
+    /// event dispatcher), against the caller.
+    #[tokio::test]
+    async fn authenticated_pull_of_a_hosted_image_is_attributed_7460() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("make the hosted repository public");
+        let (admin_id, _) = tdh::create_user(&fx.pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await
+            .expect("make the pusher admin");
+        let (secret, (sa_id, _, _)) = pull_principals_7460(&fx).await;
+        let state = fx.state.clone();
+        let admin = tdh::bearer_for(&state, admin_id).await;
+
+        let config = unique_fixture_bytes("cfg-7460-hosted");
+        let layer = unique_fixture_bytes("layer-7460-hosted");
+        let (manifest, config_digest, layer_digest) = image_manifest(&config, &layer);
+        let send = |method: &str, uri: String, body: Vec<u8>, content_type: &str| {
+            let app = router(None).with_state(state.clone());
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(AUTHORIZATION, admin.clone())
+                .header(axum::http::header::CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap();
+            async move { app.oneshot(req).await.expect("oneshot").status() }
+        };
+        let mut pushed = Vec::new();
+        for (digest, bytes) in [(&config_digest, &config), (&layer_digest, &layer)] {
+            pushed.push(
+                send(
+                    "POST",
+                    format!("/{}/app/blobs/uploads/?digest={digest}", fx.repo_key),
+                    bytes.clone(),
+                    "application/octet-stream",
+                )
+                .await,
+            );
+        }
+        pushed.push(
+            send(
+                "PUT",
+                format!("/{}/app/manifests/v1", fx.repo_key),
+                manifest.to_vec(),
+                IMAGE_MANIFEST_MT,
+            )
+            .await,
+        );
+
+        let agent = format!("hosted-7460-{}", Uuid::new_v4());
+        let status = pull_manifest_as_7460(
+            &state,
+            &fx.repo_key,
+            "v1",
+            &tdh::basic_auth(&fx.username, &secret),
+            &agent,
+        )
+        .await;
+        let mut users = Vec::new();
+        for _ in 0..100 {
+            users = sqlx::query_scalar::<_, Option<Uuid>>(
+                "SELECT d.user_id FROM download_statistics d \
+                 JOIN artifacts a ON a.id = d.artifact_id \
+                 WHERE a.repository_id = $1 AND d.user_agent = $2",
+            )
+            .bind(fx.repo_id)
+            .bind(&agent)
+            .fetch_all(&fx.pool)
+            .await
+            .expect("read hosted download users");
+            if !users.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        let _ = sqlx::query(
+            "DELETE FROM download_statistics WHERE artifact_id IN \
+             (SELECT id FROM artifacts WHERE repository_id = $1)",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await;
+        delete_user_7460(&fx.pool, sa_id).await;
+        delete_user_7460(&fx.pool, admin_id).await;
+        fx.teardown().await;
+
+        assert!(
+            pushed.iter().all(|s| s.is_success()),
+            "precondition: push the image, got {pushed:?}"
+        );
+        assert_eq!(status, StatusCode::OK, "hosted pull");
+        assert_eq!(users, vec![Some(fx.user_id)], "the row names the caller");
     }
 }
 

@@ -57,7 +57,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use crate::error::{AppError, Result};
+use crate::error::{AppError, Result, INVALID_BLOB_KEY};
 use crate::storage::public_endpoint::{public_endpoint_from_env, EndpointPath};
 use crate::storage::{
     PresignedUrl, PresignedUrlSource, PutStreamResult, StorageBackend, StoragePathFormat,
@@ -461,6 +461,83 @@ pub(crate) fn is_redirect_compatible(
     true
 }
 
+/// True when `segment` is `.` or `..` once any `%2e` / `%2E` is decoded, the
+/// forms a URL parser treats as dot segments.
+fn is_dot_segment(segment: &str) -> bool {
+    let decoded = segment.to_ascii_lowercase().replace("%2e", ".");
+    decoded == "." || decoded == ".."
+}
+
+/// Refuse a blob key whose URL would name another blob, or another container.
+///
+/// The key goes into the URL as written, and the URL parser resolves `.` and
+/// `..` segments (also percent-encoded), reads `\` as `/`, and drops tab, CR
+/// and LF before doing either. `%2f` and `%5c` count as separators here
+/// because Azure decodes the path it receives; keys that contain them are
+/// accepted otherwise (npm cache keys hold `@scope%2Fname`).
+fn validate_blob_key(key: &str) -> Result<()> {
+    let refuse = |why: &str| Err(AppError::Storage(format!("{INVALID_BLOB_KEY}: {why}")));
+    if key.is_empty() {
+        return refuse("empty");
+    }
+    if key.chars().any(|c| c.is_ascii_control()) {
+        return refuse("contains a control character");
+    }
+    if key.contains('\\') {
+        return refuse("contains a backslash");
+    }
+    let separated = key
+        .to_ascii_lowercase()
+        .replace("%2f", "/")
+        .replace("%5c", "/");
+    if separated.split('/').any(is_dot_segment) {
+        return refuse("contains a '.' or '..' path segment");
+    }
+    Ok(())
+}
+
+/// [`validate_blob_key`] for a key about to be written: it also refuses a
+/// percent escape. Azure decodes the path, so `%61pp.jar` is the blob
+/// `app.jar`, and a write to it would replace that object under a key no
+/// duplicate check matches. Proxy-cache keys may hold escapes (they follow
+/// the upstream's path). Reads and deletes of a key stored earlier still work.
+fn validate_blob_write_key(key: &str) -> Result<()> {
+    validate_blob_key(key)?;
+    let has_escape = key
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit());
+    if has_escape && !crate::storage::key_is_bucket_root_anchored(key) {
+        return Err(AppError::Storage(format!(
+            "{INVALID_BLOB_KEY}: contains a percent escape"
+        )));
+    }
+    Ok(())
+}
+
+/// `key` as it appears in a blob URL. `?` and `#` would end the path there,
+/// and a space at the end is trimmed, so each of those is encoded. Every
+/// other key is unchanged.
+fn blob_key_in_url(key: &str) -> String {
+    let mut encoded = key.replace('?', "%3F").replace('#', "%23");
+    let kept = encoded.trim_end_matches(' ').len();
+    let spaces = encoded.len() - kept;
+    encoded.truncate(kept);
+    encoded.push_str(&"%20".repeat(spaces));
+    encoded
+}
+
+/// The path the HTTP client sends for `key`, without the leading slash. The
+/// client percent-encodes a space and every non-ASCII character; Shared Key
+/// signs the encoded path, so signing the key as written is refused with 403.
+fn signed_blob_path(key: &str) -> String {
+    let path = blob_key_in_url(key);
+    match url::Url::parse(&format!("https://blob.invalid/{path}")) {
+        Ok(url) => url.path()[1..].to_string(),
+        Err(_) => path,
+    }
+}
+
 /// Storage error for a failed Azure HTTP request.
 ///
 /// The request URL is left out: in Shared Key mode its query string is a SAS
@@ -795,12 +872,16 @@ impl AzureBackend {
     }
 
     /// Get the full URL for a blob
-    fn blob_url(&self, key: &str) -> String {
+    fn blob_url(&self, key: &str) -> Result<String> {
         Self::blob_url_on(&self.base_url(), &self.config.container_name, key)
     }
 
-    fn blob_url_on(base: &str, container: &str, key: &str) -> String {
-        format!("{}/{}/{}", base, container, key)
+    /// Full URL for `key` on `base`. Every request and signed URL is built
+    /// here, so a key that would resolve to another blob never leaves
+    /// ([`validate_blob_key`]).
+    fn blob_url_on(base: &str, container: &str, key: &str) -> Result<String> {
+        validate_blob_key(key)?;
+        Ok(format!("{}/{}/{}", base, container, blob_key_in_url(key)))
     }
 
     /// Base URL for the SAS URLs handed to clients: the public endpoint when
@@ -882,7 +963,7 @@ impl AzureBackend {
             AzureAuthMode::SharedKey { .. } => {
                 self.generate_sas_url_with_permissions(key, Duration::from_secs(300), "cw")
             }
-            AzureAuthMode::TokenCredential { .. } => Ok(self.blob_url(key)),
+            AzureAuthMode::TokenCredential { .. } => self.blob_url(key),
         }
     }
 
@@ -955,7 +1036,7 @@ impl AzureBackend {
             self.config.account_name,
             self.endpoint_uri_path(),
             self.config.container_name,
-            key
+            signed_blob_path(key)
         )
     }
 
@@ -1273,7 +1354,7 @@ impl AzureBackend {
     fn read_url(&self, key: &str, sas_expiry: Duration) -> Result<String> {
         match &self.auth {
             AzureAuthMode::SharedKey { .. } => self.generate_sas_url(key, sas_expiry),
-            AzureAuthMode::TokenCredential { .. } => Ok(self.blob_url(key)),
+            AzureAuthMode::TokenCredential { .. } => self.blob_url(key),
         }
     }
 
@@ -1391,7 +1472,7 @@ impl AzureBackend {
     /// Generate a SAS URL for a blob (Shared Key mode only).
     pub fn generate_sas_url(&self, key: &str, expires_in: Duration) -> Result<String> {
         let sas_token = self.generate_sas_token(key, expires_in)?;
-        Ok(format!("{}?{}", self.blob_url(key), sas_token))
+        Ok(format!("{}?{}", self.blob_url(key)?, sas_token))
     }
 
     /// SAS URL for a client redirect: same token as [`Self::generate_sas_url`],
@@ -1442,7 +1523,7 @@ impl AzureBackend {
     ) -> Result<String> {
         let sas_token =
             self.generate_sas_token_at(key, expires_in, "r", now, content_disposition)?;
-        let url = Self::blob_url_on(&self.presented_base_url(), &self.config.container_name, key);
+        let url = Self::blob_url_on(&self.presented_base_url(), &self.config.container_name, key)?;
         Ok(format!("{}?{}", url, sas_token))
     }
 
@@ -1454,7 +1535,7 @@ impl AzureBackend {
     ) -> Result<String> {
         let sas_token =
             self.generate_sas_token_with_permissions(key, expires_in, signed_permissions)?;
-        Ok(format!("{}?{}", self.blob_url(key), sas_token))
+        Ok(format!("{}?{}", self.blob_url(key)?, sas_token))
     }
 
     async fn put_stream_block(
@@ -1660,6 +1741,7 @@ impl AzureBackend {
     /// successful copy looks the same either way, so the live test (#4963) needs
     /// this to tell a working Put Blob From URL from its block-upload fallback.
     pub async fn copy_reporting_path(&self, source: &str, dest: &str) -> Result<AzureCopyPath> {
+        validate_blob_write_key(dest)?;
         let size = match self.size(source).await {
             Ok(size) => size,
             Err(AppError::NotFound(_)) if self.path_format.has_fallback() => {
@@ -1701,7 +1783,7 @@ impl AzureBackend {
         // as 501 under Shared Key, which the fallback below handles; and the
         // header keeps a signed URL out of the request line besides.
         let dest_url = match &self.auth {
-            AzureAuthMode::SharedKey { .. } => self.blob_url(dest),
+            AzureAuthMode::SharedKey { .. } => self.blob_url(dest)?,
             AzureAuthMode::TokenCredential { .. } => self.write_url(dest)?,
         };
         let response = self
@@ -1922,7 +2004,8 @@ impl StorageBackend for AzureBackend {
 
     #[tracing::instrument(err(Display, level = "info"), skip(self, content), fields(otel.kind = "client", storage.system = "azure", storage.operation = "put"))]
     async fn put(&self, key: &str, content: Bytes) -> Result<()> {
-        let url = self.blob_url(key);
+        validate_blob_write_key(key)?;
+        let url = self.blob_url(key)?;
         let response = self.authorized_put(&url, key, &content).await?;
 
         if !response.status().is_success() {
@@ -2085,6 +2168,7 @@ impl StorageBackend for AzureBackend {
         key: &str,
         stream: BoxStream<'static, Result<Bytes>>,
     ) -> Result<PutStreamResult> {
+        validate_blob_write_key(key)?;
         let mut hasher = Sha256::new();
         let mut total: u64 = 0;
         let mut buffer = BytesMut::with_capacity(AZURE_BLOCK_CHUNK_SIZE);
@@ -2256,7 +2340,7 @@ impl StorageBackend for AzureBackend {
 
     #[tracing::instrument(err(Display, level = "info"), skip(self), fields(otel.kind = "client", storage.system = "azure", storage.operation = "delete"))]
     async fn delete(&self, key: &str) -> Result<()> {
-        let url = self.blob_url(key);
+        let url = self.blob_url(key)?;
         let response = self.authorized_delete(&url, key).await?;
 
         if !response.status().is_success() && response.status() != reqwest::StatusCode::NOT_FOUND {
@@ -2665,6 +2749,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_canonicalized_resource_is_the_path_the_client_sends() {
+        let backend = create_test_backend().await;
+        for (key, signed) in [
+            ("m/a b.jar", "m/a%20b.jar"),
+            ("m/caf\u{e9}.jar", "m/caf%C3%A9.jar"),
+            ("m/a?b#c.jar", "m/a%3Fb%23c.jar"),
+            ("m/end ", "m/end%20"),
+            ("npm/@scope%2Fname", "npm/@scope%2Fname"),
+            ("m/a+b;c@d~e_f-1.0.jar", "m/a+b;c@d~e_f-1.0.jar"),
+        ] {
+            let resource = backend.shared_key_canonicalized_resource(key);
+            assert_eq!(resource, format!("/testaccount/testcontainer/{signed}"));
+            let sent = reqwest::Url::parse(&backend.blob_url(key).unwrap()).unwrap();
+            assert_eq!(resource, format!("/testaccount{}", sent.path()));
+        }
+    }
+
+    #[tokio::test]
     async fn test_canonicalized_resource_host_style_custom_endpoint() {
         // Azure Government/China endpoints keep the account in the hostname;
         // the endpoint URI path is empty, so the resource is unchanged.
@@ -2851,7 +2953,7 @@ mod tests {
                 .unwrap();
             assert_eq!(client, format!("{want_prefix}{token}"));
             assert_eq!(
-                backend.blob_url("a/b.bin"),
+                backend.blob_url("a/b.bin").unwrap(),
                 "http://azurite.internal:10000/testaccount/testcontainer/a/b.bin",
                 "backend-internal URLs keep the internal endpoint"
             );
@@ -4841,7 +4943,7 @@ mod tests {
         let backend = create_test_backend().await;
 
         assert_eq!(
-            backend.blob_url("path/to/artifact.jar"),
+            backend.blob_url("path/to/artifact.jar").unwrap(),
             "https://testaccount.blob.core.windows.net/testcontainer/path/to/artifact.jar"
         );
     }
@@ -4852,7 +4954,7 @@ mod tests {
         config.endpoint = Some("https://custom.blob.endpoint.com".to_string());
 
         let backend = AzureBackend::new(config).await.unwrap();
-        let url = backend.blob_url("test.txt");
+        let url = backend.blob_url("test.txt").unwrap();
         assert!(url.starts_with("https://custom.blob.endpoint.com"));
     }
 
@@ -4880,7 +4982,7 @@ mod tests {
     async fn test_blob_url_nested_path() {
         let backend = create_test_backend().await;
         assert_eq!(
-            backend.blob_url("a/b/c/d.jar"),
+            backend.blob_url("a/b/c/d.jar").unwrap(),
             "https://testaccount.blob.core.windows.net/testcontainer/a/b/c/d.jar"
         );
     }
@@ -5333,7 +5435,7 @@ mod tests {
             path_format: StoragePathFormat::Native,
         };
 
-        let url = backend.blob_url("test.txt");
+        let url = backend.blob_url("test.txt").unwrap();
         assert!(url.starts_with("https://gov.blob.core.usgovcloudapi.net"));
     }
 
@@ -5357,5 +5459,179 @@ mod tests {
             path_format: StoragePathFormat::Artifactory,
         };
         assert_eq!(backend.path_format, StoragePathFormat::Artifactory);
+    }
+
+    // ── Blob key validation ─────────────────────────────────────────────
+
+    /// Keys whose URL would resolve to another blob.
+    const ESCAPING_KEYS: &[&str] = &[
+        "",
+        "../b",
+        "a/../b",
+        "a/..",
+        "./a",
+        "a/./b",
+        "a//../b",
+        "a\\b",
+        "a\\..\\b",
+        "a/%2e%2e/b",
+        "a/.%2E/b",
+        "a/%2e./b",
+        "a/%2e/b",
+        "a%2f..%2fb",
+        "a/..%2Fb",
+        "a%5c..%5Cb",
+        "a/.\t./b",
+        "a/.\n./b",
+        "a/.\r./b",
+        "a/%2\te%2e/b",
+        "a/b\u{0}",
+    ];
+
+    #[tokio::test]
+    async fn blob_urls_refuse_a_key_that_resolves_elsewhere() {
+        let shared_key = create_test_backend().await;
+        let rbac = create_rbac_backend(service_principal_cred());
+        let minute = Duration::from_secs(60);
+        for key in ESCAPING_KEYS {
+            assert!(shared_key.blob_url(key).is_err(), "{key:?}");
+            assert!(rbac.blob_url(key).is_err(), "{key:?}");
+            assert!(shared_key.read_url(key, minute).is_err(), "{key:?}");
+            assert!(shared_key.write_url(key).is_err(), "{key:?}");
+            assert!(rbac.write_url(key).is_err(), "{key:?}");
+            assert!(
+                shared_key
+                    .client_sas_url_at(key, minute, Utc::now(), None)
+                    .is_err(),
+                "{key:?}"
+            );
+        }
+    }
+
+    /// Control: ordinary keys keep the URL they always had, so stored blobs
+    /// stay where they are.
+    #[tokio::test]
+    async fn blob_urls_keep_ordinary_keys_as_written() {
+        let backend = create_test_backend().await;
+        let base = "https://testaccount.blob.core.windows.net/testcontainer";
+        for key in [
+            "maven/7f1c2a9e-3b4d-4e5f-8a6b-1c2d3e4f5a6b/com/x/1.0/x-1.0.jar",
+            "a/with%20encoded/b",
+            "a/with space/b",
+            "a/c++/b+c",
+            "a..b/c",
+            "a/.../b",
+            "proxy-cache/npm/@scope%2Fpkg/__content__",
+            "a//b",
+            "/a",
+            "a/",
+            ".health-probe",
+        ] {
+            assert_eq!(backend.blob_url(key).unwrap(), format!("{base}/{key}"));
+        }
+    }
+
+    /// `?`, `#` and a space at the end stay part of the blob name: left as
+    /// written they would cut the key down to another blob's.
+    #[tokio::test]
+    async fn blob_urls_encode_what_would_end_the_path() {
+        let backend = create_test_backend().await;
+        for (key, path) in [
+            ("a/b?comp=list", "/testcontainer/a/b%3Fcomp=list"),
+            ("a/b#frag", "/testcontainer/a/b%23frag"),
+            ("a/..?x", "/testcontainer/a/..%3Fx"),
+            ("a/b ", "/testcontainer/a/b%20"),
+            ("a/.. ", "/testcontainer/a/..%20"),
+        ] {
+            let url = reqwest::Url::parse(&backend.blob_url(key).unwrap()).unwrap();
+            assert_eq!(url.path(), path, "{key:?}");
+            assert_eq!((url.query(), url.fragment()), (None, None), "{key:?}");
+        }
+        assert_eq!(
+            backend.shared_key_canonicalized_resource("a/b?c"),
+            "/testaccount/testcontainer/a/b%3Fc",
+            "the signature covers the path that is sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn rbac_writes_and_deletes_of_an_escaping_key_send_no_request() {
+        use crate::storage::StorageBackend as StorageBackendTrait;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        let backend = create_cached_rbac_backend_with_endpoint(server.uri());
+        let body = || -> BoxStream<'static, Result<Bytes>> {
+            Box::pin(futures::stream::once(async {
+                Ok(Bytes::from_static(b"x"))
+            }))
+        };
+        for key in ESCAPING_KEYS {
+            let put = StorageBackendTrait::put(&backend, key, Bytes::from_static(b"x")).await;
+            assert!(matches!(put, Err(AppError::Storage(_))), "{key:?}: {put:?}");
+            assert!(
+                StorageBackendTrait::put_stream(&backend, key, body())
+                    .await
+                    .is_err(),
+                "{key:?}"
+            );
+            assert!(
+                StorageBackendTrait::copy(&backend, "a/source", key)
+                    .await
+                    .is_err(),
+                "{key:?}"
+            );
+            assert!(
+                StorageBackendTrait::delete(&backend, key).await.is_err(),
+                "{key:?}"
+            );
+        }
+        let requests = server.received_requests().await.unwrap_or_default();
+        assert!(requests.is_empty(), "{requests:?}");
+    }
+
+    /// Azure decodes the path, so a write under an escaped spelling would
+    /// replace the object of the plain one. Reads and deletes still reach a
+    /// key stored earlier, and proxy-cache keys may hold escapes.
+    #[tokio::test]
+    async fn rbac_writes_refuse_an_escaped_spelling_of_a_hosted_key() {
+        use crate::storage::StorageBackend as StorageBackendTrait;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(202))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let backend = create_cached_rbac_backend_with_endpoint(server.uri());
+        let bytes = || Bytes::from_static(b"x");
+
+        let escaped = "maven/repo-a/com/x/1.0/%78-1.0.jar";
+        assert!(StorageBackendTrait::put(&backend, escaped, bytes())
+            .await
+            .is_err());
+        StorageBackendTrait::delete(&backend, escaped)
+            .await
+            .expect("a key stored earlier can be deleted");
+        for key in [
+            "maven/repo-a/com/x/1.0+b%/x-1.0+b%.jar",
+            "proxy-cache/npm/@scope%2Fpkg/__content__",
+        ] {
+            StorageBackendTrait::put(&backend, key, bytes())
+                .await
+                .expect(key);
+        }
+        server.verify().await;
     }
 }

@@ -10775,9 +10775,8 @@ pub fn multipart_error_response(e: multer::Error) -> Response {
 /// envelope, this loop counts one part); its size-limit error is surfaced as
 /// the same 413 rather than as a read failure (#4023).
 ///
-/// This is the shared content-addressed staging primitive: pypi feeds it an axum
-/// multipart [`Field`](axum::extract::multipart::Field) (via
-/// [`stage_upload_field_content_addressed`]); nuget feeds it a `multer` field
+/// This is the shared content-addressed staging primitive: the multipart upload
+/// routes feed it a part through `transfer_encoding::file_part_bytes`; nuget feeds it a `multer` field
 /// (streaming multipart) or the raw request-body data stream. Hand the returned
 /// [`StagedUpload`] to [`open_staged_upload_stream`] and the
 /// [`ContentDigests`](crate::services::artifact_service::ContentDigests) to
@@ -10844,23 +10843,6 @@ where
 
     staged.size_bytes = written as i64;
     Ok((staged, hasher.finalize()))
-}
-
-/// Content-addressed variant of [`stage_upload_field`]: spool one axum multipart
-/// field to scratch while computing SHA-256 / SHA-1 / MD5. Thin wrapper over
-/// [`stage_stream_content_addressed`] (axum's `Field` is itself a byte stream).
-#[allow(clippy::result_large_err)]
-pub async fn stage_upload_field_content_addressed(
-    state: &crate::api::SharedState,
-    field: axum::extract::multipart::Field<'_>,
-) -> Result<
-    (
-        StagedUpload,
-        crate::services::artifact_service::ContentDigests,
-    ),
-    Response,
-> {
-    stage_stream_content_addressed(state, field).await
 }
 
 /// Re-open a [`StagedUpload`] scratch file as a `'static` byte stream ready to

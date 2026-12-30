@@ -2103,6 +2103,11 @@ async fn store_apk(
     );
 
     let artifact_path = build_alpine_artifact_path(branch, repository, arch, filename);
+    // An encoded slash in the URL or an `X-Alpine-*` header can leave an empty
+    // or `.` segment, which storage drops: a second name for the object of a
+    // published package.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
     // Check for duplicate
     let existing = sqlx::query_scalar!(

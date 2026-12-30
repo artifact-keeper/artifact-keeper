@@ -496,6 +496,9 @@ async fn upload_cookbook(
     let filename = format!("{}-{}.tar.gz", cookbook_name, cookbook_version);
 
     let artifact_path = format!("{}/{}/{}", cookbook_name, cookbook_version, filename);
+    // Name and version come from the uploaded JSON and become the storage key.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
     // Check for duplicate
     let existing = sqlx::query_scalar!(

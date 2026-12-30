@@ -1256,7 +1256,12 @@ async fn publish_release(
     repo.reject_if_promotion_only(false)?;
 
     // Validate path
-    let _info = SwiftHandler::parse_path(&format!("{}/{}/{}", scope, name, version))
+    let release_path = format!("{}/{}/{}", scope, name, version);
+    // `parse_path` skips empty segments and so does storage: `1.0.0/` would be
+    // a new version that overwrites the archive of `1.0.0`.
+    crate::services::upload_service::validate_artifact_path(&release_path)
+        .map_err(|e| swift_error_response(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let _info = SwiftHandler::parse_path(&release_path)
         .map_err(|e| swift_error_response(StatusCode::BAD_REQUEST, &e.to_string()))?;
 
     // SE-0292 publishes are `multipart/form-data`; only the `source-archive`

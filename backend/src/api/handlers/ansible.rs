@@ -2655,6 +2655,69 @@ mod tests {
         Bytes::from(out)
     }
 
+    /// What ansible-core's `prepare_multipart` really sends: the `file` part as
+    /// base64 text wrapped at 76 columns, its headers in `email.mime` order.
+    fn galaxy_cli_base64_multipart(filename: &str, text: &[u8], sha256: &str) -> Bytes {
+        let mut out = format!(
+            "--BOUNDARY\r\nContent-Disposition: form-data; name=\"sha256\"\r\n\r\n{sha256}\r\n\
+             --BOUNDARY\r\nContent-Transfer-Encoding: base64\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\r\n"
+        )
+        .into_bytes();
+        for line in text.chunks(76) {
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n--BOUNDARY--\r\n");
+        Bytes::from(out)
+    }
+
+    /// #7562: the collection `ansible-galaxy` publishes as base64 is stored and
+    /// served as the file the client has, and text that is not base64 is a 400
+    /// that stores nothing.
+    #[tokio::test]
+    async fn test_ansible_publish_decodes_the_clients_base64_part_7562() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let Some(f) = tdh::Fixture::setup("local", "ansible").await else {
+            return;
+        };
+        let body: Vec<u8> = (0..5000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let sha = format!("{:x}", Sha256::digest(&body));
+        let publish = |name: &str, text: &[u8]| {
+            tdh::send(
+                f.router_with_auth(super::router()),
+                tdh::post(
+                    format!("/{}/api/v3/artifacts/collections/", f.repo_key),
+                    "multipart/form-data; boundary=BOUNDARY",
+                    galaxy_cli_base64_multipart(name, text, &sha),
+                ),
+            )
+        };
+        let text = STANDARD.encode(&body);
+        let stored = publish("community-example-1.0.0.tar.gz", text.as_bytes()).await;
+        let cut = &text.as_bytes()[..text.len() - 1];
+        let refused = publish("community-example-2.0.0.tar.gz", cut).await;
+        let download = |version: &str| {
+            tdh::send(
+                f.router_with_auth(super::router()),
+                tdh::get(format!(
+                    "/{}/download/community-example-{version}.tar.gz",
+                    f.repo_key
+                )),
+            )
+        };
+        let served = download("1.0.0").await;
+        let missing = download("2.0.0").await;
+        f.teardown().await;
+
+        assert_eq!(stored.0, StatusCode::ACCEPTED, "{:?}", stored.1);
+        assert_eq!(served.0, StatusCode::OK);
+        assert!(served.1[..] == body[..], "served bytes are not the file");
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{:?}", refused.1);
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    }
+
     #[tokio::test]
     async fn test_ansible_upload_accepts_galaxy_cli_payload() {
         let Some(f) = tdh::Fixture::setup("local", "ansible").await else {
