@@ -2406,6 +2406,12 @@ async fn execute_oci_transfer(
         let response = request.body(body.into_body()).send();
         match wait_for_oci_response(response, &sent, OCI_TRANSFER_PROGRESS_WINDOW).await {
             Ok(Ok(response)) if response.status().is_success() => {
+                // A success answered while the body was failing here covers
+                // bytes the peer never received.
+                if let Some(msg) = oci_storage_read_error(item, &storage_error) {
+                    handle_transfer_failure(db, task, &msg, retry_policy).await;
+                    return Err(msg);
+                }
                 total_bytes = total_bytes
                     .saturating_add(sent.load(std::sync::atomic::Ordering::Relaxed) as i64);
             }
