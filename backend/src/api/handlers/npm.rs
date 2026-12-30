@@ -2870,9 +2870,11 @@ async fn attestation_cached_meta_fetch(
 ///   the caller, so they are never forwarded upstream (#5634).
 ///
 /// - **Remote / Virtual repos** — forwards any other request transparently to the
-///   configured upstream (or the first reachable Remote member, for Virtual).
-///   This is the correct behaviour for proxy/group repos: the upstream already
-///   handles these endpoints correctly, so AK acts as a pass-through.
+///   configured upstream (or the first reachable Remote member, for Virtual),
+///   except `/-/npm/v1/keys` on a Virtual: that endpoint merges the signing
+///   keys of all members and this instance (#6603). This is the correct
+///   behaviour for proxy/group repos: the upstream already handles these
+///   endpoints correctly, so AK acts as a pass-through.
 ///
 ///   When the upstream cannot answer, the response names the cause (#5345):
 ///   - refused without contact by the shared upstream gate (#840 upstream
@@ -2888,6 +2890,8 @@ async fn attestation_cached_meta_fetch(
 ///   to forward to:
 ///   - `/-/npm/v1/attestations/{pkg}@{ver}` → `404` (hosted versions carry no
 ///     attestations; also on a Virtual with no Remote member)
+///   - `/-/npm/v1/keys` → `200` with this instance's signing key when a key is
+///     configured, or `404` when none is (#6603)
 ///   - All other `/-/` paths → `501 Not Implemented`, an expected answer
 ///     that is not logged as an error
 ///
