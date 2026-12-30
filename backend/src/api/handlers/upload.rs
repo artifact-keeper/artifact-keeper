@@ -1175,7 +1175,9 @@ async fn complete_session_commit(
         )
         .await
         {
-            UploadService::fail_committing(&state.db, &session, &reason).await;
+            if let Some(lost) = fail_completion_lease(&state.db, &session, &reason).await {
+                return Err(lost);
+            }
             return Err(map_err(StatusCode::BAD_REQUEST, reason));
         }
     }
