@@ -3223,18 +3223,6 @@ async fn npm_meta_keys_answer(
         }
     }
 
-    if let Some(signing) = state.npm_signing_service() {
-        let entry = signing.key_entry();
-        let key_id = entry
-            .get("keyid")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        if seen_key_ids.insert(key_id) {
-            keys.push(entry);
-        }
-    }
-
     if keys.is_empty() {
         if any_unreachable || !unreadable.is_empty() {
             return Err(npm_meta_error(
