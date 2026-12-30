@@ -91,7 +91,15 @@ pub struct CreateKeyPayload {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateSigningConfigPayload {
-    pub signing_key_id: Option<Uuid>,
+    /// Omit to keep the bound key, send `null` to unbind it, or send a key id
+    /// to bind that key. A key of a repository that is being deleted is refused
+    /// (409).
+    #[serde(
+        default,
+        deserialize_with = "crate::api::extractors::deserialize_double_option"
+    )]
+    #[schema(value_type = Option<Uuid>)]
+    pub signing_key_id: Option<Option<Uuid>>,
     pub sign_metadata: Option<bool>,
     pub sign_packages: Option<bool>,
     pub require_signatures: Option<bool>,
@@ -319,6 +327,12 @@ fn validate_key_type_for_repo_format(
         ));
     }
     Ok(())
+}
+
+/// The key a signing config update leaves bound: the stored one when the
+/// request omits `signing_key_id`, none when it sends `null` (#7521).
+fn merged_signing_key(requested: Option<Option<Uuid>>, current: Option<Uuid>) -> Option<Uuid> {
+    requested.unwrap_or(current)
 }
 
 /// The key a signing config update must prove capable, if any: one the request
@@ -684,7 +698,9 @@ async fn get_repo_signing_config(
         (status = 200, description = "Updated signing configuration", body = RepositorySigningConfig),
         (status = 400, description = "The key cannot sign this repository's metadata", body = crate::api::openapi::ErrorResponse),
         (status = 401, description = "Unauthorized", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Signing administrator required", body = crate::api::openapi::ErrorResponse),
         (status = 404, description = "Repository or signing key not found", body = crate::api::openapi::ErrorResponse),
+        (status = 409, description = "The key belongs to a repository that is being deleted", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -700,12 +716,15 @@ async fn update_repo_signing_config(
     // Get existing config to merge with updates
     let existing = svc.get_signing_config(repo_id).await?;
     let (cur_key, cur_meta, cur_pkg, cur_req) = signing_config_fields(existing.as_ref());
+    let signing_key_id = merged_signing_key(payload.signing_key_id, cur_key);
 
     // #5198: the same refusal as key creation (#2651), which a global key or one
     // made before that check never met.
-    if let Some(key_id) =
-        key_needing_capability_check(payload.signing_key_id, payload.sign_metadata, cur_key)
-    {
+    if let Some(key_id) = key_needing_capability_check(
+        payload.signing_key_id.flatten(),
+        payload.sign_metadata,
+        signing_key_id,
+    ) {
         let repo = RepositoryService::new(state.db.clone())
             .get_by_id(repo_id)
             .await?;
@@ -717,7 +736,7 @@ async fn update_repo_signing_config(
     let config = svc
         .update_signing_config(
             repo_id,
-            payload.signing_key_id.or(cur_key),
+            signing_key_id,
             payload.sign_metadata.unwrap_or(cur_meta),
             payload.sign_packages.unwrap_or(cur_pkg),
             payload.require_signatures.unwrap_or(cur_req),
@@ -1500,7 +1519,7 @@ mod tests {
             "require_signatures": true
         });
         let payload: UpdateSigningConfigPayload = serde_json::from_value(json).unwrap();
-        assert_eq!(payload.signing_key_id, Some(key_id));
+        assert_eq!(payload.signing_key_id, Some(Some(key_id)));
         assert_eq!(payload.sign_metadata, Some(true));
         assert_eq!(payload.sign_packages, Some(false));
         assert_eq!(payload.require_signatures, Some(true));
@@ -1514,6 +1533,13 @@ mod tests {
         assert_eq!(payload.sign_metadata, Some(true));
         assert!(payload.sign_packages.is_none());
         assert!(payload.require_signatures.is_none());
+    }
+
+    #[test]
+    fn test_update_signing_config_payload_null_key_is_an_unbind_7521() {
+        let payload: UpdateSigningConfigPayload =
+            serde_json::from_str(r#"{"signing_key_id": null}"#).unwrap();
+        assert_eq!(payload.signing_key_id, Some(None));
     }
 
     // -----------------------------------------------------------------------
@@ -1653,7 +1679,7 @@ mod tests {
         let existing: Option<RepositorySigningConfig> = None;
         let (cur_key, cur_meta, cur_pkg, cur_req) = signing_config_fields(existing.as_ref());
 
-        let merged_key = payload.signing_key_id.or(cur_key);
+        let merged_key = merged_signing_key(payload.signing_key_id, cur_key);
         let merged_meta = payload.sign_metadata.unwrap_or(cur_meta);
         let merged_pkg = payload.sign_packages.unwrap_or(cur_pkg);
         let merged_req = payload.require_signatures.unwrap_or(cur_req);
@@ -1686,7 +1712,7 @@ mod tests {
         };
         let (cur_key, cur_meta, cur_pkg, cur_req) = signing_config_fields(existing.as_ref());
 
-        let merged_key = payload.signing_key_id.or(cur_key);
+        let merged_key = merged_signing_key(payload.signing_key_id, cur_key);
         let merged_meta = payload.sign_metadata.unwrap_or(cur_meta);
         let merged_pkg = payload.sign_packages.unwrap_or(cur_pkg);
         let merged_req = payload.require_signatures.unwrap_or(cur_req);
@@ -1695,6 +1721,18 @@ mod tests {
         assert!(merged_meta);
         assert!(merged_pkg);
         assert!(merged_req);
+    }
+
+    #[test]
+    fn test_update_merge_null_key_unbinds_7521() {
+        let key_id = Uuid::new_v4();
+        assert_eq!(merged_signing_key(Some(None), Some(key_id)), None);
+        assert_eq!(merged_signing_key(None, Some(key_id)), Some(key_id));
+        let other = Uuid::new_v4();
+        assert_eq!(
+            merged_signing_key(Some(Some(other)), Some(key_id)),
+            Some(other)
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2971,5 +3009,195 @@ mod require_signature_byte_binding_tests {
                 "require_signature passed B2 on B1's attestation (policy {p2}, rule {r2})"
             );
         }
+    }
+}
+
+/// #7521 and #7522: unbinding a key through the config route, and binding a
+/// key of a repository that is being deleted.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod config_route_unbind_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::Bytes;
+    use axum::http::StatusCode;
+
+    async fn repo_key(f: &tdh::Fixture, repository_id: Uuid) -> Uuid {
+        SigningService::new(f.pool.clone(), &f.state.config.jwt_secret)
+            .create_key(CreateKeyRequest {
+                repository_id: Some(repository_id),
+                name: format!("cfg-7521-{}", Uuid::new_v4()),
+                key_type: "rsa".to_string(),
+                algorithm: "rsa2048".to_string(),
+                uid_name: None,
+                uid_email: None,
+                created_by: None,
+            })
+            .await
+            .expect("create signing key")
+            .id
+    }
+
+    async fn send(
+        f: &tdh::Fixture,
+        method: &str,
+        uri: String,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let app = tdh::router_with_auth_ext(
+            super::router(),
+            f.state.clone(),
+            tdh::admin_auth(f.user_id, &f.username),
+        );
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                body.map(|b| Bytes::from(b.to_string())).unwrap_or_default(),
+            ))
+            .unwrap();
+        let (status, body) = tdh::send(app, req).await;
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn post_config(
+        f: &tdh::Fixture,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        send(
+            f,
+            "POST",
+            format!("/repositories/{}/config", f.repo_id),
+            Some(body),
+        )
+        .await
+    }
+
+    async fn stored(f: &tdh::Fixture) -> Option<(Option<Uuid>, bool)> {
+        sqlx::query_as(
+            "SELECT signing_key_id, sign_metadata FROM repository_signing_config \
+             WHERE repository_id = $1",
+        )
+        .bind(f.repo_id)
+        .fetch_optional(&f.pool)
+        .await
+        .expect("read signing config")
+    }
+
+    /// An absent `signing_key_id` keeps the bound key, `null` unbinds it and
+    /// leaves the other settings, and the unbound key can then be deleted.
+    #[tokio::test]
+    async fn null_unbinds_the_key_and_absent_keeps_it_7521() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let key = repo_key(&f, f.repo_id).await;
+
+        let (status, body) = post_config(
+            &f,
+            serde_json::json!({"signing_key_id": key, "sign_metadata": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = post_config(&f, serde_json::json!({"sign_packages": true})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            stored(&f).await,
+            Some((Some(key), true)),
+            "absent keeps the key"
+        );
+
+        let (status, body) = post_config(&f, serde_json::json!({"signing_key_id": null})).await;
+        let after_unbind = stored(&f).await;
+        let (get_status, read) = send(
+            &f,
+            "GET",
+            format!("/repositories/{}/config", f.repo_id),
+            None,
+        )
+        .await;
+        let (delete_status, deleted) = send(&f, "DELETE", format!("/keys/{key}"), None).await;
+
+        let _ = sqlx::query("DELETE FROM repository_signing_config WHERE repository_id = $1")
+            .bind(f.repo_id)
+            .execute(&f.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM signing_keys WHERE id = $1")
+            .bind(key)
+            .execute(&f.pool)
+            .await;
+        f.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["signing_key_id"], serde_json::Value::Null, "{body}");
+        assert_eq!(
+            after_unbind,
+            Some((None, true)),
+            "null unbinds, the rest stays"
+        );
+        assert_eq!(get_status, StatusCode::OK, "{read}");
+        assert_eq!(read["signing_key_id"], serde_json::Value::Null, "{read}");
+        assert_eq!(read["key"], serde_json::Value::Null, "{read}");
+        assert_eq!(read["sign_packages"], true, "{read}");
+        assert_eq!(
+            delete_status,
+            StatusCode::OK,
+            "the unbound key deletes: {deleted}"
+        );
+    }
+
+    /// A key of a repository with a delete job in flight is refused, its
+    /// delete would otherwise fail on the new binding.
+    #[tokio::test]
+    async fn a_key_of_a_repository_being_deleted_is_refused_7522() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (other, other_key, other_dir) = tdh::create_repo(&f.pool, "local", "generic").await;
+        let key = repo_key(&f, other).await;
+        // A pending job nothing in this test claims, as if its worker had not run yet.
+        let job: Uuid = sqlx::query_scalar(
+            "INSERT INTO repository_delete_jobs \
+                 (repository_id, repository_key, storage_backend, storage_path, created_by) \
+             VALUES ($1, $2, 'filesystem', $3, $4) RETURNING id",
+        )
+        .bind(other)
+        .bind(&other_key)
+        .bind(other_dir.to_string_lossy().into_owned())
+        .bind(f.user_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("record delete job");
+
+        let (status, body) = post_config(
+            &f,
+            serde_json::json!({"signing_key_id": key, "sign_metadata": true}),
+        )
+        .await;
+        let after = stored(&f).await;
+
+        for (sql, id) in [
+            (
+                "DELETE FROM repository_signing_config WHERE repository_id = $1",
+                f.repo_id,
+            ),
+            ("DELETE FROM repository_delete_jobs WHERE id = $1", job),
+            ("DELETE FROM repositories WHERE id = $1", other),
+        ] {
+            let _ = sqlx::query(sql).bind(id).execute(&f.pool).await;
+        }
+        let _ = std::fs::remove_dir_all(&other_dir);
+        f.teardown().await;
+
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body.to_string().contains("being deleted"),
+            "the refusal says why: {body}"
+        );
+        assert_eq!(after, None, "nothing was bound");
     }
 }

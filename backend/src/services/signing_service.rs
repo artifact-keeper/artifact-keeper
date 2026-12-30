@@ -2235,6 +2235,11 @@ created_at:{created_at}\n",
     }
 
     /// Update signing configuration for a repository.
+    ///
+    /// A newly bound key of a repository that is being deleted is refused: its
+    /// delete job would fail on the binding (#7522). The key's repository row is locked
+    /// first, the row `delete_job::enqueue` locks before its own binding
+    /// check, so the two cannot both pass.
     pub async fn update_signing_config(
         &self,
         repo_id: Uuid,
@@ -2243,6 +2248,45 @@ created_at:{created_at}\n",
         sign_packages: bool,
         require_signatures: bool,
     ) -> Result<RepositorySigningConfig> {
+        let mut tx = self.db.begin().await?;
+        if let Some(key_id) = signing_key_id {
+            let owner: Option<Option<Uuid>> =
+                sqlx::query_scalar("SELECT repository_id FROM signing_keys WHERE id = $1")
+                    .bind(key_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(owner) = owner else {
+                return Err(AppError::NotFound(SIGNING_KEY_NOT_FOUND.to_string()));
+            };
+            let already_bound: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM repository_signing_config \
+                  WHERE repository_id = $1 AND signing_key_id = $2)",
+            )
+            .bind(repo_id)
+            .bind(key_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if let Some(owner) = owner.filter(|_| !already_bound) {
+                // Locked in its own statement: the check below then reads with a
+                // snapshot taken after any delete that held the row committed.
+                sqlx::query("SELECT 1 FROM repositories WHERE id = $1 FOR KEY SHARE")
+                    .bind(owner)
+                    .execute(&mut *tx)
+                    .await?;
+                let owner_deleting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM repository_delete_jobs \
+                      WHERE repository_id = $1 AND status IN ('pending', 'running'))",
+                )
+                .bind(owner)
+                .fetch_one(&mut *tx)
+                .await?;
+                if owner_deleting {
+                    return Err(AppError::Conflict(
+                        "The signing key belongs to a repository that is being deleted".to_string(),
+                    ));
+                }
+            }
+        }
         let config = sqlx::query_as!(
             RepositorySigningConfig,
             r#"
@@ -2263,8 +2307,9 @@ created_at:{created_at}\n",
             sign_packages,
             require_signatures,
         )
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(config)
     }
 
