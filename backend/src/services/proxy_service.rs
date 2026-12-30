@@ -1975,8 +1975,8 @@ pub(crate) fn oci_registry_auth_error(
         tracing::info!(
             upstream = %url,
             status = %status,
-            "upstream OCI registry refused an anonymous manifest request; reporting the \
-             manifest as unknown (no upstream credentials are configured)"
+            "upstream OCI registry refused an anonymous request; reporting the \
+             object as unknown (no upstream credentials are configured)"
         );
         return err;
     }
@@ -1989,7 +1989,7 @@ pub(crate) fn oci_registry_auth_error(
             status = %status,
             credentials_sent,
             suppressed,
-            "upstream OCI registry rejected the proxy's authentication on a manifest request; \
+            "upstream OCI registry rejected the proxy's authentication on a request; \
              check the Remote's upstream credentials"
         );
     }
@@ -2120,13 +2120,118 @@ pub(crate) fn upstream_hub_error_code(err: &AppError) -> Option<&'static str> {
 }
 
 /// `validate_upstream_status` for a response whose headers are at hand: a
-/// `401`/`403` carries the Hub's `X-Error-Code` (#5323).
+/// `401`/`403` carries the Hub's `X-Error-Code` (#5323), a `429` the
+/// upstream's `Retry-After` (#7437).
 fn validate_upstream_response_status(
     status: StatusCode,
     headers: &reqwest::header::HeaderMap,
     url: &str,
 ) -> Result<()> {
-    validate_upstream_status(status, url).map_err(|err| with_hub_error_code(err, headers))
+    validate_upstream_status(status, url)
+        .map_err(|err| with_upstream_retry_after(with_hub_error_code(err, headers), headers))
+}
+
+/// How [`with_redirect_origin`] marks a refusal that came from another origin.
+const REDIRECT_ORIGIN_TAG: &str = " (from a redirect to another origin)";
+
+/// `err` marked as coming from a redirect target on another origin than
+/// `requested`, when `err` is an upstream `401`/`403` and `answered` (the
+/// URL that gave the final response) is on another origin (#7437). reqwest
+/// drops `Authorization` across origins, so such a refusal says nothing
+/// about the Remote's credentials: the tag sits between the status and the
+/// URL, so [`upstream_request_auth_refusal`] no longer matches it while
+/// [`upstream_refusal_status`] still reads the status.
+fn with_redirect_origin(err: AppError, requested: &str, answered: &str) -> AppError {
+    if upstream_refusal_status(&err).is_none()
+        || crate::services::upstream_auth::same_origin(requested, answered)
+    {
+        return err;
+    }
+    let Some(status) = upstream_refusal_status(&err) else {
+        return err;
+    };
+    let prefix = upstream_status_prefix(status);
+    let tag = |message: String| match message.strip_prefix(&prefix) {
+        Some(rest) => format!("{prefix}{REDIRECT_ORIGIN_TAG}{rest}"),
+        None => message,
+    };
+    match err {
+        AppError::BadGateway(message) => AppError::BadGateway(tag(message)),
+        AppError::Storage(message) => AppError::Storage(tag(message)),
+        other => other,
+    }
+}
+
+/// How [`with_upstream_retry_after`] names the upstream's `Retry-After` inside
+/// a `429` message, between the status and the URL.
+const RETRY_AFTER_TAG: &str = " (Retry-After: ";
+
+/// The longest upstream `Retry-After` passed on to a client, in seconds. An
+/// upstream controls the value, so it is capped like any other input it sends.
+pub(crate) const MAX_UPSTREAM_RETRY_AFTER_SECS: u64 = 3600;
+
+/// An upstream `Retry-After` in seconds from now: delta seconds or an HTTP
+/// date (IMF-fixdate, RFC 850 or asctime), between 1 and
+/// [`MAX_UPSTREAM_RETRY_AFTER_SECS`]. `None` when the header is missing or
+/// unreadable.
+fn upstream_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs = if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        value.parse::<u64>().unwrap_or(u64::MAX)
+    } else {
+        let at = http_date(value)?;
+        u64::try_from((at - Utc::now()).num_seconds()).unwrap_or(0)
+    };
+    Some(secs.clamp(1, MAX_UPSTREAM_RETRY_AFTER_SECS))
+}
+
+/// An HTTP date in any of the three forms RFC 9110 lets a recipient accept.
+fn http_date(value: &str) -> Option<DateTime<Utc>> {
+    if let Ok(at) = DateTime::parse_from_rfc2822(value) {
+        return Some(at.with_timezone(&Utc));
+    }
+    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    ["%A, %d-%b-%y %H:%M:%S GMT", "%a %b %e %H:%M:%S %Y"]
+        .into_iter()
+        .find_map(|format| chrono::NaiveDateTime::parse_from_str(&value, format).ok())
+        .map(|at| at.and_utc())
+}
+
+/// `err` with the upstream's `Retry-After` written into it, when `err` is the
+/// error for an upstream `429` and the upstream sent a readable one (#7437).
+/// The value goes between the status and the URL, as the Hub's code does in
+/// [`with_hub_error_code`], so [`upstream_error_status`] still reads the
+/// status and a client-chosen path cannot supply a value.
+fn with_upstream_retry_after(err: AppError, headers: &reqwest::header::HeaderMap) -> AppError {
+    if upstream_error_status(&err) != Some(StatusCode::TOO_MANY_REQUESTS) {
+        return err;
+    }
+    let (AppError::BadGateway(message), Some(secs)) = (&err, upstream_retry_after_secs(headers))
+    else {
+        return err;
+    };
+    let prefix = upstream_status_prefix(StatusCode::TOO_MANY_REQUESTS);
+    match message.strip_prefix(&prefix) {
+        Some(rest) => AppError::BadGateway(format!("{prefix}{RETRY_AFTER_TAG}{secs}){rest}")),
+        None => err,
+    }
+}
+
+/// The `Retry-After` of an upstream `429`, in seconds, as
+/// [`with_upstream_retry_after`] recorded it (#7437).
+pub(crate) fn upstream_retry_after(err: &AppError) -> Option<u64> {
+    let AppError::BadGateway(message) = err else {
+        return None;
+    };
+    let rest = message
+        .strip_prefix(&upstream_status_prefix(StatusCode::TOO_MANY_REQUESTS))?
+        .strip_prefix(RETRY_AFTER_TAG)?;
+    let (secs, _) = rest.split_once(')')?;
+    secs.parse().ok()
 }
 
 /// Whether a single path segment is a dot segment, in the same sense the WHATWG
@@ -6068,7 +6173,8 @@ impl UpstreamClient {
         // gets the same 5xx -> ServiceUnavailable mapping the streaming
         // path does. Previously this inlined a "non-2xx -> Storage" rule
         // that surfaced raw upstream 502/503/504 to clients as 502.
-        validate_upstream_response_status(status, response.headers(), url)?;
+        validate_upstream_response_status(status, response.headers(), url)
+            .map_err(|err| with_redirect_origin(err, url, response.url().as_str()))?;
         // #6400: an object over the Remote's upstream_max_object_bytes is
         // refused before its body is read.
         meter.check_length(response.content_length())?;
@@ -6416,7 +6522,8 @@ impl UpstreamClient {
         url: &str,
         meter: crate::services::upstream_limits::UpstreamMeter,
     ) -> Result<UpstreamStream> {
-        validate_upstream_response_status(response.status(), response.headers(), url)?;
+        validate_upstream_response_status(response.status(), response.headers(), url)
+            .map_err(|err| with_redirect_origin(err, url, response.url().as_str()))?;
         let headers = extract_streaming_headers(response.headers());
         // #6400: an object over the Remote's upstream_max_object_bytes is
         // refused before its body is read; one without a length is cut off
@@ -21896,6 +22003,108 @@ mod tests {
             StatusCode::FORBIDDEN
         ));
         assert_eq!(upstream_hub_error_code(&spoofed), None);
+    }
+
+    /// #7437: an upstream `429` keeps its `Retry-After`, as delta seconds or an
+    /// HTTP date, capped, without changing how the status reads. Any other
+    /// status, or an unreadable value, carries none.
+    #[test]
+    fn test_upstream_429_keeps_its_retry_after_7437() {
+        let with = |value: &str| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+            headers
+        };
+        let url = "https://registry.example/v2/library/alpine/blobs/sha256:00";
+        let throttled = |headers: &reqwest::header::HeaderMap| {
+            validate_upstream_response_status(StatusCode::TOO_MANY_REQUESTS, headers, url)
+                .expect_err("429 must fail")
+        };
+
+        let secs = throttled(&with("42"));
+        assert!(matches!(secs, AppError::BadGateway(_)), "{secs:?}");
+        assert_eq!(
+            upstream_error_status(&secs),
+            Some(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(upstream_retry_after(&secs), Some(42));
+        assert_eq!(
+            classify_member_fetch_failure(&secs),
+            MemberFetchFailure::Unavailable
+        );
+        assert!(secs.to_string().contains(url), "{secs}");
+
+        let date = (Utc::now() + chrono::Duration::seconds(120)).to_rfc2822();
+        let dated = upstream_retry_after(&throttled(&with(&date))).expect("an HTTP date");
+        assert!((100..=120).contains(&dated), "{dated}");
+        let soon = Utc::now() + chrono::Duration::seconds(120);
+        for date in [
+            soon.format("%A, %d-%b-%y %H:%M:%S GMT").to_string(),
+            soon.format("%a %b %e %H:%M:%S %Y").to_string(),
+        ] {
+            let dated = upstream_retry_after(&throttled(&with(&date))).expect(&date);
+            assert!((100..=120).contains(&dated), "{date}: {dated}");
+        }
+        // Never `Retry-After: 0`, a client reads that as "retry at once".
+        let past = (Utc::now() - chrono::Duration::seconds(120)).to_rfc2822();
+        assert_eq!(upstream_retry_after(&throttled(&with(&past))), Some(1));
+        assert_eq!(upstream_retry_after(&throttled(&with("0"))), Some(1));
+        for huge in ["999999999", "99999999999999999999999999"] {
+            assert_eq!(
+                upstream_retry_after(&throttled(&with(huge))),
+                Some(MAX_UPSTREAM_RETRY_AFTER_SECS),
+                "{huge}"
+            );
+        }
+        for unreadable in ["soon", "+42", "-1", "4 2"] {
+            assert_eq!(
+                upstream_retry_after(&throttled(&with(unreadable))),
+                None,
+                "{unreadable}"
+            );
+        }
+        assert_eq!(
+            upstream_retry_after(&throttled(&reqwest::header::HeaderMap::new())),
+            None
+        );
+
+        let down =
+            validate_upstream_response_status(StatusCode::SERVICE_UNAVAILABLE, &with("42"), url)
+                .expect_err("503 must fail");
+        assert_eq!(upstream_retry_after(&down), None);
+
+        // A client-chosen path cannot supply a value: it sits after the URL.
+        let spoofed = AppError::BadGateway(format!(
+            "Upstream returned error status {}: https://r.example/x (Retry-After: 7)",
+            StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert_eq!(upstream_retry_after(&spoofed), None);
+    }
+
+    /// #7437: a `401`/`403` from a redirect target on another origin, which
+    /// never saw the Remote's credentials, is not read as a refusal of them.
+    /// From the requested origin it still is, and other statuses are untouched.
+    #[test]
+    fn test_refusal_from_another_origin_is_not_a_credentials_refusal_7437() {
+        let url = "https://registry.example/v2/app/blobs/sha256:00";
+        let refused = |status| validate_upstream_status(status, url).unwrap_err();
+        for status in [StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED] {
+            let cdn = with_redirect_origin(refused(status), url, "https://cdn.example/x?sig=1");
+            assert_eq!(upstream_request_auth_refusal(&cdn), None, "{cdn}");
+            assert_eq!(upstream_refusal_status(&cdn), Some(status));
+            assert_eq!(
+                classify_member_fetch_failure(&cdn),
+                MemberFetchFailure::Miss
+            );
+            let same = with_redirect_origin(refused(status), url, "https://registry.example/b");
+            assert_eq!(upstream_request_auth_refusal(&same), Some(status));
+        }
+        let down = with_redirect_origin(
+            refused(StatusCode::SERVICE_UNAVAILABLE),
+            url,
+            "https://cdn.example/x",
+        );
+        assert!(!down.to_string().contains("another origin"), "{down}");
     }
 
     /// #5323: a 401 carrying the Hub's error headers is the Hub's answer, not
