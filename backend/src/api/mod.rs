@@ -437,23 +437,11 @@ impl AppState {
     /// the replica that served that request. In a multi-replica deployment
     /// every OTHER replica kept blocking the API (and reporting setup mode)
     /// until it was restarted (#2492). This method makes the DB row the
-    /// authority: while the local flag is still `true`, consult
-    /// `users.must_change_password` for the admin account and latch the flag
-    /// to `false` once the DB confirms setup completed. The flag never flips
-    /// back to `true` at runtime, so after the first confirmation no further
-    /// queries are issued.
-    ///
-    /// Only the built-in `admin` account counts (#4634), the same account
-    /// `provision_admin_user` arms the gate for at boot. Any other admin with a
-    /// pending change would keep every replica locked after `admin` had
-    /// already rotated its password, and it is still forced to rotate at its
-    /// own login by the per-user 428 in the auth middleware.
-    ///
-    /// Only an **active** admin counts (#3723): local login filters on
-    /// `is_active`, so a deactivated built-in admin can never complete the
-    /// change-password flow, and gating on it would lock the instance with
-    /// no in-band way out. This matches the boot-time check in
-    /// `provision_admin_user`.
+    /// authority: while the local flag is still `true`, ask it
+    /// ([`Self::setup_pending_in_db`]) and latch the flag to `false` once it
+    /// confirms setup completed, so after that no further queries are issued.
+    /// At runtime the flag flips back to `true` only when an admin that never
+    /// finished setup is reactivated (#3723).
     ///
     /// Fails closed: if the DB cannot be reached the setup lock is kept.
     pub async fn setup_still_required(&self) -> bool {
@@ -463,14 +451,7 @@ impl AppState {
         {
             return false;
         }
-        match sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM users \
-             WHERE username = 'admin' AND is_admin = true AND external_id IS NULL \
-               AND must_change_password = true AND is_active = true)",
-        )
-        .fetch_one(&self.db)
-        .await
-        {
+        match self.setup_pending_in_db().await {
             Ok(true) => true,
             Ok(false) => {
                 self.setup_required
@@ -489,6 +470,30 @@ impl AppState {
                 true
             }
         }
+    }
+
+    /// Whether initial setup is pending according to the database: the
+    /// built-in `admin` still has to replace the password it was provisioned
+    /// with. `provision_admin_user` arms the gate at boot on the same terms.
+    ///
+    /// `must_change_password` alone is an ordinary pending change (an admin
+    /// reset, a forced change, an expired password), and so is one on any other
+    /// admin (#4634): it is enforced at that account's own login, by the
+    /// per-user 428 in the auth middleware, and must not lock anyone else out
+    /// (#7430).
+    ///
+    /// Only an **active** admin counts (#3723): local login filters on
+    /// `is_active`, so a deactivated built-in admin can never complete the
+    /// change-password flow, and gating on it would lock the instance with
+    /// no in-band way out.
+    pub(crate) async fn setup_pending_in_db(&self) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users \
+             WHERE username = 'admin' AND is_admin = true AND external_id IS NULL \
+               AND must_change_password = true AND setup_pending = true AND is_active = true)",
+        )
+        .fetch_one(&self.db)
+        .await
     }
 
     /// Get the storage backend for a given repository.

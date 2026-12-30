@@ -114,8 +114,9 @@ mod tests {
         // built-in admin account must still change its password.
         let admin = crate::api::BUILTIN_ADMIN_USERNAME;
         sqlx::query(
-            "INSERT INTO users (username, email, password_hash, is_admin, must_change_password) \
-             VALUES ($1, $2, 'x', true, true)",
+            "INSERT INTO users (username, email, password_hash, is_admin, must_change_password, \
+                                setup_pending) \
+             VALUES ($1, $2, 'x', true, true, true)",
         )
         .bind(admin)
         .bind(format!("{admin}@test.local"))
@@ -184,8 +185,9 @@ mod tests {
         let pool = iso.pool.clone();
         let admin = crate::api::BUILTIN_ADMIN_USERNAME;
         sqlx::query(
-            "INSERT INTO users (username, email, password_hash, is_admin, must_change_password, is_active) \
-             VALUES ($1, $2, 'x', true, true, false)",
+            "INSERT INTO users (username, email, password_hash, is_admin, must_change_password, \
+                                setup_pending, is_active) \
+             VALUES ($1, $2, 'x', true, true, true, false)",
         )
         .bind(admin)
         .bind(format!("{admin}@test.local"))
@@ -246,8 +248,9 @@ mod tests {
         let pool = iso.pool.clone();
         let admin = crate::api::BUILTIN_ADMIN_USERNAME;
         sqlx::query(
-            "INSERT INTO users (username, email, password_hash, is_admin, must_change_password, is_active) \
-             VALUES ($1, $2, 'x', true, true, false)",
+            "INSERT INTO users (username, email, password_hash, is_admin, must_change_password, \
+                                setup_pending, is_active) \
+             VALUES ($1, $2, 'x', true, true, true, false)",
         )
         .bind(admin)
         .bind(format!("{admin}@test.local"))
@@ -301,8 +304,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "body: {body}");
     }
 
-    /// Seed a local admin named `name` with a pending password change and the
-    /// given `is_active`, returning its id. Callers delete it by id.
+    /// Seed a local admin named `name` that still has to change the password it
+    /// was provisioned with, and the given `is_active`, returning its id.
+    /// Callers delete it by id.
     async fn seed_pending_local_admin(
         pool: &sqlx::PgPool,
         name: &str,
@@ -312,8 +316,8 @@ mod tests {
         let name = name.to_owned();
         sqlx::query(
             "INSERT INTO users (id, username, email, password_hash, auth_provider, is_admin, \
-                                must_change_password, is_active) \
-             VALUES ($1, $2, $3, 'x', 'local', true, true, $4)",
+                                must_change_password, setup_pending, is_active) \
+             VALUES ($1, $2, $3, 'x', 'local', true, true, true, $4)",
         )
         .bind(id)
         .bind(&name)
@@ -502,11 +506,14 @@ mod tests {
         let latched_off = !state.setup_required.load(Ordering::Relaxed);
 
         // Control: the same state with `admin` itself pending still gates.
-        sqlx::query("UPDATE users SET must_change_password = true WHERE username = $1")
-            .bind(admin)
-            .execute(&pool)
-            .await
-            .expect("flag built-in admin");
+        sqlx::query(
+            "UPDATE users SET must_change_password = true, setup_pending = true \
+             WHERE username = $1",
+        )
+        .bind(admin)
+        .execute(&pool)
+        .await
+        .expect("flag built-in admin");
         state.setup_required.store(true, Ordering::Relaxed);
         let builtin_still_required = state.setup_still_required().await;
 
@@ -526,5 +533,183 @@ mod tests {
             builtin_still_required,
             "a pending built-in admin still gates"
         );
+    }
+
+    /// #7430: the real router over a database of its own, with a session of an
+    /// SSO admin. The gate is open; the built-in admin is up to the test.
+    struct Instance {
+        iso: crate::testing::IsolatedDb,
+        state: crate::api::SharedState,
+        app: axum::Router,
+        sso: String,
+        _dir: tempfile::TempDir,
+    }
+
+    const PASSWORD_7430: &str = "Provisioned-7430!x";
+
+    impl Instance {
+        async fn setup() -> Option<Self> {
+            use crate::api::handlers::test_db_helpers as tdh;
+            let iso = crate::testing::try_isolated_pool().await?;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let storage = dir.path().to_str().expect("utf-8 path");
+            let state = tdh::build_state_with(iso.pool.clone(), storage, |config| {
+                config.password_expiry_days = 30;
+                config.rate_limit_enabled = false;
+            });
+            let sso = tdh::bearer_for(&state, seed_oidc_admin(&iso.pool).await).await;
+            Some(Self {
+                iso,
+                app: crate::api::routes::create_router(state.clone()),
+                state,
+                sso,
+                _dir: dir,
+            })
+        }
+
+        /// Replace the built-in admin by one with these two columns, whose
+        /// password is 40 days old.
+        async fn seed_admin(&self, must_change: bool, marker: Option<bool>) -> uuid::Uuid {
+            let hash = crate::services::auth_service::AuthService::hash_password(PASSWORD_7430)
+                .await
+                .expect("hash");
+            sqlx::query("DELETE FROM users WHERE username = 'admin'")
+                .execute(&self.iso.pool)
+                .await
+                .expect("remove admin");
+            sqlx::query_scalar(
+                "INSERT INTO users (username, email, password_hash, auth_provider, is_admin, \
+                                    must_change_password, setup_pending, password_changed_at) \
+                 VALUES ('admin', 'admin@test.local', $1, 'local', true, $2, $3, \
+                         NOW() - INTERVAL '40 days') \
+                 RETURNING id",
+            )
+            .bind(hash)
+            .bind(must_change)
+            .bind(marker)
+            .fetch_one(&self.iso.pool)
+            .await
+            .expect("seed admin")
+        }
+
+        async fn send(&self, method: &str, uri: String, bearer: &str, body: &str) -> StatusCode {
+            let request = json_request(method, uri, bearer, body);
+            crate::api::handlers::test_db_helpers::send(self.app.clone(), request)
+                .await
+                .0
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_still_required_needs_flag_and_marker_7430() {
+        let Some(t) = Instance::setup().await else {
+            return;
+        };
+        for (must_change, marker, required) in [
+            (true, Some(true), true),
+            // Reset, forced or expired after setup.
+            (true, Some(false), false),
+            // The same, restored from a backup without the column.
+            (true, None, false),
+            // Finished through a replica on the previous release.
+            (false, Some(true), false),
+        ] {
+            t.seed_admin(must_change, marker).await;
+            t.state.setup_required.store(true, Ordering::Relaxed);
+            let answer = t.state.setup_still_required().await;
+            assert_eq!(answer, required, "{must_change} {marker:?}");
+            let latch = t.state.setup_required.load(Ordering::Relaxed);
+            assert_eq!(latch, required, "{must_change} {marker:?}: latch");
+        }
+    }
+
+    #[tokio::test]
+    async fn password_handlers_keep_the_marker_only_for_a_pending_setup_7430() {
+        let Some(t) = Instance::setup().await else {
+            return;
+        };
+        let new_password = format!(
+            r#"{{"current_password": "{PASSWORD_7430}", "new_password": "Chosen-7430!x"}}"#
+        );
+        let sign_in = format!(r#"{{"username": "admin", "password": "{PASSWORD_7430}"}}"#);
+        for (action, must_change, marker, after) in [
+            // During setup.
+            ("change", true, Some(true), (false, Some(false))),
+            ("reset", true, Some(true), (true, Some(false))),
+            ("force", true, Some(true), (true, Some(true))),
+            // After setup, with the marker left behind.
+            ("reset", false, Some(true), (true, Some(false))),
+            ("force", false, Some(true), (true, Some(false))),
+            ("expire", false, Some(true), (true, Some(false))),
+            // After setup, and restored from a backup without the column.
+            ("force", true, Some(false), (true, Some(false))),
+            ("force", true, None, (true, None)),
+        ] {
+            let id = t.seed_admin(must_change, marker).await;
+            let (uri, body) = match action {
+                "change" => ("/api/v1/users/me/password".into(), new_password.as_str()),
+                "reset" => (format!("/api/v1/users/{id}/password/reset"), ""),
+                "force" => (format!("/api/v1/users/{id}/force-password-change"), ""),
+                _ => ("/api/v1/auth/login".into(), sign_in.as_str()),
+            };
+            let bearer = if action == "change" {
+                crate::api::handlers::test_db_helpers::bearer_for(&t.state, id).await
+            } else {
+                t.sso.clone()
+            };
+            let status = t.send("POST", uri, &bearer, body).await;
+            assert_eq!(status, StatusCode::OK, "{action}");
+            let row: (bool, Option<bool>) = sqlx::query_as(
+                "SELECT must_change_password, setup_pending FROM users WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&t.iso.pool)
+            .await
+            .expect("read admin");
+            assert_eq!(row, after, "{action} from {must_change} {marker:?}");
+        }
+    }
+
+    /// The counterpart of `..._rearms_when_pending_admin_is_reactivated_3723`:
+    /// a password reset while the admin is deactivated ends its setup.
+    #[tokio::test]
+    async fn setup_guard_stays_open_when_a_reset_admin_is_reactivated_7430() {
+        let Some(t) = Instance::setup().await else {
+            return;
+        };
+        let id = seed_pending_local_admin(&t.iso.pool, "admin", false).await;
+        for (method, path, body) in [
+            ("POST", format!("/api/v1/users/{id}/password/reset"), ""),
+            (
+                "PATCH",
+                format!("/api/v1/users/{id}"),
+                r#"{"is_active": true}"#,
+            ),
+            ("GET", "/api/v1/repositories".to_string(), ""),
+        ] {
+            let status = t.send(method, path.clone(), &t.sso, body).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}");
+        }
+        assert!(!t.state.setup_required.load(Ordering::Relaxed));
+    }
+
+    /// If the database cannot say whether setup is pending, reactivating the
+    /// admin arms the gate rather than leaving it open.
+    #[tokio::test]
+    async fn setup_guard_rearms_when_the_marker_cannot_be_read_7430() {
+        let Some(t) = Instance::setup().await else {
+            return;
+        };
+        let id = seed_pending_local_admin(&t.iso.pool, "admin", false).await;
+        sqlx::query("ALTER TABLE users DROP COLUMN setup_pending")
+            .execute(&t.iso.pool)
+            .await
+            .expect("break the lookup");
+        let path = format!("/api/v1/users/{id}");
+        let status = t
+            .send("PATCH", path, &t.sso, r#"{"is_active": true}"#)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(t.state.setup_required.load(Ordering::Relaxed));
     }
 }

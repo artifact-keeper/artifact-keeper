@@ -635,20 +635,24 @@ pub async fn update_user(
     // next gated request on this replica re-checks the DB and refuses until
     // the password is rotated. Other replicas re-arm at their next restart,
     // as with boot-time arming. Only the built-in `admin` arms the gate
-    // (#4634); another admin's pending change is enforced per user instead.
+    // (#4634), and only for its initial setup, not when it was reset or told
+    // to change its password meanwhile (#7430); any other pending change is
+    // enforced per user instead. A failed lookup re-arms too: the next gated
+    // request repeats it.
     if matches!(payload.is_active, Some(true))
         && user.username == crate::api::BUILTIN_ADMIN_USERNAME
         && user.is_admin
         && user.must_change_password
         && user.external_id.is_none()
+        && state.setup_pending_in_db().await.unwrap_or(true)
     {
         state
             .setup_required
             .store(true, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(
             user_id = %user.id,
-            "Reactivated an admin with a pending password change; setup gate re-armed \
-             until it is rotated"
+            "Reactivated the built-in admin before it finished setup; setup gate re-armed \
+             until its password is changed"
         );
     }
 
@@ -1498,7 +1502,7 @@ async fn change_password_inner(
 
     // Update password and clear must_change_password flag
     let result = sqlx::query(
-        "UPDATE users SET password_hash = $2, must_change_password = false, password_changed_at = NOW(), updated_at = NOW() WHERE id = $1",
+        "UPDATE users SET password_hash = $2, must_change_password = false, setup_pending = false, password_changed_at = NOW(), updated_at = NOW() WHERE id = $1",
     )
     .bind(id)
     .bind(&new_hash)
@@ -1666,8 +1670,9 @@ pub async fn reset_password(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    // Update password and set must_change_password=true
-    sqlx::query("UPDATE users SET password_hash = $1, must_change_password = true, password_changed_at = NOW(), updated_at = NOW() WHERE id = $2")
+    // Update password and set must_change_password=true. The account no longer
+    // has the password it was provisioned with, so this is not setup (#7430).
+    sqlx::query("UPDATE users SET password_hash = $1, must_change_password = true, setup_pending = false, password_changed_at = NOW(), updated_at = NOW() WHERE id = $2")
         .bind(&password_hash)
         .bind(id)
         .execute(&mut *tx)
@@ -1864,11 +1869,17 @@ pub async fn force_password_change(
         ));
     }
 
-    sqlx::query("UPDATE users SET must_change_password = true, updated_at = NOW() WHERE id = $1")
-        .bind(id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    // Setup that is pending stays pending, but forcing a change does not start
+    // it (#7430): `must_change_password` on the right is the old value.
+    sqlx::query(
+        "UPDATE users SET must_change_password = true, \
+             setup_pending = setup_pending AND must_change_password, updated_at = NOW() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
     // Invalidate existing sessions so the user must re-authenticate.
     // See change_password for the cache-invalidation rationale (#1023/#1027).
