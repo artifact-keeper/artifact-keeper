@@ -14356,7 +14356,14 @@ pub async fn trigger_scan_on_upload(
     artifact_id: Uuid,
 ) -> bool {
     record_upload_metrics(db, repository_id, artifact_id).await;
-    trigger_scan_after_upload_metrics(db, scanner, repository_id, artifact_id).await
+    trigger_scan_after_upload_metrics(
+        db,
+        scanner,
+        repository_id,
+        artifact_id,
+        crate::services::scan_queue::PRIORITY_HOSTED,
+    )
+    .await
 }
 
 /// [`trigger_scan_on_upload`] for a caller that already holds the
@@ -14377,7 +14384,30 @@ pub async fn trigger_scan_on_upload_for(
         format,
         u64::try_from(size_bytes).unwrap_or(0),
     );
-    trigger_scan_after_upload_metrics(db, scanner, repository_id, artifact_id).await
+    trigger_scan_after_upload_metrics(
+        db,
+        scanner,
+        repository_id,
+        artifact_id,
+        crate::services::scan_queue::PRIORITY_HOSTED,
+    )
+    .await
+}
+
+/// The scan-on-upload trigger for a row that is not an upload but arrives with
+/// no scan of its own (#7403): a promotion copy whose source verdict could not
+/// be carried, or an artifact a migration imported. Without it a target that
+/// scans uploads never scans the row, and a `block_unscanned` policy there
+/// refuses it for good. The same gate and scan as [`trigger_scan_on_upload`],
+/// queued at `priority`, and not counted as an upload
+pub async fn trigger_scan_of_unscanned_arrival(
+    db: &PgPool,
+    scanner: Option<Arc<ScannerService>>,
+    repository_id: Uuid,
+    artifact_id: Uuid,
+    priority: i16,
+) -> bool {
+    trigger_scan_after_upload_metrics(db, scanner, repository_id, artifact_id, priority).await
 }
 
 async fn trigger_scan_after_upload_metrics(
@@ -14385,13 +14415,14 @@ async fn trigger_scan_after_upload_metrics(
     scanner: Option<Arc<ScannerService>>,
     repository_id: Uuid,
     artifact_id: Uuid,
+    priority: i16,
 ) -> bool {
     let Some(scanner) = scanner else {
         return false;
     };
     let should_scan = scan_on_upload_enabled(db, repository_id).await;
     if should_scan && scanner.scan_queue_enabled() {
-        match enqueue_scan_on_upload(db, repository_id, artifact_id).await {
+        match enqueue_scan_on_upload(db, repository_id, artifact_id, priority).await {
             Ok(()) => return true,
             // The upload committed; a lost scan is worse than an in-process one.
             Err(e) => tracing::warn!(
@@ -14412,15 +14443,16 @@ async fn trigger_scan_after_upload_metrics(
     spawn_scan_on_upload(should_scan, artifact_id, scan)
 }
 
-/// Queue a committed upload's scan at the hosted band (#5946). A pushed OCI
-/// manifest becomes one `hosted_image` job per (repository, digest); every
-/// other artifact one `hosted_upload` job.
+/// Queue a committed upload's scan at `priority`, the hosted band for an
+/// upload (#5946). A pushed OCI manifest becomes one `hosted_image` job per
+/// (repository, digest), every other artifact one `hosted_upload` job
 pub(crate) async fn enqueue_scan_on_upload(
     db: &PgPool,
     repository_id: Uuid,
     artifact_id: Uuid,
+    priority: i16,
 ) -> Result<()> {
-    use crate::services::scan_queue::{ScanQueue, PRIORITY_HOSTED};
+    use crate::services::scan_queue::ScanQueue;
     // The worker selects manifest rows with the same predicate (#5946).
     let row: Option<(String, bool)> =
         sqlx::query_as(crate::services::scan_queue::UPLOAD_SCAN_TARGET_SQL)
@@ -14433,13 +14465,11 @@ pub(crate) async fn enqueue_scan_on_upload(
     match row {
         Some((digest, true)) => {
             queue
-                .enqueue_hosted_image(repository_id, &digest, PRIORITY_HOSTED)
+                .enqueue_hosted_image(repository_id, &digest, priority)
                 .await?;
         }
         _ => {
-            queue
-                .enqueue_hosted_upload(artifact_id, PRIORITY_HOSTED)
-                .await?;
+            queue.enqueue_hosted_upload(artifact_id, priority).await?;
         }
     }
     Ok(())
