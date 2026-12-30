@@ -13849,14 +13849,24 @@ mod tests {
             Ok(self.holds(key))
         }
         async fn delete(&self, key: &str) -> crate::error::Result<()> {
-            let open: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pg_stat_activity \
-                 WHERE application_name = $1 AND xact_start IS NOT NULL",
-            )
-            .bind(&self.gc_application_name)
-            .fetch_one(&self.probe_pool)
-            .await
-            .expect("probe pg_stat_activity");
+            // A single-row read returns before the server has ended that
+            // statement's implicit transaction, so a session may still show
+            // one for a moment. A transaction held across this delete stays.
+            let mut open: i64 = 0;
+            for _ in 0..20 {
+                open = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_stat_activity \
+                     WHERE application_name = $1 AND xact_start IS NOT NULL",
+                )
+                .bind(&self.gc_application_name)
+                .fetch_one(&self.probe_pool)
+                .await
+                .expect("probe pg_stat_activity");
+                if open == 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
             self.max_open_tx_during_delete
                 .fetch_max(open, std::sync::atomic::Ordering::SeqCst);
             let fail = self
