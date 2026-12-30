@@ -18236,7 +18236,9 @@ mod tests {
         };
 
         let server = MockServer::start().await;
-        let wheel_body = b"fake-wheel-bytes";
+        // Larger than the index page below, so that waiting for a committed entry
+        // of this size cannot be satisfied by the page's own cache entry.
+        let wheel_body = &[b'w'; 512];
 
         // Per-test repo key: `load_cache_metadata` memoises sidecars (including
         // misses) in a process-global LRU keyed by the storage key (#4814).
