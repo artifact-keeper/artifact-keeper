@@ -6595,6 +6595,21 @@ impl UpstreamClient {
         // #6400: an object over the Remote's upstream_max_object_bytes is
         // refused before its body is read.
         meter.check_length(response.content_length())?;
+        let over_ceiling = || {
+            tracing::warn!(
+                "Upstream metadata body from {} exceeded the {}-byte ceiling; aborting buffered read",
+                redact_url_for_diagnostics(url),
+                max
+            );
+            AppError::BadGateway(format!("{METADATA_OVER_CAP_MESSAGE} the {max}-byte limit"))
+        };
+        // #7516: so is one whose declared length is over the ceiling.
+        if response
+            .content_length()
+            .is_some_and(|len| len > max as u64)
+        {
+            return Err(over_ceiling());
+        }
 
         let content_type = response
             .headers()
@@ -6658,14 +6673,7 @@ impl UpstreamClient {
                 warm_meter.add(chunk.len());
             }
             if buf.len().saturating_add(chunk.len()) > max {
-                tracing::warn!(
-                    "Upstream metadata body from {} exceeded the {}-byte ceiling; aborting buffered read",
-                    redact_url_for_diagnostics(url),
-                    max
-                );
-                return Err(AppError::BadGateway(format!(
-                    "{METADATA_OVER_CAP_MESSAGE} the {max}-byte limit"
-                )));
+                return Err(over_ceiling());
             }
             buf.extend_from_slice(&chunk);
         }
@@ -28535,6 +28543,33 @@ mod tests {
             matches!(err, AppError::BadGateway(_)),
             "over-cap must surface as BadGateway (502), got {err:?}",
         );
+    }
+
+    /// #7516: a declared length over the ceiling is refused before any of the
+    /// body is read. The first upstream declares one byte too many and hangs
+    /// up without a body, so reading it is a different error. The second
+    /// declares no length and is still cut off while it is read.
+    #[tokio::test]
+    async fn test_capped_read_refuses_a_declared_oversize_unread_7516() {
+        let max = 4096usize;
+        let (declared, _) = spawn_short_body_upstream(max + 1, 0).await;
+        let (undeclared, _) = spawn_stalled_chunked_upstream(max + 1).await;
+        for (label, url) in [("declared", declared), ("undeclared", undeclared)] {
+            let response = Client::new().get(&url).send().await.expect("response head");
+            let err = UpstreamClient::read_upstream_response_capped(
+                response,
+                &url,
+                max,
+                crate::services::upstream_limits::UpstreamMeter::none(),
+            )
+            .await
+            .err()
+            .expect("a body over the ceiling must error");
+            assert!(
+                is_metadata_over_cap_error(&err) && err.to_string().contains("4096-byte limit"),
+                "{label}: {err:?}",
+            );
+        }
     }
 
     #[tokio::test]
