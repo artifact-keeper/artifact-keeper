@@ -1150,7 +1150,12 @@ impl IncusScanner {
         // stderr half of the adapter result is dropped here; the DB this scan
         // ran against (#3014) travels with the report.
         self.engine
-            .scan_dir_via_adapter(client, rootfs, max_extracted_bytes())
+            .scan_dir_via_adapter(
+                client,
+                rootfs,
+                Path::new(&self.scan_workspace),
+                max_extracted_bytes(),
+            )
             .await
             .map(|scan| (scan.report, scan.vuln_db))
     }

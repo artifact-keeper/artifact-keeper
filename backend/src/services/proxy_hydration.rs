@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,10 @@ pub const DEFAULT_PROXY_SINGLEFLIGHT_POLL_INTERVAL: Duration = Duration::from_mi
 
 const FOLLOWER_WAIT_SLICE: Duration = Duration::from_millis(250);
 
+/// Least time between two cluster-lock probes of one buffered follower that
+/// waits on another replica's fill (#7444).
+const FOLLOWER_LOCK_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Default cap on concurrent blocking cross-replica waits per process
 /// (`PROXY_SINGLEFLIGHT_MAX_LOCK_WAITERS`, #4013). Each wait holds one Postgres
 /// connection outside the pool; past the cap a losing leader fetches as a
@@ -31,7 +36,29 @@ const FOLLOWER_WAIT_SLICE: Duration = Duration::from_millis(250);
 /// past `max_connections`.
 pub const DEFAULT_PROXY_SINGLEFLIGHT_MAX_LOCK_WAITERS: usize = 32;
 
-type LocalHydrationMap = Arc<Mutex<HashMap<String, Arc<Notify>>>>;
+type LocalHydrationMap = Arc<Mutex<HashMap<String, Arc<LocalFill>>>>;
+
+/// One in-process fill of a key, shared by its leader and followers.
+#[derive(Default)]
+struct LocalFill {
+    /// Woken when the fill ends, however it ends.
+    notify: Notify,
+    /// What a detached fill fetched, so a follower is answered with it when
+    /// the fill ended without a cache entry (a failed cache write, #7444).
+    served: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
+}
+
+impl LocalFill {
+    fn serve<T: Clone + Send + Sync + 'static>(&self, value: &T) {
+        let mut served = self.served.lock().unwrap_or_else(|p| p.into_inner());
+        *served = Some(Arc::new(value.clone()));
+    }
+
+    fn served<T: Clone + 'static>(&self) -> Option<T> {
+        let served = self.served.lock().unwrap_or_else(|p| p.into_inner());
+        served.as_ref()?.downcast_ref::<T>().cloned()
+    }
+}
 
 enum LocalHydrationRole {
     /// The caller won the election and must produce the value. The
@@ -39,7 +66,7 @@ enum LocalHydrationRole {
     /// drop, so the slot is freed even if the leader future is cancelled
     /// mid-fetch.
     Leader(LeaderLease),
-    Follower(Arc<Notify>),
+    Follower(Arc<LocalFill>),
 }
 
 /// RAII guard held by the hydration leader. On drop it removes the leader's
@@ -55,7 +82,7 @@ enum LocalHydrationRole {
 /// leader. `Drop` runs on cancellation, so the slot is always reclaimed.
 struct LeaderLease {
     key: String,
-    notify: Arc<Notify>,
+    fill: Arc<LocalFill>,
 }
 
 impl Drop for LeaderLease {
@@ -68,16 +95,26 @@ impl Drop for LeaderLease {
         let mut guard = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let owns_slot = guard
             .get(&self.key)
-            .map(|current| Arc::ptr_eq(current, &self.notify))
+            .map(|current| Arc::ptr_eq(current, &self.fill))
             .unwrap_or(false);
         if owns_slot {
             guard.remove(&self.key);
         }
         drop(guard);
         // Wake followers regardless: they re-check the cache and re-run the
-        // election. If the leader succeeded the value is now cached; if it was
+        // election. If the leader succeeded the value is now cached, or left
+        // in the slot when its cache write failed (#7444); if it was
         // cancelled the slot is free for a follower to become the new leader.
-        self.notify.notify_waiters();
+        self.fill.notify.notify_waiters();
+    }
+}
+
+impl LeaderLease {
+    /// End the fill, leaving its value for the followers (#7444).
+    fn end_serving<T: Clone + Send + Sync + 'static, E>(self, outcome: &std::result::Result<T, E>) {
+        if let Ok(value) = outcome {
+            self.fill.serve(value);
+        }
     }
 }
 
@@ -93,12 +130,20 @@ fn acquire_local_hydration(key: &str) -> LocalHydrationRole {
         return LocalHydrationRole::Follower(existing.clone());
     }
 
-    let notify = Arc::new(Notify::new());
-    guard.insert(key.to_string(), notify.clone());
+    let fill = Arc::new(LocalFill::default());
+    guard.insert(key.to_string(), fill.clone());
     LocalHydrationRole::Leader(LeaderLease {
         key: key.to_string(),
-        notify,
+        fill,
     })
+}
+
+/// Whether a fill of `key` is running in this process.
+fn local_fill_in_flight(key: &str) -> bool {
+    local_hydration_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(key)
 }
 
 /// Single-flight coordination seam for proxy cache hydration (#1631).
@@ -215,7 +260,7 @@ pub trait Coordinator {
         timeout_error: TimeoutErr,
     ) -> std::result::Result<T, E>
     where
-        T: Send + 'static,
+        T: Clone + Send + Sync + 'static,
         E: Send + 'static,
         Check: Fn() -> CheckFut,
         CheckFut: Future<Output = std::result::Result<Option<T>, E>>,
@@ -336,6 +381,7 @@ where
             drop(lease);
             outcome
         },
+        |_| None,
         timeout_error,
     )
     .await
@@ -417,7 +463,7 @@ pub async fn coordinate_proxy_hydration_detached<
     timeout_error: TimeoutErr,
 ) -> std::result::Result<T, E>
 where
-    T: Send + 'static,
+    T: Clone + Send + Sync + 'static,
     E: Send + 'static,
     Check: Fn() -> CheckFut,
     CheckFut: Future<Output = std::result::Result<Option<T>, E>>,
@@ -482,7 +528,7 @@ where
                 }
                 return Either::Left(async move {
                     let (outcome, _abandoned) = bounded.await;
-                    drop(lease);
+                    lease.end_serving(&outcome);
                     outcome
                 });
             };
@@ -506,7 +552,7 @@ where
                     let (outcome, abandoned) = bounded.await;
                     // Followers wake only once the fill has committed (or
                     // was abandoned at its deadline).
-                    drop(lease);
+                    lease.end_serving(&outcome);
                     drop(permit);
                     in_flight.end(abandoned);
                     outcome
@@ -522,6 +568,7 @@ where
                 }
             })
         },
+        LocalFill::served::<T>,
         on_timeout,
     )
     .await
@@ -530,11 +577,13 @@ where
 /// The buffered single-flight loop behind [`coordinate_proxy_hydration`] and
 /// [`coordinate_proxy_hydration_detached`]: they differ only in how the
 /// elected leader runs its fill (`lead`, which receives the leader's slot and
-/// must hold it until the fill is done).
-async fn coordinate_hydration_with<T, E, Check, CheckFut, Lead, LeadFut, TimeoutErr>(
+/// must hold it until the fill is done) and in what a follower takes from a
+/// fill that ended without a cache entry (`served`).
+async fn coordinate_hydration_with<T, E, Check, CheckFut, Lead, LeadFut, Served, TimeoutErr>(
     lease_key: &str,
     check: Check,
     lead: Lead,
+    served: Served,
     timeout_error: TimeoutErr,
 ) -> std::result::Result<T, E>
 where
@@ -542,13 +591,21 @@ where
     CheckFut: Future<Output = std::result::Result<Option<T>, E>>,
     Lead: FnOnce(LeaderLease) -> LeadFut,
     LeadFut: Future<Output = std::result::Result<T, E>>,
+    Served: Fn(&LocalFill) -> Option<T>,
     TimeoutErr: Fn() -> E,
 {
     let deadline = Instant::now() + DEFAULT_PROXY_HYDRATION_WAIT_TIMEOUT;
     let mut lead = Some(lead);
+    let mut followed: Option<Arc<LocalFill>> = None;
 
     loop {
         if let Some(value) = check().await? {
+            return Ok(value);
+        }
+
+        // #7444: the fill this request waited on ended but its cache write
+        // failed. Take what it fetched rather than filling once more.
+        if let Some(value) = followed.as_deref().and_then(&served) {
             return Ok(value);
         }
 
@@ -557,14 +614,18 @@ where
         }
 
         match acquire_local_hydration(lease_key) {
-            LocalHydrationRole::Follower(notify) => {
+            LocalHydrationRole::Follower(fill) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(timeout_error());
                 }
 
-                let _ = tokio::time::timeout(remaining.min(FOLLOWER_WAIT_SLICE), notify.notified())
-                    .await;
+                let _ = tokio::time::timeout(
+                    remaining.min(FOLLOWER_WAIT_SLICE),
+                    fill.notify.notified(),
+                )
+                .await;
+                followed = Some(fill);
             }
             LocalHydrationRole::Leader(lease) => {
                 if let Some(value) = check().await? {
@@ -1166,7 +1227,9 @@ pub struct AdvisoryLockCoordinator {
     /// so [`HydrationCoordinator`] stays non-generic).
     lock: Arc<dyn ClusterLock>,
     /// How often a buffered follower re-checks the cache while the leader
-    /// produces. (The streaming path does not poll: it blocks on the lock.)
+    /// produces. It tries the lock at most once per
+    /// [`FOLLOWER_LOCK_PROBE_INTERVAL`] (#7444). (The streaming path does not
+    /// poll: it blocks on the lock.)
     poll_interval: Duration,
     /// Upper bound a follower waits for the leader's commit before falling back
     /// to its own (bounded, content-addressed-safe) produce. On the streaming
@@ -1206,28 +1269,56 @@ impl AdvisoryLockCoordinator {
     }
 
     /// Follower path for the buffered API: poll `check` on a bounded cadence
-    /// until the cluster leader commits (the entry appears, `Some`) or
-    /// `wait_timeout` elapses (`None`). On `None` (a large/slow leader fetch)
-    /// the caller falls back to producing locally through the inner buffered
-    /// coordinator — a bounded duplicate fetch that atomic-publish +
-    /// content-addressing make safe.
+    /// until the cluster leader commits (the entry appears, `Cached`), its
+    /// fill ends without one (#7444), or `wait_timeout` elapses (`Local`).
+    ///
+    /// A fill that ends without a cache entry (its cache write failed) frees
+    /// the lock: the follower that takes it next leads a fill of its own, and
+    /// one that sees a fill of the key start in this process joins it. On
+    /// `Local` (a large/slow leader fetch) the caller falls back to producing
+    /// locally through the inner buffered coordinator — a bounded duplicate
+    /// fetch that atomic-publish + content-addressing make safe.
     async fn await_remote_commit<T, E, Check, CheckFut>(
         &self,
+        lease_key: &str,
         check: &Check,
-    ) -> std::result::Result<Option<T>, E>
+    ) -> std::result::Result<BufferedRole<T>, E>
     where
         Check: Fn() -> CheckFut,
         CheckFut: Future<Output = std::result::Result<Option<T>, E>>,
     {
         let deadline = Instant::now() + self.wait_timeout;
+        let obj = lease_object_id(lease_key);
+        let mut last_lock_probe = Instant::now();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Ok(None);
+                return Ok(BufferedRole::Local);
             }
             tokio::time::sleep(self.poll_interval.min(remaining)).await;
             if let Some(value) = check().await? {
-                return Ok(Some(value));
+                return Ok(BufferedRole::Cached(value));
+            }
+            if local_fill_in_flight(lease_key) {
+                return Ok(BufferedRole::Local);
+            }
+            // Each probe takes a pooled connection, so a crowd of followers
+            // tries the lock less often than it reads the cache.
+            if last_lock_probe.elapsed() < FOLLOWER_LOCK_PROBE_INTERVAL {
+                continue;
+            }
+            last_lock_probe = Instant::now();
+            match self.lock.try_acquire(PROXY_HYDRATION_LOCK_CLASS, obj).await {
+                Ok(Some(lease)) => return Ok(BufferedRole::ClusterLeader(lease)),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        lease_key,
+                        "cross-replica hydration lock unavailable; falling back to per-process single-flight"
+                    );
+                    return Ok(BufferedRole::Local);
+                }
             }
         }
     }
@@ -1248,14 +1339,19 @@ impl AdvisoryLockCoordinator {
             return Ok(BufferedRole::Cached(value));
         }
 
+        // #7444: a fill of this key already runs in this process (it holds
+        // the cluster lock, or fills without it). Join it in process: its
+        // followers learn at once that it ended, and a detached fill hands
+        // them what it fetched when its cache write fails.
+        if local_fill_in_flight(lease_key) {
+            return Ok(BufferedRole::Local);
+        }
+
         let obj = lease_object_id(lease_key);
         match self.lock.try_acquire(PROXY_HYDRATION_LOCK_CLASS, obj).await {
             Ok(Some(lease)) => Ok(BufferedRole::ClusterLeader(lease)),
             // Remote follower: wait for the leader's commit, bounded fallback.
-            Ok(None) => Ok(match self.await_remote_commit(check).await? {
-                Some(value) => BufferedRole::Cached(value),
-                None => BufferedRole::Local,
-            }),
+            Ok(None) => self.await_remote_commit(lease_key, check).await,
             Err(err) => {
                 // Lock infrastructure failure: degrade to per-process
                 // coordination. No worse than pre-#1609; never a hard failure.
@@ -1277,8 +1373,8 @@ enum BufferedRole<T> {
     /// This replica holds the cluster lock: run the in-process election and
     /// release the lock after the fill.
     ClusterLeader(crate::services::cluster_lock::ClusterLease),
-    /// Coordinate per process only (the remote wait ran out, or the lock is
-    /// unavailable).
+    /// Coordinate per process only: a fill of the key runs in this process
+    /// already, the remote wait ran out, or the lock is unavailable.
     Local,
 }
 
@@ -1337,7 +1433,7 @@ impl Coordinator for AdvisoryLockCoordinator {
         timeout_error: TimeoutErr,
     ) -> std::result::Result<T, E>
     where
-        T: Send + 'static,
+        T: Clone + Send + Sync + 'static,
         E: Send + 'static,
         Check: Fn() -> CheckFut,
         CheckFut: Future<Output = std::result::Result<Option<T>, E>>,
@@ -1689,7 +1785,7 @@ impl Coordinator for HydrationCoordinator {
         timeout_error: TimeoutErr,
     ) -> std::result::Result<T, E>
     where
-        T: Send + 'static,
+        T: Clone + Send + Sync + 'static,
         E: Send + 'static,
         Check: Fn() -> CheckFut,
         CheckFut: Future<Output = std::result::Result<Option<T>, E>>,
@@ -2432,6 +2528,123 @@ mod tests {
         let lock: Arc<dyn ClusterLock> = Arc::new(InMemoryClusterLock::default());
         let coordinator = HydrationCoordinator::Advisory(advisory_over(&lock));
         assert_detached_fill_survives_a_dropped_leader(&coordinator, Some(&lock)).await;
+    }
+
+    /// #7444: a detached fill whose cache write fails (the cache never shows
+    /// the entry) still answers every request that waited on it, with the
+    /// bytes it fetched, and nothing fetches again.
+    async fn assert_waiters_get_a_fill_whose_cache_write_failed<C: Coordinator>(coordinator: &C) {
+        let key = format!("proxy-cache:unwritten-{}", uuid::Uuid::new_v4());
+        let fills = Arc::new(AtomicUsize::new(0));
+        let request = || {
+            let fills = Arc::clone(&fills);
+            coordinator.coordinate_detached(
+                &key,
+                || async { Ok::<Option<u32>, &'static str>(None) },
+                move || async move {
+                    fills.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    Ok(7)
+                },
+                roomy("deadline"),
+                || "timeout",
+            )
+        };
+        let started = Instant::now();
+        let served = tokio::time::timeout(
+            Duration::from_secs(3),
+            futures::future::join_all((0..4).map(|_| request())),
+        )
+        .await
+        .expect("every waiter is answered once the fill ends");
+        assert_eq!(served, vec![Ok(7); 4]);
+        assert_eq!(
+            fills.load(Ordering::SeqCst),
+            1,
+            "the waiters took the fill's bytes instead of filling again"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn waiters_get_a_fill_whose_cache_write_failed_in_process_7444() {
+        let coordinator = HydrationCoordinator::Buffered(BufferedCoordinator::new());
+        assert_waiters_get_a_fill_whose_cache_write_failed(&coordinator).await;
+    }
+
+    #[tokio::test]
+    async fn waiters_get_a_fill_whose_cache_write_failed_across_replicas_7444() {
+        let lock: Arc<dyn ClusterLock> = Arc::new(InMemoryClusterLock::default());
+        let coordinator = HydrationCoordinator::Advisory(AdvisoryLockCoordinator::new(
+            Arc::clone(&lock),
+            Duration::from_millis(5),
+            Duration::from_secs(30),
+        ));
+        assert_waiters_get_a_fill_whose_cache_write_failed(&coordinator).await;
+    }
+
+    /// #7444: another replica's fill ends without a cache entry and frees the
+    /// lock. Its follower here learns that within a poll and fills on its
+    /// own, instead of polling the cache until the wait timeout.
+    async fn assert_remote_follower_fills_once_the_remote_fill_ends(detached: bool) {
+        let lock: Arc<dyn ClusterLock> = Arc::new(InMemoryClusterLock::default());
+        let key = format!("proxy-cache:remote-unwritten-{}", uuid::Uuid::new_v4());
+        let remote_fill = lock
+            .try_acquire(PROXY_HYDRATION_LOCK_CLASS, lease_object_id(&key))
+            .await
+            .expect("no error")
+            .expect("held");
+        let coord = AdvisoryLockCoordinator::new(
+            Arc::clone(&lock),
+            Duration::from_millis(5),
+            Duration::from_secs(30),
+        );
+        let fills = Arc::new(AtomicUsize::new(0));
+        let check = || async { Ok::<Option<u32>, &'static str>(None) };
+        let fill = {
+            let fills = Arc::clone(&fills);
+            move || async move {
+                fills.fetch_add(1, Ordering::SeqCst);
+                Ok(7)
+            }
+        };
+        let follower = async {
+            if detached {
+                coord
+                    .coordinate_detached(&key, check, fill, roomy("deadline"), || "timeout")
+                    .await
+            } else {
+                coord.coordinate(&key, check, fill, || "timeout").await
+            }
+        };
+        let remote_fill_ends = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(remote_fill);
+        };
+        let (served, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(follower, remote_fill_ends)
+        })
+        .await
+        .expect("the follower is answered once the remote fill ends");
+        assert_eq!(served, Ok(7));
+        assert_eq!(fills.load(Ordering::SeqCst), 1);
+        assert!(
+            lock.try_acquire(PROXY_HYDRATION_LOCK_CLASS, lease_object_id(&key))
+                .await
+                .expect("no error")
+                .is_some(),
+            "the follower's own fill released the lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_follower_fills_once_the_remote_fill_ends_7444() {
+        assert_remote_follower_fills_once_the_remote_fill_ends(false).await;
+    }
+
+    #[tokio::test]
+    async fn remote_follower_fills_detached_once_the_remote_fill_ends_7444() {
+        assert_remote_follower_fills_once_the_remote_fill_ends(true).await;
     }
 
     /// #5617: every detached fill is counted by outcome, and the in-flight

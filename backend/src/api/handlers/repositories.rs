@@ -404,16 +404,21 @@ pub(crate) async fn require_repo_admin(
 pub(crate) fn visibility_for_auth(auth: Option<&AuthExtension>) -> RepoVisibility {
     // GHSA-cq62-w9h8-9q63: a credential that may read neither artifacts nor
     // repository configuration lists what an anonymous caller lists.
-    match auth.filter(|a| reads_repository_config(a)) {
-        None => RepoVisibility::PublicOnly,
-        Some(a) if matches!(a.allowed_repo_ids, AccessScope::Restricted(_)) => RepoVisibility::Ids(
+    use ak_gates::access::ListVisibility;
+    let Some(a) = auth.filter(|a| reads_repository_config(a)) else {
+        return RepoVisibility::PublicOnly;
+    };
+    let restricted = matches!(a.allowed_repo_ids, AccessScope::Restricted(_));
+    match ak_gates::access::list_visibility(true, restricted, a.is_admin) {
+        ListVisibility::PublicOnly => RepoVisibility::PublicOnly,
+        ListVisibility::TokenSet => RepoVisibility::Ids(
             a.allowed_repo_ids
                 .as_allowed_repo_ids()
                 .unwrap_or_default()
                 .to_vec(),
         ),
-        Some(a) if a.is_admin => RepoVisibility::All,
-        Some(a) => RepoVisibility::User(a.user_id),
+        ListVisibility::All => RepoVisibility::All,
+        ListVisibility::OwnGrants => RepoVisibility::User(a.user_id),
     }
 }
 
@@ -706,61 +711,24 @@ pub(crate) async fn require_visible_for_action(
 /// (GHSA-cq62-w9h8-9q63). Mirrored, case for case, by the Lean model
 /// `formal/ArtifactKeeper/Auth/ReadBaseline.lean`, whose oracle vectors
 /// `read_baseline_matches_the_lean_vectors` replays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadBaseline {
-    /// Readable.
-    Allow,
-    /// Refused with the existence-hiding 404.
-    Hidden,
-    /// Readable when the caller holds a grant carrying `read`.
-    IfGranted,
-    /// Readable when an anonymous read rule (#1849) admits the request.
-    IfAnonymousRule,
-}
-
-/// The facts about an authenticated caller that [`read_baseline`] reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ReadCaller {
-    /// The credential's scopes allow this read (`read:artifacts`, or for
-    /// [`require_config_visible`] a repositories scope). Sessions always do.
-    pub reads: bool,
-    /// The repository is inside the token's repository restriction.
-    pub in_scope: bool,
-    /// Global administrator.
-    pub is_admin: bool,
-}
+///
+/// `Allow`, `Hidden` (the existence-hiding 404), `IfGranted` (readable with a
+/// grant carrying `read`) or `IfAnonymousRule` (readable when an anonymous
+/// read rule, #1849, admits the request). Defined with [`ReadCaller`] in
+/// `ak_gates::access`, next to the Kani proofs of the rule.
+pub(crate) use ak_gates::access::{ReadBaseline, ReadCaller};
 
 /// The read decision of [`require_visible`], without the lookups.
 ///
 /// `public OR (reads AND in_scope AND (internal OR is_admin OR grants))`,
 /// and a caller that may not read is the anonymous caller, whose only way
-/// past a non-public repository is an anonymous read rule.
+/// past a non-public repository is an anonymous read rule. The rule itself
+/// is `ak_gates::access::read_baseline`.
 pub(crate) fn read_baseline(
     caller: Option<ReadCaller>,
     visibility: crate::models::repository::RepositoryVisibility,
 ) -> ReadBaseline {
-    if visibility.allows_anonymous_read() {
-        return ReadBaseline::Allow;
-    }
-    match caller {
-        Some(c) if c.reads => {
-            // Repository-scoped API tokens must still allow this repo. This
-            // sits before the `internal` arm: an anonymous caller is refused
-            // an internal repository outright, so a repository-scoped token
-            // has no credential-free baseline to have fallen below.
-            if !c.in_scope {
-                ReadBaseline::Hidden
-            } else if visibility.allows_authenticated_read() || c.is_admin {
-                // `internal` is readable by any principal that may read, with
-                // no grant: the one respect in which it differs from `private`.
-                ReadBaseline::Allow
-            } else {
-                ReadBaseline::IfGranted
-            }
-        }
-        // Anonymous, or a credential whose scopes do not allow the read.
-        _ => ReadBaseline::IfAnonymousRule,
-    }
+    ak_gates::access::read_baseline(caller, visibility.into())
 }
 
 async fn require_visible_with(
@@ -884,9 +852,7 @@ pub(crate) async fn require_repo_id_config_visible(
 /// `repository:admin` action on the virtual parent. Mirrors the gate used by
 /// `update_repository` / `delete_repository`. Factored out so both branches are
 /// unit-testable without a database.
-fn member_mutation_admin_allowed(is_admin: bool, has_repo_admin: bool) -> bool {
-    is_admin || has_repo_admin
-}
+use ak_gates::access::member_mutation_admin_allowed;
 
 /// The gate every virtual-member ATTACH must pass on the MEMBER being attached
 /// (#3177).
@@ -4985,7 +4951,7 @@ pub async fn list_repositories(
 ) -> Result<Json<RepositoryListResponse>> {
     let page = query.page.unwrap_or(1).max(1);
     let per_page = clamp_per_page(query.per_page);
-    let offset = ((page - 1) * per_page) as i64;
+    let offset = ak_gates::bounds::offset_for(page, per_page);
 
     let format_filter = query.format.as_ref().map(|f| parse_format(f)).transpose()?;
     let type_filter = query
@@ -8885,14 +8851,13 @@ pub async fn list_artifacts(
     Path(key): Path<String>,
     Query(query): Query<ListArtifactsQuery>,
 ) -> Result<Json<ArtifactListResponse>> {
-    let page = query.page.unwrap_or(1).max(1);
     // Clamp per_page to [1, 100]: a `per_page=0` query previously slipped past
     // the `.min(100)` upper bound and reached the `total_pages` divisions
     // below as a divide-by-zero, saturating `total_pages` to u32::MAX for any
     // non-empty repo (#1571). The lower bound makes both the DB and the
     // proxy-cache listing branches well-defined.
-    let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 1, 100);
 
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(&key).await?;
@@ -9594,7 +9559,7 @@ async fn list_remote_cached_from_catalog(
     let offset = if after_path.is_some() {
         0
     } else {
-        i64::from(page.saturating_sub(1)) * i64::from(per_page)
+        ak_gates::bounds::offset_for(page, per_page)
     };
 
     let prefix_like = path_prefix
@@ -9826,9 +9791,14 @@ fn filter_and_paginate_paths(
     matched.sort();
 
     let total = matched.len();
-    let per_page = (per_page.max(1)) as usize;
-    let offset = (page.saturating_sub(1) as usize).saturating_mul(per_page);
-    let page_items = matched.into_iter().skip(offset).take(per_page).collect();
+    let per_page = per_page.max(1);
+    let offset =
+        usize::try_from(ak_gates::bounds::offset_for(page, per_page)).unwrap_or(usize::MAX);
+    let page_items = matched
+        .into_iter()
+        .skip(offset)
+        .take(per_page as usize)
+        .collect();
     (page_items, total)
 }
 
@@ -10386,7 +10356,7 @@ async fn list_artifacts_grouped_by_maven_component(
         let offset = if keyset.is_some() {
             0
         } else {
-            i64::from(page - 1) * i64::from(per_page)
+            ak_gates::bounds::offset_for(page, per_page)
         };
         let format = repo.format.as_key().to_string();
         let mut components = maven_components_from_catalog(
@@ -10464,6 +10434,10 @@ async fn list_artifacts_grouped_by_maven_component(
     // the grouped view (grouped filtering is driven by `q`); a bare-name catalog
     // row (no `groupId:artifactId`) is excluded by the shared name-shape filter.
     let _ = path_prefix;
+    // A Virtual's Remote members catalog their components in `packages` but
+    // keep their files in `proxy_cache_artifacts`, not `artifacts`, so those
+    // components are built from the Remote side (artifact-keeper-web#1327).
+    let mut remote_member_ids: Vec<Uuid> = Vec::new();
     let repo_ids: Vec<Uuid> = if repo.repo_type == RepositoryType::Virtual {
         let members = proxy_helpers::fetch_virtual_members(&state.db, repo.id)
             .await
@@ -10478,14 +10452,19 @@ async fn list_artifacts_grouped_by_maven_component(
             .await?
             .into_iter()
             .collect();
-        members
+        let visible: Vec<&crate::models::repository::Repository> = members
             .iter()
             .filter(|m| {
                 granted.contains(&m.id)
                     && member_passes_token_scope(auth, repo.id, m.id, m.visibility)
             })
+            .collect();
+        remote_member_ids = visible
+            .iter()
+            .filter(|m| m.repo_type == RepositoryType::Remote)
             .map(|m| m.id)
-            .collect()
+            .collect();
+        visible.iter().map(|m| m.id).collect()
     } else {
         vec![repo.id]
     };
@@ -10494,7 +10473,7 @@ async fn list_artifacts_grouped_by_maven_component(
     let offset = if keyset.is_some() {
         0
     } else {
-        i64::from(page - 1) * i64::from(per_page)
+        ak_gates::bounds::offset_for(page, per_page)
     };
 
     let mut keys = maven_component_keys_from_catalog(
@@ -10532,6 +10511,7 @@ async fn list_artifacts_grouped_by_maven_component(
         &state.db,
         auth,
         &repo_ids,
+        &remote_member_ids,
         repo_key,
         repo.format.as_key(),
         &keys,
@@ -10701,11 +10681,13 @@ fn maven_component_path_prefix(name: &str, version: &str) -> Option<String> {
 /// IN KEY ORDER. Keys with no surviving files (a stale catalog row) are
 /// dropped; artifacts pulled in by an over-broad prefix match are discarded by
 /// the key filter, so the page contents stay exactly the catalog page.
+#[allow(clippy::too_many_arguments)]
 async fn build_maven_components_for_keys(
     artifact_service: &ArtifactService,
     db: &sqlx::PgPool,
     auth: Option<&AuthExtension>,
     repo_ids: &[Uuid],
+    remote_member_ids: &[Uuid],
     repo_key: &str,
     format: &str,
     keys: &[(String, String)],
@@ -10730,16 +10712,109 @@ async fn build_maven_components_for_keys(
     // #1758: a component reports the latest promotion of any of its files.
     let promotions = fetch_last_promotions(db, &artifact_ids, auth).await;
 
-    let grouped =
+    let mut grouped =
         group_maven_artifacts(&artifacts, &download_counts, &promotions, repo_key, format);
+    if !remote_member_ids.is_empty() {
+        let missing = keys_without_component(&grouped, keys);
+        grouped.extend(
+            remote_member_components_for_keys(db, remote_member_ids, repo_key, format, &missing)
+                .await?,
+        );
+    }
     Ok(order_components_by_keys(grouped, keys))
+}
+
+/// The page keys that no built component answers, in `keys` order.
+fn keys_without_component(
+    components: &[MavenComponentResponse],
+    keys: &[(String, String)],
+) -> Vec<(String, String)> {
+    let built: std::collections::HashSet<(String, String)> = components
+        .iter()
+        .map(|c| {
+            (
+                format!("{}:{}", c.group_id, c.artifact_id),
+                c.version.clone(),
+            )
+        })
+        .collect();
+    keys.iter()
+        .filter(|key| !built.contains(*key))
+        .cloned()
+        .collect()
+}
+
+/// Components a Virtual's Remote members hold for `keys`, built like the
+/// Remote grouped listing: the catalog version row, then the cached files and
+/// their totals (artifact-keeper-web#1327). Members are tried in priority
+/// order and the first that has a key answers it. Without this a Virtual over
+/// a Maven Remote dropped every such key, so its pages came back short or
+/// empty while `has_more` was true.
+async fn remote_member_components_for_keys(
+    db: &sqlx::PgPool,
+    remote_member_ids: &[Uuid],
+    repo_key: &str,
+    format: &str,
+    keys: &[(String, String)],
+) -> Result<Vec<MavenComponentResponse>> {
+    use sqlx::Row;
+
+    let mut found = Vec::new();
+    let mut missing: Vec<(String, String)> = keys.to_vec();
+    for member_id in remote_member_ids {
+        if missing.is_empty() {
+            break;
+        }
+        let (names, versions): (Vec<String>, Vec<String>) = missing.iter().cloned().unzip();
+        let rows = sqlx::query(
+            "SELECT p.id, p.name, pv.version, pv.size_bytes, pv.created_at \
+             FROM packages p \
+             JOIN package_versions pv ON pv.package_id = p.id \
+             JOIN UNNEST($2::text[], $3::text[]) AS k(name, version) \
+               ON k.name = p.name AND k.version = pv.version \
+             WHERE p.repository_id = $1",
+        )
+        .bind(member_id)
+        .bind(&names)
+        .bind(&versions)
+        .fetch_all(db)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to read Remote member catalog: {e}")))?;
+
+        let mut components: Vec<MavenComponentResponse> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let name: String = row.get("name");
+                let (group_id, artifact_id) = split_maven_catalog_name(&name)?;
+                Some(MavenComponentResponse {
+                    id: row.get("id"),
+                    group_id,
+                    artifact_id,
+                    version: row.get("version"),
+                    repository_key: repo_key.to_string(),
+                    format: format.to_string(),
+                    size_bytes: row.get("size_bytes"),
+                    download_count: 0,
+                    created_at: row.get("created_at"),
+                    artifact_files: Vec::new(),
+                    last_promotion: None,
+                })
+            })
+            .collect();
+        populate_remote_component_files(db, *member_id, &mut components).await?;
+        missing = keys_without_component(&components, &missing);
+        found.extend(components);
+    }
+    Ok(found)
 }
 
 /// Upper bound on cached files pulled back to fill one page of remote Maven
 /// components' `artifact_files` (#3270). A Maven GAV directory normally holds
 /// well under a dozen objects (jar, pom, sources, javadoc, and their checksum
 /// sidecars); 64 per component leaves generous headroom while keeping the
-/// query bounded no matter how large the proxy cache grows.
+/// query bounded no matter how large the proxy cache grows. The cap also
+/// bounds a component's size and download totals, a file past it is neither
+/// listed nor counted.
 const REMOTE_COMPONENT_FILES_PER_COMPONENT: i64 = 64;
 
 /// Fill in `artifact_files` for one page of remote (proxy) Maven components
@@ -10753,6 +10828,11 @@ const REMOTE_COMPONENT_FILES_PER_COMPONENT: i64 = 64;
 /// directory prefixes recovers them. Components whose GAV has nothing cached
 /// (a catalog row written for a `.pom`-only lookup, say) keep an empty list
 /// rather than failing the listing.
+///
+/// The `packages` row's `size_bytes` is the one file it was indexed from (the
+/// `.pom`) and its `download_count` column is never incremented (#5419), so a
+/// component with cached files also takes its size and downloads from them,
+/// the same per-file counts the flat listing shows (artifact-keeper-web#1327).
 async fn populate_remote_component_files(
     db: &sqlx::PgPool,
     repository_id: Uuid,
@@ -10763,10 +10843,13 @@ async fn populate_remote_component_files(
         return Ok(());
     }
     let limit = REMOTE_COMPONENT_FILES_PER_COMPONENT * prefixes.len() as i64;
-    let paths =
-        crate::services::proxy_catalog::paths_under_prefixes(db, repository_id, &prefixes, limit)
+    let files =
+        crate::services::proxy_catalog::files_under_prefixes(db, repository_id, &prefixes, limit)
             .await?;
-    attach_cached_files_to_components(components, &paths);
+    let paths: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
+    let downloads =
+        crate::services::proxy_catalog::download_counts_by_paths(db, repository_id, &paths).await?;
+    attach_cached_files_to_components(components, &files, &downloads);
     Ok(())
 }
 
@@ -10794,7 +10877,13 @@ fn maven_component_prefixes(components: &[MavenComponentResponse]) -> Vec<String
 }
 
 /// Attach each cached object path to the component whose GAV directory it
-/// lives directly under, as a sorted, de-duplicated filename list (#3270).
+/// lives directly under, as a sorted, de-duplicated filename list (#3270),
+/// and total the component's `size_bytes` and `download_count` from those
+/// files (artifact-keeper-web#1327). `files` pairs each path with its size,
+/// `downloads` maps a path to its recorded proxy downloads (absent = 0).
+/// Checksum sidecars and `maven-metadata.xml` stay listed but are left out of
+/// the totals, since hosted Maven stores them without an artifact row. A
+/// component with no counted file keeps the values it came in with.
 ///
 /// The prefix is re-checked here rather than trusted from SQL: the catalog
 /// query matches with `LIKE`, under which a `_` in a Maven artifactId is a
@@ -10802,10 +10891,18 @@ fn maven_component_prefixes(components: &[MavenComponentResponse]) -> Vec<String
 /// the wrong component. Paths nested deeper than the GAV directory are
 /// dropped, matching the hosted listing's one-row-per-file view. Pure (no I/O)
 /// so the attribution contract is unit-testable.
-fn attach_cached_files_to_components(components: &mut [MavenComponentResponse], paths: &[String]) {
+fn attach_cached_files_to_components(
+    components: &mut [MavenComponentResponse],
+    files: &[(String, i64)],
+    downloads: &std::collections::HashMap<String, i64>,
+) {
     let prefixes = maven_component_prefixes_aligned(components);
+    // filename -> (size, downloads, counted) per component, the map
+    // de-duplicates a repeated path so it is neither listed nor counted twice
+    let mut attached: Vec<BTreeMap<String, (i64, i64, bool)>> =
+        vec![BTreeMap::new(); components.len()];
 
-    for path in paths {
+    for (path, size_bytes) in files {
         let trimmed = path.trim_start_matches('/');
         for (idx, prefix) in prefixes.iter().enumerate() {
             let Some(prefix) = prefix else { continue };
@@ -10813,13 +10910,21 @@ fn attach_cached_files_to_components(components: &mut [MavenComponentResponse], 
                 continue;
             };
             if !filename.is_empty() && !filename.contains('/') {
-                components[idx].artifact_files.push(filename.to_string());
+                let count = downloads.get(path).copied().unwrap_or(0);
+                let counted = !crate::api::handlers::maven::is_rowless_maven_path(filename);
+                attached[idx].insert(filename.to_string(), (*size_bytes, count, counted));
             }
             break;
         }
     }
 
-    for component in components.iter_mut() {
+    for (component, files) in components.iter_mut().zip(attached) {
+        if files.values().any(|(_, _, counted)| *counted) {
+            let counted = files.values().filter(|(_, _, counted)| *counted);
+            component.size_bytes = counted.clone().map(|(size, _, _)| size).sum();
+            component.download_count = counted.map(|(_, count, _)| count).sum();
+        }
+        component.artifact_files.extend(files.into_keys());
         component.artifact_files.sort();
         component.artifact_files.dedup();
     }
@@ -11312,7 +11417,7 @@ async fn list_artifacts_grouped_by_docker_tag(
     let offset = if keyset.is_some() {
         0
     } else {
-        i64::from(page - 1) * i64::from(per_page)
+        ak_gates::bounds::offset_for(page, per_page)
     };
 
     // A virtual repository owns no `oci_tags`/`artifacts` rows of its own —
@@ -12885,12 +12990,13 @@ async fn repo_has_wasm_format(
 /// field streams into a staging object through a bounded channel, since the
 /// backend's `put_stream` needs a `'static` stream and a field borrows its
 /// form -- else to a local scratch file. Digests are computed in the same
-/// pass either way.
+/// pass either way. A part sent as base64 is decoded first (#7562), so what is
+/// staged and digested is the client's file.
 #[allow(clippy::result_large_err)]
 async fn stage_multipart_field(
     state: &SharedState,
     backend: Option<&crate::storage::StorageLocation>,
-    mut field: axum::extract::multipart::Field<'_>,
+    field: axum::extract::multipart::Field<'_>,
 ) -> std::result::Result<
     (
         GenericStagedBody,
@@ -12899,14 +13005,15 @@ async fn stage_multipart_field(
     Response,
 > {
     use futures::{SinkExt, StreamExt};
+    let bytes = super::transfer_encoding::file_part_bytes(field);
     let Some(location) = backend else {
-        let (staged, digests) =
-            proxy_helpers::stage_upload_field_content_addressed(state, field).await?;
+        let (staged, digests) = proxy_helpers::stage_stream_content_addressed(state, bytes).await?;
         return Ok((GenericStagedBody::Local(staged), digests));
     };
     let (mut tx, rx) = futures::channel::mpsc::channel(2);
     let forward = async move {
-        while let Some(chunk) = field.next().await {
+        tokio::pin!(bytes);
+        while let Some(chunk) = bytes.next().await {
             let failed = chunk.is_err();
             if tx.send(chunk).await.is_err() || failed {
                 break;
@@ -13493,6 +13600,22 @@ async fn persist_generic_staged_upload(
     } else {
         version
     };
+
+    // #7409: a Go repository serves a row named after a module, with a
+    // version, at a path ending `.zip` or `.mod` as that module's zip or
+    // go.mod (a one-element module path such as `example.com`).
+    if super::upload::format_finalize::is_go_module_file(&repo.format, &path) {
+        let refusal = match staged.local_path() {
+            Ok(file) => {
+                super::goproxy::go_stored_file_refusal(&path, &name, version.as_deref(), file).await
+            }
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(reason) = refusal {
+            staged.discard().await;
+            return Err(AppError::Validation(reason).into_response());
+        }
+    }
 
     // Content-Type resolution priority:
     //   1. WASM plugin metadata (format-aware)
@@ -19216,6 +19339,100 @@ mod tests {
     // Remote/proxy Maven component files (#3270) and coordinates (#3265)
     // -----------------------------------------------------------------------
 
+    fn sized(paths: &[String]) -> Vec<(String, i64)> {
+        paths.iter().map(|p| (p.clone(), 1)).collect()
+    }
+
+    fn no_downloads() -> std::collections::HashMap<String, i64> {
+        std::collections::HashMap::new()
+    }
+
+    #[test]
+    fn remote_component_totals_are_the_sum_of_its_files() {
+        // artifact-keeper-web#1327: a remote component came straight from its
+        // `packages` row, whose size is the `.pom` alone and whose
+        // `download_count` column is never incremented (#5419), so the grouped
+        // view read `3 files · 171 B · 0 downloads` while the flat listing
+        // showed 60725 + 171 + 40 bytes and 2 + 11 + 0 downloads.
+        let mut component = maven_component("avalon-framework", "avalon-framework-impl", "4.2.0");
+        component.size_bytes = 171;
+        let mut components = vec![component];
+        let dir = "avalon-framework/avalon-framework-impl/4.2.0";
+        let jar = format!("{dir}/avalon-framework-impl-4.2.0.jar");
+        let pom = format!("{dir}/avalon-framework-impl-4.2.0.pom");
+        let sha1 = format!("{dir}/avalon-framework-impl-4.2.0.jar.sha1");
+        let files = vec![(jar.clone(), 60_725), (pom.clone(), 171), (sha1, 40)];
+        let downloads = std::collections::HashMap::from([(jar, 2), (pom, 11)]);
+        attach_cached_files_to_components(&mut components, &files, &downloads);
+        assert_eq!(components[0].size_bytes, 60_896);
+        assert_eq!(components[0].download_count, 13);
+        assert_eq!(components[0].artifact_files.len(), 3);
+    }
+
+    #[test]
+    fn remote_component_totals_leave_out_checksum_sidecars() {
+        // Hosted Maven stores `.sha1`/`.md5` sidecars without an artifact
+        // row, so a Remote's totals leave them out too. They stay listed, and
+        // a component with only sidecars cached keeps its catalog values.
+        let mut components = vec![
+            maven_component("com.example", "mylib", "1.0.0"),
+            maven_component("com.example", "mylib", "2.0.0"),
+        ];
+        components[1].size_bytes = 99;
+        let jar = "com/example/mylib/1.0.0/mylib-1.0.0.jar".to_string();
+        let sha1 = "com/example/mylib/1.0.0/mylib-1.0.0.jar.sha1".to_string();
+        let md5 = "com/example/mylib/1.0.0/mylib-1.0.0.jar.md5".to_string();
+        let only = "com/example/mylib/2.0.0/mylib-2.0.0.pom.sha1".to_string();
+        let files = vec![
+            (jar.clone(), 100),
+            (sha1.clone(), 40),
+            (md5.clone(), 32),
+            (only.clone(), 40),
+        ];
+        let downloads = std::collections::HashMap::from([(jar, 5), (sha1, 5), (md5, 1), (only, 3)]);
+        attach_cached_files_to_components(&mut components, &files, &downloads);
+        assert_eq!(
+            (components[0].size_bytes, components[0].download_count),
+            (100, 5)
+        );
+        assert_eq!(components[0].artifact_files.len(), 3);
+        assert_eq!(
+            (components[1].size_bytes, components[1].download_count),
+            (99, 0)
+        );
+        assert_eq!(components[1].artifact_files, vec!["mylib-2.0.0.pom.sha1"]);
+    }
+
+    #[test]
+    fn remote_component_totals_skip_other_components_and_duplicates() {
+        // Each component totals only its own files, a repeated catalog path
+        // counts once, and a component with nothing cached keeps its values.
+        let mut components = vec![
+            maven_component("com.example", "mylib", "1.0.0"),
+            maven_component("com.example", "mylib", "2.0.0"),
+            maven_component("com.example", "mylib", "3.0.0"),
+        ];
+        components[2].size_bytes = 99;
+        let v1 = "com/example/mylib/1.0.0/mylib-1.0.0.jar".to_string();
+        let v2 = "com/example/mylib/2.0.0/mylib-2.0.0.jar".to_string();
+        let files = vec![(v1.clone(), 100), (v1.clone(), 100), (v2.clone(), 7)];
+        let downloads = std::collections::HashMap::from([(v1, 5), (v2, 1)]);
+        attach_cached_files_to_components(&mut components, &files, &downloads);
+        assert_eq!(
+            (components[0].size_bytes, components[0].download_count),
+            (100, 5)
+        );
+        assert_eq!(
+            (components[1].size_bytes, components[1].download_count),
+            (7, 1)
+        );
+        assert_eq!(
+            (components[2].size_bytes, components[2].download_count),
+            (99, 0)
+        );
+        assert!(components[2].artifact_files.is_empty());
+    }
+
     #[test]
     fn remote_component_files_include_the_pom_and_are_sorted() {
         // #3270: the grouped view for a proxy repo shipped `artifact_files:
@@ -19227,7 +19444,7 @@ mod tests {
             "com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.pom".to_string(),
             "com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar.sha1".to_string(),
         ];
-        attach_cached_files_to_components(&mut components, &cached);
+        attach_cached_files_to_components(&mut components, &sized(&cached), &no_downloads());
         assert_eq!(
             components[0].artifact_files,
             vec![
@@ -19252,7 +19469,7 @@ mod tests {
             "com/example/mylib/2.0.0/mylib-2.0.0.jar".to_string(),
             "com/example/other/1.0.0/other-1.0.0.jar".to_string(),
         ];
-        attach_cached_files_to_components(&mut components, &cached);
+        attach_cached_files_to_components(&mut components, &sized(&cached), &no_downloads());
         assert_eq!(components[0].artifact_files, vec!["mylib-1.0.0.jar"]);
         assert_eq!(components[1].artifact_files, vec!["mylib-2.0.0.jar"]);
     }
@@ -19268,7 +19485,7 @@ mod tests {
             "com/example/mylib/1.0.0/nested/extra.jar".to_string(),
             "com/example/mylib/1.0.0/".to_string(),
         ];
-        attach_cached_files_to_components(&mut components, &cached);
+        attach_cached_files_to_components(&mut components, &sized(&cached), &no_downloads());
         assert_eq!(components[0].artifact_files, vec!["mylib-1.0.0.jar"]);
     }
 
@@ -19283,7 +19500,7 @@ mod tests {
             "com/example/my_lib/1.0.0/my_lib-1.0.0.jar".to_string(),
             "com/example/myXlib/1.0.0/myXlib-1.0.0.jar".to_string(),
         ];
-        attach_cached_files_to_components(&mut components, &cached);
+        attach_cached_files_to_components(&mut components, &sized(&cached), &no_downloads());
         assert_eq!(components[0].artifact_files, vec!["my_lib-1.0.0.jar"]);
     }
 
@@ -46680,6 +46897,193 @@ mod npm_cached_packument_listing_tests {
             .collect();
         assert_eq!(paths, vec![TARBALL], "{json}");
         assert_eq!(json["pagination"]["total"], 1, "{json}");
+    }
+}
+
+/// artifact-keeper-web#1327: a Remote Maven component's size and downloads in
+/// the grouped listing are the totals of its cached files, through a Remote
+/// and through a Virtual over it.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod maven_remote_component_totals_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use uuid::Uuid;
+
+    const DIR: &str = "avalon-framework/avalon-framework-impl/4.2.0";
+
+    async fn seed_version(
+        pool: &sqlx::PgPool,
+        repo_id: Uuid,
+        name: &str,
+        version: &str,
+        size: i64,
+    ) {
+        let package_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO packages (repository_id, name, version, size_bytes) \
+             VALUES ($1, $2, $3, $4) RETURNING id",
+        )
+        .bind(repo_id)
+        .bind(name)
+        .bind(version)
+        .bind(size)
+        .fetch_one(pool)
+        .await
+        .expect("insert package");
+        sqlx::query(
+            "INSERT INTO package_versions (package_id, version, size_bytes, checksum_sha256) \
+             VALUES ($1, $2, $3, '')",
+        )
+        .bind(package_id)
+        .bind(version)
+        .bind(size)
+        .execute(pool)
+        .await
+        .expect("insert package version");
+    }
+
+    async fn seed_file(pool: &sqlx::PgPool, repo_id: Uuid, file: &str, size: i64, downloads: i64) {
+        let path = format!("{DIR}/{file}");
+        sqlx::query(
+            "INSERT INTO proxy_cache_artifacts (id, repository_id, path, storage_key, \
+             metadata_key, size_bytes, checksum_sha256, content_type) \
+             VALUES ($1, $2, $3, $4, $5, $6, repeat('c', 64), 'application/octet-stream')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(repo_id)
+        .bind(&path)
+        .bind(format!("proxy-cache/{repo_id}/{path}/__content__"))
+        .bind(format!("proxy-cache/{repo_id}/{path}/__cache_meta__.json"))
+        .bind(size)
+        .execute(pool)
+        .await
+        .expect("insert proxy cache row");
+        for _ in 0..downloads {
+            sqlx::query(
+                "INSERT INTO proxy_download_statistics (repository_id, path) VALUES ($1, $2)",
+            )
+            .bind(repo_id)
+            .bind(&path)
+            .execute(pool)
+            .await
+            .expect("insert proxy download");
+        }
+    }
+
+    /// The issue's `avalon-framework-impl:4.2.0`: a `packages` row sized like
+    /// its `.pom`, three cached files and 13 recorded downloads on the jar and
+    /// pom (the `.sha1` sidecar's are not counted), plus a second
+    /// version with nothing cached.
+    async fn seed_remote(pool: &sqlx::PgPool, repo_id: Uuid) {
+        seed_version(
+            pool,
+            repo_id,
+            "avalon-framework:avalon-framework-impl",
+            "4.2.0",
+            171,
+        )
+        .await;
+        seed_version(pool, repo_id, "org.example:not-cached", "1.0.0", 50).await;
+        seed_file(pool, repo_id, "avalon-framework-impl-4.2.0.jar", 60_725, 2).await;
+        seed_file(pool, repo_id, "avalon-framework-impl-4.2.0.pom", 171, 11).await;
+        seed_file(pool, repo_id, "avalon-framework-impl-4.2.0.jar.sha1", 40, 2).await;
+    }
+
+    async fn clear_remote(pool: &sqlx::PgPool, repo_id: Uuid) {
+        for sql in [
+            "DELETE FROM proxy_download_statistics WHERE repository_id = $1",
+            "DELETE FROM proxy_cache_artifacts WHERE repository_id = $1",
+            "DELETE FROM packages WHERE repository_id = $1",
+        ] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(repo_id)
+                .execute(pool)
+                .await;
+        }
+    }
+
+    async fn grouped(fx: &tdh::Fixture) -> (StatusCode, serde_json::Value) {
+        let state = tdh::build_state(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let app = tdh::router_with_auth(
+            super::router(),
+            state,
+            tdh::admin_auth(fx.user_id, "admin-web-1327"),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!(
+                "/{}/artifacts?group_by=maven_component",
+                fx.repo_key
+            )),
+        )
+        .await;
+        let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    fn component<'a>(json: &'a serde_json::Value, artifact_id: &str) -> &'a serde_json::Value {
+        json["components"]
+            .as_array()
+            .expect("components")
+            .iter()
+            .find(|c| c["artifact_id"] == artifact_id)
+            .unwrap_or_else(|| panic!("no {artifact_id} component in {json}"))
+    }
+
+    #[tokio::test]
+    async fn remote_component_totals_its_cached_files() {
+        let Some(fx) = tdh::Fixture::setup("remote", "maven").await else {
+            return;
+        };
+        seed_remote(&fx.pool, fx.repo_id).await;
+        let (status, json) = grouped(&fx).await;
+        clear_remote(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let avalon = component(&json, "avalon-framework-impl");
+        assert_eq!(avalon["size_bytes"], 60_896, "{json}");
+        assert_eq!(avalon["download_count"], 13, "{json}");
+        assert_eq!(
+            avalon["artifact_files"].as_array().map(Vec::len),
+            Some(3),
+            "{json}"
+        );
+        let empty = component(&json, "not-cached");
+        assert_eq!(empty["size_bytes"], 50, "{json}");
+        assert_eq!(empty["download_count"], 0, "{json}");
+    }
+
+    #[tokio::test]
+    async fn virtual_lists_and_totals_a_remote_members_component() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "maven").await else {
+            return;
+        };
+        let (remote_id, _remote_key, remote_dir) =
+            tdh::create_repo(&fx.pool, "remote", "maven").await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, remote_id, 1).await;
+        seed_remote(&fx.pool, remote_id).await;
+        let (status, json) = grouped(&fx).await;
+        clear_remote(&fx.pool, remote_id).await;
+        tdh::cleanup_member_repo(&fx.pool, remote_id, &remote_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json["components"].as_array().map(Vec::len),
+            Some(2),
+            "{json}"
+        );
+        let avalon = component(&json, "avalon-framework-impl");
+        assert_eq!(avalon["size_bytes"], 60_896, "{json}");
+        assert_eq!(avalon["download_count"], 13, "{json}");
+        assert_eq!(
+            avalon["artifact_files"].as_array().map(Vec::len),
+            Some(3),
+            "{json}"
+        );
+        let empty = component(&json, "not-cached");
+        assert_eq!(empty["size_bytes"], 50, "{json}");
     }
 }
 

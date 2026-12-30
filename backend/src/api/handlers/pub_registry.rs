@@ -754,6 +754,10 @@ async fn upload_package(
 
     let filename = format!("{}-{}.tar.gz", pkg_name, pkg_version);
     let artifact_path = format!("{}/{}/{}", pkg_name, pkg_version, filename);
+    // The name comes from the uploaded pubspec: `/foo` or `./foo` would be a
+    // new package that overwrites the archive of `foo`.
+    crate::services::upload_service::validate_artifact_path(&artifact_path)
+        .map_err(|e| pub_error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &e.to_string()))?;
 
     // Check for duplicate
     let existing = sqlx::query_scalar!(
@@ -2940,5 +2944,39 @@ mod duplicate_entry_tests {
         assert!(unestablished(&gate));
         let single = tar_gz_with(&[("pubspec.yaml", good), ("lib/demo.dart", b"")]);
         assert!(matches!(check(&single).1, ProxyScanIdentity::NotApplicable));
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates `api/packages/<name>` at the last release, so on
+    /// main one young version held it. The young archive stays held
+    #[tokio::test]
+    async fn age_policy_serves_the_pub_listing_and_holds_the_young_archive_7237() {
+        tdh::assert_age_policy_statuses(
+            "pub",
+            super::router,
+            vec![
+                file("api/packages/http", br#"{"name":"http","latest":{"version":"1.2.0","archive_url":"https://pub.dev/packages/http/versions/1.2.0.tar.gz","pubspec":{"name":"http","version":"1.2.0"}},"versions":[{"version":"1.2.0","archive_url":"https://pub.dev/packages/http/versions/1.2.0.tar.gz","pubspec":{"name":"http","version":"1.2.0"}}]}"#, true),
+                file("packages/http/versions/1.2.0.tar.gz", b"young archive", true),
+            ],
+            &[
+                ("api/packages/http", StatusCode::OK),
+                ("packages/http/versions/1.2.0.tar.gz", StatusCode::CONFLICT),
+            ],
+        )
+        .await;
     }
 }

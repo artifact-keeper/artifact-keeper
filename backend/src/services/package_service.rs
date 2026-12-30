@@ -163,6 +163,11 @@ pub fn live_package_version_predicate() -> String {
 /// own served at the path of a cached object with it (the same two arms the
 /// blast-radius report reads, keyed on `(repository_id, path)`, #6648).
 ///
+/// In an OCI repository both count only the rows of the package's own image
+/// (#7246), as the liveness test does (#6845): every name holding the same
+/// manifest has rows with its digest, so a digest match alone gave each name
+/// the pulls of all of them. A Docker Hub Remote records `library/<image>`.
+///
 /// `NULL` means "not tracked": a Remote version cataloged without a digest
 /// (a streamed Maven pull-through, whose checksum is unknown when the row is
 /// written) cannot be tied to any recorded serve, which is different from a
@@ -184,6 +189,14 @@ pub fn version_download_count_sql() -> &'static str {
                     (pv.checksum_sha256 <> '' AND a_dl.checksum_sha256 = pv.checksum_sha256)
                     OR (a_dl.name = p.name AND a_dl.version = pv.version)
               )
+              AND (
+                    r.format NOT IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci')
+                    OR a_dl.path NOT LIKE 'v2/%/manifests/%'
+                    OR a_dl.path IN (
+                        'v2/' || p.name || '/manifests/' || substring(a_dl.path FROM '[^/]*$'),
+                        'v2/-/' || p.name || '/manifests/' || substring(a_dl.path FROM '[^/]*$')
+                    )
+              )
         )
     ) + (
         CASE WHEN r.repo_type = 'remote' THEN (
@@ -191,6 +204,14 @@ pub fn version_download_count_sql() -> &'static str {
             FROM proxy_download_statistics pd_pkg
             WHERE pd_pkg.repository_id = p.repository_id
               AND pd_pkg.checksum_sha256 = pv.checksum_sha256
+              AND (
+                    r.format NOT IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci')
+                    OR pd_pkg.path NOT LIKE 'v2/%/manifests/%'
+                    OR pd_pkg.path IN (
+                        'v2/' || p.name || '/manifests/' || substring(pd_pkg.path FROM '[^/]*$'),
+                        'v2/library/' || p.name || '/manifests/' || substring(pd_pkg.path FROM '[^/]*$')
+                    )
+              )
         ) + (
             SELECT COUNT(*)
             FROM proxy_download_statistics pd_pkg
@@ -199,6 +220,14 @@ pub fn version_download_count_sql() -> &'static str {
             WHERE pc_pkg.repository_id = p.repository_id
               AND pc_pkg.checksum_sha256 = pv.checksum_sha256
               AND pd_pkg.checksum_sha256 IS NULL
+              AND (
+                    r.format NOT IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci')
+                    OR pd_pkg.path NOT LIKE 'v2/%/manifests/%'
+                    OR pd_pkg.path IN (
+                        'v2/' || p.name || '/manifests/' || substring(pd_pkg.path FROM '[^/]*$'),
+                        'v2/library/' || p.name || '/manifests/' || substring(pd_pkg.path FROM '[^/]*$')
+                    )
+              )
         ) ELSE 0 END
     )
 END)"#

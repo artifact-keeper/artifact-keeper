@@ -1163,11 +1163,9 @@ impl ExtractLimits {
 /// * S3 — `object_store`'s `PathPart` percent-encodes `.` and `..`, so the
 ///   segments stay literal;
 /// * GCS — the key goes through `urlencoding::encode`;
-/// * **Azure — `blob_url` interpolates the raw key into the blob URL with no
-///   encoding at all (`storage/azure.rs`), and URL parsing removes dot
-///   segments, so `../../other-container/x` resolves out of the configured
-///   container.** On that backend a traversal entry is a cross-container write,
-///   not a theoretical one.
+/// * Azure — `validate_blob_key` (`storage/azure.rs`) refuses a key with a dot
+///   segment. The key goes into the blob URL as written, and before that check
+///   `../../other-container/x` resolved out of the configured container.
 ///
 /// Refusing the shape here covers every consumer of the entries at once and
 /// stops the guarantee depending on which backend a deployment happens to run.

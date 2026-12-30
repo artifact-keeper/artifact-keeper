@@ -1991,7 +1991,8 @@ async fn search_hosted(
     // #3557: the free-text term is a literal substring, so `%`/`_`/`\` in it
     // must match themselves; escaped here and matched under `ESCAPE '\'`.
     let search_pattern = format!("%{}%", super::escape_like_literal(params.query));
-    let offset = (params.page - 1) * params.per_page;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_i64(params.page, params.per_page, 1, 100);
 
     let refused = crate::services::quarantine_service::held_listing_ids(db, repo_ids, None)
         .await
@@ -2018,7 +2019,7 @@ async fn search_hosted(
     .bind(repo_ids)
     .bind(&search_pattern)
     .bind(params.type_filter)
-    .bind(params.per_page)
+    .bind(per_page)
     .bind(offset)
     .bind(&refused)
     .fetch_all(db)
@@ -2058,11 +2059,11 @@ async fn search_hosted(
             search_hit(url_repo_key, name, description)
         })
         .collect();
-    let total_pages = ((total as f64) / (params.per_page as f64)).ceil() as i64;
+    let total_pages = ((total as f64) / (per_page as f64)).ceil() as i64;
     Ok(SearchPage {
         results,
         total,
-        has_next: params.page < total_pages,
+        has_next: page < total_pages,
     })
 }
 
@@ -6050,10 +6051,14 @@ mod metadata_db_tests {
 
     #[test]
     fn test_build_remote_dist_target_happy_path() {
-        let doc = packagist_v2_doc();
+        // An address, not a name: the outbound check looks names up, and what
+        // the machine's DNS answers must not decide this test.
+        let mut doc = packagist_v2_doc();
+        doc["packages"]["monolog/monolog"][0]["dist"]["url"] =
+            "https://8.8.8.8/repos/Seldaek/monolog/zipball/aaa111".into();
         let target = build_remote_dist_target(&doc, "monolog/monolog", "2.0.0", "aaa111")
-            .expect("public github dist URL must resolve");
-        assert_eq!(target.fetch_base, "https://api.github.com");
+            .expect("a public dist URL must be accepted");
+        assert_eq!(target.fetch_base, "https://8.8.8.8");
         assert_eq!(target.fetch_path, "repos/Seldaek/monolog/zipball/aaa111");
         // shasum present -> content-addressed cache key.
         assert_eq!(target.cache_path, "dist/monolog/monolog/sha1digest.zip");
@@ -6536,5 +6541,30 @@ mod duplicate_entry_tests {
             check(&single).1,
             ProxyScanIdentity::Established(_)
         ));
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    /// #7237: upstream dates `p2/<vendor>/<package>.json` at the last
+    /// release, so on main one young version held the whole document
+    #[tokio::test]
+    async fn age_policy_serves_the_young_p2_document_7237() {
+        tdh::assert_age_policy_statuses(
+            "composer",
+            super::router,
+            vec![DatedFile {
+                path: "p2/acme/lib.json",
+                body: br#"{"packages":{"acme/lib":[{"name":"acme/lib","version":"1.1.0"}]}}"#
+                    .to_vec(),
+                young: true,
+            }],
+            &[("p2/acme/lib.json", StatusCode::OK)],
+        )
+        .await;
     }
 }
