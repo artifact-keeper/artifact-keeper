@@ -98,20 +98,6 @@ async fn object_referenced(
     .await
 }
 
-/// Whether a live `artifacts` row names the object at `storage_key`.
-///
-/// On a repo-isolated backend the same key string in another repository is a
-/// different object, so only this repository's rows count there. On a shared
-/// namespace any live row naming the key shares the object.
-pub(crate) async fn object_still_published(
-    conn: &mut PgConnection,
-    repository_id: Uuid,
-    storage_backend: &str,
-    storage_key: &str,
-) -> Result<bool, sqlx::Error> {
-    object_referenced(conn, repository_id, storage_backend, storage_key, false).await
-}
-
 /// Remove the object a publish wrote when that publish never committed, unless
 /// a committed row references it.
 ///
