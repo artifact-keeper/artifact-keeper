@@ -1420,15 +1420,15 @@ impl AgeGateService {
         repo_id: Uuid,
         fingerprint: &str,
         days: i32,
-        requested: Option<(&str, &mut std::collections::HashMap<String, DateTime<Utc>>)>,
-    ) -> Result<u64> {
-        let approved =
+        requested: Option<(&str, &[String])>,
+    ) -> Result<(std::collections::HashMap<String, DateTime<Utc>>, u64)> {
+        let (resolved, approved) =
             super::age_gate_go::resolve(&self.db, repo_id, fingerprint, days, requested).await?;
         for id in &approved {
             self.event_bus
                 .emit_for_repo("age_gate.approved", *id, repo_id, None);
         }
-        Ok(approved.len() as u64)
+        Ok((resolved, approved.len() as u64))
     }
 
     /// Resolve the download-path age basis for one version under the
@@ -1437,7 +1437,7 @@ impl AgeGateService {
     /// (which share the same clock via [`Self::observe_versions_first_seen`]).
     ///
     /// * `upstream_publish_time`: the caller's resolved publish timestamp,
-    ///   verbatim. A missing timestamp stays missing (blocks; #2066).
+    ///   verbatim except for Go, which uses its own public index resolver.
     /// * `first_seen`: an existing observation wins; otherwise a new
     ///   observation is recorded ONLY when the caller holds positive
     ///   existence evidence for the version (`version_exists_upstream` —
@@ -1453,31 +1453,32 @@ impl AgeGateService {
         upstream_published_at: Option<DateTime<Utc>>,
         version_exists_upstream: bool,
     ) -> Result<Option<DateTime<Utc>>> {
-        let use_index = repo.age_gate_mode == AgeGateMode::UpstreamPublishTime;
-        if use_index {
+        if repo.age_gate_mode == AgeGateMode::UpstreamPublishTime {
             if repo.format != RepositoryFormat::Go {
                 return Ok(upstream_published_at);
             }
             Self::require_enforceable(repo)?;
-        }
-        let seen = match self.lookup_first_seen(repo, package_name, version).await? {
-            None if version_exists_upstream => {
-                self.observe_first_seen(repo, package_name, version).await?
+            // An exact hit is existence evidence on a cold download. Only
+            // fall back to .info when neither local nor index evidence exists.
+            if version_exists_upstream {
+                self.observe_first_seen(repo, package_name, version).await?;
             }
-            observed => observed,
-        };
-        if let Some(time) = seen.filter(|_| use_index) {
-            let mut times = std::collections::HashMap::from([(version.to_owned(), time)]);
-            self.resolve_go_index(
-                repo.id,
-                &upstream_fingerprint(repo.upstream_url.as_deref()),
-                repo.age_gate_min_age_days,
-                Some((package_name, &mut times)),
-            )
-            .await?;
+            let (mut times, _) = self
+                .resolve_go_index(
+                    repo.id,
+                    &upstream_fingerprint(repo.upstream_url.as_deref()),
+                    repo.age_gate_min_age_days,
+                    Some((package_name, &[version.to_owned()])),
+                )
+                .await?;
             return Ok(times.remove(version));
         }
-        Ok(seen)
+        match self.lookup_first_seen(repo, package_name, version).await? {
+            None if version_exists_upstream => {
+                self.observe_first_seen(repo, package_name, version).await
+            }
+            observed => Ok(observed),
+        }
     }
 
     /// Whether a Virtual member whose upstream does not host this version may
@@ -1535,13 +1536,15 @@ impl AgeGateService {
                     .observe_versions_first_seen(repo, package_name, &names)
                     .await?;
                 if repo.age_gate_mode == AgeGateMode::UpstreamPublishTime {
-                    self.resolve_go_index(
-                        repo.id,
-                        &upstream_fingerprint(repo.upstream_url.as_deref()),
-                        repo.age_gate_min_age_days,
-                        Some((package_name, &mut observed)),
-                    )
-                    .await?;
+                    observed = self
+                        .resolve_go_index(
+                            repo.id,
+                            &upstream_fingerprint(repo.upstream_url.as_deref()),
+                            repo.age_gate_min_age_days,
+                            Some((package_name, &names)),
+                        )
+                        .await?
+                        .0;
                 }
                 Ok(Cow::Owned(
                     names
@@ -3087,7 +3090,8 @@ impl AgeGateService {
                 if super::age_gate_go::supports_upstream(upstream_url.as_deref()) {
                     approved += self
                         .resolve_go_index(repo_id, &fingerprint, min_age_days, None)
-                        .await?;
+                        .await?
+                        .1;
                 }
                 continue;
             }

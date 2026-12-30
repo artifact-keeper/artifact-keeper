@@ -17,16 +17,29 @@ Switch to that mode before repointing the remote to another upstream.
 With an eligible policy enabled, a background worker reads the
 [Go module index](https://proxy.golang.org/) over HTTPS. Requests contain
 a time cursor only, with no package names. PostgreSQL stores a shared window
-covering the longest configured Go delay plus one day. Larger delays increase
-storage and initial catch-up time.
+covering the longest eligible online Go delay plus one day. Larger delays
+increase storage and initial catch-up time. If the instance or all eligible
+remotes are in cache-only mode, polling pauses and the window stays in
+place. When the last eligible public Go policy is disabled, switches to
+`first_seen`, or sets a zero-day delay,
+the worker clears the shared index and cursor together.
 
-The list, latest and ZIP routes use the same evidence. For an older version
-outside the window, the gate requires a successful HEAD request for that
+The list, latest and ZIP routes use the same evidence. An exact index
+match works even on a first ZIP request without a usable `.info` response.
+The repository retains that timestamp separately from its local first
+observation when the shared window advances.
+
+For an older version without an exact match, the gate can establish age
+before the local delay expires with a successful HEAD request for that
 version's ZIP under the public proxy's `/cached-only` endpoint. A listing
 alone cannot establish that the ZIP was cached. The index must advance
 past the confirmation before the gate can infer age from an absent entry.
 A list request probes at most one candidate per remote, preferring the
 newest release. A direct ZIP request probes the requested version.
+Both the ordinary ZIP path and the `cached-only/` path must pass the
+remote's upstream filters. Cache-only remotes send no probes. Failed
+probes have a one-minute retry delay. For unknown versions, this delay
+is local to the process and does not start the age clock.
 
 The first request can still return HTTP 451. Retry after the next refresh.
 The worker polls every minute when caught up. Pending reviews are reconciled

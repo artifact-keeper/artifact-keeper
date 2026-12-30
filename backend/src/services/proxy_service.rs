@@ -9726,6 +9726,10 @@ impl ProxyService {
         zip_path: &str,
     ) -> Result<bool> {
         self.ensure_origin_policy_allows(repo).await?;
+        // Adding the mirror prefix must not make an excluded ZIP eligible.
+        let upstream_url = Self::remote_target(repo)?;
+        self.ensure_upstream_allowed(repo, upstream_url, zip_path)
+            .await?;
         let url = self
             .gated_upstream_url(repo, &format!("cached-only/{zip_path}"))
             .await?;
@@ -35461,6 +35465,58 @@ mod upstream_filter_cache_tests {
     use super::*;
     use crate::api::handlers::test_db_helpers as tdh;
     use crate::services::upstream_filter::{save_upstream_filter, UpstreamFilter};
+
+    #[tokio::test]
+    async fn go_zip_probe_checks_zip_and_wire_paths_before_head() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let zip_path = "example.com/!module/@v/v1.0.0.zip";
+        let wire_path = format!("/cached-only/{zip_path}");
+        Mock::given(method("HEAD"))
+            .and(path(wire_path.as_str()))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&upstream)
+            .await;
+        let (repo_id, repo_key, dir) = tdh::create_repo(&pool, "remote", "go").await;
+        let repo = crate::api::handlers::proxy_helpers::build_remote_repo_with_format(
+            repo_id,
+            &repo_key,
+            &upstream.uri(),
+            RepositoryFormat::Go,
+        );
+        let svc = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
+
+        for excluded in [zip_path, wire_path.trim_start_matches('/')] {
+            save_upstream_filter(
+                &pool,
+                repo_id,
+                &UpstreamFilter {
+                    include_patterns: vec![],
+                    exclude_patterns: vec![format!("^{}$", regex::escape(excluded))],
+                },
+            )
+            .await
+            .unwrap();
+            let result = svc.go_zip_cached_upstream(&repo, zip_path).await;
+            assert!(
+                matches!(result, Err(AppError::NotFound(_))),
+                "{excluded}: {result:?}"
+            );
+        }
+        assert!(upstream.received_requests().await.unwrap().is_empty());
+
+        save_upstream_filter(&pool, repo_id, &UpstreamFilter::default())
+            .await
+            .unwrap();
+        assert!(svc.go_zip_cached_upstream(&repo, zip_path).await.unwrap());
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+        tdh::cleanup_member_repo(&pool, repo_id, &dir).await;
+    }
 
     /// Write a committed cache entry (body + sidecar) for `path` straight to
     /// the filesystem store, expiring `expires_in_secs` from now.
