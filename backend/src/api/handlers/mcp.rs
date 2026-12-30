@@ -9151,16 +9151,19 @@ mod tests {
                 async move {
                     // Soft-delete 100 held rows before the resume row, and
                     // remove the resume row itself.
+                    // `= ANY (ARRAY(...))` picks the rows once. With `IN`, a
+                    // plan made before the table has statistics repeats the
+                    // pick for every row and ran for minutes (#6841).
                     sqlx::query(
                         "UPDATE artifact_metadata SET metadata = \
                          jsonb_set(metadata, '{registry,status}', '\"deleted\"') \
-                         WHERE artifact_id IN ( \
+                         WHERE artifact_id = ANY (ARRAY( \
                            SELECT a.id FROM artifacts a \
                            JOIN artifact_metadata m ON m.artifact_id = a.id \
                            WHERE a.repository_id = $1 AND a.name LIKE 'com.acme/held-%' \
                              AND a.is_deleted = false \
                              AND m.metadata->'registry'->>'status' IS DISTINCT FROM 'deleted' \
-                           ORDER BY a.name LIMIT 100)",
+                           ORDER BY a.name LIMIT 100))",
                     )
                     .bind(repo)
                     .execute(&pool)
