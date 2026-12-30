@@ -356,6 +356,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "p256",
  "pgp",
  "pprof",
  "proptest",

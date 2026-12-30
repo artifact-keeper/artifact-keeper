@@ -81,6 +81,9 @@ bcrypt.workspace = true
 # dependency: it was already in the graph through jsonwebtoken and rustls, and
 # the FIPS build (#6728 step D) needs it as one.
 aws-lc-rs = "1.18"
+# RFC 6979 deterministic ECDSA P-256 signing for hosted npm versions (#6603:
+# a stable signature keeps the packument ETag stable across requests/replicas).
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "pkcs8"] }
 
 # Checksums
 sha2.workspace = true
