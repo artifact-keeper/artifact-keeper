@@ -95,6 +95,52 @@ pub struct ResolvedGuestAccess {
     pub stored: Option<bool>,
 }
 
+impl From<ak_gates::policy::GuestSource> for GuestAccessSource {
+    fn from(source: ak_gates::policy::GuestSource) -> Self {
+        use ak_gates::policy::GuestSource;
+        match source {
+            GuestSource::Environment => GuestAccessSource::Environment,
+            GuestSource::Database => GuestAccessSource::Database,
+            GuestSource::Default => GuestAccessSource::Default,
+            GuestSource::Invalid => GuestAccessSource::Invalid,
+            GuestSource::Unavailable => GuestAccessSource::Unavailable,
+        }
+    }
+}
+
+impl From<GuestAccessSource> for ak_gates::policy::GuestSource {
+    fn from(source: GuestAccessSource) -> Self {
+        use ak_gates::policy::GuestSource;
+        match source {
+            GuestAccessSource::Environment => GuestSource::Environment,
+            GuestAccessSource::Database => GuestSource::Database,
+            GuestAccessSource::Default => GuestSource::Default,
+            GuestAccessSource::Invalid => GuestSource::Invalid,
+            GuestAccessSource::Unavailable => GuestSource::Unavailable,
+        }
+    }
+}
+
+impl From<ak_gates::policy::GuestAccess> for ResolvedGuestAccess {
+    fn from(answer: ak_gates::policy::GuestAccess) -> Self {
+        ResolvedGuestAccess {
+            enabled: answer.enabled,
+            source: answer.source.into(),
+            stored: answer.stored,
+        }
+    }
+}
+
+impl From<ResolvedGuestAccess> for ak_gates::policy::GuestAccess {
+    fn from(answer: ResolvedGuestAccess) -> Self {
+        ak_gates::policy::GuestAccess {
+            enabled: answer.enabled,
+            source: answer.source.into(),
+            stored: answer.stored,
+        }
+    }
+}
+
 /// Parse the env var into a pin. Only the spellings the historical parser
 /// treated specially pin the value: `false`/`0` (guests off) and `true`/`1`
 /// (guests on). Anything else -- unset, empty, a typo -- is not a pin, and the
@@ -108,25 +154,9 @@ pub fn parse_env_pin(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-/// What the `system_settings` row holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoredValue {
-    /// No row: nothing stored.
-    Absent,
-    /// A JSON boolean.
-    Value(bool),
-    /// A row exists but is not a JSON boolean. Fails closed.
-    Invalid,
-}
-
-impl StoredValue {
-    fn as_bool(self) -> Option<bool> {
-        match self {
-            StoredValue::Value(b) => Some(b),
-            _ => None,
-        }
-    }
-}
+/// The stored setting as read from the settings table. Defined in
+/// `ak-gates`, beside the decision Kani checks on it.
+pub use ak_gates::policy::StoredValue;
 
 /// Decode a stored `system_settings.value`. Only a JSON boolean is accepted.
 /// Anything else is [`StoredValue::Invalid`], which [`resolve`] treats as
@@ -156,17 +186,7 @@ pub fn resolve(
     stored: StoredValue,
     default_enabled: bool,
 ) -> ResolvedGuestAccess {
-    let (enabled, source) = match (env_pin, stored) {
-        (Some(pinned), _) => (pinned, GuestAccessSource::Environment),
-        (None, StoredValue::Value(db)) => (db, GuestAccessSource::Database),
-        (None, StoredValue::Invalid) => (false, GuestAccessSource::Invalid),
-        (None, StoredValue::Absent) => (default_enabled, GuestAccessSource::Default),
-    };
-    ResolvedGuestAccess {
-        enabled,
-        source,
-        stored: stored.as_bool(),
-    }
+    ak_gates::policy::resolve_guest_access(env_pin, stored, default_enabled).into()
 }
 
 /// What to serve when the stored row cannot be read. The env pin still
@@ -178,14 +198,7 @@ pub fn fallback_after_read_failure(
     env_pin: Option<bool>,
     previous: Option<ResolvedGuestAccess>,
 ) -> ResolvedGuestAccess {
-    if env_pin.is_some() {
-        return resolve(env_pin, StoredValue::Absent, false);
-    }
-    previous.unwrap_or(ResolvedGuestAccess {
-        enabled: false,
-        source: GuestAccessSource::Unavailable,
-        stored: None,
-    })
+    ak_gates::policy::guest_fallback_after_read_failure(env_pin, previous.map(Into::into)).into()
 }
 
 /// How long a fallback served after a failed read is cached before the next

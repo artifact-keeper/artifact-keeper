@@ -374,20 +374,16 @@ names the same commit.
    Publish already built for the commit, pinned by digest. Nothing is
    rebuilt and nothing gets a name.
 
-   The candidate also warms the CLI binary build caches on `main`: its
-   `warm-cli-caches` job dispatches `release-cli-caches.yml` on `main`, which
-   compiles main's tip for the five release targets and saves the
-   `rust-cache` entries the tag run's `build-binaries` restores (#4927); let
-   that run finish before the promote. The key follows `Cargo.lock` and the
-   workspace manifests rather than the commit, with package versions
-   normalised, so a tag with the same dependencies as main's tip logs
-   `full match: true`. One whose dependencies differ logs `full match: false`
-   and recompiles only the difference. That is the normal case for a patch
-   from a `release/X.Y.x` line, whose tag runs the line's own `release.yml`,
-   which restores anything only once that copy carries the
-   `shared-key: cli-<target>` `Cache Cargo` step. `No cache found.` means the
-   caches were evicted (7-day GitHub retention) or the run never finished, and
-   the build will be cold.
+   Beside all that it starts the five release binaries (#6174): its
+   `start-binaries` job dispatches `release-binaries.yml` on the commit's
+   branch, and `release.yml` picks the result up after the tag instead of
+   compiling for up to 92 min (longer when no macOS runner is free, as on
+   v1.13.4). The certification does not wait for that build or depend on it.
+   Whatever is missing at the tag is compiled there. That is also what happens
+   when the branch has moved past the commit (a dispatch builds a branch's
+   tip) or the line does not carry `release-binaries.yml` yet; the job then
+   warns. To start or retry the build by hand while the commit is the tip:
+   `gh workflow run release-binaries.yml --ref <branch>`.
 
    On green it records a **certification**: a signed attestation
    (`actions/attest`, Sigstore via GitHub OIDC) on each image's digest whose
@@ -558,7 +554,8 @@ names the same commit.
    and the certification for the commit, resolves `:X.Y.Z` and asserts it is
    the certified digest, **skips the gate** (it already passed on these exact
    bytes; running it again after the tag exists is the failure mode the
-   candidate removes), builds and signs the binaries, verifies the images on
+   candidate removes), takes the binaries `release-binaries.yml` built for the
+   commit and compiles the missing ones, signs them, verifies the images on
    both registries plus the CHANGELOG entry, creates the GitHub Release, and
    then `promote-floating-tags` dispatches `docker-publish.yml` with
    `promote_version=X.Y.Z -f promote_floating=true`. That run rebuilds
@@ -1065,14 +1062,14 @@ about what the *promote* runs later at the tag, not about this run. A self-test
 (`scripts/ci/test-resolve-certified-ref.sh`) pins all of this structurally, so
 a future checkout of the certified sha fails CI.
 
-The CLI build cache warm-up (`release-cli-caches.yml`, #4927) is not given the
-certified commit at all. Its caches land in main's scope and the tag run
-restores them into the binaries it signs, and `cargo build` executes the tree's
-build scripts and proc macros in a run that can write any key in that scope,
-whatever its `permissions:` say. So it has no input and no checkout `ref:`: a
-dispatch on `main` builds main's tip, the same code and the same cache scope as
-`ci.yml` on a push to main. A self-test
-(`scripts/ci/test-resolve-certified-ref.sh`) fails CI if that changes.
+The release binaries are built from the commit, so the candidate only
+dispatches them (`start-binaries`). `release-binaries.yml` runs as its own run
+on the commit's branch, with a read-only token, no signing identity and no
+build cache (#6178). `release.yml` accepts its artifacts only from a
+`workflow_dispatch` run of that file, in this repository, whose head sha is
+the tagged commit (`scripts/ci/find-prebuilt-binaries.sh`): the same tree and
+the same workflow copy a build on the tag would have run. The binaries are
+signed and attested by `release.yml`, as before.
 
 **Downstream of the tag is a different story, deliberately.** The promote
 dispatches `release.yml` and `docker-publish.yml` on the tag, which runs the

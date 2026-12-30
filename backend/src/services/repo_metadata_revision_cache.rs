@@ -90,6 +90,15 @@ pub trait CachedRender: Send + Sync {
     fn valid_until(&self) -> Option<Instant> {
         None
     }
+
+    /// Whether `other` holds the same documents, so keeping it as the
+    /// previous render would add nothing.
+    fn same_documents(&self, _other: &Self) -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
 }
 
 /// Limits and labels for one cache instance.
@@ -111,6 +120,10 @@ pub struct RevisionCacheConfig {
     /// How long a non-cacheable render is shared before the next request
     /// renders again.
     pub incomplete_ttl: Duration,
+    /// Keep the render an entry replaced, for documents a client fetches by
+    /// a content-addressed name it read from the previous render (RPM,
+    /// #6975). Charged against the byte budget with its entry.
+    pub keep_previous: bool,
 }
 
 /// Cache key: repository id, scope, and the render's partition.
@@ -120,6 +133,14 @@ pub(crate) struct CacheEntry<F, V> {
     pub(crate) fingerprint: F,
     pub(crate) rendered: Arc<V>,
     pub(crate) rendered_at: Instant,
+    /// The render this one replaced, with [`RevisionCacheConfig::keep_previous`].
+    pub(crate) previous: Option<Arc<V>>,
+}
+
+impl<F, V: CachedRender> CacheEntry<F, V> {
+    fn weight_bytes(&self) -> usize {
+        self.rendered.weight_bytes() + self.previous.as_ref().map_or(0, |p| p.weight_bytes())
+    }
 }
 
 /// Fingerprint-validated, single-flight cache of rendered metadata sets.
@@ -216,6 +237,25 @@ impl<F: Fingerprint, V: CachedRender> RepoMetadataRevisionCache<F, V> {
         }
     }
 
+    /// The renders held for `(repo_id, scope, partition)`, newest first,
+    /// whatever state they were built from: the current entry and, with
+    /// [`RevisionCacheConfig::keep_previous`], the one it replaced. Only for
+    /// documents a caller names by their content, which never go stale.
+    pub async fn retained_scoped(
+        &self,
+        repo_id: Uuid,
+        scope: &str,
+        partition: Vec<Uuid>,
+    ) -> Vec<Arc<V>> {
+        let entries = self.entries.read().await;
+        let Some(entry) = entries.get(&(repo_id, scope.to_owned(), partition)) else {
+            return Vec::new();
+        };
+        std::iter::once(entry.rendered.clone())
+            .chain(entry.previous.clone())
+            .collect()
+    }
+
     /// Serve the set for `(repo_id, scope, fingerprint)`, rendering at most
     /// once per state change. A render failure is returned to the caller and
     /// caches nothing, so the next request retries.
@@ -282,7 +322,7 @@ impl<F: Fingerprint, V: CachedRender> RepoMetadataRevisionCache<F, V> {
         &self.render_locks[hasher.finish() as usize % self.render_locks.len()]
     }
 
-    async fn insert(&self, key: CacheKey, fingerprint: F, rendered: Arc<V>) {
+    pub(crate) async fn insert(&self, key: CacheKey, fingerprint: F, rendered: Arc<V>) {
         let mut entries = self.entries.write().await;
         // Per-scope partition cap (#4346): evict the oldest other partition
         // of this repository/scope before adding a new one.
@@ -303,20 +343,44 @@ impl<F: Fingerprint, V: CachedRender> RepoMetadataRevisionCache<F, V> {
             };
             entries.remove(&oldest);
         }
+        // A re-render of the same documents (an incomplete render retried)
+        // keeps the render before it.
+        let previous = match entries.remove(&key) {
+            Some(replaced) if self.config.keep_previous => {
+                if replaced.rendered.same_documents(&rendered) {
+                    replaced.previous
+                } else {
+                    Some(replaced.rendered)
+                }
+            }
+            _ => None,
+        };
         entries.insert(
             key,
             CacheEntry {
                 fingerprint,
                 rendered,
                 rendered_at: Instant::now(),
+                previous,
             },
         );
-        // Enforce the entry cap and the byte budget, oldest render first. The
+        // Enforce the entry cap and the byte budget, oldest render first. Over
+        // the budget, previous renders go before any current one. The
         // just-inserted entry is the newest, so it survives unless it is the
         // only one left: a single over-budget repository still gets cached.
         loop {
             let over_entries = entries.len() > self.config.max_entries;
-            let total: usize = entries.values().map(|e| e.rendered.weight_bytes()).sum();
+            let total: usize = entries.values().map(CacheEntry::weight_bytes).sum();
+            if !over_entries && total > self.config.max_bytes {
+                if let Some(entry) = entries
+                    .values_mut()
+                    .filter(|e| e.previous.is_some())
+                    .max_by_key(|e| e.rendered_at.elapsed())
+                {
+                    entry.previous = None;
+                    continue;
+                }
+            }
             let over_bytes = total > self.config.max_bytes && entries.len() > 1;
             if !over_entries && !over_bytes {
                 break;
@@ -363,6 +427,7 @@ mod tests {
             max_partitions_per_scope: 4,
             lock_stripes: 8,
             incomplete_ttl: Duration::from_secs(60),
+            keep_previous: false,
         })
     }
 

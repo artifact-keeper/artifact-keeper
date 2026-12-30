@@ -1,5 +1,6 @@
 use axum::{
     extract::{Extension, State},
+    http::HeaderMap,
     response::sse::{Event, KeepAlive, Sse},
     routing::get,
     Router,
@@ -7,14 +8,28 @@ use axum::{
 use futures::stream::Stream;
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use crate::api::middleware::auth::AuthExtension;
+use crate::api::middleware::auth::{recheck_credential, AuthExtension, AuthOutcome};
 use crate::api::SharedState;
 use crate::error::Result;
+use crate::services::auth_service::AuthService;
 use crate::services::event_bus::DomainEvent;
+
+/// How often an open stream validates the credential that opened it again, so
+/// a revoked, expired or signed-out credential stops receiving events within
+/// this time (GHSA-v8qm-gcx3-v24j). Short in tests, which wait for it.
+#[cfg(not(test))]
+const CREDENTIAL_RECHECK: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const CREDENTIAL_RECHECK: Duration = Duration::from_secs(2);
+
+/// How long a stream outlives its last successful check while the check itself
+/// cannot be completed (database down, authentication at capacity).
+const CREDENTIAL_GRACE: Duration = CREDENTIAL_RECHECK.saturating_mul(3);
 
 pub fn router() -> Router<SharedState> {
     Router::new().route("/stream", get(event_stream))
@@ -32,6 +47,12 @@ pub fn router() -> Router<SharedState> {
 /// readers (the MCP serve decision). Events about no repository (users,
 /// groups, permissions, service accounts, quality gates) are administrator
 /// data, except a `user.*` event about the caller itself.
+///
+/// The credential is validated again every 30 seconds with the rules of a new
+/// request, and the stream ends when it no longer admits the caller; the
+/// owner's administrator flag and the token's scopes are read again at the
+/// same time. A stream opened with a single-use `?ticket=` ends at the first
+/// check. Reconnect with a valid credential to continue.
 #[utoipa::path(
     get,
     path = "/stream",
@@ -45,15 +66,43 @@ pub fn router() -> Router<SharedState> {
 async fn event_stream(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
+    headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
     let mut rx = state.event_bus.subscribe();
+    let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
     let mut audience = Audience::new(state.clone(), auth);
+    let mut last_valid = Instant::now();
+    let mut recheck = tokio::time::interval_at(
+        tokio::time::Instant::now() + CREDENTIAL_RECHECK,
+        CREDENTIAL_RECHECK,
+    );
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let stream = async_stream::stream! {
         yield Ok(Event::default().event("connected").data(r#"{"status":"ok"}"#));
 
         loop {
-            match rx.recv().await {
+            // `biased`: a due check runs ahead of the events that are waiting,
+            // so a client that stopped reading gets none of them on a dead
+            // credential.
+            let received = tokio::select! {
+                biased;
+                _ = recheck.tick() => None,
+                received = rx.recv() => Some(received),
+            };
+            let Some(received) = received else {
+                match recheck_credential(&auth_service, &headers).await {
+                    AuthOutcome::Resolved(auth) => {
+                        audience.renew(auth);
+                        last_valid = Instant::now();
+                    }
+                    AuthOutcome::Overloaded | AuthOutcome::RateLimited(_)
+                        if last_valid.elapsed() < CREDENTIAL_GRACE => {}
+                    _ => break,
+                }
+                continue;
+            };
+            match received {
                 Ok(domain_event) => {
                     if let Some(domain_event) = audience.admit(domain_event).await {
                         let data = serde_json::to_string(&domain_event).unwrap_or_default();
@@ -97,6 +146,13 @@ impl Audience {
             auth,
             repos: HashMap::new(),
         }
+    }
+
+    /// Continue as `auth`, the principal the same credential resolves to now.
+    /// Repository decisions made for the previous one are dropped.
+    fn renew(&mut self, auth: AuthExtension) {
+        self.auth = auth;
+        self.repos.clear();
     }
 
     /// The event as this subscriber may see it, or `None`. Fails closed: an

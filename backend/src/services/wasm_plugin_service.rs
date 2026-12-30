@@ -22,6 +22,9 @@ use super::plugin_registry::PluginRegistry;
 
 mod git_transport;
 
+#[cfg(test)]
+mod git_source_fixture;
+
 /// Result of a plugin installation operation.
 #[derive(Debug, Clone)]
 pub struct PluginInstallResult {
@@ -29,6 +32,15 @@ pub struct PluginInstallResult {
     pub name: String,
     pub version: String,
     pub format_key: String,
+    /// The plugin was installed already and this version replaced it.
+    pub updated: bool,
+}
+
+/// Where an installed plugin came from.
+struct PluginSource<'a> {
+    source_type: PluginSourceType,
+    url: Option<&'a str>,
+    git_ref: Option<&'a str>,
 }
 
 /// Metadata returned from testing a format handler (T062).
@@ -43,25 +55,130 @@ pub struct TestMetadata {
 /// Detached-signature file name suffix expected alongside a plugin's WASM file.
 const PLUGIN_SIG_SUFFIX: &str = ".sig";
 
+/// Optional file in the root of a plugin source: a detached signature over the
+/// release, that is over `plugin.toml` and the module together
+/// ([`release_message`]).
+const RELEASE_SIG_FILE: &str = "plugin.release.sig";
+
+/// The largest `plugin.release.sig` read; a base64 Ed25519 signature is 88 bytes.
+const MAX_RELEASE_SIG_BYTES: u64 = 4096;
+
 /// The largest WASM module a Git source may provide (#6639): every replica
 /// loads it from the database, so it must stay a reasonable row.
 pub const MAX_GIT_MODULE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// The largest `plugin.toml` a plugin source may provide.
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+/// The largest detached signature read; a base64 Ed25519 signature is 88 bytes.
+const MAX_SIGNATURE_BYTES: u64 = 4096;
+
+/// Refuse `path` unless it is a regular file of the plugin source unpacked at
+/// `root`. A git source can hold symbolic links, and the target of one is
+/// chosen by whoever wrote the source: a link may lead to another file of the
+/// source, but not out of it, to a device, or into the clone's own `.git`
+/// (which holds the source URL, with any credentials in it).
+async fn ensure_source_file(root: &Path, path: &Path) -> Result<()> {
+    let root = tokio::fs::canonicalize(root)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to resolve plugin source: {}", e)))?;
+    if let Ok(real) = tokio::fs::canonicalize(path).await {
+        if real.starts_with(&root)
+            && !real.starts_with(root.join(".git"))
+            && tokio::fs::metadata(&real).await.is_ok_and(|m| m.is_file())
+        {
+            return Ok(());
+        }
+    }
+    Err(AppError::Validation(format!(
+        "{} must be a regular file inside the plugin source",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    )))
+}
+
+/// Read the regular file at `path`, or `None` when it holds more than `max`
+/// bytes. Never reads past `max`, whatever length the file reports.
+async fn read_bounded(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt;
+    let meta = tokio::fs::metadata(path).await?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if meta.len() > max {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take(max + 1)
+        .read_to_end(&mut bytes)
+        .await?;
+    Ok((bytes.len() as u64 <= max).then_some(bytes))
+}
+
 /// Read the module a Git source provides, refusing one over
-/// [`MAX_GIT_MODULE_BYTES`] before reading it.
+/// [`MAX_GIT_MODULE_BYTES`].
 async fn read_module_bounded(path: &Path) -> Result<Vec<u8>> {
-    let len = tokio::fs::metadata(path)
+    read_bounded(path, MAX_GIT_MODULE_BYTES)
         .await
         .map_err(|e| AppError::Internal(format!("Failed to read WASM binary: {}", e)))?
-        .len();
-    if len > MAX_GIT_MODULE_BYTES {
-        return Err(AppError::Validation(format!(
-            "WASM binary is {len} bytes, over the {MAX_GIT_MODULE_BYTES}-byte limit for plugins"
-        )));
+        .ok_or_else(|| {
+            AppError::Validation(format!(
+                "WASM binary is over the {MAX_GIT_MODULE_BYTES}-byte limit for plugins"
+            ))
+        })
+}
+
+/// The detached signature at `path`. A file that is absent, unreadable, not
+/// text or too large to be a signature is no signature.
+async fn read_signature(path: &Path) -> Option<String> {
+    let bytes = read_bounded(path, MAX_SIGNATURE_BYTES).await.ok()??;
+    String::from_utf8(bytes).ok()
+}
+
+/// A plugin source as it may be logged or shown: a URL without its userinfo,
+/// query and fragment, which are where a git host's credentials go. Anything
+/// that is not a URL with one of those (such as `ZIP upload`) is unchanged.
+/// Only `plugins.source_url` keeps the URL a reload fetches from.
+pub(crate) fn redact_plugin_source(source: &str) -> String {
+    let Ok(mut url) = url::Url::parse(source) else {
+        return source.to_string();
+    };
+    if url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+    {
+        return source.to_string();
     }
-    tokio::fs::read(path)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to read WASM binary: {}", e)))
+    // Both setters fail only for a URL that cannot have userinfo.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
+/// Redact the source an `installed` event names, in both places it is
+/// written. New events are redacted before they are stored; this covers the
+/// rows an earlier version stored with the full URL.
+fn redact_event_source(message: &mut String, details: &mut Option<serde_json::Value>) {
+    let Some(source) = details.as_mut().and_then(|d| d.get_mut("source")) else {
+        return;
+    };
+    let Some(raw) = source.as_str().map(str::to_string) else {
+        return;
+    };
+    let redacted = redact_plugin_source(&raw);
+    if redacted != raw {
+        *message = message.replace(&raw, &redacted);
+        *source = serde_json::Value::String(redacted);
+    }
+}
+
+/// Whether `ref_name` is a full (40 hex digit) git commit id.
+fn is_full_commit_id(ref_name: &str) -> bool {
+    ref_name.len() == 40 && ref_name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Lowercase hex sha256 of a module, the key it is stored and verified by.
@@ -116,6 +233,61 @@ fn verify_ed25519(pubkey_b64: &str, msg: &[u8], sig_b64: &str) -> bool {
     verifying_key.verify(msg, &signature).is_ok()
 }
 
+/// The message `plugin.release.sig` signs. Publishers build it outside this
+/// server (docs/operations/wasm-plugin-signing.md), so its bytes must not
+/// change; a different message needs a new first line.
+fn release_message(manifest: &[u8], module: &[u8]) -> String {
+    format!(
+        "artifact-keeper-plugin-release-v1\nmanifest sha256:{}\nmodule sha256:{}\n",
+        module_sha256(manifest),
+        module_sha256(module)
+    )
+}
+
+/// The release signature in the plugin source at `root`, `None` when it ships
+/// none. A file that is there but cannot be a signature is an empty one, which
+/// never verifies: it must not count as absent.
+async fn read_release_signature(root: &Path) -> Option<String> {
+    let path = root.join(RELEASE_SIG_FILE);
+    let meta = tokio::fs::symlink_metadata(&path).await.ok()?;
+    if !meta.is_file() || meta.len() > MAX_RELEASE_SIG_BYTES {
+        return Some(String::new());
+    }
+    Some(tokio::fs::read_to_string(&path).await.unwrap_or_default())
+}
+
+/// A plugin version as the manifest accepts it (two or three numbers, then an
+/// optional `-prerelease` or `+build`), for comparison. Build metadata does
+/// not order versions.
+fn comparable_version(version: &str) -> Option<semver::Version> {
+    let version = version.split('+').next()?;
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, semver::Prerelease::new(pre).ok()?),
+        None => (version, semver::Prerelease::EMPTY),
+    };
+    let numbers: Vec<u64> = core
+        .split('.')
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<Vec<u64>>>()?;
+    let (major, minor, patch) = match numbers[..] {
+        [major, minor] => (major, minor, 0),
+        [major, minor, patch] => (major, minor, patch),
+        _ => return None,
+    };
+    let mut parsed = semver::Version::new(major, minor, patch);
+    parsed.pre = pre;
+    Some(parsed)
+}
+
+/// Whether going from version `from` to `to` is a downgrade. Two different
+/// versions that cannot be compared count as one.
+fn is_downgrade(from: &str, to: &str) -> bool {
+    match (comparable_version(from), comparable_version(to)) {
+        (Some(from), Some(to)) => to < from,
+        _ => from != to,
+    }
+}
+
 /// Pure gate decision for the plugin signature policy (fail-closed).
 ///
 /// When `require` is false, installation is always permitted (back-compat /
@@ -167,6 +339,9 @@ pub struct WasmPluginService {
     require_signed: bool,
     /// Operator-provisioned base64 Ed25519 public key trusted to sign plugins.
     trusted_pubkey: Option<String>,
+    /// When true, a signature over the module alone is not enough: the plugin
+    /// must ship a release signature, which also covers its manifest.
+    require_signed_manifest: bool,
     /// sha256 of the module each registered plugin was activated from, so a
     /// reconcile can tell a module replaced on another replica from the one
     /// already loaded here (#6639).
@@ -188,8 +363,16 @@ impl WasmPluginService {
             plugins_dir,
             require_signed,
             trusted_pubkey,
+            require_signed_manifest: false,
             loaded_modules: Default::default(),
         }
+    }
+
+    /// Require the release signature (`PLUGINS_REQUIRE_SIGNED_MANIFEST`). Has
+    /// no effect when signing itself is not required.
+    pub fn with_signed_manifest_required(mut self, required: bool) -> Self {
+        self.require_signed_manifest = required;
+        self
     }
 
     /// The database pool (#6639: the replica sync lives in
@@ -222,7 +405,7 @@ impl WasmPluginService {
         wasm_bytes: &[u8],
     ) -> Result<()> {
         let sig_path = sig_path_for(wasm_path);
-        let sig_contents = tokio::fs::read_to_string(&sig_path).await.ok();
+        let sig_contents = read_signature(&sig_path).await;
         let sig_present = sig_contents.is_some();
         let sig_valid = match (self.trusted_pubkey.as_deref(), sig_contents.as_deref()) {
             (Some(key), Some(sig)) => verify_ed25519(key, wasm_bytes, sig),
@@ -234,6 +417,76 @@ impl WasmPluginService {
             sig_present,
             sig_valid,
         )
+    }
+
+    /// The signature policy for a plugin source unpacked at `source_root`,
+    /// applied before anything of it is stored or activated. Shared by the
+    /// ZIP, Git, and reload ingress paths.
+    ///
+    /// A release signature covers `plugin.toml` and the module, so when the
+    /// source ships one it decides alone: if it does not verify, a valid
+    /// signature over the module does not help. Without one, the signature
+    /// over the module ([`Self::enforce_signature_policy`]) is still accepted,
+    /// so plugins signed before release signatures existed keep installing,
+    /// unless the operator requires the manifest to be signed or a release
+    /// signature of the plugin `name` was verified before. That is remembered
+    /// here, in the shared database and by name, so it holds on every replica
+    /// and after the plugin was deleted.
+    async fn enforce_release_policy(
+        &self,
+        name: &str,
+        source_root: &Path,
+        wasm_path: &Path,
+        wasm_bytes: &[u8],
+    ) -> Result<()> {
+        if !self.require_signed {
+            return Ok(());
+        }
+        let Some(signature) = read_release_signature(source_root).await else {
+            if self.require_signed_manifest {
+                return Err(AppError::Validation(format!(
+                    "A signed plugin manifest is required but the plugin is missing its \
+                     release signature ({RELEASE_SIG_FILE})"
+                )));
+            }
+            let signed_before: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM plugin_release_signed WHERE plugin_name = $1)",
+            )
+            .bind(name)
+            .fetch_one(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+            if signed_before {
+                return Err(AppError::Validation(format!(
+                    "Plugin '{name}' had a release signature ({RELEASE_SIG_FILE}) before and this \
+                     source has none. If its publisher really stopped signing releases, see \
+                     docs/operations/wasm-plugin-signing.md"
+                )));
+            }
+            self.enforce_signature_policy(wasm_path, wasm_bytes).await?;
+            warn!(
+                "Plugin signature covers the module but not plugin.toml: its format key, \
+                 capabilities and limits are not verified (no {RELEASE_SIG_FILE})"
+            );
+            return Ok(());
+        };
+        let manifest = tokio::fs::read(source_root.join("plugin.toml"))
+            .await
+            .map_err(|e| AppError::Internal(format!("Failed to read plugin.toml: {}", e)))?;
+        let message = release_message(&manifest, wasm_bytes);
+        let sig_valid = self
+            .trusted_pubkey
+            .as_deref()
+            .is_some_and(|key| verify_ed25519(key, message.as_bytes(), &signature));
+        signature_gate(true, self.trusted_pubkey.as_deref(), true, sig_valid)?;
+        sqlx::query(
+            "INSERT INTO plugin_release_signed (plugin_name) VALUES ($1) ON CONFLICT DO NOTHING",
+        )
+        .bind(name)
+        .execute(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
     }
 
     /// Admit a module found on this replica's disk for a plugin installed
@@ -249,9 +502,7 @@ impl WasmPluginService {
         if self.require_signed {
             return self.enforce_signature_policy(wasm_path, wasm_bytes).await;
         }
-        let sig = tokio::fs::read_to_string(sig_path_for(wasm_path))
-            .await
-            .ok();
+        let sig = read_signature(&sig_path_for(wasm_path)).await;
         match (sig, self.trusted_pubkey.as_deref()) {
             (Some(sig), Some(key)) if !verify_ed25519(key, wasm_bytes, &sig) => {
                 Err(AppError::Validation(
@@ -728,7 +979,10 @@ impl WasmPluginService {
         })
     }
 
-    /// Check if a format key conflicts with an existing handler.
+    /// Check if a format key conflicts with an existing handler: a core one,
+    /// or one another plugin owns. A key left behind by a plugin that no longer
+    /// exists is free. [`Self::create_plugin_record`] repeats the check when it
+    /// takes the key, so this one only makes the refusal early and precise.
     pub async fn check_format_key_conflict(
         &self,
         format_key: &str,
@@ -743,11 +997,6 @@ impl WasmPluginService {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         if let Some(existing_plugin_id) = existing {
-            // If updating the same plugin, no conflict
-            if plugin_id == existing_plugin_id {
-                return Ok(());
-            }
-
             // Check if it's a core handler
             let handler_type: Option<FormatHandlerType> = sqlx::query_scalar!(
                 r#"SELECT handler_type as "handler_type: FormatHandlerType" FROM format_handlers WHERE format_key = $1"#,
@@ -762,6 +1011,11 @@ impl WasmPluginService {
                     "Format key '{}' conflicts with a core format handler",
                     format_key
                 )));
+            }
+
+            // No owner, or the same plugin: no conflict
+            if existing_plugin_id.is_none() || plugin_id == existing_plugin_id {
+                return Ok(());
             }
 
             return Err(AppError::Conflict(format!(
@@ -838,7 +1092,8 @@ impl WasmPluginService {
 
         let results: Vec<serde_json::Value> = events
             .into_iter()
-            .map(|e| {
+            .map(|mut e| {
+                redact_event_source(&mut e.message, &mut e.details);
                 serde_json::json!({
                     "id": e.id,
                     "plugin_id": e.plugin_id,
@@ -862,6 +1117,7 @@ impl WasmPluginService {
         version: &str,
         source: &str,
     ) {
+        let source = redact_plugin_source(source);
         self.log_event(
             Some(plugin_id),
             "installed",
@@ -967,7 +1223,11 @@ impl WasmPluginService {
         // protocols targeting internal resources.
         Self::validate_git_source_url(url)?;
 
-        info!("Installing plugin from Git: {} (ref: {:?})", url, git_ref);
+        info!(
+            "Installing plugin from Git: {} (ref: {:?})",
+            redact_plugin_source(url),
+            git_ref
+        );
 
         // Ensure plugins directory exists
         self.ensure_plugins_dir().await?;
@@ -999,12 +1259,18 @@ impl WasmPluginService {
                 AppError::Validation("Plugin manifest missing [format] section".to_string())
             })?;
 
-        // Check for format key conflicts
-        self.check_format_key_conflict(&format_key, None).await?;
-
-        // Check for duplicate plugin name
-        self.check_plugin_name_conflict(&manifest.plugin.name)
+        // The same plugin with the same format key is an update, not a conflict
+        let installed = self
+            .find_installed_plugin(&manifest.plugin.name, &format_key)
             .await?;
+        if installed.is_none() {
+            // Check for format key conflicts
+            self.check_format_key_conflict(&format_key, None).await?;
+
+            // Check for duplicate plugin name
+            self.check_plugin_name_conflict(&manifest.plugin.name)
+                .await?;
+        }
 
         // Find and validate WASM binary
         let wasm_path = self.find_wasm_binary(temp_dir.path()).await?;
@@ -1018,8 +1284,24 @@ impl WasmPluginService {
 
         // Supply-chain gate: reject before any DB record / format handler /
         // registry activation unless the WASM is signed by the trusted key.
-        self.enforce_signature_policy(&wasm_path, &wasm_bytes)
-            .await?;
+        self.enforce_release_policy(
+            &manifest.plugin.name,
+            temp_dir.path(),
+            &wasm_path,
+            &wasm_bytes,
+        )
+        .await?;
+
+        if let Some(installed) = installed {
+            let source = PluginSource {
+                source_type: PluginSourceType::WasmGit,
+                url: Some(url),
+                git_ref,
+            };
+            return self
+                .update_installed_plugin(&installed, manifest, wasm_bytes, source)
+                .await;
+        }
 
         // Copy WASM to plugins directory
         let dest_path = self.wasm_path(&manifest.plugin.name);
@@ -1041,20 +1323,8 @@ impl WasmPluginService {
             )
             .await?;
 
-        // Create format handler record
-        self.create_format_handler(CreateFormatHandler {
-            format_key: format_key.clone(),
-            plugin_id: Some(plugin.id),
-            handler_type: FormatHandlerType::Wasm,
-            display_name: manifest.format.as_ref().unwrap().display_name.clone(),
-            description: manifest.plugin.description.clone(),
-            extensions: manifest.format.as_ref().unwrap().extensions.clone(),
-            priority: Some(50),
-        })
-        .await?;
-
         // Activate plugin in registry
-        self.activate_plugin(&plugin, &wasm_bytes, &manifest)
+        self.activate_new_plugin(&plugin, &wasm_bytes, &manifest)
             .await?;
 
         // Log installation
@@ -1077,6 +1347,7 @@ impl WasmPluginService {
             name: manifest.plugin.name,
             version: manifest.plugin.version,
             format_key,
+            updated: false,
         })
     }
 
@@ -1131,33 +1402,35 @@ impl WasmPluginService {
         })
     }
 
-    /// Checkout a specific ref (tag, branch, or commit).
-    fn checkout_ref(&self, repo: &git2::Repository, ref_name: &str) -> Result<()> {
-        // Try to find the reference
+    /// Resolve the ref an operator gave to the commit to build from.
+    ///
+    /// A full commit id names that commit and nothing else: it is looked up
+    /// as an object, never as a ref name, so a tag or branch that is named
+    /// like it cannot stand in for it, and an id the source does not have is
+    /// refused rather than replaced by another commit. Anything else is a
+    /// tag, then a branch.
+    fn resolve_ref<'r>(repo: &'r git2::Repository, ref_name: &str) -> Result<git2::Commit<'r>> {
+        let not_found = |e: git2::Error| {
+            AppError::Validation(format!("Git ref '{}' not found: {}", ref_name, e))
+        };
+        if is_full_commit_id(ref_name) {
+            return git2::Oid::from_str(ref_name)
+                .and_then(|oid| repo.find_commit(oid))
+                .map_err(not_found);
+        }
         let reference = repo
             .find_reference(&format!("refs/tags/{}", ref_name))
             .or_else(|_| repo.find_reference(&format!("refs/remotes/origin/{}", ref_name)))
             .or_else(|_| repo.find_reference(&format!("refs/heads/{}", ref_name)))
-            .or_else(|_| {
-                // Try as a commit SHA
-                let oid = git2::Oid::from_str(ref_name)?;
-                repo.find_commit(oid)?;
-                repo.head()
-            })
-            .map_err(|e: git2::Error| {
-                AppError::Validation(format!("Git ref '{}' not found: {}", ref_name, e))
-            })?;
-
-        // Get the commit to checkout
-        let commit = reference
+            .map_err(not_found)?;
+        reference
             .peel_to_commit()
-            .or_else(|_| {
-                let oid = git2::Oid::from_str(ref_name)?;
-                repo.find_commit(oid)
-            })
-            .map_err(|e: git2::Error| {
-                AppError::Internal(format!("Failed to resolve commit: {}", e))
-            })?;
+            .map_err(|e| AppError::Internal(format!("Failed to resolve commit: {}", e)))
+    }
+
+    /// Checkout a specific ref (tag, branch, or full commit id).
+    fn checkout_ref(&self, repo: &git2::Repository, ref_name: &str) -> Result<()> {
+        let commit = Self::resolve_ref(repo, ref_name)?;
 
         // Checkout the commit
         repo.checkout_tree(commit.as_object(), None)
@@ -1180,15 +1453,24 @@ impl WasmPluginService {
             ));
         }
 
-        let content = tokio::fs::read_to_string(&manifest_path)
+        ensure_source_file(repo_path, &manifest_path).await?;
+        let content = read_bounded(&manifest_path, MAX_MANIFEST_BYTES)
             .await
-            .map_err(|e| AppError::Internal(format!("Failed to read plugin.toml: {}", e)))?;
+            .map_err(|e| AppError::Internal(format!("Failed to read plugin.toml: {}", e)))?
+            .ok_or_else(|| {
+                AppError::Validation(format!(
+                    "plugin.toml is over the {MAX_MANIFEST_BYTES}-byte limit"
+                ))
+            })?;
+        let content = String::from_utf8(content)
+            .map_err(|_| AppError::Validation("plugin.toml is not valid UTF-8".to_string()))?;
 
         PluginManifest::from_toml(&content)
             .map_err(|e| AppError::Validation(format!("Invalid plugin.toml: {}", e)))
     }
 
-    /// Find the WASM binary in the repository.
+    /// Find the WASM binary in the repository. The path returned is a regular
+    /// file of the repository ([`ensure_source_file`]).
     async fn find_wasm_binary(&self, repo_path: &Path) -> Result<PathBuf> {
         // Check common locations
         let candidates = [
@@ -1201,6 +1483,7 @@ impl WasmPluginService {
 
         for path in &candidates {
             if path.exists() {
+                ensure_source_file(repo_path, path).await?;
                 info!("Found WASM binary at: {:?}", path);
                 return Ok(path.clone());
             }
@@ -1218,6 +1501,7 @@ impl WasmPluginService {
         {
             let path = entry.path();
             if path.extension().map(|e| e == "wasm").unwrap_or(false) {
+                ensure_source_file(repo_path, &path).await?;
                 info!("Found WASM binary at: {:?}", path);
                 return Ok(path);
             }
@@ -1247,7 +1531,152 @@ impl WasmPluginService {
         Ok(())
     }
 
-    /// Create a plugin record in the database.
+    /// The installed WASM plugin `name`, when it is the one that serves
+    /// `format_key`. Installing it again replaces it in place.
+    async fn find_installed_plugin(&self, name: &str, format_key: &str) -> Result<Option<Plugin>> {
+        let id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT p.id FROM plugins p JOIN format_handlers h ON h.plugin_id = p.id \
+             WHERE p.name = $1 AND p.source_type <> 'core' \
+               AND h.format_key = $2 AND h.handler_type = 'wasm'",
+        )
+        .bind(name)
+        .bind(format_key)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        match id {
+            Some(id) => self.get_wasm_plugin(id).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Install a version of a plugin over the installed one. The plugin keeps
+    /// its id, its configuration and its format key, so repositories of that
+    /// format are served throughout. A disabled plugin stays disabled: whoever
+    /// disabled it may have done so for a reason the new version does not
+    /// remove.
+    async fn update_installed_plugin(
+        &self,
+        installed: &Plugin,
+        manifest: PluginManifest,
+        wasm_bytes: Vec<u8>,
+        source: PluginSource<'_>,
+    ) -> Result<PluginInstallResult> {
+        let format_key = manifest
+            .format
+            .as_ref()
+            .map(|f| f.key.clone())
+            .unwrap_or_default();
+        let plugin = self
+            .replace_plugin(installed, manifest, wasm_bytes, Some(source))
+            .await?;
+        Ok(PluginInstallResult {
+            plugin_id: plugin.id,
+            name: plugin.name,
+            version: plugin.version,
+            format_key,
+            updated: true,
+        })
+    }
+
+    /// Record what an install, unlike a reload, may change about a plugin: its
+    /// source and its description. A plugin in `error` becomes active again; a
+    /// disabled one, and its format key, stay disabled.
+    async fn store_installed_source(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        plugin_id: Uuid,
+        manifest: &PluginManifest,
+        source: PluginSource<'_>,
+    ) -> Result<()> {
+        let format = manifest.format.as_ref().ok_or_else(|| {
+            AppError::Validation("Plugin manifest missing [format] section".to_string())
+        })?;
+        sqlx::query(
+            "UPDATE plugins SET source_type = $2, source_url = $3, source_ref = $4, \
+                 display_name = $5, description = $6, author = $7, homepage = $8, license = $9, \
+                 status = CASE WHEN status = 'error' THEN 'active'::plugin_status \
+                               ELSE status END, \
+                 error_message = NULL \
+             WHERE id = $1",
+        )
+        .bind(plugin_id)
+        .bind(source.source_type)
+        .bind(source.url)
+        .bind(source.git_ref)
+        .bind(&format.display_name)
+        .bind(&manifest.plugin.description)
+        .bind(&manifest.plugin.author)
+        .bind(&manifest.plugin.homepage)
+        .bind(&manifest.plugin.license)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        sqlx::query(
+            "UPDATE format_handlers SET display_name = $2, description = $3, extensions = $4 \
+             WHERE plugin_id = $1 AND handler_type = 'wasm'",
+        )
+        .bind(plugin_id)
+        .bind(&format.display_name)
+        .bind(&manifest.plugin.description)
+        .bind(&format.extensions)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Activate a plugin whose records were just created. When that fails the
+    /// records are removed again: an active row would be loaded by every
+    /// replica's next reconcile although the install was refused.
+    async fn activate_new_plugin(
+        &self,
+        plugin: &Plugin,
+        wasm_bytes: &[u8],
+        manifest: &PluginManifest,
+    ) -> Result<()> {
+        let Err(e) = self.activate_plugin(plugin, wasm_bytes, manifest).await else {
+            return Ok(());
+        };
+        if let Err(undo) = self.delete_plugin_records(plugin.id).await {
+            warn!(
+                "Failed to remove the records of plugin {} after a failed install: {}",
+                plugin.name, undo
+            );
+        }
+        // Another replica may have loaded the plugin in between.
+        self.notify_plugins_changed(plugin.id).await;
+        Err(e)
+    }
+
+    /// Delete a plugin's row with everything that references it, and the
+    /// format key it owns. A key owned by a core handler or by another plugin
+    /// is never touched, whatever this plugin's manifest names.
+    pub(crate) async fn delete_plugin_records(&self, plugin_id: Uuid) -> Result<()> {
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        // `format_handlers.plugin_id` is ON DELETE SET NULL, so the key has to
+        // go first. The other tables that reference a plugin cascade.
+        for statement in [
+            "DELETE FROM format_handlers WHERE plugin_id = $1 AND handler_type = 'wasm'",
+            "DELETE FROM plugins WHERE id = $1",
+        ] {
+            sqlx::query(statement)
+                .bind(plugin_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Create a plugin record in the database, with its module and its format
+    /// key. A key that a core handler or another plugin holds is refused and
+    /// nothing is stored.
     async fn create_plugin_record(
         &self,
         manifest: &PluginManifest,
@@ -1257,6 +1686,9 @@ impl WasmPluginService {
         wasm_path: &Path,
         wasm_bytes: &[u8],
     ) -> Result<Plugin> {
+        let format = manifest.format.as_ref().ok_or_else(|| {
+            AppError::Validation("Plugin manifest missing [format] section".to_string())
+        })?;
         let capabilities = serde_json::to_value(manifest.to_capabilities())
             .map_err(|e| AppError::Internal(format!("Failed to serialize capabilities: {}", e)))?;
         let resource_limits = serde_json::to_value(manifest.to_resource_limits()).map_err(|e| {
@@ -1271,8 +1703,9 @@ impl WasmPluginService {
         // with the new WASM fields. Using raw query to handle all fields.
         let plugin_id = Uuid::new_v4();
 
-        // The row and its module commit together, so no replica ever sees a
-        // plugin it has no module for (#6639).
+        // The row, its module and its format key commit together, so no replica
+        // ever sees a plugin it has no module for (#6639), or one whose install
+        // failed because its key was taken.
         let mut tx = self
             .db
             .begin()
@@ -1315,9 +1748,44 @@ impl WasmPluginService {
         })?;
         crate::services::wasm_plugin_replicas::upsert_module(&mut *tx, plugin_id, wasm_bytes)
             .await?;
+        // Take the key only when it is free or was left behind by a plugin
+        // that no longer exists.
+        let taken = sqlx::query(
+            "INSERT INTO format_handlers \
+                 (format_key, plugin_id, handler_type, display_name, description, extensions, priority) \
+             VALUES ($1, $2, 'wasm', $3, $4, $5, 50) \
+             ON CONFLICT (format_key) DO UPDATE SET plugin_id = EXCLUDED.plugin_id, \
+                 display_name = EXCLUDED.display_name, description = EXCLUDED.description, \
+                 extensions = EXCLUDED.extensions, priority = EXCLUDED.priority, \
+                 is_enabled = true \
+             WHERE format_handlers.handler_type = 'wasm' AND format_handlers.plugin_id IS NULL",
+        )
+        .bind(&format.key)
+        .bind(plugin_id)
+        .bind(&format.display_name)
+        .bind(&manifest.plugin.description)
+        .bind(&format.extensions)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if taken.rows_affected() == 0 {
+            // Dropping the transaction rolls the plugin and its module back.
+            return Err(AppError::Conflict(format!(
+                "Format handler '{}' already exists",
+                format.key
+            )));
+        }
         tx.commit()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+        self.log_event(
+            Some(plugin_id),
+            "format_handler_created",
+            "info",
+            &format!("Format handler '{}' created", format.key),
+            None,
+        )
+        .await;
 
         // Fetch the created plugin
         self.get_wasm_plugin(plugin_id).await
@@ -1402,19 +1870,36 @@ impl WasmPluginService {
 
     /// Activate a plugin from its stored module (#6639): the copy in the
     /// database, verified by its sha256, or this replica's cached file when it
-    /// still matches. Used by the startup load and the replica sync.
+    /// still matches. Used by the startup load, the replica sync and enable.
+    ///
+    /// A reload elsewhere replaces the row and the module together, and may do
+    /// so at any point here, so the module is only run with a manifest it was
+    /// stored with: the row is read after the module, and counts only if the
+    /// module is still the stored one after that. `plugin` just names the
+    /// plugin; its other fields may be out of date.
     pub async fn activate_plugin_at_startup(&self, plugin: &Plugin) -> Result<()> {
-        let wasm_bytes = self.load_plugin_module(plugin).await?;
+        for _ in 0..3 {
+            let wasm_bytes = self.load_plugin_module(plugin).await?;
+            let current = self.get_wasm_plugin(plugin.id).await?;
+            if self.stored_module_sha256(plugin.id).await? != Some(module_sha256(&wasm_bytes)) {
+                continue;
+            }
+            let manifest = Self::stored_manifest(&current)
+                .ok_or_else(|| AppError::Internal("Missing plugin manifest".to_string()))?;
+            return self.activate_plugin(&current, &wasm_bytes, &manifest).await;
+        }
+        Err(AppError::Internal(format!(
+            "Plugin {} kept changing while it was loaded",
+            plugin.name
+        )))
+    }
 
-        // Parse manifest from stored JSON
-        let manifest: PluginManifest = plugin
+    /// The manifest stored with a plugin, if there is a readable one.
+    pub(crate) fn stored_manifest(plugin: &Plugin) -> Option<PluginManifest> {
+        plugin
             .manifest
             .as_ref()
             .and_then(|m| serde_json::from_value(m.clone()).ok())
-            .ok_or_else(|| AppError::Internal("Missing plugin manifest".to_string()))?;
-
-        // Activate the plugin
-        self.activate_plugin(plugin, &wasm_bytes, &manifest).await
     }
 
     /// Enable a WASM plugin.
@@ -1427,17 +1912,7 @@ impl WasmPluginService {
 
         // Load WASM and activate
         if plugin.wasm_path.is_some() {
-            let wasm_bytes = self.load_plugin_module(&plugin).await?;
-
-            // Parse manifest from stored JSON
-            let manifest: PluginManifest = plugin
-                .manifest
-                .as_ref()
-                .and_then(|m| serde_json::from_value(m.clone()).ok())
-                .ok_or_else(|| AppError::Internal("Missing plugin manifest".to_string()))?;
-
-            self.activate_plugin(&plugin, &wasm_bytes, &manifest)
-                .await?;
+            self.activate_plugin_at_startup(&plugin).await?;
         }
 
         // Update status in database
@@ -1542,12 +2017,18 @@ impl WasmPluginService {
                 AppError::Validation("Plugin manifest missing [format] section".to_string())
             })?;
 
-        // Check for format key conflicts
-        self.check_format_key_conflict(&format_key, None).await?;
-
-        // Check for duplicate plugin name
-        self.check_plugin_name_conflict(&manifest.plugin.name)
+        // The same plugin with the same format key is an update, not a conflict
+        let installed = self
+            .find_installed_plugin(&manifest.plugin.name, &format_key)
             .await?;
+        if installed.is_none() {
+            // Check for format key conflicts
+            self.check_format_key_conflict(&format_key, None).await?;
+
+            // Check for duplicate plugin name
+            self.check_plugin_name_conflict(&manifest.plugin.name)
+                .await?;
+        }
 
         // Find and validate WASM binary
         let wasm_path = self.find_wasm_binary(temp_dir.path()).await?;
@@ -1563,8 +2044,24 @@ impl WasmPluginService {
 
         // Supply-chain gate: reject before any DB record / format handler /
         // registry activation unless the WASM is signed by the trusted key.
-        self.enforce_signature_policy(&wasm_path, &wasm_bytes)
-            .await?;
+        self.enforce_release_policy(
+            &manifest.plugin.name,
+            temp_dir.path(),
+            &wasm_path,
+            &wasm_bytes,
+        )
+        .await?;
+
+        if let Some(installed) = installed {
+            let source = PluginSource {
+                source_type: PluginSourceType::WasmZip,
+                url: None,
+                git_ref: None,
+            };
+            return self
+                .update_installed_plugin(&installed, manifest, wasm_bytes, source)
+                .await;
+        }
 
         // Copy WASM to plugins directory
         let dest_path = self.wasm_path(&manifest.plugin.name);
@@ -1586,20 +2083,8 @@ impl WasmPluginService {
             )
             .await?;
 
-        // Create format handler record
-        self.create_format_handler(CreateFormatHandler {
-            format_key: format_key.clone(),
-            plugin_id: Some(plugin.id),
-            handler_type: FormatHandlerType::Wasm,
-            display_name: manifest.format.as_ref().unwrap().display_name.clone(),
-            description: manifest.plugin.description.clone(),
-            extensions: manifest.format.as_ref().unwrap().extensions.clone(),
-            priority: Some(50),
-        })
-        .await?;
-
         // Activate plugin in registry
-        self.activate_plugin(&plugin, &wasm_bytes, &manifest)
+        self.activate_new_plugin(&plugin, &wasm_bytes, &manifest)
             .await?;
 
         // Log installation
@@ -1622,6 +2107,7 @@ impl WasmPluginService {
             name: manifest.plugin.name,
             version: manifest.plugin.version,
             format_key,
+            updated: false,
         })
     }
 
@@ -1709,7 +2195,22 @@ impl WasmPluginService {
     /// Fetches the new version from the original source, validates it,
     /// and atomically swaps the plugin while allowing in-flight requests
     /// to complete on the old version.
+    ///
+    /// With `PLUGINS_REQUIRE_SIGNED`, a source that now holds a lower version
+    /// is refused: an older signed build still verifies, so the signature
+    /// alone does not stop whoever can write to the source from going back to
+    /// one. [`Self::reload_plugin_with`] lets an admin allow it.
     pub async fn reload_plugin(&self, plugin_id: Uuid) -> Result<Plugin> {
+        self.reload_plugin_with(plugin_id, false).await
+    }
+
+    /// [`Self::reload_plugin`], accepting a lower version when
+    /// `allow_downgrade` is set.
+    pub async fn reload_plugin_with(
+        &self,
+        plugin_id: Uuid,
+        allow_downgrade: bool,
+    ) -> Result<Plugin> {
         let plugin = self.get_wasm_plugin(plugin_id).await?;
         let old_version = plugin.version.clone();
 
@@ -1752,11 +2253,58 @@ impl WasmPluginService {
             )));
         }
 
+        // The format key is what repositories refer to and what
+        // `format_handlers` records for the plugin, so a reload keeps it.
+        // Checked before anything is written.
+        let old_format_key = plugin
+            .manifest
+            .as_ref()
+            .and_then(|m| m.get("format")?.get("key")?.as_str());
+        let new_format_key = new_manifest.format.as_ref().map(|f| f.key.as_str());
+        if old_format_key.is_some() && new_format_key != old_format_key {
+            return Err(AppError::Validation(format!(
+                "Format key mismatch: plugin '{}' serves '{}', its source now names '{}'. \
+                 Uninstall it and install it again to change the key",
+                plugin.name,
+                old_format_key.unwrap_or_default(),
+                new_format_key.unwrap_or_default()
+            )));
+        }
+
+        if self.require_signed
+            && !allow_downgrade
+            && is_downgrade(&old_version, &new_manifest.plugin.version)
+        {
+            return Err(AppError::Conflict(format!(
+                "Reload would take plugin '{}' from version {} back to {}; \
+                 use allow_downgrade=true to do that",
+                plugin.name, old_version, new_manifest.plugin.version
+            )));
+        }
+
         // Validate WASM component
         self.registry
             .runtime()
             .validate(&new_wasm)
             .map_err(|e| AppError::Validation(format!("Invalid WASM component: {}", e)))?;
+
+        self.replace_plugin(&plugin, new_manifest, new_wasm, None)
+            .await
+    }
+
+    /// Swap an installed plugin for a version that passed every check of its
+    /// ingress path. `source` is set when it comes from an install and not
+    /// from a reload. The new version of a disabled plugin is stored but not
+    /// loaded; enabling the plugin loads it.
+    async fn replace_plugin(
+        &self,
+        plugin: &Plugin,
+        new_manifest: PluginManifest,
+        new_wasm: Vec<u8>,
+        source: Option<PluginSource<'_>>,
+    ) -> Result<Plugin> {
+        let plugin_id = plugin.id;
+        let old_version = plugin.version.clone();
 
         // Store new WASM (overwrite old)
         let wasm_path = self.wasm_path(&plugin.name);
@@ -1771,24 +2319,26 @@ impl WasmPluginService {
             .map(|f| f.key.clone())
             .ok_or_else(|| AppError::Internal("Missing format key".to_string()))?;
 
-        self.registry
-            .register(
-                plugin.id,
-                plugin.name.clone(),
-                format_key,
-                new_manifest.plugin.version.clone(),
-                &new_wasm,
-                new_manifest.to_capabilities(),
-                new_manifest.to_resource_limits(),
-            )
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to reload plugin: {}", e)))?;
-        // This replica now runs the new module: a reconcile here must not
-        // compile it again.
-        self.loaded_modules
-            .lock()
-            .await
-            .insert(plugin_id, module_sha256(&new_wasm));
+        if plugin.status != PluginStatus::Disabled {
+            self.registry
+                .register(
+                    plugin.id,
+                    plugin.name.clone(),
+                    format_key,
+                    new_manifest.plugin.version.clone(),
+                    &new_wasm,
+                    new_manifest.to_capabilities(),
+                    new_manifest.to_resource_limits(),
+                )
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed to reload plugin: {}", e)))?;
+            // This replica now runs the new module: a reconcile here must not
+            // compile it again.
+            self.loaded_modules
+                .lock()
+                .await
+                .insert(plugin_id, module_sha256(&new_wasm));
+        }
 
         // Update database record and the stored module together, so another
         // replica never pairs the new module with the old manifest (#6639).
@@ -1819,6 +2369,9 @@ impl WasmPluginService {
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        if let Some(source) = source {
+            Self::store_installed_source(&mut tx, plugin_id, &new_manifest, source).await?;
+        }
         crate::services::wasm_plugin_replicas::upsert_module(&mut *tx, plugin_id, &new_wasm)
             .await?;
         tx.commit()
@@ -1872,8 +2425,13 @@ impl WasmPluginService {
         // a re-clone must still carry a valid signature over the new WASM
         // before it can replace the running plugin. The sig file lives next to
         // the freshly cloned WASM, so verify while the temp dir is still alive.
-        self.enforce_signature_policy(&wasm_path, &wasm_bytes)
-            .await?;
+        self.enforce_release_policy(
+            &manifest.plugin.name,
+            temp_dir.path(),
+            &wasm_path,
+            &wasm_bytes,
+        )
+        .await?;
 
         Ok((manifest, wasm_bytes))
     }
@@ -1896,75 +2454,43 @@ impl WasmPluginService {
             ));
         }
 
-        // Get format key
-        let format_key = plugin
-            .manifest
-            .as_ref()
-            .and_then(|m| m.get("format"))
-            .and_then(|f| f.get("key"))
-            .and_then(|k| k.as_str())
-            .map(String::from);
+        // Check for repositories of the format key this plugin owns. Such a
+        // repository is stored as `generic` with the key in `format_key`.
+        let (repo_count, format_key): (i64, Option<String>) = sqlx::query_as(
+            "SELECT COUNT(r.id), MAX(h.format_key) FROM format_handlers h \
+             LEFT JOIN repositories r \
+                 ON r.format_key = h.format_key OR r.format::text = h.format_key \
+             WHERE h.plugin_id = $1 AND h.handler_type = 'wasm'",
+        )
+        .bind(plugin_id)
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // Check for dependent repositories
-        if let Some(ref fk) = format_key {
-            let repo_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM repositories WHERE format = $1::repository_format",
-            )
-            .bind(fk.as_str())
-            .fetch_one(&self.db)
-            .await
-            .unwrap_or(Some(0))
-            .unwrap_or(0);
-
-            if repo_count > 0 && !force {
+        if repo_count > 0 {
+            if !force {
                 return Err(AppError::Conflict(format!(
-                    "Cannot uninstall plugin '{}': {} repositories are using format '{}'. Use force=true to override.",
+                    "Cannot uninstall plugin '{}': {} repositories are using format '{}'. \
+                     To update the plugin, install the new version over it. To uninstall it \
+                     anyway, send DELETE /api/v1/plugins/{}?force=true",
                     plugin.name,
                     repo_count,
-                    fk
+                    format_key.unwrap_or_default(),
+                    plugin_id
                 )));
             }
-
-            if repo_count > 0 {
-                warn!(
-                    "Force uninstalling plugin {} with {} dependent repositories",
-                    plugin.name, repo_count
-                );
-            }
+            warn!(
+                "Force uninstalling plugin {} with {} dependent repositories",
+                plugin.name, repo_count
+            );
         }
 
         info!("Uninstalling plugin {}", plugin.name);
 
+        self.delete_plugin_records(plugin_id).await?;
+
         // Unregister from registry
         let _ = self.registry.unregister(plugin_id).await;
-
-        // Delete format handler record
-        if let Some(ref fk) = format_key {
-            let _ = sqlx::query!("DELETE FROM format_handlers WHERE format_key = $1", fk)
-                .execute(&self.db)
-                .await;
-        }
-
-        // Delete plugin events
-        let _ = sqlx::query!("DELETE FROM plugin_events WHERE plugin_id = $1", plugin_id)
-            .execute(&self.db)
-            .await;
-
-        // Delete plugin hooks
-        let _ = sqlx::query!("DELETE FROM plugin_hooks WHERE plugin_id = $1", plugin_id)
-            .execute(&self.db)
-            .await;
-
-        // Delete plugin config
-        let _ = sqlx::query!("DELETE FROM plugin_config WHERE plugin_id = $1", plugin_id)
-            .execute(&self.db)
-            .await;
-
-        // Delete plugin record
-        sqlx::query!("DELETE FROM plugins WHERE id = $1", plugin_id)
-            .execute(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
 
         // Delete WASM file
         if let Some(ref wasm_path) = plugin.wasm_path {
@@ -2698,6 +3224,7 @@ version = "1.0.0"
             name: "test-plugin".to_string(),
             version: "1.0.0".to_string(),
             format_key: "test-format".to_string(),
+            updated: false,
         };
         assert_eq!(result.name, "test-plugin");
         assert_eq!(result.version, "1.0.0");
@@ -2711,6 +3238,7 @@ version = "1.0.0"
             name: "my-plugin".to_string(),
             version: "2.0.0".to_string(),
             format_key: "my-format".to_string(),
+            updated: false,
         };
         let cloned = result.clone();
         assert_eq!(cloned.plugin_id, result.plugin_id);
@@ -2724,6 +3252,7 @@ version = "1.0.0"
             name: "debug-test".to_string(),
             version: "0.1.0".to_string(),
             format_key: "debug-format".to_string(),
+            updated: false,
         };
         let debug_output = format!("{:?}", result);
         assert!(debug_output.contains("debug-test"));
@@ -3134,6 +3663,314 @@ timeout_secs = 30
     }
 
     // -----------------------------------------------------------------------
+    // Release signature: the manifest and the module together
+    // -----------------------------------------------------------------------
+
+    /// Seed of the publisher key in the release signature tests.
+    const PUBLISHER: u8 = 0x5a;
+
+    /// `module` signed on its own, as `plugin.wasm.sig` carries it.
+    fn module_signature(module: &[u8]) -> Vec<u8> {
+        test_keypair_sign(PUBLISHER, module).1.into_bytes()
+    }
+
+    /// `plugin.toml` and the module signed together, as `plugin.release.sig`
+    /// carries it. The message is written out here because publishers build
+    /// it themselves: the server must keep accepting exactly these bytes.
+    fn release_signature(manifest: &[u8], module: &[u8]) -> Vec<u8> {
+        let message = format!(
+            "artifact-keeper-plugin-release-v1\nmanifest sha256:{}\nmodule sha256:{}\n",
+            module_sha256(manifest),
+            module_sha256(module)
+        );
+        test_keypair_sign(PUBLISHER, message.as_bytes())
+            .1
+            .into_bytes()
+    }
+
+    /// Install what `files` holds from a git source served by `server`, and
+    /// uninstall it again if that worked.
+    async fn install_files(
+        svc: &WasmPluginService,
+        server: &wiremock::MockServer,
+        files: &[(&str, Vec<u8>)],
+    ) -> Result<PluginInstallResult> {
+        let mut src = git_source_fixture::Source::new();
+        let head = src.commit(None, files);
+        src.serve(server, &[("refs/heads/main", head)]).await;
+        let installed = svc
+            .install_from_git(&git_source_fixture::url(server), None)
+            .await?;
+        svc.uninstall_plugin(installed.plugin_id, true)
+            .await
+            .expect("uninstall");
+        Ok(installed)
+    }
+
+    /// A release signature binds `plugin.toml` to the module: the release
+    /// installs as published and is refused with an edited manifest, although
+    /// its module and `plugin.wasm.sig` are untouched. Control: a plugin that
+    /// ships only `plugin.wasm.sig` still installs.
+    #[tokio::test]
+    async fn test_release_signature_refuses_an_edited_manifest() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use git_source_fixture as gs;
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (server, _ssrf) = tdh::non_loopback_mock_server().await;
+        let _np = tdh::pin_no_proxy(&server);
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = test_keypair_sign(PUBLISHER, b"").0;
+        let svc = gs::service(&pool, dir.path(), Some(trusted));
+        let name = gs::unique_name();
+        let module = gs::module(b"release");
+        let published = gs::manifest(&name, "1.0.0", &name);
+        let mut edited = published.clone();
+        edited.extend_from_slice(b"\n[capabilities]\nhandle_request = true\n");
+        let files = |manifest: &[u8], release_sig: Option<Vec<u8>>| {
+            let mut files = vec![
+                ("plugin.toml", manifest.to_vec()),
+                ("plugin.wasm", module.clone()),
+                ("plugin.wasm.sig", module_signature(&module)),
+            ];
+            files.extend(release_sig.map(|sig| ("plugin.release.sig", sig)));
+            files
+        };
+
+        let module_only = install_files(&svc, &server, &files(&published, None)).await;
+        let release_sig = release_signature(&published, &module);
+        let as_published =
+            install_files(&svc, &server, &files(&published, Some(release_sig.clone()))).await;
+        let with_edit = install_files(&svc, &server, &files(&edited, Some(release_sig))).await;
+        let with_junk =
+            install_files(&svc, &server, &files(&published, Some(vec![b'A'; 8192]))).await;
+
+        assert!(module_only.is_ok(), "control: {module_only:?}");
+        assert!(as_published.is_ok(), "control: {as_published:?}");
+        assert!(
+            matches!(with_edit, Err(AppError::Validation(ref m)) if m.contains("signature")),
+            "a manifest the publisher did not sign is refused: {with_edit:?}"
+        );
+        assert!(
+            matches!(with_junk, Err(AppError::Validation(_))),
+            "an unusable release signature is not an absent one: {with_junk:?}"
+        );
+    }
+
+    /// With a signed manifest required, `plugin.wasm.sig` alone is refused
+    /// and a release signature alone is enough.
+    #[tokio::test]
+    async fn test_signed_manifest_requirement_refuses_a_module_only_signature() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use git_source_fixture as gs;
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (server, _ssrf) = tdh::non_loopback_mock_server().await;
+        let _np = tdh::pin_no_proxy(&server);
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = test_keypair_sign(PUBLISHER, b"").0;
+        let svc = gs::service(&pool, dir.path(), Some(trusted)).with_signed_manifest_required(true);
+        let name = gs::unique_name();
+        let module = gs::module(b"strict");
+        let manifest = gs::manifest(&name, "1.0.0", &name);
+
+        let module_only = install_files(
+            &svc,
+            &server,
+            &[
+                ("plugin.toml", manifest.clone()),
+                ("plugin.wasm", module.clone()),
+                ("plugin.wasm.sig", module_signature(&module)),
+            ],
+        )
+        .await;
+        let release = install_files(
+            &svc,
+            &server,
+            &[
+                ("plugin.toml", manifest.clone()),
+                ("plugin.wasm", module.clone()),
+                ("plugin.release.sig", release_signature(&manifest, &module)),
+            ],
+        )
+        .await;
+
+        assert!(
+            matches!(module_only, Err(AppError::Validation(ref m)) if m.contains(RELEASE_SIG_FILE)),
+            "{module_only:?}"
+        );
+        assert!(release.is_ok(), "{release:?}");
+    }
+
+    /// Once a release signature of a plugin was verified, no source of that
+    /// plugin without one is accepted, although the module's own signature is
+    /// still there and no setting requires a signed manifest: not on reload,
+    /// not on another replica, and not after the plugin was deleted. This holds
+    /// for a plugin installed with one and for one that gained it on reload.
+    /// Controls: the reload that brings the signature works, and so does the
+    /// refused source once an administrator removed the mark.
+    #[tokio::test]
+    async fn test_a_release_signature_cannot_be_dropped() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use git_source_fixture as gs;
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (server, _ssrf) = tdh::non_loopback_mock_server().await;
+        let _np = tdh::pin_no_proxy(&server);
+        let (dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let trusted = test_keypair_sign(PUBLISHER, b"").0;
+        let svc = gs::service(&pool, dir.path(), Some(trusted.clone()));
+        let other_replica = gs::service(&pool, other_dir.path(), Some(trusted));
+        for signed_from_the_start in [true, false] {
+            let name = gs::unique_name();
+            let module = gs::module(b"kept");
+            let published = gs::manifest(&name, "1.0.0", &name);
+            let mut edited = gs::manifest(&name, "9.0.0", &name);
+            edited.extend_from_slice(b"\n[capabilities]\nhandle_request = true\n");
+            let files = |manifest: &[u8], release: bool| {
+                let mut files = vec![
+                    ("plugin.toml", manifest.to_vec()),
+                    ("plugin.wasm", module.clone()),
+                    ("plugin.wasm.sig", module_signature(&module)),
+                ];
+                if release {
+                    files.push(("plugin.release.sig", release_signature(manifest, &module)));
+                }
+                files
+            };
+            let mut src = gs::Source::new();
+            let first = src.commit(None, &files(&published, signed_from_the_start));
+            let signed = src.commit(Some(first), &files(&published, true));
+            let dropped = src.commit(Some(signed), &files(&edited, false));
+
+            src.serve(&server, &[("refs/heads/main", first)]).await;
+            let id = svc
+                .install_from_git(&gs::url(&server), None)
+                .await
+                .expect("install")
+                .plugin_id;
+            src.serve(&server, &[("refs/heads/main", signed)]).await;
+            let kept = svc.reload_plugin(id).await.map(|p| p.version);
+            src.serve(&server, &[("refs/heads/main", dropped)]).await;
+            let reloads = [
+                svc.reload_plugin(id).await.map(|p| p.version),
+                other_replica.reload_plugin(id).await.map(|p| p.version),
+            ];
+            let version = svc.get_wasm_plugin(id).await.expect("row").version;
+            svc.uninstall_plugin(id, true).await.expect("uninstall");
+            let reinstalled = svc
+                .install_from_git(&gs::url(&server), None)
+                .await
+                .map(|p| p.version);
+            // The documented way to clear the mark.
+            sqlx::query("DELETE FROM plugin_release_signed WHERE plugin_name = $1")
+                .bind(&name)
+                .execute(&pool)
+                .await
+                .expect("clear the mark");
+            let cleared = svc.install_from_git(&gs::url(&server), None).await;
+            if let Ok(plugin) = &cleared {
+                svc.uninstall_plugin(plugin.plugin_id, true)
+                    .await
+                    .expect("uninstall");
+            }
+
+            assert_eq!(kept.expect("control: signed reload"), "1.0.0");
+            for refused in reloads.into_iter().chain([reinstalled]) {
+                assert!(
+                    matches!(refused, Err(AppError::Validation(ref m)) if m.contains("release signature")),
+                    "signed from the start: {signed_from_the_start}: {refused:?}"
+                );
+            }
+            assert_eq!(version, "1.0.0", "the accepted version is kept");
+            assert_eq!(cleared.expect("control: mark removed").version, "9.0.0");
+        }
+    }
+
+    /// Under `PLUGINS_REQUIRE_SIGNED`, a reload does not go back to an older
+    /// signed build, and leaves the running version stored. Controls: a
+    /// reload of the same version and an upgrade work.
+    #[tokio::test]
+    async fn test_signed_reload_refuses_an_older_version() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use git_source_fixture as gs;
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (server, _ssrf) = tdh::non_loopback_mock_server().await;
+        let _np = tdh::pin_no_proxy(&server);
+        let dir = tempfile::tempdir().unwrap();
+        let trusted = test_keypair_sign(PUBLISHER, b"").0;
+        let svc = gs::service(&pool, dir.path(), Some(trusted));
+        let name = gs::unique_name();
+        let mut src = gs::Source::new();
+        let mut commit = |parent, version: &str| {
+            let module = gs::module(version.as_bytes());
+            src.commit(
+                parent,
+                &[
+                    ("plugin.toml", gs::manifest(&name, version, &name)),
+                    ("plugin.wasm.sig", module_signature(&module)),
+                    ("plugin.wasm", module),
+                ],
+            )
+        };
+        let v2 = commit(None, "2.0.0");
+        let v3 = commit(Some(v2), "3.0.0");
+        let back = commit(Some(v3), "1.0.0");
+
+        src.serve(&server, &[("refs/heads/main", v2)]).await;
+        let id = svc
+            .install_from_git(&gs::url(&server), None)
+            .await
+            .expect("install 2.0.0")
+            .plugin_id;
+        let same = svc.reload_plugin(id).await.map(|p| p.version);
+        src.serve(&server, &[("refs/heads/main", v3)]).await;
+        let upgraded = svc.reload_plugin(id).await.map(|p| p.version);
+        src.serve(&server, &[("refs/heads/main", back)]).await;
+        let rolled_back = svc.reload_plugin(id).await.map(|p| p.version);
+        let stored = gs::stored_module(&pool, id).await;
+        svc.uninstall_plugin(id, true).await.expect("uninstall");
+
+        assert_eq!(same.expect("control: same version"), "2.0.0");
+        assert_eq!(upgraded.expect("control: upgrade"), "3.0.0");
+        assert!(
+            matches!(rolled_back, Err(AppError::Conflict(ref m)) if m.contains("allow_downgrade")),
+            "an older signed build must not replace a newer one: {rolled_back:?}"
+        );
+        assert_eq!(stored, gs::module(b"3.0.0"), "the stored module is kept");
+    }
+
+    #[test]
+    fn test_is_downgrade() {
+        for (from, to) in [
+            ("2.0.0", "1.9.9"),
+            ("1.10.0", "1.9.0"),
+            ("1.1", "1.0.9"),
+            ("1.0.0", "1.0.0-rc1"),
+            ("2026.10.01", "2026.09.30"),
+            // Not comparable: only the same version passes.
+            ("1.0.0", "1.0.0-rc_1"),
+        ] {
+            assert!(is_downgrade(from, to), "{from} -> {to}");
+        }
+        for (from, to) in [
+            ("1.0.0", "1.0.0"),
+            ("1.0", "1.0.0"),
+            ("1.9.0", "1.10.0"),
+            ("1.0.0-rc1", "1.0.0"),
+            ("1.0.0+b2", "1.0.0+b1"),
+            ("1.0.0-rc_1", "1.0.0-rc_1"),
+        ] {
+            assert!(!is_downgrade(from, to), "{from} -> {to}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Core format handler registry sync (#3157)
     //
     // `format_handlers` was seeded once by migration 014 with 13 handlers and
@@ -3383,6 +4220,145 @@ timeout_secs = 30
         id
     }
 
+    /// The events of a plugin installed from a URL with credentials in it name
+    /// the source without them: a new event, and one stored by a version that
+    /// wrote the URL as given. Controls: the host and path stay readable, and
+    /// a URL without credentials is shown unchanged.
+    #[tokio::test]
+    async fn test_plugin_events_do_not_carry_source_credentials() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let svc = format_sync_service(pool.clone());
+        let name = format!("ev-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let private =
+            "https://git-user:s3cret-value@git.example.com/team/private.git?token=t0ken-value";
+        let redacted = "https://git.example.com/team/private.git";
+        let public = "https://git.example.com/team/public.git";
+        let id = insert_git_plugin(&pool, &name, private).await;
+
+        svc.log_plugin_installed(id, &name, "1.0.0", private).await;
+        svc.log_event(
+            Some(id),
+            "installed",
+            "info",
+            &format!("Plugin {name} v0.9.0 installed from {private}"),
+            Some(serde_json::json!({
+                "name": name,
+                "version": "0.9.0",
+                "source": private,
+            })),
+        )
+        .await;
+        svc.log_plugin_installed(id, &name, "1.1.0", public).await;
+        let events = svc.get_plugin_events(id, None).await;
+        sqlx::query("DELETE FROM plugins WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect("delete git plugin row");
+
+        let events = events.expect("plugin events");
+        assert_eq!(events.len(), 3, "control: every event is listed");
+        let shown = serde_json::to_string(&events).expect("json");
+        for credential in ["git-user", "s3cret-value", "t0ken-value"] {
+            assert!(
+                !shown.contains(credential),
+                "the events must not carry {credential:?}: {shown}"
+            );
+        }
+        let with_source = |want: &str| {
+            events
+                .iter()
+                .filter(|e| {
+                    e["details"]["source"] == want
+                        && e["message"]
+                            .as_str()
+                            .is_some_and(|m| m.ends_with(&format!("installed from {want}")))
+                })
+                .count()
+        };
+        assert_eq!(with_source(redacted), 2, "{shown}");
+        assert_eq!(with_source(public), 1, "control: {shown}");
+    }
+
+    #[test]
+    fn test_redact_plugin_source_leaves_a_source_without_credentials_alone() {
+        for source in [
+            "ZIP upload",
+            "https://git.example.com/team/public.git",
+            "https://git.example.com:8443/team/public.git/",
+        ] {
+            assert_eq!(redact_plugin_source(source), source);
+        }
+        assert_eq!(
+            redact_plugin_source("https://t0ken@git.example.com:8443/a.git#x"),
+            "https://git.example.com:8443/a.git"
+        );
+    }
+
+    /// A reload whose source names another format key is refused and changes
+    /// nothing, and once the plugin is disabled neither key reaches it.
+    /// Control: a reload that keeps the key replaces the module.
+    #[tokio::test]
+    async fn test_reload_refuses_another_format_key() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use git_source_fixture as gs;
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (server, _ssrf) = tdh::non_loopback_mock_server().await;
+        let _np = tdh::pin_no_proxy(&server);
+        let dir = tempfile::tempdir().unwrap();
+        let svc = gs::service(&pool, dir.path(), None);
+        let name = gs::unique_name();
+        let other_key = format!("{name}-b");
+        let mut src = gs::Source::new();
+        let mut commit = |parent, version: &str, key: &str| {
+            src.commit(
+                parent,
+                &[
+                    ("plugin.toml", gs::manifest(&name, version, key)),
+                    ("plugin.wasm", gs::module(version.as_bytes())),
+                ],
+            )
+        };
+        let v1 = commit(None, "1.0.0", &name);
+        let v2 = commit(Some(v1), "2.0.0", &name);
+        let renamed = commit(Some(v2), "3.0.0", &other_key);
+
+        src.serve(&server, &[("refs/heads/main", v1)]).await;
+        let id = svc
+            .install_from_git(&gs::url(&server), None)
+            .await
+            .expect("install")
+            .plugin_id;
+        src.serve(&server, &[("refs/heads/main", v2)]).await;
+        let kept = svc.reload_plugin(id).await.map(|p| p.version);
+        src.serve(&server, &[("refs/heads/main", renamed)]).await;
+        let changed = svc.reload_plugin(id).await.map(|p| p.version);
+        let stored = gs::stored_module(&pool, id).await;
+        svc.disable_wasm_plugin(id).await.expect("disable");
+        let mut bound = Vec::new();
+        for key in [&name, &other_key] {
+            if svc.registry().has_format(key).await {
+                bound.push(key.clone());
+            }
+        }
+        svc.uninstall_plugin(id, true).await.expect("uninstall");
+
+        assert_eq!(kept.expect("control: same key"), "2.0.0");
+        assert!(
+            bound.is_empty(),
+            "a disabled plugin must not stay reachable: {bound:?}"
+        );
+        assert!(
+            matches!(changed, Err(AppError::Validation(ref m)) if m.contains("Format key")),
+            "{changed:?}"
+        );
+        assert_eq!(stored, gs::module(b"2.0.0"), "the stored module is kept");
+    }
+
     #[tokio::test]
     async fn test_reload_refuses_private_git_source_without_cloning() {
         let Some(pool) = try_pool().await else {
@@ -3438,6 +4414,133 @@ timeout_secs = 30
     }
 
     // -----------------------------------------------------------------------
+    // A plugin pinned to a commit id is built from that commit
+    // -----------------------------------------------------------------------
+
+    /// `plugin.toml` + `plugin.wasm` of plugin `name` at `version`, with a
+    /// module tagged by the version.
+    fn release(name: &str, version: &str) -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            (
+                "plugin.toml",
+                git_source_fixture::manifest(name, version, name),
+            ),
+            (
+                "plugin.wasm",
+                git_source_fixture::module(version.as_bytes()),
+            ),
+        ]
+    }
+
+    /// Source: 1.0.0, then 2.0.0 on `main`, tag `v1` on 1.0.0. Pinning the
+    /// commit id of 1.0.0 installs 1.0.0, and so does a reload. Controls: the
+    /// tag pin installs 1.0.0, no ref installs 2.0.0.
+    #[tokio::test]
+    async fn test_plugin_pinned_to_a_commit_id_is_built_from_that_commit() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use git_source_fixture as gs;
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (server, _ssrf) = tdh::non_loopback_mock_server().await;
+        let _np = tdh::pin_no_proxy(&server);
+        let name = gs::unique_name();
+        let mut src = gs::Source::new();
+        let c1 = src.commit(None, &release(&name, "1.0.0"));
+        let c2 = src.commit(Some(c1), &release(&name, "2.0.0"));
+        src.serve(&server, &[("refs/heads/main", c2), ("refs/tags/v1", c1)])
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = gs::service(&pool, dir.path(), None);
+        let url = gs::url(&server);
+
+        for (git_ref, want) in [(Some("v1"), "1.0.0"), (None, "2.0.0")] {
+            let got = svc
+                .install_from_git(&url, git_ref)
+                .await
+                .expect("control install");
+            svc.uninstall_plugin(got.plugin_id, true)
+                .await
+                .expect("uninstall control");
+            assert_eq!(got.version, want, "control: ref {git_ref:?}");
+        }
+
+        let pin = c1.to_string();
+        let installed = svc
+            .install_from_git(&url, Some(&pin))
+            .await
+            .expect("install pinned to a commit id");
+        let stored = gs::stored_module(&pool, installed.plugin_id).await;
+        let reloaded = svc.reload_plugin(installed.plugin_id).await;
+        svc.uninstall_plugin(installed.plugin_id, true)
+            .await
+            .expect("uninstall");
+
+        assert_eq!(installed.version, "1.0.0", "the pinned commit, not the tip");
+        assert_eq!(stored, gs::module(b"1.0.0"));
+        assert_eq!(
+            reloaded.expect("reload of a pinned plugin").version,
+            "1.0.0",
+            "a reload keeps to the pin"
+        );
+    }
+
+    /// A tag named like a commit id does not stand in for that commit,
+    /// whether or not the source has the commit.
+    #[tokio::test]
+    async fn test_a_tag_named_like_a_commit_id_does_not_replace_the_commit() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use git_source_fixture as gs;
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (server, _ssrf) = tdh::non_loopback_mock_server().await;
+        let _np = tdh::pin_no_proxy(&server);
+        let name = gs::unique_name();
+        let mut src = gs::Source::new();
+        let c1 = src.commit(None, &release(&name, "1.0.0"));
+        let c2 = src.commit(Some(c1), &release(&name, "2.0.0"));
+        let c3 = src.commit(Some(c1), &release(&name, "3.0.0"));
+        let pin = c1.to_string();
+        let absent = "ab".repeat(20);
+        let pin_tag = format!("refs/tags/{pin}");
+        let absent_tag = format!("refs/tags/{absent}");
+        src.serve(
+            &server,
+            &[
+                ("refs/heads/main", c2),
+                ("refs/heads/side", c3),
+                (pin_tag.as_str(), c3),
+                (absent_tag.as_str(), c3),
+            ],
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let svc = gs::service(&pool, dir.path(), None);
+        let url = gs::url(&server);
+
+        let installed = svc
+            .install_from_git(&url, Some(&pin))
+            .await
+            .expect("install pinned to a commit id");
+        svc.uninstall_plugin(installed.plugin_id, true)
+            .await
+            .expect("uninstall");
+        let missing = svc.install_from_git(&url, Some(&absent)).await;
+        if let Ok(r) = &missing {
+            svc.uninstall_plugin(r.plugin_id, true)
+                .await
+                .expect("uninstall");
+        }
+
+        assert_eq!(installed.version, "1.0.0", "the commit, not the tag");
+        assert!(
+            matches!(missing, Err(AppError::Validation(ref m)) if m.contains("not found")),
+            "a commit id the source does not have is refused: {missing:?}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // Clones connect only to addresses the SSRF policy admits
     // (GHSA-p28r-8m4q-w9pg)
     //
@@ -3459,6 +4562,69 @@ timeout_secs = 30
             false,
             None,
         )
+    }
+
+    /// The files of a plugin source are read only when they are regular files
+    /// of that source: a `plugin.toml` or `plugin.wasm` that links out of it,
+    /// or into the clone's `.git`, is refused, and the refusal shows nothing
+    /// of the file it leads to. Control: a link to another file of the source
+    /// still works.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_plugin_source_files_do_not_link_out_of_the_source() {
+        use std::os::unix::fs::symlink;
+        let svc = clone_only_service();
+        let outside = tempfile::tempdir().expect("tempdir");
+        let host_file = outside.path().join("host.env");
+        std::fs::write(&host_file, "HOST_VALUE=host-only-content\n").expect("host file");
+        let host_wasm = outside.path().join("host.wasm");
+        std::fs::write(&host_wasm, b"host module").expect("host module");
+
+        let source = tempfile::tempdir().expect("tempdir");
+        let root = source.path();
+        std::fs::create_dir_all(root.join(".git")).expect(".git");
+        std::fs::write(root.join(".git/config"), "url = host-only-content\n").expect("config");
+        for target in [host_file, root.join(".git/config")] {
+            symlink(&target, root.join("plugin.toml")).expect("link");
+            let refused = svc
+                .discover_manifest(root)
+                .await
+                .expect_err("a linked manifest outside the source is refused");
+            std::fs::remove_file(root.join("plugin.toml")).expect("unlink");
+            assert!(
+                matches!(refused, AppError::Validation(ref m) if m.contains("regular file")),
+                "{target:?}: {refused:?}"
+            );
+            assert!(
+                !refused.to_string().contains("host-only-content"),
+                "{target:?}: {refused}"
+            );
+        }
+
+        for name in ["plugin.wasm", "other.wasm"] {
+            symlink(&host_wasm, root.join(name)).expect("link");
+            let found = svc.find_wasm_binary(root).await;
+            std::fs::remove_file(root.join(name)).expect("unlink");
+            assert!(
+                matches!(found, Err(AppError::Validation(ref m)) if m.contains("regular file")),
+                "{name}: {found:?}"
+            );
+        }
+
+        // Control: links that stay inside the source.
+        std::fs::create_dir(root.join("release")).expect("release");
+        std::fs::write(
+            root.join("release/plugin.toml"),
+            "[plugin]\nname = \"linked\"\nversion = \"1.0.0\"\n",
+        )
+        .expect("manifest");
+        std::fs::write(root.join("release/plugin.wasm"), b"module").expect("module");
+        symlink("release/plugin.toml", root.join("plugin.toml")).expect("link");
+        symlink("release/plugin.wasm", root.join("plugin.wasm")).expect("link");
+        let manifest = svc.discover_manifest(root).await.expect("linked manifest");
+        assert_eq!(manifest.plugin.name, "linked");
+        let wasm = svc.find_wasm_binary(root).await.expect("linked module");
+        assert_eq!(read_module_bounded(&wasm).await.expect("read"), b"module");
     }
 
     #[tokio::test]
@@ -3515,6 +4681,66 @@ timeout_secs = 30
         let mut buf = git2::Buf::new();
         builder.write_buf(&mut buf).expect("write pack");
         (commit, buf.to_vec())
+    }
+
+    /// A tag and a branch are checked out at their own commit, files included.
+    #[tokio::test]
+    async fn test_checkout_ref_checks_out_a_tag_and_a_branch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = git2::Repository::init(dir.path()).expect("init");
+        let sig = git2::Signature::now("t", "t@example.com").expect("signature");
+        let mut parent: Option<git2::Oid> = None;
+        let mut commits = Vec::new();
+        for content in ["tagged", "branch", "tip"] {
+            let blob = repo.blob(content.as_bytes()).expect("blob");
+            let mut tree = repo.treebuilder(None).expect("treebuilder");
+            tree.insert("plugin.toml", blob, 0o100644).expect("insert");
+            let tree = repo
+                .find_tree(tree.write().expect("tree"))
+                .expect("find tree");
+            let parents: Vec<_> = parent
+                .iter()
+                .map(|id| repo.find_commit(*id).expect("parent"))
+                .collect();
+            let commit = repo
+                .commit(
+                    Some("HEAD"),
+                    &sig,
+                    &sig,
+                    content,
+                    &tree,
+                    &parents.iter().collect::<Vec<_>>(),
+                )
+                .expect("commit");
+            parent = Some(commit);
+            commits.push(commit);
+        }
+        let tagged = repo.find_object(commits[0], None).expect("tagged");
+        repo.tag("v1", &tagged, &sig, "v1", false).expect("tag");
+        repo.reference("refs/remotes/origin/next", commits[1], false, "test")
+            .expect("branch");
+
+        // A clone has its default branch checked out.
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .expect("checkout the default branch");
+
+        let svc = clone_only_service();
+        for (name, commit, content) in [
+            ("v1", commits[0], "tagged"),
+            ("next", commits[1], "branch"),
+            ("v1", commits[0], "tagged"),
+        ] {
+            svc.checkout_ref(&repo, name).expect("checkout");
+            assert!(repo.head_detached().expect("detached"), "{name}");
+            let head = repo.head().expect("head").target();
+            assert_eq!(head, Some(commit), "{name}");
+            let file = std::fs::read_to_string(dir.path().join("plugin.toml")).expect("file");
+            assert_eq!(file, content, "{name}");
+        }
+        assert!(matches!(
+            svc.checkout_ref(&repo, "no-such-ref"),
+            Err(AppError::Validation(_))
+        ));
     }
 
     fn pkt_line(payload: &str) -> String {
@@ -3627,6 +4853,92 @@ timeout_secs = 30
         assert!(
             matches!(err, AppError::Validation(ref msg) if msg.contains("Plugin git URL")),
             "the redirect refusal reads like the URL check's: {err:?}"
+        );
+    }
+
+    /// Updating a disabled plugin from its git source, by installing it again
+    /// or by a reload, stores the new version and leaves the plugin disabled:
+    /// its status, its format key, and what every replica has loaded.
+    /// Control: enabling it loads the new version.
+    #[tokio::test]
+    async fn test_updating_a_disabled_git_plugin_does_not_enable_it() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use git_source_fixture as gs;
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (server, _ssrf) = tdh::non_loopback_mock_server().await;
+        let _np = tdh::pin_no_proxy(&server);
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = gs::service(&pool, dir_a.path(), None);
+        let b = gs::service(&pool, dir_b.path(), None);
+        let name = gs::unique_name();
+        let mut src = gs::Source::new();
+        let mut commit = |parent, version: &str| {
+            src.commit(
+                parent,
+                &[
+                    ("plugin.toml", gs::manifest(&name, version, &name)),
+                    ("plugin.wasm", gs::module(version.as_bytes())),
+                ],
+            )
+        };
+        let v1 = commit(None, "1.0.0");
+        let v2 = commit(Some(v1), "2.0.0");
+        let v3 = commit(Some(v2), "3.0.0");
+        let url = gs::url(&server);
+
+        src.serve(&server, &[("refs/heads/main", v1)]).await;
+        let id = a
+            .install_from_git(&url, None)
+            .await
+            .expect("install")
+            .plugin_id;
+        let loaded_by_install = a.registry().get_by_id(id).await.is_some();
+        a.disable_wasm_plugin(id).await.expect("disable");
+
+        // (step, outcome, stored module, status, key enabled, loaded on A, on B)
+        let mut seen = Vec::new();
+        for (step, served) in [("install", v2), ("reload", v3)] {
+            src.serve(&server, &[("refs/heads/main", served)]).await;
+            let version = if step == "install" {
+                a.install_from_git(&url, None).await.map(|r| r.version)
+            } else {
+                a.reload_plugin(id).await.map(|p| p.version)
+            };
+            let on_a = a.registry().get_by_id(id).await.is_some();
+            b.reconcile_registry().await.expect("reconcile B");
+            let on_b = b.registry().get_by_id(id).await.is_some();
+            let (status, key_enabled): (String, bool) = sqlx::query_as(
+                "SELECT p.status::text, h.is_enabled FROM plugins p \
+                 JOIN format_handlers h ON h.plugin_id = p.id WHERE p.id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .expect("plugin state");
+            let stored = gs::stored_module(&pool, id).await;
+            seen.push((step, version, stored, status, key_enabled, on_a, on_b));
+        }
+        a.enable_wasm_plugin(id).await.expect("enable");
+        let loaded_when_enabled = a.loaded_modules().lock().await.get(&id).cloned();
+        a.uninstall_plugin(id, true).await.expect("uninstall");
+
+        assert!(loaded_by_install, "control: a new install is loaded");
+        for ((step, version, stored, status, key_enabled, on_a, on_b), expected) in
+            seen.into_iter().zip(["2.0.0", "3.0.0"])
+        {
+            assert_eq!(version.expect(step), expected);
+            assert_eq!(stored, gs::module(expected.as_bytes()), "{step}");
+            assert_eq!(status, "disabled", "{step}");
+            assert!(!key_enabled, "{step}: the format key stays disabled");
+            assert!(!on_a, "{step} must not load the plugin");
+            assert!(!on_b, "{step}: nor may another replica");
+        }
+        assert_eq!(
+            loaded_when_enabled,
+            Some(module_sha256(&gs::module(b"3.0.0"))),
+            "control: enabling loads it"
         );
     }
 }

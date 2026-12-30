@@ -33,6 +33,7 @@ use crate::api::validation::validate_outbound_url;
 use crate::api::SharedState;
 use crate::formats::composer::ComposerHandler;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
+use crate::services::quarantine_service::HeldRows;
 
 // ---------------------------------------------------------------------------
 // Router
@@ -162,15 +163,24 @@ struct ComposerArtifactRow {
 /// for virtual repos, by the per-member fan-out (#1715). Returning the rows
 /// (rather than a built response) lets callers decide between the v1 and v2
 /// wire shapes from the same query.
+///
+/// `None` when the repository holds no such package. A package it holds comes
+/// back without the versions on hold, so the list may be
+/// empty; a Virtual then still answers from this member.
 async fn fetch_composer_artifacts(
     db: &PgPool,
     repo_id: uuid::Uuid,
     full_name: &str,
-) -> Result<Vec<ComposerArtifactRow>, Response> {
-    let rows = sqlx::query!(
+) -> Result<Option<Vec<ComposerArtifactRow>>, Response> {
+    type Row = (
+        uuid::Uuid,
+        Option<String>,
+        String,
+        Option<serde_json::Value>,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
         r#"
-        SELECT a.version, a.checksum_sha256,
-               am.metadata as "metadata?"
+        SELECT a.id, a.version, a.checksum_sha256, am.metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
@@ -178,21 +188,32 @@ async fn fetch_composer_artifacts(
           AND a.name = $2
         ORDER BY a.created_at ASC
         "#,
-        repo_id,
-        full_name
     )
+    .bind(repo_id)
+    .bind(full_name)
     .fetch_all(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let refused =
+        crate::services::quarantine_service::held_listing_ids(db, &[repo_id], Some(full_name))
+            .await
+            .map_err(IntoResponse::into_response)?;
 
-    Ok(rows
-        .into_iter()
-        .map(|r| ComposerArtifactRow {
-            version: r.version,
-            checksum_sha256: r.checksum_sha256,
-            metadata: r.metadata,
-        })
-        .collect())
+    Ok(Some(
+        rows.into_iter()
+            .filter(|(id, ..)| !refused.contains(id))
+            .map(
+                |(_, version, checksum_sha256, metadata)| ComposerArtifactRow {
+                    version,
+                    checksum_sha256,
+                    metadata,
+                },
+            )
+            .collect(),
+    ))
 }
 
 /// Row shape for the root `packages.json` index: one row per
@@ -204,38 +225,47 @@ struct PackageIndexRow {
     metadata: Option<serde_json::Value>,
 }
 
-/// Fetch every (non-deleted) artifact in `repo_id` for the root packages
-/// index. Returning rows (rather than a built map) lets the virtual
-/// `packages_json` fan-out aggregate rows from several members before
-/// rendering (#1781).
+/// Fetch every (non-deleted) artifact in `repo_id`, with or without the
+/// `held`, for the root packages index. Returning rows (rather than a built
+/// map) lets the virtual `packages_json` fan-out aggregate rows from several
+/// members before rendering (#1781).
 async fn fetch_package_index_rows(
     db: &PgPool,
     repo_id: uuid::Uuid,
+    held: HeldRows,
 ) -> Result<Vec<PackageIndexRow>, Response> {
-    let rows = sqlx::query!(
+    let refused = held
+        .left_out(db, &[repo_id], None)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let rows: Vec<(String, Option<String>, String, Option<serde_json::Value>)> = sqlx::query_as(
         r#"
         SELECT DISTINCT a.name, a.version,
                a.checksum_sha256,
-               am.metadata as "metadata?"
+               am.metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1 AND a.is_deleted = false
+          AND a.id <> ALL($2)
         ORDER BY a.name, a.version
         "#,
-        repo_id
     )
+    .bind(repo_id)
+    .bind(&refused)
     .fetch_all(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
 
     Ok(rows
         .into_iter()
-        .map(|r| PackageIndexRow {
-            name: r.name,
-            version: r.version,
-            checksum_sha256: r.checksum_sha256,
-            metadata: r.metadata,
-        })
+        .map(
+            |(name, version, checksum_sha256, metadata)| PackageIndexRow {
+                name,
+                version,
+                checksum_sha256,
+                metadata,
+            },
+        )
         .collect())
 }
 
@@ -408,8 +438,9 @@ where
         // Local/Staging members: serve from the local DB.
         if member.repo_type == RepositoryType::Local || member.repo_type == RepositoryType::Staging
         {
-            let artifacts = fetch_composer_artifacts(&state.db, member.id, full_name).await?;
-            if !artifacts.is_empty() {
+            if let Some(artifacts) =
+                fetch_composer_artifacts(&state.db, member.id, full_name).await?
+            {
                 return Ok(render_local(virtual_repo_key, full_name, &artifacts));
             }
             continue;
@@ -1131,12 +1162,14 @@ async fn packages_json(
             if member.repo_type == RepositoryType::Local
                 || member.repo_type == RepositoryType::Staging
             {
-                aggregated.extend(fetch_package_index_rows(&state.db, member.id).await?);
+                aggregated.extend(
+                    fetch_package_index_rows(&state.db, member.id, HeldRows::Listed).await?,
+                );
             }
         }
         aggregated
     } else {
-        fetch_package_index_rows(&state.db, repo.id).await?
+        fetch_package_index_rows(&state.db, repo.id, HeldRows::LeftOut).await?
     };
 
     let packages_map = build_packages_index(base_url.as_str(), &repo_key, &rows);
@@ -1192,7 +1225,9 @@ async fn metadata_v2(
         .await;
     }
 
-    let artifacts = fetch_composer_artifacts(&state.db, repo.id, &full_name).await?;
+    let artifacts = fetch_composer_artifacts(&state.db, repo.id, &full_name)
+        .await?
+        .unwrap_or_default();
 
     if artifacts.is_empty() {
         // #1096: For remote repos, proxy the v2 metadata document from
@@ -1277,7 +1312,9 @@ async fn metadata_v1(
         .await;
     }
 
-    let artifacts = fetch_composer_artifacts(&state.db, repo.id, &full_name).await?;
+    let artifacts = fetch_composer_artifacts(&state.db, repo.id, &full_name)
+        .await?
+        .unwrap_or_default();
 
     if artifacts.is_empty() {
         // #1096: Also proxy the v1 metadata format for older composer
@@ -1540,8 +1577,10 @@ async fn download_archive(
         &proxy_helpers::StoredRow {
             repo: &repo,
             filename: &filename,
+            artifact_id: artifact.id,
             storage_key: &artifact.storage_key,
             size_bytes: artifact.size_bytes,
+            is_head: ctx.is_head,
         },
         ComposerDist {
             full_name: &full_name,
@@ -1952,7 +1991,12 @@ async fn search_hosted(
     // #3557: the free-text term is a literal substring, so `%`/`_`/`\` in it
     // must match themselves; escaped here and matched under `ESCAPE '\'`.
     let search_pattern = format!("%{}%", super::escape_like_literal(params.query));
-    let offset = (params.page - 1) * params.per_page;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_i64(params.page, params.per_page, 1, 100);
+
+    let refused = crate::services::quarantine_service::held_listing_ids(db, repo_ids, None)
+        .await
+        .map_err(IntoResponse::into_response)?;
 
     // The `type` filter is applied in SQL (against the composer metadata) so
     // that pagination LIMIT/OFFSET and the total count both see the same
@@ -1965,6 +2009,7 @@ async fn search_hosted(
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = ANY($1)
           AND a.is_deleted = false
+          AND a.id <> ALL($6)
           AND a.name ILIKE $2 ESCAPE '\'
           AND ($3::text IS NULL OR am.metadata #>> '{composer,type}' = $3)
         ORDER BY a.name, array_position($1, a.repository_id), a.created_at DESC
@@ -1974,8 +2019,9 @@ async fn search_hosted(
     .bind(repo_ids)
     .bind(&search_pattern)
     .bind(params.type_filter)
-    .bind(params.per_page)
+    .bind(per_page)
     .bind(offset)
+    .bind(&refused)
     .fetch_all(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -1989,6 +2035,7 @@ async fn search_hosted(
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = ANY($1)
           AND a.is_deleted = false
+          AND a.id <> ALL($4)
           AND a.name ILIKE $2 ESCAPE '\'
           AND ($3::text IS NULL OR am.metadata #>> '{composer,type}' = $3)
         "#,
@@ -1996,6 +2043,7 @@ async fn search_hosted(
     .bind(repo_ids)
     .bind(&search_pattern)
     .bind(params.type_filter)
+    .bind(&refused)
     .fetch_one(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -2011,11 +2059,11 @@ async fn search_hosted(
             search_hit(url_repo_key, name, description)
         })
         .collect();
-    let total_pages = ((total as f64) / (params.per_page as f64)).ceil() as i64;
+    let total_pages = ((total as f64) / (per_page as f64)).ceil() as i64;
     Ok(SearchPage {
         results,
         total,
-        has_next: params.page < total_pages,
+        has_next: page < total_pages,
     })
 }
 
@@ -2303,6 +2351,32 @@ async fn upload(
             .into_response());
     }
 
+    // GHSA-2f3m-rx6c-qp6f: the sha256 is in the path, so other bytes of a
+    // trashed version land at another path, out of the path-keyed check's
+    // reach, and the client resolves `v1.0` and `1.0.0` to one release.
+    super::refuse_version_at_other_path(
+        &state.db,
+        repo.id,
+        (full_name, &version, &artifact_path),
+        super::VersionIdentity::Composer,
+        || {
+            (
+                StatusCode::CONFLICT,
+                format!("Version {} of {} already exists", version, full_name),
+            )
+                .into_response()
+        },
+    )
+    .await?;
+
+    super::publish_quota::preflight_publish_quota(
+        &state.db,
+        repo.id,
+        super::publish_quota::PublishAt::Path(&artifact_path),
+        body.len() as i64,
+    )
+    .await?;
+
     super::cleanup_soft_deleted_artifact_checked(
         &state.db,
         &crate::models::repository::RepositoryFormat::Composer,
@@ -2312,14 +2386,6 @@ async fn upload(
     )
     .await
     .map_err(|e| e.into_response())?;
-
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        body.len() as i64,
-    )
-    .await?;
     // Store the archive.
     // Repo-scoped on a shared cloud namespace (#5662), so two repositories
     // holding the same package version do not collide on one key; reads go
@@ -2372,10 +2438,11 @@ async fn upload(
     .fetch_one(&mut *tx)
     .await
     .map_err(crate::api::handlers::db_err)?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(axum::response::IntoResponse::into_response)?;
     tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -4133,8 +4200,11 @@ mod upload_db_tests {
         let mut cursor = std::io::Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut cursor);
+            // A fixed time: the default is now, so the same content built
+            // twice could differ.
             let options: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
+                .compression_method(zip::CompressionMethod::Stored)
+                .last_modified_time(zip::DateTime::default());
             zip.start_file("composer.json", options)
                 .expect("start composer.json");
             zip.write_all(serde_json::to_string(&composer_json).unwrap().as_bytes())
@@ -4152,6 +4222,230 @@ mod upload_db_tests {
             .header("content-type", "application/zip")
             .body(axum::body::Body::from(zip_bytes))
             .expect("build PUT request")
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: a trashed Composer version is not published
+    /// again with other bytes. The sha256 is in the path, so the other bytes
+    /// land at another path: before, they went live beside the tombstone, and
+    /// restoring it gave the version two live rows.
+    #[tokio::test]
+    async fn trashed_version_republish_with_other_bytes_is_refused() {
+        use sha2::Digest;
+        let f = tdh::Fixture::setup("local", "composer")
+            .await
+            .expect("database required");
+        let name = "vendor/pkgtrashed";
+        let a = build_composer_zip(name, "1.0.0", "original bytes A");
+        let b = build_composer_zip(name, "1.0.0", "swapped bytes B!");
+        assert_ne!(a, b);
+        let sha_b = format!("{:x}", sha2::Sha256::digest(&b));
+        let key = f.repo_key.clone();
+        let outcome = tdh::republish_over_trashed_release(
+            &f,
+            super::router,
+            &|body| put_composer(format!("/{key}/api/packages"), body.to_vec()),
+            &a,
+            &b,
+        )
+        .await;
+        let live: Vec<(String,)> = sqlx::query_as(
+            "SELECT checksum_sha256 FROM artifacts \
+             WHERE repository_id = $1 AND name = $2 AND version = '1.0.0' AND NOT is_deleted",
+        )
+        .bind(f.repo_id)
+        .bind(name)
+        .fetch_all(&f.pool)
+        .await
+        .expect("live rows");
+        let (dl_status, dl_body) = tdh::send(
+            f.router_with_auth(super::router()),
+            tdh::get(format!("/{key}/dist/{name}/1.0.0/{sha_b}.zip")),
+        )
+        .await;
+        f.teardown().await;
+        assert_eq!(
+            outcome.status,
+            axum::http::StatusCode::CONFLICT,
+            "republish of trashed 1.0.0 with other bytes must be refused: {outcome:?}"
+        );
+        assert_eq!(outcome.tombstones, 1, "{outcome:?}");
+        assert_eq!(outcome.swapped_copies, 0, "{outcome:?}");
+        assert!(
+            live.is_empty(),
+            "no live row for the trashed version: {live:?}"
+        );
+        assert_ne!(
+            dl_status,
+            axum::http::StatusCode::OK,
+            "the other bytes are not served"
+        );
+        assert_ne!(
+            dl_body.as_ref(),
+            b.as_slice(),
+            "the other bytes are not served"
+        );
+    }
+
+    /// What happens to the first publish before the second.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Then {
+        /// It stays live.
+        Live,
+        /// It goes to the trash.
+        Trash,
+        /// It goes to the trash, and storage GC removes the trash row.
+        Reclaim,
+    }
+
+    /// Publish `first`, then trash it (and reclaim it) or keep it live,
+    /// publish `second`, and return the second publish's status and the
+    /// (version, is_deleted) rows.
+    async fn publish_after(
+        f: &tdh::Fixture,
+        first: Vec<u8>,
+        then: Then,
+        second: Vec<u8>,
+    ) -> (axum::http::StatusCode, Vec<(String, bool)>) {
+        let key = f.repo_key.clone();
+        let (status, body) = tdh::send(
+            f.router_with_auth(super::router()),
+            put_composer(format!("/{key}/api/packages"), first),
+        )
+        .await;
+        assert!(status.is_success(), "first publish: {status} {body:?}");
+        if then != Then::Live {
+            sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+                .bind(f.repo_id)
+                .execute(&f.pool)
+                .await
+                .expect("trash");
+        }
+        if then == Then::Reclaim {
+            tdh::reclaim_trash(f).await;
+        }
+        let (status, _) = tdh::send(
+            f.router_with_auth(super::router()),
+            put_composer(format!("/{key}/api/packages"), second),
+        )
+        .await;
+        let rows: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT version, is_deleted FROM artifacts \
+             WHERE repository_id = $1 ORDER BY is_deleted, version",
+        )
+        .bind(f.repo_id)
+        .fetch_all(&f.pool)
+        .await
+        .expect("rows");
+        (status, rows)
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f round 3: branch versions have no release
+    /// identity, so a live branch never blocks another branch whose name
+    /// would normalise alike (`1.x-dev` and `1.0.x-dev`, `dev-Feature` and
+    /// `dev-feature`). At 59bfcae6 the second publish got 409.
+    #[tokio::test]
+    async fn live_branch_versions_of_different_depth_both_publish() {
+        let name = "vendor/pkgbr";
+        for (first, second) in [("1.x-dev", "1.0.x-dev"), ("dev-Feature", "dev-feature")] {
+            let f = tdh::Fixture::setup("local", "composer")
+                .await
+                .expect("database required");
+            let (status, rows) = publish_after(
+                &f,
+                build_composer_zip(name, first, "branch a"),
+                Then::Live,
+                build_composer_zip(name, second, "branch b"),
+            )
+            .await;
+            f.teardown().await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::CREATED,
+                "{first} then {second}: {rows:?}"
+            );
+            assert_eq!(rows.len(), 2, "two live branches: {rows:?}");
+        }
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f round 2: a Composer branch version (`dev-main`,
+    /// the default for an archive without a version, or `1.x-dev`) is a
+    /// pointer, not a release, so once it is in the trash it can be
+    /// published again with other bytes, as a Maven `-SNAPSHOT` can. A
+    /// trashed release with its own bytes still comes back.
+    #[tokio::test]
+    async fn trashed_branch_version_and_identical_release_can_be_published_again() {
+        let name = "vendor/pkgbranch";
+        for (version, first, second) in [
+            ("dev-main", "branch build one", "branch build two"),
+            ("1.x-dev", "branch build one", "branch build two"),
+            ("2.0.0", "release bytes AA", "release bytes AA"),
+        ] {
+            let f = tdh::Fixture::setup("local", "composer")
+                .await
+                .expect("database required");
+            let (status, rows) = publish_after(
+                &f,
+                build_composer_zip(name, version, first),
+                Then::Trash,
+                build_composer_zip(name, version, second),
+            )
+            .await;
+            f.teardown().await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::CREATED,
+                "{version}: {rows:?}"
+            );
+            assert!(
+                rows.contains(&(version.to_string(), false)),
+                "{version}: {rows:?}"
+            );
+        }
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: a deleted Composer release stays reserved by
+    /// name and version after storage GC removes its trash row. Other bytes
+    /// land at another path (the path carries their sha256), so only the
+    /// name-and-version check sees the release: another spelling of it and
+    /// the same spelling are refused. A branch version is not a release and
+    /// takes other bytes after GC, and the original bytes come back.
+    #[tokio::test]
+    async fn reclaimed_release_stays_reserved_by_name_and_version() {
+        let name = "vendor/pkgreclaim";
+        for (first, second, expected) in [
+            ("1.0.0", "v1.0", axum::http::StatusCode::CONFLICT),
+            ("1.0.0", "1.0.0", axum::http::StatusCode::CONFLICT),
+            ("dev-main", "dev-main", axum::http::StatusCode::CREATED),
+        ] {
+            let f = tdh::Fixture::setup("local", "composer")
+                .await
+                .expect("database required");
+            let (status, rows) = publish_after(
+                &f,
+                build_composer_zip(name, first, "release bytes A"),
+                Then::Reclaim,
+                build_composer_zip(name, second, "release bytes B"),
+            )
+            .await;
+            let (own, _) = tdh::send(
+                f.router_with_auth(super::router()),
+                put_composer(
+                    format!("/{}/api/packages", f.repo_key),
+                    build_composer_zip(name, first, "release bytes A"),
+                ),
+            )
+            .await;
+            f.teardown().await;
+            assert_eq!(status, expected, "{first} then {second}: {rows:?}");
+            if expected == axum::http::StatusCode::CONFLICT {
+                assert!(rows.is_empty(), "{first} then {second}: {rows:?}");
+                assert_eq!(
+                    own,
+                    axum::http::StatusCode::CREATED,
+                    "{first}: the original bytes come back"
+                );
+            }
+        }
     }
 
     /// #5662: the same package version uploads into two Composer repositories
@@ -5757,10 +6051,14 @@ mod metadata_db_tests {
 
     #[test]
     fn test_build_remote_dist_target_happy_path() {
-        let doc = packagist_v2_doc();
+        // An address, not a name: the outbound check looks names up, and what
+        // the machine's DNS answers must not decide this test.
+        let mut doc = packagist_v2_doc();
+        doc["packages"]["monolog/monolog"][0]["dist"]["url"] =
+            "https://8.8.8.8/repos/Seldaek/monolog/zipball/aaa111".into();
         let target = build_remote_dist_target(&doc, "monolog/monolog", "2.0.0", "aaa111")
-            .expect("public github dist URL must resolve");
-        assert_eq!(target.fetch_base, "https://api.github.com");
+            .expect("a public dist URL must be accepted");
+        assert_eq!(target.fetch_base, "https://8.8.8.8");
         assert_eq!(target.fetch_path, "repos/Seldaek/monolog/zipball/aaa111");
         // shasum present -> content-addressed cache key.
         assert_eq!(target.cache_path, "dist/monolog/monolog/sha1digest.zip");
@@ -5832,12 +6130,17 @@ mod metadata_db_tests {
         let version = "1.0.0";
         let archive: &[u8] = b"PK\x03\x04 composer package archive bytes";
 
-        // Seed a hosted package with a realistic full-width sha256 (the download
-        // route matches on `checksum_sha256`, which the advertised
-        // `dist.reference` carries, so the fixture must use a real 64-char digest
-        // rather than a short sentinel that the fixed-width column space-pads).
-        let sha256 = "0123456789abcdef".repeat(4);
+        // Seed a hosted package with the archive's own sha256 and size: the
+        // download route finds the row by the digest, which the advertised
+        // `dist.reference` carries, and checks the stored bytes against both.
+        let sha256 = format!("{:x}", Sha256::digest(archive));
         insert_artifact(&f.pool, f.repo_id, full_name, version, &sha256, None).await;
+        sqlx::query("UPDATE artifacts SET size_bytes = $2 WHERE repository_id = $1")
+            .bind(f.repo_id)
+            .bind(archive.len() as i64)
+            .execute(&f.pool)
+            .await
+            .expect("record the archive's size");
         // Write the archive bytes at the exact storage key `insert_artifact` derives.
         let storage_key = format!("composer/{full_name}/{version}/{sha256}.zip");
         proxy_helpers::put_artifact_bytes(
@@ -6089,6 +6392,8 @@ mod scan_on_proxy_4105 {
             for uri in [
                 format!("/{key}/dist/{NAME}/1.0.0%3Fx/{REFERENCE}.zip"),
                 format!("/{key}/dist/{NAME}/1.0.0/{REFERENCE}%3Bx.zip"),
+                // Encoded twice: the upstream would decode what is left.
+                format!("/{key}/dist/{NAME}/1%252e0.0/{REFERENCE}.zip"),
             ] {
                 let (status, _, _) = crate::api::handlers::test_db_helpers::send_with_headers(
                     crate::api::handlers::test_db_helpers::router_anon(
@@ -6236,5 +6541,30 @@ mod duplicate_entry_tests {
             check(&single).1,
             ProxyScanIdentity::Established(_)
         ));
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    /// #7237: upstream dates `p2/<vendor>/<package>.json` at the last
+    /// release, so on main one young version held the whole document
+    #[tokio::test]
+    async fn age_policy_serves_the_young_p2_document_7237() {
+        tdh::assert_age_policy_statuses(
+            "composer",
+            super::router,
+            vec![DatedFile {
+                path: "p2/acme/lib.json",
+                body: br#"{"packages":{"acme/lib":[{"name":"acme/lib","version":"1.1.0"}]}}"#
+                    .to_vec(),
+                young: true,
+            }],
+            &[("p2/acme/lib.json", StatusCode::OK)],
+        )
+        .await;
     }
 }

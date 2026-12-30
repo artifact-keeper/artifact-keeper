@@ -373,8 +373,9 @@ pub struct SamlResponseSpec {
     /// SP entity ID placed in `<AudienceRestriction>`; must equal the provider
     /// `sp_entity_id`.
     pub audience: String,
-    /// `InResponseTo` on the `<Response>` — the consumed AuthnRequest id.
-    /// `None` models an unsolicited (IdP-initiated) response.
+    /// `InResponseTo` on the `<Response>` and on the bearer
+    /// `<SubjectConfirmationData>`: the consumed AuthnRequest id. `None`
+    /// models an unsolicited (IdP-initiated) response.
     pub in_response_to: Option<String>,
     /// Subject `<NameID>` (the external id / default username).
     pub name_id: String,
@@ -386,8 +387,8 @@ pub struct SamlResponseSpec {
     pub groups: Vec<String>,
     /// `<Response Destination>` — when `Some`, bound against the SP ACS URL.
     pub destination: Option<String>,
-    /// `<SubjectConfirmationData Recipient>` — when `Some`, bound against the
-    /// SP ACS URL.
+    /// `<SubjectConfirmationData Recipient>`: bound against the SP ACS URL,
+    /// and required, so `None` models an IdP that leaves it out.
     pub recipient: Option<String>,
 }
 
@@ -487,7 +488,7 @@ impl SamlResponseSpec {
         <saml:Subject>
             <saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">{name_id}</saml:NameID>
             <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
-                <saml:SubjectConfirmationData{recipient_attr} NotOnOrAfter="{not_on_or_after}"/>
+                <saml:SubjectConfirmationData{in_response_to_attr}{recipient_attr} NotOnOrAfter="{not_on_or_after}"/>
             </saml:SubjectConfirmation>
         </saml:Subject>
         <saml:Conditions NotBefore="{not_before}" NotOnOrAfter="{not_on_or_after}">

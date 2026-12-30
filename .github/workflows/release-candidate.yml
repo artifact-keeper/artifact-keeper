@@ -425,28 +425,17 @@ jobs:
           grep -v '^original_record=' "$RUNNER_TEMP/rerun.txt" || true
           exit "$rc"
 
-  # ── warm the CLI binary build caches (#4927) ────────────────────────────────
-  # release.yml builds the CLI binaries on the tag ref, which cannot read a
-  # cache saved by an earlier tag, so every release compiled them cold (an
-  # hour on the macOS legs). This dispatches release-cli-caches.yml on main,
-  # which builds main's tip for the same five targets with the same rust-cache
-  # key and saves the caches in main's scope, where the tag run restores them.
-  # It is a separate workflow because a cargo build runs the tree's build
-  # scripts, and this workflow runs no such code (see "What runs from the
-  # certified commit" in RELEASING.md). The candidate's commit is not passed
-  # on: nobody gets to choose what executes in a run that writes main's caches
-  # (see that file's header). The key follows the lockfile, not the commit, so
-  # main's tip serves any candidate with the same dependencies. This job only
-  # DISPATCHES: nothing here waits for the build and nothing needs this job. A
-  # missing cache costs build time at the tag, not correctness, so the script
-  # retries a 5xx, a 429 or an error with no HTTP status and then only warns
-  # (#6089). A 404 or 403 fails the step, so a missing workflow or a lost
-  # permission shows red, but `continue-on-error` keeps the run's conclusion:
-  # create-release-line.sh refuses `--tests-from-run` on a failed run and
-  # resolve-candidate-rerun.sh only reruns one, so a certified candidate must
-  # never conclude `failure` because of this job.
-  warm-cli-caches:
-    name: Dispatch the CLI build cache warm-up
+  # ── start the release binaries now (#6174) ─────────────────────────────────
+  # They take up to 92 min (macOS) and used to start only after the tag, when
+  # everything else was done. This starts release-binaries.yml on the commit's
+  # own branch while the images and the gate run, and release.yml picks the
+  # result up. Dispatch only: the build executes the commit's code, which this
+  # workflow never does. Nothing needs this job, and nothing here waits for
+  # the build: a binary that is missing at the tag is built there, as before.
+  # `continue-on-error` keeps the run's conclusion, which
+  # create-release-line.sh and resolve-candidate-rerun.sh read.
+  start-binaries:
+    name: Start the release binaries
     needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -461,11 +450,12 @@ jobs:
           ref: refs/heads/main
           sparse-checkout: scripts/ci
 
-      - name: Dispatch release-cli-caches.yml on main
+      - name: Dispatch release-binaries.yml on the commit's branch
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.resolve.outputs.sha }}
-        run: bash scripts/ci/dispatch-cli-cache-warmup.sh
+          BRANCH: ${{ needs.resolve.outputs.certified_branch }}
+        run: bash scripts/ci/find-prebuilt-binaries.sh dispatch
 
   # ── Docker Publish must be green before anything reads its result ──────────
   # Its own job, ahead of BOTH consumers (#4372). `preflight` used to start

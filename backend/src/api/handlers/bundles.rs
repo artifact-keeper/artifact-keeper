@@ -355,9 +355,7 @@ pub fn validate_export_request(req: &CreateBundleExportRequest) -> Result<()> {
 
 /// Clamp pagination to `(page, per_page, offset)`.
 pub fn page_window(page: Option<i64>, per_page: Option<i64>) -> (i64, i64, i64) {
-    let page = page.unwrap_or(1).max(1);
-    let per_page = per_page.unwrap_or(50).clamp(1, 200);
-    (page, per_page, (page - 1).saturating_mul(per_page))
+    ak_gates::bounds::page_offset_i64(page.unwrap_or(1), per_page.unwrap_or(50), 1, 200)
 }
 
 /// Refuse a filter value outside `allowed`, so a typo is a 400 rather than an
@@ -694,6 +692,10 @@ mod tests {
         assert_eq!(page_window(Some(3), Some(10)), (3, 10, 20));
         assert_eq!(page_window(Some(-4), Some(10_000)), (1, 200, 0));
         assert_eq!(page_window(Some(1), Some(0)), (1, 1, 0));
+        assert_eq!(
+            page_window(Some(i64::MAX), Some(50)),
+            (i64::MAX, 50, i64::MAX)
+        );
         assert!(check_filter("status", None, JOB_STATUSES).is_ok());
         assert!(check_filter("status", Some("running"), JOB_STATUSES).is_ok());
         assert!(check_filter("status", Some("bogus"), JOB_STATUSES).is_err());
