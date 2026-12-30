@@ -3753,8 +3753,9 @@ pub(crate) fn failure_scope_for_send_error(e: &reqwest::Error) -> FailureScope {
 /// Classify a non-success peer response (#4921).
 ///
 /// Only a 400 or 409 whose body names a checksum mismatch, an occupied
-/// immutable path, a refused delete of a released artifact or a deleted
-/// release the receiver keeps reserved, and a 403, 413
+/// immutable path, a refused delete of a released artifact, a deleted
+/// release the receiver keeps reserved or a Go module file the receiver
+/// refuses (#7409), and a 403, 413
 /// or 507 whose body names a storage-quota refusal (a receiver answers 403
 /// since 1.12, older ones 413 or 507), are item rejections, and so is a 413
 /// for a manifest over the receiver's size limit (GHSA-pj79-h47g-hfv9). Every
@@ -3779,6 +3780,9 @@ pub(crate) fn failure_scope_for_peer_response(status: u16, body: &str) -> Failur
                 || body.contains(
                     &crate::services::release_ledger::RESERVED_RELEASE_MESSAGE.to_ascii_lowercase(),
                 )
+                || body.contains("not a module zip for")
+                || body.contains("not a go.mod for")
+                || body.contains("not a module file for")
         }
         413 if body.contains("manifest exceeds the maximum size") => true,
         403 | 413 | 507 => {
@@ -7512,6 +7516,27 @@ mod tests {
     // -----------------------------------------------------------------------
     // #4921: protobuf commit pushes and item-scoped failures
     // -----------------------------------------------------------------------
+
+    /// #7409: a receiver that refuses a Go module file refuses that file
+    /// only, so a peer replicating an older bad zip is not backed off.
+    #[test]
+    fn a_refused_go_module_file_is_an_item_failure_7409() {
+        for body in [
+            r#"{"error":"not a module zip for example.com/demo@v1.0.0: not a readable module zip"}"#,
+            r#"{"error":"not a go.mod for example.com/demo@v1.0.0: it declares no module path"}"#,
+            r#"{"error":"not a module file for example.com/demo@v1.0.0: 600000000 bytes is over Go's 524288000 byte limit"}"#,
+        ] {
+            assert_eq!(
+                failure_scope_for_peer_response(400, body),
+                FailureScope::Item,
+                "{body}"
+            );
+        }
+        assert_eq!(
+            failure_scope_for_peer_response(400, r#"{"error":"bad request"}"#),
+            FailureScope::Peer
+        );
+    }
 
     #[test]
     fn peer_response_scope_separates_item_rejections_4921() {
