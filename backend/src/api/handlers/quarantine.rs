@@ -158,6 +158,21 @@ pub struct QuarantineActionResponse {
     /// The digest the tag names now. It is not held by this action.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_to_digest: Option<String>,
+    /// Maven and Gradle: the other files of the same version (`.pom`,
+    /// `-sources.jar`, checksums) the action also changed. Empty when it
+    /// changed the named file alone; absent for other formats.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_files_changed: Option<Vec<Uuid>>,
+    /// Those of `release_files_changed` that a release left on a hold: back in
+    /// their upload period, or held because a scan found problems while the
+    /// version was held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_files_still_held: Option<Vec<Uuid>>,
+    /// Maven and Gradle: the files of the version the action left as they
+    /// were: one that a scan policy or another administrator hold blocks, or,
+    /// on a release or a rejection, one that is not under the same hold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_files_unchanged: Option<Vec<Uuid>>,
 }
 
 impl QuarantineActionResponse {
@@ -165,7 +180,24 @@ impl QuarantineActionResponse {
     /// `message` is replaced when the hold followed a moved tag (#5646).
     fn new(artifact_id: Uuid, outcome: quarantine_service::HoldOutcome, message: String) -> Self {
         let moved = outcome.moved;
+        let files = outcome.release_files;
+        // Clients that do not know the fields below show the message.
+        let message = match &files {
+            Some(f) if !f.still_held.is_empty() => format!(
+                "{message}. Other files of this version changed: {}, of which {} are on hold",
+                f.changed.len(),
+                f.still_held.len()
+            ),
+            Some(f) if !f.changed.is_empty() => format!(
+                "{message}. Other files of this version changed: {}",
+                f.changed.len()
+            ),
+            _ => message,
+        };
         Self {
+            release_files_changed: files.as_ref().map(|f| f.changed.clone()),
+            release_files_still_held: files.as_ref().map(|f| f.still_held.clone()),
+            release_files_unchanged: files.map(|f| f.unchanged),
             artifact_id,
             new_status: outcome.status.to_string(),
             message: match &moved {
@@ -324,6 +356,13 @@ pub(crate) async fn caller_passes_reason_gate(
 }
 
 /// Quarantine an artifact immediately (admin only)
+///
+/// Maven and Gradle: the hold covers every file of the version (for a
+/// SNAPSHOT, of the build) that exists now. A file uploaded to the version
+/// later is not held: repeat the action to cover it. A file that a scan policy
+/// or another administrator hold already blocks keeps that hold and is listed
+/// in `release_files_unchanged`: when a rescan clears the policy hold, the
+/// file downloads again although this hold stands.
 #[utoipa::path(
     post,
     path = "/{artifact_id}/quarantine",
@@ -377,6 +416,7 @@ pub async fn quarantine_artifact(
         "Artifact quarantined by admin"
     );
 
+    refresh_package_indexes(&state, artifact_id).await;
     state.event_bus.emit(
         "artifact.quarantine.quarantined",
         artifact_id,
@@ -391,6 +431,11 @@ pub async fn quarantine_artifact(
 }
 
 /// Release an artifact from quarantine (admin only)
+///
+/// Maven and Gradle: also releases the other files of the version that carry
+/// the same administrator hold. A file whose upload period is not over goes
+/// back to it, a file whose scan found problems while it was held stays held
+/// until a release names it, and so does a file held for a reason of its own.
 #[utoipa::path(
     post,
     path = "/{artifact_id}/release",
@@ -426,7 +471,7 @@ pub async fn release_artifact(
     let req = parse_optional_body::<ReleaseRequest>(&body)?;
 
     // Verify artifact exists
-    let (previous_status, _) = quarantine_service::get_status(&state.db, artifact_id).await?;
+    let previous_status = quarantine_service::releasable_status(&state.db, artifact_id).await?;
 
     // #5766: bound to the digest the release was decided for, so a release
     // that lands after the tag moved cannot clear the new image's hold.
@@ -452,6 +497,9 @@ pub async fn release_artifact(
             "held_artifact_id": outcome.moved.as_ref().map(|m| m.artifact_id),
             "held_digest": outcome.moved.as_ref().map(|m| m.held_digest.clone()),
             "moved_to_digest": outcome.moved.as_ref().map(|m| m.moved_to.clone()),
+            "release_files_changed": outcome.release_files.as_ref().map(|f| &f.changed),
+            "release_files_still_held": outcome.release_files.as_ref().map(|f| &f.still_held),
+            "release_files_unchanged": outcome.release_files.as_ref().map(|f| &f.unchanged),
         })),
     )
     .await;
@@ -462,6 +510,7 @@ pub async fn release_artifact(
         "Artifact released from quarantine by admin"
     );
 
+    refresh_package_indexes(&state, artifact_id).await;
     state.event_bus.emit(
         "artifact.quarantine.released",
         artifact_id,
@@ -559,6 +608,12 @@ pub async fn release_proxy_cache_entry(
 }
 
 /// Reject a quarantined artifact (admin only)
+///
+/// Maven and Gradle: also rejects the other files of the version that carry
+/// the same administrator hold. Every other file stays as it is and is listed
+/// in `release_files_unchanged`. To reject the whole version, quarantine one
+/// of its files first, which holds them all, and then reject it. A file
+/// uploaded to the version later is not rejected.
 #[utoipa::path(
     post,
     path = "/{artifact_id}/reject",
@@ -619,6 +674,9 @@ pub async fn reject_artifact(
             "held_artifact_id": outcome.moved.as_ref().map(|m| m.artifact_id),
             "held_digest": outcome.moved.as_ref().map(|m| m.held_digest.clone()),
             "moved_to_digest": outcome.moved.as_ref().map(|m| m.moved_to.clone()),
+            "release_files_changed": outcome.release_files.as_ref().map(|f| &f.changed),
+            "release_files_still_held": outcome.release_files.as_ref().map(|f| &f.still_held),
+            "release_files_unchanged": outcome.release_files.as_ref().map(|f| &f.unchanged),
         })),
     )
     .await;
@@ -631,6 +689,7 @@ pub async fn reject_artifact(
         "Artifact rejected by admin"
     );
 
+    refresh_package_indexes(&state, artifact_id).await;
     state.event_bus.emit(
         "artifact.quarantine.rejected",
         artifact_id,
@@ -642,6 +701,51 @@ pub async fn reject_artifact(
         outcome,
         format!("Artifact rejected: {}", reason),
     )))
+}
+
+/// Drop the cached package indexes that list `artifact_id`, after an action
+/// that decides whether it is listed: the Cargo sparse index, the npm
+/// packument and the generated Maven metadata, each with the virtual
+/// repositories above it. The other indexes are generated per request or
+/// expire within a minute. Best-effort: the download gate is authoritative.
+async fn refresh_package_indexes(state: &SharedState, artifact_id: Uuid) {
+    let row: Option<(Uuid, String, String, String)> = match sqlx::query_as(
+        "SELECT a.repository_id, r.format::text, a.name, a.path FROM artifacts a \
+         JOIN repositories r ON r.id = a.repository_id WHERE a.id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!(%artifact_id, error = %e, "cached package indexes not refreshed");
+            return;
+        }
+    };
+    let Some((repo_id, format, name, path)) = row else {
+        return;
+    };
+    if format == "cargo" {
+        super::cargo::invalidate_crate_index_caches(
+            &state.db,
+            &state.index_cache,
+            repo_id,
+            &[name],
+        )
+        .await;
+    } else if matches!(format.as_str(), "maven" | "gradle") {
+        if let Ok(coords) = crate::formats::maven::MavenHandler::parse_coordinates(&path) {
+            super::maven::invalidate_maven_caches_after_delete(
+                &state.db,
+                repo_id,
+                &[(coords.group_id, coords.artifact_id)],
+            )
+            .await;
+        }
+    } else if super::npm::is_npm_family_format_key(&format) {
+        super::npm::invalidate_packument_caches(state, repo_id, &name).await;
+    }
 }
 
 #[cfg(ak_test_shard = "handlers-2")]
@@ -1045,6 +1149,507 @@ mod tests {
         assert_eq!(reject_row.user_id, Some(fx.user_id));
         assert_eq!(reject_row.details["reason"], "typosquat");
         assert_eq!(reject_row.details["previous_status"], "quarantined");
+    }
+
+    /// Seed one row per `(path, status, source, reason)` in the fixture
+    /// repository, with stored bytes, and return the ids in order.
+    #[allow(clippy::type_complexity)]
+    async fn seed_release_files(
+        fx: &tdh::Fixture,
+        files: &[(&str, Option<&str>, Option<&str>, Option<&str>)],
+    ) -> Vec<Uuid> {
+        use sha2::Digest;
+        let mut ids = Vec::new();
+        for (path, status, source, reason) in files {
+            let content = format!("content of {path}");
+            let checksum = format!("{:x}", sha2::Sha256::digest(content.as_bytes()));
+            let id = tdh::seed_artifact_with_checksum(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                &format!("maven/{path}"),
+                path,
+                "lib",
+                "1.0",
+                "application/octet-stream",
+                Bytes::from(content),
+                fx.user_id,
+                &checksum,
+            )
+            .await;
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2, quarantine_source = $3, \
+                 quarantine_reason = $4 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .bind(source)
+            .bind(reason)
+            .execute(&fx.pool)
+            .await
+            .expect("set the seeded hold");
+            ids.push(id);
+        }
+        ids
+    }
+
+    async fn statuses(fx: &tdh::Fixture, ids: &[Uuid]) -> Vec<Option<String>> {
+        let mut out = Vec::new();
+        for id in ids {
+            out.push(read_state(fx, *id).await.0);
+        }
+        out
+    }
+
+    /// A Maven version is several rows. Holding its `.jar` holds the `.pom`,
+    /// the sources and the javadoc too, and releasing it releases them.
+    /// Another version stays downloadable throughout.
+    #[tokio::test]
+    async fn maven_hold_and_release_cover_every_file_of_the_version() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let paths = [
+            "com/example/lib/1.0/lib-1.0.jar",
+            "com/example/lib/1.0/lib-1.0.pom",
+            "com/example/lib/1.0/lib-1.0-sources.jar",
+            "com/example/lib/1.0/lib-1.0-javadoc.jar",
+            "com/example/lib/1.0.1/lib-1.0.1.jar",
+        ];
+        let seeds = paths.map(|p| (p, None, None, None));
+        let ids = seed_release_files(&fx, &seeds).await;
+
+        let mut seen = Vec::new();
+        let (held, held_body) = tdh::send(
+            admin_router(&fx),
+            quarantine_req(ids[0], r#"{"reason":"incident"}"#),
+        )
+        .await;
+        for path in paths {
+            let app = fx.router_with_auth(crate::api::handlers::maven::router());
+            let uri = format!("/{}/{path}", fx.repo_key);
+            seen.push(tdh::send(app, tdh::get(uri)).await.0);
+        }
+        // Released through another file of the version than the one held.
+        let (released, _) = tdh::send(
+            admin_router(&fx),
+            tdh::post(
+                format!("/{}/release", ids[1]),
+                "application/json",
+                Bytes::from_static(b"{}"),
+            ),
+        )
+        .await;
+        let after = statuses(&fx, &ids).await;
+        fx.teardown().await;
+
+        assert_eq!(held, StatusCode::OK);
+        let held_body: serde_json::Value = serde_json::from_slice(&held_body).expect("json");
+        let changed = held_body["release_files_changed"].as_array();
+        assert_eq!(changed.map(Vec::len), Some(3), "{held_body}");
+        assert_eq!(
+            seen,
+            [
+                StatusCode::CONFLICT,
+                StatusCode::CONFLICT,
+                StatusCode::CONFLICT,
+                StatusCode::CONFLICT,
+                StatusCode::OK,
+            ],
+            "jar, pom, sources, javadoc, another version"
+        );
+        assert_eq!(released, StatusCode::OK);
+        let released = Some("released".to_string());
+        assert_eq!(
+            after,
+            [
+                released.clone(),
+                released.clone(),
+                released.clone(),
+                released,
+                None
+            ]
+        );
+    }
+
+    /// A release of a version frees only the bytes that were held: a `.pom`
+    /// overwritten under the hold stays held when the `.jar` is released, and
+    /// the answer names it. The file nobody touched is released.
+    #[tokio::test]
+    async fn maven_release_keeps_a_file_whose_bytes_changed_under_the_hold() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let seeds = [
+            "com/example/lib/1.0/lib-1.0.jar",
+            "com/example/lib/1.0/lib-1.0.pom",
+            "com/example/lib/1.0/lib-1.0-sources.jar",
+        ]
+        .map(|p| (p, None, None, None));
+        let ids = seed_release_files(&fx, &seeds).await;
+
+        let (held, _) = tdh::send(
+            admin_router(&fx),
+            quarantine_req(ids[0], r#"{"reason":"incident"}"#),
+        )
+        .await;
+        let while_held = statuses(&fx, &ids).await;
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
+            .bind(ids[1])
+            .bind("b".repeat(64))
+            .execute(&fx.pool)
+            .await
+            .expect("overwrite the held pom");
+        let (released, body) = tdh::send(
+            admin_router(&fx),
+            tdh::post(
+                format!("/{}/release", ids[0]),
+                "application/json",
+                Bytes::from_static(b"{}"),
+            ),
+        )
+        .await;
+        let after = statuses(&fx, &ids).await;
+        fx.teardown().await;
+
+        let state = |s: &str| Some(s.to_string());
+        assert_eq!(held, StatusCode::OK);
+        assert_eq!(while_held, vec![state("quarantined"); 3]);
+        assert_eq!(released, StatusCode::OK);
+        assert_eq!(
+            after,
+            [state("released"), state("quarantined"), state("released")],
+            "jar, overwritten pom, sources"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(
+            body["release_files_unchanged"],
+            serde_json::json!([ids[1]]),
+            "{body}"
+        );
+    }
+
+    /// A release clears only the hold it was asked to clear: a file the scan
+    /// policy holds, one held for another reason and a rejected one keep
+    /// their state, whether the other hold came before or after. A file still
+    /// in its upload period goes back to it.
+    #[tokio::test]
+    async fn maven_release_keeps_the_holds_other_files_carry_on_their_own() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let held = Some("quarantined");
+        let ids = seed_release_files(
+            &fx,
+            &[
+                ("com/example/lib/1.0/lib-1.0.jar", None, None, None),
+                (
+                    "com/example/lib/1.0/lib-1.0-sources.jar",
+                    held,
+                    Some("admin"),
+                    Some("licence review"),
+                ),
+                (
+                    "com/example/lib/1.0/lib-1.0-javadoc.jar",
+                    Some("rejected"),
+                    None,
+                    Some("malware"),
+                ),
+                (
+                    "com/example/lib/1.0/lib-1.0-tests.jar",
+                    held,
+                    Some("scan_policy"),
+                    Some("incident"),
+                ),
+                (
+                    "com/example/lib/1.0/lib-1.0-all.jar",
+                    held,
+                    Some("upload"),
+                    None,
+                ),
+            ],
+        )
+        .await;
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_until = NOW() + INTERVAL '1 hour' WHERE id = $1",
+        )
+        .bind(ids[4])
+        .execute(&fx.pool)
+        .await
+        .expect("time the upload hold");
+        let upload_state = || {
+            sqlx::query_as::<_, (Option<String>, Option<chrono::DateTime<chrono::Utc>>)>(
+                "SELECT quarantine_source, quarantine_until FROM artifacts WHERE id = $1",
+            )
+            .bind(ids[4])
+            .fetch_one(&fx.pool)
+        };
+        let upload_before = upload_state().await.expect("upload hold");
+        let (quarantined, _) = tdh::send(
+            admin_router(&fx),
+            quarantine_req(ids[0], r#"{"reason":"incident"}"#),
+        )
+        .await;
+        // Held by the scan policy after the administrator's hold.
+        let policy = seed_release_files(
+            &fx,
+            &[(
+                "com/example/lib/1.0/lib-1.0.pom",
+                held,
+                Some("scan_policy"),
+                Some("incident"),
+            )],
+        )
+        .await;
+        let (_, _, sources_reason) = read_state(&fx, ids[1]).await;
+        let upload_during = upload_state().await.expect("administrator hold");
+        let (released, released_body) = tdh::send(
+            admin_router(&fx),
+            tdh::post(
+                format!("/{}/release", ids[0]),
+                "application/json",
+                Bytes::from_static(b"{}"),
+            ),
+        )
+        .await;
+        let after = statuses(&fx, &[ids[0], ids[1], ids[2], policy[0], ids[3], ids[4]]).await;
+        let upload_after = upload_state().await.expect("upload hold");
+        fx.teardown().await;
+
+        assert_eq!((quarantined, released), (StatusCode::OK, StatusCode::OK));
+        assert_eq!(sources_reason.as_deref(), Some("licence review"));
+        let body: serde_json::Value = serde_json::from_slice(&released_body).expect("json");
+        let mut unchanged = vec![ids[1], ids[2], ids[3], policy[0]];
+        unchanged.sort();
+        assert_eq!(
+            body["release_files_unchanged"],
+            serde_json::json!(unchanged),
+            "{body}"
+        );
+        assert_eq!(
+            body["release_files_still_held"],
+            serde_json::json!([ids[4]])
+        );
+        let after: Vec<_> = after.iter().map(Option::as_deref).collect();
+        assert_eq!(
+            after,
+            [
+                Some("released"),
+                Some("quarantined"),
+                Some("rejected"),
+                Some("quarantined"),
+                Some("quarantined"),
+                Some("quarantined"),
+            ],
+            "jar, sources, javadoc, pom, tests, all"
+        );
+        assert_eq!(upload_during, (Some("admin".to_string()), None));
+        assert_eq!(upload_after, upload_before);
+    }
+
+    /// A file in its upload period is rejected when its scan finds something.
+    /// Under an administrator's hold on another file of the version the scan
+    /// cannot write that, so releasing the version keeps the file held. Two files
+    /// are kept that way, and releasing one of them by name leaves the other
+    /// held, also after a new hold on that other file and a release of the
+    /// version. The sources, scanned clean, are the control.
+    #[tokio::test]
+    async fn maven_release_keeps_a_file_whose_scan_found_something_meanwhile() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let upload = (Some("quarantined"), Some("upload"), None);
+        let paths = [
+            "com/example/lib/1.0/lib-1.0.pom",
+            "com/example/lib/1.0/lib-1.0.jar",
+            "com/example/lib/1.0/lib-1.0-sources.jar",
+            "com/example/lib/1.0/lib-1.0-all.jar",
+        ];
+        let ids = seed_release_files(
+            &fx,
+            &[
+                (paths[0], None, None, None),
+                (paths[1], upload.0, upload.1, upload.2),
+                (paths[2], upload.0, upload.1, upload.2),
+                (paths[3], upload.0, upload.1, upload.2),
+            ],
+        )
+        .await;
+        // The period ends while the version is held, so nothing but the scan
+        // result can keep a file from being released.
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_until = NOW() - INTERVAL '1 minute' \
+             WHERE id = ANY($1)",
+        )
+        .bind(&ids[1..])
+        .execute(&fx.pool)
+        .await
+        .expect("time the upload holds");
+        let act = |id: Uuid, action: &str| {
+            tdh::send(
+                admin_router(&fx),
+                tdh::post(
+                    format!("/{id}/{action}"),
+                    "application/json",
+                    Bytes::from_static(b"{}"),
+                ),
+            )
+        };
+        let (held, _) = act(ids[0], "quarantine").await;
+        for (id, findings) in [(ids[1], 1), (ids[2], 0), (ids[3], 1)] {
+            sqlx::query(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                    findings_count, completed_at) \
+                 VALUES ($1, $2, 'dependency', 'completed', $3, NOW())",
+            )
+            .bind(id)
+            .bind(fx.repo_id)
+            .bind(findings)
+            .execute(&fx.pool)
+            .await
+            .expect("record the scan");
+        }
+        let (released, body) = act(ids[0], "release").await;
+        let fetch = |path: &str| {
+            let app = fx.router_with_auth(crate::api::handlers::maven::router());
+            tdh::send(app, tdh::get(format!("/{}/{path}", fx.repo_key)))
+        };
+        let mut seen = Vec::new();
+        for path in paths {
+            seen.push(fetch(path).await.0);
+        }
+        // Naming the file is the administrator's decision about it alone.
+        let (named, _) = act(ids[1], "release").await;
+        let mut after = Vec::new();
+        for path in [paths[1], paths[3]] {
+            after.push(fetch(path).await.0);
+        }
+        // This hold names the kept file and covers the version. The release
+        // names the pom, so it decides nothing about the kept file.
+        let (held_again, _) = act(ids[3], "quarantine").await;
+        let (released_again, _) = act(ids[0], "release").await;
+        let mut last = Vec::new();
+        for path in [paths[0], paths[1], paths[3]] {
+            last.push(fetch(path).await.0);
+        }
+        fx.teardown().await;
+
+        assert_eq!([held, released, named], [StatusCode::OK; 3]);
+        assert_eq!([held_again, released_again], [StatusCode::OK; 2]);
+        assert_eq!(
+            seen,
+            [
+                StatusCode::OK,
+                StatusCode::CONFLICT,
+                StatusCode::OK,
+                StatusCode::CONFLICT
+            ],
+            "pom, jar, sources, all"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        // The files are listed in id order.
+        let mut kept = [ids[1], ids[3]];
+        kept.sort();
+        assert_eq!(
+            body["release_files_still_held"],
+            serde_json::json!(kept),
+            "{body}"
+        );
+        assert_eq!(after, [StatusCode::OK, StatusCode::CONFLICT], "jar, all");
+        assert_eq!(
+            last,
+            [StatusCode::OK, StatusCode::OK, StatusCode::CONFLICT],
+            "pom, jar, all"
+        );
+    }
+
+    /// Rejecting one held file rejects the files under the same hold and leaves
+    /// the others as they are. A format that stores a release as one row keeps
+    /// the action on that row, even where paths share a directory.
+    #[tokio::test]
+    async fn rejection_covers_one_maven_hold_and_one_generic_file() {
+        for (format, same) in [("maven", "rejected"), ("generic", "quarantined")] {
+            let Some(fx) = tdh::Fixture::setup("local", format).await else {
+                return;
+            };
+            let incident = (Some("quarantined"), Some("admin"), Some("incident"));
+            let ids = seed_release_files(
+                &fx,
+                &[
+                    (
+                        "com/example/lib/1.0/lib-1.0.jar",
+                        incident.0,
+                        incident.1,
+                        incident.2,
+                    ),
+                    (
+                        "com/example/lib/1.0/lib-1.0.pom",
+                        incident.0,
+                        incident.1,
+                        incident.2,
+                    ),
+                    ("com/example/lib/1.0/lib-1.0-sources.jar", None, None, None),
+                ],
+            )
+            .await;
+            let (status, body) = tdh::send(
+                admin_router(&fx),
+                tdh::post(
+                    format!("/{}/reject", ids[0]),
+                    "application/json",
+                    Bytes::from_static(b"{}"),
+                ),
+            )
+            .await;
+            let after = statuses(&fx, &ids).await;
+            fx.teardown().await;
+
+            assert_eq!(status, StatusCode::OK, "{format}");
+            let after: Vec<_> = after.iter().map(Option::as_deref).collect();
+            assert_eq!(after, [Some("rejected"), Some(same), None], "{format}");
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            let (changed, unchanged) = match format {
+                "maven" => (serde_json::json!([ids[1]]), serde_json::json!([ids[2]])),
+                _ => (serde_json::Value::Null, serde_json::Value::Null),
+            };
+            assert_eq!(body["release_files_changed"], changed, "{body}");
+            assert_eq!(body["release_files_unchanged"], unchanged, "{body}");
+        }
+    }
+
+    /// `com.example:lib:1` is a directory above `com.example.lib.1:foo:2.0`,
+    /// which is another release.
+    #[tokio::test]
+    async fn actions_do_not_reach_a_release_in_a_deeper_group() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let ids = seed_release_files(
+            &fx,
+            &[
+                ("com/example/lib/1/lib-1.jar", None, None, None),
+                ("com/example/lib/1/lib-1.pom", None, None, None),
+                ("com/example/lib/1/foo/2.0/foo-2.0.jar", None, None, None),
+            ],
+        )
+        .await;
+        let mut seen = Vec::new();
+        for action in ["quarantine", "reject"] {
+            let request = tdh::post(
+                format!("/{}/{action}", ids[0]),
+                "application/json",
+                Bytes::from_static(b"{}"),
+            );
+            let (status, _) = tdh::send(admin_router(&fx), request).await;
+            seen.push((status, statuses(&fx, &ids).await));
+        }
+        fx.teardown().await;
+
+        for ((status, after), want) in seen.iter().zip(["quarantined", "rejected"]) {
+            assert_eq!(*status, StatusCode::OK, "{want}");
+            let after: Vec<_> = after.iter().map(Option::as_deref).collect();
+            assert_eq!(after, [Some(want), Some(want), None]);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1472,6 +2077,303 @@ mod tests {
             "the release body must not be required: {body}"
         );
     }
+
+    /// One format's generated index: where a version is stored and how a
+    /// client reads the list of versions.
+    struct IndexCase {
+        format: &'static str,
+        router: fn() -> axum::Router<crate::api::SharedState>,
+        name: &'static str,
+        /// `{v}` is the version.
+        path: &'static str,
+        metadata: serde_json::Value,
+        /// Below `/{repo_key}/`.
+        index: String,
+        /// The index is read with this POST body, not a GET.
+        post: Option<&'static str>,
+        /// The index names only the newest version that is not held.
+        newest_only: bool,
+    }
+
+    fn index_cases() -> Vec<IndexCase> {
+        use crate::api::handlers as h;
+        let none = serde_json::json!({});
+        let case = |format: &'static str,
+                    router: fn() -> axum::Router<crate::api::SharedState>,
+                    name: &'static str,
+                    path: &'static str,
+                    index: &str| IndexCase {
+            format,
+            router,
+            name,
+            path,
+            metadata: none.clone(),
+            index: index.to_string(),
+            post: None,
+            newest_only: false,
+        };
+        vec![
+            case(
+                "cargo",
+                h::cargo::router,
+                "heldpkg",
+                "heldpkg/{v}/heldpkg-{v}.crate",
+                "index/he/ld/heldpkg",
+            ),
+            case(
+                "rubygems",
+                h::rubygems::router,
+                "heldpkg",
+                "heldpkg-{v}/heldpkg-{v}.gem",
+                "specs.4.8.gz",
+            ),
+            case(
+                "hex",
+                h::hex::router,
+                "heldpkg",
+                "heldpkg/{v}/heldpkg-{v}.tar",
+                "versions",
+            ),
+            case(
+                "nuget",
+                h::nuget::router,
+                "heldpkg",
+                "heldpkg/{v}/heldpkg.{v}.nupkg",
+                "v3/flatcontainer/heldpkg/index.json",
+            ),
+            case(
+                "composer",
+                h::composer::router,
+                "acme/heldpkg",
+                "acme/heldpkg/{v}/heldpkg-{v}.zip",
+                "p2/acme/heldpkg.json",
+            ),
+            case(
+                "npm",
+                h::npm::router,
+                "heldpkg",
+                "heldpkg/{v}/heldpkg-{v}.tgz",
+                "heldpkg",
+            ),
+            case(
+                "cocoapods",
+                h::cocoapods::router,
+                "heldpkg",
+                "heldpkg/{v}/heldpkg-{v}.tar.gz",
+                &crate::formats::cocoapods::cdn_index_file_name("heldpkg"),
+            ),
+            case(
+                "cocoapods",
+                h::cocoapods::router,
+                "heldpkg",
+                "heldpkg/{v}/heldpkg-{v}.tar.gz",
+                "all_specs",
+            ),
+            case(
+                "puppet",
+                h::puppet::router,
+                "acme-heldpkg",
+                "acme-heldpkg/{v}/acme-heldpkg-{v}.tar.gz",
+                "v3/releases?module=acme-heldpkg",
+            ),
+            IndexCase {
+                newest_only: true,
+                ..case(
+                    "vscode",
+                    h::vscode::router,
+                    "acme.heldpkg",
+                    "acme/heldpkg/acme.heldpkg-{v}.vsix",
+                    "api/extensions/acme/heldpkg/latest",
+                )
+            },
+            IndexCase {
+                metadata: serde_json::json!({"groupId": "com.acme", "artifactId": "heldpkg"}),
+                ..case(
+                    "maven",
+                    h::maven::router,
+                    "heldpkg",
+                    "com/acme/heldpkg/{v}/heldpkg-{v}.jar",
+                    "com/acme/heldpkg/maven-metadata.xml",
+                )
+            },
+            IndexCase {
+                metadata: serde_json::json!({
+                    "publisher": "acme",
+                    "extension_name": "heldpkg",
+                    "engine": "^1.75.0",
+                }),
+                post: Some(
+                    r#"{"filters":[{"criteria":[],"pageNumber":1,"pageSize":50}],"flags":1}"#,
+                ),
+                ..case(
+                    "vscode",
+                    h::vscode::router,
+                    "acme.heldpkg",
+                    "acme/heldpkg/acme.heldpkg-{v}.vsix",
+                    "gallery/extensionquery",
+                )
+            },
+        ]
+    }
+
+    /// Which of `versions` the index lists. The body is searched as bytes, and
+    /// inflated first when it is a gzip document (RubyGems, Hex). A yanked
+    /// line of a Cargo index does not count.
+    async fn listed(fx: &tdh::Fixture, case: &IndexCase, versions: &[&str]) -> Vec<bool> {
+        use std::io::Read as _;
+        let uri = format!("/{}/{}", fx.repo_key, case.index);
+        let request = match case.post {
+            Some(body) => tdh::post(uri, "application/json", Bytes::from_static(body.as_bytes())),
+            None => tdh::get(uri),
+        };
+        let (_, body) = tdh::send(fx.router_with_auth((case.router)()), request).await;
+        let mut text = Vec::new();
+        if body.starts_with(&[0x1f, 0x8b]) {
+            flate2::read::GzDecoder::new(&body[..])
+                .read_to_end(&mut text)
+                .expect("gzip index");
+        } else {
+            text.extend_from_slice(&body);
+        }
+        let text = String::from_utf8_lossy(&text);
+        let text: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.contains(r#""yanked":true"#))
+            .collect();
+        let text = text.join("\n");
+        versions.iter().map(|v| text.contains(v)).collect()
+    }
+
+    /// Every generated index of a hosted repository leaves out a held version
+    /// (Cargo lists it as yanked) and lists it again after the release. The
+    /// index of a virtual repository keeps listing it, also when every version
+    /// is held, so that no other member's version is chosen in its place.
+    /// The versions are unusual so that no other text in an index matches.
+    #[tokio::test]
+    async fn generated_indexes_leave_out_held_versions() {
+        use sha2::Digest;
+        const VERSIONS: [&str; 2] = ["41.7.3", "42.8.5"];
+        let mut wrong = Vec::new();
+        let runs = index_cases()
+            .into_iter()
+            .map(|case| (case, "local"))
+            // The CocoaPods index is refused for a virtual repository. The
+            // virtual VS Code gallery leaves held versions out, but no other
+            // member's extension takes their place (tested in `vscode.rs`).
+            .chain(
+                index_cases()
+                    .into_iter()
+                    .filter(|case| !["cocoapods", "vscode"].contains(&case.format))
+                    .map(|case| (case, "virtual")),
+            );
+        for (case, repo_type) in runs {
+            let Some(fx) = tdh::Fixture::setup(repo_type, case.format).await else {
+                return;
+            };
+            // The VS Code gallery answers for public repositories only.
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            let member = if repo_type == "virtual" {
+                let member = tdh::create_repo(&fx.pool, "local", case.format).await;
+                tdh::publish_repo(&fx.pool, member.0).await;
+                tdh::link_virtual_member(&fx.pool, fx.repo_id, member.0, 1).await;
+                Some(member)
+            } else {
+                None
+            };
+            let hosted = match &member {
+                Some((id, key, dir)) => tdh::make_repo_info(*id, key, dir, "local", None),
+                None => fx.repo_info("local", None),
+            };
+            let mut ids = Vec::new();
+            for version in VERSIONS {
+                let path = case.path.replace("{v}", version);
+                let content = format!("content of {path}");
+                let id = tdh::seed_artifact_with_checksum(
+                    &fx.state,
+                    &fx.pool,
+                    &hosted,
+                    &format!("held-index/{path}"),
+                    &path,
+                    case.name,
+                    version,
+                    "application/octet-stream",
+                    Bytes::from(content.clone()),
+                    fx.user_id,
+                    &format!("{:x}", sha2::Sha256::digest(content.as_bytes())),
+                )
+                .await;
+                let mut metadata = case.metadata.clone();
+                metadata["version"] = serde_json::json!(version);
+                sqlx::query(
+                    "INSERT INTO artifact_metadata (artifact_id, format, metadata) \
+                     VALUES ($1, $2, $3)",
+                )
+                .bind(id)
+                .bind(case.format)
+                .bind(metadata)
+                .execute(&fx.pool)
+                .await
+                .expect("seed artifact_metadata");
+                ids.push(id);
+            }
+
+            let to_hold = if member.is_some() {
+                &ids[..]
+            } else {
+                &ids[1..]
+            };
+            let before = listed(&fx, &case, &VERSIONS).await;
+            let mut statuses = Vec::new();
+            for id in to_hold {
+                let request = quarantine_req(*id, "{}");
+                statuses.push(tdh::send(admin_router(&fx), request).await.0);
+            }
+            let held = listed(&fx, &case, &VERSIONS).await;
+            // Maven clients read these two instead of the list.
+            let newest = ["<latest>42.8.5</latest>", "<release>42.8.5</release>"];
+            let newest_held = listed(&fx, &case, &newest).await;
+            for id in to_hold {
+                let request = tdh::post(
+                    format!("/{id}/release"),
+                    "application/json",
+                    Bytes::from_static(b"{}"),
+                );
+                statuses.push(tdh::send(admin_router(&fx), request).await.0);
+            }
+            let released = listed(&fx, &case, &VERSIONS).await;
+
+            if let Some((id, _, dir)) = &member {
+                tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+            }
+            fx.teardown().await;
+
+            assert!(
+                statuses.iter().all(|status| *status == StatusCode::OK),
+                "{} {repo_type}: {statuses:?}",
+                case.format
+            );
+            let while_held = match (repo_type, case.format) {
+                ("local", _) => [true, false],
+                // Composer reads one package from the first member that has it,
+                // so a version left out there cannot come from another one.
+                (_, "composer") => [false, false],
+                _ => [true, true],
+            };
+            let seen = [before, held, released];
+            let not_held = if case.newest_only {
+                [false, true]
+            } else {
+                [true, true]
+            };
+            if seen != [not_held, while_held, not_held] {
+                wrong.push((case.format, repo_type, seen));
+            }
+            if case.format == "maven" {
+                assert_eq!(newest_held, [repo_type == "virtual"; 2], "{repo_type}");
+            }
+        }
+        assert!(wrong.is_empty(), "listed before, held, released: {wrong:?}");
+    }
 }
 
 #[derive(OpenApi)]
@@ -1576,6 +2478,10 @@ mod release_binding_tests {
     const B1: &[u8] = b"release-binding B1: the bytes the admin reviewed";
     const B2: &[u8] = b"release-binding B2: bytes swapped in after review";
     const PATH: &str = "bound/held.bin";
+    /// An ordinary file whose path has the shape of an OCI manifest row. It is
+    /// bound like any other file, also in an OCI repository: the generic
+    /// upload route writes there too, and no tag push writes this path.
+    const MANIFEST_SHAPED_PATH: &str = "app/manifest.json";
 
     fn sha(b: &[u8]) -> String {
         hex::encode(Sha256::digest(b))
@@ -1623,13 +2529,13 @@ mod release_binding_tests {
         .await
     }
 
-    async fn row(fx: &tdh::Fixture) -> (Uuid, String, Option<String>) {
+    async fn row(fx: &tdh::Fixture, path: &str) -> (Uuid, String, Option<String>) {
         sqlx::query_as(
             "SELECT id, checksum_sha256::text, quarantine_status FROM artifacts \
              WHERE repository_id = $1 AND path = $2",
         )
         .bind(fx.repo_id)
-        .bind(PATH)
+        .bind(path)
         .fetch_one(&fx.pool)
         .await
         .expect("artifact row")
@@ -1641,7 +2547,17 @@ mod release_binding_tests {
 
     #[tokio::test]
     async fn release_without_digest_does_not_release_bytes_swapped_after_review() {
-        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+        for (format, path) in [
+            ("generic", PATH),
+            ("generic", MANIFEST_SHAPED_PATH),
+            ("docker", MANIFEST_SHAPED_PATH),
+        ] {
+            swapped_bytes_stay_held(format, path).await;
+        }
+    }
+
+    async fn swapped_bytes_stay_held(format: &str, path: &str) {
+        let Some(fx) = tdh::Fixture::setup("local", format).await else {
             return;
         };
         // The publisher is the fixture user: an ordinary `developer` of the
@@ -1666,8 +2582,8 @@ mod release_binding_tests {
         .expect("enable quarantine");
         crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
 
-        let put_uri = format!("/api/v1/repositories/{}/artifacts/{PATH}", fx.repo_key);
-        let dl_uri = format!("/api/v1/repositories/{}/download/{PATH}", fx.repo_key);
+        let put_uri = format!("/api/v1/repositories/{}/artifacts/{path}", fx.repo_key);
+        let dl_uri = format!("/api/v1/repositories/{}/download/{path}", fx.repo_key);
         let octet = ("content-type", "application/octet-stream".to_string());
 
         // 1. Publisher uploads B1; it is held.
@@ -1682,7 +2598,7 @@ mod release_binding_tests {
         .await;
         eprintln!("[publisher] PUT B1 -> {s} {}", text(&b));
         assert!(s.is_success(), "upload B1: {s}");
-        let (id1, sum1, q1) = row(&fx).await;
+        let (id1, sum1, q1) = row(&fx, path).await;
         eprintln!(
             "after B1: id={id1} checksum={} quarantine_status={q1:?}",
             sum1.trim()
@@ -1733,7 +2649,7 @@ mod release_binding_tests {
             text(&b)
         );
         assert!(s.is_success(), "overwrite with B2: {s}");
-        let (id2, sum2, q2) = row(&fx).await;
+        let (id2, sum2, q2) = row(&fx, path).await;
         eprintln!(
             "after B2: same row id = {}, checksum = sha256(B2): {}, quarantine_status={q2:?}",
             id1 == id2,
@@ -1769,7 +2685,7 @@ mod release_binding_tests {
             &[("content-type", "application/json".to_string())],
         )
         .await;
-        let (_, _, q_after_bound) = row(&fx).await;
+        let (_, _, q_after_bound) = row(&fx, path).await;
         eprintln!(
             "control: [admin] POST release with expected_digest=sha256(B1) -> {s_bound} {} ; status now {q_after_bound:?}",
             text(&b)
@@ -1784,7 +2700,7 @@ mod release_binding_tests {
         // 4. The finding: the administrator releases as the web UI does for a
         // non-OCI artifact, with no body.
         let (s_rel, b_rel) = send(&fx, &admin, "POST", release_uri.clone(), None, &[]).await;
-        let (_, sum_after, q_after) = row(&fx).await;
+        let (_, sum_after, q_after) = row(&fx, path).await;
         eprintln!(
             "[admin] POST release, no body (the UI path for non-OCI) -> {s_rel} {} ; \
              row status now {q_after:?}, row checksum = sha256(B2): {}",
@@ -1865,7 +2781,7 @@ mod release_binding_tests {
         }
         assert!(
             failures.is_empty(),
-            "quarantine release not bound to the reviewed bytes:\n{}",
+            "{format} {path}: quarantine release not bound to the reviewed bytes:\n{}",
             failures.join("\n")
         );
         assert_eq!(
@@ -1932,7 +2848,7 @@ mod release_binding_tests {
         )
         .await;
         assert!(s.is_success(), "upload B1: {s}");
-        let (id, _, held) = row(&fx).await;
+        let (id, _, held) = row(&fx, PATH).await;
         let (s_rel, b) = send(
             &fx,
             &admin,
@@ -1942,7 +2858,7 @@ mod release_binding_tests {
             &[],
         )
         .await;
-        let (_, _, after) = row(&fx).await;
+        let (_, _, after) = row(&fx, PATH).await;
         let (s_dl, served) = send(
             &fx,
             &publisher,

@@ -77,6 +77,14 @@ struct RequestAttributes {
     /// (#4987): for audit attribution (`PROXY_SCAN_BLOCKED`), never a span
     /// attribute, log field or metric label.
     api_token_id: Cell<Option<uuid::Uuid>>,
+    /// The families that end the access token the request authenticated with,
+    /// when it did (GHSA-232w-gqv5-g79g): a download ticket is bound to them.
+    /// Never a span attribute, log field or metric label.
+    session_family_ids: RefCell<Vec<uuid::Uuid>>,
+    /// Whether the request presented a JWT that a credential exchange minted
+    /// without a scope ceiling (GHSA-vjh7-jmh2-45xr). Read by the token-mint
+    /// ceilings; never a span attribute, log field or metric label.
+    exchanged_jwt: Cell<bool>,
 }
 
 tokio::task_local! {
@@ -139,6 +147,20 @@ pub fn record_api_token(token_id: uuid::Uuid) {
     let _ = REQUEST_ATTRIBUTES.try_with(|attrs| attrs.api_token_id.set(Some(token_id)));
 }
 
+/// Record that this request presented an unscoped JWT from a credential
+/// exchange. Called where verified claims become the principal. A no-op outside
+/// a request scope, which every production request has.
+pub fn record_exchanged_jwt() {
+    let _ = REQUEST_ATTRIBUTES.try_with(|attrs| attrs.exchanged_jwt.set(true));
+}
+
+/// Whether [`record_exchanged_jwt`] was called for the request in flight.
+pub fn presented_exchanged_jwt() -> bool {
+    REQUEST_ATTRIBUTES
+        .try_with(|attrs| attrs.exchanged_jwt.get())
+        .unwrap_or(false)
+}
+
 /// The API token id recorded by [`record_api_token`] for the request in
 /// flight, if any.
 pub fn recorded_api_token() -> Option<uuid::Uuid> {
@@ -146,6 +168,23 @@ pub fn recorded_api_token() -> Option<uuid::Uuid> {
         .try_with(|attrs| attrs.api_token_id.get())
         .ok()
         .flatten()
+}
+
+/// Record the families that end the access token this request authenticated
+/// with (`Claims::session_families`), none for one that belongs to no session.
+/// Called where verified claims become the request's principal; the last call
+/// wins. A no-op outside a request scope.
+pub fn record_session_families(families: impl Iterator<Item = uuid::Uuid>) {
+    let _ = REQUEST_ATTRIBUTES
+        .try_with(|attrs| *attrs.session_family_ids.borrow_mut() = families.collect());
+}
+
+/// The families recorded by [`record_session_families`] for the request in
+/// flight, if any.
+pub fn recorded_session_families() -> Vec<uuid::Uuid> {
+    REQUEST_ATTRIBUTES
+        .try_with(|attrs| attrs.session_family_ids.borrow().clone())
+        .unwrap_or_default()
 }
 
 /// Record the proxy-cache outcome of this request. `outcome` is one of the

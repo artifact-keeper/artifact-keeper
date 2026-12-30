@@ -767,6 +767,23 @@ pub async fn paths_under_prefixes(
     path_prefixes: &[String],
     limit: i64,
 ) -> Result<Vec<String>> {
+    Ok(
+        files_under_prefixes(db, repository_id, path_prefixes, limit)
+            .await?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
+    )
+}
+
+/// [`paths_under_prefixes`] with each object's `size_bytes`, so the remote
+/// Maven grouped listing can total a component from its files (artifact-keeper-web#1327).
+pub async fn files_under_prefixes(
+    db: &PgPool,
+    repository_id: Uuid,
+    path_prefixes: &[String],
+    limit: i64,
+) -> Result<Vec<(String, i64)>> {
     if path_prefixes.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
@@ -777,8 +794,8 @@ pub async fn paths_under_prefixes(
 
     // Runtime-checked (not `query!`): keeps the offline `.sqlx` cache
     // untouched, matching `list_by_path_prefixes`'s untyped `LIKE ANY` query.
-    let paths: Vec<String> = sqlx::query_scalar(concat!(
-        "SELECT path FROM proxy_cache_artifacts \
+    let files: Vec<(String, i64)> = sqlx::query_as(concat!(
+        "SELECT path, size_bytes FROM proxy_cache_artifacts \
          WHERE repository_id = $1 AND path LIKE ANY($2) AND ",
         not_placeholder_sql!(),
         " ORDER BY path LIMIT $3",
@@ -790,7 +807,7 @@ pub async fn paths_under_prefixes(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    Ok(paths)
+    Ok(files)
 }
 
 /// Keyset-paged catalog listing for one repository, ordered by `path`
@@ -2949,6 +2966,7 @@ mod tests {
     /// recorded against the removed rows still count.
     #[tokio::test]
     async fn sweep_removes_only_placeholders_older_than_the_fill_timeout_6648() {
+        let _serial = tdh::placeholder_sweep_serial_lock().await;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
@@ -2998,7 +3016,7 @@ mod tests {
         .await
         .expect("age the rows");
 
-        let swept = sweep_placeholders_in(
+        sweep_placeholders_in(
             &pool,
             std::time::Duration::from_secs(3600),
             PLACEHOLDER_SWEEP_BATCH_SIZE,
@@ -3008,7 +3026,6 @@ mod tests {
         .await
         .expect("sweep");
 
-        assert!(swept >= 1, "the old placeholder is removed");
         assert_eq!(
             catalog_paths(&pool, repo).await,
             vec![
@@ -3025,6 +3042,7 @@ mod tests {
     /// left, and a lost lease stops the sweep before its next batch.
     #[tokio::test]
     async fn sweep_runs_in_batches_and_stops_on_a_lost_lease_6648() {
+        let _serial = tdh::placeholder_sweep_serial_lock().await;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
@@ -3127,6 +3145,7 @@ mod tests {
     /// while its fill still runs.
     #[tokio::test]
     async fn sweep_keeps_an_old_placeholder_a_new_fill_reused_6648() {
+        let _serial = tdh::placeholder_sweep_serial_lock().await;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };

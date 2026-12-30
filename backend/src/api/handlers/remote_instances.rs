@@ -322,12 +322,33 @@ fn validate_proxy_path(path: &str) -> Result<()> {
             "Proxy path must not contain a URL scheme or protocol-relative prefix".into(),
         ));
     }
-    // Reject path traversal attempts
-    if path.contains("..") {
+    // The path is joined into the target URL as it is: a `?` or `#` would end
+    // it early, a `\` is read as `/` and a control character is dropped, so
+    // the checks below would see another path than the one requested.
+    if path.contains(['?', '#', '\\']) || path.contains(|c: char| c.is_ascii_control()) {
+        return Err(AppError::Validation(
+            "Proxy path must not contain '?', '#', '\\' or control characters".into(),
+        ));
+    }
+    // Reject path traversal attempts, on the path the remote decodes. URL
+    // parsing folds `.` as well as `..`, in every encoded spelling, and drops
+    // spaces at the end.
+    let decoded = crate::services::proxy_service::fully_decoded_path(path.trim_end());
+    if decoded
+        .split(['/', '\\'])
+        .any(crate::services::proxy_service::is_dot_segment)
+    {
         return Err(AppError::Validation(
             "Proxy path must not contain path traversal sequences".into(),
         ));
     }
+    require_allowed_route(path)
+}
+
+/// The relay's allow-list: `api/` and `health` on the remote, and not the
+/// remote's own instance registry. Applied to the caller's path and again to
+/// the path that is really sent ([`relay_target`]).
+fn require_allowed_route(path: &str) -> Result<()> {
     // Only allow proxying to /api/ paths on the remote instance
     let normalized = path.trim_start_matches('/');
     if !normalized.starts_with("api/") && !normalized.starts_with("health") {
@@ -338,8 +359,10 @@ fn validate_proxy_path(path: &str) -> Result<()> {
     // Refuse relay-of-relay: the remote's own `/api/v1/instances` surface
     // (instance management and its proxy) must not be reachable through this
     // relay, otherwise one relay could chain to another server. Compare on a
-    // lowercased, slash-collapsed form so `api//v1/Instances/` is caught too.
-    let collapsed = normalized
+    // decoded, lowercased, slash-collapsed form so `api//v1/Instances/` and
+    // `api/v1/%69nstances` are caught too.
+    let decoded = crate::services::proxy_service::fully_decoded_path(normalized.trim_end());
+    let collapsed = decoded
         .split('/')
         .filter(|seg| !seg.is_empty())
         .collect::<Vec<_>>()
@@ -358,6 +381,56 @@ fn validate_proxy_path(path: &str) -> Result<()> {
 /// Build the full target URL on the remote instance.
 fn build_target_url(base: &str, path: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), path)
+}
+
+/// The URL one relayed request goes to, checked as the URL parser reads it
+/// (GHSA-34wp-89ww-mq7v).
+///
+/// [`validate_proxy_path`] judges the caller's text, but the parser rewrites
+/// that text: it drops tabs, newlines and trailing spaces, reads `\` as `/`,
+/// ends the path at `?` or `#`, and resolves `.` and `..` segments, also
+/// percent-encoded ones. So the allow-list runs again on the parsed path, which
+/// must also still lie under the path of the registered base URL. It runs on
+/// the fully percent-decoded form, because a proxy in front of the remote may
+/// decode an escape that the parser keeps.
+fn relay_target(base: &str, path: &str, query: Option<&str>) -> Result<String> {
+    let refuse = |reason: &str| AppError::Validation(format!("Proxy path {reason}"));
+    let parse =
+        |url: &str| url::Url::parse(url).map_err(|_| refuse("does not form a valid target URL"));
+    let base_url = parse(base)?;
+    let target = parse(&build_target_url(base, path))?;
+    if target.query().is_some() || target.fragment().is_some() {
+        return Err(refuse("must not contain a query or fragment delimiter"));
+    }
+    let sent = target
+        .path()
+        .strip_prefix(base_url.path().trim_end_matches('/'))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|_| target.origin() == base_url.origin())
+        .ok_or_else(|| refuse("must stay under the remote instance's URL"))?;
+    let sent = decode_fully(sent)
+        .ok_or_else(|| refuse("is percent-encoded too many times"))?
+        .replace('\\', "/");
+    if sent.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return Err(refuse("must not contain path traversal sequences"));
+    }
+    require_allowed_route(&sent)?;
+    Ok(append_query(target.into(), query))
+}
+
+/// `path` with its percent-escapes decoded until none is left, or `None` when
+/// that takes more than a few rounds. Only for checking, never for sending.
+fn decode_fully(path: &str) -> Option<String> {
+    let mut path = path.to_string();
+    for _ in 0..5 {
+        let decoded =
+            String::from_utf8_lossy(&urlencoding::decode_binary(path.as_bytes())).into_owned();
+        if decoded == path {
+            return Some(path);
+        }
+        path = decoded;
+    }
+    None
 }
 
 /// Append the caller's raw query string (as received, still percent-encoded)
@@ -467,8 +540,9 @@ fn reqwest_to_axum(
 }
 
 /// Shared proxy dispatch for all five verbs. Validates the sub-path, resolves
-/// the decrypted remote URL + API key, forwards the request to the remote
-/// instance and streams the response back. `body` is `Some` only for verbs
+/// the decrypted remote URL + API key, checks the resulting target URL
+/// ([`relay_target`]), forwards the request to the remote instance and streams
+/// the response back. `body` is `Some` only for verbs
 /// that carry a request body (POST/PUT/PATCH); it is attached zero-copy via
 /// [`reqwest::Body::from`] with the caller's content-type (JSON when absent).
 /// The caller's raw query string is appended to the target URL.
@@ -506,7 +580,7 @@ async fn send_proxy_request(
     };
 
     let (url, api_key) = RemoteInstanceService::get_decrypted(&state.db, id, auth.user_id).await?;
-    let target = append_query(build_target_url(&url, path), query);
+    let target = relay_target(&url, path, query)?;
 
     // Absolute deadline for the entire relay (headers + full body transfer).
     let deadline = tokio::time::Instant::now() + proxy_total_timeout();
@@ -1200,6 +1274,10 @@ mod tests {
             "api/v1/instances/".to_string(),
             format!("api//v1/Instances/{id}"),
             "api/V1/INSTANCES".to_string(),
+            // Decoded once by the router, once more by the remote.
+            format!("api/v1/%69nstances/{id}/proxy/health"),
+            format!("api/v1%2Finstances/{id}"),
+            "api/v1/instances ".to_string(),
         ] {
             let err = validate_proxy_path(&path).expect_err(&path);
             assert!(
@@ -1209,9 +1287,41 @@ mod tests {
         }
     }
 
+    /// Every spelling URL parsing folds is refused, whatever stands around it.
+    /// `api/v1/./instances/x` reached the remote's relay past the check above.
+    #[test]
+    fn test_validate_proxy_path_refuses_every_dot_segment() {
+        for path in [
+            "api/v1/./instances/x",
+            "api/v1/%2e/instances/x",
+            "api/v1/x/../instances/x",
+            "api/v1/x/%2e%2e/instances/x",
+            "api/v1/x/.%2E/instances/x",
+            "api/v1/x/%252e%252e/instances/x",
+            "api/v1/x%2f..%2finstances/x",
+            "api/../admin",
+            "health/..",
+            "api/v1/x/.. ",
+            // Not a dot segment as written, but one, or a cut, to the parser.
+            "api/v1/x\\..\\instances",
+            "api/v1/.\t./instances/x",
+            "api/v1/instances?x",
+            "api/v1/instances#x",
+        ] {
+            assert!(
+                matches!(validate_proxy_path(path), Err(AppError::Validation(_))),
+                "{path:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_validate_proxy_path_still_allows_regular_paths() {
         for path in [
+            // Dots inside a name, and an escape meant for the remote.
+            "api/v1/repositories/my..repo",
+            "api/v1/repositories/r/artifacts/a%2Fb-1.0..tgz",
+            "api/v1/repositories/r/artifacts/.hidden/x%3Fy",
             "api/v1/repositories",
             "/api/v1/repositories/my-repo",
             "api/v1/instances-stats",

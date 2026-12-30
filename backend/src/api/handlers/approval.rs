@@ -23,6 +23,7 @@ use crate::api::handlers::repositories::{
 use crate::api::middleware::auth::{AuthExtension, WRITE_ARTIFACTS_SCOPE};
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
+use crate::models::repository::RepositoryVisibility;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
 };
@@ -160,15 +161,24 @@ struct ApprovalRow {
     // Joined columns
     source_repo_key: Option<String>,
     target_repo_key: Option<String>,
+    target_visibility: Option<RepositoryVisibility>,
     requested_by_username: Option<String>,
     reviewed_by_username: Option<String>,
 }
 
 impl ApprovalRow {
-    /// [`Self::into_response`], without the actor usernames unless
-    /// `names_visible` (see [`actor_names_visible`]).
-    fn into_response_for(self, names_visible: bool) -> ApprovalResponse {
+    /// [`Self::into_response`] as a reader of the source repository may see
+    /// it. Without `target_readable` the target's key is blank, as in the
+    /// promotion history (#4418), and the policy result is left out: it was
+    /// evaluated for that target and counts the findings still open there.
+    /// Without `names_visible` (see [`actor_names_visible`]) the actor
+    /// usernames are left out.
+    fn into_response_for(self, names_visible: bool, target_readable: bool) -> ApprovalResponse {
         let mut response = self.into_response();
+        if !target_readable {
+            response.target_repository = String::new();
+            response.policy_result = None;
+        }
         if !names_visible {
             response.requested_by_username = None;
             response.reviewed_by_username = None;
@@ -579,6 +589,29 @@ async fn actor_names_visible(
     }
 }
 
+/// The approvals in `rows` as this caller may see them. Every read route goes
+/// through here. `source_repo_id` is the source the caller was checked
+/// against, `None` for the unfiltered listing of an instance administrator.
+async fn approval_responses_for(
+    state: &SharedState,
+    auth: &AuthExtension,
+    source_repo_id: Option<Uuid>,
+    rows: Vec<ApprovalRow>,
+) -> Vec<ApprovalResponse> {
+    let names_visible = actor_names_visible(state, auth, source_repo_id).await;
+    let targets: Vec<(Uuid, RepositoryVisibility)> = rows
+        .iter()
+        .filter_map(|r| Some((r.target_repo_id, r.target_visibility?)))
+        .collect();
+    let readable = super::last_promotion::readable_repo_ids(&state.db, targets, Some(auth)).await;
+    rows.into_iter()
+        .map(|r| {
+            let target_readable = readable.contains(&r.target_repo_id);
+            r.into_response_for(names_visible, target_readable)
+        })
+        .collect()
+}
+
 const SELECT_APPROVAL: &str = r#"
     SELECT
         pa.id,
@@ -596,6 +629,7 @@ const SELECT_APPROVAL: &str = r#"
         pa.artifact_checksum_sha256,
         sr.key AS source_repo_key,
         tr.key AS target_repo_key,
+        tr.visibility AS target_visibility,
         requester.username AS requested_by_username,
         reviewer.username AS reviewed_by_username
     FROM promotion_approvals pa
@@ -885,7 +919,7 @@ pub async fn request_approval(
         ("source_repository" = Option<String>, Query, description = "Filter by source repository key"),
     ),
     responses(
-        (status = 200, description = "Pending approval requests", body = ApprovalListResponse),
+        (status = 200, description = "Pending approval requests. The key of a target repository the caller cannot read is an empty string.", body = ApprovalListResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -955,13 +989,9 @@ pub async fn list_pending_approvals(
     };
 
     let total_pages = compute_approval_total_pages(total, per_page);
-    let names_visible = actor_names_visible(&state, &auth, source_repo_id).await;
 
     Ok(Json(ApprovalListResponse {
-        items: rows
-            .into_iter()
-            .map(|r| r.into_response_for(names_visible))
-            .collect(),
+        items: approval_responses_for(&state, &auth, source_repo_id, rows).await,
         pagination: Pagination {
             page,
             per_page,
@@ -981,7 +1011,7 @@ pub async fn list_pending_approvals(
         ("id" = Uuid, Path, description = "Approval request ID"),
     ),
     responses(
-        (status = 200, description = "Approval request details", body = ApprovalResponse),
+        (status = 200, description = "Approval request details. When the caller cannot read the target repository, its key is an empty string and `policy_result` is null.", body = ApprovalResponse),
         (status = 404, description = "Approval request not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -1014,8 +1044,12 @@ pub async fn get_approval(
     )
     .await?;
 
-    let names_visible = actor_names_visible(&state, &auth, Some(row.source_repo_id)).await;
-    Ok(Json(row.into_response_for(names_visible)))
+    let source_repo_id = Some(row.source_repo_id);
+    approval_responses_for(&state, &auth, source_repo_id, vec![row])
+        .await
+        .pop()
+        .map(Json)
+        .ok_or_else(|| AppError::NotFound("Approval request not found".to_string()))
 }
 
 /// Approve a pending promotion request. Admin-only.
@@ -1227,28 +1261,34 @@ pub async fn approve_promotion(
     // Unlike the REST handlers (which return 200 + promoted:false), the approval
     // execute path returns 403 with the violations: a rule-blocked approval must
     // NOT execute the copy/insert, so it fails like a rejected promotion.
-    if !req.skip_policy_check {
+    // The promotion policy gate, run here and again where the copy is
+    // recorded (`SourceHoldScope::with_promotion_policy`).
+    let promotion_policy = if req.skip_policy_check {
+        None
+    } else {
+        Some(
+            crate::services::promotion_policy_service::PromotionGateContext {
+                target_repository_id: target_repo.id,
+                promoter_may_acknowledge: super::promotion::promoter_may_acknowledge(
+                    &state.db,
+                    &auth,
+                    target_repo.id,
+                )
+                .await,
+            },
+        )
+    };
+    if let Some(gate) = promotion_policy {
         // The severity policy ran when the request was made, and what it read can
         // have changed: an acknowledgement revoked or lapsed since then must not
         // keep passing (#5153). Refused on the condition promotion refuses on, so a
         // violation that only warns there, such as `max_artifact_age_days` passed
         // during review, does not refuse here. Refused with the violations, like a
         // rule, and the reviewer can override with `skip_policy_check`.
-        let may_acknowledge =
-            super::promotion::promoter_may_acknowledge(&state.db, &auth, target_repo.id).await;
         let policy = crate::services::promotion_policy_service::PromotionPolicyService::new(
             state.db.clone(),
         )
-        .evaluate_promotion(
-            approval.artifact_id,
-            source_repo.id,
-            Some(
-                crate::services::promotion_policy_service::PromotionGateContext {
-                    target_repository_id: target_repo.id,
-                    promoter_may_acknowledge: may_acknowledge,
-                },
-            ),
-        )
+        .evaluate_promotion(approval.artifact_id, source_repo.id, Some(gate))
         .await?;
         if !policy.passed && policy.action == crate::models::sbom::PolicyAction::Block {
             let detail = policy
@@ -1270,7 +1310,7 @@ pub async fn approve_promotion(
                 approval.artifact_id,
                 source_repo.id,
                 target_repo.id,
-                may_acknowledge,
+                gate.promoter_may_acknowledge,
             )
             .await?;
         if !failing.is_empty() {
@@ -1314,6 +1354,26 @@ pub async fn approve_promotion(
         &target_repo.storage_backend,
         &artifact.storage_key,
         &artifact.checksum_sha256,
+    )
+    .await?;
+
+    // GHSA-2f3m-rx6c-qp6f: the copy writes the source's storage key, which
+    // can be the trashed target release's own key; refuse a swap before it.
+    super::refuse_trashed_release_swap(
+        &state.db,
+        &target_repo.format,
+        target_repo.id,
+        &artifact.path,
+        artifact.checksum_sha256.trim(),
+    )
+    .await?;
+    // GHSA-2f3m-rx6c-qp6f: and the same release at another path (a Composer
+    // sha path, a case variant, a version spelling the client resolves alike).
+    super::refuse_copy_of_version_at_other_path(
+        &state.db,
+        &target_repo.format,
+        target_repo.id,
+        (&artifact.name, artifact.version.as_deref(), &artifact.path),
     )
     .await?;
 
@@ -1419,7 +1479,9 @@ pub async fn approve_promotion(
     // (which require an APPROVED + unconsumed row).
     let new_artifact_id = Uuid::new_v4();
     let promotion_id = Uuid::new_v4();
-    let hold_scope = hold_scope.with_image(oci_image.as_ref());
+    let hold_scope = hold_scope
+        .with_image(oci_image.as_ref())
+        .with_promotion_policy(promotion_policy);
     // Set when the transaction below is refused by a hold, for the audit.
     let held = std::sync::atomic::AtomicBool::new(false);
     let recorded: Result<()> = async {
@@ -1451,6 +1513,13 @@ pub async fn approve_promotion(
         crate::api::handlers::promotion::refuse_held_source_in_tx(&mut tx, &state.db, &hold_scope)
             .await
             .inspect_err(|_| held.store(true, std::sync::atomic::Ordering::Relaxed))?;
+        crate::api::handlers::promotion::guard_promoted_object(
+            &mut tx,
+            &*target_storage,
+            &target_repo.storage_location(),
+            &artifact.storage_key,
+        )
+        .await?;
 
         // NO-SCAN-ON-UPLOAD: an approved promotion copies an artifact whose own
         // scans gated the approval; it is not an upload (#4166 scope).
@@ -1751,7 +1820,7 @@ pub async fn reject_promotion(
         ("source_repository" = Option<String>, Query, description = "Filter by source repository key"),
     ),
     responses(
-        (status = 200, description = "Approval history", body = ApprovalListResponse),
+        (status = 200, description = "Approval history. The key of a target repository the caller cannot read is an empty string.", body = ApprovalListResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1826,13 +1895,9 @@ pub async fn list_approval_history(
         .map_err(|e| AppError::Database(e.to_string()))?;
 
     let total_pages = compute_approval_total_pages(total, per_page);
-    let names_visible = actor_names_visible(&state, &auth, source_repo_id).await;
 
     Ok(Json(ApprovalListResponse {
-        items: rows
-            .into_iter()
-            .map(|r| r.into_response_for(names_visible))
-            .collect(),
+        items: approval_responses_for(&state, &auth, source_repo_id, rows).await,
         pagination: Pagination {
             page,
             per_page,
@@ -1878,9 +1943,7 @@ pub struct ApprovalApiDoc;
 
 /// Normalize pagination parameters with defaults and bounds.
 fn normalize_approval_pagination(page: Option<u32>, per_page: Option<u32>) -> (u32, u32, i64) {
-    let page = page.unwrap_or(1).max(1);
-    let per_page = per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) = ak_gates::bounds::page_offset_within(page, per_page, 20, 0, 100);
     (page, per_page, offset)
 }
 
@@ -2438,6 +2501,7 @@ mod tests {
             artifact_checksum_sha256: Some("c".repeat(64)),
             source_repo_key: Some("staging-maven".to_string()),
             target_repo_key: Some("release-maven".to_string()),
+            target_visibility: None,
             requested_by_username: Some("ci-promoter".to_string()),
             reviewed_by_username: None,
         };
@@ -2469,6 +2533,7 @@ mod tests {
             artifact_checksum_sha256: None,
             source_repo_key: None,
             target_repo_key: None,
+            target_visibility: None,
             requested_by_username: None,
             reviewed_by_username: Some("release-captain".to_string()),
         };
@@ -3613,6 +3678,106 @@ mod tests {
             cleanup_user(&pool, owner).await;
         }
 
+        /// A reader of the source repository who cannot read the target gets
+        /// the approval without the target's key and without the policy result
+        /// evaluated for it, on all three read routes. A member of both
+        /// repositories and an administrator still get them.
+        #[tokio::test]
+        async fn test_approval_reads_mask_unreadable_target_db() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("apmask-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("apmask-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "s-apmask", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "t-apmask", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let requester = make_requester(&pool, "apmask").await;
+            let source_reader = make_requester(&pool, "apmasks").await;
+            let both_reader = make_requester(&pool, "apmaskb").await;
+            grant_repo(&pool, source_reader, src).await;
+            grant_repo(&pool, both_reader, src).await;
+            grant_repo(&pool, both_reader, tgt).await;
+            let state = tdh::build_state(pool.clone(), sdir.to_string_lossy().as_ref());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "apmask").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+            sqlx::query("UPDATE promotion_approvals SET policy_result = $1 WHERE id = $2")
+                .bind(serde_json::json!({ "passed": true }))
+                .bind(approval)
+                .execute(&pool)
+                .await
+                .expect("store policy result");
+
+            let mut seen = Vec::new();
+            for (caller, auth, reads_target) in [
+                (
+                    "source reader",
+                    tdh::make_auth(source_reader, "apmasks"),
+                    false,
+                ),
+                (
+                    "reader of both",
+                    tdh::make_auth(both_reader, "apmaskb"),
+                    true,
+                ),
+                ("admin", tdh::admin_auth(requester, "apmask"), true),
+            ] {
+                let one = get_approval(
+                    State(state.clone()),
+                    Extension(auth.clone()),
+                    Path(approval),
+                )
+                .await
+                .map(|r| vec![r.0]);
+                let pending = list_pending_approvals(
+                    State(state.clone()),
+                    Extension(auth.clone()),
+                    Query(PendingQuery {
+                        page: None,
+                        per_page: None,
+                        source_repository: Some(src_key.clone()),
+                    }),
+                )
+                .await
+                .map(|r| r.0.items);
+                let history = list_approval_history(
+                    State(state.clone()),
+                    Extension(auth),
+                    Query(ApprovalHistoryQuery {
+                        page: None,
+                        per_page: None,
+                        status: None,
+                        source_repository: Some(src_key.clone()),
+                    }),
+                )
+                .await
+                .map(|r| r.0.items);
+                for (route, result) in [("get", one), ("pending", pending), ("history", history)] {
+                    seen.push((caller, route, reads_target, result));
+                }
+            }
+            cleanup(&pool, &[src, tgt], requester).await;
+            cleanup_user(&pool, source_reader).await;
+            cleanup_user(&pool, both_reader).await;
+
+            for (caller, route, reads_target, result) in seen {
+                let items = result.unwrap_or_else(|e| panic!("{caller}, {route}: {e:?}"));
+                assert_eq!(items.len(), 1, "{caller}, {route}");
+                let item = &items[0];
+                assert_eq!(item.id, approval, "{caller}, {route}");
+                assert_eq!(item.source_repository, src_key, "{caller}, {route}");
+                let expected = if reads_target { tgt_key.as_str() } else { "" };
+                assert_eq!(item.target_repository, expected, "{caller}, {route}");
+                assert_eq!(
+                    item.policy_result.is_some(),
+                    reads_target,
+                    "{caller}, {route}: policy result"
+                );
+            }
+        }
+
         /// #2443: the unfiltered pending-approvals aggregate is admin-only; a
         /// non-admin gets 403 while an admin gets 200.
         #[tokio::test]
@@ -4004,6 +4169,63 @@ mod tests {
 
             cleanup(&pool, &[src, tgt], user).await;
             cleanup_user(&pool, requester).await;
+        }
+
+        /// GHSA-2f3m-rx6c-qp6f: approving a promotion of other bytes over a
+        /// trashed target release is refused before the copy, so the trashed
+        /// object (under the very key the copy writes) keeps its bytes and
+        /// its row stays restorable.
+        #[tokio::test]
+        async fn approval_over_trashed_target_release_keeps_it_immutable() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("trashap-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("trashap-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "trashap-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "trashap-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "trashap").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let target_storage = storage_for(&state, &pool, tgt).await;
+            let artifact = make_artifact(&pool, src, &storage, "trashap").await;
+            const TRASHED: &[u8] = b"trashed-release-original-bytes";
+            let key = tdh::seed_trashed_twin(&pool, tgt, &target_storage, artifact, TRASHED).await;
+            let requester = make_requester(&pool, "trashap").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            let res = approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(user)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: true,
+                    expected_checksum_sha256: None,
+                }),
+            )
+            .await;
+            let stored = tdh::stored_bytes(&target_storage, &key).await;
+            let tombstones: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND is_deleted",
+            )
+            .bind(tgt)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+
+            cleanup(&pool, &[src, tgt], user).await;
+            cleanup_user(&pool, requester).await;
+
+            assert!(
+                matches!(res, Err(AppError::Conflict(_))),
+                "approval over a trashed release must be refused: {:?}",
+                res.map(|_| ())
+            );
+            assert_eq!(&stored[..], TRASHED, "the trashed object is untouched");
+            assert_eq!(tombstones, 1, "the tombstone stays restorable");
         }
 
         /// An approval whose source artifact is held is refused with the
@@ -4719,6 +4941,249 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             panic!("neither a lock waiter on {holder_pid} nor an answer within 30 s");
+        }
+
+        /// A source trashed while an approve copies its bytes refuses the
+        /// approval, which stays pending: the row can no longer say whether it
+        /// was rejected before it went. The approve is held after its copy on
+        /// the request's own row, which it claims before it reads the source again.
+        #[tokio::test]
+        async fn an_approve_refuses_a_source_trashed_during_the_copy() {
+            let Some(pool) = crate::testing::try_pool_with(6).await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-gone-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-gone-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "gone-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "gone-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let reviewer = make_admin(&pool, "gone").await;
+            let requester = make_requester(&pool, "gone").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "gone").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+
+            let mut pause = pool.begin().await.expect("begin");
+            let (pid,): (i32,) = sqlx::query_as("SELECT pg_backend_pid()")
+                .fetch_one(&mut *pause)
+                .await
+                .expect("pid");
+            sqlx::query("SELECT id FROM promotion_approvals WHERE id = $1 FOR UPDATE")
+                .bind(approval)
+                .execute(&mut *pause)
+                .await
+                .expect("lock the request");
+            let approve = tokio::spawn(approve_promotion(
+                State(state.clone()),
+                Extension(admin_ext(reviewer)),
+                Path(approval),
+                Json(ReviewRequest {
+                    notes: None,
+                    skip_policy_check: true,
+                    expected_checksum_sha256: None,
+                }),
+            ));
+            let paused = wait_for_lock_waiter(&pool, pid, || approve.is_finished()).await;
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = 'rejected', is_deleted = true \
+                 WHERE id = $1",
+            )
+            .bind(artifact)
+            .execute(&pool)
+            .await
+            .expect("reject and trash the source");
+            pause.rollback().await.expect("release");
+            let res = tokio::time::timeout(std::time::Duration::from_secs(30), approve)
+                .await
+                .expect("the approve finishes")
+                .expect("approve task");
+            let review = approval_status(&pool, approval).await;
+            let copied = target_has_artifact(&pool, tgt, "gone").await;
+            let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE source_repository_id = $1")
+                .bind(tgt)
+                .execute(&pool)
+                .await;
+            cleanup(&pool, &[src, tgt], reviewer).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(
+                paused.is_some(),
+                "precondition: the approve waited after its copy"
+            );
+            assert!(
+                matches!(res, Err(AppError::Conflict(_))),
+                "{:?}",
+                res.map(|r| r.0.status)
+            );
+            assert_eq!(review, "pending");
+            assert!(!copied, "no copy of a deleted source is recorded");
+        }
+
+        /// While storage GC holds a delete lease on the key in the target
+        /// storage, neither an approve nor a promote records its copy: both
+        /// answer 503 and the request stays pending. The refusals leave the
+        /// lease as it was, so its owner can still drop it. Control: the same
+        /// approve succeeds once that happened.
+        #[tokio::test]
+        async fn a_copy_is_not_recorded_while_storage_gc_deletes_its_object() {
+            use crate::api::handlers::promotion::{promote_artifact, PromoteArtifactRequest};
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-lease-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-lease-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "lease-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "lease-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let reviewer = make_admin(&pool, "lease").await;
+            let requester = make_requester(&pool, "lease").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "lease").await;
+            let approval = make_pending_approval(&pool, artifact, src, tgt, requester).await;
+            type Lease = (i64, Option<chrono::DateTime<chrono::Utc>>);
+            let lease: Lease = sqlx::query_as(
+                "INSERT INTO oci_gc_candidates \
+                     (storage_key, storage_backend, storage_path, source_repository_id, leased_at) \
+                 SELECT a.storage_key, r.storage_backend, r.storage_path, r.id, NOW() \
+                 FROM artifacts a, repositories r WHERE a.id = $1 AND r.id = $2 \
+                 RETURNING id, leased_at",
+            )
+            .bind(artifact)
+            .bind(tgt)
+            .fetch_one(&pool)
+            .await
+            .expect("delete lease");
+            let approve = || {
+                approve_promotion(
+                    State(state.clone()),
+                    Extension(admin_ext(reviewer)),
+                    Path(approval),
+                    Json(ReviewRequest {
+                        notes: None,
+                        skip_policy_check: true,
+                        expected_checksum_sha256: None,
+                    }),
+                )
+            };
+
+            let approved = approve().await;
+            let promoted = promote_artifact(
+                State(state.clone()),
+                Extension(admin_ext(reviewer)),
+                Path((src_key.clone(), artifact)),
+                Json(PromoteArtifactRequest {
+                    target_repository: Some(tgt_key.clone()),
+                    skip_policy_check: true,
+                    notes: None,
+                }),
+            )
+            .await;
+            let review = approval_status(&pool, approval).await;
+            let copied = target_has_artifact(&pool, tgt, "lease").await;
+            let after: Lease =
+                sqlx::query_as("SELECT id, leased_at FROM oci_gc_candidates WHERE id = $1")
+                    .bind(lease.0)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("lease row");
+            // As storage GC drops the row after its delete.
+            sqlx::query(
+                "DELETE FROM oci_gc_candidates \
+                 WHERE id = $1 AND leased_at IS NOT DISTINCT FROM $2",
+            )
+            .bind(lease.0)
+            .bind(lease.1)
+            .execute(&pool)
+            .await
+            .expect("drop the lease");
+            let later = approve().await;
+            let copied_later = target_has_artifact(&pool, tgt, "lease").await;
+            cleanup(&pool, &[src, tgt], reviewer).await;
+            cleanup_user(&pool, requester).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(
+                matches!(approved, Err(AppError::ServiceUnavailable(_))),
+                "{:?}",
+                approved.map(|r| r.0.status)
+            );
+            assert!(
+                matches!(promoted, Err(AppError::ServiceUnavailable(_))),
+                "{:?}",
+                promoted.map(|r| r.0.promoted)
+            );
+            assert_eq!(review, "pending");
+            assert!(!copied, "nothing is recorded under a delete lease");
+            assert!(lease.1.is_some());
+            assert_eq!(after, lease, "a refused promotion leaves the lease alone");
+            assert!(later.is_ok(), "control: {:?}", later.err());
+            assert!(copied_later, "control: the copy is recorded");
+        }
+
+        /// A promotion refused after its copy journals the copied object for
+        /// storage GC. That entry is no delete lease, so promoting to a taken
+        /// path answers 409 every time and never turns into a 503.
+        #[tokio::test]
+        async fn a_repeated_promotion_to_a_taken_path_stays_a_conflict() {
+            use crate::api::handlers::promotion::{promote_artifact, PromoteArtifactRequest};
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-taken-s-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-taken-t-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "taken-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "taken-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let admin = make_admin(&pool, "taken").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let artifact = make_artifact(&pool, src, &storage, "taken").await;
+            let mut answers = Vec::new();
+            for _ in 0..4 {
+                answers.push(
+                    promote_artifact(
+                        State(state.clone()),
+                        Extension(admin_ext(admin)),
+                        Path((src_key.clone(), artifact)),
+                        Json(PromoteArtifactRequest {
+                            target_repository: Some(tgt_key.clone()),
+                            skip_policy_check: true,
+                            notes: None,
+                        }),
+                    )
+                    .await
+                    .map(|r| r.0.promoted),
+                );
+            }
+            let leased: Vec<bool> = sqlx::query_scalar(
+                "SELECT leased_at IS NOT NULL FROM oci_gc_candidates \
+                 WHERE source_repository_id = $1",
+            )
+            .bind(tgt)
+            .fetch_all(&pool)
+            .await
+            .expect("journal");
+            let _ = sqlx::query("DELETE FROM oci_gc_candidates WHERE source_repository_id = $1")
+                .bind(tgt)
+                .execute(&pool)
+                .await;
+            cleanup(&pool, &[src, tgt], admin).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+
+            assert!(matches!(answers[0], Ok(true)), "{:?}", answers[0]);
+            for answer in &answers[1..] {
+                assert!(matches!(answer, Err(AppError::Conflict(_))), "{answer:?}");
+            }
+            assert!(!leased.contains(&true), "a taken path never leases");
         }
 
         /// Two approves of one request racing: the first is held up inside its
