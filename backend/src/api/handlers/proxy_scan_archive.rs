@@ -518,7 +518,14 @@ where
 /// `None` when the bytes are not a readable zip (or exceed
 /// [`ARCHIVE_IDENTITY_MAX_ENTRIES`]).
 pub(crate) fn zip_entry_names(bytes: &Bytes) -> Option<Vec<String>> {
-    let archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes[..])).ok()?;
+    zip_entry_names_from(std::io::Cursor::new(&bytes[..]))
+}
+
+/// [`zip_entry_names`] of a zip read in place, such as a file on disk.
+pub(crate) fn zip_entry_names_from<R: std::io::Read + std::io::Seek>(
+    zip: R,
+) -> Option<Vec<String>> {
+    let archive = zip::ZipArchive::new(zip).ok()?;
     if archive.len() as u64 > ARCHIVE_IDENTITY_MAX_ENTRIES {
         return None;
     }
@@ -535,8 +542,16 @@ pub(crate) fn zip_entry_names(bytes: &Bytes) -> Option<Vec<String>> {
 /// [`ARCHIVE_IDENTITY_MAX_ENTRY_BYTES`]: `Ok(None)` when absent, `Err` when
 /// the bytes are not a readable zip or the entry is oversized.
 pub(crate) fn read_zip_entry(bytes: &Bytes, entry: &str) -> Result<Option<Vec<u8>>, String> {
+    read_zip_entry_from(std::io::Cursor::new(&bytes[..]), entry)
+}
+
+/// [`read_zip_entry`] of a zip read in place, such as a file on disk.
+pub(crate) fn read_zip_entry_from<R: std::io::Read + std::io::Seek>(
+    zip: R,
+    entry: &str,
+) -> Result<Option<Vec<u8>>, String> {
     crate::util::bounded_archive::read_metadata_from_zip_limited(
-        std::io::Cursor::new(&bytes[..]),
+        zip,
         |name| name == entry,
         ARCHIVE_IDENTITY_MAX_ENTRIES,
         ARCHIVE_IDENTITY_MAX_ENTRY_BYTES,
