@@ -758,6 +758,7 @@ fn map_proxy_error_classified(
     let unavailable = is_member_unavailable_error(&e);
     let limit_refusal = UpstreamLimitRefusal::of_error(&e);
     let token_refusal = crate::services::proxy_service::is_permanent_token_endpoint_refusal(&e);
+    let throttled = UpstreamThrottled::of_error(&e);
     let mut response = match &e {
         crate::error::AppError::NotFound(_) => {
             tracing::info!(
@@ -916,7 +917,30 @@ fn map_proxy_error_classified(
     if token_refusal {
         response.extensions_mut().insert(TokenEndpointRefusal);
     }
+    if let Some(throttled) = throttled {
+        response.extensions_mut().insert(throttled);
+    }
     response
+}
+
+/// Response extension marking an upstream `429 Too Many Requests` (#7437),
+/// with the upstream's `Retry-After` in seconds when it sent a readable one.
+/// The response itself stays the generic `502`; a handler that can answer the
+/// client's retry better (the OCI `/v2` routes) reads it from here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UpstreamThrottled(pub(crate) Option<u64>);
+
+impl UpstreamThrottled {
+    fn of_error(err: &crate::error::AppError) -> Option<Self> {
+        (crate::services::proxy_service::upstream_error_status(err)
+            == Some(StatusCode::TOO_MANY_REQUESTS))
+        .then(|| Self(crate::services::proxy_service::upstream_retry_after(err)))
+    }
+
+    /// The marker a mapped proxy error `Response` carries, if any.
+    pub(crate) fn of_response(response: &Response) -> Option<Self> {
+        response.extensions().get::<Self>().copied()
+    }
 }
 
 /// Response extension marking a permanent 4xx from an OCI token endpoint
@@ -1461,11 +1485,23 @@ pub async fn proxy_fetch_capped_with_accept(
         Ok(fetched) => return Ok(fetched),
         Err(error) => error,
     };
-    // #4518: an OCI registry that refuses the request itself (after a
-    // successful token exchange, or on plain Basic auth) while the Remote
-    // sends credentials is an upstream authentication failure like a
-    // refusing token service (#4453), not an indeterminate miss. Without
-    // credentials it stays a miss (see `oci_registry_auth_error`).
+    Err(map_oci_registry_error(proxy_service, &repo, upstream_url, path, error).await)
+}
+
+/// [`map_proxy_error`] for a fetch that may be an OCI registry's (#4518): a
+/// registry that refuses the request itself (after a successful token
+/// exchange, or on plain Basic auth) while the Remote sends credentials is an
+/// upstream authentication failure like a refusing token service (#4453),
+/// not an indeterminate miss. Without credentials it stays a miss (see
+/// `oci_registry_auth_error`). Shared by the buffered manifest fetch and the
+/// streamed blob fetch (#7437).
+async fn map_oci_registry_error(
+    proxy_service: &ProxyService,
+    repo: &Repository,
+    upstream_url: &str,
+    path: &str,
+    error: crate::error::AppError,
+) -> Response {
     let mut anonymous_refusal = false;
     let error = if repo.format == RepositoryFormat::Docker
         && crate::services::proxy_service::upstream_request_auth_refusal(&error).is_some()
@@ -1477,23 +1513,18 @@ pub async fn proxy_fetch_capped_with_accept(
         );
         // A refusal of an anonymous bearer token never gets here (#4527), so
         // for what does, configured credentials were sent to the upstream.
-        let credentials_sent = proxy_service.has_upstream_credentials(repo_id).await;
+        let credentials_sent = proxy_service.has_upstream_credentials(repo.id).await;
         anonymous_refusal = !credentials_sent;
         crate::services::proxy_service::oci_registry_auth_error(
             error,
-            repo_id,
+            repo.id,
             &url,
             credentials_sent,
         )
     } else {
         error
     };
-    Err(map_proxy_error_classified(
-        repo_key,
-        path,
-        error,
-        anonymous_refusal,
-    ))
+    map_proxy_error_classified(&repo.key, path, error, anonymous_refusal)
 }
 
 /// As [`proxy_fetch_capped`], but also reports the upstream `Content-Encoding`
@@ -3624,7 +3655,18 @@ pub async fn proxy_fetch_streaming_with_cache_key_verified(
             )
             .await
     };
-    fetched.map_err(|e| map_proxy_error(repo_key, fetch_path, e))
+    match fetched {
+        Ok(fetched) => Ok(fetched),
+        // Boxed: this future sits inside many format handlers' futures.
+        Err(e) => Err(Box::pin(map_oci_registry_error(
+            proxy_service,
+            &repo,
+            upstream_url,
+            fetch_path,
+            e,
+        ))
+        .await),
+    }
 }
 
 /// Response-producing sibling of [`proxy_fetch_streaming_with_cache_key`]:
