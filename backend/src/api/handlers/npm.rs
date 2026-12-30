@@ -30039,4 +30039,237 @@ mod npm_signing_6603_tests {
             "{key_ids:?}"
         );
     }
+
+    /// A signed hosted packument produces the same bytes and ETag on every
+    /// request, so `If-None-Match` revalidates with `304` (#6603).
+    #[tokio::test]
+    async fn signed_hosted_packument_revalidates_with_304_6603_db() {
+        use axum::http::header::IF_NONE_MATCH;
+
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        let signing = signing();
+        let _ = fx.state.npm_signing.set(signing.clone());
+        let repo = fx.repo_info("local", None);
+        let path = "widget/1.0.0/widget-1.0.0.tgz".to_string();
+        tdh::seed_artifact_with_checksum(
+            &fx.state,
+            &fx.pool,
+            &repo,
+            &format!("npm/{path}"),
+            &path,
+            "widget",
+            "1.0.0",
+            "application/gzip",
+            Bytes::from_static(b"tgz"),
+            fx.user_id,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .await;
+
+        let app = fx.router_anon(super::router());
+        let (status, body, headers) =
+            tdh::send_with_headers(app.clone(), tdh::get(format!("/{}/widget", fx.repo_key))).await;
+        assert_eq!(status, StatusCode::OK);
+        let etag = headers[ETAG].to_str().unwrap().to_string();
+        let packument: serde_json::Value = serde_json::from_slice(&body).expect("packument JSON");
+        assert!(
+            packument["versions"]["1.0.0"]["dist"]["signatures"]
+                .as_array()
+                .is_some_and(|s| !s.is_empty()),
+            "the first response must be signed"
+        );
+
+        let mut conditional = tdh::get(format!("/{}/widget", fx.repo_key));
+        conditional
+            .headers_mut()
+            .insert(IF_NONE_MATCH, HeaderValue::from_str(&etag).unwrap());
+        let (status, body, _) = tdh::send_with_headers(app, conditional).await;
+        fx.teardown().await;
+
+        assert_eq!(
+            status,
+            StatusCode::NOT_MODIFIED,
+            "signed ETag must not drift"
+        );
+        assert!(body.is_empty());
+    }
+
+    /// The version document route signs its answer as well, so clients that
+    /// fetch a single version get the same verifiable signature as the
+    /// packument (#6603).
+    #[tokio::test]
+    async fn version_document_carries_a_verifiable_signature_6603_db() {
+        let Some(fx) = tdh::Fixture::setup("local", "npm").await else {
+            return;
+        };
+        let signing = signing();
+        let _ = fx.state.npm_signing.set(signing.clone());
+        let repo = fx.repo_info("local", None);
+        let path = "widget/1.0.0/widget-1.0.0.tgz".to_string();
+        tdh::seed_artifact_with_checksum(
+            &fx.state,
+            &fx.pool,
+            &repo,
+            &format!("npm/{path}"),
+            &path,
+            "widget",
+            "1.0.0",
+            "application/gzip",
+            Bytes::from_static(b"tgz"),
+            fx.user_id,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .await;
+
+        let app = fx.router_anon(super::router());
+        let (status, body) =
+            tdh::send(app, tdh::get(format!("/{}/widget/1.0.0", fx.repo_key))).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let version: serde_json::Value = serde_json::from_slice(&body).expect("version JSON");
+        let signatures = version["dist"]["signatures"]
+            .as_array()
+            .expect("dist.signatures array");
+        assert_eq!(signatures.len(), 1);
+        assert_eq!(signatures[0]["keyid"], signing.key_entry()["keyid"]);
+
+        let message = format!(
+            "widget@1.0.0:{}",
+            version["dist"]["integrity"].as_str().expect("integrity")
+        );
+        UnparsedPublicKey::new(
+            &ECDSA_P256_SHA256_ASN1,
+            decode_key(&signing.key_entry()["key"]),
+        )
+        .verify(message.as_bytes(), &decode_key(&signatures[0]["sig"]))
+        .expect("version document signature verifies against the published key");
+    }
+
+    /// The linked issue's shape: a Virtual over a hosted member and a Remote
+    /// must sign the hosted version with the instance key while preserving the
+    /// upstream signature on the Remote version, and advertise both keys.
+    #[tokio::test]
+    async fn virtual_packument_signs_hosted_versions_and_keeps_remote_signatures_6603_db() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let (hosted_id, hosted_key, hosted_dir) = tdh::create_repo(&fx.pool, "local", "npm").await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, hosted_id, 1).await;
+        let root = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &root);
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), &root, proxy);
+        let signing = signing();
+        let _ = state.npm_signing.set(signing.clone());
+        tdh::seed_artifact_with_checksum(
+            &state,
+            &fx.pool,
+            &tdh::make_repo_info(hosted_id, &hosted_key, &hosted_dir, "local", None),
+            "npm/widget/1.0.0/widget-1.0.0.tgz",
+            "widget/1.0.0/widget-1.0.0.tgz",
+            "widget",
+            "1.0.0",
+            "application/gzip",
+            Bytes::from_static(b"tgz"),
+            fx.user_id,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .await;
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/widget"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "widget",
+                "dist-tags": {"latest": "2.0.0"},
+                "versions": {
+                    "2.0.0": {
+                        "name": "widget",
+                        "version": "2.0.0",
+                        "dist": {
+                            "tarball": format!("{}/widget/-/widget-2.0.0.tgz", upstream.uri()),
+                            "integrity": "sha512-upstream",
+                            "signatures": [{"keyid": "SHA256:upstream", "sig": "dXBzdHJlYW0="}],
+                        },
+                    },
+                },
+            })))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/-/npm/v1/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "keys": [{
+                    "keyid": "SHA256:upstream",
+                    "keytype": "ecdsa-sha2-nistp256",
+                    "scheme": "ecdsa-sha2-nistp256",
+                    "key": "cmVtb3Rl",
+                }],
+            })))
+            .mount(&upstream)
+            .await;
+        let (remote_id, _, remote_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "npm", &upstream.uri(), 2).await;
+
+        let app = tdh::router_with_auth(
+            super::router(),
+            state,
+            tdh::make_auth(fx.user_id, &fx.username),
+        );
+        let (status, body) =
+            tdh::send(app.clone(), tdh::get(format!("/{}/widget", fx.repo_key))).await;
+        let (keys_status, keys_body) =
+            tdh::send(app, tdh::get(format!("/{}/-/npm/v1/keys", fx.repo_key))).await;
+        remove_member(&fx, remote_id, remote_dir).await;
+        remove_member(&fx, hosted_id, hosted_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let packument: serde_json::Value = serde_json::from_slice(&body).expect("packument JSON");
+
+        let hosted = &packument["versions"]["1.0.0"];
+        let hosted_signatures = hosted["dist"]["signatures"]
+            .as_array()
+            .expect("hosted version signatures");
+        assert_eq!(hosted_signatures.len(), 1);
+        assert_eq!(hosted_signatures[0]["keyid"], signing.key_entry()["keyid"]);
+        let message = format!(
+            "widget@1.0.0:{}",
+            hosted["dist"]["integrity"].as_str().expect("integrity")
+        );
+        UnparsedPublicKey::new(
+            &ECDSA_P256_SHA256_ASN1,
+            decode_key(&signing.key_entry()["key"]),
+        )
+        .verify(
+            message.as_bytes(),
+            &decode_key(&hosted_signatures[0]["sig"]),
+        )
+        .expect("the merged hosted version verifies against the instance key");
+
+        assert_eq!(
+            packument["versions"]["2.0.0"]["dist"]["signatures"],
+            serde_json::json!([{"keyid": "SHA256:upstream", "sig": "dXBzdHJlYW0="}]),
+            "the Remote version keeps its upstream signature"
+        );
+
+        assert_eq!(keys_status, StatusCode::OK, "{keys_body:?}");
+        let keys: serde_json::Value = serde_json::from_slice(&keys_body).expect("keys JSON");
+        let key_ids: Vec<&str> = keys["keys"]
+            .as_array()
+            .expect("keys array")
+            .iter()
+            .filter_map(|k| k["keyid"].as_str())
+            .collect();
+        assert!(key_ids.contains(&"SHA256:upstream"), "{key_ids:?}");
+        assert!(
+            key_ids.contains(&signing.key_entry()["keyid"].as_str().unwrap()),
+            "{key_ids:?}"
+        );
+    }
 }

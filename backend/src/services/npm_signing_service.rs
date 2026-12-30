@@ -234,11 +234,30 @@ mod tests {
         );
     }
 
+    /// Deterministic RFC 6979 ECDSA: the same key id, name, version and
+    /// integrity always produce the same signature, so hosted packument ETags
+    /// stay stable across requests and replicas (#6603).
+    #[test]
+    fn signing_is_deterministic_for_the_same_inputs() {
+        let service = service();
+        let first = service
+            .sign_version("widget", "1.0.0", "sha512-abc")
+            .unwrap();
+        let second = service
+            .sign_version("widget", "1.0.0", "sha512-abc")
+            .unwrap();
+        let different = service
+            .sign_version("widget", "1.0.0", "sha512-def")
+            .unwrap();
+        assert_eq!(first, second);
+        assert_ne!(first["sig"], different["sig"]);
+    }
+
     #[test]
     fn a_stored_pkcs8_key_restores_the_same_key_id() {
         let generated = service();
         let pkcs8 = generated.signing_key.to_pkcs8_der().expect("pkcs8");
-        let restored = NpmSigningService::from_pkcs8(pkcs8.as_ref()).expect("restore");
+        let restored = NpmSigningService::from_pkcs8(pkcs8.as_bytes()).expect("restore");
         assert_eq!(restored.key_id, generated.key_id);
         assert_eq!(restored.public_key_der, generated.public_key_der);
     }
