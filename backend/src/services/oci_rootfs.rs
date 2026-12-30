@@ -405,6 +405,17 @@ fn io_err(what: &str, path: &Path, e: std::io::Error) -> AppError {
     AppError::Internal(format!("{what} {shown}: {e}"))
 }
 
+fn hard_link_error(target: &Path, err: std::io::Error) -> AppError {
+    let detail = if err.kind() == std::io::ErrorKind::TooManyLinks {
+        "Scan workspace reached the per-file hard-link limit (EMLINK). \
+         Use a filesystem with a higher link limit for SCAN_WORKSPACE_PATH and \
+         mount it at the same path in the backend and OpenSCAP. Failed to create hard link"
+    } else {
+        "Failed to create hard link"
+    };
+    io_err(detail, target, err)
+}
+
 /// Applies image layers into one root directory. Blocking.
 pub(crate) struct RootfsBuilder {
     root: PathBuf,
@@ -579,7 +590,7 @@ impl RootfsBuilder {
                 Ok(m) if m.is_file() && source != target => {
                     remove_any(&target)?;
                     std::fs::hard_link(&source, &target)
-                        .map_err(|e| io_err("Failed to create hard link", &target, e))?;
+                        .map_err(|e| hard_link_error(&target, e))?;
                 }
                 _ => {}
             }
@@ -1161,6 +1172,26 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+    }
+
+    #[test]
+    fn hard_link_limit_points_to_the_shared_workspace() {
+        let path = Path::new("rootfs/bin/tool");
+        #[cfg(target_os = "linux")]
+        let cause = std::io::Error::from_raw_os_error(libc::EMLINK);
+        #[cfg(not(target_os = "linux"))]
+        let cause = std::io::Error::from(std::io::ErrorKind::TooManyLinks);
+        let err = hard_link_error(path, cause);
+        assert!(matches!(err, AppError::Internal(_)));
+        let message = err.to_string();
+        assert!(message.contains("EMLINK"));
+        assert!(message.contains("SCAN_WORKSPACE_PATH"));
+        assert!(message.contains("OpenSCAP"));
+        assert!(message.contains("rootfs/bin/tool"));
+
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let expected = format!("Failed to create hard link rootfs/bin/tool: {denied}");
+        assert!(matches!(hard_link_error(path, denied), AppError::Internal(s) if s == expected));
     }
 
     #[test]
