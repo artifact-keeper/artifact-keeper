@@ -1,5 +1,0 @@
----
-section: Fixed
-issues: [#7401]
----
-- **A Remote with `scan_on_proxy` no longer logs "cached UNSCANNED" for files the scan gate scans, or for npm packuments, PyPI simple pages and PEP 658 `.metadata` files** (#7401). Under `fail_open` and `record_only` the gate caches an npm tarball or a PyPI sdist before its verdict exists and scans it right after, so the warning fired for a file that was being scanned. Version listings (npm packuments, PyPI simple pages, `maven-metadata.xml`, the Cargo sparse index, NuGet and Terraform version lists, and the Debian, RPM, Alpine, Conda and Helm repository indexes) and PyPI `.metadata` files are metadata the gate never scans, and warned on every fill. The warning now fires only for a file the gate does not scan (a format or file type without the gate), or a file over the scan size cap served under `fail_open`. Its text no longer says that proxied artifacts are not yet scanned (#1274). Operators who alert on `scan_on_proxy is enabled` or `cached UNSCANNED` keep matching. Log only, nothing changes for clients. Contributed by @nicola-preda.
