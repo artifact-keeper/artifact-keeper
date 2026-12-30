@@ -501,11 +501,15 @@ pub(crate) fn native_target(
 /// package for every format whose finalize reads one.
 pub(crate) fn needs_local_file(format: &RepositoryFormat, artifact_path: Option<&str>) -> bool {
     match artifact_path {
-        Some(path) => native_target(format, path)
-            .is_some_and(|target| target.input == FinalizeInput::LocalFile),
+        Some(path) => {
+            native_target(format, path)
+                .is_some_and(|target| target.input == FinalizeInput::LocalFile)
+                || is_go_module_file(format, path)
+        }
         None => matches!(
             format,
-            RepositoryFormat::Incus
+            RepositoryFormat::Go
+                | RepositoryFormat::Incus
                 | RepositoryFormat::Lxc
                 | RepositoryFormat::Debian
                 | RepositoryFormat::Nuget
@@ -513,6 +517,14 @@ pub(crate) fn needs_local_file(format: &RepositoryFormat, artifact_path: Option<
                 | RepositoryFormat::Rpm
         ),
     }
+}
+
+/// Whether an upload into a `format` repository at `artifact_path` may be
+/// served by the goproxy routes as a module zip or go.mod (#7409), so its
+/// bytes are checked as one and need a local file.
+pub(crate) fn is_go_module_file(format: &RepositoryFormat, artifact_path: &str) -> bool {
+    *format == RepositoryFormat::Go
+        && (artifact_path.ends_with(".zip") || artifact_path.ends_with(".mod"))
 }
 
 /// The `(package, version)` of an npm tarball at the registry URL layout

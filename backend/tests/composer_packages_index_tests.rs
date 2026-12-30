@@ -94,6 +94,7 @@ fn test_config(storage_path: &str) -> Config {
         plugins_enabled: true,
         terraform_default_repo: None,
         plugins_require_signed: true,
+        plugins_require_signed_manifest: false,
         plugins_trusted_pubkey: None,
         conda_attestation_require_verified: true,
         conda_attestation_issuers: Vec::new(),

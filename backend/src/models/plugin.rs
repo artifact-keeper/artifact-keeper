@@ -82,7 +82,7 @@ pub struct Plugin {
 }
 
 /// Resource limits for WASM plugin execution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginResourceLimits {
     /// Maximum memory in megabytes (default: 64)
     pub memory_mb: u32,
@@ -103,7 +103,7 @@ impl Default for PluginResourceLimits {
 }
 
 /// Plugin capabilities indicating what operations the plugin supports.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginCapabilities {
     /// Plugin can parse artifact metadata
     pub parse_metadata: bool,

@@ -472,7 +472,7 @@ async fn mint_ci_session(
                 auth_service.generate_tokens_with_scope_ttl(&user, None, allowed_repo_ids, ttl)?;
             refuse_zero_lifetime(tokens.expires_in)?;
             auth_service
-                .persist_refresh_jti_from_pair(&tokens, user.id)
+                .persist_session_refresh_jti(&tokens, &user)
                 .await?;
             tokens.into()
         }
@@ -2921,7 +2921,7 @@ mod tests {
                 .await
                 .unwrap();
                 let session = AuthService::new(fx.pool.clone(), Arc::new(fx.state.config.clone()))
-                    .generate_tokens(&admin)
+                    .generate_session_tokens(&admin)
                     .unwrap()
                     .access_token;
                 let (admin_status, admin_body) =

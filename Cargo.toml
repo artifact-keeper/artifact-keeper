@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["backend", "backend/crates/ak-build-info"]
+members = ["backend", "backend/crates/ak-build-info", "backend/crates/ak-gates"]
 
 [workspace.package]
 version = "1.13.0"

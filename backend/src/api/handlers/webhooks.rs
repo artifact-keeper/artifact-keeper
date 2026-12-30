@@ -187,6 +187,56 @@ pub fn redact_header_values(headers: Option<serde_json::Value>) -> Option<serde_
     })
 }
 
+/// The webhook `url` as a read response returns it to a caller who is not an
+/// effective administrator: scheme, host and port, with everything a receiver
+/// may keep a credential in (userinfo, path, query, fragment) replaced by one
+/// `***`. For Slack- or Teams-style receivers the path is the credential,
+/// which is why this is stricter than [`webhook_url_for_audit`]. Whether
+/// anything was masked is not reported separately: only a bare
+/// `scheme://host[:port]/` comes back unmasked.
+///
+/// Webhooks can only be created and changed by administrators, so no one else
+/// needs the full value. The caller passes `is_admin` from [`AuthExtension`],
+/// which is already false for a token without the `admin` scope and for a
+/// token restricted to some repositories.
+fn webhook_url_for_reader(raw: String, is_admin: bool) -> String {
+    if is_admin {
+        return raw;
+    }
+    let Ok(url) = url::Url::parse(&raw) else {
+        return REDACTED_HEADER_VALUE.to_string();
+    };
+    let Some(host) = url.host_str() else {
+        return REDACTED_HEADER_VALUE.to_string();
+    };
+    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let bare = matches!(url.path(), "" | "/")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    let rest = if bare { "" } else { REDACTED_HEADER_VALUE };
+    format!("{}://{host}{port}/{rest}", url.scheme())
+}
+
+/// A stored delivery's `response_body` as a read response returns it to a
+/// caller who is not an effective administrator. A delivery that got no
+/// response stores the transport error there, and rows written by earlier
+/// releases end it with ` for url (<webhook URL>)`. That tail is dropped.
+fn delivery_body_for_reader(
+    body: Option<String>,
+    response_status: Option<i32>,
+    is_admin: bool,
+) -> Option<String> {
+    let mut body = body?;
+    if !is_admin && response_status.is_none() {
+        if let Some(start) = body.find(" for url (") {
+            body.truncate(start);
+        }
+    }
+    Some(body)
+}
+
 /// Does the credential the caller presented reach a webhook anchored on
 /// `repository_id`?
 ///
@@ -473,6 +523,9 @@ pub struct CreateWebhookRequest {
 pub struct WebhookResponse {
     pub id: Uuid,
     pub name: String,
+    /// Target URL. Only an administrator reads it in full. Anyone else gets
+    /// the scheme, host and port, with the rest masked (`https://host/***`),
+    /// because it may carry the receiver's credentials.
     pub url: String,
     pub events: Vec<String>,
     pub is_enabled: bool,
@@ -584,9 +637,8 @@ pub async fn list_webhooks(
     // publish token cannot enumerate receiver URLs. Session auth (`scopes:
     // None`) and `admin`/`*` tokens pass as everywhere else.
     auth.require_scope("read:repositories")?;
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (_, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 0, 100);
 
     use sqlx::Row;
 
@@ -737,7 +789,7 @@ pub async fn list_webhooks(
             WebhookResponse {
                 id: w.get("id"),
                 name: w.get("name"),
-                url: w.get("url"),
+                url: webhook_url_for_reader(w.get("url"), auth.is_admin),
                 events: w.get("events"),
                 is_enabled: w.get("is_enabled"),
                 repository_id: w.get("repository_id"),
@@ -1101,7 +1153,7 @@ pub async fn get_webhook(
     Ok(Json(WebhookResponse {
         id: webhook.get("id"),
         name: webhook.get("name"),
-        url: webhook.get("url"),
+        url: webhook_url_for_reader(webhook.get("url"), auth.is_admin),
         events: webhook.get("events"),
         is_enabled: webhook.get("is_enabled"),
         repository_id: webhook.get("repository_id"),
@@ -1506,9 +1558,8 @@ pub async fn list_deliveries(
     auth.require_scope("read:repositories")?;
     authorize_webhook_access(&state, &auth, webhook_id).await?;
 
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (_, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 0, 100);
 
     let success_filter = query.status.as_ref().map(|s| s == "success");
 
@@ -1553,7 +1604,11 @@ pub async fn list_deliveries(
             event: d.event,
             payload: d.payload,
             response_status: d.response_status,
-            response_body: d.response_body,
+            response_body: delivery_body_for_reader(
+                d.response_body,
+                d.response_status,
+                auth.is_admin,
+            ),
             success: d.success,
             attempts: d.attempts,
             delivered_at: d.delivered_at,
@@ -1664,7 +1719,8 @@ pub async fn redeliver(
                 read_bounded_response_body(response, webhook_response_body_max_bytes()).await;
             ((200..300).contains(&status), Some(status), body)
         }
-        Err(e) => (false, None, Some(e.to_string())),
+        // Without the URL: the stored text is served by the deliveries list.
+        Err(e) => (false, None, Some(e.without_url().to_string())),
     };
 
     // Update delivery record
@@ -3233,7 +3289,8 @@ async fn deliver_one_claimed_webhook(
                 body,
             )
         }
-        Err(e) => (false, None, Some(e.to_string())),
+        // Without the URL: the stored text is served by the deliveries list.
+        Err(e) => (false, None, Some(e.without_url().to_string())),
     };
 
     let new_attempts = delivery.attempts + 1;
@@ -8768,5 +8825,236 @@ mod scoped_admin_gate_tests {
             .await;
         tdh::cleanup(&pool, repo_b, owner).await;
         assert!(forbidden(&r), "webhook create: {r:?}");
+    }
+}
+
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod url_masking_tests {
+    use super::{delivery_body_for_reader, webhook_url_for_reader};
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+
+    const SECRETS: [&str; 3] = ["userinfoSecret", "pathSecret", "querySecret"];
+    const FULL_URL: &str = "https://hookuser:userinfoSecret@198.51.100.9:8443/services/T0/B0/pathSecret?token=querySecret";
+    const MASKED_URL: &str = "https://198.51.100.9:8443/***";
+
+    #[test]
+    fn non_admin_reads_only_the_origin_of_a_webhook_url() {
+        for (raw, masked) in [
+            (FULL_URL, MASKED_URL),
+            (
+                "https://hooks.example.com/services/T0/B0/pathSecret",
+                "https://hooks.example.com/***",
+            ),
+            (
+                "http://hooks.example.com?token=querySecret",
+                "http://hooks.example.com/***",
+            ),
+            (
+                "http://userinfoSecret@hooks.example.com/",
+                "http://hooks.example.com/***",
+            ),
+            (
+                "http://hooks.example.com/#pathSecret",
+                "http://hooks.example.com/***",
+            ),
+            (
+                "http://[2001:db8::9]:9000/x",
+                "http://[2001:db8::9]:9000/***",
+            ),
+            ("https://hooks.example.com", "https://hooks.example.com/"),
+            ("pathSecret, not a URL", "***"),
+        ] {
+            assert_eq!(webhook_url_for_reader(raw.to_string(), false), masked);
+            assert_eq!(webhook_url_for_reader(raw.to_string(), true), raw);
+        }
+    }
+
+    #[test]
+    fn non_admin_reads_a_transport_error_without_the_webhook_url() {
+        let stored = Some(format!("error sending request for url ({FULL_URL})"));
+        assert_eq!(
+            delivery_body_for_reader(stored.clone(), None, false).as_deref(),
+            Some("error sending request")
+        );
+        assert_eq!(delivery_body_for_reader(stored.clone(), None, true), stored);
+        // A receiver's own answer is returned as it is.
+        let answer = Some("no handler for url (/x)".to_string());
+        assert_eq!(
+            delivery_body_for_reader(answer.clone(), Some(404), false),
+            answer
+        );
+        assert_eq!(delivery_body_for_reader(None, None, false), None);
+    }
+
+    async fn get_json(
+        fx: &tdh::Fixture,
+        uri: &str,
+        bearer: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .uri(uri)
+            .header("authorization", bearer)
+            .body(Body::empty())
+            .expect("request");
+        let router = crate::api::routes::create_router(fx.state.clone());
+        let (status, body) = tdh::send(router, request).await;
+        (status, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
+    /// A repository reader sees where a webhook points, not the credentials in
+    /// its URL, by id and in the listing. An administrator still reads it all.
+    #[tokio::test]
+    async fn repository_reader_does_not_read_credentials_in_a_webhook_url() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (admin_id, _) = tdh::create_user(&fx.pool).await;
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(admin_id)
+            .execute(&fx.pool)
+            .await
+            .expect("make admin");
+        let admin = tdh::bearer_for(&fx.state, admin_id).await;
+        let (reader_id, _) = tdh::create_user(&fx.pool).await;
+        tdh::grant_repo_role(&fx.pool, fx.repo_id, reader_id, "reader").await;
+        let reader = tdh::bearer_for(&fx.state, reader_id).await;
+        let (outsider_id, _) = tdh::create_user(&fx.pool).await;
+        let outsider = tdh::bearer_for(&fx.state, outsider_id).await;
+
+        let webhook_id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO webhooks (name, url, events, repository_id) \
+             VALUES ('url-masking', $1, ARRAY['artifact_uploaded'], $2) RETURNING id",
+        )
+        .bind(FULL_URL)
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .expect("insert webhook");
+
+        // What earlier releases stored for a delivery that got no response.
+        sqlx::query(
+            "INSERT INTO webhook_deliveries (webhook_id, event, payload, success, response_body) \
+             VALUES ($1, 'artifact_uploaded', '{}'::jsonb, false, $2)",
+        )
+        .bind(webhook_id)
+        .bind(format!("error sending request for url ({FULL_URL})"))
+        .execute(&fx.pool)
+        .await
+        .expect("insert delivery");
+
+        let by_id = format!("/api/v1/webhooks/{webhook_id}");
+        let deliveries = format!("{by_id}/deliveries");
+        let listing = format!("/api/v1/webhooks?repository_id={}", fx.repo_id);
+        let outsider_get = get_json(&fx, &by_id, &outsider).await;
+        let reader_get = get_json(&fx, &by_id, &reader).await;
+        let reader_list = get_json(&fx, &listing, &reader).await;
+        let reader_deliveries = get_json(&fx, &deliveries, &reader).await;
+        let admin_get = get_json(&fx, &by_id, &admin).await;
+        let admin_list = get_json(&fx, &listing, &admin).await;
+
+        let _ = sqlx::query("DELETE FROM webhooks WHERE id = $1")
+            .bind(webhook_id)
+            .execute(&fx.pool)
+            .await;
+        for user in [admin_id, reader_id, outsider_id] {
+            tdh::cleanup_user(&fx.pool, user).await;
+        }
+        fx.teardown().await;
+
+        assert_eq!(outsider_get.0, StatusCode::NOT_FOUND, "control: read gate");
+        assert_eq!(reader_get.0, StatusCode::OK);
+        assert_eq!(reader_list.0, StatusCode::OK);
+        assert_eq!(reader_get.1["url"], MASKED_URL);
+        assert_eq!(reader_list.1["items"][0]["url"], MASKED_URL);
+        assert_eq!(
+            reader_deliveries.1["items"][0]["response_body"],
+            "error sending request"
+        );
+        for body in [&reader_get.1, &reader_list.1, &reader_deliveries.1] {
+            let text = body.to_string();
+            for secret in SECRETS {
+                assert!(!text.contains(secret), "{secret} returned: {text}");
+            }
+        }
+        assert_eq!(admin_get.1["url"], FULL_URL, "control: admin by id");
+        assert_eq!(
+            admin_list.1["items"][0]["url"], FULL_URL,
+            "control: admin listing"
+        );
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod redirect_credential_tests {
+    use super::webhook_delivery_client;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// Both clients deliveries are sent with (the test and redelivery routes
+    /// use the first, the delivery worker the second) keep a webhook's custom
+    /// headers and payload on the configured origin.
+    #[tokio::test]
+    async fn webhook_clients_do_not_follow_a_redirect_to_another_origin() {
+        let (receiver, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&receiver);
+        // Another port on the allowlisted address is another origin.
+        let listener =
+            std::net::TcpListener::bind((receiver.address().ip(), 0)).expect("bind other origin");
+        let other = MockServer::builder().listener(listener).start().await;
+        for (from, to) in [
+            ("/moved", format!("{}/collect", other.uri())),
+            ("/renamed", "/hook".to_string()),
+        ] {
+            Mock::given(path(from))
+                .respond_with(ResponseTemplate::new(307).insert_header("location", to.as_str()))
+                .mount(&receiver)
+                .await;
+        }
+        for (server, route) in [(&receiver, "/hook"), (&other, "/collect")] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(200))
+                .mount(server)
+                .await;
+        }
+
+        for client in [
+            crate::services::http_client::webhook_client(),
+            webhook_delivery_client().expect("worker client"),
+        ] {
+            let send = |route: &str| {
+                client
+                    .post(format!("{}{route}", receiver.uri()))
+                    .header("X-Api-Key", "receiver-key")
+                    .body("{}")
+                    .send()
+            };
+            let moved = send("/moved").await.expect("the redirect is the answer");
+            assert_eq!(moved.status().as_u16(), 307);
+            let renamed = send("/renamed").await.expect("same-origin redirect");
+            assert_eq!(
+                renamed.status().as_u16(),
+                200,
+                "control: a redirect on the same origin is followed"
+            );
+        }
+
+        let at_other = other.received_requests().await.unwrap_or_default();
+        assert!(
+            at_other.is_empty(),
+            "the delivery followed the redirect to another origin: {at_other:?}"
+        );
+        let at_receiver = receiver.received_requests().await.unwrap_or_default();
+        assert_eq!(at_receiver.len(), 6);
+        assert!(
+            at_receiver
+                .iter()
+                .all(|r| r.headers.contains_key("x-api-key")),
+            "control: the configured origin receives the custom header"
+        );
     }
 }

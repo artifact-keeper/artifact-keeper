@@ -24,11 +24,10 @@ pub fn router() -> Router<SharedState> {
         .route("/content", get(get_content))
 }
 
-/// The `permissions` action every route on this router performs. Both are
-/// `GET`s (`/` and `/content`), which `middleware::auth::action_for_method`
-/// maps to `read`; naming it keeps the public-read exemption below visibly
-/// read-only rather than an unconditional `is_public` short-circuit.
-const TREE_READ_ACTION: &str = "read";
+// Every route on this router is a `GET` (`/` and `/content`), which
+// `middleware::auth::action_for_method` maps to `read`: the public arm of
+// `tree_access_allowed` is a read exemption, not an unconditional `is_public`
+// short-circuit.
 
 /// Pure authorization decision for a tree/content read of a single repository.
 ///
@@ -69,31 +68,21 @@ fn tree_access_allowed(
     token_allows: bool,
     has_role_grant: bool,
 ) -> bool {
-    if crate::api::middleware::auth::public_read_satisfies_acl(visibility, TREE_READ_ACTION) {
-        return true;
-    }
-    if !token_allows {
-        return false;
-    }
-    if is_admin {
-        return true;
-    }
-    // An `internal` repository is readable by any resolved principal without a
-    // grant. It sits BELOW the token-scope check, unlike the public arm above:
-    // an anonymous caller is refused an `internal` repository outright, so there
-    // is no credential-free baseline for a scoped credential to have fallen
-    // below, and the ceiling must keep confining it (#3704 applies to `public`
-    // only).
-    if is_authed
-        && crate::api::middleware::auth::authenticated_read_satisfies_acl(
-            visibility,
-            TREE_READ_ACTION,
-        )
-    {
-        return true;
-    }
-    // Private repo: must be authenticated AND hold a role grant on it.
-    is_authed && has_role_grant
+    // The rule is `ak_gates::access::tree_access_allowed`, proved there to
+    // agree with the repository read gate (`read_baseline`) on every input.
+    // In order: a public repository reads; a token restricted away from the
+    // repository does not; an admin does; an `internal` repository reads for
+    // any resolved principal (below the token-scope check, unlike the public
+    // arm: an anonymous caller is refused an `internal` repository outright,
+    // so there is no credential-free baseline for a scoped credential to have
+    // fallen below, #3704); a private one needs a role grant.
+    ak_gates::access::tree_access_allowed(
+        is_admin,
+        visibility.into(),
+        is_authed,
+        token_allows,
+        has_role_grant,
+    )
 }
 
 /// Resolve and enforce read authorization for a tree/content request against a
@@ -395,6 +384,9 @@ pub async fn get_tree(
     responses(
         (status = 200, description = "Artifact file content", content_type = "application/octet-stream"),
         (status = 400, description = "Validation error", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "A path on an age-gated Remote that cannot be matched to one package version, or a file of a Remote that scans on proxy: download it through the format's own route (`error: age_gate_route_required`, `format_route_required` or `scan_on_proxy_route_required`)"),
+        (status = 451, description = "The version is withheld by the age gate, as on the format's own route (`error: age_gate_blocked`)"),
+        (status = 503, description = "The repository's scan-on-proxy configuration could not be read"),
         (status = 404, description = "Artifact not found", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -403,6 +395,7 @@ pub async fn get_content(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Query(params): Query<ContentQuery>,
+    method: axum::http::Method,
     base: crate::api::extractors::RequestBaseUrl,
 ) -> Result<axum::response::Response> {
     // Verify repository exists and check visibility
@@ -430,6 +423,25 @@ pub async fn get_content(
     // role-grant+token-scope here; deny with an existence-hiding 404.
     authorize_tree_read(&state, &auth, repo_id, visibility, &params.repository_key).await?;
 
+    // This route returns a stored row's bytes, so it makes the same decisions as the
+    // generic download routes: the download controls, then the scan-on-proxy refusal.
+    let repo = crate::services::repository_service::RepositoryService::new(state.db.clone())
+        .get_by_key(&params.repository_key)
+        .await?;
+    if let Some(answer) =
+        super::generic_route_gate::direct_remote(&state, &repo, &params.path).await
+    {
+        return Ok(answer);
+    }
+    if repo.repo_type == crate::models::repository::RepositoryType::Remote {
+        if let Some(refusal) =
+            super::repositories::generic_route_remote_refusal(&state.db, &repo, &params.path)
+                .await?
+        {
+            return Ok(refusal);
+        }
+    }
+
     // Look up the artifact by repository_id + path
     #[derive(sqlx::FromRow)]
     struct ArtifactRow {
@@ -437,11 +449,12 @@ pub async fn get_content(
         size_bytes: i64,
         content_type: String,
         storage_key: String,
+        checksum_sha256: String,
     }
 
     let artifact = sqlx::query_as::<_, ArtifactRow>(
         r#"
-        SELECT id, size_bytes, content_type, storage_key
+        SELECT id, size_bytes, content_type, storage_key, checksum_sha256
         FROM artifacts
         WHERE repository_id = $1 AND path = $2 AND is_deleted = false
         "#,
@@ -517,13 +530,27 @@ pub async fn get_content(
         Err(refusal) => return Ok(refusal),
     };
 
+    // An OCI manifest row records the size of the image (0 for an index), so
+    // the length of the manifest comes from storage, as on the generic
+    // download route (#5594).
+    let object_size = if crate::services::oci_manifests::is_manifest_path(&params.path) {
+        let length = crate::api::handlers::repositories::stored_object_length(
+            storage.as_ref(),
+            &artifact.storage_key,
+        )
+        .await?;
+        i64::try_from(length).unwrap_or(i64::MAX)
+    } else {
+        artifact.size_bytes
+    };
+
     // #6465: a preview reads only its first `max_bytes` (at most
     // TREE_PREVIEW_MAX_BYTES), a download streams, so neither holds the whole
-    // object in memory. The download keeps the recorded size as its
+    // object in memory. The download keeps the object's size as its
     // Content-Length, so a stream that fails partway is a truncated body the
     // client can see, not a short 200
     let (body, content_length) = match params.max_bytes {
-        Some(max) if max >= 0 && max < artifact.size_bytes => {
+        Some(max) if max >= 0 && max < object_size => {
             let bytes = storage
                 .get_range(
                     &artifact.storage_key,
@@ -534,10 +561,25 @@ pub async fn get_content(
             let len = bytes.len() as i64;
             (axum::body::Body::from(bytes), Some(len))
         }
-        _ => (
-            axum::body::Body::from_stream(storage.get_stream(&artifact.storage_key).await?),
-            (artifact.size_bytes > 0).then_some(artifact.size_bytes),
-        ),
+        _ => {
+            let stream = match crate::storage::verify::verify_row_serve(
+                storage.get_stream(&artifact.storage_key).await?,
+                &artifact.checksum_sha256,
+                &params.path,
+                object_size,
+                method == axum::http::Method::HEAD,
+                || format!("{}/{}", params.repository_key, params.path),
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(refusal) => return Ok(refusal),
+            };
+            (
+                axum::body::Body::from_stream(stream),
+                (object_size > 0).then_some(object_size),
+            )
+        }
     };
 
     // Detect content type: use the stored value, fall back to mime_guess
@@ -556,7 +598,7 @@ pub async fn get_content(
             (header::CONTENT_TYPE, content_type),
             (
                 header::HeaderName::from_static("x-content-size"),
-                artifact.size_bytes.to_string(),
+                object_size.to_string(),
             ),
             (
                 header::CACHE_CONTROL,
@@ -1623,6 +1665,71 @@ mod content_streaming_tests_6465 {
         );
     }
 
+    /// An OCI manifest row records the size of the image, 0 for an index, and
+    /// not the length of the manifest: an intact one is served whole with its
+    /// own length, and a changed one is refused.
+    #[tokio::test]
+    async fn content_serves_an_intact_manifest_and_index() {
+        use sha2::Digest as _;
+        const MANIFEST: &[u8] = br#"{"schemaVersion":2,"config":{"size":7},"layers":[]}"#;
+        const INDEX: &[u8] = br#"{"schemaVersion":2,"manifests":[]}"#;
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let mut answers = Vec::new();
+        for (tag, recorded, stored, image_size) in [
+            ("small", MANIFEST, MANIFEST, 7_i64),
+            ("large", MANIFEST, MANIFEST, 50 * 1024 * 1024),
+            ("index", INDEX, INDEX, 0),
+            ("changed", INDEX, MANIFEST, 0),
+        ] {
+            let digest = hex::encode(sha2::Sha256::digest(recorded));
+            let path = format!("v2/app/manifests/{tag}");
+            let id = tdh::seed_artifact_with_checksum(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("local", None),
+                &format!("test-manifests/{}", Uuid::new_v4()),
+                &path,
+                &format!("app:{tag}"),
+                tag,
+                "application/vnd.oci.image.manifest.v1+json",
+                Bytes::from_static(stored),
+                fx.user_id,
+                &digest,
+            )
+            .await;
+            sqlx::query("UPDATE artifacts SET size_bytes = $2 WHERE id = $1")
+                .bind(id)
+                .bind(image_size)
+                .execute(&fx.pool)
+                .await
+                .expect("record the image size");
+            let auth = tdh::admin_auth(fx.user_id, &fx.username);
+            answers.push(
+                tdh::send_with_headers(
+                    tdh::router_with_auth(router(), fx.state.clone(), auth),
+                    tdh::get(format!(
+                        "/content?repository_key={}&path={path}",
+                        fx.repo_key
+                    )),
+                )
+                .await,
+            );
+        }
+        fx.teardown().await;
+
+        for ((status, body, headers), want) in answers.iter().zip([MANIFEST, MANIFEST, INDEX]) {
+            assert_eq!(*status, StatusCode::OK, "{}", String::from_utf8_lossy(body));
+            assert_eq!(&body[..], want);
+            assert_eq!(
+                headers.get("content-length").and_then(|v| v.to_str().ok()),
+                Some(want.len().to_string().as_str())
+            );
+        }
+        tdh::assert_integrity_refusal(answers[3].0, &answers[3].1, MANIFEST);
+    }
+
     /// GHSA-8jr5-m466-gr96, on the real router. Formal model
     /// `formal/ArtifactKeeper/Auth/RepoReadGates.lean`,
     /// `tree_within_requireVisible`.
@@ -1739,5 +1846,156 @@ mod content_streaming_tests_6465 {
             StatusCode::OK,
             "the scoped admin token still browses A, inside its scope"
         );
+    }
+}
+
+/// `GET /tree/content` returns a stored row's bytes, so it answers an age-gated
+/// repository as the generic download routes do.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod age_gate_content_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+
+    const PATH: &str = "simple/evil/evil-1.0-py3-none-any.whl";
+
+    /// `(status, body)` of the content route for a Remote holding a rejected row. The
+    /// row is the Remote's own: a proxy-cache one is served only with its sidecar.
+    async fn content(
+        format: &str,
+        gated: bool,
+        min_age: i32,
+    ) -> Option<(StatusCode, bytes::Bytes)> {
+        let fx = tdh::Fixture::setup("remote", format).await?;
+        sqlx::query(
+            "UPDATE repositories SET upstream_url = 'http://127.0.0.1:9', is_public = true, \
+             age_gate_enabled = $1, age_gate_min_age_days = $2 WHERE id = $3",
+        )
+        .bind(gated)
+        .bind(min_age)
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("configure");
+        let storage = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+        let state = tdh::build_state_with_proxy_and_age_gate(fx.pool.clone(), &storage, proxy);
+        let info = fx.repo_info("remote", None);
+        let storage_key = format!("stored/{}", Uuid::new_v4());
+        crate::api::handlers::proxy_helpers::put_artifact_bytes(
+            &state,
+            &info,
+            &storage_key,
+            bytes::Bytes::from_static(b"stored-bytes"),
+        )
+        .await
+        .expect("seed payload");
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, uploaded_by) \
+             VALUES ($1, $2, 'evil', '1.0', 12, 'x', 'application/zip', $3, $4)",
+        )
+        .bind(fx.repo_id)
+        .bind(PATH)
+        .bind(&storage_key)
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed row");
+        sqlx::query(
+            "INSERT INTO age_gate_reviews (repository_id, package_name, package_version, status) \
+             VALUES ($1, 'evil', '1.0', 'rejected')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("reject");
+        let answer = tdh::send(
+            tdh::router_anon(router(), state),
+            tdh::get(format!(
+                "/content?repository_key={}&path={PATH}",
+                fx.repo_key
+            )),
+        )
+        .await;
+        fx.teardown().await;
+        Some(answer)
+    }
+
+    #[tokio::test]
+    async fn a_gated_remotes_rejected_file_is_refused_at_any_threshold() {
+        for min_age in [7, 0] {
+            let Some((status, body)) = content("pypi", true, min_age).await else {
+                return;
+            };
+            assert_eq!(status.as_u16(), 451, "min_age={min_age}: {body:?}");
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            assert_eq!(json["error"], "age_gate_blocked");
+        }
+    }
+
+    /// A Remote that scans on proxy serves an enforced format's files only through the
+    /// format route, so its stored rows are refused here as on the download route.
+    #[tokio::test]
+    async fn a_scanning_remotes_stored_file_is_refused() {
+        let bytes: &[u8] = b"stored-in-the-remote";
+        for (format, scanning, refused) in [
+            ("pypi", true, true),
+            ("cargo", true, true),
+            ("pypi", false, false),
+            ("generic", true, false),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("remote", format).await else {
+                return;
+            };
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            if scanning {
+                tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_closed").await;
+            }
+            tdh::seed_artifact(
+                &fx.state,
+                &fx.pool,
+                &fx.repo_info("remote", None),
+                &format!("stored/{}", Uuid::new_v4()),
+                "foo/1.0.0/foo-1.0.0.bin",
+                "foo",
+                "1.0.0",
+                "application/octet-stream",
+                bytes::Bytes::from_static(bytes),
+                fx.user_id,
+            )
+            .await;
+            let (status, body) = tdh::send(
+                tdh::router_anon(router(), fx.state.clone()),
+                tdh::get(format!(
+                    "/content?repository_key={}&path=foo/1.0.0/foo-1.0.0.bin",
+                    fx.repo_key
+                )),
+            )
+            .await;
+            fx.teardown().await;
+            let case = format!("{format} scanning={scanning}: {body:?}");
+            if refused {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{case}");
+                let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+                assert_eq!(json["error"], "scan_on_proxy_route_required", "{case}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert_eq!(&body[..], bytes, "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ungated_remote_and_a_format_with_no_gate_still_answer() {
+        for (format, gated) in [("pypi", false), ("generic", true)] {
+            let Some((status, body)) = content(format, gated, 7).await else {
+                return;
+            };
+            assert_eq!(status, StatusCode::OK, "{format} gated={gated}: {body:?}");
+            assert_eq!(&body[..], b"stored-bytes");
+        }
     }
 }

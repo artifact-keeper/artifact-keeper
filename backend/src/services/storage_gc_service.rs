@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::{AppError, Result};
+use crate::services::release_ledger::{self, ReclaimedRow};
 use crate::storage::keys::prefix_matches;
 use crate::storage::{StorageBackend, StorageLocation, StorageRegistry};
 
@@ -1884,13 +1885,13 @@ impl StorageGcService {
         // trash entry and strand its object with no row (#2072). Only the rows
         // `is_still_orphan` locked and checked go (#6968 G4): one committed
         // and trashed since is still inside its retention window.
-        let purged: Vec<(uuid::Uuid, String)> = match sqlx::query_as(
+        let purged: Vec<ReclaimedRow> = match sqlx::query_as(
             "DELETE FROM artifacts a USING repositories r \
              WHERE r.id = a.repository_id AND a.storage_key = $1 AND a.is_deleted = true \
                AND r.storage_backend = $2 \
                AND (r.storage_backend <> 'filesystem' OR r.storage_path = $3) \
                AND a.id = ANY($4) \
-             RETURNING a.repository_id, a.checksum_sha256",
+             RETURNING a.repository_id, a.path, a.name, a.version, a.checksum_sha256, r.format",
         )
         .bind(&storage_key)
         .bind(&storage_backend)
@@ -1909,15 +1910,31 @@ impl StorageGcService {
             }
         };
 
+        // GHSA-2f3m-rx6c-qp6f: the trash row was the only record of a
+        // deleted release, and publish checks refuse other bytes for it only
+        // while the row exists. Record the releases among the purged rows in
+        // this transaction, so the coordinate stays reserved; not recorded,
+        // the rows stay (a failure here must not free a release).
+        if !is_cache_object {
+            if let Err(e) = release_ledger::record_reclaimed(&mut tx, &purged).await {
+                let _ = tx.rollback().await;
+                let msg =
+                    format_gc_error("record reclaimed releases", &storage_key, &e.to_string());
+                tracing::warn!("{}", msg);
+                result.errors.push(msg);
+                return None;
+            }
+        }
+
         // Drop the catalog rows the purged artifacts backed, so the
         // Packages page's `total` stops counting rows whose bytes are
         // gone for good. Best-effort: a prune failure must not strand
         // the reclaim, and the read-path filter hides the row anyway.
-        for (repository_id, checksum) in &purged {
+        for row in &purged {
             if let Err(e) = crate::services::package_service::prune_catalog_for_purged_artifact(
                 &mut tx,
-                *repository_id,
-                checksum,
+                row.repository_id,
+                &row.checksum_sha256,
             )
             .await
             {
