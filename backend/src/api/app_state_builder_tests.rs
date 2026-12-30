@@ -58,6 +58,7 @@ async fn clones_share_every_component() {
     assert!(Arc::ptr_eq(&a.rpm_repodata_cache, &b.rpm_repodata_cache));
     assert!(Arc::ptr_eq(&a.guest_access_policy, &b.guest_access_policy));
     assert!(Arc::ptr_eq(&a.transfer_meter, &b.transfer_meter));
+    assert!(Arc::ptr_eq(&a.publish_slots, &b.publish_slots));
 }
 
 #[tokio::test]

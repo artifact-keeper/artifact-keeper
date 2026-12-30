@@ -1480,6 +1480,7 @@ async fn complete_session_commit(
             }
             None => LockedPreconditionGate::default(),
         };
+        // NO-PUBLISH-LOCK: the key contains the SHA-256 of the bytes (#6972).
         let inserted = sqlx::query_scalar::<_, Uuid>(concat!(
             r#"
             INSERT INTO artifacts (repository_id, path, name, version, size_bytes,

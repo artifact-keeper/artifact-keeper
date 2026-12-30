@@ -31,6 +31,7 @@ use tracing::{info, warn};
 
 use crate::api::extractors::{request_base_url_from_host_header, RequestBaseUrl};
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishIdentity, PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::validation::validate_outbound_url;
 use crate::api::SharedState;
@@ -4563,8 +4564,9 @@ async fn publish_extension(
     .await
     .map_err(crate::api::handlers::db_err)?;
 
+    let taken = || (StatusCode::CONFLICT, "Extension version already exists").into_response();
     if existing.is_some() {
-        return Err((StatusCode::CONFLICT, "Extension version already exists").into_response());
+        return Err(taken());
     }
     super::refuse_trashed_version_at_other_path(
         &state.db,
@@ -4575,27 +4577,6 @@ async fn publish_extension(
     .await
     .map_err(|e| e.into_response())?;
 
-    // Refuse an over-quota upload before a soft-deleted row at this path is
-    // purged (#4422).
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        body.len() as i64,
-    )
-    .await?;
-
-    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
-    super::purge_tombstone_for_republish(
-        &state.db,
-        crate::models::repository::RepositoryFormat::Vscode,
-        repo.id,
-        &artifact_path,
-        &computed_sha256,
-    )
-    .await?;
-
-    // Store the file
     let storage_key = build_vscode_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
         &repo.storage_backend,
@@ -4604,53 +4585,35 @@ async fn publish_extension(
         &ext_name,
         &ext_version,
     );
-    proxy_helpers::guard_cross_repo_write(&state, repo.id, &repo.storage_backend, &storage_key)
-        .await?;
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, body.clone())
-        .await
-        .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
 
     let vscode_metadata = build_vscode_metadata(&manifest);
 
     let size_bytes = body.len() as i64;
 
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
-        size_bytes,
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Vscode), taken)
+            .unique(PublishIdentity {
+                name: &extension_id,
+                version: &ext_version,
+                release: Some(super::VersionIdentity::Exact),
+            })
+            .storage_errors(|e| crate::api::handlers::storage_err_plain(&e)),
+        proxy_helpers::NewArtifact {
+            repository_id: repo.id,
+            path: &artifact_path,
+            name: &extension_id,
+            version: &ext_version,
+            size_bytes,
+            checksum_sha256: &computed_sha256,
+            content_type: "application/vsix",
+            storage_key: &storage_key,
+            uploaded_by: user_id,
+        },
+        proxy_helpers::PublishBody::Bytes(body),
     )
     .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        extension_id,
-        ext_version,
-        size_bytes,
-        computed_sha256,
-        "application/vsix",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
-        .await
-        .map_err(axum::response::IntoResponse::into_response)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -11135,6 +11098,40 @@ mod vsix_manifest_publish_tests {
             },
             download: &|key| tdh::get(format!("/{key}/extensions/acme/shared5662/1.0.0/download")),
             expected: &package,
+        })
+        .await;
+    }
+
+    /// A version of the extension `acme.{name}` whose archive names the
+    /// publisher.
+    fn race_vsix(key: &str, publisher: &str, name: &str) -> tdh::RacingPublish {
+        let package = vsix_with("acme", name, "1.0.0", "universal", &[publisher]);
+        let package = bytes::Bytes::from(package);
+        let request = tdh::post(
+            format!("/{key}/api/extensions"),
+            "application/octet-stream",
+            package.clone(),
+        );
+        (request, vec![package])
+    }
+
+    /// #6972: two racing uploads of one extension version must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_publishes_of_one_extension_6972() {
+        tdh::assert_publish_race("vscode", super::router, |key, publisher| {
+            race_vsix(key, publisher, "race")
+        })
+        .await;
+    }
+
+    /// #6972: extension ids ignore case, but two spellings of one have their
+    /// own path and key: only one of them may become the version.
+    #[tokio::test]
+    async fn racing_publishes_of_two_spellings_of_one_extension_6972() {
+        tdh::assert_publish_race("vscode", super::router, |key, publisher| {
+            let name = if publisher == "first" { "race" } else { "Race" };
+            race_vsix(key, publisher, name)
         })
         .await;
     }

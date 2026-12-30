@@ -1315,8 +1315,9 @@ async fn failed_republish_case(
     assert_eq!(rows[0].2, sha(a), "{what}: the original bytes are live");
 }
 
-/// The formats that purge through `purge_tombstone_for_republish` and only
-/// then reach the quota: the row is gone, the entry holds the version.
+/// A publish that holds the publish lock deletes the trash row only in the
+/// transaction that inserts its bytes again (#6972), so the row itself stays
+/// and can still be restored.
 #[tokio::test]
 async fn a_republish_over_quota_keeps_the_version_reserved() {
     for f in [chef(), jetbrains()] {
@@ -1328,7 +1329,7 @@ async fn a_republish_over_quota_keeps_the_version_reserved() {
             &|key, body| (f.publish)(key, f.lower, body),
             (&a, &b),
             Fault::Quota,
-            Some((0, 1)),
+            Some((1, 0)),
         )
         .await;
     }
@@ -1394,7 +1395,7 @@ async fn a_republish_that_fails_in_storage_keeps_the_version_reserved() {
             &composer_zip(name, "1.0.0", "swapped bytes B!"),
         ),
         Fault::Storage,
-        Some((0, 1)),
+        Some((1, 0)),
     )
     .await;
     // Their upload may already fail while it is staged, before the purge.
@@ -1411,6 +1412,90 @@ async fn a_republish_that_fails_in_storage_keeps_the_version_reserved() {
         )
         .await;
     }
+}
+
+/// Race two spellings of one version (#6972): each has a path and a storage
+/// key of its own, so only the lock of the version itself stops the second.
+/// `publish(repo_key, spelling, marker)` builds the request and its bytes.
+async fn race_spellings(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    [first, second]: [&str; 2],
+    publish: impl Fn(&str, &str, &str) -> (Request<Body>, Vec<u8>),
+) {
+    tdh::assert_publish_race(format, router, |key, publisher| {
+        let spelling = if publisher == "first" { first } else { second };
+        let (request, body) = publish(key, spelling, publisher);
+        (request, vec![body.into()])
+    })
+    .await;
+}
+
+async fn race_name_cases(f: Fmt) {
+    race_spellings(
+        f.format,
+        f.router,
+        [f.lower, f.upper],
+        |key, name, marker| {
+            let body = (f.bytes)(name, marker);
+            ((f.publish)(key, name, &body), body)
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn racing_uploads_of_two_spellings_of_one_cookbook_6972() {
+    race_name_cases(chef()).await;
+}
+
+#[tokio::test]
+async fn racing_pushes_of_two_spellings_of_one_pod_6972() {
+    race_name_cases(cocoapods()).await;
+}
+
+#[tokio::test]
+async fn racing_uploads_of_two_spellings_of_one_pub_package_6972() {
+    race_name_cases(pubdev()).await;
+}
+
+#[tokio::test]
+async fn racing_uploads_of_two_spellings_of_one_plugin_6972() {
+    race_name_cases(jetbrains()).await;
+}
+
+#[tokio::test]
+async fn racing_uploads_of_two_spellings_of_one_composer_version_6972() {
+    let versions = ["v1.0.0", "1.0.0"];
+    race_spellings(
+        "composer",
+        super::composer::router,
+        versions,
+        |key, version, marker| {
+            let zip = composer_zip("trashvendor/race", version, marker);
+            (composer_put(key, zip.clone()), zip)
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn racing_publishes_of_two_builds_of_one_crate_version_6972() {
+    let versions = ["1.0.0+a", "1.0.0+b"];
+    race_spellings(
+        "cargo",
+        super::cargo::router,
+        versions,
+        |key, version, marker| {
+            let crate_file = format!("{marker} crate").into_bytes();
+            let body = cargo_body("race", version, &crate_file);
+            (
+                tdh::put(format!("/{key}/api/v1/crates/new"), body),
+                crate_file,
+            )
+        },
+    )
+    .await;
 }
 
 /// A Swift publish under a case variant of a reserved release says that it is

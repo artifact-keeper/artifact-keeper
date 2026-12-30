@@ -1335,6 +1335,7 @@ async fn save_label_index(
         })
     })?;
 
+    // NO-PUBLISH-LOCK: the key contains the SHA-256 of the bytes (#6972).
     // NO-SCAN-ON-UPLOAD: the `_labels` index is a registry-generated JSON
     // document, not uploaded content; the module upload itself triggers the
     // scan (#4166).
@@ -2124,6 +2125,8 @@ async fn upload(
             )
             .await,
         )?;
+        // NO-PUBLISH-LOCK: the key contains the commit digest, which is taken over
+        // the files the bundle is built from (#6972).
         let row = sqlx::query(
             r#"INSERT INTO artifacts (
                 repository_id, path, name, version, size_bytes,

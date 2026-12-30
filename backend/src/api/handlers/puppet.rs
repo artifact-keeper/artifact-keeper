@@ -24,10 +24,11 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{PublishRules, TrashedRow};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::puppet::PuppetHandler;
-use crate::models::repository::RepositoryType;
+use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::quarantine_service::HeldRows;
 
 // ---------------------------------------------------------------------------
@@ -715,15 +716,8 @@ async fn publish_module(
     crate::services::upload_service::validate_artifact_path(&artifact_path)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())?;
 
-    proxy_helpers::ensure_unique_artifact_path(
-        &state.db,
-        crate::models::repository::RepositoryFormat::Puppet,
-        repo.id,
-        &artifact_path,
-        &computed_sha256,
-        "Module version already exists",
-    )
-    .await?;
+    let taken = "Module version already exists";
+    proxy_helpers::reject_if_path_taken(&state.db, repo.id, &artifact_path, taken).await?;
 
     // Repo-scoped on a shared cloud namespace (#5662), so two repositories
     // holding the same module release do not collide on one key; reads go
@@ -734,7 +728,6 @@ async fn publish_module(
         repo.id,
         &format!("{}/{}/{}", full_name, module_version, filename),
     );
-    proxy_helpers::put_artifact_bytes(&state, &repo, &storage_key, tarball.clone()).await?;
 
     let puppet_metadata = serde_json::json!({
         "owner": owner,
@@ -746,8 +739,12 @@ async fn publish_module(
 
     let size_bytes = tarball.len() as i64;
 
-    let artifact_id = proxy_helpers::insert_artifact(
-        &state.db,
+    let artifact_id = proxy_helpers::publish_artifact(
+        &state,
+        &repo,
+        PublishRules::new(TrashedRow::Released(&RepositoryFormat::Puppet), || {
+            (StatusCode::CONFLICT, taken).into_response()
+        }),
         proxy_helpers::NewArtifact {
             repository_id: repo.id,
             path: &artifact_path,
@@ -759,6 +756,7 @@ async fn publish_module(
             storage_key: &storage_key,
             uploaded_by: user_id,
         },
+        proxy_helpers::PublishBody::Bytes(tarball),
     )
     .await?;
 
@@ -779,7 +777,7 @@ async fn publish_module(
     .await;
 
     // Catalog row + the one artifact.uploaded webhook event this publish fires
-    // (#3659, #3939). Not inside `insert_artifact`: its other callers already
+    // (#3659, #3939). Not inside `publish_artifact`: its other callers already
     // register, so emitting there would double-deliver.
     crate::services::package_service::register_published_package(
         &state.db,
@@ -1197,6 +1195,22 @@ mod tests {
             },
             download: &|key| tdh::get(format!("/{key}/v3/files/acme-ntp-5.6.62.tar.gz")),
             expected: tarball.as_bytes(),
+        })
+        .await;
+    }
+
+    /// #6972: two racing uploads of one module release must leave the winner's bytes under
+    /// the winner's row.
+    #[tokio::test]
+    async fn racing_publishes_of_one_release_6972() {
+        tdh::assert_publish_race("puppet", super::router, |key, publisher| {
+            let tarball = format!("{publisher} module");
+            let request = tdh::post(
+                format!("/{key}/v3/releases"),
+                "multipart/form-data; boundary=B",
+                acme_ntp_multipart("6.9.72", &tarball),
+            );
+            (request, vec![tarball.into()])
         })
         .await;
     }

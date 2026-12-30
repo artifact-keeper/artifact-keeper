@@ -36,10 +36,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::publish_lock::{
+    LockedPublish, PublishIdentity, PublishRules, PublishTarget, TrashedRow,
+};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::cocoapods::{self, CocoaPodsHandler};
-use crate::models::repository::RepositoryType;
+use crate::models::repository::{RepositoryFormat, RepositoryType};
 
 // ---------------------------------------------------------------------------
 // Router
@@ -652,8 +655,9 @@ async fn push_pod(
     .await
     .map_err(crate::api::handlers::db_err)?;
 
+    let taken = || (StatusCode::CONFLICT, "Pod version already exists").into_response();
     if existing.is_some() {
-        return Err((StatusCode::CONFLICT, "Pod version already exists").into_response());
+        return Err(taken());
     }
     // GHSA-2f3m-rx6c-qp6f: the path keeps the name's case while downloads
     // match it case-insensitively, so a case variant of a live or trashed
@@ -663,30 +667,11 @@ async fn push_pod(
         repo.id,
         (pod_name, pod_version, &artifact_path),
         super::VersionIdentity::Exact,
-        || (StatusCode::CONFLICT, "Pod version already exists").into_response(),
+        taken,
     )
     .await?;
 
-    // Refuse an over-quota upload before a soft-deleted row at this path is
-    // purged (#4422).
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        body.len() as i64,
-    )
-    .await?;
-
-    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
-    super::purge_tombstone_for_republish(
-        &state.db,
-        crate::models::repository::RepositoryFormat::Cocoapods,
-        repo.id,
-        &artifact_path,
-        &computed_sha256,
-    )
-    .await?;
-    // Store the pod archive. Repo-scoped on a shared cloud namespace (#5662),
+    // Repo-scoped on a shared cloud namespace (#5662),
     // so two repositories holding the same pod version do not collide on one
     // key; downloads go through the row's storage_key and the podspec sidecar
     // is read next to it, so legacy flat-key pods keep serving.
@@ -697,17 +682,7 @@ async fn push_pod(
         repo.id,
         &cocoapods_archive_path(pod_name, pod_version),
     );
-    proxy_helpers::guard_cross_repo_write(&state, repo.id, &repo.storage_backend, &storage_key)
-        .await?;
-    let storage = state
-        .storage_for_repo(&repo.storage_location())
-        .map_err(|e| e.into_response())?;
-    storage
-        .put(&storage_key, body.clone())
-        .await
-        .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
-
-    // Also store the podspec JSON separately for direct retrieval
+    // The podspec JSON is also stored separately, for direct retrieval
     let podspec_key = key_scheme.write_key(
         &repo.storage_backend,
         COCOAPODS_KEY_PREFIX,
@@ -715,52 +690,49 @@ async fn push_pod(
         &cocoapods_podspec_path(pod_name, pod_version),
     );
     let podspec_json = serde_json::to_vec(&podspec).unwrap_or_default();
-    proxy_helpers::guard_cross_repo_write(&state, repo.id, &repo.storage_backend, &podspec_key)
-        .await?;
-    storage
-        .put(&podspec_key, Bytes::from(podspec_json))
-        .await
-        .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
 
     // Build metadata JSON
     let pod_metadata = build_cocoapods_metadata(&podspec, &filename);
 
     let size_bytes = body.len() as i64;
 
-    // Insert artifact record
-    let mut tx = super::publish_quota::begin_admitted_publish(
-        &state.db,
-        repo.id,
-        &artifact_path,
+    // Store both objects and the artifact record. No row names the podspec
+    // object, so the publish locks and settles it together with the archive.
+    let archive = proxy_helpers::NewArtifact {
+        repository_id: repo.id,
+        path: &artifact_path,
+        name: pod_name,
+        version: pod_version,
         size_bytes,
-    )
-    .await?;
-    let artifact_id = sqlx::query_scalar!(
-        r#"
-        INSERT INTO artifacts (
-            repository_id, path, name, version, size_bytes,
-            checksum_sha256, content_type, storage_key, uploaded_by
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        RETURNING id
-        "#,
-        repo.id,
-        artifact_path,
-        pod_name,
-        pod_version.to_string(),
-        size_bytes,
-        computed_sha256,
-        "application/gzip",
-        storage_key,
-        user_id,
-    )
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(crate::api::handlers::db_err)?;
-    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
-        .await
-        .map_err(axum::response::IntoResponse::into_response)?;
-    tx.commit().await.map_err(crate::api::handlers::db_err)?;
+        checksum_sha256: &computed_sha256,
+        content_type: "application/gzip",
+        storage_key: &storage_key,
+        uploaded_by: user_id,
+    };
+    let sidecar = PublishTarget {
+        path: None,
+        storage_key: &podspec_key,
+        checksum_sha256: "",
+        size_bytes: 0,
+    };
+    let rules = PublishRules::new(TrashedRow::Released(&RepositoryFormat::Cocoapods), taken)
+        .unique(PublishIdentity {
+            name: pod_name,
+            version: pod_version,
+            release: Some(super::VersionIdentity::Exact),
+        })
+        .storage_errors(|e| crate::api::handlers::storage_err_plain(&e));
+    let mut publish =
+        LockedPublish::begin(&state, &repo, rules, &[(&archive).into(), sidecar]).await?;
+    let outcome = async {
+        publish.put_bytes(&storage_key, body).await?;
+        publish
+            .put_bytes(&podspec_key, Bytes::from(podspec_json))
+            .await?;
+        publish.insert_published(archive).await
+    }
+    .await;
+    let artifact_id = publish.finish(outcome).await?;
 
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
@@ -1732,6 +1704,26 @@ mod db_cov_tests {
             expected: &archive,
         })
         .await;
+    }
+
+    fn race_pod(key: &str, publisher: &str) -> tdh::RacingPublish {
+        let archive = tdh::gzip_by(publisher, pod_archive("RacePod", "1.0.0"));
+        let request = tdh::post(format!("/{key}/pods"), "application/gzip", archive.clone());
+        (request, vec![archive])
+    }
+
+    /// #6972: two racing pushes of one pod version must leave the winner's
+    /// bytes under the winner's row.
+    #[tokio::test]
+    async fn racing_pushes_of_one_pod_6972() {
+        tdh::assert_publish_race("cocoapods", super::router, race_pod).await;
+    }
+
+    /// #6972: the podspec beside the archive goes with a failed push, though no
+    /// row ever names it.
+    #[tokio::test]
+    async fn a_failed_push_leaves_no_archive_and_no_podspec_6972() {
+        tdh::assert_failed_publish_leaves_nothing("cocoapods", super::router, race_pod).await;
     }
 
     /// #5662: a podspec with no metadata copy is read from the sidecar next

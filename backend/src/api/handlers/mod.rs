@@ -236,9 +236,7 @@ pub async fn cleanup_soft_deleted_artifact_checked(
                 .trim()
                 .eq_ignore_ascii_case(new_checksum_sha256)
     }) {
-        return Err(AppError::Conflict(
-            "Artifact version already exists and is immutable".to_string(),
-        ));
+        return Err(release_is_immutable());
     }
     tx.commit().await.map_err(AppError::from)
 }
@@ -289,9 +287,7 @@ pub async fn refuse_trashed_release_swap(
                         .checksum_sha256
                         .eq_ignore_ascii_case(new_checksum_sha256)
                 {
-                    return Err(AppError::Conflict(
-                        "Artifact version already exists and is immutable".to_string(),
-                    ));
+                    return Err(release_is_immutable());
                 }
             }
             // Storage GC removed the trash row: the release it recorded
@@ -308,6 +304,11 @@ pub async fn refuse_trashed_release_swap(
         }
     }
     Ok(())
+}
+
+/// The refusal of other bytes at a trashed release's coordinate.
+pub(crate) fn release_is_immutable() -> crate::error::AppError {
+    crate::error::AppError::Conflict("Artifact version already exists and is immutable".to_string())
 }
 
 /// How a format decides that two version strings name one release, for the
@@ -476,7 +477,7 @@ macro_rules! release_rows_sql {
 /// trash rows ([`VersionTaken::Reserved`]), so a deleted release stays taken
 /// after GC until an admin frees it.
 pub async fn version_taken_at_other_path(
-    db: &sqlx::PgPool,
+    db: impl sqlx::PgExecutor<'_>,
     repository_id: uuid::Uuid,
     (name, version, path): (&str, &str, &str),
     identity: VersionIdentity,
