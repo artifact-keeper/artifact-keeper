@@ -3,7 +3,7 @@
 Artifact Keeper speaks enough of the Hugging Face Hub HTTP API for
 `huggingface_hub` (the Python library, the `hf` / `huggingface-cli` CLI, and
 the libraries built on it such as `transformers` and `sentence-transformers`)
-to download models through it. Three repository types are supported:
+to download models and datasets through it. Three repository types are supported:
 
 - **Remote** (proxy / pull-through cache) of `https://huggingface.co`, the
   usual setup: clients download through Artifact Keeper, which fetches from
@@ -125,6 +125,12 @@ curl -X PUT https://registry.example.com/api/v1/repositories/hf-remote/upstream-
   any spelling, and always do so in `exclude_patterns`, where a case-sensitive
   pattern would let another spelling through.
 
+- **Datasets use their own paths**, so a pattern written for models refuses
+  every dataset. Dataset info and listings are requested as
+  `api/datasets/<org>/<name>...` and files as
+  `datasets/<org>/<name>/resolve/<rev>/<file>`. To admit an organisation's
+  datasets, add a second pattern: `^(api/)?datasets/acme/[^/]+(/|$)`.
+
 A refused path answers 404 without contacting the Hub, so a refused model
 looks to the client like one that does not exist. Already-cached files of a
 refused model are served only while their cache entry is fresh; see
@@ -225,6 +231,34 @@ All routes live under `/huggingface/{repo_key}`. Model IDs may be bare
 | `GET` | `/api/models` | Models held in the repository (see limitations). |
 | `POST` | `/api/models/{model_id}/upload/{revision}` | Upload one file to a Local repository (Artifact Keeper's own route, see below). |
 
+### Datasets
+
+A dataset (`repo_type="dataset"` in `huggingface_hub`) has the same routes
+under the Hub's dataset paths, and they behave as the model routes above do,
+on Local and Remote repositories alike:
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET`, `HEAD` | `/datasets/{dataset_id}/resolve/{revision}/{filename}` | Download a file (`hf_hub_download(..., repo_type="dataset")`). |
+| `GET` | `/api/datasets/{dataset_id}` | Dataset info (`dataset_info`). |
+| `GET` | `/api/datasets/{dataset_id}/revision/{revision}` | Dataset info at a revision; the first call of `snapshot_download(..., repo_type="dataset")`. |
+| `GET` | `/api/datasets/{dataset_id}/tree/{revision}` | File listing. |
+| `GET` | `/api/datasets` | Datasets held in the repository. |
+| `POST` | `/api/datasets/{dataset_id}/upload/{revision}` | Upload one file to a Local repository. |
+
+```python
+from huggingface_hub import hf_hub_download, snapshot_download
+
+path = hf_hub_download("my-org/my-dataset", "data/train.parquet", repo_type="dataset")
+local_dir = snapshot_download("my-org/my-dataset", repo_type="dataset")
+```
+
+A dataset and a model may share a name; they are separate repositories. A
+dataset's files are stored under `datasets/{dataset_id}/{revision}/`, and it
+is listed on the Packages page as `datasets/{dataset_id}`. A model whose
+namespace is literally `datasets` cannot be addressed, as on the Hub, where
+that name is reserved.
+
 Revisions may be branch names, tags, 40-character commit shas or refs such as
 `refs/pr/1`. Responses carry the `X-Repo-Commit` and `ETag` headers
 `huggingface_hub` needs to place files in its cache. For a Local repository,
@@ -256,6 +290,19 @@ curl -X POST \
   --data-binary @config.json \
   https://registry.example.com/huggingface/hf-local/api/models/my-org/my-model/upload/main
 ```
+
+A dataset is published the same way, through `api/datasets/`:
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer $AK_TOKEN" \
+  -H "X-Filename: data/train.parquet" \
+  --data-binary @data/train.parquet \
+  https://registry.example.com/huggingface/hf-local/api/datasets/my-org/my-dataset/upload/main
+```
+
+A dataset file may be empty (the label file of an image with nothing to
+label, for example); an empty model file is refused as below.
 
 The token needs `write:artifacts` and write permission on the repository.
 Uploads to Remote (405) and Virtual (400) repositories are refused.
@@ -302,10 +349,14 @@ The supported surface above is derived from the handler
 exhaustive run of every `huggingface_hub` call against a live instance.
 Anything not listed under Endpoints answers 404. In particular:
 
-- **Models only.** Datasets and Spaces (`repo_type="dataset"` /
-  `"space"`, the `api/datasets/...` and `api/spaces/...` routes) are not
-  proxied, so `load_dataset(...)` and `snapshot_download(..., repo_type="dataset")`
-  do not work through `HF_ENDPOINT`.
+- **Models and datasets only.** Spaces (`repo_type="space"`, the
+  `api/spaces/...` routes) are not served.
+- **Datasets are served as files.** `hf_hub_download` and
+  `snapshot_download` with `repo_type="dataset"` work. `datasets.load_dataset(...)`
+  resolves its data files through calls that are not implemented
+  (`paths-info`, a tree listing below a subdirectory), so it does not work
+  through `HF_ENDPOINT`; download the snapshot and load it from the local
+  directory instead.
 - **No Hub search or account calls.** `list_models()` returns the models the
   repository holds, ignoring search and filter parameters; a Remote
   repository keeps no model rows for proxied files, so it returns `[]` rather
