@@ -12,9 +12,9 @@ pub(super) async fn enable_test_policy(db: &PgPool) {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO repositories (key, name, format, repo_type, storage_path, upstream_url,
+        "INSERT INTO repositories (key, name, format, repo_type, visibility, storage_path, upstream_url,
              age_gate_enabled, age_gate_mode, age_gate_min_age_days)
-         VALUES ('online', 'online', 'go', 'remote', 'online', $1, true, 'upstream_publish_time', 7)",
+         VALUES ('online', 'online', 'go', 'remote', 'private', 'online', $1, true, 'upstream_publish_time', 7)",
     )
     .bind(PROXY)
     .execute(db)
@@ -68,10 +68,10 @@ async fn cache_only_remotes_keep_evidence_without_polling_or_setting_the_horizon
         return;
     };
     sqlx::query(
-        "INSERT INTO repositories (key, name, format, repo_type, storage_path, upstream_url,
+        "INSERT INTO repositories (key, name, format, repo_type, visibility, storage_path, upstream_url,
              age_gate_enabled, age_gate_mode, age_gate_min_age_days)
-         VALUES ('offline', 'offline', 'go', 'remote', 'offline', $1 || '/', true, 'upstream_publish_time', 365),
-                ('private', 'private', 'go', 'remote', 'private', 'https://private.example', true, 'upstream_publish_time', 90)",
+         VALUES ('offline', 'offline', 'go', 'remote', 'private', 'offline', $1 || '/', true, 'upstream_publish_time', 365),
+                ('private', 'private', 'go', 'remote', 'private', 'private', 'https://private.example', true, 'upstream_publish_time', 90)",
     )
     .bind(PROXY)
     .execute(&db)
