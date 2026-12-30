@@ -180,11 +180,21 @@ const AFFECTED_REPOSITORIES_SQL: &str = "SELECT DISTINCT repository_id FROM arti
      WHERE checksum_sha256 = $1::bpchar AND NOT is_deleted \
        AND ($2::uuid IS NULL OR repository_id = $2)";
 
-const HELD_ARTIFACTS_SQL: &str = "SELECT id, repository_id FROM artifacts \
-     WHERE checksum_sha256 = $1::bpchar AND NOT is_deleted \
-       AND ($2::uuid IS NULL OR repository_id = $2) \
-       AND quarantine_status = 'quarantined' AND quarantine_until IS NULL \
-       AND quarantine_source = 'scan_policy'";
+/// The rows with these bytes that a scan policy holds. A deleted row counts when
+/// it is an OCI manifest's: its hold still applies to the image's other
+/// references (GHSA-x3pm-8w29-7whr).
+const HELD_ARTIFACTS_SQL: &str = concat!(
+    "SELECT a.id, a.repository_id FROM artifacts a \
+     WHERE a.checksum_sha256 = $1::bpchar \
+       AND ($2::uuid IS NULL OR a.repository_id = $2) \
+       AND a.quarantine_status = 'quarantined' AND a.quarantine_until IS NULL \
+       AND a.quarantine_source = 'scan_policy' \
+       AND (NOT a.is_deleted OR (",
+    crate::services::oci_manifests::trashed_hold_sql!(),
+    " AND ",
+    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+    "))"
+);
 
 /// Live every-repository decisions on the same identity as this repository-scoped
 /// decision, outside its lineage.
@@ -366,8 +376,8 @@ fn carry_plan(graded: &[(GradedScan, bool)]) -> std::result::Result<Vec<&GradedS
             return Err(format!(
                 "the {} scan {} is not a complete verdict a dedup could reuse: it is \
                  incomplete, or past its age limit (1 day for a clean verdict, 30 for one \
-                 with findings), or under another pin, or followed by a scan that did not \
-                 finish",
+                 with findings), or under another pin (for an image, any scan that is not \
+                 recorded as an image scan), or followed by a scan that did not finish",
                 scan.scan_type, scan.id
             ));
         }
@@ -1093,11 +1103,14 @@ impl FindingAcknowledgementService {
             path: String,
             name: String,
             version: Option<String>,
+            content_type: String,
+            storage_key: String,
             format: String,
         }
         let rows: Vec<CopyRow> = sqlx::query_as(
             "SELECT a.id, a.repository_id, a.checksum_sha256::text AS checksum_sha256, \
-                    a.path, a.name, a.version, r.format::text AS format \
+                    a.path, a.name, a.version, a.content_type, a.storage_key, \
+                    r.format::text AS format \
              FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
              WHERE a.id = ANY($1)",
         )
@@ -1221,11 +1234,23 @@ impl FindingAcknowledgementService {
             source.version.as_deref(),
         )
         .map(|pin| pin.pin_identity());
+        // An image takes only an image scan, and a file only a file scan.
+        let oci_identity = crate::services::scanner_service::oci_scan_identity(
+            &target.path,
+            &target.content_type,
+            &target.storage_key,
+            &target.format,
+            None,
+        );
+        let pin = oci_identity.map(str::to_string).or(pin);
         // An operating-system package's coordinate comes from its own metadata and
         // the repository's distribution, not the registry row, so its verdict is
         // judged on the coordinate it was graded as. One with none graded nothing.
-        let os_package =
-            crate::services::scanner_service::hosted_file_is_os_package(&target.format, filename);
+        let os_package = oci_identity.is_none()
+            && crate::services::scanner_service::hosted_file_is_os_package(
+                &target.format,
+                filename,
+            );
         // A verdict on another release than the target's distribution setting says
         // nothing about the package as the target holds it. A setting that cannot
         // be read cannot be checked, so nothing carries.
@@ -1462,26 +1487,51 @@ impl FindingAcknowledgementService {
                 return;
             }
         };
-        let policies = PolicyService::new(self.db.clone());
         for (artifact_id, repository_id) in held {
-            let cleared = match policies.evaluate_artifact(artifact_id, repository_id).await {
+            // GHSA-mqh5-628r-f48r: evaluate and release under the artifact's
+            // grading lock, so a rescan that settles a new finding meanwhile
+            // is graded before this release or after it, not in between.
+            let mut grading = match quarantine_service::Grading::begin(&self.db, artifact_id).await
+            {
+                Ok(grading) => grading,
+                Err(e) => {
+                    tracing::warn!(%artifact_id, error = %e, "acknowledgement: grading lock failed; hold kept");
+                    continue;
+                }
+            };
+            // On the locked connection: no second pool connection while
+            // the lock is held. Graded on the bytes the decision covers, the
+            // bytes the release below requires the artifact to hold.
+            let cleared = match PolicyService::evaluate_artifact_on(
+                grading.conn(),
+                artifact_id,
+                repository_id,
+                Some(checksum_sha256),
+            )
+            .await
+            {
                 Ok(result) => result.allowed,
                 Err(e) => {
                     tracing::warn!(%artifact_id, error = %e, "acknowledgement: policy evaluation failed; hold kept");
                     false
                 }
             };
-            if !cleared {
-                continue;
-            }
-            if let Err(e) = quarantine_service::release_cleared_scan_policy_hold(
-                &self.db,
-                artifact_id,
-                actor,
-                "finding_acknowledgement",
-            )
-            .await
-            {
+            // This row only, and only while it holds the bytes just evaluated: an
+            // overwrite between that read and this write keeps the hold on the
+            // new bytes, and each deleted row is in `held` itself.
+            let released = if cleared {
+                quarantine_service::release_cleared_scan_policy_hold(
+                    &mut grading,
+                    artifact_id,
+                    actor,
+                    "finding_acknowledgement",
+                    checksum_sha256,
+                )
+                .await
+            } else {
+                Ok(false)
+            };
+            if let Err(e) = grading.finish(released).await {
                 tracing::warn!(%artifact_id, error = %e, "acknowledgement: hold release failed");
             }
         }

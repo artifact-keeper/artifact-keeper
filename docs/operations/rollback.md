@@ -192,8 +192,28 @@ SELECT table_name, SUM(delta) FROM gone GROUP BY table_name;
 
 Every count stays exact. Do not drop the triggers: rolling forward again does not re-run the migration, and without them `/admin/stats` would be correct only right after each daily true-up.
 
+### Rolling back after stored migration credentials were re-encrypted (GHSA-jjvh-93qm-xp34)
+
+This affects only the source connections (Artifactory, Nexus) of the migration tool, and only where `MIGRATION_ENCRYPTION_KEY` was not set before the upgrade. It is a change of data, not of the schema, so `SKIP_MIGRATIONS=true` does not help with it. The release that fixes GHSA-jjvh-93qm-xp34 stores new connections under a private key, and re-encrypts older ones an hour after a backend of such a release first started on this database. Restarts do not extend that hour, and it does not start again when you upgrade a second time. An earlier release cannot open re-encrypted rows: a job that uses one fails to start.
+
+`GET /api/v1/migrations/connections` shows the state of each connection to an administrator, in `credentials_key`: `built_in` rows still open on an earlier release, `current` rows do not. The time of the first start is the `created_at` of the `system_settings` row `migration.credentials_reencryption_first_start`.
+
+Before you start the earlier release, set its `MIGRATION_ENCRYPTION_KEY` to the key in use: the value of `MIGRATION_ENCRYPTION_KEY`, or the value of `JWT_SECRET` when that is not set. The `docker-compose.yml` of an earlier release does not pass the variable to the backend, so add it to the service's `environment`. Otherwise create the connections again on the earlier release.
+
 When a later migration is found to break a rollback, add a row here and a line
 to that release's upgrade notes in `CHANGELOG.md`.
+
+## Rotating `JWT_SECRET` without losing migration credentials
+
+`JWT_SECRET` encrypts the stored connections while `MIGRATION_ENCRYPTION_KEY` is not set. To replace it and keep them:
+
+1. Set `MIGRATION_ENCRYPTION_KEY` and leave `JWT_SECRET` as it is. Restart every replica. Rows under `JWT_SECRET` move to the new key at that start.
+2. Check that `credentials_key` is `current` or `built_in` for every connection in `GET /api/v1/migrations/connections`. `older` means the row is still under `JWT_SECRET`; `unreadable` means no configured key opens it, and it must be created again.
+3. Change `JWT_SECRET` and restart every replica. `built_in` rows are not affected: they move to `MIGRATION_ENCRYPTION_KEY` when their hour is over.
+
+Do not skip step 1 in a rolling restart. Without `MIGRATION_ENCRYPTION_KEY`, a replica that still has the old `JWT_SECRET` can move `built_in` rows to it, and the replicas with the new one cannot open them.
+
+A database backup stays readable with the key its rows had when it was taken. One that holds `built_in` rows can be read with the public key.
 
 ## How far back this is known to work
 

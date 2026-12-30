@@ -59,6 +59,7 @@ pub(crate) const ENQUEUE_DELETE_SYNC_TASKS_SQL: &str = r#"
                   AND prs.sync_enabled = true
                 ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
                     status = 'pending',
+                    created_at = NOW(),
                     retry_count = 0,
                     redrive_count = 0,
                     redrive_after = NULL,
@@ -118,6 +119,7 @@ pub(crate) const ENQUEUE_DELETE_SYNC_TASKS_BATCH_SQL: &str = r#"
                 ORDER BY pi.id, a.id
                 ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
                     status = 'pending',
+                    created_at = NOW(),
                     retry_count = 0,
                     redrive_count = 0,
                     redrive_after = NULL,
@@ -259,6 +261,8 @@ struct PriorRow {
 ///    INCLUDING soft-deleted rows and reject the swap. Identical-bytes
 ///    republish (idempotent undelete) and genuinely in-place-rewritten index
 ///    files (`maven-metadata.xml`, npm packument, ...) proceed unchanged.
+///    With no row at all, the release storage GC recorded when it removed
+///    the tombstone stands in for it (GHSA-2f3m-rx6c-qp6f).
 ///
 /// `repo` is `None` only when the repository row could not be read. The
 /// versioning opt-in then cannot be established, so check 1 runs with
@@ -332,13 +336,29 @@ pub(crate) async fn enforce_path_immutability_with(
     // classifier marks it immutable, or the prior row was published as a
     // versioned artifact (version IS NOT NULL). A path-less, version-less
     // generic blob remains freely replaceable.
-    if let Some(prior) = prior {
-        let is_released = prior.version.is_some()
-            || crate::services::cache_classifier::classify(&repo.format, path).is_immutable();
-        if is_released && !prior.checksum_sha256.eq_ignore_ascii_case(checksum_sha256) {
-            return Err(AppError::Conflict(
-                "Artifact version already exists and is immutable".to_string(),
-            ));
+    match prior {
+        Some(prior) => {
+            let is_released = crate::services::release_ledger::is_release_row(
+                &repo.format,
+                path,
+                prior.version.as_deref(),
+            );
+            if is_released && !prior.checksum_sha256.eq_ignore_ascii_case(checksum_sha256) {
+                return Err(AppError::Conflict(
+                    "Artifact version already exists and is immutable".to_string(),
+                ));
+            }
+        }
+        // GHSA-2f3m-rx6c-qp6f: no row, but storage GC may have removed a
+        // trashed release here and recorded it.
+        None => {
+            crate::services::release_ledger::refuse_other_bytes(
+                db,
+                repository_id,
+                path,
+                checksum_sha256,
+            )
+            .await?
         }
     }
 
@@ -538,8 +558,19 @@ pub(crate) async fn record_replaced_object_gc_candidate(
     repo: &Repository,
     old_key: &str,
 ) -> Result<()> {
-    let scope =
-        crate::services::storage_gc_service::oci_gc_candidate_scope(&repo.storage_location());
+    record_replaced_object_gc_candidate_at(tx, &repo.storage_location(), repo.id, old_key).await
+}
+
+/// [`record_replaced_object_gc_candidate`] for a writer that holds the
+/// repository's storage location and id rather than its row (the Incus
+/// finalize, GHSA-vmpq-vgc9-hwh4).
+pub(crate) async fn record_replaced_object_gc_candidate_at(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    location: &crate::storage::StorageLocation,
+    repository_id: Uuid,
+    old_key: &str,
+) -> Result<()> {
+    let scope = crate::services::storage_gc_service::oci_gc_candidate_scope(location);
     sqlx::query(
         "INSERT INTO oci_gc_candidates \
              (storage_key, storage_backend, storage_path, source_repository_id) \
@@ -550,10 +581,58 @@ pub(crate) async fn record_replaced_object_gc_candidate(
     .bind(old_key)
     .bind(&scope.backend)
     .bind(&scope.path)
-    .bind(repo.id)
+    .bind(repository_id)
     .execute(&mut **tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// [`record_replaced_object_gc_candidate`] for an object a refused promotion
+/// copied, without creating or renewing a delete lease.
+///
+/// The trigger of migration 302 reads a moved `recorded_at` as a lease, which
+/// refuses every write of the key for 15 minutes. After a promotion refused
+/// because of a lease, that would extend the lease it was refused for, and the
+/// owner could no longer drop the row, which it finds by its own `leased_at`.
+///
+/// The first statement leaves `recorded_at` as it is, so it only locks the row
+/// (or inserts it) and reads the lease. The grace window restarts in the second,
+/// where the trigger sets `leased_at`, and the third puts the lease that was
+/// read back. The row stays locked in between, so no lease is lost.
+pub(crate) async fn record_unrecorded_copy_gc_candidate(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo: &Repository,
+    storage_key: &str,
+) -> Result<()> {
+    let scope =
+        crate::services::storage_gc_service::oci_gc_candidate_scope(&repo.storage_location());
+    let (id, leased_at): (i64, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        "INSERT INTO oci_gc_candidates \
+             (storage_key, storage_backend, storage_path, source_repository_id) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (storage_backend, storage_path, storage_key) \
+             DO UPDATE SET recorded_at = oci_gc_candidates.recorded_at \
+         RETURNING id, leased_at",
+    )
+    .bind(storage_key)
+    .bind(&scope.backend)
+    .bind(&scope.path)
+    .bind(repo.id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query("UPDATE oci_gc_candidates SET recorded_at = NOW() WHERE id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query("UPDATE oci_gc_candidates SET leased_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(leased_at)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(())
 }
 
@@ -1928,6 +2007,19 @@ impl ArtifactService {
                 replaces_current = live.is_some() && precondition.replaces_current();
                 replaced_key = live.map(|(_, key, _)| key);
             }
+            // GHSA-2f3m-rx6c-qp6f: the release-immutability backstop
+            // (`enforce_path_immutability` check 2) re-applied in the upsert,
+            // so a tombstone trashed after the preflight read is not revived
+            // with different bytes. Same rule: a released tombstone (versioned,
+            // or a structurally immutable path) only comes back with its own
+            // bytes.
+            let guard_released_tombstone = !versioning_active
+                && repo_for_upload.as_ref().is_some_and(|r| {
+                    !crate::services::cache_classifier::is_explicitly_mutable_index(&r.format, path)
+                });
+            let released_path = repo_for_upload.as_ref().is_some_and(|r| {
+                crate::services::cache_classifier::classify_stored(&r.format, path).is_immutable()
+            });
             // Create artifact record.
             //
             // `ON CONFLICT DO UPDATE` re-uploads must refresh sha1/md5 in
@@ -1955,6 +2047,25 @@ impl ArtifactService {
                 )
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
                 ON CONFLICT (repository_id, path) DO UPDATE SET
+                    -- quarantine_service::upsert_hold_reset_sql!, inlined for
+                    -- the compile-checked macro (pinned by a test there).
+                    (quarantine_status, quarantine_until, quarantine_reason, quarantine_source) =
+                    (SELECT artifacts.quarantine_status, artifacts.quarantine_until,
+                            artifacts.quarantine_reason, artifacts.quarantine_source
+                      WHERE NOT (artifacts.quarantine_status IS NULL
+                                 OR artifacts.quarantine_status = 'released'
+                                 OR (artifacts.quarantine_status = 'quarantined'
+                                     AND artifacts.quarantine_until IS NOT NULL
+                                     AND COALESCE(artifacts.quarantine_source, 'upload') = 'upload'))
+                         OR (LOWER(artifacts.checksum_sha256) = LOWER(EXCLUDED.checksum_sha256)
+                             AND NOT artifacts.is_deleted)
+                     UNION ALL
+                     SELECT artifacts.quarantine_status, NOW(), NULL, 'upload'
+                      WHERE artifacts.quarantine_status = 'quarantined'
+                        AND artifacts.quarantine_until >= NOW()
+                        AND COALESCE(artifacts.quarantine_source, 'upload') = 'upload'
+                        AND NOT (LOWER(artifacts.checksum_sha256) = LOWER(EXCLUDED.checksum_sha256)
+                                 AND NOT artifacts.is_deleted)),
                     name = EXCLUDED.name,
                     version = EXCLUDED.version,
                     size_bytes = EXCLUDED.size_bytes,
@@ -1975,6 +2086,10 @@ impl ArtifactService {
                     OR artifacts.version IS DISTINCT FROM EXCLUDED.version
                     OR $13)
                   AND (NOT $14 OR artifacts.is_deleted)
+                  AND (NOT artifacts.is_deleted
+                    OR NOT $15
+                    OR (artifacts.version IS NULL AND NOT $16)
+                    OR LOWER(artifacts.checksum_sha256) = LOWER(EXCLUDED.checksum_sha256))
                 RETURNING
                     id, repository_id, path, name, version, size_bytes,
                     checksum_sha256, checksum_md5, checksum_sha1,
@@ -1995,13 +2110,27 @@ impl ArtifactService {
                 uploaded_by,
                 versioning_active,
                 replaces_current,
-                expect_absent
+                expect_absent,
+                guard_released_tombstone,
+                released_path
             )
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
             match artifact {
                 Some(artifact) => {
+                    // GHSA-2f3m-rx6c-qp6f: storage GC may have removed the
+                    // tombstone here (and recorded the release) between the
+                    // preflight and this upsert, which waited on its lock.
+                    if guard_released_tombstone {
+                        crate::services::release_ledger::refuse_other_bytes_after_write(
+                            &mut tx,
+                            repository_id,
+                            path,
+                            checksum_sha256,
+                        )
+                        .await?;
+                    }
                     // #4186: an `If-Match` replace on a repository without
                     // revision history leaves the old object with no row.
                     // Hand its key to storage GC's candidate sweep, which
@@ -2039,6 +2168,15 @@ impl ArtifactService {
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
         }
+        // The upload-time quarantine hold, in the row's own transaction
+        // (GHSA-7jgx-44vm-93pr): the row never commits without it, and a hold
+        // that cannot be written fails the upload. The upsert above cleared
+        // the hold state of any earlier bytes at this path, so it lands on a
+        // re-upload and an overwrite as on a first upload. This is the shared
+        // upload path (pypi/debian/incus/generic), which only ever handles
+        // hosted uploads, so it calls the helper directly.
+        crate::services::quarantine_service::apply_upload_hold(&mut tx, repository_id, artifact.id)
+            .await?;
         // #6527, #6561: a trusted peer's replication carries when the source
         // row entered its index. Kept in the row's own transaction, so the
         // time settled just above is never committed (or served) first.
@@ -2092,16 +2230,6 @@ impl ArtifactService {
         tx.commit()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-
-        // Apply quarantine hold if enabled for this repository. This is the
-        // shared upload path (pypi/debian/incus/generic), which only ever
-        // handles hosted uploads, so it calls the helper directly.
-        crate::services::quarantine_service::apply_upload_hold(
-            &self.db,
-            repository_id,
-            artifact.id,
-        )
-        .await;
 
         // Check quota warning threshold after successful upload.
         //
@@ -3403,6 +3531,41 @@ impl ArtifactService {
         Ok(())
     }
 
+    /// The peer side of a committed soft delete: cancel the artifact's waiting
+    /// pushes, which the delete supersedes, and with `enqueue` queue a delete
+    /// to every eligible peer.
+    ///
+    /// This runs after the delete committed, so a restore can come first. The
+    /// row lock waits for a restore that is in progress, and a row that is live
+    /// again is left alone: the restore queued a push that must not be
+    /// cancelled, and a delete now would take the live artifact off the peers.
+    /// A restore that comes later waits for this transaction and then
+    /// supersedes its delete. Lock order is the `artifacts` row, then its
+    /// `sync_tasks` rows, as in the restore.
+    async fn settle_peer_tasks_of_delete(&self, id: Uuid, enqueue: bool) -> sqlx::Result<()> {
+        let mut tx = self.db.begin().await?;
+        let still_deleted: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE id = $1 AND is_deleted = true FOR SHARE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if still_deleted.is_none() {
+            return Ok(());
+        }
+        sqlx::query(CANCEL_SUPERSEDED_PUSH_TASKS_SQL)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if enqueue {
+            sqlx::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await
+    }
+
     /// Post-commit side effects of a delete. Every step is best-effort and
     /// never fails the delete, so this deliberately runs AFTER the caller's
     /// COMMIT: none of it may hold the transaction open, and the audit write
@@ -3420,34 +3583,11 @@ impl ArtifactService {
     ) {
         let id = artifact.id;
 
-        // A delete supersedes any upload retries for the same artifact.
-        let _ = sqlx::query(CANCEL_SUPERSEDED_PUSH_TASKS_SQL)
-            .bind(id)
-            .execute(&self.db)
+        if let Err(e) = self
+            .settle_peer_tasks_of_delete(id, enqueue_sync_tasks)
             .await
-            .map_err(|e| {
-                tracing::warn!(
-                    "Failed to cancel superseded push sync tasks for artifact {}: {}",
-                    id,
-                    e
-                );
-                e
-            });
-
-        // Enqueue delete sync tasks for all eligible peers (non-blocking)
-        if enqueue_sync_tasks {
-            let _ = sqlx::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
-                .bind(id)
-                .execute(&self.db)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(
-                        "Failed to enqueue delete sync tasks for artifact {}: {}",
-                        id,
-                        e
-                    );
-                    e
-                });
+        {
+            tracing::warn!("Failed to queue the peer deletes of artifact {id}: {e}");
         }
 
         // Best-effort audit trail (#2366): record artifact deletion (soft
@@ -4936,6 +5076,107 @@ mod tests {
         );
     }
 
+    /// GHSA-2f3m-rx6c-qp6f: a released row trashed after the preflight read
+    /// (an admin delete racing the upload) is not revived by the upsert with
+    /// different bytes. The commit step is driven directly, past the
+    /// preflight, as the race leaves it; the identical bytes still revive.
+    #[tokio::test]
+    async fn upsert_does_not_revive_released_tombstone_with_other_bytes() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _key, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let svc = ArtifactService::new(
+            pool.clone(),
+            Arc::new(crate::storage::filesystem::FilesystemStorage::new(
+                storage_dir.clone(),
+            )),
+        );
+        let (old_data, new_data) = (
+            Bytes::from_static(b"released tool bytes"),
+            Bytes::from_static(b"swapped tool bytes!"),
+        );
+        let old_sha = ArtifactService::calculate_sha256(&old_data);
+        let new_sha = ArtifactService::calculate_sha256(&new_data);
+        for data in [&old_data, &new_data] {
+            let key = ArtifactService::storage_key_from_checksum(
+                &ArtifactService::calculate_sha256(data),
+            );
+            svc.storage
+                .put(&key, data.clone())
+                .await
+                .expect("store object");
+        }
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, is_deleted) \
+             VALUES ($1, 'tool/1.0/tool.bin', 'tool', '1.0', 1, $2, \
+             'application/octet-stream', $3, true)",
+        )
+        .bind(repo_id)
+        .bind(&old_sha)
+        .bind(ArtifactService::storage_key_from_checksum(&old_sha))
+        .execute(&pool)
+        .await
+        .expect("insert tombstone");
+        let repo = svc.repo_service.get_by_id(repo_id).await.ok();
+        let commit = |sha: String, data: Bytes| {
+            let (svc, repo) = (&svc, repo.clone());
+            async move {
+                svc.finalize_upload(
+                    repo,
+                    repo_id,
+                    "tool/1.0/tool.bin",
+                    "tool",
+                    Some("1.0"),
+                    "application/octet-stream",
+                    data.len() as i64,
+                    &sha,
+                    &"c".repeat(40),
+                    &"d".repeat(32),
+                    &ArtifactService::storage_key_from_checksum(&sha),
+                    None,
+                    false,
+                    CatalogRegistration::Caller,
+                    None,
+                    CasRewrite::Bytes(data),
+                    None,
+                    None,
+                )
+                .await
+            }
+        };
+
+        let swapped = commit(new_sha.clone(), new_data.clone()).await;
+        let after_swap: (String, bool) = sqlx::query_as(
+            "SELECT checksum_sha256, is_deleted FROM artifacts WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let revived = commit(old_sha.clone(), old_data.clone()).await;
+        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+
+        assert!(
+            matches!(swapped, Err(AppError::Conflict(_))),
+            "different bytes over a released tombstone: {swapped:?}"
+        );
+        assert_eq!(after_swap, (old_sha.clone(), true), "tombstone untouched");
+        let revived = revived.expect("identical bytes revive the tombstone");
+        assert_eq!(revived.checksum_sha256, old_sha);
+        assert!(!revived.is_deleted);
+    }
+
     /// #4832: concurrent uploads to one free path must agree on a single
     /// winner. The live-overwrite check ran before the bytes were stored and
     /// outside the commit transaction, so every racer passed it, every one
@@ -6383,6 +6624,83 @@ mod tests {
             .await;
         tdh::cleanup(&pool, repo_id, user_id).await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The peer side of a delete runs after its commit. When a restore came in
+    /// between, the row is live and its push must neither be cancelled nor
+    /// followed by a delete. While the row is trashed both happen.
+    #[tokio::test]
+    async fn peer_tasks_of_a_delete_leave_a_restored_artifact_alone() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::peer_instance_service::{PeerInstanceService, ReplicationMode};
+        for restored in [true, false] {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let (user_id, _) = tdh::create_user(&pool).await;
+            let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+            let peer_id = tdh::register_test_peer(&pool, "delete-restored", "t").await;
+            let peers = PeerInstanceService::new(pool.clone());
+            peers
+                .assign_repository(
+                    peer_id,
+                    repo_id,
+                    true,
+                    Some(ReplicationMode::Push),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let artifact_id: Uuid = sqlx::query_scalar(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                 content_type, storage_key) \
+                 VALUES ($1, 'a/b/back.bin', 'back.bin', 1, $2, 'application/octet-stream', $2) \
+                 RETURNING id",
+            )
+            .bind(repo_id)
+            .bind(format!("{:064x}", 3))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            peers
+                .queue_sync_task(peer_id, artifact_id, 0)
+                .await
+                .unwrap();
+            let storage = Arc::new(crate::storage::filesystem::FilesystemStorage::new(&dir));
+            let service = ArtifactService::new(pool.clone(), storage);
+            let artifact = service.prepare_delete(artifact_id).await.unwrap();
+            if !restored {
+                sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+                    .bind(artifact_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            service.finish_delete(&artifact, true, None).await;
+            let tasks: Vec<(String, String)> = sqlx::query_as(
+                "SELECT task_type::TEXT, status::TEXT FROM sync_tasks \
+                 WHERE artifact_id = $1 ORDER BY task_type",
+            )
+            .bind(artifact_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+                .bind(peer_id)
+                .execute(&pool)
+                .await;
+            tdh::cleanup(&pool, repo_id, user_id).await;
+            let _ = std::fs::remove_dir_all(dir);
+
+            let row = |kind: &str, status: &str| (kind.to_string(), status.to_string());
+            let expected = if restored {
+                vec![row("push", "pending")]
+            } else {
+                vec![row("delete", "pending"), row("push", "cancelled")]
+            };
+            assert_eq!(tasks, expected, "restored: {restored}");
+        }
     }
 
     #[tokio::test]
@@ -8568,5 +8886,622 @@ mod uncommitted_object_journal_tests {
             Some((Some(repo_id), false)),
             "the loser's object is journaled for storage GC as a waiting candidate"
         );
+    }
+}
+
+/// An upsert that stores new bytes at a path, or revives a deleted one, must
+/// give them a fresh upload hold, while an identical republish keeps the
+/// row's state and a rejection never becomes servable by re-uploading.
+/// DB-backed through the shared upload path; skips without `DATABASE_URL`.
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod upload_hold_reset_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use chrono::{DateTime, Utc};
+
+    /// Whitespace-collapsed SQL, for comparing a statement's text.
+    fn squash(sql: &str) -> String {
+        sql.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The compile-checked upload statement carries the shared reset
+    /// verbatim, as the first assignment of its `DO UPDATE SET` (the text
+    /// between the inline copy's comment and `name = EXCLUDED.name`), not
+    /// merely somewhere in this file.
+    #[test]
+    fn upload_statement_carries_the_hold_reset() {
+        const MARK: &str = "-- the compile-checked macro (pinned by a test there).";
+        let shared = squash(crate::services::quarantine_service::upsert_hold_reset_sql!());
+        let source = include_str!("artifact_service.rs");
+        let statement = source
+            .find("ON CONFLICT (repository_id, path) DO UPDATE SET\n                    -- quarantine_service::upsert_hold_reset_sql!")
+            .expect("ArtifactService::upload's upsert");
+        let tests = source
+            .find("mod upload_hold_reset_tests")
+            .expect("this module");
+        assert!(
+            statement < tests,
+            "the statement is found in the service code"
+        );
+        let start =
+            statement + source[statement..].find(MARK).expect("the inline copy") + MARK.len();
+        let end = start
+            + source[start..]
+                .find("name = EXCLUDED.name")
+                .expect("the next assignment");
+        assert_eq!(
+            squash(&source[start..end]),
+            shared,
+            "ArtifactService::upload's upsert must carry upsert_hold_reset_sql! inline"
+        );
+    }
+
+    struct Env {
+        pool: PgPool,
+        svc: ArtifactService,
+        repo_id: Uuid,
+        user_id: Uuid,
+        dir: std::path::PathBuf,
+    }
+
+    async fn env(versioning: bool) -> Option<Env> {
+        let pool = tdh::try_pool().await?;
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        sqlx::query("UPDATE repositories SET versioning_enabled = $2 WHERE id = $1")
+            .bind(repo_id)
+            .bind(versioning)
+            .execute(&pool)
+            .await
+            .expect("set versioning");
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', 'true'), \
+                    ($1, 'quarantine_duration_minutes', '60')",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("enable quarantine");
+        crate::services::quarantine_service::invalidate_config_cache(repo_id);
+        let storage: Arc<dyn StorageBackend> = Arc::new(
+            crate::storage::filesystem::FilesystemStorage::new(dir.clone()),
+        );
+        let svc = ArtifactService::new(pool.clone(), storage);
+        Some(Env {
+            pool,
+            svc,
+            repo_id,
+            user_id,
+            dir,
+        })
+    }
+
+    impl Env {
+        async fn put(&self, bytes: &'static [u8]) -> Uuid {
+            self.put_as(bytes, Some("1.0")).await
+        }
+
+        async fn put_as(&self, bytes: &'static [u8], version: Option<&str>) -> Uuid {
+            self.svc
+                .upload(
+                    self.repo_id,
+                    "hold/pkg.bin",
+                    "pkg.bin",
+                    version,
+                    "application/octet-stream",
+                    Bytes::from_static(bytes),
+                    Some(self.user_id),
+                )
+                .await
+                .expect("upload succeeds")
+                .id
+        }
+
+        async fn state(&self, id: Uuid) -> (Option<String>, Option<DateTime<Utc>>) {
+            sqlx::query_as(
+                "SELECT quarantine_status, quarantine_until FROM artifacts WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .expect("read hold")
+        }
+
+        async fn set(&self, id: Uuid, status: &str, until_secs: Option<i64>) {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2, \
+                 quarantine_until = NOW() + make_interval(secs => $3) WHERE id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .bind(until_secs.map(|s| s as f64))
+            .execute(&self.pool)
+            .await
+            .expect("set hold");
+        }
+
+        /// The download gate's answer for the row now.
+        async fn hold(&self, id: Uuid) -> (Option<String>, Option<DateTime<Utc>>, Option<String>) {
+            sqlx::query_as(
+                "SELECT quarantine_status, quarantine_until, quarantine_source \
+                 FROM artifacts WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .expect("read hold")
+        }
+
+        /// Whether the hold-stamp column exists (GHSA-qj5p-g25j-f7cx,
+        /// migration 487, which may land before or after this fix) and the
+        /// stamp, read as JSON so this compiles and runs without it too.
+        async fn stamp(&self, id: Uuid) -> (bool, Option<String>) {
+            sqlx::query_as(
+                "SELECT to_jsonb(a) ? 'quarantine_checksum_sha256', \
+                        LOWER(TRIM(to_jsonb(a) ->> 'quarantine_checksum_sha256')) \
+                 FROM artifacts a WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .expect("read the hold stamp")
+        }
+
+        async fn servable(&self, id: Uuid) -> bool {
+            let (status, until) = self.state(id).await;
+            crate::services::quarantine_service::download_gate(
+                crate::models::security::QuarantineStatus::from_column(status.as_deref()),
+                until,
+                Utc::now(),
+            )
+            .is_ok()
+        }
+
+        async fn done(self) {
+            tdh::cleanup(&self.pool, self.repo_id, self.user_id).await;
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn fresh(until: Option<DateTime<Utc>>) -> bool {
+        tdh::is_fresh_hour_hold(until)
+    }
+
+    /// The upload hold is written in the upload's own transaction: when it
+    /// cannot be written, the upload fails and nothing is committed, instead
+    /// of answering success for bytes that were never held.
+    #[tokio::test]
+    async fn failed_hold_write_fails_the_upload() {
+        let Some(e) = env(false).await else { return };
+        tdh::fail_upload_hold_writes(&e.pool, e.repo_id).await;
+        let result = e
+            .svc
+            .upload(
+                e.repo_id,
+                "hold/pkg.bin",
+                "pkg.bin",
+                None,
+                "application/octet-stream",
+                Bytes::from_static(b"never-held-bytes"),
+                Some(e.user_id),
+            )
+            .await;
+        tdh::restore_upload_hold_writes(&e.pool, e.repo_id).await;
+        let live = tdh::live_hold_at(&e.pool, e.repo_id, "hold/pkg.bin").await;
+        e.done().await;
+        assert!(
+            result.is_err(),
+            "an upload whose hold could not be written must fail, got {:?}",
+            result.map(|a| (a.id, a.quarantine_status))
+        );
+        assert_eq!(live, None, "no row may commit without its hold");
+    }
+
+    /// Delete + re-upload with new bytes over a lapsed timed hold: the new
+    /// bytes are held for the full window, not served at once.
+    #[tokio::test]
+    async fn reupload_after_delete_gets_a_fresh_hold() {
+        let Some(e) = env(false).await else { return };
+        // Version-less: a released coordinate refuses other bytes outright.
+        let id = e.put_as(b"first-bytes", None).await;
+        e.set(id, "quarantined", Some(-1)).await; // the hold has lapsed
+        assert!(e.servable(id).await);
+        e.svc.delete(id).await.expect("delete");
+
+        let id2 = e.put_as(b"second-bytes", None).await;
+        assert_eq!(id2, id, "the tombstone row is revived");
+        let (status, until) = e.state(id2).await;
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(fresh(until), "fresh hold window, got {until:?}");
+        assert!(!e.servable(id2).await, "new bytes must not be served");
+        e.done().await;
+    }
+
+    /// An overwrite with new bytes starts a new hold window instead of
+    /// inheriting the old row's nearly-elapsed one.
+    #[tokio::test]
+    async fn overwrite_gets_a_fresh_hold_window() {
+        let Some(e) = env(true).await else { return };
+        let id = e.put(b"v1-bytes").await;
+        e.set(id, "quarantined", Some(59)).await;
+        let id2 = e.put(b"v2-bytes").await;
+        assert_eq!(id2, id);
+        let (status, until) = e.state(id2).await;
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(fresh(until), "fresh hold window, got {until:?}");
+        e.done().await;
+    }
+
+    /// An overwrite after the timed hold lapsed (the row is still
+    /// `quarantined`, its window passed, never released) holds the new bytes
+    /// for a full window instead of serving them at once (rv-qj5p-b finding
+    /// 6, a candidate advisory on main). The lapsed hold protected nothing
+    /// (its bytes were being served), so the new hold is placed on the new
+    /// bytes: where the hold stamp exists it names them, and a release of the
+    /// new hold needs no digest the old bytes would satisfy (rv2-hold-c 2).
+    #[tokio::test]
+    async fn overwrite_after_a_lapsed_hold_gets_a_fresh_hold() {
+        let Some(e) = env(true).await else { return };
+        let id = e.put(b"lapsed-v1").await;
+        e.set(id, "quarantined", Some(-60)).await;
+        assert!(e.servable(id).await, "a lapsed hold serves its bytes");
+        let id2 = e.put(b"lapsed-v2").await;
+        assert_eq!(id2, id);
+        let (status, until) = e.state(id).await;
+        let servable = e.servable(id).await;
+        let (has_stamp, stamp) = e.stamp(id).await;
+        e.done().await;
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(fresh(until), "fresh hold window, got {until:?}");
+        assert!(!servable, "new bytes must not be served");
+        if has_stamp {
+            use sha2::{Digest, Sha256};
+            assert_eq!(
+                stamp,
+                Some(hex::encode(Sha256::digest(b"lapsed-v2"))),
+                "the new hold is stamped with the new bytes"
+            );
+        }
+    }
+
+    /// An identical republish over a timed hold whose window had already
+    /// passed leaves the row as it was: the bytes were being served and stay
+    /// served, with the old expiry (rv2-hold-c 5). Only other bytes, or a
+    /// revived row, start a fresh hold over a lapsed one.
+    #[tokio::test]
+    async fn identical_republish_over_a_lapsed_hold_keeps_serving() {
+        let Some(e) = env(true).await else { return };
+        let id = e.put(b"served-bytes").await;
+        e.set(id, "quarantined", Some(-60)).await;
+        let before = e.hold(id).await;
+        assert!(e.servable(id).await, "a lapsed hold serves its bytes");
+        e.put(b"served-bytes").await;
+        let after = e.hold(id).await;
+        let servable = e.servable(id).await;
+        e.done().await;
+        assert_eq!(
+            after, before,
+            "an identical republish keeps the lapsed hold as it was"
+        );
+        assert!(servable, "bytes that were being served stay served");
+    }
+
+    /// With the repository's upload quarantine turned off, new bytes over a
+    /// timed hold are served at once, whether the hold was still running or
+    /// had lapsed: no upload hold applies, and the earlier bytes' window does
+    /// not carry over to other bytes (rv-7jgx-b NIT 2). A running hold is
+    /// lapsed in place (still `quarantined`, so a hold stamp keeps naming the
+    /// bytes it was placed on); a lapsed one clears.
+    #[tokio::test]
+    async fn quarantine_off_serves_new_bytes_over_a_timed_hold() {
+        let Some(e) = env(true).await else { return };
+        let id = e.put(b"off-v0").await;
+        sqlx::query(
+            "UPDATE repository_config SET value = 'false' \
+             WHERE repository_id = $1 AND key = 'quarantine_enabled'",
+        )
+        .bind(e.repo_id)
+        .execute(&e.pool)
+        .await
+        .expect("turn quarantine off");
+        crate::services::quarantine_service::invalidate_config_cache(e.repo_id);
+        let mut seen = Vec::new();
+        for (n, until_secs) in [(1_u8, 3000_i64), (2, -60)] {
+            e.set(id, "quarantined", Some(until_secs)).await;
+            let bytes: &'static [u8] = format!("off-v{n}").into_bytes().leak();
+            e.put(bytes).await;
+            let (status, until) = e.state(id).await;
+            seen.push((
+                until_secs,
+                status,
+                until.is_some_and(|u| u <= Utc::now()),
+                e.servable(id).await,
+            ));
+        }
+        e.done().await;
+        assert_eq!(
+            seen,
+            vec![
+                (3000, Some("quarantined".to_string()), true, true),
+                (-60, None, false, true),
+            ],
+            "(hold expiry, status, lapsed, servable) after new bytes"
+        );
+    }
+
+    /// Through the real download route: new bytes over a lapsed hold answer
+    /// 409 at once, while the old bytes were served before the overwrite, and
+    /// the new bytes are served once their own window has passed.
+    #[tokio::test]
+    async fn overwrite_is_refused_by_the_download_route() {
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 60).await;
+        sqlx::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("set versioning");
+        let storage: Arc<dyn StorageBackend> = Arc::new(
+            crate::storage::filesystem::FilesystemStorage::new(fx.storage_dir.clone()),
+        );
+        let svc = ArtifactService::new(fx.pool.clone(), storage);
+        let path = "hold/route.bin";
+        let put = |bytes: &'static [u8]| {
+            svc.upload(
+                fx.repo_id,
+                path,
+                "route.bin",
+                Some("1.0"),
+                "application/octet-stream",
+                Bytes::from_static(bytes),
+                Some(fx.user_id),
+            )
+        };
+        let lapse = |id: Uuid| {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_until = NOW() - INTERVAL '1 minute' WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&fx.pool)
+        };
+        let get = || async {
+            let router = fx.router_with_auth(crate::api::handlers::repositories::download_router());
+            tdh::send(
+                router,
+                tdh::get(format!("/{}/download/{path}", fx.repo_key)),
+            )
+            .await
+        };
+
+        let id = put(b"route-v1").await.expect("first upload").id;
+        let held = get().await.0;
+        lapse(id).await.expect("lapse the first hold");
+        let served_v1 = get().await;
+        put(b"route-v2").await.expect("overwrite");
+        let overwritten = get().await.0;
+        lapse(id).await.expect("lapse the second hold");
+        let served_v2 = get().await;
+        fx.teardown().await;
+
+        use axum::http::StatusCode;
+        assert_eq!(held, StatusCode::CONFLICT, "a new upload is held");
+        assert_eq!(served_v1.0, StatusCode::OK, "a lapsed hold is served");
+        assert_eq!(&served_v1.1[..], b"route-v1");
+        assert_eq!(
+            overwritten,
+            StatusCode::CONFLICT,
+            "new bytes are held at once"
+        );
+        assert_eq!(
+            served_v2.0,
+            StatusCode::OK,
+            "served once their window passed"
+        );
+        assert_eq!(&served_v2.1[..], b"route-v2");
+    }
+
+    /// Resetting a timed hold for new bytes never takes the row out of
+    /// `quarantined`. A release is bound to the bytes the hold was placed on
+    /// by a stamp written when the status enters `quarantined`; leaving and
+    /// re-entering it inside one upload would move that stamp onto the new
+    /// bytes, and a release of the reviewed bytes would free them. Here a
+    /// trigger refuses any write that takes this repository's rows out of
+    /// `quarantined`, so such a reset fails the upload. Where the stamp column
+    /// exists (GHSA-qj5p-g25j-f7cx, migration 487, which may land before or
+    /// after this fix), it must still name the reviewed bytes after the
+    /// overwrite; the row is read as JSON so the test compiles and runs
+    /// without that column too.
+    #[tokio::test]
+    async fn timed_hold_reset_never_leaves_quarantined() {
+        let Some(e) = env(true).await else { return };
+        let id = e.put(b"reviewed-bytes").await;
+        let tag = e.repo_id.simple();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION ak_test_keep_held_{tag}() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'the hold left quarantined'; END $$"
+        )))
+        .execute(&e.pool)
+        .await
+        .expect("create the trigger function");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER ak_test_keep_held_{tag} BEFORE UPDATE ON artifacts FOR EACH ROW \
+             WHEN (NEW.repository_id = '{}' AND OLD.quarantine_status = 'quarantined' \
+                   AND NEW.quarantine_status IS DISTINCT FROM 'quarantined') \
+             EXECUTE FUNCTION ak_test_keep_held_{tag}()",
+            e.repo_id
+        )))
+        .execute(&e.pool)
+        .await
+        .expect("create the trigger");
+        let overwrite = e
+            .svc
+            .upload(
+                e.repo_id,
+                "hold/pkg.bin",
+                "pkg.bin",
+                Some("1.0"),
+                "application/octet-stream",
+                Bytes::from_static(b"unreviewed-bytes"),
+                Some(e.user_id),
+            )
+            .await
+            .map(|a| a.id);
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP TRIGGER IF EXISTS ak_test_keep_held_{tag} ON artifacts"
+        )))
+        .execute(&e.pool)
+        .await;
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP FUNCTION IF EXISTS ak_test_keep_held_{tag}()"
+        )))
+        .execute(&e.pool)
+        .await;
+        let (status, until) = e.state(id).await;
+        let (has_stamp, stamp) = e.stamp(id).await;
+        e.done().await;
+        assert_eq!(
+            overwrite.as_ref().ok(),
+            Some(&id),
+            "the overwrite resets the hold without leaving quarantined: {overwrite:?}"
+        );
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert!(fresh(until), "fresh hold window, got {until:?}");
+        if has_stamp {
+            use sha2::{Digest, Sha256};
+            assert_eq!(
+                stamp,
+                Some(hex::encode(Sha256::digest(b"reviewed-bytes"))),
+                "the hold stamp still names the reviewed bytes after the overwrite"
+            );
+        }
+    }
+
+    /// An identical republish over a live row keeps its hold as it was.
+    #[tokio::test]
+    async fn identical_republish_keeps_the_hold() {
+        let Some(e) = env(true).await else { return };
+        let id = e.put(b"same-bytes").await;
+        let (_, before) = e.state(id).await;
+        assert!(fresh(before));
+        e.put(b"same-bytes").await;
+        let (status, after) = e.state(id).await;
+        assert_eq!(status.as_deref(), Some("quarantined"));
+        assert_eq!(after, before, "an identical republish keeps the window");
+        e.done().await;
+    }
+
+    /// A rejection is never reset: not by an identical republish, not by new
+    /// bytes over the live row, not by a delete + re-upload of either. It
+    /// stays rejected and refused on download throughout.
+    #[tokio::test]
+    async fn rejection_is_never_revived_into_servable_state() {
+        let Some(e) = env(true).await else { return };
+        let id = e.put(b"bad-bytes").await;
+        e.set(id, "rejected", None).await;
+
+        for bytes in [&b"bad-bytes"[..], b"other-bytes", b"third-bytes"] {
+            let bytes: &'static [u8] = bytes;
+            e.put(bytes).await; // live row: identical, then changed bytes
+            assert_eq!(e.state(id).await.0.as_deref(), Some("rejected"));
+            assert!(!e.servable(id).await);
+        }
+        for bytes in [&b"third-bytes"[..], b"fourth-bytes"] {
+            let bytes: &'static [u8] = bytes;
+            e.svc.delete(id).await.expect("delete");
+            e.put(bytes).await; // revived: identical, then changed bytes
+            assert_eq!(e.state(id).await.0.as_deref(), Some("rejected"));
+            assert!(!e.servable(id).await);
+        }
+        e.done().await;
+    }
+
+    /// An administrator's or a scan policy's hold is never reset or replaced
+    /// by new bytes, whatever its expiry: permanent, live timed or lapsed
+    /// timed. Only the upload period's own timed hold is renewed for new bytes.
+    #[tokio::test]
+    async fn admin_and_policy_holds_survive_an_overwrite() {
+        let Some(e) = env(true).await else { return };
+        let id = e.put(b"policy-v0").await;
+        let mut failures = Vec::new();
+        let mut n = 0;
+        for source in ["admin", "scan_policy"] {
+            for until_secs in [None, Some(3600_i64), Some(-60)] {
+                sqlx::query(
+                    "UPDATE artifacts SET quarantine_status = 'quarantined', \
+                     quarantine_until = NOW() + make_interval(secs => $2), \
+                     quarantine_source = $3, quarantine_reason = 'held by review' \
+                     WHERE id = $1",
+                )
+                .bind(id)
+                .bind(until_secs.map(|s| s as f64))
+                .bind(source)
+                .execute(&e.pool)
+                .await
+                .expect("set the hold");
+                let before = e.hold(id).await;
+                n += 1;
+                let bytes: &'static [u8] = format!("policy-v{n}").into_bytes().leak();
+                e.put(bytes).await;
+                let after = e.hold(id).await;
+                if after != before {
+                    failures.push(format!(
+                        "{source} hold (until {until_secs:?}) changed by an overwrite: \
+                         {before:?} -> {after:?}"
+                    ));
+                }
+            }
+        }
+        e.done().await;
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A timed hold with no recorded source (written before sources were
+    /// recorded, always by the upload period) is renewed for new bytes like
+    /// an upload hold, and records the upload source.
+    #[tokio::test]
+    async fn sourceless_timed_hold_is_renewed_for_new_bytes() {
+        let Some(e) = env(true).await else { return };
+        let id = e.put(b"legacy-v1").await;
+        for until_secs in [3600_i64, -60] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = 'quarantined', \
+                 quarantine_until = NOW() + make_interval(secs => $2), \
+                 quarantine_source = NULL WHERE id = $1",
+            )
+            .bind(id)
+            .bind(until_secs as f64)
+            .execute(&e.pool)
+            .await
+            .expect("set a sourceless timed hold");
+            let bytes: &'static [u8] = format!("legacy-v{until_secs}").into_bytes().leak();
+            e.put(bytes).await;
+            let (status, until, source) = e.hold(id).await;
+            assert_eq!(status.as_deref(), Some("quarantined"), "until {until_secs}");
+            assert!(fresh(until), "fresh window after {until_secs}: {until:?}");
+            assert_eq!(source.as_deref(), Some("upload"));
+            assert!(!e.servable(id).await);
+        }
+        e.done().await;
+    }
+
+    /// A permanent quarantine (no expiry) survives new bytes, live or
+    /// revived, instead of becoming a timed hold that lapses.
+    #[tokio::test]
+    async fn permanent_quarantine_survives_changed_bytes() {
+        let Some(e) = env(true).await else { return };
+        let id = e.put(b"held-bytes").await;
+        e.set(id, "quarantined", None).await;
+
+        e.put(b"new-bytes").await;
+        assert_eq!(e.state(id).await, (Some("quarantined".into()), None));
+        e.svc.delete(id).await.expect("delete");
+        e.put(b"newer-bytes").await;
+        assert_eq!(e.state(id).await, (Some("quarantined".into()), None));
+        assert!(!e.servable(id).await);
+        e.done().await;
     }
 }

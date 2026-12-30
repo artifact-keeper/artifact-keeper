@@ -1,0 +1,14 @@
+# Kani proofs of the Maven version sort. The crate compiles the backend's own
+# maven_version.rs (see src/lib.rs), so there is no copy to drift, and it is a
+# workspace of its own so that Kani does not build the backend.
+[package]
+name = "maven-order-proofs"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lints.rust]
+dead_code = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(ak_test_shard, values(any()))'] }

@@ -26,6 +26,12 @@ came due and for rows enqueued on other replicas.
   with a claim token. The claim is re-extended just before each send, and
   every result is written only under that token. A claim whose owner died
   expires after 120 s.
+- **Redirects stay on the origin.** A redirect to another scheme, host or port
+  is not followed, because the request carries the webhook's custom headers.
+  The delivery fails with that 3xx status, and the server log names the origin
+  the receiver pointed to. When a delivery has used all its attempts the webhook
+  is disabled: set it to the final URL and enable it again. The same host moving
+  from `http` to `https` on the default ports is followed.
 
 ## Failures and backoff
 

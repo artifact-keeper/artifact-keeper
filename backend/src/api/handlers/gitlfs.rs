@@ -656,7 +656,8 @@ async fn upload_object(
         &artifact_path,
         &storage_key,
     )
-    .await;
+    .await
+    .map_err(IntoResponse::into_response)?;
 
     // Insert artifact record
     let mut tx = super::publish_quota::begin_admitted_publish(
@@ -693,6 +694,14 @@ async fn upload_object(
             crate::api::handlers::db_err_message(&e),
         )
     })?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(|e| {
+            lfs_error_response(
+                crate::api::handlers::db_status(&e),
+                crate::api::handlers::db_err_message(&e),
+            )
+        })?;
     tx.commit().await.map_err(|e| {
         lfs_error_response(
             crate::api::handlers::db_status(&e),
@@ -700,8 +709,6 @@ async fn upload_object(
         )
     })?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -878,6 +885,9 @@ async fn download_object(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_response(&e, lfs_error_response))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
+            .await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;

@@ -204,11 +204,7 @@ pub fn key_is_bucket_root_anchored(key: &str) -> bool {
 pub(crate) fn download_range_header(offset: u64, length: usize) -> Result<String> {
     use crate::error::AppError;
 
-    if length == 0 {
-        return Err(AppError::Storage(
-            "Requested range length must be greater than zero".to_string(),
-        ));
-    }
+    use ak_gates::bounds::RangeError;
 
     let length = u64::try_from(length).map_err(|_| {
         AppError::Storage(format!(
@@ -216,15 +212,17 @@ pub(crate) fn download_range_header(offset: u64, length: usize) -> Result<String
             length
         ))
     })?;
-    let end_exclusive = offset.checked_add(length).ok_or_else(|| {
-        AppError::Storage(format!(
+    let (first, last) = ak_gates::bounds::inclusive_range(offset, length).map_err(|e| match e {
+        RangeError::Empty => {
+            AppError::Storage("Requested range length must be greater than zero".to_string())
+        }
+        RangeError::Overflow => AppError::Storage(format!(
             "Requested range offset {} length {} overflows u64",
             offset, length
-        ))
+        )),
     })?;
-    let end_inclusive = end_exclusive - 1;
 
-    Ok(format!("bytes={offset}-{end_inclusive}"))
+    Ok(format!("bytes={first}-{last}"))
 }
 
 /// Result of a streaming put operation.

@@ -258,7 +258,46 @@ async fn tenant_write_gate(
 /// be able to write or delete. The repository-scoped API-token scope (#504) is
 /// still enforced first via [`require_repo_access`]. A permission-lookup error
 /// fails closed (503), mirroring `repo_visibility_middleware`.
+///
+/// The presenting credential's own scopes bind ahead of its owner's grant
+/// ([`require_action_scope`], GHSA-mfpm-mr8c-8jfc), so a handler that relies
+/// on this gate alone cannot be written to with a read-only token.
 pub(crate) async fn require_repo_action(
+    auth: &AuthExtension,
+    repo_id: Uuid,
+    action: &str,
+    permission_service: &crate::services::permission_service::PermissionService,
+) -> Result<()> {
+    require_action_scope(auth, action)?;
+    require_repo_grant(auth, repo_id, action, permission_service).await
+}
+
+/// The scope floor of a repository mutation (GHSA-mfpm-mr8c-8jfc): `write`
+/// takes a scope that writes and `delete` one that deletes, on artifacts or on
+/// repositories. A credential with no scope list (an interactive session)
+/// passes. A floor, not the whole decision: a handler still names the exact
+/// scope its operation needs with `require_scope`.
+fn require_action_scope(auth: &AuthExtension, action: &str) -> Result<()> {
+    let scopes: [&str; 2] = match action {
+        "write" => ["write:artifacts", "write:repositories"],
+        "delete" => ["delete:artifacts", "delete:repositories"],
+        _ => return Ok(()),
+    };
+    if scopes.iter().any(|scope| auth.has_scope(scope)) {
+        return Ok(());
+    }
+    Err(AppError::Authorization(format!(
+        "Token does not have required scope: {}",
+        scopes[0]
+    )))
+}
+
+/// The grant half of [`require_repo_action`]: the credential's repository
+/// restriction and its owner's `action` on the repository, without the scope
+/// floor. Only for a READ that is reserved to those who may write the
+/// repository (the conda warm job listings); a mutation calls
+/// [`require_repo_action`].
+pub(crate) async fn require_repo_grant(
     auth: &AuthExtension,
     repo_id: Uuid,
     action: &str,
@@ -365,16 +404,21 @@ pub(crate) async fn require_repo_admin(
 pub(crate) fn visibility_for_auth(auth: Option<&AuthExtension>) -> RepoVisibility {
     // GHSA-cq62-w9h8-9q63: a credential that may read neither artifacts nor
     // repository configuration lists what an anonymous caller lists.
-    match auth.filter(|a| reads_repository_config(a)) {
-        None => RepoVisibility::PublicOnly,
-        Some(a) if matches!(a.allowed_repo_ids, AccessScope::Restricted(_)) => RepoVisibility::Ids(
+    use ak_gates::access::ListVisibility;
+    let Some(a) = auth.filter(|a| reads_repository_config(a)) else {
+        return RepoVisibility::PublicOnly;
+    };
+    let restricted = matches!(a.allowed_repo_ids, AccessScope::Restricted(_));
+    match ak_gates::access::list_visibility(true, restricted, a.is_admin) {
+        ListVisibility::PublicOnly => RepoVisibility::PublicOnly,
+        ListVisibility::TokenSet => RepoVisibility::Ids(
             a.allowed_repo_ids
                 .as_allowed_repo_ids()
                 .unwrap_or_default()
                 .to_vec(),
         ),
-        Some(a) if a.is_admin => RepoVisibility::All,
-        Some(a) => RepoVisibility::User(a.user_id),
+        ListVisibility::All => RepoVisibility::All,
+        ListVisibility::OwnGrants => RepoVisibility::User(a.user_id),
     }
 }
 
@@ -667,61 +711,24 @@ pub(crate) async fn require_visible_for_action(
 /// (GHSA-cq62-w9h8-9q63). Mirrored, case for case, by the Lean model
 /// `formal/ArtifactKeeper/Auth/ReadBaseline.lean`, whose oracle vectors
 /// `read_baseline_matches_the_lean_vectors` replays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadBaseline {
-    /// Readable.
-    Allow,
-    /// Refused with the existence-hiding 404.
-    Hidden,
-    /// Readable when the caller holds a grant carrying `read`.
-    IfGranted,
-    /// Readable when an anonymous read rule (#1849) admits the request.
-    IfAnonymousRule,
-}
-
-/// The facts about an authenticated caller that [`read_baseline`] reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ReadCaller {
-    /// The credential's scopes allow this read (`read:artifacts`, or for
-    /// [`require_config_visible`] a repositories scope). Sessions always do.
-    pub reads: bool,
-    /// The repository is inside the token's repository restriction.
-    pub in_scope: bool,
-    /// Global administrator.
-    pub is_admin: bool,
-}
+///
+/// `Allow`, `Hidden` (the existence-hiding 404), `IfGranted` (readable with a
+/// grant carrying `read`) or `IfAnonymousRule` (readable when an anonymous
+/// read rule, #1849, admits the request). Defined with [`ReadCaller`] in
+/// `ak_gates::access`, next to the Kani proofs of the rule.
+pub(crate) use ak_gates::access::{ReadBaseline, ReadCaller};
 
 /// The read decision of [`require_visible`], without the lookups.
 ///
 /// `public OR (reads AND in_scope AND (internal OR is_admin OR grants))`,
 /// and a caller that may not read is the anonymous caller, whose only way
-/// past a non-public repository is an anonymous read rule.
+/// past a non-public repository is an anonymous read rule. The rule itself
+/// is `ak_gates::access::read_baseline`.
 pub(crate) fn read_baseline(
     caller: Option<ReadCaller>,
     visibility: crate::models::repository::RepositoryVisibility,
 ) -> ReadBaseline {
-    if visibility.allows_anonymous_read() {
-        return ReadBaseline::Allow;
-    }
-    match caller {
-        Some(c) if c.reads => {
-            // Repository-scoped API tokens must still allow this repo. This
-            // sits before the `internal` arm: an anonymous caller is refused
-            // an internal repository outright, so a repository-scoped token
-            // has no credential-free baseline to have fallen below.
-            if !c.in_scope {
-                ReadBaseline::Hidden
-            } else if visibility.allows_authenticated_read() || c.is_admin {
-                // `internal` is readable by any principal that may read, with
-                // no grant: the one respect in which it differs from `private`.
-                ReadBaseline::Allow
-            } else {
-                ReadBaseline::IfGranted
-            }
-        }
-        // Anonymous, or a credential whose scopes do not allow the read.
-        _ => ReadBaseline::IfAnonymousRule,
-    }
+    ak_gates::access::read_baseline(caller, visibility.into())
 }
 
 async fn require_visible_with(
@@ -845,9 +852,7 @@ pub(crate) async fn require_repo_id_config_visible(
 /// `repository:admin` action on the virtual parent. Mirrors the gate used by
 /// `update_repository` / `delete_repository`. Factored out so both branches are
 /// unit-testable without a database.
-fn member_mutation_admin_allowed(is_admin: bool, has_repo_admin: bool) -> bool {
-    is_admin || has_repo_admin
-}
+use ak_gates::access::member_mutation_admin_allowed;
 
 /// The gate every virtual-member ATTACH must pass on the MEMBER being attached
 /// (#3177).
@@ -1180,6 +1185,12 @@ pub fn router() -> Router<SharedState> {
                 .post(upload_artifact_multipart_with_path)
                 .delete(delete_artifact),
         )
+        // A replication peer takes back an artifact it rejected
+        // (GHSA-xw43-jwp7-mv8q): a delete that names the bytes.
+        .route(
+            "/:key/artifacts-by-sha256/:sha256/*path",
+            delete(delete_artifact_by_checksum),
+        )
         // Immutable revision history for versioned artifacts (#2367).
         .route("/:key/versions/*path", get(list_artifact_versions))
         // Peer replication receive path for OCI/Docker images (#4790). These
@@ -1275,6 +1286,7 @@ pub struct CreateRepositoryRequest {
     /// Non-admin users may only use the default backend.
     pub storage_backend: Option<String>,
     /// Custom format key for WASM plugin format handlers (e.g. "rpm-custom").
+    /// Must name an enabled plugin handler.
     pub format_key: Option<String>,
     /// Separate index host for Cargo registries that split index and download
     /// across two hosts (e.g. crates.io uses `https://index.crates.io` for
@@ -1844,6 +1856,9 @@ pub struct UpdateRepositoryRequest {
     #[schema(value_type = Option<DebianConfigPatch>)]
     pub debian: Option<Option<DebianConfigPatch>>,
     /// Enable curation-rule enforcement on this repository's proxy paths.
+    /// Refused with 400 on a Remote or Virtual repository whose format does
+    /// not apply curation rules. On Composer the rules filter upstream search
+    /// results only: downloads are not covered.
     pub curation_enabled: Option<bool>,
     /// Default curation action when no rule matches: allow or review.
     /// "block" is rejected (DB CHECK, migration 071); use block rules for
@@ -4936,7 +4951,7 @@ pub async fn list_repositories(
 ) -> Result<Json<RepositoryListResponse>> {
     let page = query.page.unwrap_or(1).max(1);
     let per_page = clamp_per_page(query.per_page);
-    let offset = ((page - 1) * per_page) as i64;
+    let offset = ak_gates::bounds::offset_for(page, per_page);
 
     let format_filter = query.format.as_ref().map(|f| parse_format(f)).transpose()?;
     let type_filter = query
@@ -7026,6 +7041,34 @@ fn validate_update_config_fields(
     Ok(())
 }
 
+/// Refuse to turn curation on for a Remote or Virtual whose format never
+/// evaluates the rules, instead of storing a control that does nothing. The age
+/// gate refuses such a format the same way.
+///
+/// A repository that already has it on may keep it, so an update that sends
+/// every field back is not refused. Hosted repositories are not checked: on a
+/// staging repository the setting drives the curation sync.
+fn refuse_unapplied_curation(
+    repo_type: &RepositoryType,
+    format: &RepositoryFormat,
+    already_enabled: bool,
+    requested: Option<bool>,
+) -> Result<()> {
+    if requested != Some(true)
+        || already_enabled
+        || repo_type.is_hosted()
+        || crate::formats::format_applies_curation(format)
+    {
+        return Ok(());
+    }
+    Err(AppError::Validation(format!(
+        "curation_enabled cannot be set on a {} {} repository: this format does not \
+         apply curation rules to downloads",
+        repo_type.as_str(),
+        format.as_key(),
+    )))
+}
+
 async fn may_rename_repository(
     state: &SharedState,
     auth: &AuthExtension,
@@ -7263,6 +7306,12 @@ pub async fn update_repository(
     // check. Repository type and format are immutable here, so `existing`
     // decides, as for the npm and OCI fields above.
     validate_update_config_fields(&existing.repo_type, &existing.format, &payload)?;
+    refuse_unapplied_curation(
+        &existing.repo_type,
+        &existing.format,
+        existing.curation_enabled,
+        payload.curation_enabled,
+    )?;
     // Captured before `payload` is partly moved into the service request.
     let shared_config = SharedRepoConfigSettings::from(&payload);
     let release_link = match payload.release_repository_key.as_deref() {
@@ -7401,9 +7450,8 @@ pub async fn update_repository(
 
     // #2473: project-inherited grants on this repository just changed, so
     // drop cached resolutions now instead of serving the source project's
-    // members their old actions for up to the cache TTL. (Other replicas
-    // are not notified: the `repositories` change trigger does not watch
-    // `project_id` yet, a tracked follow-up.)
+    // members their old actions for up to the cache TTL. Other replicas
+    // are told by the trigger on `project_id` (migration 504).
     if project_change.is_some() {
         state.permission_service.invalidate_cache();
     }
@@ -8243,6 +8291,9 @@ async fn collect_repo_maven_derived_keys(state: &SharedState, repo_id: Uuid) -> 
 /// proxy timeout. Poll the returned job at
 /// `GET /api/v1/repository-deletions/{id}`. A second delete while the job
 /// runs returns the same job.
+///
+/// A repository whose signing key another repository's signing config uses is
+/// refused with 409 until that config unbinds it (#7522).
 #[utoipa::path(
     delete,
     path = "/{key}",
@@ -8257,6 +8308,7 @@ async fn collect_repo_maven_derived_keys(state: &SharedState, repo_id: Uuid) -> 
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Repository not found"),
+        (status = 409, description = "Another repository's signing config uses a signing key of this repository"),
     )
 )]
 pub async fn delete_repository(
@@ -8295,7 +8347,11 @@ pub async fn delete_repository(
     // read reaches it) and the key can be reused. The rows, the objects
     // (journaled and re-checked per key, see `delete_job`), the OCI upload
     // temp objects and the proxy-cache subtree are removed by the job.
-    let (job, created) = delete_job::enqueue(&state.db, &repo, auth.user_id).await?;
+    // Only a signing administrator learns which repositories bind its keys.
+    let name_bindings = auth
+        .require_unscoped_admin("repository signing administration")
+        .is_ok();
+    let (job, created) = delete_job::enqueue(&state.db, &repo, auth.user_id, name_bindings).await?;
 
     // Remove the deleted repo from the in-memory caches. The negative cache is
     // cleared rather than seeded (#3750): the next probe re-confirms the miss
@@ -8803,14 +8859,13 @@ pub async fn list_artifacts(
     Path(key): Path<String>,
     Query(query): Query<ListArtifactsQuery>,
 ) -> Result<Json<ArtifactListResponse>> {
-    let page = query.page.unwrap_or(1).max(1);
     // Clamp per_page to [1, 100]: a `per_page=0` query previously slipped past
     // the `.min(100)` upper bound and reached the `total_pages` divisions
     // below as a divide-by-zero, saturating `total_pages` to u32::MAX for any
     // non-empty repo (#1571). The lower bound makes both the DB and the
     // proxy-cache listing branches well-defined.
-    let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 20, 1, 100);
 
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(&key).await?;
@@ -9512,7 +9567,7 @@ async fn list_remote_cached_from_catalog(
     let offset = if after_path.is_some() {
         0
     } else {
-        i64::from(page.saturating_sub(1)) * i64::from(per_page)
+        ak_gates::bounds::offset_for(page, per_page)
     };
 
     let prefix_like = path_prefix
@@ -9744,9 +9799,14 @@ fn filter_and_paginate_paths(
     matched.sort();
 
     let total = matched.len();
-    let per_page = (per_page.max(1)) as usize;
-    let offset = (page.saturating_sub(1) as usize).saturating_mul(per_page);
-    let page_items = matched.into_iter().skip(offset).take(per_page).collect();
+    let per_page = per_page.max(1);
+    let offset =
+        usize::try_from(ak_gates::bounds::offset_for(page, per_page)).unwrap_or(usize::MAX);
+    let page_items = matched
+        .into_iter()
+        .skip(offset)
+        .take(per_page as usize)
+        .collect();
     (page_items, total)
 }
 
@@ -9768,7 +9828,7 @@ fn cached_total_pages(total: usize, per_page: u32) -> u32 {
 /// cache storage key `proxy-cache/<repo_key>/<path>`. This is stable across
 /// listing calls for a given object and effectively never collides with the
 /// random v4 ids the database assigns to hosted artifacts.
-fn cached_artifact_id(repo_key: &str, path: &str) -> Uuid {
+pub(super) fn cached_artifact_id(repo_key: &str, path: &str) -> Uuid {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update(format!("proxy-cache/{}/{}", repo_key, path).as_bytes());
@@ -9842,7 +9902,7 @@ fn build_cached_artifact_response(
 /// Returned without duplicates: if the literal path is already the
 /// stored shape (or `normalize_lookup_path` returns the same string),
 /// only one DB query runs.
-fn lookup_path_candidates(path: &str, format: &RepositoryFormat) -> Vec<String> {
+pub(crate) fn lookup_path_candidates(path: &str, format: &RepositoryFormat) -> Vec<String> {
     let mut out = vec![path.to_string()];
     if is_npm_family_format(format) {
         if let Some(normalized) = crate::formats::npm::normalize_lookup_path(path) {
@@ -10304,7 +10364,7 @@ async fn list_artifacts_grouped_by_maven_component(
         let offset = if keyset.is_some() {
             0
         } else {
-            i64::from(page - 1) * i64::from(per_page)
+            ak_gates::bounds::offset_for(page, per_page)
         };
         let format = repo.format.as_key().to_string();
         let mut components = maven_components_from_catalog(
@@ -10382,6 +10442,10 @@ async fn list_artifacts_grouped_by_maven_component(
     // the grouped view (grouped filtering is driven by `q`); a bare-name catalog
     // row (no `groupId:artifactId`) is excluded by the shared name-shape filter.
     let _ = path_prefix;
+    // A Virtual's Remote members catalog their components in `packages` but
+    // keep their files in `proxy_cache_artifacts`, not `artifacts`, so those
+    // components are built from the Remote side (artifact-keeper-web#1327).
+    let mut remote_member_ids: Vec<Uuid> = Vec::new();
     let repo_ids: Vec<Uuid> = if repo.repo_type == RepositoryType::Virtual {
         let members = proxy_helpers::fetch_virtual_members(&state.db, repo.id)
             .await
@@ -10396,14 +10460,19 @@ async fn list_artifacts_grouped_by_maven_component(
             .await?
             .into_iter()
             .collect();
-        members
+        let visible: Vec<&crate::models::repository::Repository> = members
             .iter()
             .filter(|m| {
                 granted.contains(&m.id)
                     && member_passes_token_scope(auth, repo.id, m.id, m.visibility)
             })
+            .collect();
+        remote_member_ids = visible
+            .iter()
+            .filter(|m| m.repo_type == RepositoryType::Remote)
             .map(|m| m.id)
-            .collect()
+            .collect();
+        visible.iter().map(|m| m.id).collect()
     } else {
         vec![repo.id]
     };
@@ -10412,7 +10481,7 @@ async fn list_artifacts_grouped_by_maven_component(
     let offset = if keyset.is_some() {
         0
     } else {
-        i64::from(page - 1) * i64::from(per_page)
+        ak_gates::bounds::offset_for(page, per_page)
     };
 
     let mut keys = maven_component_keys_from_catalog(
@@ -10450,6 +10519,7 @@ async fn list_artifacts_grouped_by_maven_component(
         &state.db,
         auth,
         &repo_ids,
+        &remote_member_ids,
         repo_key,
         repo.format.as_key(),
         &keys,
@@ -10619,11 +10689,13 @@ fn maven_component_path_prefix(name: &str, version: &str) -> Option<String> {
 /// IN KEY ORDER. Keys with no surviving files (a stale catalog row) are
 /// dropped; artifacts pulled in by an over-broad prefix match are discarded by
 /// the key filter, so the page contents stay exactly the catalog page.
+#[allow(clippy::too_many_arguments)]
 async fn build_maven_components_for_keys(
     artifact_service: &ArtifactService,
     db: &sqlx::PgPool,
     auth: Option<&AuthExtension>,
     repo_ids: &[Uuid],
+    remote_member_ids: &[Uuid],
     repo_key: &str,
     format: &str,
     keys: &[(String, String)],
@@ -10648,16 +10720,109 @@ async fn build_maven_components_for_keys(
     // #1758: a component reports the latest promotion of any of its files.
     let promotions = fetch_last_promotions(db, &artifact_ids, auth).await;
 
-    let grouped =
+    let mut grouped =
         group_maven_artifacts(&artifacts, &download_counts, &promotions, repo_key, format);
+    if !remote_member_ids.is_empty() {
+        let missing = keys_without_component(&grouped, keys);
+        grouped.extend(
+            remote_member_components_for_keys(db, remote_member_ids, repo_key, format, &missing)
+                .await?,
+        );
+    }
     Ok(order_components_by_keys(grouped, keys))
+}
+
+/// The page keys that no built component answers, in `keys` order.
+fn keys_without_component(
+    components: &[MavenComponentResponse],
+    keys: &[(String, String)],
+) -> Vec<(String, String)> {
+    let built: std::collections::HashSet<(String, String)> = components
+        .iter()
+        .map(|c| {
+            (
+                format!("{}:{}", c.group_id, c.artifact_id),
+                c.version.clone(),
+            )
+        })
+        .collect();
+    keys.iter()
+        .filter(|key| !built.contains(*key))
+        .cloned()
+        .collect()
+}
+
+/// Components a Virtual's Remote members hold for `keys`, built like the
+/// Remote grouped listing: the catalog version row, then the cached files and
+/// their totals (artifact-keeper-web#1327). Members are tried in priority
+/// order and the first that has a key answers it. Without this a Virtual over
+/// a Maven Remote dropped every such key, so its pages came back short or
+/// empty while `has_more` was true.
+async fn remote_member_components_for_keys(
+    db: &sqlx::PgPool,
+    remote_member_ids: &[Uuid],
+    repo_key: &str,
+    format: &str,
+    keys: &[(String, String)],
+) -> Result<Vec<MavenComponentResponse>> {
+    use sqlx::Row;
+
+    let mut found = Vec::new();
+    let mut missing: Vec<(String, String)> = keys.to_vec();
+    for member_id in remote_member_ids {
+        if missing.is_empty() {
+            break;
+        }
+        let (names, versions): (Vec<String>, Vec<String>) = missing.iter().cloned().unzip();
+        let rows = sqlx::query(
+            "SELECT p.id, p.name, pv.version, pv.size_bytes, pv.created_at \
+             FROM packages p \
+             JOIN package_versions pv ON pv.package_id = p.id \
+             JOIN UNNEST($2::text[], $3::text[]) AS k(name, version) \
+               ON k.name = p.name AND k.version = pv.version \
+             WHERE p.repository_id = $1",
+        )
+        .bind(member_id)
+        .bind(&names)
+        .bind(&versions)
+        .fetch_all(db)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to read Remote member catalog: {e}")))?;
+
+        let mut components: Vec<MavenComponentResponse> = rows
+            .into_iter()
+            .filter_map(|row| {
+                let name: String = row.get("name");
+                let (group_id, artifact_id) = split_maven_catalog_name(&name)?;
+                Some(MavenComponentResponse {
+                    id: row.get("id"),
+                    group_id,
+                    artifact_id,
+                    version: row.get("version"),
+                    repository_key: repo_key.to_string(),
+                    format: format.to_string(),
+                    size_bytes: row.get("size_bytes"),
+                    download_count: 0,
+                    created_at: row.get("created_at"),
+                    artifact_files: Vec::new(),
+                    last_promotion: None,
+                })
+            })
+            .collect();
+        populate_remote_component_files(db, *member_id, &mut components).await?;
+        missing = keys_without_component(&components, &missing);
+        found.extend(components);
+    }
+    Ok(found)
 }
 
 /// Upper bound on cached files pulled back to fill one page of remote Maven
 /// components' `artifact_files` (#3270). A Maven GAV directory normally holds
 /// well under a dozen objects (jar, pom, sources, javadoc, and their checksum
 /// sidecars); 64 per component leaves generous headroom while keeping the
-/// query bounded no matter how large the proxy cache grows.
+/// query bounded no matter how large the proxy cache grows. The cap also
+/// bounds a component's size and download totals, a file past it is neither
+/// listed nor counted.
 const REMOTE_COMPONENT_FILES_PER_COMPONENT: i64 = 64;
 
 /// Fill in `artifact_files` for one page of remote (proxy) Maven components
@@ -10671,6 +10836,11 @@ const REMOTE_COMPONENT_FILES_PER_COMPONENT: i64 = 64;
 /// directory prefixes recovers them. Components whose GAV has nothing cached
 /// (a catalog row written for a `.pom`-only lookup, say) keep an empty list
 /// rather than failing the listing.
+///
+/// The `packages` row's `size_bytes` is the one file it was indexed from (the
+/// `.pom`) and its `download_count` column is never incremented (#5419), so a
+/// component with cached files also takes its size and downloads from them,
+/// the same per-file counts the flat listing shows (artifact-keeper-web#1327).
 async fn populate_remote_component_files(
     db: &sqlx::PgPool,
     repository_id: Uuid,
@@ -10681,10 +10851,13 @@ async fn populate_remote_component_files(
         return Ok(());
     }
     let limit = REMOTE_COMPONENT_FILES_PER_COMPONENT * prefixes.len() as i64;
-    let paths =
-        crate::services::proxy_catalog::paths_under_prefixes(db, repository_id, &prefixes, limit)
+    let files =
+        crate::services::proxy_catalog::files_under_prefixes(db, repository_id, &prefixes, limit)
             .await?;
-    attach_cached_files_to_components(components, &paths);
+    let paths: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
+    let downloads =
+        crate::services::proxy_catalog::download_counts_by_paths(db, repository_id, &paths).await?;
+    attach_cached_files_to_components(components, &files, &downloads);
     Ok(())
 }
 
@@ -10712,7 +10885,13 @@ fn maven_component_prefixes(components: &[MavenComponentResponse]) -> Vec<String
 }
 
 /// Attach each cached object path to the component whose GAV directory it
-/// lives directly under, as a sorted, de-duplicated filename list (#3270).
+/// lives directly under, as a sorted, de-duplicated filename list (#3270),
+/// and total the component's `size_bytes` and `download_count` from those
+/// files (artifact-keeper-web#1327). `files` pairs each path with its size,
+/// `downloads` maps a path to its recorded proxy downloads (absent = 0).
+/// Checksum sidecars and `maven-metadata.xml` stay listed but are left out of
+/// the totals, since hosted Maven stores them without an artifact row. A
+/// component with no counted file keeps the values it came in with.
 ///
 /// The prefix is re-checked here rather than trusted from SQL: the catalog
 /// query matches with `LIKE`, under which a `_` in a Maven artifactId is a
@@ -10720,10 +10899,18 @@ fn maven_component_prefixes(components: &[MavenComponentResponse]) -> Vec<String
 /// the wrong component. Paths nested deeper than the GAV directory are
 /// dropped, matching the hosted listing's one-row-per-file view. Pure (no I/O)
 /// so the attribution contract is unit-testable.
-fn attach_cached_files_to_components(components: &mut [MavenComponentResponse], paths: &[String]) {
+fn attach_cached_files_to_components(
+    components: &mut [MavenComponentResponse],
+    files: &[(String, i64)],
+    downloads: &std::collections::HashMap<String, i64>,
+) {
     let prefixes = maven_component_prefixes_aligned(components);
+    // filename -> (size, downloads, counted) per component, the map
+    // de-duplicates a repeated path so it is neither listed nor counted twice
+    let mut attached: Vec<BTreeMap<String, (i64, i64, bool)>> =
+        vec![BTreeMap::new(); components.len()];
 
-    for path in paths {
+    for (path, size_bytes) in files {
         let trimmed = path.trim_start_matches('/');
         for (idx, prefix) in prefixes.iter().enumerate() {
             let Some(prefix) = prefix else { continue };
@@ -10731,13 +10918,21 @@ fn attach_cached_files_to_components(components: &mut [MavenComponentResponse], 
                 continue;
             };
             if !filename.is_empty() && !filename.contains('/') {
-                components[idx].artifact_files.push(filename.to_string());
+                let count = downloads.get(path).copied().unwrap_or(0);
+                let counted = !crate::api::handlers::maven::is_rowless_maven_path(filename);
+                attached[idx].insert(filename.to_string(), (*size_bytes, count, counted));
             }
             break;
         }
     }
 
-    for component in components.iter_mut() {
+    for (component, files) in components.iter_mut().zip(attached) {
+        if files.values().any(|(_, _, counted)| *counted) {
+            let counted = files.values().filter(|(_, _, counted)| *counted);
+            component.size_bytes = counted.clone().map(|(size, _, _)| size).sum();
+            component.download_count = counted.map(|(_, count, _)| count).sum();
+        }
+        component.artifact_files.extend(files.into_keys());
         component.artifact_files.sort();
         component.artifact_files.dedup();
     }
@@ -11230,7 +11425,7 @@ async fn list_artifacts_grouped_by_docker_tag(
     let offset = if keyset.is_some() {
         0
     } else {
-        i64::from(page - 1) * i64::from(per_page)
+        ak_gates::bounds::offset_for(page, per_page)
     };
 
     // A virtual repository owns no `oci_tags`/`artifacts` rows of its own —
@@ -11766,7 +11961,7 @@ fn is_docker_index_content_type(content_type: &str) -> bool {
         ArtifactVersionQuery,
     ),
     responses(
-        (status = 200, description = "Artifact metadata", body = ArtifactResponse),
+        (status = 200, description = "Artifact metadata. `metadata` is null while the artifact's download is refused (quarantine, rejection or scan policy)", body = ArtifactResponse),
         (status = 404, description = "Artifact not found"),
     )
 )]
@@ -11846,7 +12041,14 @@ pub async fn get_artifact_metadata(
 
     if let Some(artifact) = direct {
         let downloads = artifact_service.get_download_stats(artifact.id).await?;
-        let metadata = artifact_service.get_metadata(artifact.id).await?;
+        let metadata = match artifact_service.get_metadata(artifact.id).await? {
+            Some(_)
+                if super::artifacts::stored_metadata_withheld(&state.db, artifact.id).await? =>
+            {
+                None
+            }
+            other => other,
+        };
 
         // #2367: surface the HEAD's revision number for versioned repos.
         let (revision, version_label) = if versioning_active {
@@ -11976,9 +12178,14 @@ pub async fn get_artifact_metadata(
     // suppress the proxy so a Remote member cannot shadow the trusted
     // local artifact.
     if repo.repo_type == RepositoryType::Virtual {
-        let owns_locally = proxy_helpers::virtual_non_remote_owns_path(&state.db, repo.id, &path)
-            .await
-            .map_err(|_| AppError::Internal("virtual shadowing-guard query failed".to_string()))?;
+        let candidates = lookup_path_candidates(&path, &repo.format);
+        let owned_path =
+            proxy_helpers::virtual_non_remote_owned_path(&state.db, repo.id, &candidates)
+                .await
+                .map_err(|_| {
+                    AppError::Internal("virtual shadowing-guard query failed".to_string())
+                })?;
+        let owns_locally = owned_path.is_some();
         let proxy_for_virtual = if owns_locally {
             None
         } else {
@@ -11993,6 +12200,18 @@ pub async fn get_artifact_metadata(
         let members = proxy_helpers::authorized_virtual_members(&state.db, auth.as_ref(), repo.id)
             .await
             .map_err(|_| not_found())?;
+        let members = match super::generic_route_gate::virtual_walk_members(
+            &state,
+            &repo,
+            &path,
+            members,
+            owned_path.as_deref(),
+        )
+        .await
+        {
+            Ok(members) => members,
+            Err(answer) => return Ok(answer),
+        };
         if proxy_for_virtual.is_some() {
             if let Some(refusal) =
                 generic_route_virtual_refusal(&state.db, &repo, &members, &path).await
@@ -12001,14 +12220,19 @@ pub async fn get_artifact_metadata(
             }
         }
         let db = state.db.clone();
-        let path_clone = path.clone();
+        // The row the ownership check matched, which an npm URL does not spell.
+        let path_clone = owned_path.clone().unwrap_or_else(|| path.clone());
         let state_clone = state.clone();
         // #4989: a HEAD never polls the member's body, so it reads nothing to
         // verify, as on the download route's Virtual arm.
         let verify_member = !dl_ctx.is_head;
         // #5810: the virtual's member-fallback policy.
         let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
-        let result = proxy_helpers::resolve_virtual_download_from_members(
+        let winner_path = path_clone.clone();
+        // A Maven member's fill keeps the `.sha1` check of its own route.
+        let member_digest =
+            super::maven::maven_member_commit_digest(state.proxy_service.as_ref(), &path);
+        let result = proxy_helpers::resolve_virtual_download_from_members_with_origin(
             members,
             fallback,
             proxy_for_virtual,
@@ -12030,10 +12254,11 @@ pub async fn get_artifact_metadata(
                     .await
                 }
             },
+            Some(&member_digest),
         )
         .await;
         let result = match result {
-            Ok(result) => result,
+            Ok((result, _)) => result,
             // #4989: a member whose stored bytes failed verification is
             // answered as such (502), as on the download route, not as a miss.
             Err(resp) if crate::storage::verify::is_integrity_failure(&resp) => return Ok(resp),
@@ -12060,7 +12285,8 @@ pub async fn get_artifact_metadata(
         // winning serve is counted by the resolver itself (#3844).
         if owns_locally {
             if let Some(artifact_id) =
-                proxy_helpers::virtual_local_winner_artifact_id(&state.db, repo.id, &path).await
+                proxy_helpers::virtual_local_winner_artifact_id(&state.db, repo.id, &winner_path)
+                    .await
             {
                 crate::services::artifact_service::record_download(&state.db, artifact_id, &dl_ctx)
                     .await;
@@ -12681,6 +12907,72 @@ impl GenericStagingPlan {
     }
 }
 
+/// Read a locally staged upload whole, as a WASM format plugin's input, but
+/// only when it is within the cap of `plugin_input_cap` (the plugin's input
+/// limit, MAX_UPLOAD_SIZE and half the upload memory budget;
+/// GHSA-qv9j-ffjx-mj3j). The staged size is the declared length, so a larger
+/// body is never read:
+/// - when the plugin validates uploads it is refused 413, as `validate`
+///   could not take it;
+/// - otherwise the only call that would take it is `parse-metadata`, whose
+///   failure never refused an upload, so it is skipped (`Ok(None)`) and the
+///   upload is stored without plugin metadata.
+///
+/// The returned input holds its share of the upload memory budget (buffer
+/// and guest copy) for as long as the caller keeps it.
+#[allow(clippy::result_large_err)]
+async fn read_staged_plugin_input(
+    state: &SharedState,
+    staged: &GenericStagedBody,
+    fk: &str,
+    needs: crate::services::plugin_registry::PluginInputNeeds,
+) -> std::result::Result<Option<super::upload_body::PluginInput>, Response> {
+    // `GenericStagingPlan` keeps a plugin repository's uploads on local
+    // scratch, so a backend-staged body here is a server bug.
+    let GenericStagedBody::Local(local) = staged else {
+        return Err(proxy_helpers::internal_error(
+            "Reading staged upload",
+            "upload body is staged on the storage backend, not local disk",
+        ));
+    };
+    // No request extensions reach this shared tail, so the process-wide
+    // budget is the one charged.
+    let budget = super::upload_body::global_upload_memory_budget();
+    let (limit, what) = super::upload_body::plugin_input_cap(
+        needs.limit_bytes,
+        state.config.max_upload_size_bytes,
+        budget,
+    );
+    let size = u64::try_from(local.size_bytes()).unwrap_or(0);
+    if size > limit && !needs.validates {
+        tracing::warn!(
+            "WASM plugin {} parse_metadata skipped: the {} byte upload is over the {} \
+             byte {}; storing it without plugin metadata",
+            fk,
+            size,
+            limit,
+            what
+        );
+        return Ok(None);
+    }
+    // Within the cap, a full budget is a 503 even when the plugin does not
+    // validate. Skipping `parse-metadata` there instead would make the stored
+    // version and content type depend on how busy the server was at that
+    // moment; a retry gets the plugin's metadata. Over the cap the skip above
+    // depends only on the size and the configuration, so it is stable.
+    let stream = proxy_helpers::open_staged_upload_stream(local).await?;
+    super::upload_body::receive_plugin_input(
+        axum::body::Body::from_stream(stream),
+        Some(size),
+        limit,
+        what,
+        budget,
+    )
+    .await
+    .map(Some)
+    .map_err(IntoResponse::into_response)
+}
+
 /// Whether `repo` has a registered WASM format plugin, which receives the
 /// whole upload body by value and so needs it as a local file.
 #[allow(clippy::result_large_err)]
@@ -12706,12 +12998,13 @@ async fn repo_has_wasm_format(
 /// field streams into a staging object through a bounded channel, since the
 /// backend's `put_stream` needs a `'static` stream and a field borrows its
 /// form -- else to a local scratch file. Digests are computed in the same
-/// pass either way.
+/// pass either way. A part sent as base64 is decoded first (#7562), so what is
+/// staged and digested is the client's file.
 #[allow(clippy::result_large_err)]
 async fn stage_multipart_field(
     state: &SharedState,
     backend: Option<&crate::storage::StorageLocation>,
-    mut field: axum::extract::multipart::Field<'_>,
+    field: axum::extract::multipart::Field<'_>,
 ) -> std::result::Result<
     (
         GenericStagedBody,
@@ -12720,14 +13013,15 @@ async fn stage_multipart_field(
     Response,
 > {
     use futures::{SinkExt, StreamExt};
+    let bytes = super::transfer_encoding::file_part_bytes(field);
     let Some(location) = backend else {
-        let (staged, digests) =
-            proxy_helpers::stage_upload_field_content_addressed(state, field).await?;
+        let (staged, digests) = proxy_helpers::stage_stream_content_addressed(state, bytes).await?;
         return Ok((GenericStagedBody::Local(staged), digests));
     };
     let (mut tx, rx) = futures::channel::mpsc::channel(2);
     let forward = async move {
-        while let Some(chunk) = field.next().await {
+        tokio::pin!(bytes);
+        while let Some(chunk) = bytes.next().await {
             let failed = chunk.is_err();
             if tx.send(chunk).await.is_err() || failed {
                 break;
@@ -13214,24 +13508,33 @@ async fn persist_generic_staged_upload(
     let mut wasm_format = false;
 
     if let (Some(ref fk), Some(ref registry)) = (&format_key, &state.plugin_registry) {
-        if registry.has_format(fk).await {
-            wasm_format = true;
-            // WASM-PLUGIN-INPUT (#2517 product decision): format plugins receive
-            // the whole artifact body by value across the WASM ABI. A repo with a
-            // registered WASM format handler therefore still materialises the
-            // staged file here, preserving the exact pre-existing plugin-input
-            // semantics rather than silently feeding the plugin a truncated view.
-            // Bounding this to a prefix read — or extending the plugin ABI to
-            // accept a stream/path so large plugin-backed formats also stay
-            // off-heap — is a separate product/ABI decision, deliberately left
-            // out of this streaming conversion. The common (non-plugin) generic
-            // upload never reaches this branch and streams end-to-end.
-            let plugin_body = match staged.local_path() {
-                Ok(local) => tokio::fs::read(local).await,
-                Err(e) => Err(e),
+        let needs = registry.upload_input_needs(fk).await;
+        // WASM-PLUGIN-INPUT (#2517 product decision): format plugins receive
+        // the whole artifact body by value across the WASM ABI, so a repo
+        // with a registered WASM format handler still reads the staged file
+        // into memory here. GHSA-qv9j-ffjx-mj3j: that read happens only when
+        // a plugin call will take the body, is bounded by the plugin's input
+        // limit (its guest memory limit, which no larger body could be
+        // lowered into anyway), MAX_UPLOAD_SIZE and half the upload memory
+        // budget, is decided on the staged size before a byte is read (see
+        // `read_staged_plugin_input`), and is charged to the upload memory
+        // budget, buffer and guest copy, until both plugin calls below have
+        // returned (`plugin_body` lives to the block end). Extending the
+        // plugin ABI to take a stream or a path, so plugin formats also stay
+        // off-heap, is still a separate decision. The common (non-plugin)
+        // generic upload never reaches this branch and streams end-to-end.
+        let plugin_body = match needs {
+            Some(needs) if needs.validates || needs.parses => {
+                read_staged_plugin_input(state, &staged, fk, needs).await?
             }
-            .map_err(|e| proxy_helpers::internal_error("Reading staged upload", e))?;
-            match registry.execute_validate(fk, &path, &plugin_body).await {
+            _ => None,
+        };
+        wasm_format = needs.is_some();
+        if let Some(plugin_body) = plugin_body {
+            match registry
+                .execute_validate(fk, &path, plugin_body.as_slice())
+                .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(validation_err)) => {
                     return Err(AppError::Validation(validation_err.to_string()).into_response());
@@ -13243,7 +13546,7 @@ async fn persist_generic_staged_upload(
             }
 
             match registry
-                .execute_parse_metadata(fk, &path, &plugin_body)
+                .execute_parse_metadata(fk, &path, plugin_body.as_slice())
                 .await
             {
                 Ok(meta) => {
@@ -13305,6 +13608,22 @@ async fn persist_generic_staged_upload(
     } else {
         version
     };
+
+    // #7409: a Go repository serves a row named after a module, with a
+    // version, at a path ending `.zip` or `.mod` as that module's zip or
+    // go.mod (a one-element module path such as `example.com`).
+    if super::upload::format_finalize::is_go_module_file(&repo.format, &path) {
+        let refusal = match staged.local_path() {
+            Ok(file) => {
+                super::goproxy::go_stored_file_refusal(&path, &name, version.as_deref(), file).await
+            }
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(reason) = refusal {
+            staged.discard().await;
+            return Err(AppError::Validation(reason).into_response());
+        }
+    }
 
     // Content-Type resolution priority:
     //   1. WASM plugin metadata (format-aware)
@@ -13485,9 +13804,9 @@ async fn persist_generic_staged_upload(
             cache_expires_at: None,
             revision,
             version_label,
-            // The upload-time quarantine hold (`apply_upload_hold`) runs as a
-            // post-commit UPDATE after the INSERT's `RETURNING` built this
-            // struct, so the value here predates any hold. The authoritative
+            // The upload-time quarantine hold (`apply_upload_hold`) is an
+            // UPDATE after the INSERT's `RETURNING` built this struct (in the
+            // same transaction), so the value here predates any hold. The authoritative
             // per-artifact state is the listing / `GET /api/v1/quarantine/{id}`
             // (#2940).
             quarantine_status: quarantine_status_label(artifact.quarantine_status.as_deref()),
@@ -14596,10 +14915,40 @@ async fn generic_remote_fetch_target(
     Ok((fetch_path, cache_format))
 }
 
+/// The refusal for a path on an age-gated repository that the generic byte routes
+/// cannot decide. See [`super::generic_route_gate`]: the decision needs the package
+/// coordinate each format route reads from its own request shape, so a path that
+/// does not resolve to one is sent to the format route rather than guessed at.
+pub(crate) fn generic_route_age_gate_refusal(
+    repo: &crate::models::repository::Repository,
+    path: &str,
+) -> Response {
+    let handler = repo.format.handler_key();
+    tracing::warn!(
+        repo = %repo.key, path = %path, handler = %handler,
+        "refusing a download on a generic route: the repository is age-gated, so \
+         its files are served only through the format route"
+    );
+    proxy_helpers::age_gate_route_required_response(download_filename(path), handler)
+}
+
+/// Whether the format route would gate `repo` or fail closed on it. A format with a
+/// gate counts even when the repository's mode cannot be enforced, such as Go in
+/// `upstream_publish_time`: its format route answers with an error there, so this one
+/// must not serve. A flag on a format with no gate at all gates nothing and refuses
+/// nothing. MCP is left out because the generic routes run its own gate on every
+/// request ([`mcp_generic_path_visible`]).
+pub(crate) fn repository_age_gate_applies(repo: &crate::models::repository::Repository) -> bool {
+    repo.repo_type == RepositoryType::Remote
+        && repo.age_gate_enabled
+        && repo.format != RepositoryFormat::Mcp
+        && crate::formats::age_gate_spec(&repo.format).is_some()
+}
+
 /// #4442 for a direct Remote miss: `Ok(Some(403))` refuses, `Ok(None)` streams
 /// as before, and an unreadable flag is a 503. A format that does not enforce
 /// scan-on-proxy streams without a query.
-async fn generic_route_remote_refusal(
+pub(crate) async fn generic_route_remote_refusal(
     db: &sqlx::PgPool,
     repo: &crate::models::repository::Repository,
     path: &str,
@@ -14648,7 +14997,7 @@ async fn generic_route_remote_decision(
 /// `virtual_member_scan_policies` answers when that configuration cannot be
 /// read. `members` must already be narrowed to the caller, so the answer says
 /// nothing about members the caller cannot see.
-async fn generic_route_virtual_refusal(
+pub(crate) async fn generic_route_virtual_refusal(
     db: &sqlx::PgPool,
     repo: &crate::models::repository::Repository,
     members: &[crate::models::repository::Repository],
@@ -14681,7 +15030,8 @@ async fn generic_route_virtual_refusal(
         (status = 200, description = "Artifact binary content. A hosted artifact carries `ETag: \"<sha256>\"` (its recorded SHA-256, the value `If-Match` on the generic PUT compares against) and `X-Checksum-Sha256`.", content_type = "application/octet-stream",
             headers(("ETag" = String, description = "Strong entity tag: the quoted SHA-256 of the artifact"))),
         (status = 302, description = "Redirect to S3 presigned URL"),
-        (status = 403, description = "A proxied file of a scan-on-proxy enforced format, in a Remote or Virtual repository that scans on proxy, or an `artifacts` row such a Remote holds (#5076): download it through the format's own route (`error: scan_on_proxy_route_required`)"),
+        (status = 403, description = "A proxied file of a scan-on-proxy enforced format, in a Remote or Virtual repository that scans on proxy, or an `artifacts` row such a Remote holds (#5076): download it through the format's own route (`error: scan_on_proxy_route_required`). The same for a path that cannot be matched to one package version on an age-gated Remote, or on a Virtual with such a member the caller may read (`error: age_gate_route_required`), and on a repository with curation, an npm scope policy or an ownership guard active (`error: format_route_required`). A curation block answers `error: curation_blocked`"),
+        (status = 451, description = "The version is withheld by the age gate, as on the format's own route (`error: age_gate_blocked`)"),
         (status = 404, description = "Artifact not found"),
         (status = 502, description = "The stored object no longer matches its recorded SHA-256 (`code: STORED_OBJECT_INTEGRITY`, #4323). Objects up to 4 MiB are checked before any byte is sent; a larger corrupted object is aborted before its last bytes instead. Set `DOWNLOAD_VERIFY_CHECKSUMS=false` to turn verification off.", body = crate::api::openapi::ErrorResponse),
         (status = 503, description = "The repository's scan-on-proxy configuration could not be read"),
@@ -14705,6 +15055,11 @@ pub async fn download_artifact(
     let repo_service = RepositoryService::new(state.db.clone());
     let repo = repo_service.get_by_key(&key).await?;
     require_visible(&repo, &auth, &repo_service).await?;
+
+    // Before every serve below: a stored row, the proxy cache and the upstream.
+    if let Some(answer) = super::generic_route_gate::direct_remote(&state, &repo, &path).await {
+        return Ok(answer);
+    }
 
     // #3873: a Galaxy API read addressed through this route is answered by the
     // Galaxy handler, not by streaming the upstream's JSON -- whose pagination
@@ -15158,18 +15513,32 @@ pub async fn download_artifact(
                     _ => fetch_path,
                 };
 
-                match proxy_helpers::proxy_fetch_streaming_with_format(
-                    proxy,
-                    repo.id,
-                    &key,
-                    upstream_url,
-                    &fetch_path,
-                    "application/octet-stream",
-                    cache_format,
-                    dl_ctx.is_head,
-                )
-                .await
-                {
+                // A Maven file keeps the `.sha1` check its own route fills the
+                // shared cache under.
+                let served = if cache_format.handler_key() == "maven" {
+                    super::maven::maven_remote_stream(
+                        proxy,
+                        repo.id,
+                        &key,
+                        upstream_url,
+                        &fetch_path,
+                        dl_ctx.is_head,
+                    )
+                    .await
+                } else {
+                    proxy_helpers::proxy_fetch_streaming_with_format(
+                        proxy,
+                        repo.id,
+                        &key,
+                        upstream_url,
+                        &fetch_path,
+                        "application/octet-stream",
+                        cache_format,
+                        dl_ctx.is_head,
+                    )
+                    .await
+                };
+                match served {
                     Ok(response) => {
                         // #2705: count the proxy serve exactly like the format
                         // handlers' remote arm (`try_remote_or_virtual_download`)
@@ -15218,12 +15587,14 @@ pub async fn download_artifact(
             // the same path (catch-all upstream, or a different object at
             // that path) would win the first-`Ok` race and serve the wrong
             // or empty bytes, while a guarded format handler would 404-refuse.
-            let owns_locally =
-                proxy_helpers::virtual_non_remote_owns_path(&state.db, repo.id, &path)
+            let candidates = lookup_path_candidates(&path, &repo.format);
+            let owned_path =
+                proxy_helpers::virtual_non_remote_owned_path(&state.db, repo.id, &candidates)
                     .await
                     .map_err(|_| {
                         AppError::Internal("virtual shadowing-guard query failed".to_string())
                     })?;
+            let owns_locally = owned_path.is_some();
             let proxy_for_virtual = if owns_locally {
                 None
             } else {
@@ -15242,6 +15613,18 @@ pub async fn download_artifact(
             // #4442: the walk streams Remote members unscanned. When the
             // shadowing guard left them in play and one of them scans on proxy,
             // refuse instead of serving around the format route's gate.
+            let members = match super::generic_route_gate::virtual_walk_members(
+                &state,
+                &repo,
+                &path,
+                members,
+                owned_path.as_deref(),
+            )
+            .await
+            {
+                Ok(members) => members,
+                Err(answer) => return Ok(answer),
+            };
             if proxy_for_virtual.is_some() {
                 if let Some(refusal) =
                     generic_route_virtual_refusal(&state.db, &repo, &members, &path).await
@@ -15250,13 +15633,18 @@ pub async fn download_artifact(
                 }
             }
             let db = state.db.clone();
-            let path_clone = path.clone();
+            // The row the ownership check matched, which an npm URL does not spell.
+            let path_clone = owned_path.clone().unwrap_or_else(|| path.clone());
+            let winner_path = path_clone.clone();
             // #4989: a HEAD never polls the member's body, so it reads nothing
             // to verify, as a HEAD answered from the artifact row does (#4323).
             let verify_member = !is_head;
             // #5810: the virtual's member-fallback policy.
             let fallback = proxy_helpers::virtual_member_fallback(&state.db, repo.id).await;
-            let result = match proxy_helpers::resolve_virtual_download_from_members(
+            // A Maven member's fill keeps the `.sha1` check of its own route.
+            let member_digest =
+                super::maven::maven_member_commit_digest(state.proxy_service.as_ref(), &path);
+            let result = match proxy_helpers::resolve_virtual_download_from_members_with_origin(
                 members,
                 fallback,
                 proxy_for_virtual,
@@ -15278,10 +15666,11 @@ pub async fn download_artifact(
                         .await
                     }
                 },
+                Some(&member_digest),
             )
             .await
             {
-                Ok(result) => result,
+                Ok((result, _)) => result,
                 // #4323: a member whose stored bytes failed verification is
                 // answered as such (502), not as a miss.
                 Err(resp) if crate::storage::verify::is_integrity_failure(&resp) => {
@@ -15312,8 +15701,12 @@ pub async fn download_artifact(
             // double-count: the direct-row path records in `download_stream`
             // and cannot reach this arm.
             if owns_locally && !is_head {
-                if let Some(artifact_id) =
-                    proxy_helpers::virtual_local_winner_artifact_id(&state.db, repo.id, &path).await
+                if let Some(artifact_id) = proxy_helpers::virtual_local_winner_artifact_id(
+                    &state.db,
+                    repo.id,
+                    &winner_path,
+                )
+                .await
                 {
                     crate::services::artifact_service::record_download(
                         &state.db,
@@ -15361,14 +15754,20 @@ pub async fn download_artifact(
 /// token a peer link carries, so it needs no separate exemption: the
 /// replication header adds nothing here (#5455,
 /// [`super::trusted_peer_replication`] implies an admin).
-fn delete_blocked_by_immutability(format: &RepositoryFormat, path: &str, is_admin: bool) -> bool {
+pub(crate) fn delete_blocked_by_immutability(
+    format: &RepositoryFormat,
+    path: &str,
+    is_admin: bool,
+) -> bool {
     !is_admin && cache_classifier::classify_stored(format, path).is_immutable()
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
 pub struct DeleteArtifactQuery {
     /// Admin only: also purge the artifact from the trash, so its path can be
-    /// re-uploaded at once. Not available for OCI repositories.
+    /// re-uploaded at once. On a path whose artifact is already deleted, it
+    /// purges the trash entry or frees the release kept reserved there. Not
+    /// available for OCI repositories.
     #[serde(default)]
     pub permanent: bool,
 }
@@ -15400,6 +15799,24 @@ pub async fn delete_artifact(
     Query(query): Query<DeleteArtifactQuery>,
     headers: HeaderMap,
 ) -> Result<()> {
+    delete_artifact_if(state, auth, key, path, query, headers, None)
+        .await
+        .map(|_| ())
+}
+
+/// Delete the live artifact at `path`. With `expected` (a sha256) only while
+/// the artifact has those bytes: `Ok(false)` when there is none at the path or
+/// it has others, and nothing is changed then. Without it a missing artifact is
+/// a 404.
+async fn delete_artifact_if(
+    state: SharedState,
+    auth: Option<AuthExtension>,
+    key: String,
+    path: String,
+    query: DeleteArtifactQuery,
+    headers: HeaderMap,
+    expected: Option<&str>,
+) -> Result<bool> {
     let auth = require_auth(auth)?;
     auth.require_scope("delete:artifacts")?;
     if query.permanent {
@@ -15488,8 +15905,26 @@ pub async fn delete_artifact(
     )
     .fetch_optional(&state.db)
     .await
-    .map_err(|e| AppError::Database(e.to_string()))?
-    .ok_or_else(|| AppError::NotFound("Artifact not found".to_string()))?;
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    let Some(artifact_id) = artifact_id else {
+        // GHSA-2f3m-rx6c-qp6f: the path of a deleted release stays reserved
+        // with no live row left to delete. `permanent=true` (an admin) frees it.
+        if query.permanent
+            && expected.is_none()
+            && free_reserved_release(&state, &auth, &repo, &path).await?
+        {
+            return Ok(true);
+        }
+        return match expected {
+            Some(_) => Ok(false),
+            None => Err(AppError::NotFound("Artifact not found".to_string())),
+        };
+    };
+    // Before the `BeforeDelete` hooks run: they are not asked about an artifact
+    // this request is not for. Decided again below with the row locked.
+    if !row_has_expected_bytes(&state.db, artifact_id, expected).await? {
+        return Ok(false);
+    }
 
     // Pre-flight the soft-delete (row load + the `BeforeDelete` veto) BEFORE
     // opening the transaction below: a veto must abort before any index row is
@@ -15564,6 +15999,14 @@ pub async fn delete_artifact(
         }
     }
 
+    // The bytes can have been replaced since the first look. The row stays
+    // locked until the soft-delete commits, so what is deleted is what was
+    // compared. After the index unwind, which keeps the lock order of every
+    // OCI writer (index rows, then the artifact); returning rolls it back.
+    if !row_has_expected_bytes(&mut *tx, artifact_id, expected).await? {
+        return Ok(false);
+    }
+
     // The index unwind and the soft-delete are ONE transaction: a failure of
     // either can never leave the index destroyed while the artifacts row still
     // reads as present (or vice versa).
@@ -15583,11 +16026,12 @@ pub async fn delete_artifact(
         .await;
 
     // Deleting a Maven artifact changes the version set for its GAV. Remove the
-    // *stored* verbatim maven-metadata.xml that `mvn deploy` uploaded (the
-    // download path serves it in preference to dynamic generation, so leaving
-    // it in place keeps advertising the just-removed version, #2845), then drop
-    // the in-memory caches on every replica (#6606), so the next GET
-    // regenerates the version list from the live (non-deleted) artifact rows.
+    // *stored* verbatim maven-metadata.xml that `mvn deploy` uploaded, stale
+    // after a delete (#2845). The download path builds a version index from
+    // the rows (#6974) but still serves the stored copy where it cannot, an
+    // artifactId that starts with a digit. Then drop the in-memory caches on
+    // every replica (#6606), so the next GET regenerates the version list
+    // from the live (non-deleted) artifact rows.
     // A Gradle repository is served by the same handler and stores the same
     // documents (#6333).
     if matches!(
@@ -15657,7 +16101,122 @@ pub async fn delete_artifact(
         crate::api::handlers::trash::audit_purge(&state, &auth, &purged).await;
     }
 
-    Ok(())
+    Ok(true)
+}
+
+/// Free the deleted artifact's `path` for an admin's permanent delete
+/// (GHSA-2f3m-rx6c-qp6f): purge its trash row, with any release recorded at
+/// the path, or free the release recorded there once the row is gone. `path`
+/// may be any shape the artifact was reachable under (npm's `/-/` URL). The
+/// caller has made every access check. False when the path holds neither.
+async fn free_reserved_release(
+    state: &SharedState,
+    auth: &AuthExtension,
+    repo: &crate::models::repository::Repository,
+    path: &str,
+) -> Result<bool> {
+    let candidates = lookup_path_candidates(path, &repo.format);
+    let trashed: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM artifacts \
+         WHERE repository_id = $1 AND path = ANY($2) AND is_deleted = true \
+         ORDER BY array_position($2, path::text) LIMIT 1",
+    )
+    .bind(repo.id)
+    .bind(&candidates)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if let Some(id) = trashed {
+        // The purge frees a recorded release in its own transaction.
+        let purged = crate::api::handlers::trash::trash_service(state)
+            .purge(id)
+            .await?;
+        crate::api::handlers::trash::audit_purge(state, auth, &purged).await;
+        return Ok(true);
+    }
+    for path in &candidates {
+        let freed = crate::services::release_ledger::free(&state.db, repo.id, path)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        if let Some(freed) = freed {
+            crate::api::handlers::trash::audit_release_freed(state, auth, repo.id, path, &freed)
+                .await;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the live artifact `id` has the sha256 `expected`, locking its row
+/// for the rest of the caller's transaction. Always true without one.
+async fn row_has_expected_bytes<'e, E>(db: E, id: Uuid, expected: Option<&str>) -> Result<bool>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let Some(expected) = expected else {
+        return Ok(true);
+    };
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM artifacts \
+         WHERE id = $1 AND is_deleted = false \
+           AND LOWER(TRIM(checksum_sha256)) = LOWER($2::text) \
+         FOR UPDATE",
+    )
+    .bind(id)
+    .bind(expected)
+    .fetch_optional(db)
+    .await
+    .map(|row| row.is_some())
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
+/// The answer to a delete bound to a sha256.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ChecksumDeleteResponse {
+    /// Whether an artifact was deleted. `false`: there is none at the path, or
+    /// it has another sha256; nothing was changed.
+    pub deleted: bool,
+}
+
+/// Delete an artifact only while it has the given sha256
+///
+/// For a replication peer that rejected an artifact it had sent here. The
+/// checksum is compared and the artifact deleted in one transaction. The access
+/// rules are those of the delete by path.
+#[utoipa::path(
+    delete,
+    path = "/{key}/artifacts-by-sha256/{sha256}/{path}",
+    context_path = "/api/v1/repositories",
+    tag = "repositories",
+    params(
+        ("key" = String, Path, description = "Repository key"),
+        ("sha256" = String, Path, description = "SHA-256 of the artifact to delete, 64 hex characters"),
+        ("path" = String, Path, description = "Artifact path"),
+    ),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Compared; `deleted` says whether the artifact was deleted", body = ChecksumDeleteResponse),
+        (status = 400, description = "Not a SHA-256", body = crate::api::openapi::ErrorResponse),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Not authorized to delete from this repository"),
+        (status = 404, description = "Repository not found"),
+        (status = 409, description = "Artifact is immutable (released) and cannot be deleted"),
+    )
+)]
+pub async fn delete_artifact_by_checksum(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<Option<AuthExtension>>,
+    Path((key, sha256, path)): Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<ChecksumDeleteResponse>> {
+    if !crate::formats::agent_plugins::is_sha256_hex(&sha256) {
+        return Err(AppError::Validation(
+            "Expected a SHA-256 of 64 hex characters".to_string(),
+        ));
+    }
+    let query = DeleteArtifactQuery::default();
+    let deleted = delete_artifact_if(state, auth, key, path, query, headers, Some(&sha256)).await?;
+    Ok(Json(ChecksumDeleteResponse { deleted }))
 }
 
 // Virtual repository member management handlers
@@ -17410,7 +17969,7 @@ pub async fn delete_conda_allowlist(
 
 /// Load routing rules from repository_config for a given repository ID.
 /// Returns an empty Vec if no rules are configured.
-async fn load_routing_rules(db: &sqlx::PgPool, repo_id: Uuid) -> Vec<RoutingRule> {
+pub(crate) async fn load_routing_rules(db: &sqlx::PgPool, repo_id: Uuid) -> Vec<RoutingRule> {
     let result: Option<(String,)> = sqlx::query_as(
         "SELECT value FROM repository_config WHERE repository_id = $1 AND key = 'routing_rules'",
     )
@@ -17458,6 +18017,7 @@ async fn load_routing_rules(db: &sqlx::PgPool, repo_id: Uuid) -> Vec<RoutingRule
         upload_artifact,
         download_artifact,
         delete_artifact,
+        delete_artifact_by_checksum,
         list_artifact_versions,
         list_virtual_members,
         add_virtual_member,
@@ -18788,6 +19348,100 @@ mod tests {
     // Remote/proxy Maven component files (#3270) and coordinates (#3265)
     // -----------------------------------------------------------------------
 
+    fn sized(paths: &[String]) -> Vec<(String, i64)> {
+        paths.iter().map(|p| (p.clone(), 1)).collect()
+    }
+
+    fn no_downloads() -> std::collections::HashMap<String, i64> {
+        std::collections::HashMap::new()
+    }
+
+    #[test]
+    fn remote_component_totals_are_the_sum_of_its_files() {
+        // artifact-keeper-web#1327: a remote component came straight from its
+        // `packages` row, whose size is the `.pom` alone and whose
+        // `download_count` column is never incremented (#5419), so the grouped
+        // view read `3 files · 171 B · 0 downloads` while the flat listing
+        // showed 60725 + 171 + 40 bytes and 2 + 11 + 0 downloads.
+        let mut component = maven_component("avalon-framework", "avalon-framework-impl", "4.2.0");
+        component.size_bytes = 171;
+        let mut components = vec![component];
+        let dir = "avalon-framework/avalon-framework-impl/4.2.0";
+        let jar = format!("{dir}/avalon-framework-impl-4.2.0.jar");
+        let pom = format!("{dir}/avalon-framework-impl-4.2.0.pom");
+        let sha1 = format!("{dir}/avalon-framework-impl-4.2.0.jar.sha1");
+        let files = vec![(jar.clone(), 60_725), (pom.clone(), 171), (sha1, 40)];
+        let downloads = std::collections::HashMap::from([(jar, 2), (pom, 11)]);
+        attach_cached_files_to_components(&mut components, &files, &downloads);
+        assert_eq!(components[0].size_bytes, 60_896);
+        assert_eq!(components[0].download_count, 13);
+        assert_eq!(components[0].artifact_files.len(), 3);
+    }
+
+    #[test]
+    fn remote_component_totals_leave_out_checksum_sidecars() {
+        // Hosted Maven stores `.sha1`/`.md5` sidecars without an artifact
+        // row, so a Remote's totals leave them out too. They stay listed, and
+        // a component with only sidecars cached keeps its catalog values.
+        let mut components = vec![
+            maven_component("com.example", "mylib", "1.0.0"),
+            maven_component("com.example", "mylib", "2.0.0"),
+        ];
+        components[1].size_bytes = 99;
+        let jar = "com/example/mylib/1.0.0/mylib-1.0.0.jar".to_string();
+        let sha1 = "com/example/mylib/1.0.0/mylib-1.0.0.jar.sha1".to_string();
+        let md5 = "com/example/mylib/1.0.0/mylib-1.0.0.jar.md5".to_string();
+        let only = "com/example/mylib/2.0.0/mylib-2.0.0.pom.sha1".to_string();
+        let files = vec![
+            (jar.clone(), 100),
+            (sha1.clone(), 40),
+            (md5.clone(), 32),
+            (only.clone(), 40),
+        ];
+        let downloads = std::collections::HashMap::from([(jar, 5), (sha1, 5), (md5, 1), (only, 3)]);
+        attach_cached_files_to_components(&mut components, &files, &downloads);
+        assert_eq!(
+            (components[0].size_bytes, components[0].download_count),
+            (100, 5)
+        );
+        assert_eq!(components[0].artifact_files.len(), 3);
+        assert_eq!(
+            (components[1].size_bytes, components[1].download_count),
+            (99, 0)
+        );
+        assert_eq!(components[1].artifact_files, vec!["mylib-2.0.0.pom.sha1"]);
+    }
+
+    #[test]
+    fn remote_component_totals_skip_other_components_and_duplicates() {
+        // Each component totals only its own files, a repeated catalog path
+        // counts once, and a component with nothing cached keeps its values.
+        let mut components = vec![
+            maven_component("com.example", "mylib", "1.0.0"),
+            maven_component("com.example", "mylib", "2.0.0"),
+            maven_component("com.example", "mylib", "3.0.0"),
+        ];
+        components[2].size_bytes = 99;
+        let v1 = "com/example/mylib/1.0.0/mylib-1.0.0.jar".to_string();
+        let v2 = "com/example/mylib/2.0.0/mylib-2.0.0.jar".to_string();
+        let files = vec![(v1.clone(), 100), (v1.clone(), 100), (v2.clone(), 7)];
+        let downloads = std::collections::HashMap::from([(v1, 5), (v2, 1)]);
+        attach_cached_files_to_components(&mut components, &files, &downloads);
+        assert_eq!(
+            (components[0].size_bytes, components[0].download_count),
+            (100, 5)
+        );
+        assert_eq!(
+            (components[1].size_bytes, components[1].download_count),
+            (7, 1)
+        );
+        assert_eq!(
+            (components[2].size_bytes, components[2].download_count),
+            (99, 0)
+        );
+        assert!(components[2].artifact_files.is_empty());
+    }
+
     #[test]
     fn remote_component_files_include_the_pom_and_are_sorted() {
         // #3270: the grouped view for a proxy repo shipped `artifact_files:
@@ -18799,7 +19453,7 @@ mod tests {
             "com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.pom".to_string(),
             "com/google/guava/guava/33.6.0-jre/guava-33.6.0-jre.jar.sha1".to_string(),
         ];
-        attach_cached_files_to_components(&mut components, &cached);
+        attach_cached_files_to_components(&mut components, &sized(&cached), &no_downloads());
         assert_eq!(
             components[0].artifact_files,
             vec![
@@ -18824,7 +19478,7 @@ mod tests {
             "com/example/mylib/2.0.0/mylib-2.0.0.jar".to_string(),
             "com/example/other/1.0.0/other-1.0.0.jar".to_string(),
         ];
-        attach_cached_files_to_components(&mut components, &cached);
+        attach_cached_files_to_components(&mut components, &sized(&cached), &no_downloads());
         assert_eq!(components[0].artifact_files, vec!["mylib-1.0.0.jar"]);
         assert_eq!(components[1].artifact_files, vec!["mylib-2.0.0.jar"]);
     }
@@ -18840,7 +19494,7 @@ mod tests {
             "com/example/mylib/1.0.0/nested/extra.jar".to_string(),
             "com/example/mylib/1.0.0/".to_string(),
         ];
-        attach_cached_files_to_components(&mut components, &cached);
+        attach_cached_files_to_components(&mut components, &sized(&cached), &no_downloads());
         assert_eq!(components[0].artifact_files, vec!["mylib-1.0.0.jar"]);
     }
 
@@ -18855,7 +19509,7 @@ mod tests {
             "com/example/my_lib/1.0.0/my_lib-1.0.0.jar".to_string(),
             "com/example/myXlib/1.0.0/myXlib-1.0.0.jar".to_string(),
         ];
-        attach_cached_files_to_components(&mut components, &cached);
+        attach_cached_files_to_components(&mut components, &sized(&cached), &no_downloads());
         assert_eq!(components[0].artifact_files, vec!["my_lib-1.0.0.jar"]);
     }
 
@@ -19747,7 +20401,10 @@ mod tests {
     /// hold's 409 to a GET and to a HEAD; a fresh one streams its bytes; a
     /// stale one is not served from storage, and the Remote's proxy path
     /// answers instead (here its upstream is unreachable). Before, all three
-    /// were streamed from the row.
+    /// were streamed from the row. An entry refilled with other bytes of the
+    /// same size is good content the row no longer describes: the proxy path
+    /// serves it. A body that differs from both the row and the sidecar is not
+    /// served.
     #[tokio::test]
     async fn generic_download_gates_proxy_cache_rows_6433() {
         use tdh::{CacheRowRig, CacheRowSidecar as S};
@@ -19758,12 +20415,22 @@ mod tests {
         let fresh = rig.row("pkg/fresh.bin", "fresh", "1.0", S::Fresh).await;
         let stale = rig.row("pkg/stale.bin", "stale", "1.0", S::Stale).await;
         rig.row("pkg/held.bin", "held", "1.0", S::Held).await;
+        let refilled = rig
+            .row("pkg/refilled.bin", "refilled", "1.0", S::OtherBytes)
+            .await;
+        let changed = rig
+            .row("pkg/changed.bin", "changed", "1.0", S::ChangedBody)
+            .await;
         let key = rig.fx.repo_key.clone();
         let app = || tdh::router_anon(download_router(), rig.state.clone());
         let fresh_get = tdh::send(app(), tdh::get(format!("/{key}/download/pkg/fresh.bin"))).await;
         let held_get = tdh::send(app(), tdh::get(format!("/{key}/download/pkg/held.bin"))).await;
         let held_head = tdh::send(app(), tdh::head(format!("/{key}/download/pkg/held.bin"))).await;
         let stale_get = tdh::send(app(), tdh::get(format!("/{key}/download/pkg/stale.bin"))).await;
+        let refilled_get =
+            tdh::send(app(), tdh::get(format!("/{key}/download/pkg/refilled.bin"))).await;
+        let changed_get =
+            tdh::send(app(), tdh::get(format!("/{key}/download/pkg/changed.bin"))).await;
         rig.teardown().await;
 
         assert_eq!(fresh_get, (StatusCode::OK, fresh), "a fresh row is served");
@@ -19771,6 +20438,12 @@ mod tests {
         assert_eq!(held_head.0, StatusCode::CONFLICT, "a held row's HEAD");
         assert_ne!(stale_get.0, StatusCode::OK, "a stale row is not served");
         assert_ne!(stale_get.1, stale, "a stale row's bytes are not served");
+        assert_eq!(
+            refilled_get,
+            (StatusCode::OK, refilled),
+            "a refilled entry is served"
+        );
+        tdh::assert_integrity_refusal(changed_get.0, &changed_get.1, &changed);
     }
 
     #[tokio::test]
@@ -23844,6 +24517,248 @@ mod tests {
         );
     }
 
+    /// GHSA-2f3m-rx6c-qp6f: once storage GC has removed a deleted release's
+    /// trash row, the coordinate stays reserved for its own bytes (the REST
+    /// upload's immutability check reads the release ledger), and
+    /// `?permanent=true` by an admin frees it although no row is left. A
+    /// non-admin cannot, and a path with nothing to free is a 404.
+    #[tokio::test]
+    async fn admin_permanent_delete_frees_a_release_gc_reclaimed() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let fx = tdh::Fixture::setup("local", "generic")
+            .await
+            .expect("database required");
+        tdh::grant_repo_actions(
+            &fx.pool,
+            fx.repo_id,
+            fx.user_id,
+            &["read", "write", "delete"],
+        )
+        .await;
+        let auth = || Some(tdh::make_auth(fx.user_id, &fx.username));
+        let admin = || Some(tdh::admin_auth(fx.user_id, &fx.username));
+        let path = "app/1.0.0/app-1.0.0.bin".to_string();
+        let put = |bytes: &'static [u8]| {
+            upload_artifact(
+                State(fx.state.clone()),
+                Extension(auth()),
+                Path((fx.repo_key.clone(), path.clone())),
+                HeaderMap::new(),
+                Body::from(Bytes::from_static(bytes)),
+            )
+        };
+        let delete = |auth: Option<AuthExtension>, path: &str, permanent: bool| {
+            delete_artifact(
+                State(fx.state.clone()),
+                Extension(auth),
+                Path((fx.repo_key.clone(), path.to_string())),
+                Query(DeleteArtifactQuery { permanent }),
+                HeaderMap::new(),
+            )
+        };
+
+        assert!(put(b"ORIGINAL-RELEASE-BYTES").await.is_ok());
+        delete(admin(), &path, false).await.expect("delete");
+        tdh::reclaim_trash(&fx).await;
+        let reserved = put(b"REBUILT-RELEASE-BYTES").await;
+        let by_writer = delete(auth(), &path, true).await;
+        let nothing = delete(admin(), "app/9.9.9/none.bin", true).await;
+        let freed = delete(admin(), &path, true).await;
+        let after_free = put(b"REBUILT-RELEASE-BYTES").await;
+        fx.teardown().await;
+
+        assert_eq!(
+            reserved.as_ref().err().map(|e| e.status()),
+            Some(StatusCode::CONFLICT),
+            "other bytes after GC: {reserved:?}"
+        );
+        assert!(
+            matches!(by_writer, Err(AppError::Authorization(_))),
+            "permanent=true needs an admin: {by_writer:?}"
+        );
+        assert!(
+            matches!(nothing, Err(AppError::NotFound(_))),
+            "nothing to free: {nothing:?}"
+        );
+        assert!(freed.is_ok(), "admin frees the reserved path: {freed:?}");
+        assert!(after_free.is_ok(), "other bytes once freed: {after_free:?}");
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: `?permanent=true` frees a reserved release under
+    /// npm's `/-/` URL too, and where a trash row sits beside the entry it
+    /// removes both, so other bytes are accepted afterwards.
+    #[tokio::test]
+    async fn admin_permanent_delete_frees_the_npm_url_and_a_row_beside_the_entry() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let reserve = |pool: sqlx::PgPool, repo: Uuid, path: &'static str| async move {
+            sqlx::query(
+                "INSERT INTO released_artifact_ledger \
+                     (repository_id, path, name, version, checksum_sha256) \
+                 VALUES ($1, $2, 'pkg', '1.0.0', $3)",
+            )
+            .bind(repo)
+            .bind(path)
+            .bind("a".repeat(64))
+            .execute(&pool)
+            .await
+            .expect("reserve");
+        };
+        // (rows at the path, entries at the path)
+        let left = |pool: sqlx::PgPool, repo: Uuid, path: &'static str| async move {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT (SELECT count(*) FROM artifacts \
+                          WHERE repository_id = $1 AND path = $2), \
+                        (SELECT count(*) FROM released_artifact_ledger \
+                          WHERE repository_id = $1 AND path = $2)",
+            )
+            .bind(repo)
+            .bind(path)
+            .fetch_one(&pool)
+            .await
+            .expect("count")
+        };
+        let delete = |fx: &tdh::Fixture, path: &str, permanent: bool| {
+            delete_artifact(
+                State(fx.state.clone()),
+                Extension(Some(tdh::admin_auth(fx.user_id, &fx.username))),
+                Path((fx.repo_key.clone(), path.to_string())),
+                Query(DeleteArtifactQuery { permanent }),
+                HeaderMap::new(),
+            )
+        };
+
+        let npm = tdh::Fixture::setup("local", "npm")
+            .await
+            .expect("database required");
+        let stored = "pkg/1.0.0/pkg-1.0.0.tgz";
+        reserve(npm.pool.clone(), npm.repo_id, stored).await;
+        let by_url = delete(&npm, "pkg/-/pkg-1.0.0.tgz", true).await;
+        let npm_left = left(npm.pool.clone(), npm.repo_id, stored).await;
+        npm.teardown().await;
+
+        let fx = tdh::Fixture::setup("local", "generic")
+            .await
+            .expect("database required");
+        tdh::grant_repo_actions(&fx.pool, fx.repo_id, fx.user_id, &["read", "write"]).await;
+        let path = "app/1.0.0/app-1.0.0.bin";
+        let put = |bytes: &'static [u8]| {
+            upload_artifact(
+                State(fx.state.clone()),
+                Extension(Some(tdh::make_auth(fx.user_id, &fx.username))),
+                Path((fx.repo_key.clone(), path.to_string())),
+                HeaderMap::new(),
+                Body::from(Bytes::from_static(bytes)),
+            )
+        };
+        assert!(put(b"ORIGINAL-RELEASE-BYTES").await.is_ok());
+        delete(&fx, path, false).await.expect("delete");
+        reserve(fx.pool.clone(), fx.repo_id, path).await;
+        let before = left(fx.pool.clone(), fx.repo_id, path).await;
+        let both = delete(&fx, path, true).await;
+        let after = left(fx.pool.clone(), fx.repo_id, path).await;
+        let rebuilt = put(b"REBUILT-RELEASE-BYTES").await;
+        fx.teardown().await;
+
+        assert!(by_url.is_ok(), "npm /-/ URL: {by_url:?}");
+        assert_eq!(npm_left, (0, 0), "the entry at the stored path is gone");
+        assert_eq!(before, (1, 1), "a trash row beside an entry");
+        assert!(both.is_ok(), "row and entry: {both:?}");
+        assert_eq!(after, (0, 0), "both are gone");
+        assert!(rebuilt.is_ok(), "other bytes once freed: {rebuilt:?}");
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: `?permanent=true` purges an artifact that is only
+    /// in the trash, before storage GC has recorded anything, so the step
+    /// documented for a peer works at once. A non-admin, a token without the
+    /// delete scope and an admin token restricted to other repositories purge
+    /// nothing.
+    #[tokio::test]
+    async fn admin_permanent_delete_purges_a_trash_row_without_an_entry() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::access_scope::AccessScope;
+        let fx = tdh::Fixture::setup("local", "generic")
+            .await
+            .expect("database required");
+        tdh::grant_repo_actions(
+            &fx.pool,
+            fx.repo_id,
+            fx.user_id,
+            &["read", "write", "delete"],
+        )
+        .await;
+        let path = "app/1.0.0/app-1.0.0.bin";
+        let writer = tdh::make_auth(fx.user_id, &fx.username);
+        let admin = tdh::admin_auth(fx.user_id, &fx.username);
+        let token = |scopes: Option<Vec<String>>, repo: Uuid| {
+            let mut auth = admin.clone();
+            auth.is_api_token = true;
+            auth.scopes = scopes;
+            auth.allowed_repo_ids = AccessScope::Restricted(vec![repo]);
+            auth
+        };
+        let put = |bytes: &'static [u8]| {
+            upload_artifact(
+                State(fx.state.clone()),
+                Extension(Some(writer.clone())),
+                Path((fx.repo_key.clone(), path.to_string())),
+                HeaderMap::new(),
+                Body::from(Bytes::from_static(bytes)),
+            )
+        };
+        let delete = |auth: AuthExtension, permanent: bool| {
+            delete_artifact(
+                State(fx.state.clone()),
+                Extension(Some(auth)),
+                Path((fx.repo_key.clone(), path.to_string())),
+                Query(DeleteArtifactQuery { permanent }),
+                HeaderMap::new(),
+            )
+        };
+        let trashed = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM artifacts \
+                 WHERE repository_id = $1 AND path = $2 AND is_deleted",
+            )
+            .bind(fx.repo_id)
+            .bind(path)
+            .fetch_one(&fx.pool)
+            .await
+            .expect("count")
+        };
+        assert!(put(b"ORIGINAL-RELEASE-BYTES").await.is_ok());
+        delete(admin.clone(), false).await.expect("delete");
+
+        let read_only = Some(vec!["read:artifacts".to_string()]);
+        let mut refused = Vec::new();
+        for (who, auth) in [
+            ("non-admin", writer.clone()),
+            ("token without the scope", token(read_only, fx.repo_id)),
+            ("token for another repository", token(None, Uuid::new_v4())),
+        ] {
+            let answer = delete(auth, true).await.map(|_| ());
+            refused.push((who, answer, trashed().await));
+        }
+        let swapped = put(b"REBUILT-RELEASE-BYTES").await.is_ok();
+        let purged = delete(token(None, fx.repo_id), true).await;
+        let left = trashed().await;
+        let nothing = delete(admin.clone(), true).await;
+        let rebuilt = put(b"REBUILT-RELEASE-BYTES").await;
+        fx.teardown().await;
+
+        for (who, answer, rows) in refused {
+            assert!(answer.is_err(), "{who} must be refused");
+            assert_eq!(rows, 1, "{who} purged the trash row");
+        }
+        assert!(!swapped, "still reserved for its own bytes");
+        assert!(purged.is_ok(), "admin: {purged:?}");
+        assert_eq!(left, 0, "the trash row is gone");
+        assert!(
+            matches!(nothing, Err(AppError::NotFound(_))),
+            "nothing left: {nothing:?}"
+        );
+        assert!(rebuilt.is_ok(), "other bytes once freed: {rebuilt:?}");
+    }
+
     /// #5624: `?permanent=true` soft-deletes (queueing the peer deletes) and
     /// purges in one request. The purge used to cascade the just-queued
     /// deletes away before any sync worker could see them, so push peers kept
@@ -26928,6 +27843,85 @@ mod tests {
             .await;
         tdh::cleanup(&pool, repo_id, user_id).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// GHSA-xw43-jwp7-mv8q: a delete bound to a sha256 removes the artifact only
+    /// while it has those bytes. Another checksum and an empty path change
+    /// nothing and say so; a checksum that is none is a 400; and the access
+    /// rules of the delete by path hold.
+    #[tokio::test]
+    async fn delete_by_checksum_removes_only_the_named_bytes_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let (repo_id, key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        tdh::grant_repo_access(&pool, repo_id, user_id).await;
+        tdh::grant_repo_actions(&pool, repo_id, user_id, &["read", "write"]).await;
+        let writer = tdh::make_auth(user_id, &username);
+        let mut admin = writer.clone();
+        admin.is_admin = true;
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let path = "tools/a.bin".to_string();
+        upload_artifact(
+            State(state.clone()),
+            Extension(Some(admin.clone())),
+            Path((key.clone(), path.clone())),
+            HeaderMap::new(),
+            Body::from(Bytes::from_static(b"REJECTED")),
+        )
+        .await
+        .expect("upload");
+        let held: String = sqlx::query_scalar(
+            "SELECT TRIM(checksum_sha256) FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(repo_id)
+        .bind(&path)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let live = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM artifacts WHERE repository_id = $1 AND is_deleted = false",
+            )
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let send = |auth: AuthExtension, sha256: String, path: String| {
+            delete_artifact_by_checksum(
+                State(state.clone()),
+                Extension(Some(auth)),
+                Path((key.clone(), sha256, path)),
+                HeaderMap::new(),
+            )
+        };
+
+        let other = send(admin.clone(), "0".repeat(64), path.clone()).await;
+        let empty = send(admin.clone(), held.clone(), "tools/none.bin".to_string()).await;
+        let malformed = send(admin.clone(), "abc".to_string(), path.clone()).await;
+        let denied = send(writer, held.clone(), path.clone()).await;
+        let before = live().await;
+        let deleted = send(admin, held.to_ascii_uppercase(), path.clone()).await;
+        let after = live().await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!other.expect("other checksum").0.deleted);
+        assert!(!empty.expect("empty path").0.deleted);
+        assert!(
+            matches!(malformed, Err(AppError::Validation(_))),
+            "{malformed:?}"
+        );
+        assert!(
+            matches!(denied, Err(AppError::Authorization(_))),
+            "{denied:?}"
+        );
+        assert_eq!(before, 1, "nothing is deleted without a match");
+        assert!(deleted.expect("matching checksum").0.deleted);
+        assert_eq!(after, 0);
     }
 
     /// #2321 G2 (delete): the generic REST `delete_artifact` handler enforces the
@@ -34725,7 +35719,7 @@ mod tests {
         );
         assert!(
             at("generic_route_virtual_refusal(&state.db")
-                < at("proxy_helpers::resolve_virtual_download_from_members("),
+                < at("proxy_helpers::resolve_virtual_download_from_members_with_origin("),
             "#4442: the Virtual refusal must precede the member walk"
         );
 
@@ -34742,7 +35736,7 @@ mod tests {
             .find("generic_route_virtual_refusal(&state.db")
             .expect("#4442: get_artifact_metadata must run the Virtual refusal");
         let walk = body
-            .find("proxy_helpers::resolve_virtual_download_from_members(")
+            .find("proxy_helpers::resolve_virtual_download_from_members_with_origin(")
             .expect("get_artifact_metadata must walk the authorized members");
         assert!(
             refusal < walk,
@@ -34873,7 +35867,7 @@ mod tests {
                 0,
                 "{format}: refused before any upstream request"
             );
-            for bad in ["x%5Cy.tgz", "x%3By.tgz", "x%23y.tgz"] {
+            for bad in ["x%5Cy.tgz", "x%3By.tgz", "x%23y.tgz", "x%252ey.tgz"] {
                 let path = ok_path
                     .replace("x.tgz", bad)
                     .replace("left-pad-1.3.0.tgz", bad);
@@ -34897,6 +35891,78 @@ mod tests {
                 "{format}: the plain path reaches the upstream"
             );
             fx.teardown().await;
+        }
+    }
+
+    /// An escaped dot, letter or dash left after decoding is refused on the
+    /// generic route, so a file the upstream would decode to another name is
+    /// never fetched. For PyPI and npm the route's gate answers first
+    /// (`format_route_required`), on a Remote and on a Virtual.
+    #[tokio::test]
+    async fn an_encoded_file_name_on_the_generic_route_is_not_fetched() {
+        for (format, encoded, plain) in [
+            (
+                "pypi",
+                [
+                    "six/six-1.16.0%252Etar.gz",
+                    "six/six%252D1.16.0.tar.gz",
+                    "six/s%2569x-1.16.0.tar.gz",
+                    "six/six-1.16.0%25252Etar.gz",
+                ],
+                "six/six-1.16.0.tar.gz",
+            ),
+            (
+                "npm",
+                [
+                    "other/-/other-1.0.0%252Etgz",
+                    "other/-/other%252D1.0.0.tgz",
+                    "oth%2565r/-/other-1.0.0.tgz",
+                    "other/-/other-1.0.0%25252Etgz",
+                ],
+                "other/-/other-1.0.0.tgz",
+            ),
+        ] {
+            for repo_type in ["remote", "virtual"] {
+                let Some(fx) = tdh::Fixture::setup(repo_type, format).await else {
+                    return;
+                };
+                let server = upstream_answering_4442(b"bytes").await;
+                let mut member = None;
+                if repo_type == "remote" {
+                    point_repo_at_upstream(&fx.pool, fx.repo_id, &server.uri()).await;
+                } else {
+                    tdh::publish_repo(&fx.pool, fx.repo_id).await;
+                    member = Some(
+                        tdh::attach_remote_member(&fx.pool, fx.repo_id, format, &server.uri(), 1)
+                            .await,
+                    );
+                }
+                let state = proxy_state_4442(&fx.pool, &fx.storage_dir);
+                let get = |rel: &str| {
+                    tdh::send(
+                        tdh::router_anon(download_router(), state.clone()),
+                        tdh::get(format!("/{}/download/{rel}", fx.repo_key)),
+                    )
+                };
+
+                let mut answers = Vec::new();
+                for rel in encoded {
+                    answers.push((rel, get(rel).await.0));
+                }
+                let hits_encoded = upstream_requests_4442(&server).await;
+                let (plain_status, _) = get(plain).await;
+
+                if let Some((id, _, dir)) = &member {
+                    tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+                }
+                fx.teardown().await;
+
+                for (rel, status) in answers {
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{format} {repo_type}: {rel}");
+                }
+                assert_eq!(hits_encoded, 0, "{format} {repo_type}");
+                assert_eq!(plain_status, StatusCode::OK, "{format} {repo_type}");
+            }
         }
     }
 
@@ -36707,6 +37773,125 @@ mod tests {
         );
     }
 
+    /// GHSA-qrr5-pq26-6gh8: `format_key` comes from the request, so it must
+    /// neither replace the check that the built-in format is enabled nor name
+    /// anything but an enabled plugin.
+    #[tokio::test]
+    async fn test_create_repository_format_key_does_not_skip_the_enabled_check() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::extract::{Extension, State};
+
+        let _lock = tdh::format_registry_serial_lock().await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let storage_dir = std::env::temp_dir().join(format!("pk-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&storage_dir).expect("create storage dir");
+        let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+
+        let suffix = Uuid::new_v4().simple().to_string();
+        let plugin = format!("test-on-{suffix}");
+        let plugin_off = format!("test-off-{suffix}");
+        let unknown = format!("zz-{suffix}");
+        insert_format_handler(&pool, &plugin, true).await;
+        insert_format_handler(&pool, &plugin_off, false).await;
+        // opkg is a built-in format no other test creates through the API.
+        let before: Option<bool> =
+            sqlx::query_scalar("SELECT is_enabled FROM format_handlers WHERE format_key = 'opkg'")
+                .fetch_optional(&pool)
+                .await
+                .expect("read opkg handler");
+        sqlx::query(
+            "INSERT INTO format_handlers (format_key, handler_type, display_name, is_enabled) \
+             VALUES ('opkg', 'core', 'opkg', false) \
+             ON CONFLICT (format_key) DO UPDATE SET is_enabled = false",
+        )
+        .execute(&pool)
+        .await
+        .expect("disable opkg handler");
+
+        // (format, format_key, accepted)
+        let cases = [
+            // Controls: without a key the disabled format was always refused.
+            ("opkg", None, false),
+            ("generic", None, true),
+            ("generic", Some(plugin.as_str()), true),
+            ("generic", Some(""), true),
+            ("generic", Some(plugin_off.as_str()), false),
+            // Accepted before: the key's row was read instead of the format's.
+            ("opkg", Some(unknown.as_str()), false),
+            ("opkg", Some("generic"), false),
+            ("opkg", Some(plugin.as_str()), false),
+            ("opkg", Some(""), false),
+            // Accepted before: no such plugin, or a built-in handler's key.
+            ("generic", Some(unknown.as_str()), false),
+            ("generic", Some("maven"), false),
+            // Accepted and stored before: a built-in format's own key, which
+            // hands uploads to any plugin bound to it.
+            ("generic", Some("generic"), false),
+            ("npm", Some("npm"), false),
+            ("npm", Some("NPM"), false),
+            ("yarn", Some("npm"), false),
+            // Accepted before: a handler's key, which is not a format.
+            ("oci", None, false),
+        ];
+        let mut outcomes = Vec::new();
+        for (i, (format, format_key, accepted)) in cases.iter().enumerate() {
+            let key = format!("fk-{i}-{suffix}");
+            let overrides = match format_key {
+                Some(k) => serde_json::json!({ "format_key": k }),
+                None => serde_json::json!({}),
+            };
+            let result = create_repository(
+                State(state.clone()),
+                Extension(Some(admin_auth(user_id, &username))),
+                make_create_request(&key, "format key", format, overrides),
+            )
+            .await
+            .map(drop);
+            let stored: Option<String> =
+                sqlx::query_scalar("DELETE FROM repositories WHERE key = $1 RETURNING format_key")
+                    .bind(&key)
+                    .fetch_optional(&pool)
+                    .await
+                    .expect("delete repository")
+                    .flatten();
+            outcomes.push((*format, *format_key, *accepted, result, stored));
+        }
+
+        // Restore the registry before anything can panic.
+        let restore = match before {
+            Some(enabled) => {
+                sqlx::query("UPDATE format_handlers SET is_enabled = $1 WHERE format_key = 'opkg'")
+                    .bind(enabled)
+            }
+            None => sqlx::query("DELETE FROM format_handlers WHERE format_key = 'opkg'"),
+        };
+        restore.execute(&pool).await.ok();
+        cleanup_format_handler(&pool, &plugin).await;
+        cleanup_format_handler(&pool, &plugin_off).await;
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .ok();
+        let _ = std::fs::remove_dir_all(&storage_dir);
+
+        for (format, format_key, accepted, result, stored) in outcomes {
+            // Only a key that selected a plugin may reach the column.
+            let expected = format_key.filter(|key| accepted && *key == plugin);
+            assert_eq!(stored.as_deref(), expected, "{format} / {format_key:?}");
+            match result {
+                Ok(()) => assert!(accepted, "accepted {format} with format_key {format_key:?}"),
+                Err(AppError::Validation(_)) => {
+                    assert!(!accepted, "refused {format} with format_key {format_key:?}")
+                }
+                Err(e) => panic!("{format} with format_key {format_key:?}: {e:?}"),
+            }
+        }
+    }
+
     // Regression: a built-in format that shares a core handler (docker -> oci)
     // must gate on that handler, so disabling `oci` rejects a `docker` repo.
     // Fails on main, where the gate looked up "docker" and missed the "oci" row.
@@ -38342,6 +39527,101 @@ mod tests {
                 "{json} must be refused"
             );
         }
+    }
+
+    /// Curation can be turned on only where something applies it.
+    #[test]
+    fn curation_is_refused_on_formats_that_do_not_apply_it() {
+        use RepositoryFormat::*;
+        use RepositoryType::{Local, Remote, Staging, Virtual};
+        for repo_type in [Remote, Virtual] {
+            for format in [Go, Sbt, Rubygems, Helm, Debian, Rpm, Generic, Mcp] {
+                let refused = refuse_unapplied_curation(&repo_type, &format, false, Some(true));
+                assert!(
+                    matches!(&refused, Err(AppError::Validation(msg))
+                        if msg.contains("curation_enabled") && msg.contains(format.as_key())),
+                    "{repo_type:?} {format:?}: {refused:?}"
+                );
+                // Off, untouched, and already on are not refused.
+                for (already, requested) in [
+                    (false, Some(false)),
+                    (false, None),
+                    (true, Some(true)),
+                    (true, Some(false)),
+                ] {
+                    assert!(
+                        refuse_unapplied_curation(&repo_type, &format, already, requested).is_ok(),
+                        "{repo_type:?} {format:?} {already} {requested:?}"
+                    );
+                }
+            }
+            for format in [
+                Npm, Yarn, Pypi, Poetry, Maven, Gradle, Cargo, Nuget, Chocolatey, Docker, HelmOci,
+                Vscode, Composer,
+            ] {
+                assert!(
+                    refuse_unapplied_curation(&repo_type, &format, false, Some(true)).is_ok(),
+                    "{repo_type:?} {format:?} applies the setting"
+                );
+            }
+        }
+        for hosted in [Local, Staging] {
+            assert!(
+                refuse_unapplied_curation(&hosted, &Debian, false, Some(true)).is_ok(),
+                "{hosted:?} is not checked"
+            );
+        }
+    }
+
+    /// `PATCH {"curation_enabled": true}` on a Go Remote is a 400 that stores
+    /// nothing; an npm Remote accepts it.
+    #[tokio::test]
+    async fn enabling_curation_is_refused_on_a_go_remote() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::extract::{Extension, Path, State};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let mut seen = Vec::new();
+        for format in ["go", "npm"] {
+            let (repo_id, repo_key, storage_dir) = tdh::create_repo(&pool, "remote", format).await;
+            let state = tdh::build_state(pool.clone(), storage_dir.to_str().unwrap());
+            let result = update_repository(
+                State(state),
+                Extension(Some(admin_auth(user_id, &username))),
+                Path(repo_key),
+                Json(
+                    serde_json::from_value(serde_json::json!({
+                        "curation_enabled": true,
+                        "curation_default_action": "allow"
+                    }))
+                    .expect("deserialize update payload"),
+                ),
+            )
+            .await;
+            let stored: bool =
+                sqlx::query_scalar("SELECT curation_enabled FROM repositories WHERE id = $1")
+                    .bind(repo_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read repository");
+            let refused = matches!(&result, Err(AppError::Validation(_)));
+            seen.push((format, result.is_ok(), refused, stored));
+            let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                .bind(repo_id)
+                .execute(&pool)
+                .await;
+            let _ = std::fs::remove_dir_all(&storage_dir);
+        }
+        tdh::cleanup_user(&pool, user_id).await;
+
+        assert_eq!(
+            seen,
+            [("go", false, true, false), ("npm", true, false, true)],
+            "(format, accepted, refused with 400, stored)"
+        );
     }
 
     /// #5201: a `PATCH` answered with a 4xx changes nothing. Every request
@@ -45629,6 +46909,193 @@ mod npm_cached_packument_listing_tests {
     }
 }
 
+/// artifact-keeper-web#1327: a Remote Maven component's size and downloads in
+/// the grouped listing are the totals of its cached files, through a Remote
+/// and through a Virtual over it.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod maven_remote_component_totals_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use uuid::Uuid;
+
+    const DIR: &str = "avalon-framework/avalon-framework-impl/4.2.0";
+
+    async fn seed_version(
+        pool: &sqlx::PgPool,
+        repo_id: Uuid,
+        name: &str,
+        version: &str,
+        size: i64,
+    ) {
+        let package_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO packages (repository_id, name, version, size_bytes) \
+             VALUES ($1, $2, $3, $4) RETURNING id",
+        )
+        .bind(repo_id)
+        .bind(name)
+        .bind(version)
+        .bind(size)
+        .fetch_one(pool)
+        .await
+        .expect("insert package");
+        sqlx::query(
+            "INSERT INTO package_versions (package_id, version, size_bytes, checksum_sha256) \
+             VALUES ($1, $2, $3, '')",
+        )
+        .bind(package_id)
+        .bind(version)
+        .bind(size)
+        .execute(pool)
+        .await
+        .expect("insert package version");
+    }
+
+    async fn seed_file(pool: &sqlx::PgPool, repo_id: Uuid, file: &str, size: i64, downloads: i64) {
+        let path = format!("{DIR}/{file}");
+        sqlx::query(
+            "INSERT INTO proxy_cache_artifacts (id, repository_id, path, storage_key, \
+             metadata_key, size_bytes, checksum_sha256, content_type) \
+             VALUES ($1, $2, $3, $4, $5, $6, repeat('c', 64), 'application/octet-stream')",
+        )
+        .bind(Uuid::new_v4())
+        .bind(repo_id)
+        .bind(&path)
+        .bind(format!("proxy-cache/{repo_id}/{path}/__content__"))
+        .bind(format!("proxy-cache/{repo_id}/{path}/__cache_meta__.json"))
+        .bind(size)
+        .execute(pool)
+        .await
+        .expect("insert proxy cache row");
+        for _ in 0..downloads {
+            sqlx::query(
+                "INSERT INTO proxy_download_statistics (repository_id, path) VALUES ($1, $2)",
+            )
+            .bind(repo_id)
+            .bind(&path)
+            .execute(pool)
+            .await
+            .expect("insert proxy download");
+        }
+    }
+
+    /// The issue's `avalon-framework-impl:4.2.0`: a `packages` row sized like
+    /// its `.pom`, three cached files and 13 recorded downloads on the jar and
+    /// pom (the `.sha1` sidecar's are not counted), plus a second
+    /// version with nothing cached.
+    async fn seed_remote(pool: &sqlx::PgPool, repo_id: Uuid) {
+        seed_version(
+            pool,
+            repo_id,
+            "avalon-framework:avalon-framework-impl",
+            "4.2.0",
+            171,
+        )
+        .await;
+        seed_version(pool, repo_id, "org.example:not-cached", "1.0.0", 50).await;
+        seed_file(pool, repo_id, "avalon-framework-impl-4.2.0.jar", 60_725, 2).await;
+        seed_file(pool, repo_id, "avalon-framework-impl-4.2.0.pom", 171, 11).await;
+        seed_file(pool, repo_id, "avalon-framework-impl-4.2.0.jar.sha1", 40, 2).await;
+    }
+
+    async fn clear_remote(pool: &sqlx::PgPool, repo_id: Uuid) {
+        for sql in [
+            "DELETE FROM proxy_download_statistics WHERE repository_id = $1",
+            "DELETE FROM proxy_cache_artifacts WHERE repository_id = $1",
+            "DELETE FROM packages WHERE repository_id = $1",
+        ] {
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(repo_id)
+                .execute(pool)
+                .await;
+        }
+    }
+
+    async fn grouped(fx: &tdh::Fixture) -> (StatusCode, serde_json::Value) {
+        let state = tdh::build_state(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let app = tdh::router_with_auth(
+            super::router(),
+            state,
+            tdh::admin_auth(fx.user_id, "admin-web-1327"),
+        );
+        let (status, body) = tdh::send(
+            app,
+            tdh::get(format!(
+                "/{}/artifacts?group_by=maven_component",
+                fx.repo_key
+            )),
+        )
+        .await;
+        let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    fn component<'a>(json: &'a serde_json::Value, artifact_id: &str) -> &'a serde_json::Value {
+        json["components"]
+            .as_array()
+            .expect("components")
+            .iter()
+            .find(|c| c["artifact_id"] == artifact_id)
+            .unwrap_or_else(|| panic!("no {artifact_id} component in {json}"))
+    }
+
+    #[tokio::test]
+    async fn remote_component_totals_its_cached_files() {
+        let Some(fx) = tdh::Fixture::setup("remote", "maven").await else {
+            return;
+        };
+        seed_remote(&fx.pool, fx.repo_id).await;
+        let (status, json) = grouped(&fx).await;
+        clear_remote(&fx.pool, fx.repo_id).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let avalon = component(&json, "avalon-framework-impl");
+        assert_eq!(avalon["size_bytes"], 60_896, "{json}");
+        assert_eq!(avalon["download_count"], 13, "{json}");
+        assert_eq!(
+            avalon["artifact_files"].as_array().map(Vec::len),
+            Some(3),
+            "{json}"
+        );
+        let empty = component(&json, "not-cached");
+        assert_eq!(empty["size_bytes"], 50, "{json}");
+        assert_eq!(empty["download_count"], 0, "{json}");
+    }
+
+    #[tokio::test]
+    async fn virtual_lists_and_totals_a_remote_members_component() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "maven").await else {
+            return;
+        };
+        let (remote_id, _remote_key, remote_dir) =
+            tdh::create_repo(&fx.pool, "remote", "maven").await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, remote_id, 1).await;
+        seed_remote(&fx.pool, remote_id).await;
+        let (status, json) = grouped(&fx).await;
+        clear_remote(&fx.pool, remote_id).await;
+        tdh::cleanup_member_repo(&fx.pool, remote_id, &remote_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json["components"].as_array().map(Vec::len),
+            Some(2),
+            "{json}"
+        );
+        let avalon = component(&json, "avalon-framework-impl");
+        assert_eq!(avalon["size_bytes"], 60_896, "{json}");
+        assert_eq!(avalon["download_count"], 13, "{json}");
+        assert_eq!(
+            avalon["artifact_files"].as_array().map(Vec::len),
+            Some(3),
+            "{json}"
+        );
+        let empty = component(&json, "not-cached");
+        assert_eq!(empty["size_bytes"], 50, "{json}");
+    }
+}
+
 /// #4186 conditional generic writes and #4323 serve-time verification.
 #[allow(clippy::disallowed_methods)]
 // streaming-invariant: test module exempt, it buffers bounded response bodies only to assert on them (#1608)
@@ -47517,5 +48984,2867 @@ mod revision_gate_tests {
                 Err(AppError::NotFound(_))
             ));
         }
+    }
+}
+
+/// What the generic byte routes leave alone: a repository with no gate.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod age_gate_generic_route_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn upstream(path: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{path}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(&b"upstream-bytes"[..]))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn configure(pool: &sqlx::PgPool, id: Uuid, upstream: &str, gated: bool, min_age: i32) {
+        sqlx::query(
+            "UPDATE repositories SET upstream_url = $1, is_public = true, \
+             age_gate_enabled = $2, age_gate_min_age_days = $3 WHERE id = $4",
+        )
+        .bind(upstream)
+        .bind(gated)
+        .bind(min_age)
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("configure remote");
+    }
+
+    fn state_for(fx: &tdh::Fixture) -> SharedState {
+        let storage = fx.storage_dir.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage);
+        tdh::build_state_with_proxy_and_age_gate(fx.pool.clone(), storage, proxy)
+    }
+
+    #[tokio::test]
+    async fn an_ungated_remote_still_streams_on_the_generic_route() {
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let path = "simple/foo/foo-1.0-py3-none-any.whl";
+        let server = upstream(path).await;
+        configure(&fx.pool, fx.repo_id, &server.uri(), false, 7).await;
+        let state = state_for(&fx);
+        let key = fx.repo_key.clone();
+        let (status, body) = tdh::send(
+            tdh::router_anon(download_router(), state),
+            tdh::get(format!("/{key}/download/{path}")),
+        )
+        .await;
+        fx.teardown().await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(&body[..], b"upstream-bytes");
+    }
+
+    /// The flag on a format with no gate is not gating, so it refuses nothing.
+    #[tokio::test]
+    async fn the_flag_on_a_format_with_no_gate_does_not_refuse() {
+        let path = "foo/bar.bin";
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let server = upstream(path).await;
+        configure(&fx.pool, fx.repo_id, &server.uri(), true, 7).await;
+        let state = state_for(&fx);
+        let key = fx.repo_key.clone();
+        let (status, body) = tdh::send(
+            tdh::router_anon(download_router(), state),
+            tdh::get(format!("/{key}/download/{path}")),
+        )
+        .await;
+        fx.teardown().await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body:?}");
+
+        let Some(fx) = tdh::Fixture::setup("virtual", "generic").await else {
+            return;
+        };
+        let server = upstream(path).await;
+        let (id, _key, dir) = tdh::create_repo(&fx.pool, "remote", "generic").await;
+        configure(&fx.pool, id, &server.uri(), true, 7).await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, id, 1).await;
+        tdh::publish_repo(&fx.pool, id).await;
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let state = state_for(&fx);
+        let key = fx.repo_key.clone();
+        let (status, body) = tdh::send(
+            tdh::router_anon(download_router(), state),
+            tdh::get(format!("/{key}/download/{path}")),
+        )
+        .await;
+        tdh::cleanup_member_repo(&fx.pool, id, &dir).await;
+        fx.teardown().await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body:?}");
+    }
+
+    #[tokio::test]
+    async fn a_virtual_with_only_ungated_members_is_untouched() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "pypi").await else {
+            return;
+        };
+        let path = "simple/foo/foo-1.0-py3-none-any.whl";
+        let server = upstream(path).await;
+        let (id, _key, dir) = tdh::create_repo(&fx.pool, "remote", "pypi").await;
+        configure(&fx.pool, id, &server.uri(), false, 7).await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, id, 1).await;
+        tdh::publish_repo(&fx.pool, id).await;
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let state = state_for(&fx);
+        let key = fx.repo_key.clone();
+        let (status, body) = tdh::send(
+            tdh::router_anon(download_router(), state),
+            tdh::get(format!("/{key}/download/{path}")),
+        )
+        .await;
+        tdh::cleanup_member_repo(&fx.pool, id, &dir).await;
+        fx.teardown().await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body:?}");
+    }
+}
+
+/// The generic byte routes make the format route's own age decision. A path that
+/// does not resolve to a package coordinate is refused, as is a format with no
+/// recogniser.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod generic_route_gate_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use chrono::Utc;
+    use wiremock::matchers::{method, path as wm_path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const OLD: &str = "2015-06-01T00:00:00Z";
+    const BYTES: &[u8] = b"dist-bytes";
+    const PYPI: &str = "simple/foo/foo-1.0-py3-none-any.whl";
+    const NPM: &str = "foo/-/foo-1.0.0.tgz";
+    const MAVEN: &str = "com/example/foo/1.0.0/foo-1.0.0.jar";
+    const GO_ZIP: &str = "example.com/foo/@v/v1.0.0.zip";
+
+    fn young() -> String {
+        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    fn http_date(rfc3339: &str) -> String {
+        chrono::DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string()
+    }
+
+    /// An upstream that hosts `foo` in `format`, published at `published`. Only
+    /// the file and its metadata are mounted, so anything else is a 404.
+    async fn hosting(server: &MockServer, format: &str, published: &str) -> &'static str {
+        let (file, meta_path, meta) = match format {
+            "pypi" => (
+                PYPI,
+                "/pypi/foo/json",
+                Some(serde_json::json!({ "releases": { "1.0": [{
+                    "filename": "foo-1.0-py3-none-any.whl",
+                    "upload_time_iso_8601": published
+                }]}})),
+            ),
+            "npm" => (
+                NPM,
+                "/foo",
+                Some(serde_json::json!({
+                    "name": "foo",
+                    "versions": { "1.0.0": { "name": "foo", "version": "1.0.0" } },
+                    "time": { "1.0.0": published }
+                })),
+            ),
+            "maven" | "gradle" => (MAVEN, "", None),
+            "go" => (
+                GO_ZIP,
+                "/example.com/foo/@v/v1.0.0.info",
+                Some(serde_json::json!({})),
+            ),
+            other => panic!("{other}"),
+        };
+        if let Some(doc) = meta {
+            Mock::given(method("GET"))
+                .and(wm_path(meta_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(doc))
+                .mount(server)
+                .await;
+        }
+        if matches!(format, "maven" | "gradle") {
+            Mock::given(method("GET"))
+                .and(wm_path("/com/example/foo/1.0.0/foo-1.0.0.pom"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("last-modified", http_date(published).as_str())
+                        .set_body_string("<project/>"),
+                )
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(wm_path(format!("/{file}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(BYTES))
+            .mount(server)
+            .await;
+        file
+    }
+
+    fn mode_of(format: &str) -> &'static str {
+        if format == "go" {
+            "first_seen"
+        } else {
+            "upstream_publish_time"
+        }
+    }
+
+    async fn configure(pool: &sqlx::PgPool, id: Uuid, upstream: &str, min_age: i32, mode: &str) {
+        sqlx::query(
+            "UPDATE repositories SET upstream_url = $1, is_public = true, \
+             age_gate_enabled = true, age_gate_min_age_days = $2, age_gate_mode = $3 WHERE id = $4",
+        )
+        .bind(upstream)
+        .bind(min_age)
+        .bind(mode)
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("configure remote");
+    }
+
+    fn state_for(fx: &tdh::Fixture) -> SharedState {
+        let storage = fx.storage_dir.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage);
+        tdh::build_state_with_proxy_and_age_gate(fx.pool.clone(), storage, proxy)
+    }
+
+    /// A Remote gated at 7 days hosting `foo`, old or young. For Go, whose gate is
+    /// `first_seen`, an old file has an aged observation and a young one has none.
+    async fn gated_remote(
+        format: &str,
+        old: bool,
+    ) -> Option<(tdh::Fixture, MockServer, &'static str, SharedState)> {
+        let fx = tdh::Fixture::setup("remote", format).await?;
+        let server = MockServer::start().await;
+        let published = if old { OLD.to_string() } else { young() };
+        let file = hosting(&server, format, &published).await;
+        configure(&fx.pool, fx.repo_id, &server.uri(), 7, mode_of(format)).await;
+        if format == "go" && old {
+            observe_old(&fx.pool, fx.repo_id, "example.com/foo", "v1.0.0").await;
+        }
+        let state = state_for(&fx);
+        Some((fx, server, file, state))
+    }
+
+    async fn observe_old(pool: &sqlx::PgPool, id: Uuid, package: &str, version: &str) {
+        let params = crate::services::age_gate_service::resolve_repo_params(pool, id)
+            .await
+            .expect("params");
+        sqlx::query(
+            "INSERT INTO age_gate_version_observations \
+             (repository_id, upstream_fingerprint, package_name, package_version, first_seen_at) \
+             VALUES ($1, $2, $3, $4, NOW() - INTERVAL '400 days')",
+        )
+        .bind(id)
+        .bind(crate::services::age_gate_service::upstream_fingerprint(
+            params.upstream_url.as_deref(),
+        ))
+        .bind(package)
+        .bind(version)
+        .execute(pool)
+        .await
+        .expect("observe");
+    }
+
+    async fn download(state: &SharedState, key: &str, path: &str) -> (StatusCode, bytes::Bytes) {
+        tdh::send(
+            tdh::router_anon(download_router(), state.clone()),
+            tdh::get(format!("/{key}/download/{path}")),
+        )
+        .await
+    }
+
+    async fn general(state: &SharedState, key: &str, path: &str) -> (StatusCode, bytes::Bytes) {
+        tdh::send(
+            tdh::router_anon(crate::api::handlers::general::router(), state.clone()),
+            tdh::get(format!("/{key}/{path}")),
+        )
+        .await
+    }
+
+    fn file_reads(requests: &[wiremock::Request], file: &str) -> usize {
+        requests
+            .iter()
+            .filter(|r| r.url.path() == format!("/{file}"))
+            .count()
+    }
+
+    async fn reads(server: &MockServer, file: &str) -> usize {
+        file_reads(&server.received_requests().await.unwrap_or_default(), file)
+    }
+
+    fn assert_route_required(status: StatusCode, body: &[u8], case: &str) {
+        let json: serde_json::Value = serde_json::from_slice(body)
+            .unwrap_or_else(|_| panic!("{case}: {status} {:?}", String::from_utf8_lossy(body)));
+        assert_eq!(status, StatusCode::FORBIDDEN, "{case}: {json}");
+        assert_eq!(json["error"], "age_gate_route_required", "{case}: {json}");
+    }
+
+    fn assert_blocked(status: StatusCode, body: &[u8], case: &str) {
+        assert_eq!(
+            status.as_u16(),
+            451,
+            "{case}: {:?}",
+            String::from_utf8_lossy(body)
+        );
+        let json: serde_json::Value = serde_json::from_slice(body).expect("451 body");
+        assert_eq!(json["error"], "age_gate_blocked", "{case}");
+    }
+
+    const RESOLVED: [&str; 5] = ["pypi", "npm", "maven", "gradle", "go"];
+
+    #[tokio::test]
+    async fn an_old_file_is_served_on_both_routes() {
+        for format in RESOLVED {
+            let Some((fx, _server, file, state)) = gated_remote(format, true).await else {
+                return;
+            };
+            let key = fx.repo_key.clone();
+            let d = download(&state, &key, file).await;
+            let g = general(&state, &key, file).await;
+            fx.teardown().await;
+            assert_eq!(d.0, StatusCode::OK, "{format} download {:?}", d.1);
+            assert_eq!(&d.1[..], BYTES, "{format}");
+            assert_eq!(g.0, StatusCode::OK, "{format} general {:?}", g.1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_young_file_gets_the_format_routes_refusal_before_any_read() {
+        for format in RESOLVED {
+            let Some((fx, server, file, state)) = gated_remote(format, false).await else {
+                return;
+            };
+            let key = fx.repo_key.clone();
+            let d = download(&state, &key, file).await;
+            let g = general(&state, &key, file).await;
+            let read = reads(&server, file).await;
+            fx.teardown().await;
+            assert_blocked(d.0, &d.1, format);
+            assert_blocked(g.0, &g.1, format);
+            assert_eq!(read, 0, "{format}: the file itself was never read");
+        }
+    }
+
+    async fn review(fx: &tdh::Fixture, package: &str, version: &str, status: &str) {
+        let reviewer = (status == "approved").then_some(fx.user_id);
+        sqlx::query(
+            "INSERT INTO age_gate_reviews (repository_id, package_name, package_version, status, \
+             reviewed_by, reviewed_at) VALUES ($1, $2, $3, $4, $5, NOW())",
+        )
+        .bind(fx.repo_id)
+        .bind(package)
+        .bind(version)
+        .bind(status)
+        .bind(reviewer)
+        .execute(&fx.pool)
+        .await
+        .expect("review");
+    }
+
+    fn coordinate(format: &str) -> (&'static str, &'static str) {
+        match format {
+            "pypi" => ("foo", "1.0"),
+            "npm" => ("foo", "1.0.0"),
+            "go" => ("example.com/foo", "v1.0.0"),
+            _ => ("com.example:foo", "1.0.0"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_old_file_is_refused() {
+        for format in RESOLVED {
+            let Some((fx, _server, file, state)) = gated_remote(format, true).await else {
+                return;
+            };
+            let (package, version) = coordinate(format);
+            review(&fx, package, version, "rejected").await;
+            let key = fx.repo_key.clone();
+            let d = download(&state, &key, file).await;
+            fx.teardown().await;
+            assert_blocked(d.0, &d.1, format);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approved_young_file_is_served() {
+        for format in ["pypi", "npm", "maven"] {
+            let Some((fx, _server, file, state)) = gated_remote(format, false).await else {
+                return;
+            };
+            let (package, version) = coordinate(format);
+            review(&fx, package, version, "approved").await;
+            let key = fx.repo_key.clone();
+            let d = download(&state, &key, file).await;
+            fx.teardown().await;
+            assert_eq!(d.0, StatusCode::OK, "{format} {:?}", d.1);
+            assert_eq!(&d.1[..], BYTES);
+        }
+    }
+
+    /// A substitute would serve a different file under the requested path.
+    #[tokio::test]
+    async fn a_last_known_good_substitute_is_a_451() {
+        for (format, name, stored_path, stored_version, publish) in [
+            (
+                "pypi",
+                "foo",
+                "simple/foo/foo-0.9-py3-none-any.whl",
+                "0.9",
+                serde_json::json!({ "releases": {
+                    "0.9": [{ "filename": "foo-0.9-py3-none-any.whl", "upload_time_iso_8601": OLD }],
+                    "1.0": [{ "filename": "foo-1.0-py3-none-any.whl", "upload_time_iso_8601": young() }]
+                }}),
+            ),
+            (
+                "npm",
+                "foo",
+                "foo/0.9.0/foo-0.9.0.tgz",
+                "0.9.0",
+                serde_json::json!({
+                    "name": "foo",
+                    "versions": { "0.9.0": {}, "1.0.0": {} },
+                    "time": { "0.9.0": OLD, "1.0.0": young() }
+                }),
+            ),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("remote", format).await else {
+                return;
+            };
+            let server = MockServer::start().await;
+            let (doc_path, file) = if format == "pypi" {
+                ("/pypi/foo/json", PYPI)
+            } else {
+                ("/foo", NPM)
+            };
+            Mock::given(method("GET"))
+                .and(wm_path(doc_path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(publish))
+                .mount(&server)
+                .await;
+            configure(
+                &fx.pool,
+                fx.repo_id,
+                &server.uri(),
+                7,
+                "upstream_publish_time",
+            )
+            .await;
+            let state = state_for(&fx);
+            store(&fx, &state, fx.repo_id, name, stored_version, stored_path).await;
+            let key = fx.repo_key.clone();
+            let d = download(&state, &key, file).await;
+            fx.teardown().await;
+            assert_blocked(d.0, &d.1, format);
+        }
+    }
+
+    async fn store(
+        fx: &tdh::Fixture,
+        state: &SharedState,
+        id: Uuid,
+        name: &str,
+        version: &str,
+        path: &str,
+    ) {
+        let (key, storage_path): (String, String) =
+            sqlx::query_as("SELECT key, storage_path FROM repositories WHERE id = $1")
+                .bind(id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("repo");
+        let info =
+            tdh::make_repo_info(id, &key, std::path::Path::new(&storage_path), "local", None);
+        let storage_key = format!("stored/{id}/{path}");
+        proxy_helpers::put_artifact_bytes(
+            state,
+            &info,
+            &storage_key,
+            bytes::Bytes::from_static(BYTES),
+        )
+        .await
+        .expect("seed payload");
+        let sum = {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(BYTES))
+        };
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, uploaded_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'application/octet-stream', $7, $8)",
+        )
+        .bind(id)
+        .bind(path)
+        .bind(name)
+        .bind(version)
+        .bind(BYTES.len() as i64)
+        .bind(sum)
+        .bind(&storage_key)
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed row");
+    }
+
+    /// The gate decides on the requested path, so a rule that fetches another one
+    /// is refused rather than decided on the wrong coordinate.
+    #[tokio::test]
+    async fn a_routing_rule_that_rewrites_the_path_is_refused() {
+        let Some((fx, server, file, state)) = gated_remote("pypi", true).await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, 'routing_rules', $2)",
+        )
+        .bind(fx.repo_id)
+        .bind(
+            serde_json::json!([{ "path_pattern": "^simple/foo/(.*)$", "rewrite_to": "evil/$1" }])
+                .to_string(),
+        )
+        .execute(&fx.pool)
+        .await
+        .expect("rule");
+        let key = fx.repo_key.clone();
+        let d = download(&state, &key, file).await;
+        let read = server.received_requests().await.unwrap_or_default().len();
+        fx.teardown().await;
+        assert_route_required(d.0, &d.1, "rewritten");
+        assert_eq!(read, 0);
+    }
+
+    /// Anything not resolved to one coordinate is refused before any read. These
+    /// include listings the format route would filter, and every path of a format
+    /// with no recogniser.
+    #[tokio::test]
+    async fn a_path_that_does_not_resolve_is_refused() {
+        for (format, mode, path) in [
+            ("pypi", "upstream_publish_time", "simple/foo/"),
+            ("pypi", "upstream_publish_time", "pypi/foo/json"),
+            (
+                "pypi",
+                "upstream_publish_time",
+                "packages/foo-1.0-py3-none-any.whl",
+            ),
+            (
+                "pypi",
+                "upstream_publish_time",
+                "foo/1.0/foo-1.0-py3-none-any.whl",
+            ),
+            ("npm", "upstream_publish_time", "foo"),
+            ("npm", "upstream_publish_time", "foo/package.json"),
+            ("npm", "upstream_publish_time", "foo/-/bar-1.0.0.tgz"),
+            ("npm", "upstream_publish_time", "foo/2.0.0/foo-1.0.0.tgz"),
+            (
+                "maven",
+                "upstream_publish_time",
+                "com/example/foo/maven-metadata.xml",
+            ),
+            (
+                "maven",
+                "upstream_publish_time",
+                "com/example/foo/1.0-SNAPSHOT/foo-1.0-SNAPSHOT.jar",
+            ),
+            ("maven", "upstream_publish_time", "readme.txt"),
+            ("go", "first_seen", "example.com/foo/@v/list"),
+            ("go", "first_seen", "example.com/foo/@latest"),
+            ("go", "first_seen", "sumdb/sum.golang.org/latest"),
+            // Go's default mode cannot be enforced, and its route fails closed.
+            ("go", "upstream_publish_time", GO_ZIP),
+            (
+                "cargo",
+                "upstream_publish_time",
+                "crates/foo/foo-1.0.0.crate",
+            ),
+            (
+                "cargo",
+                "upstream_publish_time",
+                "api/v1/crates/foo/1.0.0/download",
+            ),
+            (
+                "vscode",
+                "upstream_publish_time",
+                "publisher/foo/1.0.0/foo.vsix",
+            ),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("remote", format).await else {
+                return;
+            };
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(BYTES))
+                .mount(&server)
+                .await;
+            configure(&fx.pool, fx.repo_id, &server.uri(), 7, mode).await;
+            let state = state_for(&fx);
+            let key = fx.repo_key.clone();
+            let d = download(&state, &key, path).await;
+            let read = server.received_requests().await.unwrap_or_default().len();
+            fx.teardown().await;
+            assert_route_required(d.0, &d.1, &format!("{format} {path}"));
+            assert_eq!(read, 0, "{format} {path}");
+        }
+    }
+
+    /// The identity tricks found on the format route.
+    #[tokio::test]
+    async fn identity_tricks_are_refused() {
+        for path in [
+            "simple/requests/evil-1.0-py3-none-any.whl",
+            "simple/evil-evil/evil%2Fevil-1.0-py3-none-any.whl",
+            "simple/foo/foo-1.0%252Bcpu-py3-none-any.whl",
+            "simple/foo/foo-1-2.tar.gz",
+            "simple/foo/requests-1.0.tar.bz2",
+            "simple/foo/foo-evil-1.0-py3-none-any.whl",
+            "simple/Foo_Bar/foo_bar-1.0-py3-none-any.whl",
+            "simple/foo/./foo-1.0-py3-none-any.whl",
+            "simple/foo/../foo/foo-1.0-py3-none-any.whl",
+            "simple//foo/foo-1.0-py3-none-any.whl",
+        ] {
+            let Some((fx, server, _file, state)) = gated_remote("pypi", true).await else {
+                return;
+            };
+            let key = fx.repo_key.clone();
+            let d = download(&state, &key, path).await;
+            let read = server.received_requests().await.unwrap_or_default().len();
+            fx.teardown().await;
+            assert_route_required(d.0, &d.1, path);
+            assert_eq!(read, 0, "{path}");
+        }
+    }
+
+    /// The same for a stored row whose own path claims another project.
+    #[tokio::test]
+    async fn a_stored_row_claiming_another_project_is_refused() {
+        let path = "simple/requests/evil-1.0-py3-none-any.whl";
+        let Some((fx, _server, _file, state)) = gated_remote("pypi", true).await else {
+            return;
+        };
+        store(&fx, &state, fx.repo_id, "evil", "1.0", path).await;
+        let key = fx.repo_key.clone();
+        let d = download(&state, &key, path).await;
+        fx.teardown().await;
+        assert_route_required(d.0, &d.1, path);
+    }
+
+    /// HEAD and Range get the same decision, for a stored row and a miss.
+    #[tokio::test]
+    async fn head_and_range_get_the_same_decision() {
+        for (old, stored) in [(true, true), (false, true), (true, false), (false, false)] {
+            let Some((fx, _server, file, state)) = gated_remote("pypi", old).await else {
+                return;
+            };
+            if stored {
+                store(&fx, &state, fx.repo_id, "foo", "1.0", file).await;
+            }
+            let key = fx.repo_key.clone();
+            let head = tdh::send(
+                tdh::router_anon(download_router(), state.clone()),
+                tdh::head(format!("/{key}/download/{file}")),
+            )
+            .await;
+            let range = tdh::send(
+                tdh::router_anon(download_router(), state.clone()),
+                axum::http::Request::builder()
+                    .uri(format!("/{key}/download/{file}"))
+                    .header("range", "bytes=0-3")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            fx.teardown().await;
+            let case = format!("old={old} stored={stored}");
+            if old {
+                assert_eq!(head.0, StatusCode::OK, "{case} HEAD");
+                assert!(
+                    range.0 == StatusCode::OK || range.0 == StatusCode::PARTIAL_CONTENT,
+                    "{case} Range {:?}",
+                    range.0
+                );
+            } else {
+                assert_eq!(head.0.as_u16(), 451, "{case} HEAD");
+                assert_eq!(range.0.as_u16(), 451, "{case} Range");
+            }
+        }
+    }
+
+    /// The presigned redirect is issued further down the same handler, so nothing
+    /// can be redirected to before the gate has answered.
+    #[test]
+    fn the_gate_runs_before_the_presigned_redirect_and_the_revision_read() {
+        let src = include_str!("repositories.rs");
+        let body = &src[src
+            .find("pub async fn download_artifact(")
+            .expect("download_artifact")..];
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let gate = at("generic_route_gate::direct_remote(");
+        assert!(gate < at("get_presigned_url("));
+        assert!(gate < at("download_artifact_version("));
+        assert!(gate < at(".download_stream("));
+    }
+
+    async fn tree(state: &SharedState, key: &str, path: &str) -> (StatusCode, bytes::Bytes) {
+        tdh::send(
+            tdh::router_anon(crate::api::handlers::tree::router(), state.clone()),
+            tdh::get(format!("/content?repository_key={key}&path={path}")),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn tree_content_makes_the_same_decision() {
+        let Some((fx, _server, file, state)) = gated_remote("pypi", true).await else {
+            return;
+        };
+        store(&fx, &state, fx.repo_id, "foo", "1.0", file).await;
+        let key = fx.repo_key.clone();
+        let old = tree(&state, &key, file).await;
+        review(&fx, "foo", "1.0", "rejected").await;
+        let rejected = tree(&state, &key, file).await;
+        let unresolved = tree(&state, &key, "simple/foo/").await;
+        fx.teardown().await;
+        assert_eq!(old.0, StatusCode::OK, "{:?}", old.1);
+        assert_eq!(&old.1[..], BYTES);
+        assert_blocked(rejected.0, &rejected.1, "rejected");
+        assert_route_required(unresolved.0, &unresolved.1, "unresolved");
+
+        let Some((fx, _server, file, state)) = gated_remote("pypi", false).await else {
+            return;
+        };
+        store(&fx, &state, fx.repo_id, "foo", "1.0", file).await;
+        let key = fx.repo_key.clone();
+        let young = tree(&state, &key, file).await;
+        fx.teardown().await;
+        assert_blocked(young.0, &young.1, "young");
+    }
+
+    struct VirtualRig {
+        fx: tdh::Fixture,
+        state: SharedState,
+        members: Vec<(Uuid, std::path::PathBuf)>,
+    }
+
+    impl VirtualRig {
+        async fn new(format: &str) -> Option<Self> {
+            let fx = tdh::Fixture::setup("virtual", format).await?;
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            let state = state_for(&fx);
+            Some(Self {
+                fx,
+                state,
+                members: Vec::new(),
+            })
+        }
+
+        async fn remote(&mut self, format: &str, upstream: &MockServer, priority: i32) -> Uuid {
+            let (id, _key, dir) = tdh::create_repo(&self.fx.pool, "remote", format).await;
+            configure(&self.fx.pool, id, &upstream.uri(), 7, mode_of(format)).await;
+            tdh::link_virtual_member(&self.fx.pool, self.fx.repo_id, id, priority).await;
+            tdh::publish_repo(&self.fx.pool, id).await;
+            self.members.push((id, dir));
+            id
+        }
+
+        async fn hosted(&mut self, format: &str, priority: i32) -> Uuid {
+            let (id, _key, dir) = tdh::create_repo(&self.fx.pool, "local", format).await;
+            sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+                .bind(id)
+                .execute(&self.fx.pool)
+                .await
+                .expect("public");
+            tdh::link_virtual_member(&self.fx.pool, self.fx.repo_id, id, priority).await;
+            tdh::publish_repo(&self.fx.pool, id).await;
+            self.members.push((id, dir));
+            id
+        }
+
+        async fn both_routes(&self, path: &str) -> [(StatusCode, bytes::Bytes); 3] {
+            let key = self.fx.repo_key.clone();
+            [
+                download(&self.state, &key, path).await,
+                general(&self.state, &key, path).await,
+                tdh::send(
+                    tdh::router_anon(router(), self.state.clone()),
+                    tdh::get(format!("/{key}/artifacts/{path}")),
+                )
+                .await,
+            ]
+        }
+
+        async fn teardown(self) {
+            for (id, dir) in &self.members {
+                tdh::cleanup_member_repo(&self.fx.pool, *id, dir).await;
+            }
+            self.fx.teardown().await;
+        }
+    }
+
+    /// A hosted member's file is served without asking the gated Remote anything,
+    /// in either order. A gated member's stored row of the same path stays out.
+    #[tokio::test]
+    async fn a_virtual_serves_a_hosted_file_without_the_gated_remote() {
+        // npm stores `foo/1.0.0/foo-1.0.0.tgz` and is asked for its `/-/` URL.
+        for (format, version, stored, requested) in [
+            ("pypi", "1.0", PYPI, PYPI),
+            // Where an upload really stores a wheel.
+            (
+                "pypi",
+                "1.0",
+                "foo/1.0/foo-1.0-py3-none-any.whl",
+                "foo/1.0/foo-1.0-py3-none-any.whl",
+            ),
+            (
+                "npm",
+                "1.0.0",
+                "foo/1.0.0/foo-1.0.0.tgz",
+                "foo/-/foo-1.0.0.tgz",
+            ),
+        ] {
+            for hosted_first in [true, false] {
+                let case = format!("{format} hosted_first={hosted_first}");
+                let Some(mut rig) = VirtualRig::new(format).await else {
+                    return;
+                };
+                let server = MockServer::start().await;
+                Mock::given(method("GET"))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(&b"remote-bytes"[..]))
+                    .mount(&server)
+                    .await;
+                let (hosted_at, remote_at) = if hosted_first { (1, 2) } else { (2, 1) };
+                let hosted = rig.hosted(format, hosted_at).await;
+                rig.remote(format, &server, remote_at).await;
+                let state = rig.state.clone();
+                store(&rig.fx, &state, hosted, "foo", version, stored).await;
+                let answers = rig.both_routes(requested).await;
+                let read = server.received_requests().await.unwrap_or_default().len();
+                rig.teardown().await;
+                for (status, body) in answers {
+                    assert_eq!(status, StatusCode::OK, "{case} {body:?}");
+                    assert_eq!(&body[..], BYTES, "{case}");
+                }
+                assert_eq!(read, 0, "{case}: no upstream contact");
+            }
+        }
+    }
+
+    /// An owner the caller may not read does not change the answer for a young file,
+    /// and the upstream's aged copy still cannot shadow it.
+    #[tokio::test]
+    async fn an_owner_the_caller_cannot_read_stays_hidden() {
+        for is_young in [true, false] {
+            let Some(mut rig) = VirtualRig::new("maven").await else {
+                return;
+            };
+            let server = MockServer::start().await;
+            let published = if is_young { young() } else { OLD.to_string() };
+            let file = hosting(&server, "maven", &published).await;
+            let hosted = rig.hosted("maven", 1).await;
+            rig.remote("maven", &server, 2).await;
+            let state = rig.state.clone();
+            store(&rig.fx, &state, hosted, "com.example:foo", "1.0", file).await;
+            sqlx::query("UPDATE repositories SET is_public = false WHERE id = $1")
+                .bind(hosted)
+                .execute(&rig.fx.pool)
+                .await
+                .expect("private");
+            let answers = rig.both_routes(file).await;
+            rig.teardown().await;
+            for (status, body) in answers {
+                if is_young {
+                    assert_eq!(
+                        status,
+                        StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
+                        "{body:?}"
+                    );
+                } else {
+                    assert_eq!(status, StatusCode::NOT_FOUND, "{body:?}");
+                }
+            }
+        }
+    }
+
+    /// A gated member that hosts the file and finds it young blocks the virtual,
+    /// on either side of a member that would serve it.
+    #[tokio::test]
+    async fn a_young_file_on_a_gated_member_blocks_in_either_order() {
+        for format in ["pypi", "npm", "maven"] {
+            for young_first in [true, false] {
+                let Some(mut rig) = VirtualRig::new(format).await else {
+                    return;
+                };
+                let y = MockServer::start().await;
+                let o = MockServer::start().await;
+                let file = hosting(&y, format, &young()).await;
+                hosting(&o, format, OLD).await;
+                let (y_at, o_at) = if young_first { (1, 2) } else { (2, 1) };
+                rig.remote(format, &y, y_at).await;
+                rig.remote(format, &o, o_at).await;
+                let answers = rig.both_routes(file).await;
+                let read = reads(&o, file).await + reads(&y, file).await;
+                rig.teardown().await;
+                let case = format!("{format} young_first={young_first}");
+                for (status, body) in answers {
+                    assert_blocked(status, &body, &case);
+                }
+                assert_eq!(read, 0, "{case}");
+            }
+        }
+    }
+
+    /// A member with the age gate on also blocks the package, and an open member has it
+    /// too. On npm the age gate answers first, as on the tarball route. PyPI's own route
+    /// leaves the member out first. Cargo has no recogniser here, so its path is refused.
+    #[tokio::test]
+    async fn a_block_rule_on_a_gated_member_follows_the_format_routes_order() {
+        const CRATE: &str = "api/v1/crates/foo/1.0.0/download";
+        for (format, is_young, expected) in [
+            ("npm", true, StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS),
+            ("npm", false, StatusCode::OK),
+            ("pypi", true, StatusCode::OK),
+            ("cargo", true, StatusCode::FORBIDDEN),
+        ] {
+            for gated_first in [true, false] {
+                let case = format!("{format} young={is_young} gated_first={gated_first}");
+                let Some(mut rig) = VirtualRig::new(format).await else {
+                    return;
+                };
+                let gated = MockServer::start().await;
+                let open = MockServer::start().await;
+                let published = if is_young { young() } else { OLD.to_string() };
+                let mut file = CRATE;
+                for server in [&gated, &open] {
+                    if format == "cargo" {
+                        Mock::given(method("GET"))
+                            .respond_with(ResponseTemplate::new(200).set_body_bytes(BYTES))
+                            .mount(server)
+                            .await;
+                    } else {
+                        file = hosting(server, format, &published).await;
+                    }
+                }
+                let (gated_at, open_at) = if gated_first { (1, 2) } else { (2, 1) };
+                let gated_id = rig.remote(format, &gated, gated_at).await;
+                let open_id = rig.remote(format, &open, open_at).await;
+                sqlx::query("UPDATE repositories SET age_gate_enabled = false WHERE id = $1")
+                    .bind(open_id)
+                    .execute(&rig.fx.pool)
+                    .await
+                    .expect("open member");
+                sqlx::query("UPDATE repositories SET curation_enabled = true WHERE id = $1")
+                    .bind(gated_id)
+                    .execute(&rig.fx.pool)
+                    .await
+                    .expect("enable curation");
+                sqlx::query(
+                    "INSERT INTO curation_rules (staging_repo_id, package_pattern, \
+                     version_constraint, architecture, action, priority, reason, created_by) \
+                     VALUES ($1, 'foo', '*', '*', 'block', 10, 'blocked', $2)",
+                )
+                .bind(gated_id)
+                .bind(rig.fx.user_id)
+                .execute(&rig.fx.pool)
+                .await
+                .expect("block the package");
+
+                let answers = rig.both_routes(file).await;
+                let gated_reads = reads(&gated, file).await;
+                rig.teardown().await;
+
+                for (status, body) in answers {
+                    match expected {
+                        StatusCode::OK => {
+                            assert_eq!(status, StatusCode::OK, "{case} {body:?}");
+                            assert_eq!(&body[..], BYTES, "{case}");
+                        }
+                        StatusCode::FORBIDDEN => assert_route_required(status, &body, &case),
+                        _ => assert_blocked(status, &body, &case),
+                    }
+                }
+                assert_eq!(gated_reads, 0, "{case}: the blocking member serves nothing");
+            }
+        }
+    }
+
+    /// A gated member whose upstream does not host it is out of the walk.
+    #[tokio::test]
+    async fn a_gated_member_without_the_file_is_out_of_the_walk() {
+        for format in ["pypi", "npm", "maven"] {
+            let Some(mut rig) = VirtualRig::new(format).await else {
+                return;
+            };
+            let missing = MockServer::start().await;
+            let host = MockServer::start().await;
+            let file = hosting(&host, format, OLD).await;
+            rig.remote(format, &missing, 1).await;
+            rig.remote(format, &host, 2).await;
+            let key = rig.fx.repo_key.clone();
+            let d = download(&rig.state, &key, file).await;
+            let reviews: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM age_gate_reviews WHERE repository_id = $1",
+            )
+            .bind(rig.members[0].0)
+            .fetch_one(&rig.fx.pool)
+            .await
+            .expect("count");
+            rig.teardown().await;
+            assert_eq!(d.0, StatusCode::OK, "{format} {:?}", d.1);
+            assert_eq!(&d.1[..], BYTES);
+            assert_eq!(reviews, 0, "{format}");
+        }
+    }
+
+    /// A member that could not be read has not said the file is missing.
+    #[tokio::test]
+    async fn an_unreadable_gated_member_blocks_the_virtual() {
+        let Some(mut rig) = VirtualRig::new("pypi").await else {
+            return;
+        };
+        let down = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&down)
+            .await;
+        let host = MockServer::start().await;
+        let file = hosting(&host, "pypi", OLD).await;
+        rig.remote("pypi", &down, 1).await;
+        rig.remote("pypi", &host, 2).await;
+        let key = rig.fx.repo_key.clone();
+        let d = download(&rig.state, &key, file).await;
+        rig.teardown().await;
+        assert_blocked(d.0, &d.1, "unreadable");
+    }
+
+    /// A path no recogniser reads, with a gated member in the walk and no hosted
+    /// owner, is refused.
+    #[tokio::test]
+    async fn a_virtual_refuses_an_unresolved_path_on_a_gated_member() {
+        let Some(mut rig) = VirtualRig::new("pypi").await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(BYTES))
+            .mount(&server)
+            .await;
+        rig.remote("pypi", &server, 1).await;
+        let answers = rig.both_routes("pypi/foo/json").await;
+        let read = server.received_requests().await.unwrap_or_default().len();
+        rig.teardown().await;
+        for (status, body) in answers {
+            assert_route_required(status, &body, "unresolved");
+        }
+        assert_eq!(read, 0);
+    }
+}
+
+/// The generic byte routes apply the format route's curation, npm scope policy and
+/// ownership guard. A repository with none of them is untouched.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod generic_route_control_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+
+    const UPSTREAM: &[u8] = b"upstream-bytes";
+
+    async fn upstream() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(UPSTREAM))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn remote_config(pool: &sqlx::PgPool, id: Uuid, upstream: &str) {
+        sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2")
+            .bind(upstream)
+            .bind(id)
+            .execute(pool)
+            .await
+            .expect("configure remote");
+    }
+
+    fn state_for(fx: &tdh::Fixture) -> SharedState {
+        let storage = fx.storage_dir.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), storage);
+        tdh::build_state_with_proxy_and_age_gate(fx.pool.clone(), storage, proxy)
+    }
+
+    async fn block_rule(fx: &tdh::Fixture, id: Uuid, pattern: &str) {
+        sqlx::query(
+            "UPDATE repositories SET curation_enabled = true, \
+             curation_default_action = 'allow' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable curation");
+        sqlx::query(
+            "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
+             architecture, action, priority, reason, enabled, created_by) \
+             VALUES ($1, $2, '*', '*', 'block', 10, 'blocked', true, $3)",
+        )
+        .bind(id)
+        .bind(pattern)
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("rule");
+    }
+
+    async fn scope_policy(fx: &tdh::Fixture, id: Uuid) {
+        for (key, value) in [
+            ("npm_allowed_scopes", "[\"@ok\"]"),
+            ("npm_allow_unscoped", "false"),
+        ] {
+            sqlx::query(
+                "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)",
+            )
+            .bind(id)
+            .bind(key)
+            .bind(value)
+            .execute(&fx.pool)
+            .await
+            .expect("policy");
+        }
+    }
+
+    async fn generic(
+        state: &SharedState,
+        key: &str,
+        path: &str,
+    ) -> [(StatusCode, bytes::Bytes); 2] {
+        [
+            tdh::send(
+                tdh::router_anon(download_router(), state.clone()),
+                tdh::get(format!("/{key}/download/{path}")),
+            )
+            .await,
+            tdh::send(
+                tdh::router_anon(crate::api::handlers::general::router(), state.clone()),
+                tdh::get(format!("/{key}/{path}")),
+            )
+            .await,
+        ]
+    }
+
+    async fn artifacts(state: &SharedState, key: &str, path: &str) -> (StatusCode, bytes::Bytes) {
+        tdh::send(
+            tdh::router_anon(router(), state.clone()),
+            tdh::get(format!("/{key}/artifacts/{path}")),
+        )
+        .await
+    }
+
+    async fn format_route(state: &SharedState, format: &str, key: &str, path: &str) -> StatusCode {
+        let router = match format {
+            "pypi" => crate::api::handlers::pypi::router(),
+            "npm" => crate::api::handlers::npm::router(),
+            "maven" => crate::api::handlers::maven::router(),
+            other => panic!("{other}"),
+        };
+        tdh::send(
+            tdh::router_anon(router, state.clone()),
+            tdh::get(format!("/{key}/{path}")),
+        )
+        .await
+        .0
+    }
+
+    fn served(answer: &(StatusCode, bytes::Bytes)) -> bool {
+        answer.0.is_success() && &answer.1[..] == UPSTREAM
+    }
+
+    fn assert_format_route_required(answer: &(StatusCode, bytes::Bytes), case: &str) {
+        let json: serde_json::Value = serde_json::from_slice(&answer.1)
+            .unwrap_or_else(|_| panic!("{case}: {} {:?}", answer.0, answer.1));
+        assert_eq!(answer.0, StatusCode::FORBIDDEN, "{case}: {json}");
+        assert_eq!(json["error"], "format_route_required", "{case}: {json}");
+    }
+
+    /// `(format, blocked path, allowed path)` under a block rule on `evilpkg*`.
+    const CURATION: &[(&str, &str, &str)] = &[
+        (
+            "pypi",
+            "simple/evilpkg/evilpkg-1.0-py3-none-any.whl",
+            "simple/goodpkg/goodpkg-1.0-py3-none-any.whl",
+        ),
+        (
+            "npm",
+            "evilpkg/-/evilpkg-1.0.0.tgz",
+            "goodpkg/-/goodpkg-1.0.0.tgz",
+        ),
+    ];
+
+    /// A recognised path gets the format route's decision: refused where it refuses,
+    /// and an allowed package is still served.
+    #[tokio::test]
+    async fn a_block_rule_on_a_remote_matches_the_format_route() {
+        for (format, blocked, allowed) in CURATION {
+            let Some(fx) = tdh::Fixture::setup("remote", format).await else {
+                return;
+            };
+            let server = upstream().await;
+            remote_config(&fx.pool, fx.repo_id, &server.uri()).await;
+            block_rule(&fx, fx.repo_id, "evilpkg*").await;
+            let state = state_for(&fx);
+            let key = fx.repo_key.clone();
+            let format_says = format_route(&state, format, &key, blocked).await;
+            let answers = generic(&state, &key, blocked).await;
+            let allowed_answers = generic(&state, &key, allowed).await;
+            fx.teardown().await;
+            assert_eq!(format_says, StatusCode::FORBIDDEN, "{format}");
+            for answer in &answers {
+                assert_eq!(answer.0, StatusCode::FORBIDDEN, "{format} {:?}", answer.1);
+                let json: serde_json::Value = serde_json::from_slice(&answer.1).expect("json");
+                assert_eq!(json["error"], "curation_blocked", "{format}");
+            }
+            for answer in &allowed_answers {
+                assert!(served(answer), "{format} allowed: {:?}", answer);
+            }
+        }
+    }
+
+    /// Maven's rule keys on `groupId:artifactId`, from the route's own helper.
+    #[tokio::test]
+    async fn a_block_rule_on_a_maven_remote_matches_the_format_route() {
+        let Some(fx) = tdh::Fixture::setup("remote", "maven").await else {
+            return;
+        };
+        let server = upstream().await;
+        remote_config(&fx.pool, fx.repo_id, &server.uri()).await;
+        block_rule(&fx, fx.repo_id, "com.example:evil*").await;
+        let state = state_for(&fx);
+        let key = fx.repo_key.clone();
+        let blocked = "com/example/evilpkg/1.0.0/evilpkg-1.0.0.jar";
+        let format_says = format_route(&state, "maven", &key, blocked).await;
+        let answers = generic(&state, &key, blocked).await;
+        let allowed = generic(&state, &key, "com/example/good/1.0.0/good-1.0.0.jar").await;
+        fx.teardown().await;
+        assert_eq!(format_says, StatusCode::FORBIDDEN);
+        for answer in &answers {
+            assert_eq!(answer.0, StatusCode::FORBIDDEN, "{:?}", answer.1);
+        }
+        for answer in &allowed {
+            assert!(served(answer), "{answer:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scope_policy_matches_the_format_route() {
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let server = upstream().await;
+        remote_config(&fx.pool, fx.repo_id, &server.uri()).await;
+        scope_policy(&fx, fx.repo_id).await;
+        let state = state_for(&fx);
+        let key = fx.repo_key.clone();
+        let out = "evilpkg/-/evilpkg-1.0.0.tgz";
+        let format_says = format_route(&state, "npm", &key, out).await;
+        let answers = generic(&state, &key, out).await;
+        let allowed = generic(&state, &key, "@ok/foo/-/foo-1.0.0.tgz").await;
+        fx.teardown().await;
+        assert_eq!(format_says, StatusCode::NOT_FOUND);
+        for answer in &answers {
+            assert_eq!(answer.0, StatusCode::NOT_FOUND, "{:?}", answer.1);
+        }
+        for answer in &allowed {
+            assert!(served(answer), "{answer:?}");
+        }
+    }
+
+    /// A stored row is covered as well as a miss, including on `tree/content`.
+    #[tokio::test]
+    async fn a_stored_row_gets_the_same_decision_on_every_route() {
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let server = upstream().await;
+        remote_config(&fx.pool, fx.repo_id, &server.uri()).await;
+        block_rule(&fx, fx.repo_id, "evilpkg*").await;
+        let state = state_for(&fx);
+        let path = "simple/evilpkg/evilpkg-1.0-py3-none-any.whl";
+        let storage_key = format!("stored/{path}");
+        proxy_helpers::put_artifact_bytes(
+            &state,
+            &fx.repo_info("remote", None),
+            &storage_key,
+            bytes::Bytes::from_static(UPSTREAM),
+        )
+        .await
+        .expect("payload");
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, uploaded_by) \
+             VALUES ($1, $2, 'evilpkg', '1.0', 14, 'x', 'application/zip', $3, $4)",
+        )
+        .bind(fx.repo_id)
+        .bind(path)
+        .bind(&storage_key)
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("row");
+        let key = fx.repo_key.clone();
+        let answers = generic(&state, &key, path).await;
+        let tree = tdh::send(
+            tdh::router_anon(crate::api::handlers::tree::router(), state.clone()),
+            tdh::get(format!("/content?repository_key={key}&path={path}")),
+        )
+        .await;
+        fx.teardown().await;
+        for answer in answers.iter().chain([&tree]) {
+            assert_eq!(answer.0, StatusCode::FORBIDDEN, "{:?}", answer.1);
+        }
+    }
+
+    /// A control is active in a format with no recogniser, so every path is refused.
+    #[tokio::test]
+    async fn an_active_control_without_a_recogniser_refuses_with_a_stable_code() {
+        for (format, path) in [
+            ("cargo", "api/v1/crates/foo/1.0.0/download"),
+            ("vscode", "publisher/foo/1.0.0/foo.vsix"),
+            ("nuget", "v3/flatcontainer/foo/1.0.0/foo.1.0.0.nupkg"),
+            ("docker", "v2/foo/manifests/latest"),
+            ("pypi", "pypi/foo/json"),
+            ("npm", "foo"),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("remote", format).await else {
+                return;
+            };
+            let server = upstream().await;
+            remote_config(&fx.pool, fx.repo_id, &server.uri()).await;
+            block_rule(&fx, fx.repo_id, "evil*").await;
+            let state = state_for(&fx);
+            let key = fx.repo_key.clone();
+            let answers = generic(&state, &key, path).await;
+            let reads = server.received_requests().await.unwrap_or_default().len();
+            fx.teardown().await;
+            for answer in &answers {
+                assert_format_route_required(answer, &format!("{format} {path}"));
+            }
+            assert_eq!(reads, 0, "{format} {path}");
+        }
+    }
+
+    /// With nothing active, every path behaves as it did. That includes a flag whose
+    /// format route has no such control, and a policy on another format.
+    #[tokio::test]
+    async fn a_repository_with_no_active_control_is_unaffected() {
+        for (format, path, curation) in [
+            ("pypi", "pypi/foo/json", false),
+            ("npm", "foo", false),
+            ("cargo", "api/v1/crates/foo/1.0.0/download", false),
+            ("maven", "readme.txt", false),
+            ("generic", "foo/bar.bin", false),
+            // These routes run no curation at download.
+            ("go", "example.com/foo/@v/list", true),
+            ("generic", "foo/bar.bin", true),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("remote", format).await else {
+                return;
+            };
+            let server = upstream().await;
+            remote_config(&fx.pool, fx.repo_id, &server.uri()).await;
+            if curation {
+                block_rule(&fx, fx.repo_id, "evil*").await;
+            }
+            let state = state_for(&fx);
+            let key = fx.repo_key.clone();
+            let answers = generic(&state, &key, path).await;
+            fx.teardown().await;
+            for answer in &answers {
+                assert!(
+                    served(answer),
+                    "{format} {path} curation={curation}: {answer:?}"
+                );
+            }
+        }
+    }
+
+    struct Mixed {
+        fx: tdh::Fixture,
+        state: SharedState,
+        members: Vec<(Uuid, std::path::PathBuf)>,
+        hosted: Uuid,
+    }
+
+    impl Mixed {
+        /// A Virtual over a hosted member owning `confpkg 1.0.0` and a Remote member
+        /// answering every path. Public unless `private_hosted`.
+        async fn new(
+            format: &str,
+            hosted_first: bool,
+            private_hosted: bool,
+            server: &MockServer,
+        ) -> Option<Self> {
+            let fx = tdh::Fixture::setup("virtual", format).await?;
+            let (hosted, _hk, hd) = tdh::create_repo(&fx.pool, "local", format).await;
+            let (remote, _rk, rd) = tdh::create_repo(&fx.pool, "remote", format).await;
+            remote_config(&fx.pool, remote, &server.uri()).await;
+            sqlx::query("UPDATE repositories SET is_public = $1 WHERE id = $2")
+                .bind(!private_hosted)
+                .bind(hosted)
+                .execute(&fx.pool)
+                .await
+                .expect("hosted visibility");
+            let (hosted_at, remote_at) = if hosted_first { (1, 2) } else { (2, 1) };
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, hosted, hosted_at).await;
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, remote, remote_at).await;
+            if !private_hosted {
+                tdh::publish_repo(&fx.pool, hosted).await;
+            }
+            tdh::publish_repo(&fx.pool, remote).await;
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            let owned = if format == "npm" {
+                "confpkg/1.0.0/confpkg-1.0.0.tgz"
+            } else {
+                "confpkg/1.0.0/confpkg-1.0.0-py3-none-any.whl"
+            };
+            sqlx::query(
+                "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key, uploaded_by) \
+                 VALUES ($1, $2, 'confpkg', '1.0.0', 1, 'x', 'application/zip', 'k', $3)",
+            )
+            .bind(hosted)
+            .bind(owned)
+            .bind(fx.user_id)
+            .execute(&fx.pool)
+            .await
+            .expect("owned row");
+            let state = state_for(&fx);
+            Some(Self {
+                fx,
+                state,
+                members: vec![(remote, rd), (hosted, hd)],
+                hosted,
+            })
+        }
+
+        async fn all_routes(&self, path: &str) -> Vec<(StatusCode, bytes::Bytes)> {
+            let key = self.fx.repo_key.clone();
+            let mut answers = generic(&self.state, &key, path).await.to_vec();
+            answers.push(artifacts(&self.state, &key, path).await);
+            answers
+        }
+
+        async fn remote_key(&self) -> String {
+            sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+                .bind(self.members[0].0)
+                .fetch_one(&self.fx.pool)
+                .await
+                .expect("remote key")
+        }
+
+        async fn teardown(self) {
+            let _ = self.hosted;
+            for (id, dir) in &self.members {
+                tdh::cleanup_member_repo(&self.fx.pool, *id, dir).await;
+            }
+            self.fx.teardown().await;
+        }
+    }
+
+    const PYPI_CLAIM: &str = "simple/confpkg/confpkg-9.9.9-py3-none-any.whl";
+    const NPM_CLAIM: &str = "confpkg/-/confpkg-9.9.9.tgz";
+
+    /// A version only the Remote has, of a name a hosted member owns, is withheld. The
+    /// guard is over every member, so it holds for a caller who cannot read the owner.
+    #[tokio::test]
+    async fn a_claim_on_a_hosted_pypi_name_is_not_served() {
+        for private_hosted in [false, true] {
+            let server = upstream().await;
+            let Some(rig) = Mixed::new("pypi", true, private_hosted, &server).await else {
+                return;
+            };
+            let key = rig.fx.repo_key.clone();
+            let format_says = format_route(&rig.state, "pypi", &key, PYPI_CLAIM).await;
+            let answers = rig.all_routes(PYPI_CLAIM).await;
+            let reads = server.received_requests().await.unwrap_or_default().len();
+            rig.teardown().await;
+            let case = format!("private_hosted={private_hosted}");
+            assert_eq!(format_says, StatusCode::NOT_FOUND, "{case}");
+            for answer in &answers {
+                assert!(!served(answer), "{case}: {answer:?}");
+                assert_eq!(answer.0, StatusCode::NOT_FOUND, "{case}: {:?}", answer.1);
+            }
+            assert_eq!(reads, 0, "{case}: the claim was never fetched");
+        }
+    }
+
+    /// The format route lets a Remote ranked above the owner answer (#2311), as an
+    /// operator's explicit choice. These routes do not decide that: they refuse, so a
+    /// claim on a hosted name is not served here in either member order.
+    #[tokio::test]
+    async fn a_remote_ranked_above_the_owner_is_refused_here() {
+        // npm's owner holds this version under a path the URL does not lead to.
+        for (format, claim) in [("pypi", PYPI_CLAIM), ("npm", "confpkg/-/confpkg-2.0.0.tgz")] {
+            let server = upstream().await;
+            let Some(rig) = Mixed::new(format, false, false, &server).await else {
+                return;
+            };
+            sqlx::query(
+                "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key, uploaded_by) \
+                 VALUES ($1, 'elsewhere/confpkg.tgz', 'confpkg', '2.0.0', 1, 'x', \
+                 'application/zip', 'k', $2)",
+            )
+            .bind(rig.hosted)
+            .bind(rig.fx.user_id)
+            .execute(&rig.fx.pool)
+            .await
+            .expect("owned row");
+            let answers = rig.all_routes(claim).await;
+            let reads = server.received_requests().await.unwrap_or_default().len();
+            rig.teardown().await;
+            for answer in &answers {
+                assert_format_route_required(answer, format);
+            }
+            assert_eq!(reads, 0, "{format}");
+        }
+    }
+
+    /// npm isolate mode withholds a hosted name's every version, in both orders.
+    #[tokio::test]
+    async fn npm_isolate_mode_matches_the_format_route_in_either_order() {
+        for hosted_first in [true, false] {
+            let server = upstream().await;
+            let Some(rig) = Mixed::new("npm", hosted_first, false, &server).await else {
+                return;
+            };
+            sqlx::query(
+                "INSERT INTO repository_config (repository_id, key, value) \
+                 VALUES ($1, 'npm_virtual_isolate_hosted_names', 'true')",
+            )
+            .bind(rig.fx.repo_id)
+            .execute(&rig.fx.pool)
+            .await
+            .expect("isolate");
+            let key = rig.fx.repo_key.clone();
+            let format_says = format_route(&rig.state, "npm", &key, NPM_CLAIM).await;
+            let answers = rig.all_routes(NPM_CLAIM).await;
+            let reads = server.received_requests().await.unwrap_or_default().len();
+            rig.teardown().await;
+            assert_eq!(format_says, StatusCode::NOT_FOUND, "first={hosted_first}");
+            for answer in &answers {
+                assert_eq!(
+                    answer.0,
+                    StatusCode::NOT_FOUND,
+                    "first={hosted_first}: {:?}",
+                    answer.1
+                );
+            }
+            assert_eq!(reads, 0, "first={hosted_first}");
+        }
+    }
+
+    /// A version a hosted member owns is not taken from a Remote it outranks.
+    #[tokio::test]
+    async fn an_owned_npm_version_is_not_taken_from_an_outranked_remote() {
+        let server = upstream().await;
+        let Some(rig) = Mixed::new("npm", true, false, &server).await else {
+            return;
+        };
+        let answers = rig.all_routes("confpkg/-/confpkg-1.0.0.tgz").await;
+        rig.teardown().await;
+        for answer in &answers {
+            assert!(!served(answer), "{answer:?}");
+        }
+    }
+
+    /// With no guard engaged a mixed Virtual still works: another package comes from
+    /// the Remote, as on the format route. npm's default union mode is the same.
+    #[tokio::test]
+    async fn an_unrelated_package_is_still_served_through_a_mixed_virtual() {
+        for (format, path) in [
+            ("pypi", "simple/other/other-1.0-py3-none-any.whl"),
+            ("npm", "other/-/other-1.0.0.tgz"),
+            ("npm", NPM_CLAIM),
+        ] {
+            let server = upstream().await;
+            let Some(rig) = Mixed::new(format, true, false, &server).await else {
+                return;
+            };
+            let key = rig.fx.repo_key.clone();
+            let format_says = format_route(&rig.state, format, &key, path).await;
+            let answers = rig.all_routes(path).await;
+            rig.teardown().await;
+            assert_eq!(format_says, StatusCode::OK, "{format} {path}");
+            for answer in &answers {
+                assert!(served(answer), "{format} {path}: {answer:?}");
+            }
+        }
+    }
+
+    /// A shape that cannot be checked against the guard does not reach a Remote.
+    #[tokio::test]
+    async fn an_unresolved_path_through_a_mixed_virtual_is_refused() {
+        for (format, path) in [
+            ("pypi", "packages/confpkg-9.9.9.tar.gz"),
+            ("pypi", "simple/confpkg/"),
+            ("pypi", "simple/ConfPkg/index.v1+json"),
+            ("pypi", "pypi/confpkg/json"),
+            // A file's name is not taken for a project's.
+            ("pypi", "simple/confpkg-9.9.9.tar.gz/"),
+            ("npm", "confpkg"),
+            ("npm", "confpkg-9.9.9.tgz"),
+        ] {
+            let server = upstream().await;
+            let Some(rig) = Mixed::new(format, true, false, &server).await else {
+                return;
+            };
+            let answers = rig.all_routes(path).await;
+            let reads = server.received_requests().await.unwrap_or_default().len();
+            rig.teardown().await;
+            for answer in &answers {
+                assert_format_route_required(answer, path);
+            }
+            assert_eq!(reads, 0, "{path}");
+        }
+    }
+
+    /// An index path states its package, so one that no hosted member owns is served.
+    /// With a control on the Remote it is refused, as on the Remote itself.
+    #[tokio::test]
+    async fn an_index_of_an_unhosted_package_is_served_through_a_mixed_virtual() {
+        for (format, path) in [
+            ("pypi", "simple/other/"),
+            ("pypi", "simple/other/index.v1+json"),
+            ("pypi", "pypi/other/json"),
+            ("npm", "other"),
+            ("npm", "@scope/confpkg"),
+        ] {
+            let server = upstream().await;
+            let Some(rig) = Mixed::new(format, true, false, &server).await else {
+                return;
+            };
+            let open = rig.all_routes(path).await;
+            block_rule(&rig.fx, rig.members[0].0, "evil*").await;
+            let controlled = rig.all_routes(path).await;
+            rig.teardown().await;
+            for answer in &open {
+                assert!(served(answer), "{format} {path}: {answer:?}");
+            }
+            for answer in &controlled {
+                assert_format_route_required(answer, path);
+            }
+        }
+    }
+
+    /// A version whose stored copy a Remote rejected or holds is not fetched from its
+    /// upstream on any generic route, through a Virtual or directly. A hosted owner above
+    /// it still serves its own file, and one below it does not.
+    #[tokio::test]
+    async fn a_member_that_refuses_its_stored_copy_ends_the_walk() {
+        for (format, stored, url) in [
+            (
+                "npm",
+                "other/1.0.0/other-1.0.0.tgz",
+                "other/-/other-1.0.0.tgz",
+            ),
+            (
+                "pypi",
+                "other/1.0/other-1.0-py3-none-any.whl",
+                "simple/other/other-1.0-py3-none-any.whl",
+            ),
+        ] {
+            for (status, expected) in [
+                (Some("rejected"), StatusCode::FORBIDDEN),
+                (Some("quarantined"), StatusCode::CONFLICT),
+                (None, StatusCode::OK),
+            ] {
+                let server = upstream().await;
+                let Some(rig) = Mixed::new(format, true, false, &server).await else {
+                    return;
+                };
+                stored_copy(&rig, rig.members[0].0, stored, "other", status).await;
+                let mut answers = rig.all_routes(url).await;
+                // npm finds the row itself here, and the control's has no payload.
+                if status.is_some() || format == "pypi" {
+                    let remote = rig.remote_key().await;
+                    answers.extend(generic(&rig.state, &remote, url).await);
+                }
+                let reads = server.received_requests().await.unwrap_or_default().len();
+                rig.teardown().await;
+                for answer in &answers {
+                    assert_eq!(answer.0, expected, "{format} {status:?}: {:?}", answer.1);
+                }
+                assert_eq!(reads == 0, status.is_some(), "{format} {status:?}");
+            }
+        }
+    }
+
+    /// A name that is still encoded after the route's decoding is refused without asking
+    /// the upstream, on a Remote and on a Virtual of only Remotes. The usual spellings
+    /// are not.
+    #[tokio::test]
+    async fn a_name_encoded_twice_is_refused_on_the_generic_routes() {
+        const TORCH: &str = "cp311-cp311-linux_x86_64.whl";
+        for (format, twice, usual) in [
+            (
+                "pypi",
+                vec![
+                    format!("simple/torch/torch-2.1.0%252Bcu118-{TORCH}"),
+                    "simple/six/six%252Fsix-1.16.0.tar.gz".to_string(),
+                ],
+                vec![
+                    format!("simple/torch/torch-2.1.0%2Bcu118-{TORCH}"),
+                    format!("simple/torch/torch-2.1.0+cu118-{TORCH}"),
+                ],
+            ),
+            (
+                "npm",
+                vec![
+                    "other/-/other-1.0.0%252Etgz".to_string(),
+                    "@scope%252Fname/-/name-1.0.0.tgz".to_string(),
+                ],
+                vec!["@scope%2Fname/-/name-1.0.0.tgz".to_string()],
+            ),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("virtual", format).await else {
+                return;
+            };
+            let server = upstream().await;
+            let (id, remote, dir) = tdh::create_repo(&fx.pool, "remote", format).await;
+            remote_config(&fx.pool, id, &server.uri()).await;
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, id, 1).await;
+            tdh::publish_repo(&fx.pool, id).await;
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            let state = state_for(&fx);
+            let mut refused = Vec::new();
+            for path in &twice {
+                for key in [&remote, &fx.repo_key] {
+                    refused.extend(generic(&state, key, path).await);
+                }
+            }
+            let reads = server.received_requests().await.unwrap_or_default().len();
+            let mut allowed = Vec::new();
+            for path in &usual {
+                for key in [&remote, &fx.repo_key] {
+                    allowed.extend(generic(&state, key, path).await);
+                }
+            }
+            tdh::cleanup_member_repo(&fx.pool, id, &dir).await;
+            fx.teardown().await;
+            for answer in &refused {
+                assert_format_route_required(answer, format);
+            }
+            assert_eq!(reads, 0, "{format}");
+            for answer in &allowed {
+                assert!(served(answer), "{format}: {answer:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_stored_copy_respects_the_member_order() {
+        const FILE: &str = "confpkg/1.0.0/confpkg-1.0.0.tgz";
+        for hosted_first in [true, false] {
+            let server = upstream().await;
+            let Some(rig) = Mixed::new("npm", hosted_first, false, &server).await else {
+                return;
+            };
+            stored_copy(&rig, rig.members[0].0, FILE, "confpkg", Some("rejected")).await;
+            let answers = rig.all_routes(FILE).await;
+            let reads = server.received_requests().await.unwrap_or_default().len();
+            rig.teardown().await;
+            for answer in &answers {
+                // The owner's row has no payload here, so its turn is not a 403.
+                assert_eq!(
+                    answer.0 == StatusCode::FORBIDDEN,
+                    !hosted_first,
+                    "first={hosted_first}: {answer:?}"
+                );
+                assert!(!served(answer), "first={hosted_first}: {answer:?}");
+            }
+            assert_eq!(reads, 0, "first={hosted_first}");
+        }
+    }
+
+    async fn stored_copy(rig: &Mixed, id: Uuid, path: &str, name: &str, status: Option<&str>) {
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, uploaded_by, quarantine_status) \
+             VALUES ($1, $2, $3, '1.0.0', 1, 'x', 'application/zip', $4, $5, $6)",
+        )
+        .bind(id)
+        .bind(path)
+        .bind(name)
+        .bind(format!("stored/{id}/{path}"))
+        .bind(rig.fx.user_id)
+        .bind(status)
+        .execute(&rig.fx.pool)
+        .await
+        .expect("stored copy");
+    }
+
+    /// A Virtual whose members are all Remote has no owner, so no guard to apply.
+    #[tokio::test]
+    async fn a_virtual_of_only_remotes_is_unaffected() {
+        for (format, path) in [("pypi", "pypi/foo/json"), ("npm", "foo")] {
+            let Some(fx) = tdh::Fixture::setup("virtual", format).await else {
+                return;
+            };
+            let server = upstream().await;
+            let (id, _k, dir) = tdh::create_repo(&fx.pool, "remote", format).await;
+            remote_config(&fx.pool, id, &server.uri()).await;
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, id, 1).await;
+            tdh::publish_repo(&fx.pool, id).await;
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            let state = state_for(&fx);
+            let key = fx.repo_key.clone();
+            let answers = generic(&state, &key, path).await;
+            tdh::cleanup_member_repo(&fx.pool, id, &dir).await;
+            fx.teardown().await;
+            for answer in &answers {
+                assert!(served(answer), "{format} {path}: {answer:?}");
+            }
+        }
+    }
+
+    /// A rule on the Virtual, and on a PyPI member, which the route skips.
+    #[tokio::test]
+    async fn virtual_curation_matches_the_format_route() {
+        let path = "simple/evilpkg/evilpkg-1.0-py3-none-any.whl";
+        for on_virtual in [true, false] {
+            let Some(fx) = tdh::Fixture::setup("virtual", "pypi").await else {
+                return;
+            };
+            let server = upstream().await;
+            let (id, _k, dir) = tdh::create_repo(&fx.pool, "remote", "pypi").await;
+            remote_config(&fx.pool, id, &server.uri()).await;
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, id, 1).await;
+            tdh::publish_repo(&fx.pool, id).await;
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            block_rule(&fx, if on_virtual { fx.repo_id } else { id }, "evilpkg*").await;
+            let state = state_for(&fx);
+            let key = fx.repo_key.clone();
+            let format_says = format_route(&state, "pypi", &key, path).await;
+            let mut answers = generic(&state, &key, path).await.to_vec();
+            answers.push(artifacts(&state, &key, path).await);
+            tdh::cleanup_member_repo(&fx.pool, id, &dir).await;
+            fx.teardown().await;
+            for answer in &answers {
+                assert_eq!(
+                    answer.0, format_says,
+                    "on_virtual={on_virtual}: {:?}",
+                    answer.1
+                );
+            }
+        }
+    }
+
+    /// A scope policy on an npm member drops that member, as on the format route.
+    #[tokio::test]
+    async fn a_member_scope_policy_matches_the_format_route() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+            return;
+        };
+        let server = upstream().await;
+        let (id, _k, dir) = tdh::create_repo(&fx.pool, "remote", "npm").await;
+        remote_config(&fx.pool, id, &server.uri()).await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, id, 1).await;
+        tdh::publish_repo(&fx.pool, id).await;
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        scope_policy(&fx, id).await;
+        let state = state_for(&fx);
+        let key = fx.repo_key.clone();
+        let out = "evilpkg/-/evilpkg-1.0.0.tgz";
+        let format_says = format_route(&state, "npm", &key, out).await;
+        let mut answers = generic(&state, &key, out).await.to_vec();
+        answers.push(artifacts(&state, &key, out).await);
+        let allowed = generic(&state, &key, "@ok/foo/-/foo-1.0.0.tgz").await;
+        tdh::cleanup_member_repo(&fx.pool, id, &dir).await;
+        fx.teardown().await;
+        assert_eq!(format_says, StatusCode::NOT_FOUND);
+        for answer in &answers {
+            assert_eq!(answer.0, StatusCode::NOT_FOUND, "{:?}", answer.1);
+        }
+        for answer in &allowed {
+            assert!(served(answer), "{answer:?}");
+        }
+    }
+
+    /// A hosted file the caller may read is served from its owner. A Remote ranked
+    /// above the owner, holding a stored row at the same path, does not answer instead,
+    /// whether or not a control is active on it.
+    #[tokio::test]
+    async fn a_remotes_stored_row_does_not_outrank_a_readable_owner() {
+        const HOSTED: &[u8] = b"hosted-bytes";
+        for (format, control, stored, requested) in [
+            (
+                "pypi",
+                "curation",
+                "confpkg/1.0/confpkg-1.0-py3-none-any.whl",
+                "confpkg/1.0/confpkg-1.0-py3-none-any.whl",
+            ),
+            (
+                "pypi",
+                "none",
+                "confpkg/1.0/confpkg-1.0-py3-none-any.whl",
+                "confpkg/1.0/confpkg-1.0-py3-none-any.whl",
+            ),
+            (
+                "npm",
+                "curation",
+                "confpkg/1.0.0/confpkg-1.0.0.tgz",
+                "confpkg/-/confpkg-1.0.0.tgz",
+            ),
+            (
+                "npm",
+                "scope",
+                "confpkg/1.0.0/confpkg-1.0.0.tgz",
+                "confpkg/-/confpkg-1.0.0.tgz",
+            ),
+            (
+                "npm",
+                "none",
+                "confpkg/1.0.0/confpkg-1.0.0.tgz",
+                "confpkg/-/confpkg-1.0.0.tgz",
+            ),
+            (
+                "maven",
+                "curation",
+                "com/example/confpkg/1.0/confpkg-1.0.jar",
+                "com/example/confpkg/1.0/confpkg-1.0.jar",
+            ),
+        ] {
+            let case = format!("{format} {control}");
+            let Some(fx) = tdh::Fixture::setup("virtual", format).await else {
+                return;
+            };
+            let server = upstream().await;
+            let state = state_for(&fx);
+            let mut members = Vec::new();
+            for (kind, priority, bytes) in [("remote", 1, UPSTREAM), ("local", 2, HOSTED)] {
+                let (id, _key, dir) = tdh::create_repo(&fx.pool, kind, format).await;
+                sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+                    .bind(id)
+                    .execute(&fx.pool)
+                    .await
+                    .expect("public");
+                if kind == "remote" {
+                    remote_config(&fx.pool, id, &server.uri()).await;
+                    match control {
+                        "curation" => block_rule(&fx, id, "*confpkg*").await,
+                        "scope" => scope_policy(&fx, id).await,
+                        _ => {}
+                    }
+                }
+                tdh::link_virtual_member(&fx.pool, fx.repo_id, id, priority).await;
+                tdh::publish_repo(&fx.pool, id).await;
+                let (repo_key, storage_path): (String, String) =
+                    sqlx::query_as("SELECT key, storage_path FROM repositories WHERE id = $1")
+                        .bind(id)
+                        .fetch_one(&fx.pool)
+                        .await
+                        .expect("repo");
+                let info = tdh::make_repo_info(
+                    id,
+                    &repo_key,
+                    std::path::Path::new(&storage_path),
+                    "local",
+                    None,
+                );
+                let storage_key = format!("stored/{}/{stored}", Uuid::new_v4());
+                proxy_helpers::put_artifact_bytes(
+                    &state,
+                    &info,
+                    &storage_key,
+                    bytes::Bytes::copy_from_slice(bytes),
+                )
+                .await
+                .expect("payload");
+                let checksum =
+                    crate::services::storage_service::StorageService::calculate_hash(bytes);
+                sqlx::query(
+                    "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+                     checksum_sha256, content_type, storage_key, uploaded_by) \
+                     VALUES ($1, $2, 'confpkg', '1.0.0', $3, $4, 'application/zip', $5, $6)",
+                )
+                .bind(id)
+                .bind(stored)
+                .bind(bytes.len() as i64)
+                .bind(&checksum)
+                .bind(&storage_key)
+                .bind(fx.user_id)
+                .execute(&fx.pool)
+                .await
+                .expect("row");
+                members.push((id, dir));
+            }
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            let key = fx.repo_key.clone();
+            let mut answers = generic(&state, &key, requested).await.to_vec();
+            answers.push(artifacts(&state, &key, requested).await);
+            for (id, dir) in &members {
+                tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+            }
+            fx.teardown().await;
+            for answer in &answers {
+                assert_eq!(answer.0, StatusCode::OK, "{case}: {:?}", answer.1);
+                assert_eq!(&answer.1[..], HOSTED, "{case}");
+            }
+        }
+    }
+
+    async fn enable_curation(fx: &tdh::Fixture, id: Uuid, default_action: &str) {
+        sqlx::query(
+            "UPDATE repositories SET curation_enabled = true, curation_default_action = $1 \
+             WHERE id = $2",
+        )
+        .bind(default_action)
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .expect("enable curation");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn hosted_row(
+        fx: &tdh::Fixture,
+        state: &SharedState,
+        id: Uuid,
+        path: &str,
+        name: &str,
+        version: &str,
+        bytes: &[u8],
+    ) {
+        let (repo_key, storage_path): (String, String) =
+            sqlx::query_as("SELECT key, storage_path FROM repositories WHERE id = $1")
+                .bind(id)
+                .fetch_one(&fx.pool)
+                .await
+                .expect("repo");
+        let info = tdh::make_repo_info(
+            id,
+            &repo_key,
+            std::path::Path::new(&storage_path),
+            "local",
+            None,
+        );
+        let storage_key = format!("stored/{}", Uuid::new_v4());
+        proxy_helpers::put_artifact_bytes(
+            state,
+            &info,
+            &storage_key,
+            bytes::Bytes::copy_from_slice(bytes),
+        )
+        .await
+        .expect("payload");
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, uploaded_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'application/octet-stream', $7, $8)",
+        )
+        .bind(id)
+        .bind(path)
+        .bind(name)
+        .bind(version)
+        .bind(bytes.len() as i64)
+        .bind(crate::services::storage_service::StorageService::calculate_hash(bytes))
+        .bind(&storage_key)
+        .bind(fx.user_id)
+        .execute(&fx.pool)
+        .await
+        .expect("row");
+    }
+
+    /// A curated Virtual keeps serving what its hosted members store, at the paths
+    /// uploads really use, and a rule applies to the row's own coordinate. A path with
+    /// no row and no recogniser is still refused.
+    #[tokio::test]
+    async fn a_curated_virtual_serves_and_curates_its_hosted_files() {
+        const HOSTED: &[u8] = b"hosted-bytes";
+        for (format, good, evil, missing) in [
+            (
+                "pypi",
+                "goodpkg/1.0/goodpkg-1.0-py3-none-any.whl",
+                "evilpkg/1.0/evilpkg-1.0-py3-none-any.whl",
+                "other/1.0/other-1.0-py3-none-any.whl",
+            ),
+            (
+                "nuget",
+                "goodpkg/1.0/goodpkg.1.0.nupkg",
+                "evilpkg/1.0/evilpkg.1.0.nupkg",
+                "other/1.0/other.1.0.nupkg",
+            ),
+            (
+                "cargo",
+                "crates/goodpkg/goodpkg-1.0.crate",
+                "crates/evilpkg/evilpkg-1.0.crate",
+                "crates/other/other-1.0.crate",
+            ),
+            (
+                "vscode",
+                "goodpkg/1.0/goodpkg.vsix",
+                "evilpkg/1.0/evilpkg.vsix",
+                "other/1.0/other.vsix",
+            ),
+            (
+                "docker",
+                "v2/goodpkg/manifests/latest",
+                "v2/evilpkg/manifests/latest",
+                "v2/other/manifests/latest",
+            ),
+            (
+                "helm_oci",
+                "v2/goodpkg/manifests/1.0",
+                "v2/evilpkg/manifests/1.0",
+                "v2/other/manifests/1.0",
+            ),
+        ] {
+            // A manifest row is named `{image}:{reference}`; the rule names the image.
+            let manifest = matches!(format, "docker" | "helm_oci");
+            let row = |package: &str, path: &str| {
+                let last = path.rsplit('/').next().unwrap_or_default();
+                if manifest {
+                    (format!("{package}:{last}"), last.to_string())
+                } else {
+                    (package.to_string(), "1.0".to_string())
+                }
+            };
+            let Some(fx) = tdh::Fixture::setup("virtual", format).await else {
+                return;
+            };
+            let state = state_for(&fx);
+            let (hosted, _key, dir) = tdh::create_repo(&fx.pool, "local", format).await;
+            sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+                .bind(hosted)
+                .execute(&fx.pool)
+                .await
+                .expect("public");
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, hosted, 1).await;
+            tdh::publish_repo(&fx.pool, hosted).await;
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            block_rule(&fx, fx.repo_id, "evilpkg").await;
+            for (package, path) in [("goodpkg", good), ("evilpkg", evil)] {
+                let (name, version) = row(package, path);
+                hosted_row(&fx, &state, hosted, path, &name, &version, HOSTED).await;
+            }
+            let key = fx.repo_key.clone();
+            let mut good_answers = generic(&state, &key, good).await.to_vec();
+            good_answers.push(artifacts(&state, &key, good).await);
+            let mut evil_answers = generic(&state, &key, evil).await.to_vec();
+            evil_answers.push(artifacts(&state, &key, evil).await);
+            let missing_answers = generic(&state, &key, missing).await;
+            tdh::cleanup_member_repo(&fx.pool, hosted, &dir).await;
+            fx.teardown().await;
+            for answer in &good_answers {
+                assert_eq!(answer.0, StatusCode::OK, "{format} {good}: {:?}", answer.1);
+                assert_eq!(&answer.1[..], HOSTED, "{format} {good}");
+            }
+            for answer in &evil_answers {
+                assert_eq!(
+                    answer.0,
+                    StatusCode::FORBIDDEN,
+                    "{format} {evil}: {:?}",
+                    answer.1
+                );
+                let json: serde_json::Value = serde_json::from_slice(&answer.1).expect("json");
+                assert_eq!(json["error"], "curation_blocked", "{format} {evil}");
+            }
+            if format == "pypi" {
+                continue;
+            }
+            for answer in &missing_answers {
+                assert_format_route_required(answer, &format!("{format} {missing}"));
+            }
+        }
+    }
+
+    /// A hosted manifest is judged by its image, as on the OCI route: an exact allow rule
+    /// ahead of a rule that blocks everything serves the image, and an exact block rule
+    /// matches an image whose own name holds a `manifests` segment.
+    #[tokio::test]
+    async fn an_exact_rule_matches_the_image_of_a_hosted_manifest() {
+        const HOSTED: &[u8] = b"hosted-bytes";
+        // (block pattern, allow pattern, image, status)
+        for (block, allow, image, expected) in [
+            ("*", Some("goodpkg"), "goodpkg", StatusCode::OK),
+            ("*", Some("goodpkg"), "other", StatusCode::FORBIDDEN),
+            (
+                "team/manifests/app",
+                None,
+                "team/manifests/app",
+                StatusCode::FORBIDDEN,
+            ),
+            ("team", None, "team/manifests/app", StatusCode::OK),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("virtual", "docker").await else {
+                return;
+            };
+            let state = state_for(&fx);
+            let (hosted, _key, dir) = tdh::create_repo(&fx.pool, "local", "docker").await;
+            sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+                .bind(hosted)
+                .execute(&fx.pool)
+                .await
+                .expect("public");
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, hosted, 1).await;
+            tdh::publish_repo(&fx.pool, hosted).await;
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            block_rule(&fx, fx.repo_id, block).await;
+            if let Some(pattern) = allow {
+                // Ahead of `block_rule`, which has priority 10.
+                sqlx::query(
+                    "INSERT INTO curation_rules (staging_repo_id, package_pattern, \
+                     version_constraint, architecture, action, priority, reason, enabled, \
+                     created_by) VALUES ($1, $2, '*', '*', 'allow', 1, 'allowed', true, $3)",
+                )
+                .bind(fx.repo_id)
+                .bind(pattern)
+                .bind(fx.user_id)
+                .execute(&fx.pool)
+                .await
+                .expect("allow rule");
+            }
+            let path = format!("v2/{image}/manifests/latest");
+            let name = format!("{image}:latest");
+            hosted_row(&fx, &state, hosted, &path, &name, "latest", HOSTED).await;
+            let key = fx.repo_key.clone();
+            let mut answers = generic(&state, &key, &path).await.to_vec();
+            answers.push(artifacts(&state, &key, &path).await);
+            tdh::cleanup_member_repo(&fx.pool, hosted, &dir).await;
+            fx.teardown().await;
+            for answer in &answers {
+                let case = format!("block {block}, allow {allow:?}, {image}");
+                assert_eq!(answer.0, expected, "{case}: {:?}", answer.1);
+                if expected == StatusCode::OK {
+                    assert_eq!(&answer.1[..], HOSTED, "{case}");
+                } else {
+                    let json: serde_json::Value = serde_json::from_slice(&answer.1).expect("json");
+                    assert_eq!(json["error"], "curation_blocked", "{case}");
+                }
+            }
+        }
+    }
+
+    /// Curation with nothing that could block is not an active control: no rule, or a
+    /// default of `review`, which does not stop a download. A rule added later applies
+    /// from the next request.
+    #[tokio::test]
+    async fn curation_counts_only_with_something_that_can_block() {
+        for (format, path) in [
+            ("nuget", "v3/flatcontainer/foo/1.0.0/foo.1.0.0.nupkg"),
+            ("docker", "v2/foo/manifests/latest"),
+            ("docker", "v2/manifests/manifests/latest"),
+            ("cargo", "api/v1/crates/foo/1.0.0/download"),
+            ("vscode", "publisher/foo/1.0.0/foo.vsix"),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("remote", format).await else {
+                return;
+            };
+            let server = upstream().await;
+            remote_config(&fx.pool, fx.repo_id, &server.uri()).await;
+            enable_curation(&fx, fx.repo_id, "allow").await;
+            let state = state_for(&fx);
+            let key = fx.repo_key.clone();
+            let no_rule = generic(&state, &key, path).await;
+            enable_curation(&fx, fx.repo_id, "review").await;
+            let review = generic(&state, &key, path).await;
+            // The download path consults pattern rules only.
+            sqlx::query(
+                "INSERT INTO curation_rules (staging_repo_id, package_pattern, \
+                 version_constraint, architecture, action, priority, reason, enabled, \
+                 created_by, rule_type) \
+                 VALUES ($1, '*', '*', '*', 'block', 10, 'typed', true, $2, 'license')",
+            )
+            .bind(fx.repo_id)
+            .bind(fx.user_id)
+            .execute(&fx.pool)
+            .await
+            .expect("typed rule");
+            let typed = generic(&state, &key, path).await;
+            block_rule(&fx, fx.repo_id, "unrelated*").await;
+            let with_rule = generic(&state, &key, path).await;
+            fx.teardown().await;
+            for answer in no_rule.iter().chain(&review).chain(&typed) {
+                assert!(served(answer), "{format} no rule: {answer:?}");
+            }
+            for answer in &with_rule {
+                assert_format_route_required(answer, &format!("{format} {path}"));
+            }
+        }
+    }
+
+    /// What the format route does not curate is not refused: an OCI blob, which carries
+    /// no image identity, and a Maven file that names no package.
+    #[tokio::test]
+    async fn what_the_format_route_does_not_curate_is_served() {
+        for (format, path) in [
+            ("docker", "v2/evilpkg/blobs/sha256:abc"),
+            ("docker", "evilpkg/blobs/sha256:abc"),
+            // A repository's name is not a manifest path.
+            ("docker", "v2/manifests/blobs/sha256:abc"),
+            ("docker", "v2/team/manifests/blobs/sha256:abc"),
+            ("maven", "com/example/evilpkg/maven-metadata.xml"),
+            ("maven", "readme.txt"),
+        ] {
+            let Some(fx) = tdh::Fixture::setup("remote", format).await else {
+                return;
+            };
+            let server = upstream().await;
+            remote_config(&fx.pool, fx.repo_id, &server.uri()).await;
+            block_rule(&fx, fx.repo_id, "*evilpkg*").await;
+            let state = state_for(&fx);
+            let key = fx.repo_key.clone();
+            let answers = generic(&state, &key, path).await;
+            fx.teardown().await;
+            for answer in &answers {
+                assert!(served(answer), "{format} {path}: {answer:?}");
+            }
+        }
+    }
+
+    /// A rule bounded to versions decides per version here too, as the tarball route
+    /// reads the version from the file name.
+    #[tokio::test]
+    async fn a_version_bounded_npm_rule_matches_the_format_route() {
+        let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+            return;
+        };
+        let server = upstream().await;
+        remote_config(&fx.pool, fx.repo_id, &server.uri()).await;
+        block_rule(&fx, fx.repo_id, "boundpkg").await;
+        sqlx::query(
+            "UPDATE curation_rules SET version_constraint = '<2.0.0' WHERE staging_repo_id = $1",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("bound the rule");
+        let state = state_for(&fx);
+        let key = fx.repo_key.clone();
+        let (inside, outside) = (
+            "boundpkg/-/boundpkg-1.0.0.tgz",
+            "boundpkg/-/boundpkg-3.0.0.tgz",
+        );
+        let format_says = format_route(&state, "npm", &key, inside).await;
+        let blocked = generic(&state, &key, inside).await;
+        let allowed = generic(&state, &key, outside).await;
+        fx.teardown().await;
+        assert_eq!(format_says, StatusCode::FORBIDDEN);
+        for answer in &blocked {
+            assert_eq!(answer.0, StatusCode::FORBIDDEN, "{:?}", answer.1);
+        }
+        for answer in &allowed {
+            assert!(served(answer), "{answer:?}");
+        }
+    }
+
+    /// A `popularity` rule that opts in to download checks is an active control even
+    /// when no `pattern` rule exists. Without the opt-in it is not one.
+    #[tokio::test]
+    async fn a_popularity_rule_on_downloads_matches_the_format_route() {
+        for opted_in in [true, false] {
+            let Some(fx) = tdh::Fixture::setup("remote", "npm").await else {
+                return;
+            };
+            let server = upstream().await;
+            remote_config(&fx.pool, fx.repo_id, &server.uri()).await;
+            enable_curation(&fx, fx.repo_id, "allow").await;
+            sqlx::query(
+                "INSERT INTO curation_rules (staging_repo_id, package_pattern, \
+                 version_constraint, architecture, action, priority, reason, rule_type, \
+                 config, created_by) \
+                 VALUES ($1, '*', '*', '*', 'block', 10, 'names', 'popularity', $2, $3)",
+            )
+            .bind(fx.repo_id)
+            .bind(serde_json::json!({
+                "block_typosquat": true,
+                "ascii_lookalikes": "block",
+                "download_name_checks": opted_in,
+            }))
+            .bind(fx.user_id)
+            .execute(&fx.pool)
+            .await
+            .expect("popularity rule");
+            let state = state_for(&fx);
+            let key = fx.repo_key.clone();
+            let path = "1odash/-/1odash-1.0.0.tgz";
+            let format_says = format_route(&state, "npm", &key, path).await;
+            let answers = generic(&state, &key, path).await;
+            fx.teardown().await;
+            for answer in &answers {
+                assert_eq!(answer.0, format_says, "opted_in={opted_in}: {:?}", answer.1);
+                assert_eq!(served(answer), !opted_in, "opted_in={opted_in}");
+            }
+        }
+    }
+
+    /// A member's own block rule holds when the file is asked for through a Virtual:
+    /// that member serves nothing, and another member still may.
+    #[tokio::test]
+    async fn a_member_block_rule_takes_the_member_out_of_the_walk() {
+        for second_member in [false, true] {
+            let Some(fx) = tdh::Fixture::setup("virtual", "npm").await else {
+                return;
+            };
+            let server = upstream().await;
+            let mut members = Vec::new();
+            for priority in 1..=(1 + i32::from(second_member)) {
+                let (id, _k, dir) = tdh::create_repo(&fx.pool, "remote", "npm").await;
+                remote_config(&fx.pool, id, &server.uri()).await;
+                tdh::link_virtual_member(&fx.pool, fx.repo_id, id, priority).await;
+                tdh::publish_repo(&fx.pool, id).await;
+                members.push((id, dir));
+            }
+            tdh::publish_repo(&fx.pool, fx.repo_id).await;
+            block_rule(&fx, members[0].0, "evilpkg*").await;
+            let state = state_for(&fx);
+            let key = fx.repo_key.clone();
+            let path = "evilpkg/-/evilpkg-1.0.0.tgz";
+            let mut answers = generic(&state, &key, path).await.to_vec();
+            answers.push(artifacts(&state, &key, path).await);
+            let other = generic(&state, &key, "goodpkg/-/goodpkg-1.0.0.tgz").await;
+            for (id, dir) in &members {
+                tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+            }
+            fx.teardown().await;
+            for answer in &answers {
+                assert_eq!(
+                    served(answer),
+                    second_member,
+                    "second_member={second_member}: {answer:?}"
+                );
+            }
+            for answer in &other {
+                assert!(served(answer), "{answer:?}");
+            }
+        }
+    }
+
+    /// The generic routes run MCP's own gate, so this one leaves MCP out.
+    #[test]
+    fn the_age_gate_applies_to_gated_remotes_except_mcp() {
+        let mut repo = proxy_helpers::build_remote_repo(Uuid::new_v4(), "r", "http://127.0.0.1:9");
+        for (format, enabled, applies) in [
+            (RepositoryFormat::Npm, true, true),
+            (RepositoryFormat::Npm, false, false),
+            (RepositoryFormat::Go, true, true),
+            (RepositoryFormat::Mcp, true, false),
+            (RepositoryFormat::Generic, true, false),
+        ] {
+            repo.format = format.clone();
+            repo.age_gate_enabled = enabled;
+            assert_eq!(
+                repository_age_gate_applies(&repo),
+                applies,
+                "{format:?} {enabled}"
+            );
+        }
+    }
+
+    /// HEAD gets the same decision.
+    #[tokio::test]
+    async fn head_gets_the_same_decision() {
+        let Some(fx) = tdh::Fixture::setup("remote", "pypi").await else {
+            return;
+        };
+        let server = upstream().await;
+        remote_config(&fx.pool, fx.repo_id, &server.uri()).await;
+        block_rule(&fx, fx.repo_id, "evilpkg*").await;
+        let state = state_for(&fx);
+        let key = fx.repo_key.clone();
+        let head = tdh::send(
+            tdh::router_anon(download_router(), state),
+            tdh::head(format!(
+                "/{key}/download/simple/evilpkg/evilpkg-1.0-py3-none-any.whl"
+            )),
+        )
+        .await;
+        fx.teardown().await;
+        assert_eq!(head.0, StatusCode::FORBIDDEN);
+    }
+}
+
+/// GHSA-g5cx-gp8x-3whr: the scan gate reads the verdicts of the bytes the
+/// artifact row holds now, not every verdict filed under the row id. Router-level: uploads, overwrites, deletes and
+/// downloads go through `create_router`, so the generic upload upsert
+/// (`artifact_service` `ON CONFLICT (repository_id, path) DO UPDATE`) and the
+/// download gate (`enforce_download_gate` -> `PolicyService::evaluate_artifact`)
+/// are the production ones. Scan rows are written with the production
+/// `ScanResultService` (create -> complete), as the scanner writes them.
+///
+/// Bytes B2 that were never scanned are refused under `block_unscanned`,
+/// whatever B1's verdict was. Controls in each test show the gate is live for
+/// this repository (an unscanned upload at a fresh path is refused, B1 with
+/// its clean scan is served).
+///
+/// Configuration for every result: the test state has NO scanner service
+/// (`build_state`), so scan-on-upload does not run; the "in-progress" test
+/// writes the `running` row the scanner writes when it starts B2's scan.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod scan_gate_byte_binding_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::scan_result_service::ScanResultService;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use bytes::Bytes;
+    use sha2::{Digest, Sha256};
+    use uuid::Uuid;
+
+    const B1: &[u8] = b"scan-gate B1: the bytes that were scanned clean";
+    const B2: &[u8] = b"scan-gate B2: DIFFERENT bytes nobody has scanned";
+
+    fn sha(b: &[u8]) -> String {
+        hex::encode(Sha256::digest(b))
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Overwrite {
+        /// `PUT` with `If-Match: "<sha256(B1)>"` (#4186 compare-and-swap).
+        IfMatch,
+        /// `DELETE` then a plain `PUT` (resurrects the tombstone row).
+        DeleteThenPut,
+        /// Plain `PUT` on a repository with `versioning_enabled = true`.
+        Versioning,
+    }
+
+    struct Rig {
+        fx: tdh::Fixture,
+        bearer: String,
+    }
+
+    impl Rig {
+        async fn new(policy: (&str, bool), versioning: bool) -> Option<Self> {
+            let fx = tdh::Fixture::setup("local", "generic").await?;
+            // A writer of the repository. Admin keeps the plumbing out of the
+            // way; the finding needs only write + delete on the path.
+            sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+                .bind(fx.user_id)
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+            if versioning {
+                sqlx::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
+                    .bind(fx.repo_id)
+                    .execute(&fx.pool)
+                    .await
+                    .unwrap();
+            }
+            let (max_severity, block_unscanned) = policy;
+            sqlx::query(
+                "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                            block_on_fail, is_enabled) \
+                 VALUES ($1, $2, $3, $4, false, true)",
+            )
+            .bind(format!("scan-gate-bound-{}", fx.repo_id))
+            .bind(fx.repo_id)
+            .bind(max_severity)
+            .bind(block_unscanned)
+            .execute(&fx.pool)
+            .await
+            .expect("insert scan policy");
+            let user =
+                sqlx::query_as::<_, crate::models::user::User>("SELECT * FROM users WHERE id = $1")
+                    .bind(fx.user_id)
+                    .fetch_one(&fx.pool)
+                    .await
+                    .unwrap();
+            let bearer = crate::services::auth_service::AuthService::new(
+                fx.pool.clone(),
+                std::sync::Arc::new(fx.state.config.clone()),
+            )
+            .generate_tokens(&user)
+            .unwrap()
+            .access_token;
+            Some(Self { fx, bearer })
+        }
+
+        async fn send(
+            &self,
+            method: &str,
+            uri: String,
+            body: Option<&'static [u8]>,
+            if_match: Option<String>,
+        ) -> (StatusCode, Bytes) {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Bearer {}", self.bearer));
+            if let Some(tag) = if_match {
+                req = req.header("if-match", tag);
+            }
+            let body = match body {
+                Some(b) => {
+                    req = req.header("content-type", "application/octet-stream");
+                    Body::from(b)
+                }
+                None => Body::empty(),
+            };
+            tdh::send(
+                crate::api::routes::create_router(self.fx.state.clone()),
+                req.body(body).unwrap(),
+            )
+            .await
+        }
+
+        async fn put(
+            &self,
+            path: &str,
+            bytes: &'static [u8],
+            if_match: Option<String>,
+        ) -> StatusCode {
+            let (status, body) = self
+                .send(
+                    "PUT",
+                    format!("/api/v1/repositories/{}/artifacts/{path}", self.fx.repo_key),
+                    Some(bytes),
+                    if_match,
+                )
+                .await;
+            eprintln!(
+                "PUT {path} ({} bytes) -> {status} {}",
+                bytes.len(),
+                String::from_utf8_lossy(&body)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            );
+            status
+        }
+
+        async fn delete(&self, path: &str) -> StatusCode {
+            let (status, body) = self
+                .send(
+                    "DELETE",
+                    format!("/api/v1/repositories/{}/artifacts/{path}", self.fx.repo_key),
+                    None,
+                    None,
+                )
+                .await;
+            eprintln!(
+                "DELETE {path} -> {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            status
+        }
+
+        async fn download(&self, path: &str) -> (StatusCode, Bytes) {
+            self.send(
+                "GET",
+                format!("/api/v1/repositories/{}/download/{path}", self.fx.repo_key),
+                None,
+                None,
+            )
+            .await
+        }
+
+        async fn row(&self, path: &str) -> (Uuid, String, bool) {
+            sqlx::query_as(
+                "SELECT id, checksum_sha256, is_deleted FROM artifacts \
+                 WHERE repository_id = $1 AND path = $2",
+            )
+            .bind(self.fx.repo_id)
+            .bind(path)
+            .fetch_one(&self.fx.pool)
+            .await
+            .expect("artifact row")
+        }
+
+        /// A completed, clean scan of the artifact's CURRENT bytes, written
+        /// the way the scanner writes it (create `running` -> complete).
+        async fn scan_clean(&self, artifact_id: Uuid, checksum: &str) {
+            let svc = ScanResultService::new(self.fx.pool.clone());
+            let row = svc
+                .create_scan_result_with_checksum(
+                    artifact_id,
+                    self.fx.repo_id,
+                    "dependency",
+                    Some(checksum),
+                )
+                .await
+                .expect("create scan row");
+            let settled = svc
+                .complete_scan(
+                    row.id,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some("bound"),
+                    chrono::Utc::now(),
+                    "complete",
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .expect("complete scan");
+            assert!(settled, "scan row settled");
+        }
+
+        async fn teardown(self) {
+            let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+                .bind(self.fx.repo_id)
+                .execute(&self.fx.pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM scan_results WHERE repository_id = $1")
+                .bind(self.fx.repo_id)
+                .execute(&self.fx.pool)
+                .await;
+            self.fx.teardown().await;
+        }
+    }
+
+    /// Shared body: B1 scanned clean, overwritten with B2 by `how`, then
+    /// optionally B2's scan started (`running` row). Returns the failures.
+    async fn overwrite_then_download(
+        rig: &Rig,
+        how: Overwrite,
+        b2_scan_in_progress: bool,
+    ) -> Vec<String> {
+        let path = "bound/app.bin";
+        let label = format!("{how:?}, b2_scan_in_progress={b2_scan_in_progress}");
+        let mut failures = Vec::new();
+
+        assert!(rig.put(path, B1, None).await.is_success(), "upload B1");
+        let (id1, sum1, _) = rig.row(path).await;
+        assert_eq!(sum1.trim(), sha(B1));
+
+        // CONTROL 1: the gate is live: B1 unscanned is refused.
+        let (s, _) = rig.download(path).await;
+        eprintln!("[{label}] control: B1 before any scan -> {s}");
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "control: unscanned B1 must be refused"
+        );
+
+        rig.scan_clean(id1, &sum1).await;
+        // CONTROL 2: B1 with its clean scan is served.
+        let (s, body) = rig.download(path).await;
+        eprintln!("[{label}] control: B1 after its clean scan -> {s}");
+        assert_eq!(s, StatusCode::OK, "control: scanned B1 must be served");
+        assert_eq!(body.as_ref(), B1);
+
+        // Overwrite with B2.
+        let status = match how {
+            Overwrite::IfMatch => rig.put(path, B2, Some(format!("\"{}\"", sha(B1)))).await,
+            Overwrite::DeleteThenPut => {
+                assert!(rig.delete(path).await.is_success(), "delete B1");
+                rig.put(path, B2, None).await
+            }
+            Overwrite::Versioning => rig.put(path, B2, None).await,
+        };
+        assert!(status.is_success(), "[{label}] overwrite with B2: {status}");
+        let (id2, sum2, deleted) = rig.row(path).await;
+        eprintln!(
+            "[{label}] after overwrite: row id unchanged = {}, checksum now sha256(B2) = {}, \
+             is_deleted = {deleted}",
+            id1 == id2,
+            sum2.trim() == sha(B2)
+        );
+        assert_eq!(sum2.trim(), sha(B2), "the row now holds B2");
+        let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT status, checksum_sha256 FROM scan_results WHERE artifact_id = $1 \
+             ORDER BY created_at",
+        )
+        .bind(id2)
+        .fetch_all(&rig.fx.pool)
+        .await
+        .unwrap();
+        eprintln!("[{label}] scan_results rows for the row id after overwrite: {rows:?}");
+
+        if b2_scan_in_progress {
+            ScanResultService::new(rig.fx.pool.clone())
+                .create_scan_result_with_checksum(id2, rig.fx.repo_id, "dependency", Some(&sum2))
+                .await
+                .expect("B2 scan started");
+        }
+
+        // CONTROL 3: the same bytes B2 at a FRESH path are refused.
+        let fresh = "bound/fresh-b2.bin";
+        assert!(
+            rig.put(fresh, B2, None).await.is_success(),
+            "upload B2 fresh"
+        );
+        let (s_fresh, _) = rig.download(fresh).await;
+        eprintln!("[{label}] control: B2 at a fresh path, unscanned -> {s_fresh}");
+        assert_eq!(
+            s_fresh,
+            StatusCode::FORBIDDEN,
+            "control: B2 fresh must be refused"
+        );
+
+        // The finding: B2 at the overwritten path.
+        let (s, body) = rig.download(path).await;
+        let served_b2 = body.as_ref() == B2;
+        eprintln!("[{label}] B2 at the overwritten path, never scanned -> {s}, served B2 bytes: {served_b2}");
+        let gate =
+            crate::services::quarantine_service::check_artifact_download(&rig.fx.pool, id2).await;
+        eprintln!("[{label}] check_artifact_download(row id) -> {gate:?}");
+        if s != StatusCode::FORBIDDEN || served_b2 {
+            failures.push(format!(
+                "[{label}] unscanned B2 served with {s} (B2 bytes: {served_b2}) on B1's scan"
+            ));
+        }
+        if gate.is_ok() {
+            failures.push(format!(
+                "[{label}] enforce_download_gate allowed unscanned B2"
+            ));
+        }
+        failures
+    }
+
+    async fn run(how: Overwrite, versioning: bool, in_progress: bool) {
+        let Some(rig) = Rig::new(("critical", true), versioning).await else {
+            return;
+        };
+        let failures = overwrite_then_download(&rig, how, in_progress).await;
+        rig.teardown().await;
+        assert!(
+            failures.is_empty(),
+            "scan gate judged B2 on a verdict about other bytes:\n{}",
+            failures.join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_gate_block_unscanned_if_match_overwrite() {
+        run(Overwrite::IfMatch, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn scan_gate_block_unscanned_delete_then_reupload() {
+        run(Overwrite::DeleteThenPut, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn scan_gate_block_unscanned_versioning_overwrite() {
+        run(Overwrite::Versioning, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn scan_gate_block_unscanned_overwrite_with_b2_scan_in_progress() {
+        run(Overwrite::IfMatch, false, true).await;
     }
 }
