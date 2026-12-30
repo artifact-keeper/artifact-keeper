@@ -126,7 +126,7 @@ pub async fn forget_maven_caches_after_delete(
 }
 
 /// Drop the Maven caches a delete of `gas` from `repo_id` made stale, on this
-/// replica and on every other one (#6606). The generation and Virtual merge
+/// replica and on every other one (#6606). A publish calls it too (#6974). The generation and Virtual merge
 /// caches live in each process, and a delete (REST, or a lifecycle sweep on
 /// the replica holding the scheduler lease) used to clear them on the
 /// handling replica only; the others kept listing the removed version for up
@@ -165,15 +165,10 @@ fn maven_metadata_object_path(group_id: &str, artifact_id: &str) -> String {
 /// for a `(repo, group, artifact)` GAV. The caller drops the in-memory caches
 /// with [`invalidate_maven_caches_after_delete`] (#6606).
 ///
-/// `mvn deploy` uploads a verbatim `maven-metadata.xml` alongside each artifact,
-/// and the download path serves that stored document in preference to dynamic
-/// generation (a deliberately-uploaded document is authoritative for its owner —
-/// see `fetch_maven_metadata_bytes`). When a version is deleted, that stored
-/// document is stale: it still advertises the removed version in
-/// `<versions>`/`<latest>`/`<release>`, so a client resolves a version that now
-/// 404s (#2845). Removing the stored object lets the dynamic generator — which
-/// reads only non-deleted `artifacts` rows — take over on the next GET, and also
-/// produce a correct (or absent) document when the last version is deleted.
+/// `mvn deploy` uploads a verbatim `maven-metadata.xml` alongside each artifact.
+/// The download path generates the version index from the live rows and never
+/// serves that copy (#6974), and a deleted version leaves it stale, still
+/// listing the removed version (#2845), so the delete drops it.
 ///
 /// Best-effort: a missing object or a storage error is ignored (the document may
 /// never have been uploaded, e.g. some Gradle publish flows), and clearing it is
@@ -284,13 +279,10 @@ fn snapshot_version_metadata_path(artifact_path: &str) -> Option<String> {
 /// counterpart of [`clear_stored_maven_metadata`] (#2845).
 ///
 /// `mvn deploy` uploads that document verbatim, naming the newest
-/// timestamp/build, and the download path serves it in preference to
-/// generation. Deleting that build left the document pointing at it, so a
-/// client resolving `-SNAPSHOT` asked for a timestamped file that now 404s.
-/// With the stored document gone the next GET regenerates it from the live
-/// rows (`collect_snapshot_entries`), naming the newest remaining build, or
-/// answers 404 when no build is left. Best-effort, like the artifact-level
-/// clear: it never fails the delete.
+/// timestamp/build. The download path generates it from the live rows
+/// (`collect_snapshot_entries`) instead (#6974), so the stale copy is only
+/// dropped. Best-effort, like the artifact-level clear: it never fails the
+/// delete.
 pub async fn clear_stored_snapshot_version_metadata(
     state: &SharedState,
     repo_id: Uuid,
@@ -752,7 +744,7 @@ async fn collect_snapshot_entries(
     group_id: &str,
     artifact_id: &str,
     version: &str,
-) -> Vec<SnapshotEntry> {
+) -> Result<Vec<SnapshotEntry>, sqlx::Error> {
     // Build the directory path: com/example/my-lib/1.0-SNAPSHOT/
     // group_id, artifact_id and version are all derived from the user's
     // request path, so each segment must be LIKE-escaped before we append the
@@ -771,7 +763,7 @@ async fn collect_snapshot_entries(
     // Fetch every artifact under that version directory. We do NOT restrict the
     // filename to timestamp-bearing forms here; the extractor below ignores any
     // filenames that don't match the expected pattern.
-    let rows = match sqlx::query(
+    let rows = sqlx::query(
         r#"
         SELECT path
         FROM artifacts
@@ -783,16 +775,12 @@ async fn collect_snapshot_entries(
     .bind(repo_id)
     .bind(&like_pattern)
     .fetch_all(db)
-    .await
-    {
-        Ok(rows) => rows,
-        Err(_) => return Vec::new(),
-    };
+    .await?;
 
     use sqlx::Row;
     let base_version = match version.strip_suffix("-SNAPSHOT") {
         Some(v) => v,
-        None => return Vec::new(),
+        None => return Ok(Vec::new()),
     };
 
     let mut entries: Vec<SnapshotEntry> = Vec::new();
@@ -813,7 +801,7 @@ async fn collect_snapshot_entries(
             });
         }
     }
-    entries
+    Ok(entries)
 }
 
 fn checksum_suffix(ct: ChecksumType) -> &'static str {
@@ -3989,8 +3977,8 @@ async fn fetch_maven_metadata_bytes(
             // Fan out across members CONCURRENTLY (#2069) in priority-order
             // batches of at most `MAX_VIRTUAL_FANOUT`, preserving member order
             // and bounding concurrent upstream connections. Remote members proxy
-            // snapshot metadata from upstream; Local/Staging members combine
-            // their stored metadata file with entries from artifact rows.
+            // snapshot metadata from upstream; Local/Staging members answer
+            // from their artifact rows, as their own route does (#6974).
             let mut all_entries: Vec<SnapshotEntry> = Vec::new();
             for chunk in members.chunks(proxy_helpers::MAX_VIRTUAL_FANOUT) {
                 let per_member = futures::future::join_all(chunk.iter().map(|member| async {
@@ -4002,15 +3990,6 @@ async fn fetch_maven_metadata_bytes(
                             entries.extend(parse_snapshot_versions_xml(xml));
                         }
                     } else {
-                        // Stored-document read: repo-scoped key first, then the
-                        // attribution-gated legacy flat key (#2624, #2504,
-                        // #2574); see `read_member_stored_metadata`. A miss
-                        // falls through to the row-scoped snapshot entries.
-                        if let Some(xml_str) =
-                            read_member_stored_metadata(state, member, path).await
-                        {
-                            entries.extend(parse_snapshot_versions_xml(&xml_str));
-                        }
                         entries.extend(
                             collect_snapshot_entries(
                                 &state.db,
@@ -4019,7 +3998,8 @@ async fn fetch_maven_metadata_bytes(
                                 &artifact_id,
                                 &version,
                             )
-                            .await,
+                            .await
+                            .unwrap_or_default(),
                         );
                     }
                     (entries, answer)
@@ -4046,7 +4026,42 @@ async fn fetch_maven_metadata_bytes(
         return Err(virtual_metadata_not_found(marks.is_partial()));
     }
 
-    // Local/Staging repos: try stored metadata file, then dynamic generation.
+    // Local/Staging repos. A version index this handler can generate (the GA
+    // document and a SNAPSHOT version's) comes from the live artifact rows
+    // only. The copy `mvn deploy` stores is the client's rewrite of the index
+    // it read before its own deploy, so a delete or another deploy in between
+    // is lost from it for good (#6974).
+    let mut generated_index = false;
+    if let Some((group_id, artifact_id)) = parse_metadata_path(path) {
+        generated_index = true;
+        match generate_metadata_for_artifact(
+            &state.db,
+            repo.id,
+            &group_id,
+            &artifact_id,
+            HeldRows::LeftOut,
+        )
+        .await
+        {
+            Ok(xml) => return Ok((Bytes::from(xml), marks)),
+            Err(response) if response.status() != StatusCode::NOT_FOUND => return Err(response),
+            Err(_) => {}
+        }
+    }
+
+    if let Some((group_id, artifact_id, version)) = parse_snapshot_metadata_path(path) {
+        generated_index = true;
+        let entries =
+            collect_snapshot_entries(&state.db, repo.id, &group_id, &artifact_id, &version)
+                .await
+                .map_err(|e| metadata_cache_error_response(&format!("db error: {e}")))?;
+        if let Some(xml) =
+            generate_snapshot_metadata_xml(&group_id, &artifact_id, &version, &entries)
+        {
+            return Ok((Bytes::from(xml), marks));
+        }
+    }
+
     let storage = state
         .storage_for_repo(&repo.storage_location())
         .map_err(|e| e.into_response())?;
@@ -4056,56 +4071,35 @@ async fn fetch_maven_metadata_bytes(
     // (filesystem) backends that is always sound; on shared cloud namespaces the
     // same key could hold a *different* repository's metadata, so the stored
     // document is served only when the catalog attributes the key to this
-    // repository (#2504, #2574). This keeps a deliberately-uploaded verbatim
-    // document authoritative for its owner instead of degrading to the dynamic
-    // generation below, while foreign/unattributed keys fall through.
+    // repository (#2504, #2574), while foreign/unattributed keys fall through.
     // Repo-scoped candidate first (#2624): the key embeds this repository's
     // id, so no attribution gate is needed for it.
+    let mut stored = None;
     if let Some(scoped_key) = crate::storage::StorageKeyScheme::from_env().scoped_read_key(
         &repo.storage_backend,
         "maven",
         repo.id,
         path,
     ) {
-        if let Ok(content) = storage.get(&scoped_key).await {
-            return Ok((content, marks));
-        }
+        stored = storage.get(&scoped_key).await.ok();
     }
     let meta_storage_key = format!("maven/{}", path);
-    if crate::services::maven_flat_attribution::flat_key_readable(
-        &state.db,
-        repo.id,
-        &repo.storage_backend,
-        &meta_storage_key,
-    )
-    .await
-    {
-        if let Ok(content) = storage.get(&meta_storage_key).await {
-            return Ok((content, marks));
-        }
-    }
-
-    if let Some((group_id, artifact_id)) = parse_metadata_path(path) {
-        if let Ok(xml) = generate_metadata_for_artifact(
+    if stored.is_none()
+        && crate::services::maven_flat_attribution::flat_key_readable(
             &state.db,
             repo.id,
-            &group_id,
-            &artifact_id,
-            HeldRows::LeftOut,
+            &repo.storage_backend,
+            &meta_storage_key,
         )
         .await
-        {
-            return Ok((Bytes::from(xml), marks));
-        }
+    {
+        stored = storage.get(&meta_storage_key).await.ok();
     }
-
-    if let Some((group_id, artifact_id, version)) = parse_snapshot_metadata_path(path) {
-        let entries =
-            collect_snapshot_entries(&state.db, repo.id, &group_id, &artifact_id, &version).await;
-        if let Some(xml) =
-            generate_snapshot_metadata_xml(&group_id, &artifact_id, &version, &entries)
-        {
-            return Ok((Bytes::from(xml), marks));
+    // What is left at a generated index's path is served only when it lists
+    // no versions: a group-level plugin-prefix document (#1595, #4916).
+    if let Some(content) = stored {
+        if !generated_index || !metadata_declares_versions(&String::from_utf8_lossy(&content)) {
+            return Ok((content, marks));
         }
     }
 
@@ -6275,11 +6269,16 @@ async fn upload(
     // The version set for this GAV just changed; drop any cached
     // maven-metadata.xml so the next GET (even within the TTL window) rebuilds
     // the aggregate and emits a fresh ETag instead of serving a stale list
-    // that omits the version just published.
-    invalidate_maven_metadata_cache(repo.id, &coords.group_id, &coords.artifact_id).await;
-    // This deploy may have introduced a new groupId, so the repo's cached
-    // prefixes file (#3382 review finding 6/9) may now be incomplete.
-    invalidate_maven_prefixes_cache(repo.id).await;
+    // that omits the version just published. On every replica, since every
+    // one serves the index built from the rows (#6974). This deploy may also
+    // have introduced a new groupId, so the repo's cached prefixes file
+    // (#3382 review finding 6/9) is dropped with it.
+    invalidate_maven_caches_after_delete(
+        &state.db,
+        repo.id,
+        &[(coords.group_id.clone(), coords.artifact_id.clone())],
+    )
+    .await;
 
     info!(
         "Maven upload: {}:{}:{} ({}) to repo {}",
@@ -9501,8 +9500,8 @@ mod tests {
     /// uploads must write REPO-SCOPED storage keys (`maven/{repo_id}/{path}`)
     /// so the same coordinate in two repositories can never collide on one
     /// physical object — and every read path (row-anchored artifact download,
-    /// row-less checksum sidecar, verbatim maven-metadata.xml) must resolve
-    /// the scoped object back.
+    /// row-less checksum sidecar) must resolve the scoped object back, and the
+    /// verbatim maven-metadata.xml upload must land at its scoped key.
     #[tokio::test]
     async fn test_cloud_upload_uses_repo_scoped_key_2624() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -9591,7 +9590,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, sha1);
 
-        // -- Verbatim maven-metadata.xml round-trips through the scoped key.
+        // -- Verbatim maven-metadata.xml is stored under the scoped key.
         let meta_path = "com/example/scoped2624/demo/maven-metadata.xml";
         let meta = bytes::Bytes::from_static(
             b"<metadata><groupId>com.example.scoped2624</groupId>\
@@ -9609,10 +9608,11 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key(&format!("maven/{repo_id}/{meta_path}")));
+        // The version index is built from the rows (#6974).
         let (status, body) =
             tdh::send(router.clone(), tdh::get(format!("/{repo_key}/{meta_path}"))).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, meta);
+        assert!(String::from_utf8_lossy(&body).contains("<version>1.0.0</version>"));
 
         let _ = sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
             .bind(repo_id)
@@ -9781,8 +9781,9 @@ mod tests {
     /// #4837 (b): the repo-scoped storage fallback in `serve_artifact` exists
     /// for the row-less puts only. An object at the scoped key of a real
     /// artifact coordinate with no `artifacts` row was never published and
-    /// must 404, while a checksum sidecar and a verbatim `maven-metadata.xml`
-    /// at their scoped keys are still served (the controls).
+    /// must 404, while a checksum sidecar and a stored `maven-metadata.xml`
+    /// with no version index at their scoped keys are still served (the
+    /// controls).
     #[tokio::test]
     async fn test_scoped_object_without_row_is_not_served_4837() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -9809,10 +9810,11 @@ mod tests {
         let sha1_path = format!("{jar_path}.sha1");
         let meta_path = "com/example/rowless4837/demo/maven-metadata.xml";
         let sha1 = bytes::Bytes::from_static(b"0123456789abcdef0123456789abcdef01234567");
+        // A document with no version index: a version index is built from the
+        // rows and never read from storage (#6974).
         let meta = bytes::Bytes::from_static(
-            b"<metadata><groupId>com.example.rowless4837</groupId>\
-              <artifactId>demo</artifactId><versioning><versions>\
-              <version>1.0.0</version></versions></versioning></metadata>",
+            b"<metadata><plugins><plugin><name>Demo</name><prefix>demo</prefix>\
+              <artifactId>demo-maven-plugin</artifactId></plugin></plugins></metadata>",
         );
         {
             let mut objects = mem.objects.lock().unwrap();
@@ -14908,6 +14910,16 @@ mod tests {
         // regression to that behavior unmistakable.)
         let bogus_sha1 = "0000bogussha1value000000000000000000000000";
         let bogus_md5 = "ffffbogusmd5value00000000000000f";
+        let build_jar =
+            |build: &str| format!("com/example/foo/1.0.0-SNAPSHOT/foo-1.0.0-{build}.jar");
+        put_object(
+            &state,
+            &auth,
+            &repo_key,
+            &build_jar("20240101.000000-1"),
+            b"build 1",
+        )
+        .await;
         put_object(&state, &auth, &repo_key, meta_path, meta_v1).await;
         put_object(
             &state,
@@ -14932,11 +14944,10 @@ mod tests {
         let (md5_body, md5) =
             served_metadata_and_checksum(&state, &auth, &repo_key, meta_path, "md5").await;
 
-        // The served metadata body must be the stored SNAPSHOT document.
-        assert_eq!(
-            sha1_body.as_ref(),
-            meta_v1,
-            "hosted repo must serve the stored maven-metadata.xml verbatim"
+        // The served metadata body is the SNAPSHOT index of the stored build.
+        assert!(
+            String::from_utf8_lossy(&sha1_body).contains("<value>1.0.0-20240101.000000-1</value>"),
+            "hosted repo must serve the index of build 1"
         );
         assert_eq!(sha1_body, md5_body, "both GETs must serve identical bytes");
 
@@ -14989,6 +15000,14 @@ mod tests {
             "</metadata>\n",
         )
         .as_bytes();
+        put_object(
+            &state,
+            &auth,
+            &repo_key,
+            &build_jar("20240202.020202-2"),
+            b"build 2",
+        )
+        .await;
         put_object(&state, &auth, &repo_key, meta_path, meta_v2).await;
         // Sidecar is still stale/wrong after re-deploy.
         put_object(
@@ -15006,10 +15025,9 @@ mod tests {
         tdh::cleanup(&pool, repo_id, user_id).await;
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(
-            sha1_body2.as_ref(),
-            meta_v2,
-            "re-deploy must serve the UPDATED stored metadata body"
+        assert!(
+            String::from_utf8_lossy(&sha1_body2).contains("<buildNumber>2</buildNumber>"),
+            "re-deploy must serve the index naming build 2"
         );
         assert_ne!(
             sha1_body2, sha1_body,
@@ -17547,11 +17565,10 @@ mod maven_prefix_reserved_tests {
         );
     }
 
-    /// #2845 regression. `mvn deploy` uploads a verbatim `maven-metadata.xml`
-    /// which the download path serves in preference to dynamic generation. When
-    /// a version is deleted, that stored document is stale and keeps advertising
-    /// the removed version; clearing it (the delete handler now does) makes the
-    /// next GET regenerate the version list from the live (non-deleted) rows.
+    /// #2845 regression. `mvn deploy` uploads a verbatim `maven-metadata.xml`.
+    /// When a version is deleted, that stored document is stale and keeps
+    /// advertising the removed version, and the GET regenerates the version
+    /// list from the live (non-deleted) rows instead.
     #[tokio::test]
     async fn test_delete_clears_stored_metadata_so_version_disappears() {
         use crate::api::handlers::test_db_helpers as tdh;
@@ -17621,7 +17638,7 @@ mod maven_prefix_reserved_tests {
             (status, String::from_utf8(body.to_vec()).expect("utf-8"))
         };
 
-        // Baseline: the stored document is served and lists both versions.
+        // Baseline: both versions are listed.
         let (status, xml) = get_meta(router.clone(), meta_url.clone()).await;
         assert_eq!(status, StatusCode::OK);
         assert!(
@@ -17643,16 +17660,17 @@ mod maven_prefix_reserved_tests {
         .await
         .expect("soft-delete 2.0.0");
 
-        // Pre-fix behaviour anchor: with the stored document still in place, the
-        // GET keeps advertising the just-deleted 2.0.0 — this is exactly #2845.
-        let (_, xml_stale) = get_meta(router.clone(), meta_url.clone()).await;
-        assert!(
-            xml_stale.contains("<version>2.0.0</version>"),
-            "stored document shadows dynamic generation until it is cleared (#2845)"
-        );
-
-        // The fix: clear the stored document (as the delete handler now does).
+        // Clear the stored document and the caches, as the delete handler does.
         let repo_info = fx.repo_info("local", None);
+        let storage = fx
+            .state
+            .storage_for_repo(&repo_info.storage_location())
+            .expect("storage");
+        let stored_key = format!("maven/{meta_path}");
+        assert!(
+            storage.exists(&stored_key).await.unwrap_or(false),
+            "the uploaded document is stored"
+        );
         super::clear_stored_maven_metadata(
             &fx.state,
             fx.repo_id,
@@ -17669,7 +17687,11 @@ mod maven_prefix_reserved_tests {
         )
         .await;
 
-        // Now the served metadata is regenerated from the live rows: 2.0.0 is
+        assert!(
+            !storage.exists(&stored_key).await.unwrap_or(true),
+            "the delete clears the stored document"
+        );
+        // The served metadata is regenerated from the live rows: 2.0.0 is
         // gone and latest/release fall back to 1.0.0.
         let (status, xml_fixed) = get_meta(router.clone(), meta_url.clone()).await;
         assert_eq!(status, StatusCode::OK, "metadata still served after delete");
@@ -21669,5 +21691,355 @@ mod trashed_unlisted_extension_tests {
     #[tokio::test]
     async fn trashed_xml_swap_is_refused() {
         swap("app-1.0.xml").await.assert_refused_untouched();
+    }
+}
+
+/// #6974: a hosted version index comes from the live rows, never from the
+/// copy a client stored. `mvn deploy` writes that copy from the index it read
+/// before its own deploy, so each test runs a client's read, the change it
+/// misses and the client's write in that order through the router.
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod metadata_races_6974_tests {
+    use super::*;
+    use crate::api::handlers::repositories::{delete_artifact, DeleteArtifactQuery};
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::extract::Query;
+
+    const GROUP: &str = "com/example/race6974";
+    const SNAP_DIR: &str = "com/example/race6974/lib/1.0.0-SNAPSHOT";
+    const BUILD_1: &str = "lib-1.0.0-20261201.100000-1";
+    const BUILD_2: &str = "lib-1.0.0-20261202.100000-2";
+
+    fn pom(version: &str) -> Bytes {
+        Bytes::from(format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>com.example.race6974</groupId>\
+             <artifactId>lib</artifactId><version>{version}</version></project>"
+        ))
+    }
+
+    /// The GA index a deploy plugin uploads: what it read, plus its version.
+    fn client_index(read: &[String], deployed: &str) -> Bytes {
+        let versions: String = read
+            .iter()
+            .map(String::as_str)
+            .chain([deployed])
+            .map(|v| format!("<version>{v}</version>"))
+            .collect();
+        Bytes::from(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><metadata><groupId>com.example.race6974</groupId>\
+             <artifactId>lib</artifactId><versioning><latest>{deployed}</latest>\
+             <release>{deployed}</release><versions>{versions}</versions>\
+             <lastUpdated>20261201000000</lastUpdated></versioning></metadata>"
+        ))
+    }
+
+    /// The SNAPSHOT version index a deploy plugin uploads for one build.
+    fn client_snapshot_index(ts: &str, build: u32) -> Bytes {
+        let lu = ts.replace('.', "");
+        Bytes::from(format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><metadata><groupId>com.example.race6974</groupId>\
+             <artifactId>lib</artifactId><version>1.0.0-SNAPSHOT</version><versioning>\
+             <snapshot><timestamp>{ts}</timestamp><buildNumber>{build}</buildNumber></snapshot>\
+             <lastUpdated>{lu}</lastUpdated><snapshotVersions>\
+             <snapshotVersion><extension>jar</extension><value>1.0.0-{ts}-{build}</value>\
+             <updated>{lu}</updated></snapshotVersion></snapshotVersions></versioning></metadata>"
+        ))
+    }
+
+    async fn put(fx: &tdh::Fixture, path: &str, body: Bytes) {
+        let app = fx.router_with_auth(super::router());
+        let (status, _) = tdh::send(app, tdh::put(format!("/{}/{path}", fx.repo_key), body)).await;
+        assert_eq!(status, StatusCode::CREATED, "PUT {path}");
+    }
+
+    async fn deploy(fx: &tdh::Fixture, version: &str) {
+        let dir = format!("{GROUP}/lib/{version}");
+        put(fx, &format!("{dir}/lib-{version}.pom"), pom(version)).await;
+        put(
+            fx,
+            &format!("{dir}/lib-{version}.jar"),
+            Bytes::from(format!("jar {version}")),
+        )
+        .await;
+    }
+
+    async fn deploy_build(fx: &tdh::Fixture, build: &str) {
+        put(
+            fx,
+            &format!("{SNAP_DIR}/{build}.pom"),
+            pom("1.0.0-SNAPSHOT"),
+        )
+        .await;
+        put(
+            fx,
+            &format!("{SNAP_DIR}/{build}.jar"),
+            Bytes::from(format!("jar {build}")),
+        )
+        .await;
+    }
+
+    async fn get(app: axum::Router, uri: String) -> (StatusCode, String) {
+        let (status, body) = tdh::send(app, tdh::get(uri)).await;
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    async fn get_index(fx: &tdh::Fixture) -> (StatusCode, String) {
+        let uri = format!("/{}/{GROUP}/lib/maven-metadata.xml", fx.repo_key);
+        get(fx.router_with_auth(super::router()), uri).await
+    }
+
+    fn listed(xml: &str) -> Vec<String> {
+        crate::formats::maven::parse_metadata_versions(xml)
+            .map(|(_, _, versions)| versions)
+            .unwrap_or_default()
+    }
+
+    async fn delete_version(fx: &tdh::Fixture, version: &str) {
+        let admin = tdh::admin_auth(fx.user_id, &fx.username);
+        for file in [format!("lib-{version}.pom"), format!("lib-{version}.jar")] {
+            let deleted = delete_artifact(
+                State(fx.state.clone()),
+                Extension(Some(admin.clone())),
+                Path((fx.repo_key.clone(), format!("{GROUP}/lib/{version}/{file}"))),
+                Query(DeleteArtifactQuery::default()),
+                HeaderMap::new(),
+            )
+            .await;
+            assert!(deleted.is_ok(), "delete {file}");
+        }
+    }
+
+    /// What a delete leaves when its best-effort clear of the stored index
+    /// failed: the rows are gone, the caches dropped, the stored copy kept.
+    async fn delete_with_failed_clear(fx: &tdh::Fixture, path_prefix: &str) {
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = true WHERE repository_id = $1 AND path LIKE $2",
+        )
+        .bind(fx.repo_id)
+        .bind(format!("{path_prefix}%"))
+        .execute(&fx.pool)
+        .await
+        .expect("soft-delete the rows");
+        invalidate_maven_caches_after_delete(
+            &fx.pool,
+            fx.repo_id,
+            &[("com.example.race6974".to_string(), "lib".to_string())],
+        )
+        .await;
+    }
+
+    /// MD1: the 3.0.0 deploy read the index before 2.0.0 was deleted and
+    /// uploads it back with 2.0.0 still in it.
+    #[tokio::test]
+    async fn deploy_overlapping_a_delete_does_not_list_the_deleted_version() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let index_path = format!("{GROUP}/lib/maven-metadata.xml");
+        deploy(&fx, "1.0.0").await;
+        deploy(&fx, "2.0.0").await;
+        put(&fx, &index_path, client_index(&["1.0.0".into()], "2.0.0")).await;
+
+        let read = listed(&get_index(&fx).await.1);
+        delete_version(&fx, "2.0.0").await;
+        deploy(&fx, "3.0.0").await;
+        put(&fx, &index_path, client_index(&read, "3.0.0")).await;
+
+        let (status, xml) = get_index(&fx).await;
+        fx.teardown().await;
+
+        assert_eq!(read, ["1.0.0", "2.0.0"], "the client's read");
+        assert_eq!(status, StatusCode::OK, "{xml}");
+        assert_eq!(listed(&xml), ["1.0.0", "3.0.0"], "{xml}");
+        assert!(xml.contains("<latest>3.0.0</latest>"), "{xml}");
+    }
+
+    /// MD2: two deploys read the same index and each uploads it with only
+    /// its own version added.
+    #[tokio::test]
+    async fn parallel_deploys_keep_every_version_listed() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let index_path = format!("{GROUP}/lib/maven-metadata.xml");
+        deploy(&fx, "1.0.0").await;
+        put(&fx, &index_path, client_index(&[], "1.0.0")).await;
+
+        let read_a = listed(&get_index(&fx).await.1);
+        let read_b = listed(&get_index(&fx).await.1);
+        deploy(&fx, "2.0.0").await;
+        put(&fx, &index_path, client_index(&read_a, "2.0.0")).await;
+        deploy(&fx, "3.0.0").await;
+        put(&fx, &index_path, client_index(&read_b, "3.0.0")).await;
+
+        let (status, xml) = get_index(&fx).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{xml}");
+        assert_eq!(listed(&xml), ["1.0.0", "2.0.0", "3.0.0"], "{xml}");
+        assert!(xml.contains("<latest>3.0.0</latest>"), "{xml}");
+    }
+
+    /// MD3: the clear of the stored index failed, its versions stay deleted,
+    /// down to the last one.
+    #[tokio::test]
+    async fn failed_clear_does_not_bring_back_deleted_versions() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let index_path = format!("{GROUP}/lib/maven-metadata.xml");
+        deploy(&fx, "1.0.0").await;
+        deploy(&fx, "2.0.0").await;
+        put(&fx, &index_path, client_index(&["1.0.0".into()], "2.0.0")).await;
+
+        delete_with_failed_clear(&fx, &format!("{GROUP}/lib/2.0.0/")).await;
+        let (status, xml) = get_index(&fx).await;
+        delete_with_failed_clear(&fx, &format!("{GROUP}/lib/1.0.0/")).await;
+        let (emptied, emptied_xml) = get_index(&fx).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{xml}");
+        assert_eq!(listed(&xml), ["1.0.0"], "{xml}");
+        assert!(xml.contains("<release>1.0.0</release>"), "{xml}");
+        assert_eq!(emptied, StatusCode::NOT_FOUND, "{emptied_xml}");
+    }
+
+    /// The SNAPSHOT version index has the same shape: the build 1 deploy
+    /// uploads its index after build 2's, then build 2 goes with a failed
+    /// clear of the index naming it.
+    #[tokio::test]
+    async fn snapshot_index_names_the_newest_stored_build() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let index_path = format!("{SNAP_DIR}/maven-metadata.xml");
+        let uri = format!("/{}/{index_path}", fx.repo_key);
+        deploy_build(&fx, BUILD_1).await;
+        deploy_build(&fx, BUILD_2).await;
+        put(
+            &fx,
+            &index_path,
+            client_snapshot_index("20261202.100000", 2),
+        )
+        .await;
+        put(
+            &fx,
+            &index_path,
+            client_snapshot_index("20261201.100000", 1),
+        )
+        .await;
+        let (status, late_write) = get(fx.router_with_auth(super::router()), uri.clone()).await;
+
+        put(
+            &fx,
+            &index_path,
+            client_snapshot_index("20261202.100000", 2),
+        )
+        .await;
+        delete_with_failed_clear(&fx, &format!("{SNAP_DIR}/{BUILD_2}")).await;
+        let (after_status, after_delete) =
+            get(fx.router_with_auth(super::router()), uri.clone()).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{late_write}");
+        assert!(
+            late_write.contains("<timestamp>20261202.100000</timestamp>")
+                && late_write.contains("<buildNumber>2</buildNumber>"),
+            "the newest build must be named: {late_write}"
+        );
+        assert_eq!(after_status, StatusCode::OK, "{after_delete}");
+        assert!(
+            after_delete.contains("<buildNumber>1</buildNumber>")
+                && !after_delete.contains("20261202.100000"),
+            "the deleted build must not be named: {after_delete}"
+        );
+    }
+
+    /// Every replica serves the index built from the rows, so a deploy tells
+    /// the other replicas to drop theirs, as a delete does (#6606).
+    #[tokio::test]
+    async fn deploy_tells_the_other_replicas_to_drop_their_index() {
+        use crate::services::cache_invalidation::{
+            parse_invalidation_payload, InvalidationEvent, FORMAT_INDEX_INVALIDATION_CHANNEL,
+        };
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let mut listener = sqlx::postgres::PgListener::connect_with(&fx.pool)
+            .await
+            .expect("listener");
+        listener
+            .listen(FORMAT_INDEX_INVALIDATION_CHANNEL)
+            .await
+            .expect("listen");
+        deploy(&fx, "1.0.0").await;
+        let repo_id = fx.repo_id;
+        let published = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let n = listener.recv().await.expect("notification");
+                if let Ok(InvalidationEvent::MavenMetadataInvalidated {
+                    repo_id: r, gas, ..
+                }) = parse_invalidation_payload(n.payload())
+                {
+                    if r == repo_id {
+                        return gas;
+                    }
+                }
+            }
+        })
+        .await;
+        fx.teardown().await;
+
+        let gas = published.expect("no invalidation reached the other replicas");
+        assert_eq!(
+            gas,
+            [("com.example.race6974".to_string(), "lib".to_string())]
+        );
+    }
+
+    /// A Virtual's SNAPSHOT merge reads a Local member from its rows too.
+    #[tokio::test]
+    async fn virtual_snapshot_merge_does_not_name_a_deleted_member_build() {
+        let Some(fx) = tdh::Fixture::setup("local", "maven").await else {
+            return;
+        };
+        let (virtual_id, virtual_key, virtual_dir) =
+            tdh::create_repo(&fx.pool, "virtual", "maven").await;
+        sqlx::query(
+            "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
+             VALUES ($1, $2, 1)",
+        )
+        .bind(virtual_id)
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("add the member");
+        let index_path = format!("{SNAP_DIR}/maven-metadata.xml");
+        deploy_build(&fx, BUILD_1).await;
+        deploy_build(&fx, BUILD_2).await;
+        put(
+            &fx,
+            &index_path,
+            client_snapshot_index("20261202.100000", 2),
+        )
+        .await;
+        delete_with_failed_clear(&fx, &format!("{SNAP_DIR}/{BUILD_2}")).await;
+
+        let admin = tdh::router_with_auth(
+            super::router(),
+            fx.state.clone(),
+            tdh::admin_auth(fx.user_id, &fx.username),
+        );
+        let (status, xml) = get(admin, format!("/{virtual_key}/{index_path}")).await;
+        tdh::cleanup_member_repo(&fx.pool, fx.repo_id, &virtual_dir).await;
+        tdh::cleanup_member_repo(&fx.pool, virtual_id, &virtual_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{xml}");
+        assert!(
+            xml.contains("<buildNumber>1</buildNumber>") && !xml.contains("20261202.100000"),
+            "the deleted build must not be named: {xml}"
+        );
     }
 }
