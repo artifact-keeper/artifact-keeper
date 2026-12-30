@@ -2805,7 +2805,7 @@ impl AuthService {
             sqlx::query!(
                 r#"
             UPDATE users
-            SET must_change_password = true
+            SET must_change_password = true, setup_pending = false
             WHERE id = $1
             "#,
                 user.id

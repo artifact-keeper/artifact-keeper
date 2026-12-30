@@ -2468,11 +2468,13 @@ fn build_ldap_bootstrap_request(
 
 /// Provision the initial admin user on first boot and determine setup mode.
 ///
-/// Returns `true` when the API should be locked until the admin changes
-/// the default password (i.e. `must_change_password` is still set and no
-/// explicit `ADMIN_PASSWORD` env var was provided). A password preset via
-/// `INITIAL_ADMIN_PASSWORD`/`_FILE` (#2803) deliberately still returns `true`:
-/// it is a bootstrap credential, not a final one.
+/// Returns `true` when the API should be locked until the admin replaces the
+/// password it was provisioned with, i.e. while `must_change_password` and
+/// `setup_pending` are both set. `must_change_password` alone is an ordinary
+/// pending change (a reset, a forced change, an expired password), which is
+/// enforced on that account and locks nobody else out (#7430). A password
+/// preset via `INITIAL_ADMIN_PASSWORD`/`_FILE` (#2803) deliberately still
+/// returns `true`: it is a bootstrap credential, not a final one.
 ///
 /// Uses a PostgreSQL advisory lock to prevent race conditions when multiple
 /// replicas start simultaneously.  The lock is held for the duration of the
@@ -2596,9 +2598,15 @@ async fn provision_admin_user(
     // `is_active` is read alongside, NOT filtered on (#3723): filtering would
     // route a deactivated built-in admin to the create branch, whose upsert
     // overwrites its hash and re-arms the gate on every boot.
-    let admin_row: Option<(bool, bool)> = sqlx::query_as(
-        "SELECT must_change_password, is_active FROM users \
-         WHERE username = 'admin' AND is_admin = true AND external_id IS NULL",
+    //
+    // The row stays locked until this is done: another replica can be finishing
+    // the setup right now, and the password chosen there must not be replaced
+    // by a generated one (#7430). NO KEY, so as not to wait for uploads in
+    // progress: their foreign key to the uploader holds a share of the row.
+    let admin_row: Option<(bool, bool, bool)> = sqlx::query_as(
+        "SELECT must_change_password, COALESCE(setup_pending, false), is_active FROM users \
+         WHERE username = 'admin' AND is_admin = true AND external_id IS NULL \
+         FOR NO KEY UPDATE",
     )
     .fetch_optional(&mut *tx)
     .await
@@ -2626,7 +2634,7 @@ async fn provision_admin_user(
 
     let demo_mode = matches!(std::env::var("DEMO_MODE").as_deref(), Ok("true" | "1"));
 
-    if let Some((must_change, is_active)) = admin_row {
+    if let Some((must_change, setup_pending, is_active)) = admin_row {
         // Ensure existing admin user always has auth_provider = 'local' so
         // password-based login works.  This is a no-op when the column is
         // already correct but fixes installs that ended up with a wrong value.
@@ -2643,26 +2651,29 @@ async fn provision_admin_user(
         // It only seeds the admin on first boot, so editing it afterwards (a
         // quickstart user trying to "set" the password in .env) used to
         // change nothing and leave no trace of why the login kept failing.
-        admin_password_env_ignored(&mut tx, admin_password.clone()).await?;
+        let env_password = compare_admin_password_env(&mut tx, admin_password.clone()).await?;
 
-        if !must_change && !demo_mode {
-            if let Some(env_pw) = admin_password.as_deref() {
-                if is_insecure_default_password(env_pw) {
-                    tracing::warn!("ADMIN_PASSWORD matches a well-known default.");
-                    sqlx::query(
-                        "UPDATE users SET must_change_password = true WHERE username = 'admin'",
-                    )
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| {
-                        artifact_keeper_backend::error::AppError::Database(e.to_string())
-                    })?;
-                    tx.commit().await.map_err(|e| {
-                        artifact_keeper_backend::error::AppError::Database(e.to_string())
-                    })?;
-                    return Ok(true);
-                }
-            }
+        // A well-known ADMIN_PASSWORD puts the account back into setup, but
+        // only while it is the account's password: the variable usually stays
+        // behind after the admin has changed it (#7430).
+        let well_known = env_password == AdminPasswordEnv::InUse
+            && admin_password
+                .as_deref()
+                .is_some_and(is_insecure_default_password);
+        if well_known && !demo_mode && !(must_change && setup_pending) {
+            tracing::warn!("ADMIN_PASSWORD matches a well-known default.");
+            sqlx::query(
+                "UPDATE users SET must_change_password = true, setup_pending = true \
+                 WHERE username = 'admin'",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+            tx.commit()
+                .await
+                .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
+            // Nobody can make the change while the admin is deactivated (#3723).
+            return Ok(is_active);
         }
 
         if must_change {
@@ -2677,6 +2688,16 @@ async fn provision_admin_user(
                     "Built-in admin user is deactivated; not arming the setup gate \
                      because nobody could complete the password change. Set \
                      SKIP_ADMIN_PROVISIONING=true for SSO-only deployments."
+                );
+                tx.commit().await.map_err(|e| {
+                    artifact_keeper_backend::error::AppError::Database(e.to_string())
+                })?;
+                return Ok(false);
+            }
+            if !setup_pending {
+                tracing::info!(
+                    "The built-in admin has a password change pending. It is enforced \
+                     when that account signs in; the API is not locked."
                 );
                 tx.commit().await.map_err(|e| {
                     artifact_keeper_backend::error::AppError::Database(e.to_string())
@@ -2744,6 +2765,14 @@ async fn provision_admin_user(
                 .await
                 .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
             return Ok(true);
+        }
+        if setup_pending {
+            // Setup was finished without clearing the marker: through a
+            // replica on the previous release, or by hand in SQL.
+            sqlx::query("UPDATE users SET setup_pending = false WHERE username = 'admin'")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?;
         }
         tx.commit()
             .await
@@ -2814,11 +2843,13 @@ async fn provision_admin_user(
     // provision rather than hijack the identity.
     let provisioned = sqlx::query(
         r#"
-        INSERT INTO users (username, email, password_hash, is_admin, must_change_password, auth_provider)
-        VALUES ('admin', 'admin@localhost', $1, true, $2, 'local')
+        INSERT INTO users (username, email, password_hash, is_admin, must_change_password,
+                           setup_pending, auth_provider)
+        VALUES ('admin', 'admin@localhost', $1, true, $2, $2, 'local')
         ON CONFLICT (username) DO UPDATE
             SET password_hash = EXCLUDED.password_hash,
                 must_change_password = EXCLUDED.must_change_password,
+                setup_pending = EXCLUDED.setup_pending,
                 auth_provider = 'local'
             WHERE users.auth_provider = 'local' AND users.external_id IS NULL
         "#,
@@ -2878,20 +2909,31 @@ async fn provision_admin_user(
     }
 }
 
-/// Whether `ADMIN_PASSWORD` is set but no longer matches the built-in admin
-/// account that already exists, logging a warning when it does not (#4313).
+/// How `ADMIN_PASSWORD` relates to the built-in admin account that exists.
+#[derive(Debug, PartialEq)]
+enum AdminPasswordEnv {
+    /// It is the account's password.
+    InUse,
+    /// The account has another password; the variable does nothing.
+    Ignored,
+    /// Not set, or there is no local password to compare it with.
+    NotCompared,
+}
+
+/// Compare `ADMIN_PASSWORD` with the password of the built-in admin account
+/// that already exists, logging a warning when it does not match (#4313).
 ///
 /// `ADMIN_PASSWORD` is applied only when the admin account is created; a
 /// restart never resets an existing password (#2803). An operator who edits
 /// the variable after the first boot therefore logs in with a password the
 /// account never had, and nothing said why. The value is compared, never
 /// logged.
-async fn admin_password_env_ignored(
+async fn compare_admin_password_env(
     tx: &mut sqlx::PgConnection,
     admin_password: Option<String>,
-) -> Result<bool> {
+) -> Result<AdminPasswordEnv> {
     let Some(env_pw) = admin_password.filter(|p| !p.is_empty()) else {
-        return Ok(false);
+        return Ok(AdminPasswordEnv::NotCompared);
     };
     let hash: Option<String> = sqlx::query_scalar(
         "SELECT password_hash FROM users \
@@ -2903,13 +2945,13 @@ async fn admin_password_env_ignored(
     .map_err(|e| artifact_keeper_backend::error::AppError::Database(e.to_string()))?
     .flatten();
     let Some(hash) = hash else {
-        return Ok(false);
+        return Ok(AdminPasswordEnv::NotCompared);
     };
     if AuthService::verify_password(&env_pw, &hash)
         .await
         .unwrap_or(false)
     {
-        return Ok(false);
+        return Ok(AdminPasswordEnv::InUse);
     }
     tracing::warn!(
         "ADMIN_PASSWORD is set but does not match the existing 'admin' account, so it is \
@@ -2919,7 +2961,7 @@ async fn admin_password_env_ignored(
          volume) and change it in the UI. For a fresh evaluation stack, remove the volumes \
          (docker compose down -v) and start again."
     );
-    Ok(true)
+    Ok(AdminPasswordEnv::Ignored)
 }
 
 /// Generate a random 20-character password for the admin user.
@@ -3367,7 +3409,9 @@ mod tests {
         // DB-backed test) would change which branch runs. Say so up front
         // rather than failing a later assertion for an unrelated reason.
         sqlx::query(
-            "INSERT INTO users (username, email, password_hash, auth_provider, is_admin,                                 must_change_password, is_active)              VALUES ('admin', $1, 'seed-hash-3723', 'local', true, true, false)",
+            "INSERT INTO users (username, email, password_hash, auth_provider, is_admin, \
+                                must_change_password, setup_pending, is_active) \
+             VALUES ('admin', $1, 'seed-hash-3723', 'local', true, true, true, false)",
         )
         .bind(MARKER_EMAIL)
         .execute(&pool)
@@ -3457,8 +3501,8 @@ mod tests {
         ] {
             sqlx::query(
                 "INSERT INTO users (username, email, password_hash, auth_provider, is_admin, \
-                                    must_change_password) \
-                 VALUES ($1, $2, $3, 'local', true, $4)",
+                                    must_change_password, setup_pending) \
+                 VALUES ($1, $2, $3, 'local', true, $4, $4)",
             )
             .bind(username)
             .bind(format!("{username}@test.local"))
@@ -3715,10 +3759,11 @@ mod tests {
         };
         let pool = iso.pool.clone();
         let mut conn = pool.acquire().await.expect("conn");
-        assert!(
-            !admin_password_env_ignored(&mut conn, Some("Anything-4313!".into()))
+        assert_eq!(
+            compare_admin_password_env(&mut conn, Some("Anything-4313!".into()))
                 .await
                 .expect("no admin yet"),
+            AdminPasswordEnv::NotCompared,
             "no account yet: nothing to compare"
         );
         let hash = AuthService::hash_password("First-Boot-4313!")
@@ -3733,17 +3778,17 @@ mod tests {
         .await
         .expect("seed admin");
 
-        for (value, ignored) in [
-            (Some("Edited-Later-4313!"), true),
-            (Some("First-Boot-4313!"), false),
-            (Some(""), false),
-            (None, false),
+        for (value, outcome) in [
+            (Some("Edited-Later-4313!"), AdminPasswordEnv::Ignored),
+            (Some("First-Boot-4313!"), AdminPasswordEnv::InUse),
+            (Some(""), AdminPasswordEnv::NotCompared),
+            (None, AdminPasswordEnv::NotCompared),
         ] {
             assert_eq!(
-                admin_password_env_ignored(&mut conn, value.map(str::to_string))
+                compare_admin_password_env(&mut conn, value.map(str::to_string))
                     .await
                     .expect("compare"),
-                ignored,
+                outcome,
                 "{value:?}"
             );
         }
@@ -5105,20 +5150,28 @@ mod tests {
         assert!(!provision_admin_user(pool, storage, &policy).await.unwrap());
         assert!(!admin_state(pool).await.unwrap().1);
 
-        // Edited afterwards to a well-known default: ignored, gate armed.
+        // Edited afterwards to a well-known default: ignored, since it is not
+        // the account's password (#7430).
         set_only_env(ADMIN_ENV, &[("ADMIN_PASSWORD", "admin")]);
-        assert!(provision_admin_user(pool, storage, &policy).await.unwrap());
+        assert!(!provision_admin_user(pool, storage, &policy).await.unwrap());
         let (hash, must_change) = admin_state(pool).await.unwrap();
-        assert!(must_change);
+        assert!(!must_change);
 
-        // Gate armed, password file present: kept as is.
+        // Setup pending, password file present: kept as is.
+        sqlx::query(
+            "UPDATE users SET must_change_password = true, setup_pending = true \
+             WHERE username = 'admin'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
         let password_file = std::path::Path::new(storage).join("admin.password");
         std::fs::write(&password_file, "kept\n").unwrap();
         set_only_env(ADMIN_ENV, &[]);
         assert!(provision_admin_user(pool, storage, &policy).await.unwrap());
         assert_eq!(std::fs::read_to_string(&password_file).unwrap(), "kept\n");
 
-        // Gate armed, file missing and not writable: the old hash stays.
+        // Setup pending, file missing and not writable: the old hash stays.
         assert!(provision_admin_user(pool, blocked, &policy).await.unwrap());
         assert_eq!(admin_state(pool).await.unwrap().0, hash);
 
@@ -5136,6 +5189,702 @@ mod tests {
         set_only_env(ADMIN_ENV, &[]);
         assert!(armed);
         assert!(fresh.join("admin.password").is_file());
+    }
+
+    // -----------------------------------------------------------------
+    // #7430: a restart while the built-in admin has a password change
+    // pending. Each test boots an instance as run_server does, acts on it
+    // through the real routes and boots it again.
+    // -----------------------------------------------------------------
+
+    const CHOSEN_7430: &str = "Chosen-By-The-Admin-7430!";
+    const FINAL_7430: &str = "Final-Admin-Pass-7430!";
+    const PRESET_7430: &str = "Bootstrap-7430!x";
+
+    /// One instance, on its own database and storage folder.
+    struct Instance {
+        iso: artifact_keeper_backend::testing::IsolatedDb,
+        dir: tempfile::TempDir,
+        config: Config,
+        app: Router,
+    }
+
+    /// What a restart did, and what an anonymous `GET /v2/` answers after it.
+    #[derive(Debug, PartialEq)]
+    struct Restart {
+        armed: bool,
+        password_replaced: bool,
+        password_file_written: bool,
+        docker: u16,
+    }
+
+    /// Nothing changed, and the instance is open.
+    const UNNOTICED: Restart = Restart {
+        armed: false,
+        password_replaced: false,
+        password_file_written: false,
+        docker: 401,
+    };
+
+    /// Nothing changed, and the instance is locked for everybody.
+    const LOCKED: Restart = Restart {
+        armed: true,
+        docker: 403,
+        ..UNNOTICED
+    };
+
+    impl Instance {
+        /// The first boot, with only `env` set. `None` when no database is
+        /// configured.
+        async fn first_boot(env: &[(&str, &str)]) -> Option<Self> {
+            let iso = artifact_keeper_backend::testing::try_isolated_pool().await?;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = Config {
+                storage_path: dir.path().to_string_lossy().into_owned(),
+                password_expiry_days: 30,
+                ..Default::default()
+            };
+            set_only_env(ADMIN_ENV, env);
+            let mut instance = Self {
+                iso,
+                dir,
+                config,
+                app: Router::new(),
+            };
+            instance.boot().await;
+            Some(instance)
+        }
+
+        /// Provision, then serve with the setup gate as provisioning says.
+        async fn boot(&mut self) -> bool {
+            use artifact_keeper_backend::storage::{
+                filesystem::FilesystemStorage, StorageRegistry,
+            };
+            let policy = PasswordPolicyConfig::from_config(&self.config);
+            let armed = provision_admin_user(&self.iso, &self.config.storage_path, &policy)
+                .await
+                .expect("provision_admin_user");
+            let state = api::AppState::new(
+                self.config.clone(),
+                self.iso.pool.clone(),
+                Arc::new(FilesystemStorage::new(&self.config.storage_path)),
+                Arc::new(StorageRegistry::new(
+                    Default::default(),
+                    "filesystem".into(),
+                )),
+            );
+            state
+                .setup_required
+                .store(armed, std::sync::atomic::Ordering::Relaxed);
+            self.app = api::routes::create_router(Arc::new(state));
+            armed
+        }
+
+        async fn restart(&mut self) -> Restart {
+            let (hash, file) = (self.password_hash().await, self.password_file());
+            let armed = self.boot().await;
+            Restart {
+                armed,
+                password_replaced: self.password_hash().await != hash,
+                password_file_written: self.password_file() != file,
+                docker: self.get("/v2/", None).await.0,
+            }
+        }
+
+        async fn restart_twice(&mut self) -> [Restart; 2] {
+            [self.restart().await, self.restart().await]
+        }
+
+        async fn password_hash(&self) -> String {
+            admin_state(&self.iso).await.expect("admin exists").0
+        }
+
+        fn password_file(&self) -> Option<String> {
+            std::fs::read_to_string(self.dir.path().join("admin.password")).ok()
+        }
+
+        /// The generated password an operator reads from `admin.password`.
+        fn written_password(&self) -> String {
+            let file = self.password_file().expect("admin.password");
+            file.lines().next().expect("a first line").to_string()
+        }
+
+        async fn sql(&self, statement: &'static str) {
+            sqlx::raw_sql(statement)
+                .execute(&self.iso.pool)
+                .await
+                .expect(statement);
+        }
+
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            token: Option<&str>,
+            body: serde_json::Value,
+        ) -> (u16, serde_json::Value) {
+            use tower::ServiceExt;
+            let mut request = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header("content-type", "application/json");
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            let request = request
+                .body(axum::body::Body::from(body.to_string()))
+                .expect("request");
+            let response = self.app.clone().oneshot(request).await.expect("response");
+            let status = response.status().as_u16();
+            // streaming-invariant: test harness exempt (small JSON answers).
+            #[allow(clippy::disallowed_methods)]
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .expect("body");
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+
+        async fn get(&self, path: &str, token: Option<&str>) -> (u16, serde_json::Value) {
+            self.send("GET", path, token, serde_json::Value::Null).await
+        }
+
+        async fn sign_in(&self, password: &str) -> (u16, serde_json::Value) {
+            let credentials = serde_json::json!({"username": "admin", "password": password});
+            self.send("POST", "/api/v1/auth/login", None, credentials)
+                .await
+        }
+
+        /// Sign in as `admin` with `password` and replace it by `new`.
+        async fn change_password(&self, password: &str, new: &str) {
+            let (status, session) = self.sign_in(password).await;
+            assert_eq!(status, 200, "sign-in: {session}");
+            let (status, answer) = self
+                .send(
+                    "POST",
+                    "/api/v1/users/me/password",
+                    session["access_token"].as_str(),
+                    serde_json::json!({"current_password": password, "new_password": new}),
+                )
+                .await;
+            assert_eq!(status, 200, "password change: {answer}");
+        }
+
+        /// Finish the setup of a first boot that generated a password.
+        async fn finish_setup(&self) {
+            self.change_password(&self.written_password(), CHOSEN_7430)
+                .await;
+        }
+
+        /// A session of `admin2`, a second local administrator.
+        async fn admin2(&self) -> String {
+            let user: artifact_keeper_backend::models::user::User = sqlx::query_as(
+                "INSERT INTO users (username, email, password_hash, auth_provider, is_admin, \
+                                    password_changed_at, privileges_changed_at) \
+                 VALUES ('admin2', 'admin2@test.local', 'x', 'local', true, \
+                         NOW() - INTERVAL '1 minute', NOW() - INTERVAL '1 minute') \
+                 ON CONFLICT (username) DO UPDATE SET email = EXCLUDED.email \
+                 RETURNING *",
+            )
+            .fetch_one(&self.iso.pool)
+            .await
+            .expect("admin2");
+            AuthService::new(self.iso.pool.clone(), Arc::new(self.config.clone()))
+                .generate_session_tokens(&user)
+                .expect("admin2 session")
+                .access_token
+        }
+
+        /// `admin2` calls `/api/v1/users/{id of admin}{action}`.
+        async fn admin2_on_admin(
+            &self,
+            method: &str,
+            action: &str,
+            body: serde_json::Value,
+        ) -> serde_json::Value {
+            let id: uuid::Uuid =
+                sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+                    .fetch_one(&self.iso.pool)
+                    .await
+                    .expect("admin id");
+            let path = format!("/api/v1/users/{id}{action}");
+            let (status, answer) = self
+                .send(method, &path, Some(&self.admin2().await), body)
+                .await;
+            assert_eq!(status, 200, "{method} {action}: {answer}");
+            answer
+        }
+
+        /// `admin2` resets the password of `admin`; returns the temporary one.
+        async fn reset(&self) -> String {
+            let answer = self
+                .admin2_on_admin("POST", "/password/reset", serde_json::Value::Null)
+                .await;
+            answer["temporary_password"]
+                .as_str()
+                .expect("temporary password")
+                .to_string()
+        }
+
+        async fn force_change(&self) {
+            self.admin2_on_admin("POST", "/force-password-change", serde_json::Value::Null)
+                .await;
+        }
+
+        async fn set_active(&self, active: bool) {
+            self.admin2_on_admin("PATCH", "", serde_json::json!({ "is_active": active }))
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_after_a_reset_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        ak.finish_setup().await;
+        ak.reset().await;
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    /// The same restart as each party sees it: nobody else is refused, and
+    /// `admin` signs in with the temporary password and has to change it.
+    #[tokio::test]
+    async fn restart_after_a_reset_concerns_only_that_account_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        ak.finish_setup().await;
+        let temporary = ak.reset().await;
+        ak.boot().await;
+
+        let (docker, refusal) = ak.get("/v2/", None).await;
+        let (users, _) = ak.get("/api/v1/users", Some(&ak.admin2().await)).await;
+        assert_eq!((docker, users), (401, 200), "{refusal}");
+
+        let (status, session) = ak.sign_in(&temporary).await;
+        assert_eq!(status, 200, "the temporary password signs in: {session}");
+        assert_eq!(session["must_change_password"], true);
+        let token = session["access_token"].as_str();
+        assert_eq!(ak.get("/api/v1/users", token).await.0, 428);
+
+        ak.change_password(&temporary, CHOSEN_7430).await;
+        let (_, session) = ak.sign_in(CHOSEN_7430).await;
+        assert_eq!(session["must_change_password"], false);
+        let token = session["access_token"].as_str();
+        assert_eq!(ak.get("/api/v1/users", token).await.0, 200);
+    }
+
+    #[tokio::test]
+    async fn restart_after_a_reset_with_the_password_file_present_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        let file = ak.password_file().expect("admin.password");
+        ak.finish_setup().await;
+        std::fs::write(ak.dir.path().join("admin.password"), file).expect("put it back");
+        ak.reset().await;
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    #[tokio::test]
+    async fn restart_after_a_forced_change_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        ak.finish_setup().await;
+        ak.force_change().await;
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    #[tokio::test]
+    async fn restart_after_the_password_expired_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        ak.finish_setup().await;
+        ak.sql(
+            "UPDATE users SET created_at = NOW() - INTERVAL '50 days', \
+                              password_changed_at = NOW() - INTERVAL '40 days' \
+             WHERE username = 'admin'",
+        )
+        .await;
+        let (_, session) = ak.sign_in(CHOSEN_7430).await;
+        assert_eq!(session["must_change_password"], true, "expired: {session}");
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    /// A final ADMIN_PASSWORD: there never was a setup to finish.
+    #[tokio::test]
+    async fn restart_after_a_reset_of_the_env_password_7430() {
+        let Some(mut ak) = Instance::first_boot(&[("ADMIN_PASSWORD", FINAL_7430)]).await else {
+            return;
+        };
+        ak.reset().await;
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    #[tokio::test]
+    async fn restart_after_a_forced_change_of_the_env_password_7430() {
+        let Some(mut ak) = Instance::first_boot(&[("ADMIN_PASSWORD", FINAL_7430)]).await else {
+            return;
+        };
+        ak.force_change().await;
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    /// Only the variable still holds the well-known password.
+    #[tokio::test]
+    async fn restart_after_the_well_known_env_password_was_changed_7430() {
+        let Some(mut ak) = Instance::first_boot(&[("ADMIN_PASSWORD", "admin1234")]).await else {
+            return;
+        };
+        ak.change_password("admin1234", CHOSEN_7430).await;
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    #[tokio::test]
+    async fn restart_after_a_reset_of_the_preset_password_7430() {
+        let preset = [(INITIAL_ADMIN_PASSWORD_ENV, PRESET_7430)];
+        let Some(mut ak) = Instance::first_boot(&preset).await else {
+            return;
+        };
+        ak.change_password(PRESET_7430, CHOSEN_7430).await;
+        ak.reset().await;
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    /// Reactivating an admin re-arms the gate at once (#3723), but only for a
+    /// setup.
+    #[tokio::test]
+    async fn reactivation_after_a_reset_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        ak.finish_setup().await;
+        ak.set_active(false).await;
+        ak.reset().await;
+        ak.set_active(true).await;
+        let (docker, refusal) = ak.get("/v2/", None).await;
+        assert_eq!(docker, 401, "without a restart: {refusal}");
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    /// Deleted, and created again with a generated password by `admin2`.
+    #[tokio::test]
+    async fn restart_after_admin_was_created_again_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        ak.finish_setup().await;
+        ak.admin2_on_admin("DELETE", "", serde_json::Value::Null)
+            .await;
+        let (status, created) = ak
+            .send(
+                "POST",
+                "/api/v1/users",
+                Some(&ak.admin2().await),
+                serde_json::json!({
+                    "username": "admin", "email": "again@test.local", "is_admin": true
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{created}");
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    /// Setup ended by clearing the flag in SQL, so no handler ever ran.
+    #[tokio::test]
+    async fn restart_after_the_flag_was_cleared_by_hand_and_a_forced_change_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        ak.sql("UPDATE users SET must_change_password = false WHERE username = 'admin'")
+            .await;
+        ak.force_change().await;
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    // The other half: a setup nobody finished stays locked.
+
+    /// Restart, find the instance locked with the credential it had, and
+    /// finish the setup with it.
+    async fn stays_locked_until_changed(ak: &mut Instance, password: &str) {
+        assert_eq!(ak.restart().await, LOCKED);
+        let (status, refusal) = ak.get("/api/v1/repositories", None).await;
+        assert_eq!(status, 403);
+        assert_eq!(refusal["error"], "SETUP_REQUIRED", "{refusal}");
+        ak.change_password(password, CHOSEN_7430).await;
+        assert_eq!(ak.get("/v2/", None).await.0, 401, "setup is finished");
+    }
+
+    #[tokio::test]
+    async fn unfinished_setup_stays_locked_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        let password = ak.written_password();
+        assert_eq!(ak.restart_twice().await, [LOCKED; 2]);
+        stays_locked_until_changed(&mut ak, &password).await;
+        assert_eq!(ak.restart().await, UNNOTICED, "finished for good");
+    }
+
+    #[tokio::test]
+    async fn unfinished_setup_with_a_lost_password_file_gets_a_new_password_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        let lost = ak.written_password();
+        std::fs::remove_file(ak.dir.path().join("admin.password")).expect("lose it");
+        let regenerated = Restart {
+            password_replaced: true,
+            password_file_written: true,
+            ..LOCKED
+        };
+        assert_eq!(ak.restart().await, regenerated);
+        assert_eq!(ak.sign_in(&lost).await.0, 401, "the lost password is void");
+        let password = ak.written_password();
+        stays_locked_until_changed(&mut ak, &password).await;
+    }
+
+    #[tokio::test]
+    async fn unfinished_setup_with_a_preset_password_stays_locked_7430() {
+        let preset = [(INITIAL_ADMIN_PASSWORD_ENV, PRESET_7430)];
+        let Some(mut ak) = Instance::first_boot(&preset).await else {
+            return;
+        };
+        stays_locked_until_changed(&mut ak, PRESET_7430).await;
+    }
+
+    #[tokio::test]
+    async fn unfinished_setup_with_a_well_known_password_stays_locked_7430() {
+        let Some(mut ak) = Instance::first_boot(&[("ADMIN_PASSWORD", "admin1234")]).await else {
+            return;
+        };
+        stays_locked_until_changed(&mut ak, "admin1234").await;
+    }
+
+    /// Demo mode lets a well-known password through; leaving it locks.
+    #[tokio::test]
+    async fn leaving_demo_mode_with_a_well_known_password_locks_7430() {
+        let demo = [("ADMIN_PASSWORD", "admin"), ("DEMO_MODE", "true")];
+        let Some(mut ak) = Instance::first_boot(&demo).await else {
+            return;
+        };
+        assert_eq!(ak.restart().await, UNNOTICED, "still in demo mode");
+        set_only_env(ADMIN_ENV, &demo[..1]);
+        stays_locked_until_changed(&mut ak, "admin").await;
+    }
+
+    /// The same after someone forced a change in demo mode, which says nothing
+    /// about the password itself.
+    #[tokio::test]
+    async fn a_forced_change_does_not_excuse_a_well_known_password_7430() {
+        let demo = [("ADMIN_PASSWORD", "admin"), ("DEMO_MODE", "true")];
+        let Some(mut ak) = Instance::first_boot(&demo).await else {
+            return;
+        };
+        ak.force_change().await;
+        assert_eq!(ak.restart().await, UNNOTICED, "still in demo mode");
+        set_only_env(ADMIN_ENV, &demo[..1]);
+        stays_locked_until_changed(&mut ak, "admin").await;
+    }
+
+    /// Nobody could make the change while `admin` is deactivated, so the gate
+    /// waits until it is reactivated (#3723).
+    #[tokio::test]
+    async fn a_well_known_password_of_a_deactivated_admin_locks_on_reactivation_7430() {
+        let demo = [("ADMIN_PASSWORD", "admin"), ("DEMO_MODE", "true")];
+        let Some(mut ak) = Instance::first_boot(&demo).await else {
+            return;
+        };
+        ak.set_active(false).await;
+        set_only_env(ADMIN_ENV, &demo[..1]);
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+        ak.set_active(true).await;
+        assert_eq!(ak.get("/v2/", None).await.0, 403);
+    }
+
+    /// A replica on the previous release does not know the marker: when setup
+    /// is finished through it, the marker stays behind.
+    #[tokio::test]
+    async fn a_marker_left_by_the_previous_release_is_cleared_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        ak.sql("UPDATE users SET must_change_password = false WHERE username = 'admin'")
+            .await;
+        assert_eq!(ak.restart().await, UNNOTICED);
+        // The next change it forces is an ordinary one.
+        ak.sql("UPDATE users SET must_change_password = true WHERE username = 'admin'")
+            .await;
+        assert_eq!(ak.restart().await, UNNOTICED);
+    }
+
+    /// Restored as backup_service does it, from a backup without the marker.
+    #[tokio::test]
+    async fn restart_after_a_restore_from_an_older_backup_7430() {
+        let Some(mut ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        ak.finish_setup().await;
+        ak.reset().await;
+        ak.sql(
+            "CREATE TABLE backup AS SELECT to_jsonb(u) - 'setup_pending' AS admin \
+                 FROM users u WHERE username = 'admin'; \
+             DELETE FROM users WHERE username = 'admin'; \
+             INSERT INTO users SELECT restored.* \
+                 FROM backup, jsonb_populate_record(NULL::users, admin) AS restored",
+        )
+        .await;
+        assert_eq!(ak.restart_twice().await, [UNNOTICED; 2]);
+    }
+
+    /// Another replica finishes the setup while this one starts: the password
+    /// chosen there is not replaced by a generated one.
+    #[tokio::test]
+    async fn a_start_while_setup_is_being_finished_keeps_the_new_password_7430() {
+        let Some(ak) = Instance::first_boot(&[]).await else {
+            return;
+        };
+        std::fs::remove_file(ak.dir.path().join("admin.password")).expect("not on this replica");
+        let mut change = ak.iso.pool.begin().await.expect("begin");
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *change)
+            .await
+            .expect("pid");
+        sqlx::query(
+            "UPDATE users SET password_hash = 'chosen', must_change_password = false, \
+                              setup_pending = false \
+             WHERE username = 'admin'",
+        )
+        .execute(&mut *change)
+        .await
+        .expect("change on the other replica");
+
+        let policy = PasswordPolicyConfig::from_config(&ak.config);
+        let start = provision_admin_user(&ak.iso, &ak.config.storage_path, &policy);
+        let commit = async {
+            let waiting = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                                         WHERE $1 = ANY(pg_blocking_pids(pid)))";
+            while !sqlx::query_scalar::<_, bool>(waiting)
+                .bind(pid)
+                .fetch_one(&ak.iso.pool)
+                .await
+                .expect("who waits")
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            change.commit().await.expect("commit");
+        };
+        let limit = std::time::Duration::from_secs(60);
+        let (armed, ()) = tokio::time::timeout(limit, async { tokio::join!(start, commit) })
+            .await
+            .expect("the start waits for the change");
+
+        assert_eq!(ak.password_hash().await, "chosen");
+        assert!(!armed.expect("provision_admin_user"));
+        assert_eq!(ak.password_file(), None);
+    }
+
+    /// The way back in when the password of `admin` is lost and there is no
+    /// other admin, as docs/two-factor-and-passwords.md describes it.
+    #[tokio::test]
+    async fn a_lost_admin_password_can_be_replaced_7430() {
+        let preset = [(INITIAL_ADMIN_PASSWORD_ENV, PRESET_7430)];
+        let Some(mut ak) = Instance::first_boot(&preset).await else {
+            return;
+        };
+        ak.change_password(PRESET_7430, CHOSEN_7430).await;
+        ak.sql(
+            "UPDATE users SET must_change_password = true, setup_pending = true \
+             WHERE username = 'admin';",
+        )
+        .await;
+        assert_eq!(ak.restart().await, LOCKED, "a preset: none is generated");
+        set_only_env(ADMIN_ENV, &[]);
+        ak.boot().await;
+        let password = ak.written_password();
+        stays_locked_until_changed(&mut ak, &password).await;
+        assert_eq!(ak.restart().await, UNNOTICED);
+    }
+
+    /// Migration 497 on a database of the previous release: it marks a setup
+    /// that nobody finished, and no other pending change.
+    #[tokio::test]
+    async fn migration_497_marks_only_an_unfinished_setup_7430() {
+        const MIGRATION: &str = include_str!("../migrations/497_users_setup_pending.sql");
+        // `admin` as the previous release provisions it.
+        const PROVISIONED: &str = "ALTER TABLE users DROP COLUMN setup_pending; \
+             INSERT INTO users (username, email, password_hash, is_admin, must_change_password, \
+                                auth_provider) \
+             VALUES ('admin', 'admin@localhost', 'x', true, true, 'local')";
+        // What can have happened since.
+        const SIGNED_IN: &str = "UPDATE users SET last_login_at = NOW() WHERE username = 'admin'";
+        const PASSWORD_SET: &str = "UPDATE users SET password_changed_at = \
+             created_at + INTERVAL '1 second' WHERE username = 'admin'";
+        // `admin` is older than migration 076, which added the column.
+        const BEFORE_076: &str = "UPDATE users SET created_at = created_at - INTERVAL '1 year', \
+             password_changed_at = (SELECT installed_on FROM _sqlx_migrations \
+                                    WHERE version = 76) \
+             WHERE username = 'admin'";
+        const FLAG_CLEARED: &str =
+            "UPDATE users SET must_change_password = false WHERE username = 'admin'";
+        const DEMOTED: &str = "UPDATE users SET is_admin = false WHERE username = 'admin'";
+        const RENAMED: &str = "UPDATE users SET username = 'root' WHERE username = 'admin'";
+        const FEDERATED: &str = "UPDATE users SET auth_provider = 'oidc', external_id = 'sub-1' \
+             WHERE username = 'admin'";
+        const LOCAL_ADMIN: &str = "INSERT INTO users (username, email, is_admin) \
+             VALUES ('admin2', 'admin2@test.local', true)";
+        const SSO_ADMIN: &str = "INSERT INTO users (username, email, auth_provider, external_id, \
+                                                    is_admin) \
+             VALUES ('sso', 'sso@test.local', 'oidc', 'sub-2', true)";
+        const REPOSITORY: &str = "INSERT INTO repositories (key, name, format, repo_type, \
+                                                            storage_path) \
+             VALUES ('r', 'r', 'generic', 'local', '/r')";
+
+        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        for (since, pending) in [
+            (&[][..], true),
+            (&[SIGNED_IN], true),
+            // An SSO-only instance that provisioned `admin` later.
+            (&[SSO_ADMIN, REPOSITORY], true),
+            (&[BEFORE_076], true),
+            (&[BEFORE_076, SIGNED_IN, REPOSITORY], false),
+            (&[BEFORE_076, PASSWORD_SET], false),
+            // Changed or reset, and flagged again.
+            (&[PASSWORD_SET], false),
+            // A final ADMIN_PASSWORD, then a forced change or an expiry.
+            (&[SIGNED_IN, REPOSITORY], false),
+            (&[LOCAL_ADMIN], false),
+            (&[FLAG_CLEARED], false),
+            (&[DEMOTED], false),
+            (&[RENAMED], false),
+            (&[FEDERATED], false),
+        ] {
+            let mut tx = iso.pool.begin().await.expect("begin");
+            for statement in [&[PROVISIONED], since].concat() {
+                sqlx::raw_sql(statement)
+                    .execute(&mut *tx)
+                    .await
+                    .expect(statement);
+            }
+            for run in ["first run", "second run"] {
+                sqlx::raw_sql(MIGRATION)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("migration 497");
+                let marked: Vec<String> =
+                    sqlx::query_scalar("SELECT username FROM users WHERE setup_pending")
+                        .fetch_all(&mut *tx)
+                        .await
+                        .expect("marked users");
+                let expected: &[&str] = if pending { &["admin"] } else { &[] };
+                assert_eq!(marked, expected, "{since:?}, {run}");
+            }
+            tx.rollback().await.expect("rollback");
+        }
     }
 
     #[test]
