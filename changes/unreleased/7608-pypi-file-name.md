@@ -1,8 +1,8 @@
 ---
 section: Security
-issues: []
+issues: [#7608]
 ---
-- **A hosted PyPI repository could serve other bytes, uploaded later, for a released file** (GHSA-wprr-wrrq-4m66). An upload did not have to be named after its project and version, and a download looked the file up by its name alone. A user with write access could store other bytes for `proj-6.0.tar.gz` as version `6.0.0` or under another project, and pip could then install them.
+- **A hosted PyPI repository could serve other bytes, uploaded later, for a released file** (#7608, GHSA-wprr-wrrq-4m66). An upload did not have to be named after its project and version, and a download looked the file up by its name alone. A user with write access could store other bytes for `proj-6.0.tar.gz` as version `6.0.0` or under another project, and pip could then install them.
 
   A twine upload of a wheel, `.tar.gz` or `.zip` is now refused with 400 when its file name does not spell the project and version it is uploaded as. This includes the platform archives of `bdist_dumb`, such as `proj-1.0.linux-x86_64.tar.gz`. A release file that a PyPI, Poetry or Jupyter repository already holds with other bytes is refused with 409 on every route: twine, a plain PUT, chunked upload, replication, promotion and approved promotion. Another spelling of the same file counts as that file, for example `Proj-6.0.tar.gz` or `proj-6.0.0.tar.gz`. So does a file that was deleted earlier. Other uploads work as before.
 
