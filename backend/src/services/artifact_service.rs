@@ -59,6 +59,7 @@ pub(crate) const ENQUEUE_DELETE_SYNC_TASKS_SQL: &str = r#"
                   AND prs.sync_enabled = true
                 ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
                     status = 'pending',
+                    created_at = NOW(),
                     retry_count = 0,
                     redrive_count = 0,
                     redrive_after = NULL,
@@ -118,6 +119,7 @@ pub(crate) const ENQUEUE_DELETE_SYNC_TASKS_BATCH_SQL: &str = r#"
                 ORDER BY pi.id, a.id
                 ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
                     status = 'pending',
+                    created_at = NOW(),
                     retry_count = 0,
                     redrive_count = 0,
                     redrive_after = NULL,
@@ -163,6 +165,103 @@ pub struct ContentDigests {
 pub struct CommitMetadata<'a> {
     pub format: &'a str,
     pub metadata: serde_json::Value,
+}
+
+/// The `reverse(path)` range of every path ending in `/<path_suffix>`, for
+/// `reverse(path) ~>=~ $low AND reverse(path) ~<~ $high`. Unlike
+/// `LIKE $2 || '%'`, the range is an index condition on
+/// `idx_artifacts_repo_reverse_path` under a generic plan too, where the
+/// planner cannot read a prefix out of a bound pattern. `low` ends in `/`, and
+/// `high` is `low` with that `/` raised to the next byte, `0`.
+pub(crate) fn reverse_suffix_range(path_suffix: &str) -> (String, String) {
+    let reversed: String = path_suffix.chars().rev().collect();
+    (format!("{reversed}/"), format!("{reversed}0"))
+}
+
+/// GHSA-wprr-wrrq-4m66: a PyPI release file keeps one set of bytes per
+/// repository. Refuse the row this transaction wrote at `path` when the
+/// repository holds the same file of the project with other bytes at another
+/// path: live, in the trash, or reserved by the release ledger. The same file is
+/// the same file name, or another spelling of it
+/// ([`release_file_key`](crate::formats::pypi::PypiHandler::release_file_key)).
+/// The path itself is the release checks' to judge.
+///
+/// `name` is the row's name; a row that records no project is named after its
+/// file. The lock makes two uploads of one file under two paths take turns, so
+/// call it after the row is written and with nothing but database work left.
+pub(crate) async fn claim_pypi_file(
+    tx: &mut sqlx::PgConnection,
+    repository_id: Uuid,
+    path: &str,
+    name: &str,
+    checksum_sha256: &str,
+) -> Result<()> {
+    use crate::formats::pypi::PypiHandler;
+    let filename = path.rsplit('/').next().unwrap_or(path);
+    if !PypiHandler::is_distribution_filename(filename) {
+        return Ok(());
+    }
+    let project = PypiHandler::parse_filename(filename)
+        .ok()
+        .filter(|_| name == filename)
+        .and_then(|info| info.name)
+        .map_or_else(
+            || PypiHandler::normalize_name(name),
+            |spelled| PypiHandler::normalize_name(&spelled),
+        );
+    let key = PypiHandler::release_file_key(filename, &project);
+    let db_err = |e: sqlx::Error| AppError::Database(e.to_string());
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("pypi-file\u{1f}{repository_id}\u{1f}{key}"))
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+
+    // Every arm is an index condition: the live rows ending in the file name,
+    // the project's rows (trashed ones too), and its reserved releases.
+    let (low, high) = reverse_suffix_range(filename);
+    let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT path::text, name::text, checksum_sha256::text, true FROM artifacts \
+         WHERE repository_id = $1 AND is_deleted = false \
+           AND reverse(path) ~>=~ $2 AND reverse(path) ~<~ $3 \
+         UNION ALL \
+         SELECT path::text, name::text, checksum_sha256::text, true FROM artifacts \
+         WHERE repository_id = $1 AND is_deleted = false AND path = $4 \
+         UNION ALL \
+         SELECT path::text, name::text, checksum_sha256::text, NOT is_deleted FROM artifacts \
+         WHERE repository_id = $1 AND name = ANY($5) \
+         UNION ALL \
+         SELECT path, name, checksum_sha256, false FROM released_artifact_ledger \
+         WHERE repository_id = $1 AND LOWER(name) = ANY($6)",
+    )
+    .bind(repository_id)
+    .bind(&low)
+    .bind(&high)
+    .bind(filename)
+    .bind(vec![project.clone(), filename.to_string()])
+    .bind(vec![project.clone(), filename.to_lowercase()])
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?;
+
+    let taken = rows
+        .into_iter()
+        .find(|(other_path, other_name, other_checksum, _)| {
+            let other = other_path.rsplit('/').next().unwrap_or(other_path);
+            other_path != path
+                && !other_checksum
+                    .trim()
+                    .eq_ignore_ascii_case(checksum_sha256.trim())
+                && (other_name == other || PypiHandler::normalize_name(other_name) == project)
+                && PypiHandler::release_file_key(other, &project) == key
+        });
+    match taken {
+        None => Ok(()),
+        Some((_, _, _, true)) => Err(AppError::Conflict("File already exists".to_string())),
+        Some((reserved, _, _, false)) => Err(AppError::Conflict(
+            crate::services::release_ledger::reserved_release_message(&reserved),
+        )),
+    }
 }
 
 /// Who writes an upload's package catalog row (`packages` /
@@ -259,6 +358,8 @@ struct PriorRow {
 ///    INCLUDING soft-deleted rows and reject the swap. Identical-bytes
 ///    republish (idempotent undelete) and genuinely in-place-rewritten index
 ///    files (`maven-metadata.xml`, npm packument, ...) proceed unchanged.
+///    With no row at all, the release storage GC recorded when it removed
+///    the tombstone stands in for it (GHSA-2f3m-rx6c-qp6f).
 ///
 /// `repo` is `None` only when the repository row could not be read. The
 /// versioning opt-in then cannot be established, so check 1 runs with
@@ -332,13 +433,29 @@ pub(crate) async fn enforce_path_immutability_with(
     // classifier marks it immutable, or the prior row was published as a
     // versioned artifact (version IS NOT NULL). A path-less, version-less
     // generic blob remains freely replaceable.
-    if let Some(prior) = prior {
-        let is_released = prior.version.is_some()
-            || crate::services::cache_classifier::classify(&repo.format, path).is_immutable();
-        if is_released && !prior.checksum_sha256.eq_ignore_ascii_case(checksum_sha256) {
-            return Err(AppError::Conflict(
-                "Artifact version already exists and is immutable".to_string(),
-            ));
+    match prior {
+        Some(prior) => {
+            let is_released = crate::services::release_ledger::is_release_row(
+                &repo.format,
+                path,
+                prior.version.as_deref(),
+            );
+            if is_released && !prior.checksum_sha256.eq_ignore_ascii_case(checksum_sha256) {
+                return Err(AppError::Conflict(
+                    "Artifact version already exists and is immutable".to_string(),
+                ));
+            }
+        }
+        // GHSA-2f3m-rx6c-qp6f: no row, but storage GC may have removed a
+        // trashed release here and recorded it.
+        None => {
+            crate::services::release_ledger::refuse_other_bytes(
+                db,
+                repository_id,
+                path,
+                checksum_sha256,
+            )
+            .await?
         }
     }
 
@@ -509,7 +626,7 @@ impl From<&Artifact> for ArtifactInfo {
 /// redundant-but-successful write into a failed upload, so a failed probe
 /// falls back to writing. A backend that is genuinely down still surfaces its
 /// error from the write itself.
-async fn dedup_probe(storage: &dyn StorageBackend, storage_key: &str) -> bool {
+pub(crate) async fn dedup_probe(storage: &dyn StorageBackend, storage_key: &str) -> bool {
     match storage.content_already_stored(storage_key).await {
         Ok(exists) => exists,
         Err(e) => {
@@ -565,6 +682,54 @@ pub(crate) async fn record_replaced_object_gc_candidate_at(
     .execute(&mut **tx)
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// [`record_replaced_object_gc_candidate`] for an object a refused promotion
+/// copied, without creating or renewing a delete lease.
+///
+/// The trigger of migration 302 reads a moved `recorded_at` as a lease, which
+/// refuses every write of the key for 15 minutes. After a promotion refused
+/// because of a lease, that would extend the lease it was refused for, and the
+/// owner could no longer drop the row, which it finds by its own `leased_at`.
+///
+/// The first statement leaves `recorded_at` as it is, so it only locks the row
+/// (or inserts it) and reads the lease. The grace window restarts in the second,
+/// where the trigger sets `leased_at`, and the third puts the lease that was
+/// read back. The row stays locked in between, so no lease is lost.
+pub(crate) async fn record_unrecorded_copy_gc_candidate(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    repo: &Repository,
+    storage_key: &str,
+) -> Result<()> {
+    let scope =
+        crate::services::storage_gc_service::oci_gc_candidate_scope(&repo.storage_location());
+    let (id, leased_at): (i64, Option<chrono::DateTime<chrono::Utc>>) = sqlx::query_as(
+        "INSERT INTO oci_gc_candidates \
+             (storage_key, storage_backend, storage_path, source_repository_id) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (storage_backend, storage_path, storage_key) \
+             DO UPDATE SET recorded_at = oci_gc_candidates.recorded_at \
+         RETURNING id, leased_at",
+    )
+    .bind(storage_key)
+    .bind(&scope.backend)
+    .bind(&scope.path)
+    .bind(repo.id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query("UPDATE oci_gc_candidates SET recorded_at = NOW() WHERE id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    sqlx::query("UPDATE oci_gc_candidates SET leased_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(leased_at)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(())
 }
 
@@ -791,13 +956,19 @@ pub(crate) async fn guard_cas_key_for_commit(
     }
 }
 
+const CAS_KEY_BUSY_MESSAGE: &str =
+    "Identical content is being removed by storage garbage collection; retry the upload";
+
 /// The retryable answer when an upload cannot be committed safely while a
 /// storage GC delete of its content holds the key (#4980).
 pub(crate) fn cas_key_busy_error() -> AppError {
-    AppError::ServiceUnavailable(
-        "Identical content is being removed by storage garbage collection; retry the upload"
-            .to_string(),
-    )
+    AppError::ServiceUnavailable(CAS_KEY_BUSY_MESSAGE.to_string())
+}
+
+/// Whether `error` is the retryable GC-busy refusal from
+/// [`cas_key_busy_error`] (#6969).
+pub(crate) fn is_cas_key_busy(error: &AppError) -> bool {
+    matches!(error, AppError::ServiceUnavailable(m) if m == CAS_KEY_BUSY_MESSAGE)
 }
 
 /// The outcome of [`begin_guarded_cas_commit`].
@@ -841,6 +1012,30 @@ pub(crate) async fn begin_guarded_cas_commit(
                 backoff = (backoff * 2).min(std::time::Duration::from_millis(500));
             }
         }
+    }
+}
+
+/// Wait until no storage GC delete of `storage_key` is in flight, then
+/// release the guard without committing a row (#6969). Writers that must put
+/// bytes before their row exists (backup restore) call this before writing
+/// and re-check the object after the row commits; the guard slot is never
+/// held across the write itself (see [`guard_cas_key_for_commit`]).
+/// Shares [`CAS_COMMIT_GC_WAIT`] and the retry loop of
+/// [`begin_guarded_cas_commit`] so the two cannot drift apart.
+pub(crate) async fn wait_for_cas_gc_delete(
+    db: &PgPool,
+    storage: &dyn StorageBackend,
+    location: &crate::storage::StorageLocation,
+    storage_key: &str,
+) -> Result<()> {
+    match begin_guarded_cas_commit(db, storage, location, storage_key).await? {
+        GuardedCasCommit::Ready(tx) => {
+            tx.rollback()
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            Ok(())
+        }
+        GuardedCasCommit::Missing => Ok(()),
     }
 }
 
@@ -1939,6 +2134,19 @@ impl ArtifactService {
                 replaces_current = live.is_some() && precondition.replaces_current();
                 replaced_key = live.map(|(_, key, _)| key);
             }
+            // GHSA-2f3m-rx6c-qp6f: the release-immutability backstop
+            // (`enforce_path_immutability` check 2) re-applied in the upsert,
+            // so a tombstone trashed after the preflight read is not revived
+            // with different bytes. Same rule: a released tombstone (versioned,
+            // or a structurally immutable path) only comes back with its own
+            // bytes.
+            let guard_released_tombstone = !versioning_active
+                && repo_for_upload.as_ref().is_some_and(|r| {
+                    !crate::services::cache_classifier::is_explicitly_mutable_index(&r.format, path)
+                });
+            let released_path = repo_for_upload.as_ref().is_some_and(|r| {
+                crate::services::cache_classifier::classify_stored(&r.format, path).is_immutable()
+            });
             // Create artifact record.
             //
             // `ON CONFLICT DO UPDATE` re-uploads must refresh sha1/md5 in
@@ -2005,6 +2213,10 @@ impl ArtifactService {
                     OR artifacts.version IS DISTINCT FROM EXCLUDED.version
                     OR $13)
                   AND (NOT $14 OR artifacts.is_deleted)
+                  AND (NOT artifacts.is_deleted
+                    OR NOT $15
+                    OR (artifacts.version IS NULL AND NOT $16)
+                    OR LOWER(artifacts.checksum_sha256) = LOWER(EXCLUDED.checksum_sha256))
                 RETURNING
                     id, repository_id, path, name, version, size_bytes,
                     checksum_sha256, checksum_md5, checksum_sha1,
@@ -2025,13 +2237,27 @@ impl ArtifactService {
                 uploaded_by,
                 versioning_active,
                 replaces_current,
-                expect_absent
+                expect_absent,
+                guard_released_tombstone,
+                released_path
             )
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
             match artifact {
                 Some(artifact) => {
+                    // GHSA-2f3m-rx6c-qp6f: storage GC may have removed the
+                    // tombstone here (and recorded the release) between the
+                    // preflight and this upsert, which waited on its lock.
+                    if guard_released_tombstone {
+                        crate::services::release_ledger::refuse_other_bytes_after_write(
+                            &mut tx,
+                            repository_id,
+                            path,
+                            checksum_sha256,
+                        )
+                        .await?;
+                    }
                     // #4186: an `If-Match` replace on a repository without
                     // revision history leaves the old object with no row.
                     // Hand its key to storage GC's candidate sweep, which
@@ -2085,6 +2311,17 @@ impl ArtifactService {
             crate::services::index_time::adopt_replicated(&mut tx, artifact.id, at)
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
+        }
+
+        // GHSA-wprr-wrrq-4m66: every route into a repository the PyPI index
+        // serves, also one that carries no format metadata (a peer's PUT). A
+        // repository row that could not be read counts as one.
+        if repo_for_upload
+            .as_ref()
+            .is_none_or(|repo| repo.format.handler_key() == "pypi")
+            || commit_metadata.as_ref().is_some_and(|m| m.format == "pypi")
+        {
+            claim_pypi_file(&mut tx, repository_id, path, name, checksum_sha256).await?;
         }
 
         // #6317: format metadata the package is served from commits with its
@@ -3432,6 +3669,41 @@ impl ArtifactService {
         Ok(())
     }
 
+    /// The peer side of a committed soft delete: cancel the artifact's waiting
+    /// pushes, which the delete supersedes, and with `enqueue` queue a delete
+    /// to every eligible peer.
+    ///
+    /// This runs after the delete committed, so a restore can come first. The
+    /// row lock waits for a restore that is in progress, and a row that is live
+    /// again is left alone: the restore queued a push that must not be
+    /// cancelled, and a delete now would take the live artifact off the peers.
+    /// A restore that comes later waits for this transaction and then
+    /// supersedes its delete. Lock order is the `artifacts` row, then its
+    /// `sync_tasks` rows, as in the restore.
+    async fn settle_peer_tasks_of_delete(&self, id: Uuid, enqueue: bool) -> sqlx::Result<()> {
+        let mut tx = self.db.begin().await?;
+        let still_deleted: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM artifacts WHERE id = $1 AND is_deleted = true FOR SHARE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if still_deleted.is_none() {
+            return Ok(());
+        }
+        sqlx::query(CANCEL_SUPERSEDED_PUSH_TASKS_SQL)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if enqueue {
+            sqlx::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await
+    }
+
     /// Post-commit side effects of a delete. Every step is best-effort and
     /// never fails the delete, so this deliberately runs AFTER the caller's
     /// COMMIT: none of it may hold the transaction open, and the audit write
@@ -3449,34 +3721,11 @@ impl ArtifactService {
     ) {
         let id = artifact.id;
 
-        // A delete supersedes any upload retries for the same artifact.
-        let _ = sqlx::query(CANCEL_SUPERSEDED_PUSH_TASKS_SQL)
-            .bind(id)
-            .execute(&self.db)
+        if let Err(e) = self
+            .settle_peer_tasks_of_delete(id, enqueue_sync_tasks)
             .await
-            .map_err(|e| {
-                tracing::warn!(
-                    "Failed to cancel superseded push sync tasks for artifact {}: {}",
-                    id,
-                    e
-                );
-                e
-            });
-
-        // Enqueue delete sync tasks for all eligible peers (non-blocking)
-        if enqueue_sync_tasks {
-            let _ = sqlx::query(ENQUEUE_DELETE_SYNC_TASKS_SQL)
-                .bind(id)
-                .execute(&self.db)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(
-                        "Failed to enqueue delete sync tasks for artifact {}: {}",
-                        id,
-                        e
-                    );
-                    e
-                });
+        {
+            tracing::warn!("Failed to queue the peer deletes of artifact {id}: {e}");
         }
 
         // Best-effort audit trail (#2366): record artifact deletion (soft
@@ -4965,6 +5214,107 @@ mod tests {
         );
     }
 
+    /// GHSA-2f3m-rx6c-qp6f: a released row trashed after the preflight read
+    /// (an admin delete racing the upload) is not revived by the upsert with
+    /// different bytes. The commit step is driven directly, past the
+    /// preflight, as the race leaves it; the identical bytes still revive.
+    #[tokio::test]
+    async fn upsert_does_not_revive_released_tombstone_with_other_bytes() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _key, storage_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let svc = ArtifactService::new(
+            pool.clone(),
+            Arc::new(crate::storage::filesystem::FilesystemStorage::new(
+                storage_dir.clone(),
+            )),
+        );
+        let (old_data, new_data) = (
+            Bytes::from_static(b"released tool bytes"),
+            Bytes::from_static(b"swapped tool bytes!"),
+        );
+        let old_sha = ArtifactService::calculate_sha256(&old_data);
+        let new_sha = ArtifactService::calculate_sha256(&new_data);
+        for data in [&old_data, &new_data] {
+            let key = ArtifactService::storage_key_from_checksum(
+                &ArtifactService::calculate_sha256(data),
+            );
+            svc.storage
+                .put(&key, data.clone())
+                .await
+                .expect("store object");
+        }
+        sqlx::query(
+            "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, is_deleted) \
+             VALUES ($1, 'tool/1.0/tool.bin', 'tool', '1.0', 1, $2, \
+             'application/octet-stream', $3, true)",
+        )
+        .bind(repo_id)
+        .bind(&old_sha)
+        .bind(ArtifactService::storage_key_from_checksum(&old_sha))
+        .execute(&pool)
+        .await
+        .expect("insert tombstone");
+        let repo = svc.repo_service.get_by_id(repo_id).await.ok();
+        let commit = |sha: String, data: Bytes| {
+            let (svc, repo) = (&svc, repo.clone());
+            async move {
+                svc.finalize_upload(
+                    repo,
+                    repo_id,
+                    "tool/1.0/tool.bin",
+                    "tool",
+                    Some("1.0"),
+                    "application/octet-stream",
+                    data.len() as i64,
+                    &sha,
+                    &"c".repeat(40),
+                    &"d".repeat(32),
+                    &ArtifactService::storage_key_from_checksum(&sha),
+                    None,
+                    false,
+                    CatalogRegistration::Caller,
+                    None,
+                    CasRewrite::Bytes(data),
+                    None,
+                    None,
+                )
+                .await
+            }
+        };
+
+        let swapped = commit(new_sha.clone(), new_data.clone()).await;
+        let after_swap: (String, bool) = sqlx::query_as(
+            "SELECT checksum_sha256, is_deleted FROM artifacts WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let revived = commit(old_sha.clone(), old_data.clone()).await;
+        let _ = sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+
+        assert!(
+            matches!(swapped, Err(AppError::Conflict(_))),
+            "different bytes over a released tombstone: {swapped:?}"
+        );
+        assert_eq!(after_swap, (old_sha.clone(), true), "tombstone untouched");
+        let revived = revived.expect("identical bytes revive the tombstone");
+        assert_eq!(revived.checksum_sha256, old_sha);
+        assert!(!revived.is_deleted);
+    }
+
     /// #4832: concurrent uploads to one free path must agree on a single
     /// winner. The live-overwrite check ran before the bytes were stored and
     /// outside the commit transaction, so every racer passed it, every one
@@ -6412,6 +6762,83 @@ mod tests {
             .await;
         tdh::cleanup(&pool, repo_id, user_id).await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The peer side of a delete runs after its commit. When a restore came in
+    /// between, the row is live and its push must neither be cancelled nor
+    /// followed by a delete. While the row is trashed both happen.
+    #[tokio::test]
+    async fn peer_tasks_of_a_delete_leave_a_restored_artifact_alone() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::peer_instance_service::{PeerInstanceService, ReplicationMode};
+        for restored in [true, false] {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let (user_id, _) = tdh::create_user(&pool).await;
+            let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+            let peer_id = tdh::register_test_peer(&pool, "delete-restored", "t").await;
+            let peers = PeerInstanceService::new(pool.clone());
+            peers
+                .assign_repository(
+                    peer_id,
+                    repo_id,
+                    true,
+                    Some(ReplicationMode::Push),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let artifact_id: Uuid = sqlx::query_scalar(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                 content_type, storage_key) \
+                 VALUES ($1, 'a/b/back.bin', 'back.bin', 1, $2, 'application/octet-stream', $2) \
+                 RETURNING id",
+            )
+            .bind(repo_id)
+            .bind(format!("{:064x}", 3))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            peers
+                .queue_sync_task(peer_id, artifact_id, 0)
+                .await
+                .unwrap();
+            let storage = Arc::new(crate::storage::filesystem::FilesystemStorage::new(&dir));
+            let service = ArtifactService::new(pool.clone(), storage);
+            let artifact = service.prepare_delete(artifact_id).await.unwrap();
+            if !restored {
+                sqlx::query("UPDATE artifacts SET is_deleted = true WHERE id = $1")
+                    .bind(artifact_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            service.finish_delete(&artifact, true, None).await;
+            let tasks: Vec<(String, String)> = sqlx::query_as(
+                "SELECT task_type::TEXT, status::TEXT FROM sync_tasks \
+                 WHERE artifact_id = $1 ORDER BY task_type",
+            )
+            .bind(artifact_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            let _ = sqlx::query("DELETE FROM peer_instances WHERE id = $1")
+                .bind(peer_id)
+                .execute(&pool)
+                .await;
+            tdh::cleanup(&pool, repo_id, user_id).await;
+            let _ = std::fs::remove_dir_all(dir);
+
+            let row = |kind: &str, status: &str| (kind.to_string(), status.to_string());
+            let expected = if restored {
+                vec![row("push", "pending")]
+            } else {
+                vec![row("delete", "pending"), row("push", "cancelled")]
+            };
+            assert_eq!(tasks, expected, "restored: {restored}");
+        }
     }
 
     #[tokio::test]

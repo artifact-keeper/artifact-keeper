@@ -24,13 +24,23 @@
 //!   part of the pin, and any Remote member with an upstream can serve a
 //!   distribution of it that nobody approved.
 //!
+//! After the format's guard, a Remote member of an npm, NuGet or Cargo Virtual
+//! whose own curation rules block the coordinate is left out, as the download
+//! walk leaves it out ([`curation_allowed_members`]): the next member that
+//! serves is then the winner. A policy that cannot be read is an error, so a
+//! pin is held and never served on a guess.
+//!
 //! A Remote member that may serve is treated as serving whether or not its
 //! proxy cache holds the coordinate: the walk fetches upstream for it, and
 //! the catalog of what a Remote has cached lags storage.
 //!
-//! Not modelled, each only ever making the model hold MORE than the route
-//! would: PyPI curation, and an age gate's answer that a Remote's upstream
-//! does not host the version.
+//! Not modelled: PyPI member curation, and an age gate's answer that a
+//! Remote's upstream does not host the version. Leaving out PyPI curation
+//! cannot make a pin name other bytes than the route serves: any Remote
+//! member besides the pinned one already holds the pin. A PyPI version whose
+//! only Remote blocks it stays listed, and its download is refused. The same
+//! holds for a version that a blocking npm or Cargo member also withholds by
+//! age: the route asks the age gate first and refuses for every member.
 //!
 //! Not modelled either, an availability caveat only: the npm tarball route's
 //! hosted lookup falls back to a member's rows by storage path
@@ -63,6 +73,7 @@
 //! with an upstream already shadows it, so a caller who cannot read a member
 //! is served fewer pinned files, never other bytes.
 //!
+//! [`curation_allowed_members`]: proxy_helpers::curation_allowed_members
 //! [`fetch_virtual_expansion`]: crate::api::handlers::proxy_helpers::fetch_virtual_expansion
 //! [`npm_virtual_eligible_members`]: crate::api::handlers::npm::npm_virtual_eligible_members
 //! [`virtual_non_remote_owns_name_exact_version`]: crate::api::handlers::proxy_helpers::virtual_non_remote_owns_name_exact_version
@@ -351,11 +362,48 @@ fn serves_upstream(m: &Repository) -> bool {
 
 /// The leaf members of Virtual `virtual_id` in walk order (the one
 /// expansion a decision reads, #5537).
-async fn leaves_of(db: &PgPool, virtual_id: Uuid) -> Result<Vec<ExpandedMember>, McpError> {
+pub(crate) async fn leaves_of(
+    db: &PgPool,
+    virtual_id: Uuid,
+) -> Result<Vec<ExpandedMember>, McpError> {
     Ok(proxy_helpers::fetch_virtual_expansion(db, virtual_id)
         .await
         .map_err(walk_err)?
         .members)
+}
+
+/// `members` without the Remote members whose own curation rules block the
+/// coordinate, asked by the name and version the format's download walk asks
+/// by. Empty when the rules leave no member. A policy that cannot be read is
+/// an error: which member serves is then unknown.
+async fn curated_members(
+    db: &PgPool,
+    members: Vec<Repository>,
+    registry_type: &str,
+    name: &str,
+    version: &str,
+) -> Result<Vec<Repository>, McpError> {
+    let (name, version) = match registry_type {
+        // The tarball route passes no version it cannot read as SemVer.
+        "npm" => (
+            name.to_string(),
+            semver::Version::parse(version)
+                .is_ok()
+                .then(|| version.to_string()),
+        ),
+        "nuget" | "cargo" => (
+            name.to_ascii_lowercase(),
+            lookup_version(registry_type, version),
+        ),
+        _ => return Ok(members),
+    };
+    match proxy_helpers::curation_allowed_members(db, members, &name, version.as_deref()).await {
+        Ok(members) => Ok(members),
+        Err(block) if block.unavailable => Err(McpError::Internal(
+            "a member's curation policy could not be read".into(),
+        )),
+        Err(_) => Ok(Vec::new()),
+    }
 }
 
 /// The Remote member of Virtual `virtual_id` a missing `registry_type`
@@ -453,7 +501,8 @@ async fn serve_model_of(
         .map(|r| key_of(r.repository_id));
     let mut winner = None;
     let mut later = Vec::new();
-    for m in guarded_members(db, virtual_id, leaves, registry_type, &name, version).await? {
+    let guarded = guarded_members(db, virtual_id, leaves, registry_type, &name, version).await?;
+    for m in curated_members(db, guarded, registry_type, &name, version).await? {
         let serving = if m.repo_type == RepositoryType::Remote {
             serves_upstream(&m).then(|| Winner::Remote {
                 id: m.id,

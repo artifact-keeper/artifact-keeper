@@ -301,9 +301,8 @@ pub async fn list_packages(
     Extension(auth): Extension<Option<AuthExtension>>,
     Query(query): Query<ListPackagesQuery>,
 ) -> Result<Json<PackageListResponse>> {
-    let page = query.page.unwrap_or(1).max(1);
-    let per_page = query.per_page.unwrap_or(24).min(100);
-    let offset = ((page - 1) * per_page) as i64;
+    let (page, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 24, 0, 100);
 
     // #3557: the free-text term is a literal substring, so `%`/`_`/`\` in it
     // must match themselves; escaped here and matched under `ESCAPE '\'`.
@@ -2660,6 +2659,46 @@ mod tests {
                 "untracked package is null, not 0"
             );
             assert!(untracked_listed.is_null());
+        }
+
+        /// #7246: a Docker Hub Remote holding one image under two names counts
+        /// each name's own pulls. A single-name image is recorded under
+        /// `library/<name>`, and both the digest arm and the older path arm
+        /// stay with the pulled name.
+        #[tokio::test]
+        async fn docker_hub_remote_counts_each_names_own_pulls_7246() {
+            let Some(f) = tdh::Fixture::setup("remote", "docker").await else {
+                return;
+            };
+            let digest = "d".repeat(64);
+            seed_remote_version(&f.pool, f.repo_id, "dl-hub", "1", &digest).await;
+            seed_remote_version(&f.pool, f.repo_id, "dl-org/dl-hub", "1", &digest).await;
+            let hub = "v2/library/dl-hub/manifests/1";
+            let org = "v2/dl-org/dl-hub/manifests/1";
+            for path in [hub, org] {
+                sqlx::query(
+                    "INSERT INTO proxy_cache_artifacts \
+                     (repository_id, path, storage_key, metadata_key, size_bytes, checksum_sha256) \
+                     VALUES ($1, $2, $2, $2, 1, $3)",
+                )
+                .bind(f.repo_id)
+                .bind(path)
+                .bind(&digest)
+                .execute(&f.pool)
+                .await
+                .expect("seed proxy cache row");
+            }
+            record_proxy_download(&f.pool, f.repo_id, hub, Some(&digest), None).await;
+            record_proxy_download(&f.pool, f.repo_id, hub, Some(&digest), None).await;
+            record_proxy_download(&f.pool, f.repo_id, hub, None, None).await;
+            record_proxy_download(&f.pool, f.repo_id, org, Some(&digest), None).await;
+
+            let hub_listed = listed_count(&f, "dl-hub").await;
+            let org_listed = listed_count(&f, "dl-org/dl-hub").await;
+            f.teardown().await;
+
+            assert_eq!(hub_listed, 3, "the library/ path counts for dl-hub");
+            assert_eq!(org_listed, 1, "dl-org/dl-hub counts only its own pull");
         }
     }
 }

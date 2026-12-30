@@ -133,11 +133,20 @@ const UNREADABLE_ZIP64_ENTRY_COUNT: u64 = u64::MAX;
 fn check_zip_entry_count_value(entry_count: u64, max_entries: u64) -> Result<()> {
     if entry_count == UNREADABLE_ZIP64_ENTRY_COUNT || entry_count > max_entries {
         return Err(AppError::Validation(format!(
-            "ZIP archive contains too many entries (> {}); refusing suspected decompression bomb",
+            "{ZIP_TOO_MANY_ENTRIES} (> {}); refusing suspected decompression bomb",
             max_entries
         )));
     }
     Ok(())
+}
+
+/// How the entry-count refusal starts, pre-parse or post-parse.
+const ZIP_TOO_MANY_ENTRIES: &str = "ZIP archive contains too many entries";
+
+/// Whether `err` is the ZIP entry-count refusal, so a caller that tolerates
+/// an unreadable archive can still refuse one that is over the ceiling.
+pub fn is_zip_entry_count_refusal(err: &AppError) -> bool {
+    matches!(err, AppError::Validation(msg) if msg.starts_with(ZIP_TOO_MANY_ENTRIES))
 }
 
 const ZIP_EOCD_SIGNATURE: &[u8; 4] = b"PK\x05\x06";
@@ -164,26 +173,31 @@ fn read_le_u64(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
 
-/// Find the EOCD whose comment ends at or before `tail`'s end. Searching
-/// backwards skips an EOCD-like signature inside the archive comment; trailing
-/// bytes after the comment are valid to `zip`, so they must not make the
-/// pre-parse check miss the record. When no record fits in the tail, return
-/// `None` and let `ZipArchive::new` decide whether the bytes are a ZIP.
-fn find_zip_eocd(tail: &[u8]) -> Option<usize> {
+/// Every EOCD candidate in `tail`, last first: each EOCD signature whose
+/// record and comment end at or before `tail`'s end, the same test `zip`
+/// applies (trailing bytes after the comment are valid to it). `zip` tries
+/// the last candidate first and, when that one is unusable, falls back to an
+/// earlier one, so a record placed inside the real record's comment can be
+/// the last candidate without being the one `zip` parses
+/// (GHSA-3c26-mq3c-g9vc). The pre-parse check therefore bounds every
+/// candidate, not just the last.
+fn zip_eocd_candidates(tail: &[u8]) -> impl Iterator<Item = usize> + '_ {
     let mut end = tail.len();
-    while end >= ZIP_EOCD_LEN {
-        let at = tail[..end]
-            .windows(4)
-            .rposition(|w| w == ZIP_EOCD_SIGNATURE)?;
-        if at + ZIP_EOCD_LEN <= tail.len() {
-            let comment_len = read_le_u16(tail, at + 20)? as usize;
-            if at + ZIP_EOCD_LEN + comment_len <= tail.len() {
-                return Some(at);
+    std::iter::from_fn(move || {
+        while end >= ZIP_EOCD_LEN {
+            let at = tail[..end]
+                .windows(4)
+                .rposition(|w| w == ZIP_EOCD_SIGNATURE)?;
+            end = at;
+            if at + ZIP_EOCD_LEN <= tail.len() {
+                let comment_len = read_le_u16(tail, at + 20)? as usize;
+                if at + ZIP_EOCD_LEN + comment_len <= tail.len() {
+                    return Some(at);
+                }
             }
         }
-        end = at;
-    }
-    None
+        None
+    })
 }
 
 /// Find the ZIP64 EOCD immediately preceding the locator at `before`. Its
@@ -209,34 +223,54 @@ fn find_zip64_eocd_before(tail: &[u8], before: usize) -> Option<usize> {
     None
 }
 
-/// Read the declared central-directory entry count from an EOCD (and ZIP64
-/// EOCD where the 16-bit fields are sentinels). `None` means the tail is not a
-/// recognisable ZIP end record; the caller then relies on the post-parse
-/// `archive.len()` check. A sentinel whose ZIP64 record cannot be read is
-/// reported as [`UNREADABLE_ZIP64_ENTRY_COUNT`] so the caller refuses it.
-pub fn declared_zip_entry_count_from_tail(tail: &[u8]) -> Option<u64> {
-    let eocd = find_zip_eocd(tail)?;
-    let total16 = read_le_u16(tail, eocd + 10)? as u64;
+/// The entry count the EOCD candidate at `eocd` declares, or `None` when
+/// `zip` skips that candidate without parsing a central directory for it: a
+/// 32-bit record whose disk fields describe a multi-disk archive. Skipping
+/// those keeps a stray signature in compressed data or a comment from
+/// refusing a valid archive, since such bytes almost never also carry
+/// single-disk fields.
+fn zip_eocd_candidate_count(tail: &[u8], eocd: usize) -> Option<u64> {
+    let disk = read_le_u16(tail, eocd + 4)?;
+    let disk_with_cd = read_le_u16(tail, eocd + 6)?;
+    let on_disk16 = read_le_u16(tail, eocd + 8)?;
+    let total16 = read_le_u16(tail, eocd + 10)?;
     let cd_size = read_le_u32(tail, eocd + 12)?;
     let cd_offset = read_le_u32(tail, eocd + 16)?;
-    if total16 != u16::MAX as u64 && cd_size != u32::MAX && cd_offset != u32::MAX {
-        return Some(total16);
+    let single_disk = disk == 0 && disk_with_cd == 0 && on_disk16 == total16;
+    if total16 != u16::MAX && cd_size != u32::MAX && cd_offset != u32::MAX {
+        return single_disk.then_some(u64::from(total16));
     }
 
     // A ZIP64 archive stores the real total in the ZIP64 EOCD, pointed to by
     // the locator directly before the EOCD. If either is outside the scanned
     // tail, refuse instead of falling back to the placeholder: a raised entry
     // ceiling could otherwise accept the placeholder and skip this guard.
-    let Some(locator) = eocd.checked_sub(ZIP64_LOCATOR_LEN) else {
-        return Some(UNREADABLE_ZIP64_ENTRY_COUNT);
+    // Without a locator `zip` reads the record as 32-bit, and skips it when
+    // its disk fields are multi-disk.
+    let locator = eocd.checked_sub(ZIP64_LOCATOR_LEN);
+    let has_locator = locator.is_some_and(|locator| {
+        tail.get(locator..locator + 4) == Some(ZIP64_LOCATOR_SIGNATURE.as_slice())
+    });
+    let Some(locator) = locator.filter(|_| has_locator) else {
+        return single_disk.then_some(UNREADABLE_ZIP64_ENTRY_COUNT);
     };
-    if tail.get(locator..locator + 4) != Some(ZIP64_LOCATOR_SIGNATURE.as_slice()) {
-        return Some(UNREADABLE_ZIP64_ENTRY_COUNT);
-    }
     let Some(zip64) = find_zip64_eocd_before(tail, locator) else {
         return Some(UNREADABLE_ZIP64_ENTRY_COUNT);
     };
     Some(read_le_u64(tail, zip64 + 32).unwrap_or(UNREADABLE_ZIP64_ENTRY_COUNT))
+}
+
+/// Read the declared central-directory entry count from the EOCD candidates
+/// in `tail` (and their ZIP64 EOCDs where the 16-bit fields are sentinels):
+/// the largest count of any candidate `zip` could parse, so whichever one it
+/// settles on is bounded (GHSA-3c26-mq3c-g9vc). `None` means the tail holds
+/// no recognisable ZIP end record; the caller then relies on the post-parse
+/// `archive.len()` check. A sentinel whose ZIP64 record cannot be read is
+/// reported as [`UNREADABLE_ZIP64_ENTRY_COUNT`] so the caller refuses it.
+pub fn declared_zip_entry_count_from_tail(tail: &[u8]) -> Option<u64> {
+    zip_eocd_candidates(tail)
+        .filter_map(|eocd| zip_eocd_candidate_count(tail, eocd))
+        .max()
 }
 
 /// Read the declared entry count from the end of `reader` without consuming
@@ -287,6 +321,33 @@ pub fn check_declared_zip_entry_count_limited<R: Read + Seek>(
 /// [`check_declared_zip_entry_count_limited`] with the shared ceiling.
 pub fn check_declared_zip_entry_count<R: Read + Seek>(reader: &mut R) -> Result<()> {
     check_declared_zip_entry_count_limited(reader, max_ingest_archive_entries())
+}
+
+/// Open `reader` as a ZIP for ingest with the shared entry ceiling
+/// (GHSA-3c26-mq3c-g9vc): an archive whose declared count is over
+/// [`max_ingest_archive_entries`] is refused before `zip::ZipArchive::new`
+/// parses its central directory, and one whose parsed count is over it
+/// after (#5526). The outer `Err` is that refusal; the inner one is `zip`'s
+/// own, for the caller to report in its words.
+pub fn open_ingest_zip<R: Read + Seek>(
+    reader: R,
+) -> Result<zip::result::ZipResult<zip::ZipArchive<R>>> {
+    open_ingest_zip_limited(reader, max_ingest_archive_entries())
+}
+
+/// `_limited` seam for [`open_ingest_zip`].
+pub fn open_ingest_zip_limited<R: Read + Seek>(
+    mut reader: R,
+    max_entries: u64,
+) -> Result<zip::result::ZipResult<zip::ZipArchive<R>>> {
+    check_declared_zip_entry_count_limited(&mut reader, max_entries)?;
+    match zip::ZipArchive::new(reader) {
+        Ok(archive) => {
+            check_zip_entry_count_value(archive.len() as u64, max_entries)?;
+            Ok(Ok(archive))
+        }
+        Err(e) => Ok(Err(e)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1213,6 +1274,18 @@ impl<R: Read> Read for BudgetReader<R> {
     }
 }
 
+/// Seeking neither spends the budget nor gives any back, so re-reading counts.
+impl<R: Seek> Seek for BudgetReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+
+    /// Forwarded: the default seeks, which empties a `BufReader`.
+    fn stream_position(&mut self) -> io::Result<u64> {
+        self.inner.stream_position()
+    }
+}
+
 /// Whether an `io::Error` raised during an archive walk is a [`BudgetReader`]
 /// budget breach rather than a genuine I/O or format error.
 ///
@@ -1252,6 +1325,12 @@ pub fn budgeted<R: Read>(reader: R) -> impl Read {
 /// pick a budget appropriate to the payload, and unit tests use it to drive a
 /// tiny budget against a tiny fixture.
 pub fn budgeted_to<R: Read>(reader: R, budget: u64) -> impl Read {
+    BudgetReader::new(reader, budget)
+}
+
+/// [`budgeted_to`] for a random-access reader: at most `budget` bytes are read
+/// in all, so opening a ZIP cannot load a larger central directory than that.
+pub fn budgeted_seekable<R: Read + Seek>(reader: R, budget: u64) -> impl Read + Seek {
     BudgetReader::new(reader, budget)
 }
 
@@ -2082,6 +2161,209 @@ mod tests {
                 .expect_err("an unreadable ZIP64 count must fail closed");
             assert!(err.to_string().contains("too many entries"), "{err}");
         }
+    }
+
+    /// 20 empty stored entries with `comment` as the archive comment.
+    fn archive_with_comment(comment: &[u8]) -> Vec<u8> {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut cursor);
+            let opts: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..20 {
+                w.start_file(format!("f{i:02}"), opts).unwrap();
+            }
+            w.set_raw_comment(comment.into()).unwrap();
+            w.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    /// A 22-byte end record with the given disk fields, counts and central
+    /// directory offset, and no comment of its own.
+    fn end_record(disk: u16, entries: u16, cd_size: u32, cd_offset: u32) -> Vec<u8> {
+        let mut r = ZIP_EOCD_SIGNATURE.to_vec();
+        r.extend_from_slice(&disk.to_le_bytes()); // this disk
+        r.extend_from_slice(&disk.to_le_bytes()); // disk with central dir
+        r.extend_from_slice(&entries.to_le_bytes()); // entries on this disk
+        r.extend_from_slice(&entries.to_le_bytes()); // total entries
+        r.extend_from_slice(&cd_size.to_le_bytes());
+        r.extend_from_slice(&cd_offset.to_le_bytes());
+        r.extend_from_slice(&0u16.to_le_bytes()); // comment length
+        r
+    }
+
+    /// GHSA-3c26-mq3c-g9vc: an end record inside the real record's comment is
+    /// the last candidate, but `zip` cannot use it (its central directory
+    /// would start past it) and falls back to the real one. The declared
+    /// count must be the real one, so the ceiling still applies.
+    #[test]
+    fn an_end_record_in_the_comment_does_not_hide_the_real_count() {
+        let bytes = archive_with_comment(&end_record(0, 1, 46, 0xFFFF_FFF0));
+        assert_eq!(
+            zip::ZipArchive::new(std::io::Cursor::new(&bytes))
+                .unwrap()
+                .len(),
+            20,
+            "control: zip parses the real central directory"
+        );
+        assert_eq!(
+            declared_zip_entry_count(&mut std::io::Cursor::new(&bytes)),
+            Some(20)
+        );
+        let err = check_declared_zip_entry_count_limited(&mut std::io::Cursor::new(&bytes), 10)
+            .expect_err("the real count is over the ceiling");
+        assert!(err.to_string().contains("too many entries"), "{err}");
+    }
+
+    /// The other side: a stray end-record signature that `zip` skips without
+    /// parsing anything (multi-disk fields) must not refuse a valid archive,
+    /// even when the count it carries is over the ceiling.
+    #[test]
+    fn a_stray_multi_disk_record_does_not_refuse_a_valid_archive() {
+        let bytes = archive_with_comment(&end_record(1, 60_000, 0, 0));
+        assert_eq!(
+            zip::ZipArchive::new(std::io::Cursor::new(&bytes))
+                .unwrap()
+                .len(),
+            20,
+            "control: zip skips the stray record"
+        );
+        assert_eq!(
+            declared_zip_entry_count(&mut std::io::Cursor::new(&bytes)),
+            Some(20)
+        );
+        check_declared_zip_entry_count_limited(&mut std::io::Cursor::new(&bytes), 30)
+            .expect("the archive is within the ceiling");
+    }
+
+    /// [`open_ingest_zip_limited`] refuses on the declared count before
+    /// parsing, on the parsed count after, and hands back `zip`'s own error
+    /// for bytes that are not a ZIP.
+    #[test]
+    fn open_ingest_zip_applies_the_ceiling_before_and_after_parsing() {
+        let declared_only = zip_eocd_tail(20, 0);
+        let err = open_ingest_zip_limited(std::io::Cursor::new(&declared_only), 5)
+            .expect_err("declared count over the ceiling");
+        assert!(is_zip_entry_count_refusal(&err), "{err}");
+
+        let entries: Vec<(String, Vec<u8>)> =
+            (0..20).map(|i| (format!("f{i}"), vec![b'a'])).collect();
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_slice()))
+            .collect();
+        let real = zip_bytes(&refs);
+        let err =
+            open_ingest_zip_limited(std::io::Cursor::new(&real), 19).expect_err("over the ceiling");
+        assert!(is_zip_entry_count_refusal(&err), "{err}");
+        let archive = open_ingest_zip_limited(std::io::Cursor::new(&real), 20)
+            .expect("within the ceiling")
+            .expect("a ZIP");
+        assert_eq!(archive.len(), 20);
+
+        let not_zip = open_ingest_zip_limited(std::io::Cursor::new(b"not a zip"), 5)
+            .expect("no declared count to refuse");
+        assert!(not_zip.is_err(), "zip's own error is handed back");
+        assert!(!is_zip_entry_count_refusal(&AppError::Validation(
+            "Invalid ZIP archive".into()
+        )));
+    }
+
+    /// Production `ZipArchive::new` call sites outside this module, with
+    /// whether a declared-count check precedes them.
+    fn zip_open_sites() -> Vec<(String, bool)> {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut sites = Vec::new();
+        let mut stack = vec![src.clone()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src dir") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(&src)
+                    .expect("under src")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let name = rel.rsplit('/').next().unwrap_or(&rel);
+                if !rel.ends_with(".rs")
+                    || rel == "util/bounded_archive.rs"
+                    || rel.contains("/tests/")
+                    || name == "tests.rs"
+                    || name.ends_with("_tests.rs")
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).expect("read source");
+                let lines: Vec<&str> = text.lines().collect();
+                let mut i = 0;
+                while i < lines.len() {
+                    let line = lines[i];
+                    let trimmed = line.trim_start();
+                    // Skip an item gated to tests: up to its closing brace at
+                    // the same indent, or the one line when it ends with `;`.
+                    if trimmed.starts_with("#[cfg(")
+                        && trimmed.contains("test")
+                        && !trimmed.contains("not(")
+                    {
+                        let indent = &line[..line.len() - trimmed.len()];
+                        let mut j = i + 1;
+                        while j < lines.len() && lines[j].trim_start().starts_with("#[") {
+                            j += 1;
+                        }
+                        if lines.get(j).is_some_and(|l| l.trim_end().ends_with(';')) {
+                            i = j + 1;
+                            continue;
+                        }
+                        let close = format!("{indent}}}");
+                        while j < lines.len() && lines[j].trim_end() != close {
+                            j += 1;
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    if line.contains("ZipArchive::new(") && !trimmed.starts_with("//") {
+                        let guarded = lines[i.saturating_sub(40)..i]
+                            .iter()
+                            .any(|l| l.contains("declared_zip_entry_count"));
+                        sites.push((rel.clone(), guarded));
+                    }
+                    i += 1;
+                }
+            }
+        }
+        sites.sort();
+        sites
+    }
+
+    /// GHSA-3c26-mq3c-g9vc: every production `zip::ZipArchive::new` outside
+    /// this module is preceded by a declared-count check (or goes through
+    /// [`open_ingest_zip`], which is here), so a crafted central directory
+    /// is refused before it is parsed. The listed exceptions read archives
+    /// that only an administrator supplies, or inventory a scanned JVM
+    /// archive best-effort with a ceiling of its own; shrink the list when
+    /// one of them is bounded, and do not grow it.
+    #[test]
+    fn zip_archives_are_opened_behind_the_entry_ceiling() {
+        let unguarded: Vec<String> = zip_open_sites()
+            .into_iter()
+            .filter(|(_, guarded)| !guarded)
+            .map(|(file, _)| file)
+            .collect();
+        assert_eq!(
+            unguarded,
+            [
+                "services/artifactory_import.rs",
+                "services/trivy_fs_scanner.rs",
+                "services/wasm_plugin_service.rs",
+            ],
+            "a ZipArchive::new call site has no declared-count check before it; \
+             open the archive with bounded_archive::open_ingest_zip or call \
+             check_declared_zip_entry_count first"
+        );
     }
 
     /// The parsed count stays authoritative: the comparison helper must still

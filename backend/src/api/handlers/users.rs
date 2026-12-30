@@ -264,7 +264,7 @@ pub async fn list_users(
     // Shared clamp: per_page=0 would otherwise divide by zero in total_pages
     // and saturate to u32::MAX (#1783 LOW). See clamp_per_page docs.
     let per_page = crate::api::handlers::repositories::clamp_per_page(query.per_page);
-    let offset = ((page - 1) * per_page) as i64;
+    let offset = ak_gates::bounds::offset_for(page, per_page);
 
     // #3557: the free-text term is a literal substring, so `%`/`_`/`\` in it
     // must match themselves; escaped here and matched under `ESCAPE '\'`.
@@ -563,13 +563,6 @@ pub async fn update_user(
     if matches!(payload.is_active, Some(false)) {
         invalidate_user_token_cache_entries(id);
         invalidate_user_tokens(id);
-
-        // DB-backed refresh-token family revocation (#1174 / PR #1190 review):
-        // a deactivated user must lose every refresh token on every replica.
-        let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
-        if let Err(e) = auth_service.revoke_all_refresh_token_families(id).await {
-            tracing::warn!(user_id = %id, error = %e, "Failed to revoke refresh-token families on deactivation");
-        }
     }
 
     // #1821: an admin demotion/promotion is a privilege change. `is_admin` is
@@ -624,6 +617,16 @@ pub async fn update_user(
     if privilege_changed || matches!(payload.is_active, Some(false)) {
         invalidate_user_token_cache_entries(id);
     }
+    if matches!(payload.is_active, Some(false)) {
+        // DB-backed refresh-token family revocation (#1174 / PR #1190 review):
+        // a deactivated user must lose every refresh token on every replica.
+        // After the UPDATE: a sign-in that still read the account as active is
+        // either swept here or refused (`persist_session_refresh_jti`).
+        let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+        if let Err(e) = auth_service.revoke_all_refresh_token_families(id).await {
+            tracing::warn!(user_id = %id, error = %e, "Failed to revoke refresh-token families on deactivation");
+        }
+    }
 
     // #3723: the setup gate is latched off at runtime once the ACTIVE built-in
     // admin is no longer pending a password change, and is never re-evaluated
@@ -632,20 +635,24 @@ pub async fn update_user(
     // next gated request on this replica re-checks the DB and refuses until
     // the password is rotated. Other replicas re-arm at their next restart,
     // as with boot-time arming. Only the built-in `admin` arms the gate
-    // (#4634); another admin's pending change is enforced per user instead.
+    // (#4634), and only for its initial setup, not when it was reset or told
+    // to change its password meanwhile (#7430); any other pending change is
+    // enforced per user instead. A failed lookup re-arms too: the next gated
+    // request repeats it.
     if matches!(payload.is_active, Some(true))
         && user.username == crate::api::BUILTIN_ADMIN_USERNAME
         && user.is_admin
         && user.must_change_password
         && user.external_id.is_none()
+        && state.setup_pending_in_db().await.unwrap_or(true)
     {
         state
             .setup_required
             .store(true, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(
             user_id = %user.id,
-            "Reactivated an admin with a pending password change; setup gate re-armed \
-             until it is rotated"
+            "Reactivated the built-in admin before it finished setup; setup gate re-armed \
+             until its password is changed"
         );
     }
 
@@ -1341,7 +1348,7 @@ async fn create_api_token_inner(
     ),
     responses(
         (status = 200, description = "API token revoked successfully"),
-        (status = 403, description = "Cannot revoke other users' tokens"),
+        (status = 403, description = "Cannot revoke other users' tokens, or the presenting token may revoke only itself"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1365,6 +1372,7 @@ async fn revoke_api_token_inner(
     user_id: Uuid,
     token_id: Uuid,
 ) -> Result<()> {
+    auth.require_token_revocation(token_id)?;
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
     // The root's API_TOKEN_REVOKED row is written by the call that revokes
     // it, before the cascade, so a cascade error and the retry it invites
@@ -1494,7 +1502,7 @@ async fn change_password_inner(
 
     // Update password and clear must_change_password flag
     let result = sqlx::query(
-        "UPDATE users SET password_hash = $2, must_change_password = false, password_changed_at = NOW(), updated_at = NOW() WHERE id = $1",
+        "UPDATE users SET password_hash = $2, must_change_password = false, setup_pending = false, password_changed_at = NOW(), updated_at = NOW() WHERE id = $1",
     )
     .bind(id)
     .bind(&new_hash)
@@ -1662,8 +1670,9 @@ pub async fn reset_password(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    // Update password and set must_change_password=true
-    sqlx::query("UPDATE users SET password_hash = $1, must_change_password = true, password_changed_at = NOW(), updated_at = NOW() WHERE id = $2")
+    // Update password and set must_change_password=true. The account no longer
+    // has the password it was provisioned with, so this is not setup (#7430).
+    sqlx::query("UPDATE users SET password_hash = $1, must_change_password = true, setup_pending = false, password_changed_at = NOW(), updated_at = NOW() WHERE id = $2")
         .bind(&password_hash)
         .bind(id)
         .execute(&mut *tx)
@@ -1860,11 +1869,17 @@ pub async fn force_password_change(
         ));
     }
 
-    sqlx::query("UPDATE users SET must_change_password = true, updated_at = NOW() WHERE id = $1")
-        .bind(id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
+    // Setup that is pending stays pending, but forcing a change does not start
+    // it (#7430): `must_change_password` on the right is the old value.
+    sqlx::query(
+        "UPDATE users SET must_change_password = true, \
+             setup_pending = setup_pending AND must_change_password, updated_at = NOW() \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
 
     // Invalidate existing sessions so the user must re-authenticate.
     // See change_password for the cache-invalidation rationale (#1023/#1027).
@@ -1988,6 +2003,7 @@ pub async fn create_current_user_api_token(
     ),
     responses(
         (status = 200, description = "API token revoked successfully"),
+        (status = 403, description = "The presenting token may revoke only itself"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -4903,7 +4919,7 @@ mod token_list_restriction_tests_6943 {
                 .await
                 .expect("fetch user");
         let session = auth_service
-            .generate_tokens(&user)
+            .generate_session_tokens(&user)
             .expect("mint session")
             .access_token;
 

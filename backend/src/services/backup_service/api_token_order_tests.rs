@@ -24,10 +24,10 @@ async fn seed(pool: &PgPool, user_id: Uuid, parent: Option<Uuid>) -> Uuid {
 }
 
 /// Physical order of `ids` in a sequential scan.
-async fn heap_order(pool: &PgPool, ids: &[Uuid]) -> Vec<Uuid> {
+async fn heap_order(conn: &mut sqlx::PgConnection, ids: &[Uuid]) -> Vec<Uuid> {
     sqlx::query_scalar("SELECT id FROM api_tokens WHERE id = ANY($1) ORDER BY ctid")
         .bind(ids)
-        .fetch_all(pool)
+        .fetch_all(conn)
         .await
         .expect("heap order")
 }
@@ -45,20 +45,24 @@ async fn restore_keeps_a_child_token_stored_before_its_parent() {
 
     // Using or revoking a parent writes a new row version; push the parent's
     // and then the child's after the grandchild's, so the heap holds the
-    // generations in reverse.
-    for _ in 0..20 {
-        if heap_order(&pool, &ids).await == [grandchild, child, parent] {
+    // generations in reverse. One transaction, because the row versions it
+    // leaves behind cannot be cleaned up before it ends: no update gets an
+    // earlier slot of the page back.
+    let mut tx = pool.begin().await.expect("begin");
+    for _ in 0..200 {
+        if heap_order(&mut tx, &ids).await == [grandchild, child, parent] {
             break;
         }
         for id in [child, parent] {
             sqlx::query("UPDATE api_tokens SET last_used_at = clock_timestamp() WHERE id = $1")
                 .bind(id)
-                .execute(&pool)
+                .execute(&mut *tx)
                 .await
                 .expect("touch token");
         }
     }
-    let stored = heap_order(&pool, &ids).await;
+    let stored = heap_order(&mut tx, &ids).await;
+    tx.commit().await.expect("commit");
 
     let mut conn = pool.acquire().await.expect("acquire");
     let exported = BackupService::export_table(&mut conn, "api_tokens")
@@ -95,6 +99,7 @@ async fn restore_keeps_a_child_token_stored_before_its_parent() {
                     &content,
                     true,
                     &IdentityRemap::default(),
+                    &mut HeldBack::new(false),
                 )
                 .await;
                 if outcome.is_ok() {
@@ -108,6 +113,7 @@ async fn restore_keeps_a_child_token_stored_before_its_parent() {
                     &content,
                     false,
                     &IdentityRemap::default(),
+                    &mut HeldBack::new(false),
                 )
                 .await
             };

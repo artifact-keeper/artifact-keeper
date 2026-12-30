@@ -46,7 +46,7 @@ pub struct GenericVirtualMember {
 /// Mirrors the runtime behaviour of `download_artifact`'s Virtual arm:
 /// members are tried in priority order and the first one that produces
 /// bytes wins. The `local_owns_path` flag is the exact-path shadowing
-/// guard (`virtual_non_remote_owns_path`): when a non-Remote member owns
+/// guard (`virtual_non_remote_owned_path`): when a non-Remote member owns
 /// the requested path, every Remote member is suppressed so it cannot
 /// shadow the local artifact with empty or unrelated bytes.
 ///

@@ -352,9 +352,10 @@ pub struct Claims {
     /// its refresh grant, CI OIDC, device flow, Basic on a format route) mints
     /// `false`, and a refresh keeps the value of the refresh token it rotates.
     /// Account-security routes (TOTP setup, enable, disable) accept only
-    /// `true`. Absent on tokens minted before the claim existed, which decode
-    /// as `false`: such a session signs in again once before it can change
-    /// its second factor.
+    /// `true`, and an unscoped token without it may not mint API tokens (see
+    /// `AuthExtension::enforce_mint_ceiling`). Absent on tokens minted before
+    /// the claim existed, which decode as `false`: such a session signs in
+    /// again once before it can do either.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session: bool,
 }
@@ -688,6 +689,28 @@ pub(crate) fn is_api_token_revoked_in_cache(token_id: Uuid) -> bool {
 /// it as an expired token.
 pub(crate) const SESSION_SIGNED_OUT_MESSAGE: &str = "Session has been signed out";
 
+/// 401 message for a per-scan token presented anywhere but the registry pull
+/// routes (GHSA-6cjp-mm5w-47wx).
+pub(crate) const SCAN_TOKEN_REFUSED_MESSAGE: &str = "A scan token is valid only for registry pulls";
+
+/// Refuse a per-scan token ([`AuthService::generate_scan_token`]).
+///
+/// A scan token is pinned to one repository by its `scan_pull_repo` claim,
+/// and only the OCI read gates (`oci_v2::enforce_scan_pull_scope`) enforce
+/// that pin. Everywhere else it would be an unrestricted session for the
+/// scanner account, able to read other repositories (GHSA-6cjp-mm5w-47wx).
+/// Every access-token validator refuses it except
+/// [`AuthService::validate_registry_access_token_live`], which only the OCI
+/// Bearer paths call.
+pub(crate) fn refuse_scan_token(claims: &Claims) -> Result<()> {
+    if claims.scan_pull_repo.is_some() {
+        return Err(AppError::Authentication(
+            SCAN_TOKEN_REFUSED_MESSAGE.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Environment variable naming how long a "session not revoked" verdict is
 /// cached per refresh-token family, in seconds.
 pub const SESSION_REVOCATION_CACHE_TTL_ENV: &str = "SESSION_REVOCATION_CACHE_TTL_SECS";
@@ -711,6 +734,31 @@ const SESSION_FAMILY_CACHE_MAX_ENTRIES: usize = 65_536;
 /// pressure. Beyond it the DB lookup answers again.
 const SESSION_FAMILY_REVOKED_RETENTION: std::time::Duration =
     std::time::Duration::from_secs(24 * 3600);
+
+/// Advisory lock key of the refresh tokens of one user, for
+/// [`share_refresh_lock`].
+fn refresh_user_lock(user_id: Uuid) -> String {
+    format!("refresh-user:{user_id}")
+}
+
+/// Advisory lock key of one refresh-token family.
+fn refresh_family_lock(family_id: Uuid) -> String {
+    format!("refresh-family:{family_id}")
+}
+
+/// Share the transaction-scoped advisory lock `key`. A rotation inserts a row
+/// that a concurrent revocation's `UPDATE` cannot see, so row locks alone do
+/// not order the two. The rotation shares the user's lock and the family's; a
+/// revocation takes the one it revokes by exclusively. Rotations do not wait
+/// for each other here.
+async fn share_refresh_lock(conn: &mut sqlx::PgConnection, key: &str) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+        .bind(key)
+        .execute(conn)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
 
 /// Refuse to renew a CI OIDC service account's session (#5054). See
 /// [`AuthService::load_refreshable_user`].
@@ -913,6 +961,9 @@ struct CachedApiTokenEntry {
     validation: ApiTokenValidation,
     token_id: Uuid,
     expires_at: Option<DateTime<Utc>>,
+    /// The token's stored repository selector. Which repositories it matches
+    /// changes with their labels and keys, so a cache hit resolves it again.
+    repo_selector: Option<serde_json::Value>,
 }
 
 /// In-memory fast-path cache for the DB-backed credential-invalidation
@@ -987,6 +1038,16 @@ pub(crate) fn apply_db_clock_skew_tolerance(db_watermark_ms: i64) -> i64 {
 
 fn invalidation_map() -> &'static RwLock<HashMap<Uuid, (i64, Instant)>> {
     CREDENTIAL_INVALIDATIONS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Test hook: drop this process's cached credential-change watermark for
+/// `user_id`, so the next replica-safe check reads the database instead of
+/// waiting out `CREDENTIAL_DB_CACHE_TTL_SECS`.
+#[cfg(test)]
+pub(crate) fn forget_cached_credential_watermark(user_id: Uuid) {
+    if let Ok(mut map) = invalidation_map().write() {
+        map.remove(&user_id);
+    }
 }
 
 /// Record a local credential invalidation in the in-memory fast-path so
@@ -1798,6 +1859,15 @@ pub fn prune_stale_user_token_invalidations() -> usize {
     }
 }
 
+/// Counts [`flush_all_api_token_cache_entries`] calls. A flush stands for
+/// changes whose notifications were missed, so there is no revocation or
+/// user mark to check a cached validation against.
+static API_TOKEN_CACHE_FLUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn api_token_cache_flushes() -> u64 {
+    API_TOKEN_CACHE_FLUSHES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Drop every entry from every registered long-lived API-token cache,
 /// returning how many entries were flushed. Dead `Weak`s are pruned on the
 /// way through, mirroring [`invalidate_user_token_cache_entries`].
@@ -1808,6 +1878,9 @@ pub fn prune_stale_user_token_invalidations() -> usize {
 /// token re-verifies against the database (one extra bcrypt per token, a
 /// bounded and acceptable cost for a rare event).
 pub fn flush_all_api_token_cache_entries() -> usize {
+    // Before the clears, so a validation in flight does not store its result
+    // after them (see `store_api_token`).
+    API_TOKEN_CACHE_FLUSHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut flushed = 0;
     if let Ok(mut registry) = auth_token_cache_registry().write() {
         registry.retain(|weak| {
@@ -2300,6 +2373,33 @@ impl AuthService {
         now >= expiry
     }
 
+    /// [`Self::is_password_expired`] for `user` now, under the configured
+    /// `password_expiry_days`.
+    fn password_expired_for(&self, user: &User) -> bool {
+        Self::is_password_expired(
+            user.password_changed_at,
+            self.config.password_expiry_days,
+            Utc::now(),
+        )
+    }
+
+    /// Refuse to refresh the session of a local account whose password has
+    /// expired (GHSA-r535-3x9m-9m46). The session then ends with its access
+    /// token, and the next password login asks for a new password. SSO and
+    /// LDAP accounts have no password here, and service accounts no login.
+    /// Nothing is written, so API tokens of the account are unaffected.
+    fn refuse_expired_password_refresh(&self, user: &User) -> Result<()> {
+        if user.auth_provider == AuthProvider::Local
+            && !user.is_service_account
+            && self.password_expired_for(user)
+        {
+            return Err(AppError::Authentication(
+                "Password has expired; sign in again to change it".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Decide whether a failed attempt should trigger a lockout.
     ///
     /// `attempts_after_failure` is the count *after* incrementing (i.e., the
@@ -2751,20 +2851,14 @@ impl AuthService {
 
         // Check password expiration for local users
         let mut user = user;
-        if !user.must_change_password
-            && Self::is_password_expired(
-                user.password_changed_at,
-                self.config.password_expiry_days,
-                Utc::now(),
-            )
-        {
+        if !user.must_change_password && self.password_expired_for(&user) {
             user.must_change_password = true;
 
             // Persist the flag so it survives across requests
             sqlx::query!(
                 r#"
             UPDATE users
-            SET must_change_password = true
+            SET must_change_password = true, setup_pending = false
             WHERE id = $1
             "#,
                 user.id
@@ -2784,7 +2878,7 @@ impl AuthService {
         } else {
             self.generate_tokens(&user)?
         };
-        self.persist_refresh_jti_from_pair(&tokens, user.id).await?;
+        self.persist_session_refresh_jti(&tokens, &user).await?;
 
         Ok((user, tokens))
     }
@@ -2798,7 +2892,7 @@ impl AuthService {
     /// must use [`AuthService::generate_tokens_with_family`] to preserve the
     /// existing family. The DB row for the refresh token is **not** inserted
     /// here; callers persist it through
-    /// [`AuthService::record_refresh_token_jti`] after generation.
+    /// [`AuthService::persist_session_refresh_jti`] after generation.
     pub fn generate_tokens(&self, user: &User) -> Result<TokenPair> {
         self.generate_tokens_with_family_and_scope(user, Uuid::new_v4(), None, None, false)
     }
@@ -3181,15 +3275,35 @@ impl AuthService {
     ///   non-admin service account) — an admin claim would bypass the per-repo
     ///   gate, so this MUST never be forced to `true`.
     /// * No refresh token is issued and the result is NEVER logged.
+    /// * Only the OCI Bearer paths accept it
+    ///   (`validate_registry_access_token_live`);
+    ///   every other validator refuses it (GHSA-6cjp-mm5w-47wx).
     pub fn generate_scan_token(
         &self,
         user: &User,
         repo_key: &str,
         ttl_seconds: i64,
     ) -> Result<String> {
+        self.generate_scan_token_capped(user, repo_key, ttl_seconds, None)
+            .map(|(token, _)| token)
+    }
+
+    /// [`generate_scan_token`](Self::generate_scan_token) whose expiry is
+    /// also capped at `not_after`, returning the token and its real lifetime
+    /// in seconds. The `/v2/token` swap of a scan token passes the presented
+    /// token's own `exp`, so a swap never extends a scan token's lifetime
+    /// (#3460, GHSA-6cjp-mm5w-47wx).
+    pub fn generate_scan_token_capped(
+        &self,
+        user: &User,
+        repo_key: &str,
+        ttl_seconds: i64,
+        not_after: Option<DateTime<Utc>>,
+    ) -> Result<(String, u64)> {
         let now = Utc::now();
         let now_ms = now.timestamp_millis();
-        let exp = now + Duration::seconds(ttl_seconds);
+        let full = now + Duration::seconds(ttl_seconds);
+        let exp = not_after.map_or(full, |cap| cap.min(full));
 
         let claims = Claims {
             sub: user.id,
@@ -3210,8 +3324,9 @@ impl AuthService {
             session: false,
         };
 
-        encode(&Header::default(), &claims, &self.encoding_key)
-            .map_err(|e| AppError::Internal(format!("Token encoding failed: {}", e)))
+        let token = encode(&Header::default(), &claims, &self.encoding_key)
+            .map_err(|e| AppError::Internal(format!("Token encoding failed: {}", e)))?;
+        Ok((token, (exp - now).num_seconds().max(0) as u64))
     }
 
     /// Persist a refresh-token `jti` so future presentations can detect
@@ -3222,8 +3337,28 @@ impl AuthService {
     /// The exact `jti` / `family_id` / `iat` / `exp` values come from the
     /// claims encoded into the refresh JWT itself, so callers should decode
     /// the JWT they just generated and pass the embedded values in.
-    pub async fn record_refresh_token_jti(
+    ///
+    /// For seeding rows in tests, see [`Self::persist_refresh_jti_from_pair`].
+    #[cfg(test)]
+    pub(crate) async fn record_refresh_token_jti(
         &self,
+        jti: Uuid,
+        user_id: Uuid,
+        family_id: Uuid,
+        issued_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<()> {
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::insert_refresh_token_jti(&mut conn, jti, user_id, family_id, issued_at, expires_at)
+            .await
+    }
+
+    async fn insert_refresh_token_jti(
+        conn: &mut sqlx::PgConnection,
         jti: Uuid,
         user_id: Uuid,
         family_id: Uuid,
@@ -3242,7 +3377,7 @@ impl AuthService {
             issued_at,
             expires_at,
         )
-        .execute(&self.db)
+        .execute(conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(())
@@ -3251,27 +3386,100 @@ impl AuthService {
     /// Decode the refresh JWT we just generated and persist its `jti` row.
     /// Convenience wrapper around [`AuthService::record_refresh_token_jti`]
     /// for the common case where the caller has a `TokenPair` in hand.
-    pub async fn persist_refresh_jti_from_pair(
+    ///
+    /// Tests only. It checks nothing about the account, so a sign-in or refresh
+    /// that used it would drop the check of
+    /// [`AuthService::persist_session_refresh_jti`]; this way it does not build.
+    #[cfg(test)]
+    pub(crate) async fn persist_refresh_jti_from_pair(
         &self,
         tokens: &TokenPair,
         user_id: Uuid,
     ) -> Result<()> {
+        let Some((jti, family_id, issued_at, expires_at)) = self.refresh_jti_row(tokens)? else {
+            return Ok(());
+        };
+        self.record_refresh_token_jti(jti, user_id, family_id, issued_at, expires_at)
+            .await
+    }
+
+    /// Persist the refresh `jti` in `tokens` for a session that rests on
+    /// `user` as the caller read it, before it checked a credential. Refused
+    /// when the account was deactivated or its password or second factor
+    /// changed since: the sweep of that change
+    /// ([`Self::revoke_all_refresh_token_families`]) may already have run, and
+    /// the session would outlive it.
+    ///
+    /// The insert shares the user's lock. A sweep that takes it later sees the
+    /// new row; for one that took it earlier, its change is committed and seen
+    /// here. That needs each caller of the sweep to commit its change first.
+    pub async fn persist_session_refresh_jti(&self, tokens: &TokenPair, user: &User) -> Result<()> {
+        let Some((jti, family_id, issued_at, expires_at)) = self.refresh_jti_row(tokens)? else {
+            return Ok(());
+        };
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        share_refresh_lock(&mut tx, &refresh_user_lock(user.id)).await?;
+        let unchanged: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND is_active \
+             AND password_changed_at = $2 \
+             AND totp_verified_at IS NOT DISTINCT FROM $3 \
+             AND (NOT must_change_password OR $4))",
+        )
+        .bind(user.id)
+        .bind(user.password_changed_at)
+        .bind(user.totp_verified_at)
+        .bind(user.must_change_password)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if !unchanged {
+            // Answered like a wrong password: naming the change would confirm
+            // that the replaced password was right.
+            return Err(AppError::Authentication(
+                LOCAL_AUTH_FAILURE_MESSAGE.to_string(),
+            ));
+        }
+        Self::insert_refresh_token_jti(&mut tx, jti, user.id, family_id, issued_at, expires_at)
+            .await?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Refuse to continue from `claims` when the password of `user` changed
+    /// after they were issued: a sign-in step or a refresh that started before
+    /// a reset must not end in a session dated after it.
+    pub(crate) fn reject_if_password_changed_since(user: &User, claims: &Claims) -> Result<()> {
+        let changed = apply_db_clock_skew_tolerance(user.password_changed_at.timestamp_millis());
+        if claims.effective_iat_ms() < changed {
+            return Err(AppError::Authentication(
+                "Token invalidated by credential change".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The `refresh_token_jti` row (`jti`, family, issue and expiry time) of
+    /// the refresh JWT in `tokens`. `None` when it carries no `jti`.
+    #[allow(clippy::type_complexity)]
+    fn refresh_jti_row(
+        &self,
+        tokens: &TokenPair,
+    ) -> Result<Option<(Uuid, Uuid, DateTime<Utc>, DateTime<Utc>)>> {
         let token_data = self.decode_token(&tokens.refresh_token)?;
         let claims = &token_data.claims;
-        let jti = match claims.jti {
-            Some(j) => j,
-            None => return Ok(()),
-        };
-        let family_id = match claims.family_id {
-            Some(f) => f,
-            None => return Ok(()),
+        let (Some(jti), Some(family_id)) = (claims.jti, claims.family_id) else {
+            return Ok(None);
         };
         let issued_at = DateTime::<Utc>::from_timestamp(claims.iat, 0)
             .ok_or_else(|| AppError::Internal("Invalid iat in minted refresh token".to_string()))?;
         let expires_at = DateTime::<Utc>::from_timestamp(claims.exp, 0)
             .ok_or_else(|| AppError::Internal("Invalid exp in minted refresh token".to_string()))?;
-        self.record_refresh_token_jti(jti, user_id, family_id, issued_at, expires_at)
-            .await
+        Ok(Some((jti, family_id, issued_at, expires_at)))
     }
 
     /// Borrow the underlying database pool. Used by middleware that needs
@@ -3292,6 +3500,7 @@ impl AuthService {
         if token_data.claims.token_type != "access" {
             return Err(AppError::Authentication("Invalid token type".to_string()));
         }
+        refuse_scan_token(&token_data.claims)?;
 
         if is_token_invalidated(token_data.claims.sub, token_data.claims.effective_iat_ms()) {
             return Err(AppError::Authentication(
@@ -3411,6 +3620,9 @@ impl AuthService {
     /// Required for paths that issue or rotate tokens (refresh, OCI
     /// token-exchange) so a credential change on replica A is honored on
     /// replica B (#1173).
+    ///
+    /// Refuses a per-scan token (GHSA-6cjp-mm5w-47wx): see
+    /// `validate_registry_access_token_live`.
     pub async fn validate_access_token_async(&self, token: &str) -> Result<Claims> {
         Ok(self.validate_access_token_live(token).await?.0)
     }
@@ -3422,10 +3634,35 @@ impl AuthService {
         &self,
         token: &str,
     ) -> Result<(Claims, LiveUserAuthz)> {
+        self.validate_access_claims(token, false).await
+    }
+
+    /// [`Self::validate_access_token_live`] that also accepts a per-scan
+    /// token ([`generate_scan_token`](Self::generate_scan_token)).
+    ///
+    /// Only for the OCI Bearer paths (`oci_v2`, and the guest-access guard in
+    /// front of them), whose read gates enforce the scan token's
+    /// `scan_pull_repo` pin. Anywhere else a scan token would be an unpinned
+    /// session for the scanner account (GHSA-6cjp-mm5w-47wx).
+    pub(crate) async fn validate_registry_access_token_live(
+        &self,
+        token: &str,
+    ) -> Result<(Claims, LiveUserAuthz)> {
+        self.validate_access_claims(token, true).await
+    }
+
+    async fn validate_access_claims(
+        &self,
+        token: &str,
+        accept_scan_token: bool,
+    ) -> Result<(Claims, LiveUserAuthz)> {
         let mut token_data = self.decode_token(token)?;
 
         if token_data.claims.token_type != "access" {
             return Err(AppError::Authentication("Invalid token type".to_string()));
+        }
+        if !accept_scan_token {
+            refuse_scan_token(&token_data.claims)?;
         }
 
         self.reject_if_invalidated_replica_safe(&token_data.claims)
@@ -3500,6 +3737,11 @@ impl AuthService {
                 .begin()
                 .await
                 .map_err(|e| AppError::Database(e.to_string()))?;
+            // A revocation running at the same time then waits for the
+            // successor row below and revokes it too, or runs first and
+            // leaves nothing to consume.
+            share_refresh_lock(&mut tx, &refresh_user_lock(token_data.claims.sub)).await?;
+            share_refresh_lock(&mut tx, &refresh_family_lock(family_id)).await?;
 
             let consumed = sqlx::query!(
                 r#"
@@ -3523,7 +3765,14 @@ impl AuthService {
                 // row insert and the parent's `superseded_by` link both run on
                 // the transaction, so the consume and the mint commit as one
                 // unit — a crash mid-rotation leaves the parent unconsumed.
-                let user = self.load_refreshable_user(token_data.claims.sub).await?;
+                // Read on the transaction: a second connection would be waited
+                // for while the locks above are held.
+                let user = Self::load_refreshable_user_on(&mut tx, token_data.claims.sub).await?;
+                // The check at the start may have used a cached value, and a
+                // sweep that failed is only logged. The successor would be
+                // dated after the change, so nothing later would refuse it.
+                Self::reject_if_password_changed_since(&user, &token_data.claims)?;
+                self.refuse_expired_password_refresh(&user)?;
                 let tokens = self.generate_tokens_with_family_and_scope(
                     &user,
                     family_id,
@@ -3533,7 +3782,7 @@ impl AuthService {
                 )?;
 
                 // Decode the successor jti from the freshly-minted refresh JWT
-                // (same source of truth as persist_refresh_jti_from_pair) and
+                // (same source of truth as persist_session_refresh_jti) and
                 // record its row on the tx, then link the parent to it.
                 let succ = self.decode_token(&tokens.refresh_token)?;
                 if let (Some(succ_jti), Some(succ_family)) =
@@ -3590,7 +3839,11 @@ impl AuthService {
             // presented row (joined to its recorded successor) to decide the
             // outcome. All time comparisons happen in the DB (NOW() vs
             // consumed_at) so replica clock skew cannot flip the verdict.
-            drop(tx);
+            // Awaited, not dropped: the replay branch takes the family lock
+            // exclusively on another connection.
+            tx.rollback()
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
 
             let row = sqlx::query!(
                 r#"
@@ -3625,6 +3878,8 @@ impl AuthService {
                 self.reject_if_session_family_revoked(&token_data.claims)
                     .await?;
                 let user = self.load_refreshable_user(token_data.claims.sub).await?;
+                Self::reject_if_password_changed_since(&user, &token_data.claims)?;
+                self.refuse_expired_password_refresh(&user)?;
                 let tokens = self.generate_tokens_with_family_and_scope(
                     &user,
                     family_id,
@@ -3632,7 +3887,7 @@ impl AuthService {
                     token_data.claims.scopes.clone(),
                     token_data.claims.session,
                 )?;
-                self.persist_refresh_jti_from_pair(&tokens, user.id).await?;
+                self.persist_session_refresh_jti(&tokens, &user).await?;
                 return Ok((user, tokens));
             };
 
@@ -3673,6 +3928,9 @@ impl AuthService {
                     // attacker nor the legitimate user can refresh again with
                     // any sibling token; both sides are forced back to a full
                     // re-auth.
+                    let mut tx = self
+                        .begin_refresh_revocation(&refresh_family_lock(row.family_id))
+                        .await?;
                     sqlx::query!(
                         r#"
                         UPDATE refresh_token_jti
@@ -3681,9 +3939,12 @@ impl AuthService {
                         "#,
                         row.family_id,
                     )
-                    .execute(&self.db)
+                    .execute(&mut *tx)
                     .await
                     .map_err(|e| AppError::Database(e.to_string()))?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| AppError::Database(e.to_string()))?;
 
                     // The family's access tokens go with it (#4883). Best
                     // effort: the caller gets the replay 401 either way, and
@@ -3739,6 +4000,8 @@ impl AuthService {
         // open a new family so subsequent rotations get replay detection.
         // Still preserve the action-scope ceiling and repo allow-list (#2430).
         let user = self.load_refreshable_user(token_data.claims.sub).await?;
+        Self::reject_if_password_changed_since(&user, &token_data.claims)?;
+        self.refuse_expired_password_refresh(&user)?;
         let tokens = self.generate_tokens_with_family_and_scope(
             &user,
             Uuid::new_v4(),
@@ -3746,7 +4009,7 @@ impl AuthService {
             token_data.claims.scopes.clone(),
             token_data.claims.session,
         )?;
-        self.persist_refresh_jti_from_pair(&tokens, user.id).await?;
+        self.persist_session_refresh_jti(&tokens, &user).await?;
         Ok((user, tokens))
     }
 
@@ -3835,18 +4098,26 @@ impl AuthService {
         let user = self.load_refreshable_user(token_data.claims.sub).await?;
 
         // Mint a fresh short-lived access token under the presenting token's
-        // repo allow-list and action-scope ceiling (#2430). The refresh JWT
-        // that `generate_tokens_with_family_and_scope` also mints is
+        // repo allow-list, action-scope ceiling (#2430), and expiry ceiling.
+        // A refresh grant near its own expiry must not mint an access token
+        // that stays valid after the credential that authorized it. The
+        // refresh JWT that `generate_token_pair_capped` also mints is
         // discarded here — never returned to any caller and never persisted
         // to `refresh_token_jti` — so this path cannot spawn additional
         // refresh credentials: the client keeps exactly the token it
         // presented.
-        let minted = self.generate_tokens_with_family_and_scope(
+        let credential_exp = DateTime::<Utc>::from_timestamp(token_data.claims.exp, 0)
+            .ok_or_else(|| AppError::Authentication("Invalid token expiry".to_string()))?;
+        let minted = self.generate_token_pair_capped(
             &user,
             token_data.claims.family_id.unwrap_or_else(Uuid::new_v4),
             token_data.claims.allowed_repo_ids.clone(),
             token_data.claims.scopes.clone(),
+            "refresh",
+            Some(credential_exp),
+            None,
             false,
+            None,
         )?;
 
         Ok((
@@ -3893,7 +4164,7 @@ impl AuthService {
             REGISTRY_REFRESH_TOKEN_TYPE,
             false,
         )?;
-        self.persist_refresh_jti_from_pair(&pair, user.id).await?;
+        self.persist_session_refresh_jti(&pair, user).await?;
         Ok(pair.refresh_token)
     }
 
@@ -3909,7 +4180,20 @@ impl AuthService {
     /// that needs longer exchanges a fresh CI assertion. Refusing here keeps
     /// that true even if a refresh JWT for such an account were ever exposed.
     async fn load_refreshable_user(&self, user_id: Uuid) -> Result<User> {
-        let user = self.load_active_user(user_id).await?;
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::load_refreshable_user_on(&mut conn, user_id).await
+    }
+
+    /// [`Self::load_refreshable_user`] on a connection the caller holds.
+    async fn load_refreshable_user_on(
+        conn: &mut sqlx::PgConnection,
+        user_id: Uuid,
+    ) -> Result<User> {
+        let user = Self::load_active_user_on(conn, user_id).await?;
         refuse_ci_session_refresh(user.auth_provider)?;
         Ok(user)
     }
@@ -3918,6 +4202,15 @@ impl AuthService {
     /// refresh flow and any other path that needs the "currently-active"
     /// view of a user.
     pub(crate) async fn load_active_user(&self, user_id: Uuid) -> Result<User> {
+        let mut conn = self
+            .db
+            .acquire()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Self::load_active_user_on(&mut conn, user_id).await
+    }
+
+    async fn load_active_user_on(conn: &mut sqlx::PgConnection, user_id: Uuid) -> Result<User> {
         sqlx::query_as!(
             User,
             r#"
@@ -3933,7 +4226,7 @@ impl AuthService {
             "#,
             user_id
         )
-        .fetch_optional(&self.db)
+        .fetch_optional(&mut *conn)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
         .ok_or_else(|| AppError::Authentication("User not found".to_string()))
@@ -3974,6 +4267,9 @@ impl AuthService {
     /// or any other "kill all sessions" operation so that even refresh JWTs
     /// already in flight stop working immediately on every replica.
     pub async fn revoke_all_refresh_token_families(&self, user_id: Uuid) -> Result<u64> {
+        let mut tx = self
+            .begin_refresh_revocation(&refresh_user_lock(user_id))
+            .await?;
         let result = sqlx::query!(
             r#"
             UPDATE refresh_token_jti
@@ -3982,10 +4278,33 @@ impl AuthService {
             "#,
             user_id,
         )
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(result.rows_affected())
+    }
+
+    /// A transaction that holds `lock`, for revoking refresh tokens. The
+    /// `UPDATE` that follows starts after any rotation holding the lock has
+    /// committed, so it sees the successor that rotation inserted.
+    async fn begin_refresh_revocation(
+        &self,
+        lock: &str,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(lock)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(tx)
     }
 
     /// Revoke just the refresh-token family carried by `refresh_token` (the
@@ -4020,6 +4339,9 @@ impl AuthService {
         let recorded = self
             .record_session_family_revocation(family_id, SessionRevocationReason::Logout)
             .await;
+        let mut tx = self
+            .begin_refresh_revocation(&refresh_family_lock(family_id))
+            .await?;
         let result = sqlx::query(
             r#"
             UPDATE refresh_token_jti
@@ -4028,9 +4350,12 @@ impl AuthService {
             "#,
         )
         .bind(family_id)
-        .execute(&self.db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         recorded?;
         Ok(result.rows_affected())
     }
@@ -4077,6 +4402,17 @@ impl AuthService {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
         Ok(result.rows_affected())
+    }
+
+    /// Test-only: the claims of a per-scan token, which every access-token
+    /// validator but the registry one refuses (GHSA-6cjp-mm5w-47wx).
+    #[cfg(test)]
+    pub(crate) fn scan_token_claims(&self, token: &str) -> Result<Claims> {
+        let claims = self.decode_token(token)?.claims;
+        if claims.token_type != "access" || claims.scan_pull_repo.is_none() {
+            return Err(AppError::Authentication("not a scan token".to_string()));
+        }
+        Ok(claims)
     }
 
     fn decode_token(&self, token: &str) -> Result<TokenData<Claims>> {
@@ -4173,7 +4509,7 @@ impl AuthService {
         // are never stored in memory.
         let cache_key = format!("{:x}", Sha256::digest(token.as_bytes()));
 
-        if let Some(hit) = self.cached_api_token(&cache_key) {
+        if let Some(hit) = self.cached_api_token(&cache_key).await {
             return Self::record_validated_api_token(hit);
         }
 
@@ -4214,7 +4550,7 @@ impl AuthService {
             }
             Some(TokenFlightState::Bypass) => {
                 drop(slot);
-                let outcome = match self.cached_api_token(&cache_key) {
+                let outcome = match self.cached_api_token(&cache_key).await {
                     Some(hit) => hit,
                     None => self.validate_api_token_uncached(token, &cache_key).await,
                 };
@@ -4227,7 +4563,7 @@ impl AuthService {
         let started = Instant::now();
         // Look again: a flight that finished between our cache miss and
         // joining has already cached its success.
-        let outcome = match self.cached_api_token(&cache_key) {
+        let outcome = match self.cached_api_token(&cache_key).await {
             Some(hit) => hit,
             None => self.validate_api_token_uncached(token, &cache_key).await,
         };
@@ -4240,10 +4576,39 @@ impl AuthService {
         Self::record_validated_api_token(outcome)
     }
 
-    /// The cached validation for `cache_key`, if one is fresh. `Some(Err)`
-    /// when the entry shows the token expired; `None` (validate against the
-    /// database) when the user's API tokens were invalidated since.
-    fn cached_api_token(&self, cache_key: &str) -> Option<ApiTokenOutcome> {
+    /// The cached validation for `cache_key`, if one is fresh, with the
+    /// repositories of a selector token resolved now. The bcrypt verdict can
+    /// be reused for the cache TTL, but a repository that stopped matching the
+    /// selector (a removed label, a rename) must not stay reachable that long.
+    /// Only selector tokens pay for the lookup. A failed one is an error, not
+    /// a fall back to the cached set.
+    async fn cached_api_token(&self, cache_key: &str) -> Option<ApiTokenOutcome> {
+        let entry = match self.cached_api_token_entry(cache_key)? {
+            Ok(entry) => entry,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut validation = entry.validation;
+        if let Some(selector) = entry.repo_selector.as_ref() {
+            use crate::services::repo_selector_service::RepoSelectorService;
+            // With a selector the explicit list and the restriction marker
+            // are not read, so they are not kept in the entry.
+            match RepoSelectorService::new(self.db.clone())
+                .resolve_token_scope(Some(selector), Vec::new(), true)
+                .await
+            {
+                Ok(resolved) => {
+                    validation.allowed_repo_ids = AccessScope::from(resolved.allowed_repo_ids);
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        Some(Ok((validation, entry.token_id)))
+    }
+
+    /// The cache entry for `cache_key`, if one is fresh. `Some(Err)` when the
+    /// entry shows the token expired; `None` (validate against the database)
+    /// when the user's API tokens were invalidated since.
+    fn cached_api_token_entry(&self, cache_key: &str) -> Option<Result<CachedApiTokenEntry>> {
         // Check in-memory cache before the expensive bcrypt verification.
         // Package managers like cargo send credentials on every request (index
         // lookups, downloads, etc.), so without caching every request pays the
@@ -4275,7 +4640,7 @@ impl AuthService {
         if is_user_api_tokens_invalidated_after(entry.validation.user.id, *cached_at) {
             return None;
         }
-        Some(Ok((entry.validation.clone(), entry.token_id)))
+        Some(Ok(entry.clone()))
     }
 
     /// #4987: audit rows written for this request name the token.
@@ -4316,6 +4681,8 @@ impl AuthService {
     /// The full validation of a token the cache did not answer: DB lookup,
     /// bcrypt, user and repository scope. Caches a success.
     async fn validate_api_token_uncached(&self, token: &str, cache_key: &str) -> ApiTokenOutcome {
+        // Before the token row is read, see `store_api_token`.
+        let flushes = api_token_cache_flushes();
         // API tokens have format: prefix_secret (or the separator-less
         // spelling conda can carry, restored above).
         // We store hash of full token and prefix for lookup.
@@ -4507,18 +4874,34 @@ impl AuthService {
             token_id: stored_token.id,
         };
 
-        // Populate cache; evict stale entries on write to keep memory bounded.
-        if let Ok(mut cache) = self.token_cache.write() {
-            cache.retain(|_, (_, at)| at.elapsed().as_secs() < API_TOKEN_CACHE_TTL_SECS);
-            let entry = CachedApiTokenEntry {
-                validation: validation.clone(),
-                token_id: stored_token.id,
-                expires_at: stored_token.expires_at,
-            };
-            cache.insert(cache_key.to_string(), (entry, read_started));
-        }
+        let entry = CachedApiTokenEntry {
+            validation: validation.clone(),
+            token_id: stored_token.id,
+            expires_at: stored_token.expires_at,
+            repo_selector: stored_token.repo_selector,
+        };
+        self.store_api_token(cache_key, entry, read_started, flushes);
 
         Ok((validation, stored_token.id))
+    }
+
+    /// Cache a validation dated `read_started`; evict stale entries to keep
+    /// memory bounded. Nothing is stored when every cache was flushed since
+    /// `flushes` was noted: the validation may have read the token or user
+    /// from before a change whose notification this replica missed.
+    fn store_api_token(
+        &self,
+        cache_key: &str,
+        entry: CachedApiTokenEntry,
+        read_started: Instant,
+        flushes: u64,
+    ) {
+        if let Ok(mut cache) = self.token_cache.write() {
+            cache.retain(|_, (_, at)| at.elapsed().as_secs() < API_TOKEN_CACHE_TTL_SECS);
+            if api_token_cache_flushes() == flushes {
+                cache.insert(cache_key.to_string(), (entry, read_started));
+            }
+        }
     }
 
     /// Generate a new API token that no presenting credential bounds
@@ -4656,7 +5039,11 @@ impl AuthService {
         };
 
         let expires_at = resolved.expires_in_days.map(|days| {
-            let clamped = days.clamp(1, 3650); // Cap at ~10 years
+            // Cap at ~10 years
+            let clamped = days.clamp(
+                1,
+                crate::services::token_expiry_policy::ABSOLUTE_MAX_EXPIRY_DAYS,
+            );
             Utc::now() + Duration::days(clamped)
         });
         // A token never outlives the credential that minted it
@@ -4946,7 +5333,7 @@ impl AuthService {
             None,
             true,
         )?;
-        self.persist_refresh_jti_from_pair(&tokens, user.id).await?;
+        self.persist_session_refresh_jti(&tokens, &user).await?;
         Ok((user, tokens))
     }
 
@@ -5633,7 +6020,11 @@ impl AuthService {
     /// (#1820) and serializes concurrent backup-code verifies (#1822) at the
     /// token layer. Tokens minted before this change carry `jti = None` and
     /// are rejected here so they cannot bypass consumption.
+    ///
+    /// The token stands for a verified password, so one minted before a
+    /// credential change is refused (GHSA-6xq2-hhr6-v5wg).
     pub async fn consume_totp_pending_jti(&self, claims: &Claims) -> Result<()> {
+        self.reject_if_invalidated_replica_safe(claims).await?;
         let jti = claims
             .jti
             .ok_or_else(|| AppError::Authentication("Invalid TOTP token".to_string()))?;
@@ -6655,6 +7046,7 @@ mod tests {
             plugins_enabled: true,
             terraform_default_repo: None,
             plugins_require_signed: true,
+            plugins_require_signed_manifest: false,
             plugins_trusted_pubkey: None,
             conda_attestation_require_verified: true,
             conda_attestation_issuers: Vec::new(),
@@ -6706,6 +7098,7 @@ mod tests {
             global_request_timeout_secs: 120,
             proxy_scan_queue_wait_secs: 60,
             http_header_read_timeout_secs: 10,
+            http_keep_alive_timeout_secs: 75,
             http_listen_backlog: 0,
             upload_progress_window_secs: 60,
             upload_min_progress_bytes: 16 * 1024,
@@ -6934,6 +7327,93 @@ mod tests {
         assert!(promoted, "a promotion must be broadcast");
         assert!(demoted, "a demotion must be broadcast");
         assert!(!unchanged, "an unchanged is_admin must not be broadcast");
+    }
+
+    /// A selector token loses a repository as soon as the repository stops
+    /// matching, also when its validation is cached: after a label is removed
+    /// and after a rename. A repository that still matches stays reachable.
+    #[tokio::test]
+    async fn cached_selector_token_follows_labels_and_keys() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _uname) = tdh::create_user(&pool).await;
+        let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (other_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let tag = format!("sel-{}", Uuid::new_v4().simple());
+        for id in [repo_id, other_id] {
+            sqlx::query(
+                "INSERT INTO repository_labels (repository_id, label_key, label_value) \
+                 VALUES ($1, $2, 'a')",
+            )
+            .bind(id)
+            .bind(&tag)
+            .execute(&pool)
+            .await
+            .expect("label the repository");
+            sqlx::query("UPDATE repositories SET key = $2 || '-' || id::text WHERE id = $1")
+                .bind(id)
+                .bind(&tag)
+                .execute(&pool)
+                .await
+                .expect("give the repository a matching key");
+        }
+
+        let svc = AuthService::new(pool.clone(), Arc::new(Config::test_config()));
+        let mut seen = Vec::new();
+        for (change, selector) in [
+            (
+                "DELETE FROM repository_labels WHERE repository_id = $1",
+                serde_json::json!({ "match_labels": { tag.clone(): "a" } }),
+            ),
+            (
+                "UPDATE repositories SET key = 'renamed-' || id::text WHERE id = $1",
+                serde_json::json!({ "match_pattern": format!("{tag}-*") }),
+            ),
+        ] {
+            let (token, token_id) = svc
+                .generate_api_token(
+                    user_id,
+                    "selector",
+                    vec!["read:artifacts".to_string()],
+                    None,
+                )
+                .await
+                .expect("mint API token");
+            sqlx::query("UPDATE api_tokens SET repo_selector = $2 WHERE id = $1")
+                .bind(token_id)
+                .bind(&selector)
+                .execute(&pool)
+                .await
+                .expect("store the selector");
+            let before = svc.validate_api_token(&token).await.expect("validates");
+            sqlx::query(change)
+                .bind(repo_id)
+                .execute(&pool)
+                .await
+                .expect("change the repository");
+            let after = svc.validate_api_token(&token).await.expect("validates");
+            seen.push((change, before.allowed_repo_ids, after.allowed_repo_ids));
+        }
+        tdh::cleanup(&pool, other_id, user_id).await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+
+        for (change, before, after) in seen {
+            let sorted = |scope: &AccessScope| match scope {
+                AccessScope::Restricted(ids) => {
+                    let mut ids = ids.clone();
+                    ids.sort();
+                    ids
+                }
+                other => panic!("{change}: a selector token must be restricted, got {other:?}"),
+            };
+            let mut both = vec![repo_id, other_id];
+            both.sort();
+            assert_eq!(sorted(&before), both, "control: both match ({change})");
+            assert_eq!(sorted(&after), vec![other_id], "{change}");
+        }
     }
 
     /// A demotion reaches API tokens already cached as admin, through each of
@@ -7216,11 +7696,19 @@ mod tests {
             .generate_scan_token(&user, "docker-private-a", ttl)
             .expect("scan token must mint");
 
-        // Round-trips through the normal access-token validator (#2093 scanner
-        // pull path presents this exact token to the OCI handlers).
         let claims = auth
+            .scan_token_claims(&token)
+            .expect("scan token must decode");
+        // Refused by the general validators: only the OCI Bearer paths take
+        // it, through `validate_registry_access_token_live`
+        // (GHSA-6cjp-mm5w-47wx).
+        let refused = auth
             .validate_access_token(&token)
-            .expect("scan token must validate as an access token");
+            .expect_err("a scan token is not a general access token");
+        assert!(
+            refused.to_string().contains(SCAN_TOKEN_REFUSED_MESSAGE),
+            "{refused}"
+        );
 
         assert_eq!(claims.token_type, "access");
         assert_eq!(claims.scan_pull_repo.as_deref(), Some("docker-private-a"));
@@ -7252,9 +7740,38 @@ mod tests {
         let mut user = make_test_user();
         user.is_admin = true;
         let token = auth.generate_scan_token(&user, "repo-x", 300).unwrap();
-        let claims = auth.validate_access_token(&token).unwrap();
+        let claims = auth.scan_token_claims(&token).unwrap();
         assert!(claims.is_admin);
         assert_eq!(claims.scan_pull_repo.as_deref(), Some("repo-x"));
+    }
+
+    /// The capped mint never outlives `not_after`, and a later `not_after`
+    /// does not extend the scan TTL (GHSA-6cjp-mm5w-47wx).
+    #[tokio::test]
+    async fn test_generate_scan_token_capped_never_extends_lifetime() {
+        let auth = make_lazy_auth_service();
+        let user = make_test_user();
+        let now = Utc::now();
+        for (cap, want) in [
+            (Some(now + Duration::seconds(40)), 40),
+            (Some(now + Duration::seconds(3600)), 300),
+            (None, 300),
+        ] {
+            let (token, expires_in) = auth
+                .generate_scan_token_capped(&user, "repo-x", 300, cap)
+                .unwrap();
+            let claims = auth.scan_token_claims(&token).unwrap();
+            let left = claims.exp - now.timestamp();
+            assert!(
+                (want - 1..=want + 1).contains(&left),
+                "cap {cap:?}: exp in {left}s, want ~{want}s"
+            );
+            assert!(
+                (expires_in as i64 - want).abs() <= 1,
+                "cap {cap:?}: expires_in {expires_in}, want ~{want}"
+            );
+            assert_eq!(claims.scan_pull_repo.as_deref(), Some("repo-x"));
+        }
     }
 
     #[tokio::test]
@@ -8399,7 +8916,32 @@ mod tests {
             },
             token_id: Uuid::nil(),
             expires_at: None,
+            repo_selector: None,
         }
+    }
+
+    /// A validation that began before every cache was flushed is not stored
+    /// after the flush: the flush stands for notifications that were missed,
+    /// so nothing else would tell that entry apart. A later one is stored.
+    #[tokio::test]
+    async fn validation_from_before_a_flush_is_not_cached() {
+        let pool = PgPool::connect_lazy("postgresql://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool construction must not fail");
+        let svc = AuthService::new(pool, make_test_config());
+        let store = |flushes| {
+            svc.store_api_token(
+                "key",
+                dummy_cached_entry(Uuid::new_v4(), "flush", vec![]),
+                Instant::now(),
+                flushes,
+            )
+        };
+        let before = api_token_cache_flushes();
+        flush_all_api_token_cache_entries();
+        store(before);
+        assert!(svc.token_cache.read().unwrap().is_empty());
+        store(api_token_cache_flushes());
+        assert_eq!(svc.token_cache.read().unwrap().len(), 1, "control");
     }
 
     #[test]
@@ -8531,6 +9073,7 @@ mod tests {
             },
             token_id: Uuid::new_v4(),
             expires_at: Some(past),
+            repo_selector: None,
         };
         assert!(entry.expires_at.unwrap() < Utc::now());
     }
@@ -8571,6 +9114,7 @@ mod tests {
             },
             token_id: Uuid::new_v4(),
             expires_at: Some(future),
+            repo_selector: None,
         };
         assert!(entry.expires_at.unwrap() > Utc::now());
     }
@@ -9414,6 +9958,7 @@ mod tests {
                 },
                 token_id: Uuid::new_v4(),
                 expires_at: None,
+                repo_selector: None,
             }
         }
 
@@ -9515,6 +10060,7 @@ mod tests {
                 },
                 token_id: Uuid::new_v4(),
                 expires_at: None,
+                repo_selector: None,
             }
         }
 
@@ -11726,6 +12272,346 @@ mod tests {
         drop_test_user(&pool, user_id).await;
     }
 
+    /// Revoking a refresh-token family, or all of a user's, while a rotation
+    /// is in flight also revokes the successor that rotation inserts. The
+    /// rotation is played by a transaction that shares its two locks.
+    #[tokio::test]
+    async fn revocation_covers_the_successor_of_a_rotation_in_flight() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use std::future::Future;
+        use std::pin::Pin;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let svc = AuthService::new(pool.clone(), make_test_config());
+        let wait = std::time::Duration::from_millis(500);
+        let mut live_rows = Vec::new();
+        for by_user in [false, true] {
+            let family = Uuid::new_v4();
+            let mut rotation = pool.begin().await.expect("begin");
+            for key in [
+                format!("refresh-user:{user_id}"),
+                format!("refresh-family:{family}"),
+            ] {
+                sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+                    .bind(key)
+                    .execute(&mut *rotation)
+                    .await
+                    .expect("lock");
+            }
+            sqlx::query(
+                "INSERT INTO refresh_token_jti (jti, user_id, family_id, issued_at, expires_at) \
+                 VALUES ($1, $2, $3, NOW(), NOW() + INTERVAL '1 day')",
+            )
+            .bind(Uuid::new_v4())
+            .bind(user_id)
+            .bind(family)
+            .execute(&mut *rotation)
+            .await
+            .expect("insert the successor");
+
+            let mut revoke: Pin<Box<dyn Future<Output = Result<u64>> + '_>> = if by_user {
+                Box::pin(svc.revoke_all_refresh_token_families(user_id))
+            } else {
+                Box::pin(svc.revoke_refresh_token_family(family))
+            };
+            let early = tokio::time::timeout(wait, revoke.as_mut()).await;
+            rotation.commit().await.expect("commit the rotation");
+            if early.is_err() {
+                revoke.await.expect("revoke");
+            }
+            let live: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM refresh_token_jti \
+                 WHERE family_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(family)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+            live_rows.push((by_user, live));
+            let _ = sqlx::query("DELETE FROM session_family_revocations WHERE family_id = $1")
+                .bind(family)
+                .execute(&pool)
+                .await;
+        }
+        tdh::cleanup_user(&pool, user_id).await;
+        assert_eq!(live_rows, vec![(false, 0), (true, 0)]);
+    }
+
+    /// A sign-in that read the account before a change does not register its
+    /// session after the change's sweep, and one that inserts while a sweep
+    /// holds the user's lock waits for it.
+    #[tokio::test]
+    async fn a_sign_in_from_before_an_account_change_gets_no_session() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let svc = AuthService::new(pool.clone(), make_test_config());
+        let mut wrong = Vec::new();
+        for change in [
+            "UPDATE users SET password_changed_at = NOW() WHERE id = $1",
+            "UPDATE users SET totp_verified_at = NOW() WHERE id = $1",
+            "UPDATE users SET must_change_password = true WHERE id = $1",
+            "UPDATE users SET is_active = false WHERE id = $1",
+        ] {
+            let (user_id, _) = tdh::create_user(&pool).await;
+            sqlx::query("UPDATE users SET must_change_password = false WHERE id = $1")
+                .bind(user_id)
+                .execute(&pool)
+                .await
+                .expect("premise");
+            let user = svc.load_active_user(user_id).await.expect("user");
+            let tokens = svc.generate_tokens(&user).expect("mint");
+            sqlx::query(change)
+                .bind(user_id)
+                .execute(&pool)
+                .await
+                .expect("change");
+            svc.revoke_all_refresh_token_families(user_id)
+                .await
+                .expect("sweep");
+            let late = svc.persist_session_refresh_jti(&tokens, &user).await;
+            let rows: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM refresh_token_jti WHERE user_id = $1")
+                    .bind(user_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count");
+            tdh::cleanup_user(&pool, user_id).await;
+            let refused = matches!(&late, Err(AppError::Authentication(m)) if m == LOCAL_AUTH_FAILURE_MESSAGE);
+            if !refused || rows != 0 {
+                wrong.push((change, rows, late));
+            }
+        }
+
+        // Control: nothing changed. The insert only waits for the sweep.
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let user = svc.load_active_user(user_id).await.expect("user");
+        let tokens = svc.generate_tokens(&user).expect("mint");
+        let sweep = svc
+            .begin_refresh_revocation(&refresh_user_lock(user_id))
+            .await
+            .expect("lock the user");
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            svc.persist_session_refresh_jti(&tokens, &user),
+        )
+        .await
+        .is_err();
+        sweep.rollback().await.expect("release");
+        let unchanged = svc.persist_session_refresh_jti(&tokens, &user).await;
+        tdh::cleanup_user(&pool, user_id).await;
+
+        assert!(wrong.is_empty(), "a late session was accepted: {wrong:?}");
+        assert!(waited, "the insert must wait for a sweep in progress");
+        assert!(unchanged.is_ok(), "control: {unchanged:?}");
+    }
+
+    /// A rotation compares the password with the stored row: a refresh token
+    /// from before a change is refused although this replica still has the old
+    /// value cached and no sweep revoked the token. The refusal consumes
+    /// nothing.
+    #[tokio::test]
+    async fn rotation_refuses_a_token_from_before_a_password_change_that_was_not_swept() {
+        let Some((pool, svc)) = login_test_service().await else {
+            return;
+        };
+        let username = format!("unswept_{}", &Uuid::new_v4().to_string()[..8]);
+        let user_id = insert_test_user(&pool, &username).await;
+        let user = svc.load_active_user(user_id).await.expect("user");
+        let first = svc.generate_tokens(&user).expect("mint");
+        svc.persist_session_refresh_jti(&first, &user)
+            .await
+            .expect("persist");
+        // The value from before the change, cached for as long as the test
+        // runs: an instant in the future does not age.
+        invalidation_map().write().expect("cache").insert(
+            user_id,
+            (
+                user.password_changed_at.timestamp_millis(),
+                Instant::now() + std::time::Duration::from_secs(3600),
+            ),
+        );
+        let (_, second) = svc
+            .refresh_tokens(&first.refresh_token)
+            .await
+            .expect("control: a rotation without a change works");
+
+        // Further ahead than the clock tolerance.
+        sqlx::query(
+            "UPDATE users SET password_changed_at = NOW() + INTERVAL '60 seconds' WHERE id = $1",
+        )
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("change the password");
+        let claims = svc
+            .decode_token(&second.refresh_token)
+            .expect("decode")
+            .claims;
+        let cached = svc.reject_if_invalidated_replica_safe(&claims).await;
+        let late = svc.refresh_tokens(&second.refresh_token).await;
+        let rows: (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*) FILTER (WHERE consumed_at IS NULL), COUNT(*) \
+             FROM refresh_token_jti WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+        drop_test_user(&pool, user_id).await;
+
+        assert!(cached.is_ok(), "premise: the cached value is the old one");
+        assert!(
+            matches!(late, Err(AppError::Authentication(_))),
+            "a refresh token from before the change was rotated: {:?}",
+            late.map(|_| ())
+        );
+        assert_eq!(
+            rows,
+            (1, 2),
+            "(unconsumed, all): the refusal must change nothing"
+        );
+    }
+
+    /// The password and the federated sign-in register their session with
+    /// `persist_session_refresh_jti`: they wait for a sweep in progress and are
+    /// refused when the account changed. Fails when a merge or an edit drops
+    /// that call.
+    #[tokio::test]
+    async fn password_and_federated_sign_ins_check_the_account_before_storing_a_session() {
+        use std::time::{Duration, Instant};
+
+        let Some((pool, svc)) = login_test_service().await else {
+            return;
+        };
+        let password = "Correct-Horse-Battery-2026";
+        let mut wrong = Vec::new();
+        for federated in [false, true] {
+            let username = format!("order_{}", &Uuid::new_v4().to_string()[..8]);
+            let credentials = FederatedCredentials {
+                external_id: username.clone(),
+                username: username.clone(),
+                email: format!("{username}@test.local"),
+                display_name: None,
+                groups: vec![],
+                required_admin_group: None,
+                auto_create_users: true,
+                provider_id: None,
+            };
+            let user_id = if federated {
+                // Control: with nothing in progress the sign-in succeeds.
+                svc.authenticate_federated(AuthProvider::Saml, credentials.clone())
+                    .await
+                    .expect("first sign-in creates the account")
+                    .0
+                    .id
+            } else {
+                insert_test_user_with_password(&pool, &username, password).await
+            };
+
+            // A password change and its sweep, up to just before the commit.
+            let lock = refresh_user_lock(user_id);
+            let mut sweep = svc
+                .begin_refresh_revocation(&lock)
+                .await
+                .expect("lock the user");
+            let sign_in = async {
+                if federated {
+                    svc.authenticate_federated(AuthProvider::Saml, credentials)
+                        .await
+                } else {
+                    svc.authenticate(&username, password).await
+                }
+            };
+            tokio::pin!(sign_in);
+            // Run the sign-in until it waits for the user's lock, which is
+            // after it read the account, or until it ends without waiting.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut waits = false;
+            let mut early = None;
+            while !waits && early.is_none() && Instant::now() < deadline {
+                early = tokio::time::timeout(Duration::from_millis(100), sign_in.as_mut())
+                    .await
+                    .ok();
+                waits = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                     WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 \
+                       AND ((classid::bigint << 32) | objid::bigint) = hashtextextended($1, 0))",
+                )
+                .bind(&lock)
+                .fetch_one(&pool)
+                .await
+                .expect("read the lock table");
+            }
+            sqlx::query("UPDATE users SET password_changed_at = NOW() WHERE id = $1")
+                .bind(user_id)
+                .execute(&mut *sweep)
+                .await
+                .expect("change the password");
+            sweep.commit().await.expect("commit the change");
+            let outcome = match early {
+                Some(outcome) => outcome,
+                None => sign_in.await,
+            };
+            drop_test_user(&pool, user_id).await;
+            if !waits || !matches!(outcome, Err(AppError::Authentication(_))) {
+                wrong.push((federated, waits, outcome.map(|_| ())));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "a sign-in stored its session unchecked (federated, waited, result): {wrong:?}"
+        );
+    }
+
+    /// The other half: a rotation waits for a revocation that holds the
+    /// family's lock, and works again once it is released.
+    #[tokio::test]
+    async fn rotation_waits_for_a_revocation_of_its_family() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, username) = tdh::create_user(&pool).await;
+        let svc = AuthService::new(pool.clone(), make_test_config());
+        let mut user = make_test_user();
+        user.id = user_id;
+        user.username = username;
+        let pair = svc.generate_tokens(&user).expect("mint");
+        svc.persist_refresh_jti_from_pair(&pair, user_id)
+            .await
+            .expect("persist");
+        let family = svc
+            .decode_token(&pair.refresh_token)
+            .expect("decode")
+            .claims
+            .family_id
+            .expect("family");
+
+        let revocation = svc
+            .begin_refresh_revocation(&refresh_family_lock(family))
+            .await
+            .expect("lock the family");
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            svc.refresh_tokens(&pair.refresh_token),
+        )
+        .await
+        .is_err();
+        revocation.rollback().await.expect("release");
+        let released = svc.refresh_tokens(&pair.refresh_token).await.map(|_| ());
+        tdh::cleanup_user(&pool, user_id).await;
+
+        assert!(blocked, "a rotation must wait for the family's lock");
+        assert!(released.is_ok(), "control: {released:?}");
+    }
+
     // -----------------------------------------------------------------------
     // #1174: refresh-token replay detection.
     // -----------------------------------------------------------------------
@@ -12048,9 +12934,7 @@ mod tests {
 
         let username = format!("reporot_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(&pool, &username).await;
-        let mut user = make_test_user();
-        user.id = user_id;
-        user.username = username;
+        let user = service.load_active_user(user_id).await.expect("user");
 
         let repo = Uuid::new_v4();
         let ceiling = Some(vec!["read:artifacts".to_string()]);
@@ -12168,9 +13052,7 @@ mod tests {
 
         let username = format!("regref_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(&pool, &username).await;
-        let mut user = make_test_user();
-        user.id = user_id;
-        user.username = username;
+        let user = service.load_active_user(user_id).await.expect("user");
 
         let offline = service
             .generate_registry_offline_token(&user, None, None)
@@ -12207,6 +13089,112 @@ mod tests {
             .await;
     }
 
+    /// S2 expiry ceiling: an access token minted from a reusable registry
+    /// refresh credential must not outlive that credential. A deliberately
+    /// longer access TTL makes the defect observable immediately instead of
+    /// sleeping until a normal seven-day refresh token is near expiry.
+    #[tokio::test]
+    async fn registry_refresh_access_never_outlives_refresh_credential() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut cfg = Config::test_config();
+        cfg.jwt_refresh_token_expiry_days = 1;
+        cfg.jwt_access_token_expiry_minutes = 2 * 24 * 60;
+        let cfg = Arc::new(cfg);
+        let service = AuthService::new(pool.clone(), cfg.clone());
+
+        let username = format!("regexpiry_{}", &Uuid::new_v4().to_string()[..8]);
+        let user_id = insert_test_user(&pool, &username).await;
+        let user = service.load_active_user(user_id).await.expect("user");
+
+        let offline = service
+            .generate_registry_offline_token(&user, None, None)
+            .await
+            .expect("mint one-day registry refresh credential");
+        let refresh_exp = service
+            .decode_token(&offline)
+            .expect("decode server-minted refresh token")
+            .claims
+            .exp;
+
+        let (_, minted) = service
+            .mint_access_from_registry_refresh(&offline)
+            .await
+            .expect("exchange registry refresh credential");
+        let access_exp = service
+            .decode_token(&minted.access_token)
+            .expect("decode exchanged access token")
+            .claims
+            .exp;
+
+        assert!(
+            access_exp <= refresh_exp,
+            "registry refresh extended authority past its credential: access exp \
+             {access_exp}, refresh exp {refresh_exp}"
+        );
+
+        let _ = sqlx::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+    }
+
+    /// The expiry ceiling only shortens an access token when the credential
+    /// ends first: a registry refresh token far from its own expiry still
+    /// yields the configured access-token lifetime.
+    #[tokio::test]
+    async fn registry_refresh_far_from_expiry_keeps_configured_access_lifetime() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut cfg = Config::test_config();
+        cfg.jwt_refresh_token_expiry_days = 7;
+        cfg.jwt_access_token_expiry_minutes = 30;
+        let service = AuthService::new(pool.clone(), Arc::new(cfg));
+
+        let username = format!("regttl_{}", &Uuid::new_v4().to_string()[..8]);
+        let user_id = insert_test_user(&pool, &username).await;
+        let user = service.load_active_user(user_id).await.expect("user");
+
+        let offline = service
+            .generate_registry_offline_token(&user, None, None)
+            .await
+            .expect("mint registry refresh credential");
+        let before = Utc::now().timestamp();
+        let minted = service.mint_access_from_registry_refresh(&offline).await;
+        let after = Utc::now().timestamp();
+
+        let _ = sqlx::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+
+        let (_, minted) = minted.expect("exchange registry refresh credential");
+        let access_exp = service
+            .decode_token(&minted.access_token)
+            .expect("decode exchanged access token")
+            .claims
+            .exp;
+        assert_eq!(minted.expires_in, 30 * 60);
+        assert!(
+            (before + 30 * 60..=after + 30 * 60).contains(&access_exp),
+            "access exp {access_exp} is not 30 minutes after the exchange ({before}..={after})"
+        );
+    }
+
     /// Explicit revocation (logout / kill-all-sessions / admin sweep) still
     /// bounds the reusable registry token.
     #[tokio::test]
@@ -12223,9 +13211,7 @@ mod tests {
 
         let username = format!("regrev_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(&pool, &username).await;
-        let mut user = make_test_user();
-        user.id = user_id;
-        user.username = username;
+        let user = service.load_active_user(user_id).await.expect("user");
 
         let offline = service
             .generate_registry_offline_token(&user, None, None)
@@ -12281,9 +13267,7 @@ mod tests {
 
         let username = format!("regdeact_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(&pool, &username).await;
-        let mut user = make_test_user();
-        user.id = user_id;
-        user.username = username;
+        let user = service.load_active_user(user_id).await.expect("user");
 
         let offline = service
             .generate_registry_offline_token(&user, None, None)
@@ -12333,9 +13317,7 @@ mod tests {
 
         let username = format!("regwm_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(&pool, &username).await;
-        let mut user = make_test_user();
-        user.id = user_id;
-        user.username = username;
+        let user = service.load_active_user(user_id).await.expect("user");
 
         let offline = service
             .generate_registry_offline_token(&user, None, None)
@@ -12382,9 +13364,7 @@ mod tests {
 
         let username = format!("regscope_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(&pool, &username).await;
-        let mut user = make_test_user();
-        user.id = user_id;
-        user.username = username;
+        let user = service.load_active_user(user_id).await.expect("user");
 
         let ceiling = Some(vec!["read:artifacts".to_string()]);
         let offline = service
@@ -12505,9 +13485,7 @@ mod tests {
 
         let username = format!("regconf_{}", &Uuid::new_v4().to_string()[..8]);
         let user_id = insert_test_user(&pool, &username).await;
-        let mut user = make_test_user();
-        user.id = user_id;
-        user.username = username;
+        let user = service.load_active_user(user_id).await.expect("user");
 
         let offline = service
             .generate_registry_offline_token(&user, None, None)
@@ -12872,8 +13850,15 @@ mod tests {
         let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let path = std::path::Path::new(manifest_dir).join("src/services/auth_service.rs");
         let src = std::fs::read_to_string(&path).expect("read auth_service.rs");
-        // `validate_access_token_async` delegates to `validate_access_token_live`.
-        let validator = fn_body(&src, "pub(crate) async fn validate_access_token_live(");
+        // `validate_access_token_async` delegates to `validate_access_token_live`,
+        // which shares one body with the registry variant
+        // (GHSA-6cjp-mm5w-47wx); the checks below read that body.
+        assert!(
+            fn_body(&src, "pub(crate) async fn validate_access_token_live(")
+                .contains("self.validate_access_claims(token, false)"),
+            "validate_access_token_live MUST go through validate_access_claims"
+        );
+        let validator = fn_body(&src, "async fn validate_access_claims(");
 
         // The validator must call the live-authz helper.
         assert!(
@@ -14073,6 +15058,88 @@ mod tests {
         );
 
         session_4883_cleanup(&pool, user.id).await;
+    }
+
+    /// GHSA-r535-3x9m-9m46: a refresh is refused once the password of a local
+    /// account has expired, whether or not the refresh token's row is still
+    /// recorded. An unexpired password, expiry 0, an SSO account and a service
+    /// account refresh as before, and the account's API token keeps working.
+    #[tokio::test]
+    async fn refresh_is_refused_once_a_local_password_has_expired() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let mut failures = Vec::new();
+        for (
+            label,
+            expiry_days,
+            changed_days_ago,
+            provider,
+            service_account,
+            row_kept,
+            refreshes,
+        ) in [
+            ("expired", 90, 400, "local", false, true, false),
+            ("expired, no row", 90, 400, "local", false, false, false),
+            ("not expired", 90, 10, "local", false, true, true),
+            ("expiry off", 0, 400, "local", false, true, true),
+            ("SSO account", 90, 400, "oidc", false, true, true),
+            ("service account", 90, 400, "local", true, true, true),
+        ] {
+            let (_, user) = session_4883_fixture(&pool, "r535").await;
+            let mut config = (*make_test_config()).clone();
+            config.password_expiry_days = expiry_days;
+            let service = AuthService::new(pool.clone(), Arc::new(config));
+            sqlx::query(
+                "UPDATE users SET password_changed_at = NOW() - make_interval(days => $2), \
+                 auth_provider = $3::auth_provider, is_service_account = $4 WHERE id = $1",
+            )
+            .bind(user.id)
+            .bind(changed_days_ago)
+            .bind(provider)
+            .bind(service_account)
+            .execute(&pool)
+            .await
+            .expect("set up the account");
+            let (api_token, _) = service
+                .generate_api_token(user.id, "r535", vec!["read:artifacts".into()], None)
+                .await
+                .expect("mint API token");
+            let session = session_4883_login(&service, &user).await;
+            if !row_kept {
+                sqlx::query("DELETE FROM refresh_token_jti WHERE user_id = $1")
+                    .bind(user.id)
+                    .execute(&pool)
+                    .await
+                    .expect("drop the refresh row");
+            }
+
+            let refreshed = service.refresh_tokens(&session.refresh_token).await;
+            let api_token_works = service.validate_api_token(&api_token).await.is_ok();
+            let flagged: bool =
+                sqlx::query_scalar("SELECT must_change_password FROM users WHERE id = $1")
+                    .bind(user.id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read the flag");
+            session_4883_cleanup(&pool, user.id).await;
+
+            let as_expected = match &refreshed {
+                Ok(_) => refreshes,
+                Err(AppError::Authentication(m)) => !refreshes && m.contains("expired"),
+                Err(_) => false,
+            };
+            if !as_expected {
+                failures.push(format!("{label}: refresh gave {:?}", refreshed.err()));
+            }
+            if !api_token_works {
+                failures.push(format!("{label}: API token refused"));
+            }
+            if flagged {
+                failures.push(format!("{label}: must_change_password was set"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     /// Refresh-token replay detection revokes the family; every access token

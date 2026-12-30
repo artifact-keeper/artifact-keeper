@@ -151,7 +151,12 @@ services:
       # language dependencies; set to true to also mirror OSV (purl matching).
       DTRACK_INIT_OSV_ENABLED: ${DTRACK_INIT_OSV_ENABLED:-false}
       DTRACK_INIT_OSV_ECOSYSTEMS: ${DTRACK_INIT_OSV_ECOSYSTEMS:-Maven,PyPI,npm,Go,NuGet,RubyGems,crates.io,Packagist}
-      DEPENDENCY_TRACK_ADMIN_PASSWORD: ${DEPENDENCY_TRACK_ADMIN_PASSWORD:-ArtifactKeeper2026!}
+      # REQUIRED on a fresh install with this profile. There is deliberately
+      # no default: unset, dtrack-init exits with an error that names the
+      # variable. On an install that still has the default of an earlier
+      # release, setting it replaces that password on the next start. Use
+      # letters and digits, for example the output of: openssl rand -hex 24
+      DEPENDENCY_TRACK_ADMIN_PASSWORD: ${DEPENDENCY_TRACK_ADMIN_PASSWORD:-}
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -240,10 +245,15 @@ services:
       #   openssl rand -base64 48
       # in a .env file next to this compose file (see .env.example).
       JWT_SECRET: ${JWT_SECRET:-}
+      # Encrypts the source-registry credentials stored for a migration
+      # (Artifactory, Nexus). Unset, JWT_SECRET encrypts them, and changing
+      # JWT_SECRET then makes them unreadable.
+      MIGRATION_ENCRYPTION_KEY: ${MIGRATION_ENCRYPTION_KEY:-}
       # ADMIN_PASSWORD: set this to skip first-boot setup lock.
       # If unset, a random password is generated and written to
       # /data/storage/admin.password, and regenerated on boot while that file
-      # is missing and the password has not been changed.
+      # is missing and initial setup is unfinished, i.e. until the password is
+      # changed for the first time. A later reset is never undone by a boot.
       # Read it with: docker exec artifact-keeper-backend cat /data/storage/admin.password
       # Applied only when the admin account is FIRST created (#4313): editing
       # it afterwards changes nothing (the backend logs that it is ignored).
@@ -260,7 +270,14 @@ services:
       LOG_FORMAT: ${LOG_FORMAT:-text}
       LOG_ANSI: ${LOG_ANSI:-auto}
       AUDIT_STREAM: ${AUDIT_STREAM:-off}
-      ENVIRONMENT: ${ENVIRONMENT:-development}
+      # `development` never marks session cookies `Secure` and lets pages on
+      # localhost or any private IP make credentialed requests. Set it only to
+      # run a separate frontend dev server against this stack. Plain HTTP on
+      # localhost works in production: cookies are `Secure` only over HTTPS.
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      # Set true when a proxy in front of Caddy terminates TLS and reaches
+      # Caddy over plain HTTP: session cookies are then always `Secure`.
+      AK_ENFORCE_HTTPS: ${AK_ENFORCE_HTTPS:-false}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,https://localhost}
       # Trusted reverse-proxy CIDRs (#2298 / #2023). Caddy terminates all
       # external traffic and forwards the real client IP in `X-Forwarded-For`
@@ -539,9 +556,9 @@ services:
       ALPINE_DATA_DIRECTORY: /data
       # Enable API key authentication
       ALPINE_ENFORCE_AUTHENTICATION: "true"
-      # Optional: Enable CORS for frontend
+      # CORS for the optional frontend (`dtrack-ui` profile) only
       ALPINE_CORS_ENABLED: "true"
-      ALPINE_CORS_ALLOW_ORIGIN: "*"
+      ALPINE_CORS_ALLOW_ORIGIN: "http://localhost:8093"
       # Proxy configuration (required for NVD mirroring behind corporate proxies)
       ALPINE_HTTP_PROXY_ADDRESS: ${DTRACK_HTTP_PROXY_ADDRESS:-}
       ALPINE_HTTP_PROXY_PORT: ${DTRACK_HTTP_PROXY_PORT:-}
@@ -550,8 +567,11 @@ services:
       ALPINE_NO_PROXY: ${DTRACK_NO_PROXY:-localhost,127.0.0.1}
     volumes:
       - dtrack_data:/data
+    # Host-local only. The backend reaches this service on the compose network
+    # and needs no published port; this one is for the frontend below and for
+    # admin access from this host. From another machine use an SSH tunnel.
     ports:
-      - "8092:8080"
+      - "127.0.0.1:8092:8080"
     restart: unless-stopped
 
   # Dependency-Track native frontend (optional, for debugging/admin).
@@ -570,8 +590,10 @@ services:
         condition: service_healthy
     environment:
       API_BASE_URL: http://localhost:8092
+    # Host-local like the API it calls. Open it as http://localhost:8093: the
+    # API accepts browser requests from that origin only.
     ports:
-      - "8093:8080"
+      - "127.0.0.1:8093:8080"
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
@@ -673,8 +695,8 @@ volumes:
 # =============================================================================
 # A single bridge network for all services. All inter-container communication
 # stays on this network. Only Caddy is published on all host interfaces;
-# Postgres and OpenSearch are published on 127.0.0.1 for host-side
-# development, and Trivy/OpenSCAP are not published at all (#4480).
+# Postgres, OpenSearch and the opt-in Dependency-Track services are published
+# on 127.0.0.1 for host-side use, and Trivy/OpenSCAP are not published at all (#4480).
 #
 # The subnet is PINNED so it is deterministic: the backend's
 # RATE_LIMIT_TRUSTED_PROXY_CIDRS (see the backend service) must match the

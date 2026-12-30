@@ -37,7 +37,7 @@
 
 use std::sync::Arc;
 
-use sqlx::{PgPool, Row};
+use sqlx::{Acquire, PgPool, Row};
 use uuid::Uuid;
 
 use crate::api::handlers::oci_digest::compute_sha256;
@@ -136,7 +136,9 @@ where
 // for a digest is therefore taken over EVERY live alias in the repository
 // (any refusal refuses; repository-wide rather than per image name, so it
 // fails closed), and a tag move carries a hold on the rewritten row over to
-// the bytes it named instead of handing it to the new digest.
+// the bytes it named instead of handing it to the new digest. An alias that
+// was deleted under a hold still counts (GHSA-x3pm-8w29-7whr,
+// `trashed_hold_sql`): the hold was decided on the bytes, not on the tag.
 
 /// The hold strength of the row aliased `$t`: rejected or a status this build
 /// does not recognise (4) over a permanent quarantine (3) over an explicit
@@ -164,6 +166,34 @@ macro_rules! hold_rank_sql {
             ".quarantine_status = 'quarantined' AND ",
             $t,
             ".quarantine_until > NOW() THEN 1 ELSE 0 END)"
+        )
+    };
+}
+
+/// Whether the `artifacts` row aliased `$t` is refused by a rejection: its
+/// own, or for an OCI manifest that of any alias of the same digest in the
+/// repository ([`alias_rows`], the rows the download gate evaluates): a live
+/// one, or in an OCI repository a deleted one, whose rejection still counts
+/// (`trashed_hold_sql`). A rejection is final, so replication treats such a
+/// row as withdrawn. The inner rows are aliased `rej` and `hr`, which a caller
+/// must not use for its own.
+macro_rules! rejected_row_sql {
+    ($t:literal) => {
+        concat!(
+            "(",
+            $t,
+            ".quarantine_status IS NOT DISTINCT FROM 'rejected' OR (",
+            $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!($t),
+            " AND EXISTS (SELECT 1 FROM artifacts rej \
+                 WHERE rej.repository_id = ",
+            $t,
+            ".repository_id AND rej.checksum_sha256 = ",
+            $t,
+            ".checksum_sha256 AND (rej.is_deleted = false OR ",
+            $crate::services::oci_manifests::oci_repository_sql!("rej"),
+            ") AND rej.quarantine_status = 'rejected' AND ",
+            $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("rej"),
+            ")))"
         )
     };
 }
@@ -227,6 +257,12 @@ macro_rules! stronger_hold_column_sql {
 /// passes a row with none) would otherwise lift it with the findings still
 /// open. An administrator releases it.
 ///
+/// A deleted tag's row is reused in place too, and its hold still counts
+/// (`trashed_hold_sql`). It is kept on a row that stays in the trash with the
+/// original `deleted_at`, at `<tag path>@<digest>`: no push can write that path
+/// (a tag has no `@`), and it is not the digest path, whose trashed row is the
+/// mark of a delete by digest (#4450).
+///
 /// One statement with the upsert, so the carry commits or rolls back with it.
 /// The upsert must read `carried` before it writes (`WHERE (SELECT COUNT(*)
 /// FROM carried) >= 0`): that runs the carry first, so `locked` locks the row
@@ -253,7 +289,7 @@ macro_rules! carry_moved_hold_cte {
             "WITH locked AS ( \
                  SELECT a.size_bytes, a.checksum_sha256, a.content_type, a.storage_key, \
                         a.uploaded_by, a.quarantine_status, a.quarantine_until, \
-                        a.quarantine_reason, a.quarantine_source, a.is_deleted \
+                        a.quarantine_reason, a.quarantine_source, a.is_deleted, a.deleted_at \
                  FROM artifacts a \
                  WHERE a.repository_id = $1 AND a.path = $2 \
                  FOR UPDATE \
@@ -263,10 +299,12 @@ macro_rules! carry_moved_hold_cte {
                         a.quarantine_reason, \
                         CASE WHEN a.quarantine_source = 'scan_policy' THEN 'admin' \
                              ELSE a.quarantine_source END AS quarantine_source, \
-                        'sha256:' || a.checksum_sha256 AS digest \
+                        'sha256:' || a.checksum_sha256 AS digest, a.is_deleted, a.deleted_at, \
+                        CASE WHEN a.is_deleted THEN $2::text || '@sha256:' \
+                             ELSE 'v2/' || $11::text || '/manifests/sha256:' END \
+                            || a.checksum_sha256 AS path \
                  FROM locked a \
-                 WHERE a.is_deleted = false \
-                   AND a.checksum_sha256 <> $6::bpchar \
+                 WHERE a.checksum_sha256 <> $6::bpchar \
                    AND ",
             $crate::services::oci_manifests::hold_rank_sql!("a"),
             " IN (1, 3, 4) \
@@ -274,21 +312,22 @@ macro_rules! carry_moved_hold_cte {
                  INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
                                         checksum_sha256, content_type, storage_key, uploaded_by, \
                                         quarantine_status, quarantine_until, quarantine_reason, \
-                                        quarantine_source) \
-                 SELECT $1, 'v2/' || $11::text || '/manifests/' || m.digest, \
+                                        quarantine_source, is_deleted, deleted_at) \
+                 SELECT $1, m.path, \
                         $11::text || ':' || m.digest, m.digest, m.size_bytes, m.checksum_sha256, \
                         m.content_type, m.storage_key, m.uploaded_by, m.quarantine_status, \
-                        m.quarantine_until, m.quarantine_reason, m.quarantine_source \
+                        m.quarantine_until, m.quarantine_reason, m.quarantine_source, \
+                        m.is_deleted, m.deleted_at \
                  FROM moved m \
-                 WHERE 'v2/' || $11::text || '/manifests/' || m.digest <> $2 \
+                 WHERE m.path <> $2 \
                  ON CONFLICT (repository_id, path) DO UPDATE SET ",
             $crate::services::oci_manifests::stronger_hold_column_sql!("quarantine_status"),
             $crate::services::oci_manifests::stronger_hold_column_sql!("quarantine_until"),
             $crate::services::oci_manifests::stronger_hold_column_sql!("quarantine_reason"),
             $crate::services::oci_manifests::stronger_hold_column_sql!("quarantine_source"),
-            "is_deleted = false, \
+            "is_deleted = artifacts.is_deleted AND EXCLUDED.is_deleted, \
                      updated_at = NOW() \
-                 WHERE artifacts.is_deleted OR ",
+                 WHERE (artifacts.is_deleted AND NOT EXCLUDED.is_deleted) OR ",
             $crate::services::oci_manifests::carried_is_stronger_sql!(),
             " RETURNING artifacts.id \
              ) "
@@ -298,10 +337,85 @@ macro_rules! carry_moved_hold_cte {
 pub(crate) use carried_is_stronger_sql;
 pub(crate) use carry_moved_hold_cte;
 pub(crate) use hold_rank_sql;
+pub(crate) use rejected_row_sql;
 pub(crate) use stronger_hold_column_sql;
 
-/// One live `artifacts` row naming a manifest digest: a tag-path or a
-/// digest-path alias of the same stored manifest (#5457).
+/// Whether the `artifacts` row aliased `$t` (`a` when not given) belongs to an
+/// OCI repository. Other formats store ordinary files under the manifest path
+/// shapes.
+macro_rules! oci_repository_sql {
+    () => {
+        $crate::services::oci_manifests::oci_repository_sql!("a")
+    };
+    ($t:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM repositories hr WHERE hr.id = ",
+            $t,
+            ".repository_id \
+                 AND hr.format IN ('docker', 'podman', 'buildx', 'oras', \
+                                   'wasm_oci', 'helm_oci'))"
+        )
+    };
+}
+pub(crate) use oci_repository_sql;
+
+/// Whether `artifacts` row `a` is a deleted OCI manifest row whose hold still
+/// counts for its bytes (GHSA-x3pm-8w29-7whr). Deleting the reference a hold
+/// was made through must not lift it: the bytes stay reachable under their
+/// other tags, by digest while an index references them, and by a new push.
+///
+/// A rejection, a permanent quarantine and a status this build does not
+/// recognise count. A timed upload hold counts, until it expires, only while
+/// no live row names the bytes: a live row had an upload hold of its own.
+/// The reader adds the manifest path shape for `a`.
+macro_rules! trashed_hold_sql {
+    () => {
+        concat!(
+            "(a.is_deleted = true AND ",
+            $crate::services::oci_manifests::hold_rank_sql!("a"),
+            " IN (1, 3, 4) AND ",
+            $crate::services::oci_manifests::oci_repository_sql!(),
+            " AND (",
+            $crate::services::oci_manifests::hold_rank_sql!("a"),
+            " <> 1 OR NOT EXISTS ( \
+                   SELECT 1 FROM artifacts l \
+                    WHERE l.repository_id = a.repository_id \
+                      AND l.checksum_sha256 = a.checksum_sha256 \
+                      AND l.is_deleted = false AND ",
+            $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("l"),
+            ")))"
+        )
+    };
+}
+pub(crate) use trashed_hold_sql;
+
+/// The ids of the deleted rows that name the same image as the OCI manifest
+/// row `$1`, for a release to free with it (GHSA-x3pm-8w29-7whr): a hold on one
+/// of them counts for the image, and nobody can reach the row to release it.
+/// None when `$1` is itself rejected. The reader says which holds it lifts.
+macro_rules! deleted_alias_ids_sql {
+    () => {
+        concat!(
+            "(SELECT a.id FROM artifacts n JOIN artifacts a \
+                  ON a.repository_id = n.repository_id \
+                 AND a.checksum_sha256 = n.checksum_sha256 \
+               WHERE n.id = $1 AND ",
+            $crate::services::oci_manifests::hold_rank_sql!("n"),
+            " < 4 AND ",
+            $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("n"),
+            " AND ",
+            $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+            " AND a.is_deleted = true AND ",
+            $crate::services::oci_manifests::oci_repository_sql!(),
+            ")"
+        )
+    };
+}
+pub(crate) use deleted_alias_ids_sql;
+
+/// One `artifacts` row the gate of a manifest digest reads: a live tag-path or
+/// digest-path alias of the stored manifest (#5457), or one deleted under a
+/// hold that still counts (`trashed_hold_sql`).
 #[derive(Debug, Clone)]
 pub(crate) struct AliasRow {
     pub id: Uuid,
@@ -341,7 +455,9 @@ macro_rules! alias_rows_sql {
             "SELECT a.id, a.repository_id, a.checksum_sha256::text, a.created_at, \
                     a.quarantine_status, a.quarantine_until ",
             $from_where,
-            " AND a.is_deleted = false AND ",
+            " AND (a.is_deleted = false OR ",
+            $crate::services::oci_manifests::trashed_hold_sql!(),
+            ") AND ",
             crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
             " ORDER BY CASE a.quarantine_status WHEN 'rejected' THEN 0 \
                        WHEN 'quarantined' THEN 1 ELSE 2 END, a.path"
@@ -361,7 +477,8 @@ fn alias_row(t: AliasRowTuple) -> AliasRow {
 }
 
 /// Every live manifest-shaped `artifacts` row of `repo_id` carrying one of
-/// `digests`, whatever path (tag or digest) it sits at. The rows the native
+/// `digests`, whatever path (tag or digest) it sits at, and every one deleted
+/// under a hold that still counts (`trashed_hold_sql`). The rows the native
 /// manifest gate and the MCP backing gate both evaluate (#5457): the decision
 /// follows the stored bytes, not one alias. The checksum is compared as
 /// `bpchar` so `idx_artifacts_checksum` serves the lookup (#4426).
@@ -433,6 +550,27 @@ pub(crate) async fn manifest_checksum(
     .await
 }
 
+/// The checksum of a live row a tag push writes (`v2/<name>/manifests/<ref>`
+/// in an OCI repository): what an administrator's action without a digest
+/// binds to, because the tag can move. `None` for every other row, also one
+/// [`manifest_checksum`] matches by its path: `app/manifest.json` is an
+/// ordinary file in any repository, as the generic upload route can write it
+/// into an OCI one too (GHSA-qj5p-g25j-f7cx).
+pub(crate) async fn oci_manifest_checksum(
+    db: impl sqlx::PgExecutor<'_>,
+    artifact_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT TRIM(a.checksum_sha256) FROM artifacts a \
+         WHERE a.id = $1 AND a.is_deleted = false \
+           AND a.path LIKE 'v2/%/manifests/%' AND ",
+        oci_repository_sql!()
+    ))
+    .bind(artifact_id)
+    .fetch_optional(db)
+    .await
+}
+
 /// The image name of a tag- or digest-path manifest row
 /// (`v2/<name>/manifests/<ref>`), or `None` for another layout.
 fn manifest_row_image(path: &str) -> Option<&str> {
@@ -450,8 +588,11 @@ fn manifest_row_image(path: &str) -> Option<&str> {
 /// digest-path row is created from the registry's record of the manifest, as
 /// a tag move creates it for a held tag; a digest deleted by digest (its
 /// soft-deleted digest row remains) or no longer recorded is [`HoldTarget::Gone`].
+///
+/// On a connection: a scan grading resolves the target on the connection
+/// that holds its lock (GHSA-mqh5-628r-f48r).
 pub(crate) async fn hold_target(
-    db: &PgPool,
+    db: &mut sqlx::PgConnection,
     artifact_id: Uuid,
     seen: &str,
 ) -> Result<HoldTarget, sqlx::Error> {
@@ -463,7 +604,7 @@ pub(crate) async fn hold_target(
 /// to release, and creating one would leave a new row behind a refused
 /// request.
 pub(crate) async fn hold_target_with(
-    db: &PgPool,
+    db: &mut sqlx::PgConnection,
     artifact_id: Uuid,
     seen: &str,
     create: bool,
@@ -474,7 +615,7 @@ pub(crate) async fn hold_target_with(
         crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!()
     ))
     .bind(artifact_id)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
     let Some((repo_id, path, checksum)) = current else {
         return Ok(HoldTarget::Same);
@@ -496,7 +637,7 @@ pub(crate) async fn hold_target_with(
     .bind(repo_id)
     .bind(seen)
     .bind(digest_path.as_deref())
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
     let created = match (alias, image, digest_path.as_deref()) {
         (Some(id), _, _) => Some(id),
@@ -517,7 +658,7 @@ pub(crate) async fn hold_target_with(
                 &held_digest,
             ))
             .bind(&held_digest)
-            .fetch_optional(db)
+            .fetch_optional(&mut *db)
             .await?
         }
         _ => None,
@@ -546,7 +687,8 @@ pub(crate) fn is_manifest_path(path: &str) -> bool {
 /// The download gate of the live artifact at `(repository_id, path)`, for a
 /// route that addresses an artifact by path (the generic download, the tree
 /// content read). An OCI manifest row is gated with every alias of its
-/// digest, as the native pull is (#5457); anything else, or a path with no
+/// digest, as the native pull is (#5457), and by the indexes that reference it
+/// ([`enforce_parent_hold_gate`]); anything else, or a path with no
 /// live row, is [`enforce_download_gate`] of that row as before.
 ///
 /// [`enforce_download_gate`]: crate::services::quarantine_service::enforce_download_gate
@@ -569,12 +711,120 @@ pub(crate) async fn enforce_path_download_gate(
         let rows: Vec<AliasRow> = rows.into_iter().map(alias_row).collect();
         if rows.iter().any(|r| r.id == artifact_id) {
             let gate: Vec<_> = rows.iter().map(AliasRow::gate_row).collect();
-            return qs::enforce_download_gate_rows(db, &gate)
+            qs::enforce_download_gate_rows(db, &gate)
                 .await
-                .map_err(|(_, e)| e);
+                .map_err(|(_, e)| e)?;
+            let digest = format!("sha256:{}", rows[0].checksum.trim());
+            return enforce_parent_hold_gate(db, rows[0].repository_id, &digest).await;
         }
     }
     qs::enforce_download_gate(db, artifact_id).await
+}
+
+/// Every `(child, parent)` index edge at or above digest `$2` in repository
+/// `$1`. `UNION` drops repeated edges, so a cycle ends the recursion.
+const PARENT_EDGES_SQL: &str = r#"
+    WITH RECURSIVE up(child, parent) AS (
+        SELECT child_digest, parent_digest
+          FROM oci_manifest_refs
+         WHERE repository_id = $1 AND child_digest = $2
+        UNION
+        SELECT r.child_digest, r.parent_digest
+          FROM up
+          JOIN oci_manifest_refs r
+            ON r.repository_id = $1 AND r.child_digest = up.parent
+    )
+    SELECT child, parent FROM up
+"#;
+
+/// Which of digests `$2` a tag names in repository `$1`. A push by digest
+/// records the digest itself as the tag, which does not count.
+const TAGGED_DIGESTS_SQL: &str = "SELECT DISTINCT manifest_digest FROM oci_tags \
+     WHERE repository_id = $1 AND manifest_digest = ANY($2) AND tag <> manifest_digest";
+
+/// Refuse a platform manifest that is reachable only through held indexes
+/// (GHSA-xw69-gwpx-fgm4).
+///
+/// A hold on a multi-platform image is recorded on the row of its index, while
+/// the manifests a client runs are the index's children, with rows of their
+/// own. The caller has already gated `digest` itself. This adds the holds of
+/// the indexes above it: a manifest that at least one index references is
+/// served when a tag names it, or when one of those indexes is not held and is
+/// itself served by the same rule. A manifest no index references passes.
+///
+/// Holds only: the scan policy is decided on the row being pulled, and an
+/// index has no scan result of its own to decide on. An error refuses.
+pub(crate) async fn enforce_parent_hold_gate(
+    db: &PgPool,
+    repo_id: Uuid,
+    digest: &str,
+) -> crate::error::Result<()> {
+    use crate::error::AppError;
+    use crate::services::quarantine_service as qs;
+    let database = |e: sqlx::Error| AppError::Database(e.to_string());
+
+    let edges: Vec<(String, String)> = sqlx::query_as(PARENT_EDGES_SQL)
+        .bind(repo_id)
+        .bind(digest)
+        .fetch_all(db)
+        .await
+        .map_err(database)?;
+    if edges.is_empty() {
+        return Ok(());
+    }
+    let parents: Vec<&str> = edges.iter().map(|(_, parent)| parent.as_str()).collect();
+    let now = chrono::Utc::now();
+    let mut held = alias_rows(db, repo_id, &parents).await.map_err(database)?;
+    held.retain(|row| {
+        qs::check_download_allowed(row.quarantine_status.as_deref(), row.quarantine_until, now)
+            .is_err()
+    });
+    if held.is_empty() {
+        return Ok(());
+    }
+    let mut digests = parents;
+    digests.push(digest);
+    let tagged: Vec<String> = sqlx::query_scalar(TAGGED_DIGESTS_SQL)
+        .bind(repo_id)
+        .bind(&digests)
+        .fetch_all(db)
+        .await
+        .map_err(database)?;
+    let is_tagged = |d: &str| tagged.iter().any(|t| t == d);
+    let is_held = |d: &str| {
+        held.iter()
+            .any(|row| d.strip_prefix("sha256:") == Some(row.checksum.trim()))
+    };
+    if served_through_an_index(digest, &edges, is_tagged, is_held) {
+        return Ok(());
+    }
+    let gate: Vec<_> = held.iter().map(AliasRow::gate_row).collect();
+    qs::enforce_hold_gate_rows(db, &gate).await
+}
+
+/// The decision of [`enforce_parent_hold_gate`] over the `(child, parent)`
+/// edges above `digest`: whether a chain of indexes that are not held leads
+/// from it to a manifest that is tagged or that no index references.
+fn served_through_an_index(
+    digest: &str,
+    edges: &[(String, String)],
+    is_tagged: impl Fn(&str) -> bool,
+    is_held: impl Fn(&str) -> bool,
+) -> bool {
+    let mut seen = std::collections::HashSet::from([digest]);
+    let mut open = vec![digest];
+    while let Some(current) = open.pop() {
+        let mut parents = edges
+            .iter()
+            .filter(|(child, _)| child == current)
+            .map(|(_, parent)| parent.as_str())
+            .peekable();
+        if is_tagged(current) || parents.peek().is_none() {
+            return true;
+        }
+        open.extend(parents.filter(|p| !is_held(p) && seen.insert(*p)));
+    }
+    false
 }
 
 /// Whether a manifest delete that has just removed the digest's last tag also
@@ -843,21 +1093,25 @@ const REPOSITORIES_SQL: &str = r#"
 /// 3. manifests this repository recorded edges FOR: an image manifest's
 ///    `manifest_blob_refs` rows or an index's `oci_manifest_refs` parent rows,
 ///    written per repository at push time and kept across a tag overwrite.
-///    They are the proof the #1681 content-addressable fallback accepts, so
-///    a manifest whose tag moved before migration 268 is still pullable by
-///    digest on a 1.11 replica and needs its row before the readers move to
-///    this table. Not when every manifest-shaped `artifacts` row of the
-///    digest is in the trash (a delete or a lifecycle expiry; the readers
-///    treat that as deleted, #4525), the same exception as arm 4 of
-///    [`ROW_IS_STALE_SQL`].
+///    They are the proof the #1681 content-addressable fallback accepts.
+///    For a sha256 digest, this arm also requires a live `artifacts` row
+///    with the matching checksum in the same repository (any path). This
+///    excludes edges left behind by a delete, lifecycle expiry or purge
+///    when no such row remains. Otherwise stale edges can stay candidates
+///    forever and every pass re-reads a missing body. A tag overwritten
+///    before migration 268 can also leave only edges, even if its old body
+///    still exists; that digest is no longer a candidate through this arm.
+///    Migration 268 shipped in 1.11.0; upgrades from 1.10 or earlier must
+///    go through 1.12 before upgrading to this release. This is
+///    stricter than arm 4 of [`ROW_IS_STALE_SQL`], which keeps a row while
+///    its edge rows exist; the remove half is unchanged.
 ///
 /// `recorded_type` is the best media type the database already holds (the
 /// tag's, else the artifact's); the body decides when it is empty. Timestamps
 /// carry the earliest/latest known commit so a backfilled row is not dated to
 /// the upgrade. Every arm filters on `repository_id` so each page reads one
 /// repository's rows through its index, not the whole table.
-const CANDIDATE_PAGE_SQL: &str = concat!(
-    r#"
+const CANDIDATE_PAGE_SQL: &str = r#"
     SELECT c.digest,
            MAX(NULLIF(c.recorded_type, '')) AS recorded_type,
            MIN(c.first_seen) AS first_seen,
@@ -892,15 +1146,6 @@ const CANDIDATE_PAGE_SQL: &str = concat!(
         ) e
         WHERE NOT (
             e.digest LIKE 'sha256:%'
-            AND EXISTS (
-                SELECT 1 FROM artifacts a
-                WHERE a.repository_id = $1
-                  AND a.is_deleted = true
-                  AND a.checksum_sha256 = SUBSTRING(e.digest FROM 8)::bpchar
-                  AND "#,
-    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
-    r#"
-            )
             AND NOT EXISTS (
                 SELECT 1 FROM artifacts a
                 WHERE a.repository_id = $1
@@ -916,8 +1161,7 @@ const CANDIDATE_PAGE_SQL: &str = concat!(
     GROUP BY c.digest
     ORDER BY c.digest
     LIMIT $3
-"#
-);
+"#;
 
 /// Insert-time re-check of arm 1, locking the tag row against a concurrent
 /// delete (`FOR KEY SHARE` conflicts with `DELETE FROM oci_tags`).
@@ -945,11 +1189,11 @@ const STILL_LOCAL_CHILD_SQL: &str = r#"
 /// Insert-time re-check of arm 3: the repository still holds its proof of the
 /// push. `FOR KEY SHARE` conflicts with the delete unwind's `DELETE` of the
 /// edge rows, so a delete either commits first or waits for the insert and
-/// then removes the row itself. The trash exception is re-checked without a
-/// lock: a lifecycle expiry racing the insert leaves a row the reconcile
-/// removes on its next pass.
-const STILL_EVIDENCED_SQL: &str = concat!(
-    r#"
+/// then removes the row itself. For a sha256 digest, the requirement for a
+/// live artifact row with the matching checksum in the same repository is
+/// re-checked without a lock: a lifecycle expiry racing the insert leaves
+/// a row the reconcile removes on its next pass.
+const STILL_EVIDENCED_SQL: &str = r#"
     SELECT 1 AS present
     FROM (
         SELECT 1 FROM manifest_blob_refs mbr
@@ -959,15 +1203,6 @@ const STILL_EVIDENCED_SQL: &str = concat!(
     ) proof
     WHERE NOT (
         $2 LIKE 'sha256:%'
-        AND EXISTS (
-            SELECT 1 FROM artifacts a
-            WHERE a.repository_id = $1
-              AND a.is_deleted = true
-              AND a.checksum_sha256 = SUBSTRING($2 FROM 8)::bpchar
-              AND "#,
-    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
-    r#"
-        )
         AND NOT EXISTS (
             SELECT 1 FROM artifacts a
             WHERE a.repository_id = $1
@@ -975,12 +1210,10 @@ const STILL_EVIDENCED_SQL: &str = concat!(
               AND a.checksum_sha256 = SUBSTRING($2 FROM 8)::bpchar
         )
     )
-"#
-);
+"#;
 
 /// [`STILL_EVIDENCED_SQL`] for an index's parent edges.
-const STILL_EVIDENCED_INDEX_SQL: &str = concat!(
-    r#"
+const STILL_EVIDENCED_INDEX_SQL: &str = r#"
     SELECT 1 AS present
     FROM (
         SELECT 1 FROM oci_manifest_refs own
@@ -990,15 +1223,6 @@ const STILL_EVIDENCED_INDEX_SQL: &str = concat!(
     ) proof
     WHERE NOT (
         $2 LIKE 'sha256:%'
-        AND EXISTS (
-            SELECT 1 FROM artifacts a
-            WHERE a.repository_id = $1
-              AND a.is_deleted = true
-              AND a.checksum_sha256 = SUBSTRING($2 FROM 8)::bpchar
-              AND "#,
-    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
-    r#"
-        )
         AND NOT EXISTS (
             SELECT 1 FROM artifacts a
             WHERE a.repository_id = $1
@@ -1006,8 +1230,7 @@ const STILL_EVIDENCED_INDEX_SQL: &str = concat!(
               AND a.checksum_sha256 = SUBSTRING($2 FROM 8)::bpchar
         )
     )
-"#
-);
+"#;
 
 // Pin the `oci-manifests/` literals above to the key the read builds.
 const _: () = assert!(crate::storage::keys::prefix_matches("oci-manifests/"));
@@ -1298,6 +1521,21 @@ const RECONCILE_MIN_ROW_AGE_SECS: i64 = 600;
 /// keeps the startup pass).
 pub const RECONCILE_INTERVAL_SECS_DEFAULT: u64 = 6 * 60 * 60;
 
+/// Default statement timeout for one stale-row scan page and for each
+/// statement that removes a stale row, the storage GC's included, in seconds
+/// (`OCI_MANIFESTS_RECONCILE_STATEMENT_TIMEOUT_SECS`; `0` disables the
+/// bound). Bounds a pathological page so it cannot pin a connection, the
+/// advisory lock, or the liveness probes (#7355).
+pub const RECONCILE_STATEMENT_TIMEOUT_SECS_DEFAULT: u64 = 30;
+
+/// Largest `statement_timeout` PostgreSQL accepts (`i32::MAX` milliseconds),
+/// in seconds.
+const RECONCILE_STATEMENT_TIMEOUT_SECS_MAX: u64 = 2_147_483;
+
+/// A removal sweep ends after this many windows in a row timed out: the
+/// database is then slow as a whole, and the sweep holds the cluster lock.
+const RECONCILE_MAX_SKIPPED_IN_A_ROW: usize = 5;
+
 /// SQL boolean over an `oci_manifests` row aliased `om`: the row no longer
 /// records a manifest the registry can serve (#1683, #4449), because
 ///
@@ -1419,24 +1657,41 @@ pub struct ReconcileStats {
     pub rows_removed: usize,
     /// Removals that failed (logged at WARN, retried next pass).
     pub remove_failed: usize,
+    /// Scan windows skipped after a timeout, and scans that failed (logged at
+    /// WARN, retried next pass).
+    pub scan_failed: usize,
     /// The per-image link backfill that runs after the add and remove
     /// halves (#5793, [`crate::services::oci_image_scope::run_backfill`]).
     pub image_scope: crate::services::oci_image_scope::ScopeBackfillStats,
 }
 
-/// One keyset page (`(repository_id, digest) > ($1, $2)`, `LIMIT $3`) of stale
-/// rows older than `$4` seconds, optionally in repository `$5` only (tests).
-fn stale_page_sql() -> String {
+/// The next `$3` rows after the key `($1, $2)`, optionally in repository `$5`
+/// only (tests): those older than `$4` seconds that match `predicate`, and the
+/// last key of the window as a row with `stale = false`. The window counts the
+/// rows examined, not the rows found, so one statement does a bounded amount
+/// of work and the scan moves on when nothing in it is stale (#7355).
+fn stale_page_sql(predicate: &str) -> String {
     format!(
         r#"
-        SELECT om.repository_id, om.digest
-        FROM oci_manifests om
-        WHERE (om.repository_id, om.digest) > ($1, $2)
-          AND ($5::uuid IS NULL OR om.repository_id = $5)
-          AND om.last_referenced_at < NOW() - make_interval(secs => $4::BIGINT)
-          AND {ROW_IS_STALE_SQL}
-        ORDER BY om.repository_id, om.digest
-        LIMIT $3
+        WITH om AS MATERIALIZED (
+            SELECT repository_id, digest, last_referenced_at
+            FROM oci_manifests
+            WHERE (repository_id, digest) > ($1, $2)
+              AND ($5::uuid IS NULL OR repository_id = $5)
+            ORDER BY repository_id, digest
+            LIMIT $3
+        )
+        SELECT om.repository_id, om.digest, true AS stale
+        FROM om
+        WHERE om.last_referenced_at < NOW() - make_interval(secs => $4::BIGINT)
+          AND {predicate}
+        UNION ALL
+        (
+            SELECT om.repository_id, om.digest, false AS stale
+            FROM om
+            ORDER BY om.repository_id DESC, om.digest DESC
+            LIMIT 1
+        )
         "#
     )
 }
@@ -1445,8 +1700,19 @@ fn stale_page_sql() -> String {
 /// serializes with a push re-tagging the digest (its `upsert_in_tx` takes the
 /// same row), and the re-check runs as a new statement after the lock is
 /// held, so it sees a reference that push committed. `Ok(true)` when removed.
-async fn remove_if_still_stale(db: &PgPool, repo_id: Uuid, digest: &str) -> sqlx::Result<bool> {
+async fn remove_if_still_stale(
+    db: &PgPool,
+    repo_id: Uuid,
+    digest: &str,
+    statement_timeout: Option<&str>,
+) -> sqlx::Result<bool> {
     let mut tx = db.begin().await?;
+    if let Some(timeout) = statement_timeout {
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(timeout)
+            .execute(&mut *tx)
+            .await?;
+    }
     let locked = sqlx::query(
         "SELECT 1 AS present FROM oci_manifests \
          WHERE repository_id = $1 AND digest = $2 FOR UPDATE",
@@ -1488,11 +1754,20 @@ async fn remove_stale_rows(
     db: &PgPool,
     repository_id: Option<Uuid>,
     page_size: i64,
+    statement_timeout: Option<&str>,
     stats: &mut ReconcileStats,
 ) {
     for _ in 0..RECONCILE_MAX_SWEEPS {
         let before = stats.rows_removed;
-        remove_stale_rows_once(db, repository_id, page_size, stats).await;
+        remove_stale_rows_once(
+            db,
+            ROW_IS_STALE_SQL,
+            repository_id,
+            page_size,
+            statement_timeout,
+            stats,
+        )
+        .await;
         if stats.rows_removed == before {
             return;
         }
@@ -1508,9 +1783,23 @@ async fn remove_stale_rows(
 /// reclaimable. Errors are logged and the row is left for the reconcile.
 /// Returns the number of rows removed.
 pub(crate) async fn retire_rows_if_stale(db: &PgPool, candidates: &[(Uuid, String)]) -> usize {
+    let statement_timeout =
+        reconcile_statement_timeout_setting(parse_reconcile_statement_timeout_secs(
+            std::env::var("OCI_MANIFESTS_RECONCILE_STATEMENT_TIMEOUT_SECS")
+                .ok()
+                .as_deref(),
+        ));
+    retire_rows_if_stale_with_timeout(db, candidates, statement_timeout.as_deref()).await
+}
+
+async fn retire_rows_if_stale_with_timeout(
+    db: &PgPool,
+    candidates: &[(Uuid, String)],
+    statement_timeout: Option<&str>,
+) -> usize {
     let mut removed = 0;
     for (repo_id, digest) in candidates {
-        match remove_if_still_stale(db, *repo_id, digest).await {
+        match remove_if_still_stale(db, *repo_id, digest, statement_timeout).await {
             Ok(true) => removed += 1,
             Ok(false) => {}
             Err(e) => tracing::warn!(
@@ -1528,41 +1817,128 @@ pub(crate) async fn retire_rows_if_stale(db: &PgPool, candidates: &[(Uuid, Strin
     removed
 }
 
-/// One removal sweep over every stale row, page by page.
+/// The stale rows of one scan window.
+#[derive(Debug)]
+struct StalePage {
+    rows: Vec<(Uuid, String)>,
+    /// Last key examined; `None` when no row follows the cursor.
+    last: Option<(Uuid, String)>,
+}
+
+/// Run one [`stale_page_sql`] statement under `statement_timeout`.
+async fn fetch_stale_page(
+    db: &PgPool,
+    sql: &str,
+    cursor: (Uuid, &str),
+    page_size: i64,
+    repository_id: Option<Uuid>,
+    statement_timeout: Option<&str>,
+) -> sqlx::Result<StalePage> {
+    let mut conn = db.acquire().await?;
+    let mut tx = conn.begin().await?;
+    if let Some(timeout) = statement_timeout {
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(timeout)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let page = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(cursor.0)
+        .bind(cursor.1)
+        .bind(page_size)
+        .bind(RECONCILE_MIN_ROW_AGE_SECS)
+        .bind(repository_id)
+        .fetch_all(&mut *tx)
+        .await;
+    let _ = tx.rollback().await;
+    let mut found = StalePage {
+        rows: Vec::new(),
+        last: None,
+    };
+    for row in page? {
+        let key = (row.try_get("repository_id")?, row.try_get("digest")?);
+        if row.try_get("stale")? {
+            found.rows.push(key);
+        } else {
+            found.last = Some(key);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether PostgreSQL cancelled the statement (`statement_timeout`).
+fn is_statement_timeout(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code == "57014")
+}
+
+/// One removal sweep over every row matching `predicate`, window by window. A
+/// window that times out is tried once more at a tenth of the size, which the
+/// rest of the sweep keeps, and then skipped, so the rows after it are still
+/// reached (#7355).
 async fn remove_stale_rows_once(
     db: &PgPool,
+    predicate: &str,
     repository_id: Option<Uuid>,
     page_size: i64,
+    statement_timeout: Option<&str>,
     stats: &mut ReconcileStats,
 ) {
-    let sql = stale_page_sql();
+    let sql = stale_page_sql(predicate);
+    // Finds only the end of a window, to step over one that timed out.
+    let skip_sql = stale_page_sql("false");
+    let small_window = (page_size / 10).max(1);
+    let mut window = page_size;
+    let mut skipped_in_a_row = 0;
     let mut cursor = (Uuid::nil(), String::new());
     loop {
-        let page = match sqlx::query(sqlx::AssertSqlSafe(&*sql))
-            .bind(cursor.0)
-            .bind(&cursor.1)
-            .bind(page_size)
-            .bind(RECONCILE_MIN_ROW_AGE_SECS)
-            .bind(repository_id)
-            .fetch_all(db)
-            .await
-        {
-            Ok(rows) => rows,
+        let fetch = |sql| {
+            fetch_stale_page(
+                db,
+                sql,
+                (cursor.0, &cursor.1),
+                window,
+                repository_id,
+                statement_timeout,
+            )
+        };
+        let mut page = fetch(&sql).await;
+        if page.as_ref().is_err_and(is_statement_timeout) {
+            if window > small_window {
+                window = small_window;
+                continue;
+            }
+            stats.scan_failed += 1;
+            skipped_in_a_row += 1;
+            tracing::warn!(
+                after_repository_id = %cursor.0,
+                after_digest = cursor.1.as_str(),
+                rows = window,
+                "oci_manifests reconcile: stale-row scan timed out, skipping these rows until the next pass"
+            );
+            if skipped_in_a_row >= RECONCILE_MAX_SKIPPED_IN_A_ROW {
+                return;
+            }
+            page = fetch(&skip_sql).await;
+        } else {
+            skipped_in_a_row = 0;
+        }
+        let StalePage { rows, last } = match page {
+            Ok(page) => page,
             Err(e) => {
+                stats.scan_failed += 1;
                 tracing::warn!(error = %e, "oci_manifests reconcile: stale-row scan failed");
                 return;
             }
         };
-        let rows: Vec<(Uuid, String)> = page
-            .iter()
-            .filter_map(|r| Some((r.try_get("repository_id").ok()?, r.try_get("digest").ok()?)))
-            .collect();
-        let Some(last) = rows.last().cloned() else {
+        let Some(last) = last else {
             return;
         };
         stats.stale_found += rows.len();
         for (repo_id, digest) in &rows {
-            match remove_if_still_stale(db, *repo_id, digest).await {
+            match remove_if_still_stale(db, *repo_id, digest, statement_timeout).await {
                 Ok(true) => {
                     stats.rows_removed += 1;
                     tracing::debug!(
@@ -1583,9 +1959,6 @@ async fn remove_stale_rows_once(
                 }
             }
         }
-        if (rows.len() as i64) < page_size {
-            return;
-        }
         cursor = last;
     }
 }
@@ -1598,12 +1971,13 @@ async fn reconcile_unlocked(
     registry: &StorageRegistry,
     repository_id: Option<Uuid>,
     page_size: i64,
+    statement_timeout: Option<&str>,
 ) -> ReconcileStats {
     let mut stats = ReconcileStats {
         added: run_backfill_scoped(db, registry, repository_id, page_size).await,
         ..ReconcileStats::default()
     };
-    remove_stale_rows(db, repository_id, page_size, &mut stats).await;
+    remove_stale_rows(db, repository_id, page_size, statement_timeout, &mut stats).await;
     // #5793: attribute manifests to the images that hold them once the
     // repository's rows are reconciled (a removed row takes its links with
     // it). Recurring, so a push a 1.11 replica served (which writes no link)
@@ -1614,14 +1988,15 @@ async fn reconcile_unlocked(
         .increment(stats.added.rows_inserted as u64);
     metrics::counter!("ak_oci_manifests_reconcile_rows_removed_total")
         .increment(stats.rows_removed as u64);
+    let removal_failures = stats.remove_failed + stats.scan_failed;
     metrics::counter!("ak_oci_manifests_reconcile_failures_total")
-        .increment((stats.added.candidates_failed + stats.remove_failed) as u64);
-    if stats.added.rows_inserted > 0 || stats.rows_removed > 0 || stats.remove_failed > 0 {
+        .increment((stats.added.candidates_failed + removal_failures) as u64);
+    if stats.added.rows_inserted > 0 || stats.rows_removed > 0 || removal_failures > 0 {
         tracing::info!(
             rows_added = stats.added.rows_inserted,
             rows_removed = stats.rows_removed,
             stale_found = stats.stale_found,
-            failures = stats.added.candidates_failed + stats.remove_failed,
+            failures = stats.added.candidates_failed + removal_failures,
             "oci_manifests reconcile: complete"
         );
     }
@@ -1648,6 +2023,22 @@ async fn run_reconcile_scoped(
     registry: &StorageRegistry,
     repository_id: Option<Uuid>,
 ) -> Option<ReconcileStats> {
+    let statement_timeout =
+        reconcile_statement_timeout_setting(parse_reconcile_statement_timeout_secs(
+            std::env::var("OCI_MANIFESTS_RECONCILE_STATEMENT_TIMEOUT_SECS")
+                .ok()
+                .as_deref(),
+        ));
+    run_reconcile_scoped_with_timeout(db, registry, repository_id, statement_timeout.as_deref())
+        .await
+}
+
+async fn run_reconcile_scoped_with_timeout(
+    db: &PgPool,
+    registry: &StorageRegistry,
+    repository_id: Option<Uuid>,
+    statement_timeout: Option<&str>,
+) -> Option<ReconcileStats> {
     let locks = PgAdvisoryLock::new(db.clone());
     let backfill_lease = match locks.try_acquire(BACKFILL_LOCK_CLASS, 0).await {
         Ok(Some(lease)) => lease,
@@ -1670,7 +2061,14 @@ async fn run_reconcile_scoped(
             return None;
         }
     };
-    let stats = reconcile_unlocked(db, registry, repository_id, BACKFILL_PAGE_SIZE).await;
+    let stats = reconcile_unlocked(
+        db,
+        registry,
+        repository_id,
+        BACKFILL_PAGE_SIZE,
+        statement_timeout,
+    )
+    .await;
     lease.release().await;
     backfill_lease.release().await;
     Some(stats)
@@ -1681,6 +2079,20 @@ async fn run_reconcile_scoped(
 pub(crate) fn parse_reconcile_interval(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(RECONCILE_INTERVAL_SECS_DEFAULT)
+}
+
+/// Parse `OCI_MANIFESTS_RECONCILE_STATEMENT_TIMEOUT_SECS`: bound in seconds on
+/// a stale-row scan page and on each removal statement; unset or unparsable
+/// means the default, `0` disables the bound, and a value PostgreSQL would
+/// refuse is lowered to its maximum.
+pub(crate) fn parse_reconcile_statement_timeout_secs(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(RECONCILE_STATEMENT_TIMEOUT_SECS_DEFAULT)
+        .min(RECONCILE_STATEMENT_TIMEOUT_SECS_MAX)
+}
+
+fn reconcile_statement_timeout_setting(timeout_secs: u64) -> Option<String> {
+    (timeout_secs > 0).then(|| format!("{}s", timeout_secs))
 }
 
 /// Startup and scheduled maintenance of `oci_manifests` (#1683): one
@@ -2538,7 +2950,7 @@ mod tests {
     }
 
     async fn reconcile(fx: &tdh::Fixture) -> ReconcileStats {
-        reconcile_unlocked(&fx.pool, &fs_registry(), Some(fx.repo_id), 2).await
+        reconcile_unlocked(&fx.pool, &fs_registry(), Some(fx.repo_id), 2, None).await
     }
 
     /// #1683: a tag removed outside the manifest-delete handler (the lifecycle
@@ -2976,7 +3388,7 @@ mod tests {
         drop(conn);
 
         let stats = reconcile(&fx).await;
-        let removed = remove_if_still_stale(&fx.pool, fx.repo_id, &digest)
+        let removed = remove_if_still_stale(&fx.pool, fx.repo_id, &digest, None)
             .await
             .unwrap();
         let row = manifest_row(&fx.pool, fx.repo_id, &digest).await;
@@ -2988,8 +3400,9 @@ mod tests {
     }
 
     /// #1683: the add half records a manifest a 1.11 reader serves by digest
-    /// from its blob refs alone (its tag moved before migration 268, so it
-    /// never had a row), and not one whose rows are all in the trash.
+    /// from its blob refs while it still has a live `artifacts` row (its tag
+    /// moved before migration 268, so it never had an `oci_manifests` row),
+    /// and not one whose rows are all in the trash.
     #[tokio::test]
     async fn reconcile_adds_rows_for_manifests_proven_by_blob_refs_1683() {
         let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
@@ -2999,13 +3412,10 @@ mod tests {
         let proven_digest = compute_sha256(&proven);
         let expired = image_body("expired-1683");
         let expired_digest = compute_sha256(&expired);
-        for (tag, digest, body) in [
-            ("p", &proven_digest, &proven),
-            ("e", &expired_digest, &expired),
-        ] {
-            persist_image(&fx.pool, fx.repo_id, tag, digest, body).await;
-            seed_body(&fx, digest, body).await;
-        }
+        push_image(&fx.pool, fx.repo_id, "p", &proven_digest, &proven).await;
+        seed_body(&fx, &proven_digest, &proven).await;
+        persist_image(&fx.pool, fx.repo_id, "e", &expired_digest, &expired).await;
+        seed_body(&fx, &expired_digest, &expired).await;
         sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2")
             .bind(fx.repo_id)
             .bind(&proven_digest)
@@ -3029,6 +3439,57 @@ mod tests {
         assert_eq!(stats.added.rows_inserted, 1);
     }
 
+    /// A stale `manifest_blob_refs` edge left behind with no `artifacts` row
+    /// at all (what a lifecycle or retention purge leaves when the unwind did
+    /// not run) is not a backfill candidate: its body is gone from storage,
+    /// so every pass used to retry the same digest and fail with 404. A
+    /// manifest that still has a live `artifacts` row is recorded as before.
+    #[tokio::test]
+    async fn reconcile_skips_orphan_blob_refs_without_a_live_artifact() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let orphan = format!("sha256:{}", "7".repeat(64));
+        let orphan_blob = format!("sha256:{}", "8".repeat(64));
+        sqlx::query(
+            "INSERT INTO manifest_blob_refs (manifest_digest, blob_digest, repository_id, kind) \
+             VALUES ($1, $2, $3, 'layer')",
+        )
+        .bind(&orphan)
+        .bind(&orphan_blob)
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("seed orphan blob ref");
+
+        let kept = image_body("proven-with-live-artifact");
+        let kept_digest = compute_sha256(&kept);
+        push_image(&fx.pool, fx.repo_id, "p", &kept_digest, &kept).await;
+        seed_body(&fx, &kept_digest, &kept).await;
+        sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1 AND manifest_digest = $2")
+            .bind(fx.repo_id)
+            .bind(&kept_digest)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM oci_manifests WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+
+        let stats = reconcile(&fx).await;
+        let orphan_row = manifest_row(&fx.pool, fx.repo_id, &orphan).await;
+        let kept_row = manifest_row(&fx.pool, fx.repo_id, &kept_digest).await;
+        fx.teardown().await;
+
+        assert_eq!(orphan_row, None);
+        assert!(kept_row.is_some(), "{stats:?}");
+        assert_eq!(stats.added.candidates_scanned, 1, "{stats:?}");
+        assert_eq!(stats.added.candidates_failed, 0, "{stats:?}");
+        assert_eq!(stats.added.rows_inserted, 1, "{stats:?}");
+    }
+
     /// #1683: a row found stale by the scan but re-tagged before its removal
     /// (a push of the same digest in between) is kept: the removal re-checks
     /// under the row lock.
@@ -3042,18 +3503,20 @@ mod tests {
         persist_image(&fx.pool, fx.repo_id, "v1", &digest, &body).await;
         drop_tag_and_proof(&fx.pool, fx.repo_id, &digest).await;
         age_row(&fx.pool, fx.repo_id, &digest).await;
-        let stale: Vec<(Uuid, String)> = sqlx::query_as(sqlx::AssertSqlSafe(&*stale_page_sql()))
-            .bind(Uuid::nil())
-            .bind("")
-            .bind(10_i64)
-            .bind(RECONCILE_MIN_ROW_AGE_SECS)
-            .bind(Some(fx.repo_id))
-            .fetch_all(&fx.pool)
-            .await
-            .unwrap();
+        let stale = fetch_stale_page(
+            &fx.pool,
+            &stale_page_sql(ROW_IS_STALE_SQL),
+            (Uuid::nil(), ""),
+            10,
+            Some(fx.repo_id),
+            None,
+        )
+        .await
+        .unwrap()
+        .rows;
         // The push lands between the scan and the removal.
         seed_tag(&fx.pool, fx.repo_id, "v2", &digest, IMAGE).await;
-        let removed = remove_if_still_stale(&fx.pool, fx.repo_id, &digest)
+        let removed = remove_if_still_stale(&fx.pool, fx.repo_id, &digest, None)
             .await
             .unwrap();
         let row = manifest_row(&fx.pool, fx.repo_id, &digest).await;
@@ -3090,6 +3553,104 @@ mod tests {
             parse_reconcile_interval(Some("soon")),
             RECONCILE_INTERVAL_SECS_DEFAULT
         );
+    }
+
+    #[test]
+    fn reconcile_statement_timeout_parses_7355() {
+        assert_eq!(
+            parse_reconcile_statement_timeout_secs(None),
+            RECONCILE_STATEMENT_TIMEOUT_SECS_DEFAULT
+        );
+        assert_eq!(parse_reconcile_statement_timeout_secs(Some("0")), 0);
+        assert_eq!(parse_reconcile_statement_timeout_secs(Some(" 45 ")), 45);
+        assert_eq!(
+            parse_reconcile_statement_timeout_secs(Some("9999999999")),
+            RECONCILE_STATEMENT_TIMEOUT_SECS_MAX
+        );
+        assert_eq!(
+            parse_reconcile_statement_timeout_secs(Some("nope")),
+            RECONCILE_STATEMENT_TIMEOUT_SECS_DEFAULT
+        );
+        assert_eq!(
+            reconcile_statement_timeout_setting(30).as_deref(),
+            Some("30s")
+        );
+        assert_eq!(reconcile_statement_timeout_setting(0), None);
+    }
+
+    /// #7355: a stale-row scan page is bounded by the configured statement
+    /// timeout and leaves the session usable for the next page.
+    #[tokio::test]
+    async fn stale_page_scan_respects_statement_timeout_7355() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let err = fetch_stale_page(
+            &pool,
+            "SELECT $1::uuid AS repository_id, $2::text AS digest \
+             FROM (SELECT pg_sleep(1)) AS d(s) \
+             WHERE $3::bigint = $3::bigint \
+               AND $4::bigint = $4::bigint AND ($5::uuid IS NULL OR $5::uuid = $1::uuid) \
+             LIMIT 1",
+            (Uuid::nil(), ""),
+            1,
+            None,
+            Some("1ms"),
+        )
+        .await
+        .expect_err("the bounded scan should time out");
+        assert!(is_statement_timeout(&err), "got {err}");
+
+        let value: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&pool)
+            .await
+            .expect("connection remains usable after timeout");
+        assert_eq!(value, 1);
+    }
+
+    /// #7355: a window that keeps timing out is skipped and counted, and the
+    /// stale rows after it are still removed.
+    #[tokio::test]
+    async fn stale_rows_after_a_timed_out_window_are_removed_7355() {
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let mut digests = Vec::new();
+        for tag in ["a-7355", "b-7355", "c-7355"] {
+            let body = image_body(tag);
+            let digest = compute_sha256(&body);
+            persist_image(&fx.pool, fx.repo_id, tag, &digest, &body).await;
+            expire_like_lifecycle(&fx.pool, fx.repo_id, tag, &digest).await;
+            age_row(&fx.pool, fx.repo_id, &digest).await;
+            digests.push(digest);
+        }
+        // The scan's order: the first row is the slow one.
+        digests.sort();
+        let predicate = format!(
+            "CASE WHEN om.digest = '{}' THEN pg_sleep(20) IS NOT NULL ELSE true END \
+             AND {ROW_IS_STALE_SQL}",
+            digests[0]
+        );
+
+        let mut stats = ReconcileStats::default();
+        remove_stale_rows_once(
+            &fx.pool,
+            &predicate,
+            Some(fx.repo_id),
+            2,
+            Some("2s"),
+            &mut stats,
+        )
+        .await;
+        let mut kept = Vec::new();
+        for digest in &digests {
+            kept.push(manifest_row(&fx.pool, fx.repo_id, digest).await.is_some());
+        }
+        fx.teardown().await;
+
+        assert_eq!(kept, [true, false, false], "{stats:?}");
+        assert_eq!(stats.rows_removed, 2);
+        assert_eq!(stats.scan_failed, 1);
     }
 
     /// #1683: the locked entry point runs the pass when it gets both locks,

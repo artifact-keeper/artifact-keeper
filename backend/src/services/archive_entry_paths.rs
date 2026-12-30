@@ -26,8 +26,8 @@
 //! Any other repeat is still refused, as is one whose copies cannot be
 //! compared because the second walk fails.
 //!
-//! What is walked is what the extractor and the readers walk: a gzip or bzip2
-//! tar, a plain tar, a zip (its central directory record by record, since the
+//! What is walked is what the extractor and the readers walk: a gzip, bzip2 or
+//! xz tar, a plain tar, a zip (its central directory record by record, since the
 //! zip crate folds records with the same raw name into one), and for a conda
 //! v2 `.conda` the payload tars the extractor unpacks into one tree. The walk
 //! runs under ceilings no lower than the extractor's. When it cannot finish,
@@ -36,18 +36,23 @@
 //! nothing and the format's own reader decides as before. The exception is a
 //! tar that goes on where tar-rs stops, after a single zero block or an
 //! unreadable header past its first entry: npm reads on and installs what
-//! follows, so such a tar is reported too
+//! follows, so such a tar is reported too. So is a tar with a header that
+//! clients read differently from tar-rs (GHSA-hg6j-mjx8-m37q), judged by the
+//! check the scan extractor uses ([`crate::util::strict_tar`]): the readers
+//! would vouch for a manifest other than the one the client installs
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use sha2::{Digest, Sha256};
 
 use crate::services::scanner_service::{
-    is_conda_payload_member, max_scan_extracted_bytes, MAX_SCAN_EXTRACTED_ENTRIES,
+    is_conda_payload_member, kind_read_by_name, max_scan_extracted_bytes, xz_reader,
+    MAX_SCAN_EXTRACTED_ENTRIES,
 };
 use crate::util::bounded_archive;
+use crate::util::strict_tar::{global_pax_is_plain, StrictTar};
 
 /// Size of a zip central-directory file header before its variable fields.
 const ZIP_CENTRAL_HEADER_LEN: usize = 46;
@@ -56,8 +61,9 @@ const ZIP_CENTRAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 /// The first path that two non-directory entries of `bytes` share, after the
 /// normalisation the scan extractor applies (`./` and empty components
 /// dropped, `\` read as a separator), a marker when a tar holds more than the
-/// walk reads ([`UNWALKED_TAR_DATA`]) or its global pax header moves later
-/// members ([`GLOBAL_PAX_RECORD`]), or `None` when there is none or `bytes`
+/// walk reads ([`UNWALKED_TAR_DATA`]), its global pax header moves later
+/// members ([`GLOBAL_PAX_RECORD`]) or a header can be read in more than one
+/// way ([`AMBIGUOUS_TAR_HEADER`]), or `None` when there is none or `bytes`
 /// is not an archive the gate's readers or the scan extractor open. A tar
 /// path whose copies are all the same regular file is not reported.
 ///
@@ -72,6 +78,18 @@ pub(crate) fn duplicated_entry_path(filename: &str, bytes: &[u8]) -> Option<Stri
     }
     if bytes.starts_with(b"BZh") {
         if let Some(dup) = tar_duplicate(|| bzip2::read::MultiBzDecoder::new(bytes), budget) {
+            return Some(dup);
+        }
+    }
+    if bytes.starts_with(b"\xfd7zXZ\0") {
+        // A decoder that cannot be set up fails the extractor as well.
+        let decode = || -> Box<dyn Read + '_> {
+            match xz_reader(bytes) {
+                Ok(decoder) => Box::new(decoder),
+                Err(_) => Box::new(std::io::empty()),
+            }
+        };
+        if let Some(dup) = tar_duplicate(decode, budget) {
             return Some(dup);
         }
     }
@@ -202,10 +220,16 @@ fn tar_duplicate<R: Read>(decode: impl Fn() -> R, budget: u64) -> Option<String>
 /// ever see
 const UNWALKED_TAR_DATA: &str = "(tar data past the end of the walk)";
 
+/// What [`duplicated_entry_path`] reports for a tar with a header that clients
+/// may read differently from tar-rs, so they can install other members than
+/// the walk saw
+const AMBIGUOUS_TAR_HEADER: &str = "(tar header that readers take differently)";
+
 /// Walk a decoded tar stream into `tree`, pushing every repeated path onto
 /// `dups`. `Ok(Some)` with [`UNWALKED_TAR_DATA`] when a tar with at least one
 /// entry does not end where the walk does, with [`GLOBAL_PAX_RECORD`] at a
-/// global pax header that moves later members, `Err` when the stream is not a
+/// global pax header that moves later members, with [`AMBIGUOUS_TAR_HEADER`]
+/// when any header is not plain ([`StrictTar`]), `Err` when the stream is not a
 /// tar or breaches a ceiling
 fn tar_walk<R: Read>(
     decoded: R,
@@ -213,7 +237,10 @@ fn tar_walk<R: Read>(
     tree: &mut Tree,
     dups: &mut Vec<String>,
 ) -> Result<Option<&'static str>, ()> {
-    let mut archive = tar::Archive::new(bounded_archive::budgeted_to(decoded, budget));
+    let decoded = bounded_archive::budgeted_to(decoded, budget);
+    let mut archive = tar::Archive::new(StrictTar::new(decoded, |name| {
+        kind_read_by_name(std::path::Path::new(name))
+    }));
     let mut walked = false;
     for entry in archive.entries().map_err(|_| ())? {
         let mut entry = match entry {
@@ -224,8 +251,7 @@ fn tar_walk<R: Read>(
             Err(_) => return Err(()),
         };
         walked = true;
-        if entry.header().entry_type().is_pax_global_extensions()
-            && moves_later_members(entry.pax_extensions())
+        if entry.header().entry_type().is_pax_global_extensions() && moves_later_members(&mut entry)
         {
             return Ok(Some(GLOBAL_PAX_RECORD));
         }
@@ -239,8 +265,12 @@ fn tar_walk<R: Read>(
             dups.push(dup);
         }
     }
-    if walked && !only_zeros_left(archive.into_inner()) {
+    let mut rest = archive.into_inner();
+    if walked && !only_zeros_left(&mut rest) {
         return Ok(Some(UNWALKED_TAR_DATA));
+    }
+    if walked && !rest.is_plain() {
+        return Ok(Some(AMBIGUOUS_TAR_HEADER));
     }
     Ok(None)
 }
@@ -323,43 +353,55 @@ fn same_file_copy<R: Read>(entry: &mut tar::Entry<'_, R>) -> Option<(u32, [u8; 3
 /// resizes the members after it
 const GLOBAL_PAX_RECORD: &str = "(global pax path, linkpath or size)";
 
-/// Whether a global pax header carries a record that Python's tarfile (pip)
-/// or node-tar (npm) applies to later members while tar-rs ignores it. A
-/// global `path` gives every later member without its own the same name, so
-/// pip extracts the last of them there. A header that does not parse counts
-/// as one
-fn moves_later_members(records: std::io::Result<Option<tar::PaxExtensions<'_>>>) -> bool {
-    let Ok(Some(mut records)) = records else {
+/// Whether Python's tarfile (pip) or node-tar (npm) takes from this global pax
+/// header something tar-rs ignores: a record they apply to later members, or
+/// the extended header or long name standing before it, which npm keeps for the
+/// next file. A global `path` gives every later member without its own the same
+/// name, so pip extracts the last of them there. A header that is not well
+/// formed counts as one, and so does one npm finds too large to read
+fn moves_later_members<R: Read>(entry: &mut tar::Entry<'_, R>) -> bool {
+    const MAX_HEADER_BYTES: u64 = 1024 * 1024;
+    if entry.size() > MAX_HEADER_BYTES || entry.path_bytes() != entry.header().path_bytes() {
         return true;
-    };
-    records.any(|record| match record {
-        Ok(record) => {
-            let key = record.key_bytes();
-            matches!(key, b"path" | b"linkpath" | b"size") || key.starts_with(b"GNU.sparse.")
-        }
+    }
+    let mut body = Vec::new();
+    if entry.read_to_end(&mut body).is_err() || !global_pax_is_plain(&body) {
+        return true;
+    }
+    // The body is read, so any record left here came from the header before it.
+    match entry.pax_extensions() {
+        Ok(records) => records.is_some_and(|mut records| records.next().is_some()),
         Err(_) => true,
-    })
+    }
 }
 
 /// The raw names of a zip's central-directory records, in order, one per
 /// record (the zip crate keeps only the last record of a repeated name).
 /// `None` when the directory cannot be walked.
-fn zip_central_names(bytes: &[u8], start: u64) -> Option<Vec<String>> {
-    let mut pos = usize::try_from(start).ok()?;
+fn zip_central_names<R: Read + Seek>(zip: &mut R, start: u64) -> Option<Vec<String>> {
+    zip.seek(SeekFrom::Start(start)).ok()?;
     let mut names = Vec::new();
-    while bytes.get(pos..pos + 4) == Some(&ZIP_CENTRAL_HEADER_SIG[..]) {
+    loop {
+        let mut header = [0u8; ZIP_CENTRAL_HEADER_LEN];
+        let (sig, fields) = header.split_at_mut(ZIP_CENTRAL_HEADER_SIG.len());
+        match zip.read_exact(sig) {
+            Ok(()) if *sig == ZIP_CENTRAL_HEADER_SIG => {}
+            Ok(()) => return Some(names),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Some(names),
+            Err(_) => return None,
+        }
         if names.len() as u64 > MAX_SCAN_EXTRACTED_ENTRIES {
             return None;
         }
-        let header = bytes.get(pos..pos + ZIP_CENTRAL_HEADER_LEN)?;
-        let field = |at: usize| usize::from(u16::from_le_bytes([header[at], header[at + 1]]));
+        zip.read_exact(fields).ok()?;
+        let field = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
         let (name_len, extra_len, comment_len) = (field(28), field(30), field(32));
-        let name_start = pos + ZIP_CENTRAL_HEADER_LEN;
-        let name = bytes.get(name_start..name_start + name_len)?;
-        names.push(String::from_utf8_lossy(name).into_owned());
-        pos = name_start + name_len + extra_len + comment_len;
+        let mut name = vec![0u8; usize::from(name_len)];
+        zip.read_exact(&mut name).ok()?;
+        names.push(String::from_utf8_lossy(&name).into_owned());
+        let skipped = u64::from(extra_len) + u64::from(comment_len);
+        std::io::copy(&mut zip.by_ref().take(skipped), &mut std::io::sink()).ok()?;
     }
-    Some(names)
 }
 
 fn is_dir_name(name: &str) -> bool {
@@ -370,38 +412,92 @@ fn is_dir_name(name: &str) -> bool {
 /// raw name, two entries whose decoded names normalise to one path, or (for
 /// a `.conda`) more than one info payload, or two payload entries at one path.
 fn zip_duplicate(filename: &str, bytes: &[u8], budget: u64) -> Option<String> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
-    if archive.len() as u64 > MAX_SCAN_EXTRACTED_ENTRIES {
-        return None;
+    let mut cursor = Cursor::new(bytes);
+    // GHSA-3c26-mq3c-g9vc: the same ceiling, before the directory is parsed.
+    bounded_archive::check_declared_zip_entry_count_limited(
+        &mut cursor,
+        MAX_SCAN_EXTRACTED_ENTRIES,
+    )
+    .ok()?;
+    let mut archive = zip::ZipArchive::new(cursor).ok()?;
+    if let Some(dup) = zip_entry_duplicate(archive.clone()).ok()? {
+        return Some(dup);
     }
-
-    let mut records = Tree::new();
-    for name in zip_central_names(bytes, archive.central_directory_start())? {
-        if is_dir_name(&name) {
-            records.add_dir();
-            continue;
-        }
-        if let Some(dup) = records.add(&name).ok()? {
-            return Some(dup);
-        }
-    }
-
-    let mut decoded = Tree::new();
-    let mut names = Vec::with_capacity(archive.len());
-    for i in 0..archive.len() {
-        let name = archive.name_for_index(i)?.ok()?.into_owned();
-        if !is_dir_name(&name) {
-            if let Some(dup) = decoded.add(&name).ok()? {
-                return Some(dup);
-            }
-        }
-        names.push(name);
-    }
-
     if !filename.to_ascii_lowercase().ends_with(".conda") {
         return None;
     }
+    let names = (0..archive.len())
+        .map(|i| Some(archive.name_for_index(i)?.ok()?.into_owned()))
+        .collect::<Option<Vec<_>>>()?;
     conda_payload_duplicate(&mut archive, &names, budget)
+}
+
+/// The first path two non-directory entries of a zip share, by central
+/// directory record and by decoded name, or `Err` when the walk cannot
+/// finish (more than [`MAX_SCAN_EXTRACTED_ENTRIES`] entries, or a name that
+/// cannot be read).
+fn zip_entry_duplicate<R: Read + Seek>(archive: zip::ZipArchive<R>) -> Result<Option<String>, ()> {
+    if archive.len() as u64 > MAX_SCAN_EXTRACTED_ENTRIES {
+        return Err(());
+    }
+    let start = archive.central_directory_start();
+    let decoded_names = (0..archive.len())
+        .map(|i| Some(archive.name_for_index(i)?.ok()?.into_owned()))
+        .collect::<Option<Vec<_>>>();
+    let mut records = Tree::new();
+    for name in zip_central_names(&mut archive.into_inner(), start).ok_or(())? {
+        if is_dir_name(&name) {
+            records.add_dir();
+        } else if let Some(dup) = records.add(&name)? {
+            return Ok(Some(dup));
+        }
+    }
+    let mut decoded = Tree::new();
+    for name in decoded_names.ok_or(())? {
+        if !is_dir_name(&name) {
+            if let Some(dup) = decoded.add(&name)? {
+                return Ok(Some(dup));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// What [`zip_module_duplicate`] reads of a module zip at most. It reads the
+/// central directory twice, so a directory up to half of this passes.
+const MAX_MODULE_ZIP_DIRECTORY_READ: u64 = 128 * 1024 * 1024;
+
+/// Why a Go module zip fails the duplicate walk (#7409): two entries at one
+/// path, or a zip the walk cannot finish, which is refused rather than let
+/// through. Only the zip walk runs, a module zip is never a tar. Reads the
+/// central directory only, up to [`MAX_MODULE_ZIP_DIRECTORY_READ`].
+pub(crate) fn zip_module_duplicate<R: Read + Seek>(zip: R) -> Option<String> {
+    zip_module_duplicate_limited(zip, MAX_MODULE_ZIP_DIRECTORY_READ)
+}
+
+/// `_limited` seam for [`zip_module_duplicate`].
+fn zip_module_duplicate_limited<R: Read + Seek>(mut zip: R, max_read: u64) -> Option<String> {
+    let unwalkable = || {
+        Some(format!(
+            "more than {MAX_SCAN_EXTRACTED_ENTRIES} entries or an unreadable entry name"
+        ))
+    };
+    if bounded_archive::check_declared_zip_entry_count_limited(&mut zip, MAX_SCAN_EXTRACTED_ENTRIES)
+        .is_err()
+    {
+        return unwalkable();
+    }
+    let Ok(archive) = zip::ZipArchive::new(bounded_archive::budgeted_seekable(zip, max_read))
+    else {
+        return Some(format!(
+            "not a readable zip, or its central directory is over {} bytes",
+            max_read / 2
+        ));
+    };
+    match zip_entry_duplicate(archive) {
+        Ok(dup) => dup.map(|path| format!("entry {path:?} appears twice")),
+        Err(()) => unwalkable(),
+    }
 }
 
 /// A `.conda` container's payload as the extractor sees it: every root-level
@@ -1179,6 +1275,9 @@ mod tests {
             b"20 linkpath=../../x\n",
             b"11 size=24\n",
             b"32 GNU.sparse.name=pkg/PKG-INFO\n",
+            // tar-rs stops reading at the empty line, pip and npm do not
+            b"\n25 path=pkg-1.0/PKG-INFO\n",
+            b"\n11 size=24\n",
         ] {
             let tar = tar_with_global_pax(record, entries);
             let want = Some(GLOBAL_PAX_RECORD.to_string());
@@ -1200,6 +1299,64 @@ mod tests {
             &[("pkg-1.0/PKG-INFO", b"Name: pkg\nVersion: 1.0\n")],
         );
         assert_eq!(duplicated_entry_path("pkg-1.0.tar.gz", &gz(&tar)), None);
+    }
+
+    /// #7409: opening a module zip loads its whole central directory, so one
+    /// too large to hold is refused while it is read.
+    #[test]
+    fn a_module_zip_with_an_oversized_directory_is_refused_7409() {
+        let names: Vec<String> = (0..64).map(|i| format!("m@v1.0.0/{i:01000}")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), GOOD)).collect();
+        let zip = zip_with(&entries);
+        let check = |max_read| zip_module_duplicate_limited(Cursor::new(&zip[..]), max_read);
+        assert_eq!(check(1 << 20), None);
+        assert!(check(32 * 1024).is_some());
+    }
+
+    fn xz(bytes: &[u8]) -> Vec<u8> {
+        let mut xz = xz2::write::XzEncoder::new(Vec::new(), 1);
+        std::io::Write::write_all(&mut xz, bytes).unwrap();
+        xz.finish().unwrap()
+    }
+
+    /// GHSA-hg6j-mjx8-m37q: a header that npm or pip reads differently from
+    /// tar-rs can make them install another manifest than the one the identity
+    /// reader took. What ordinary tar writers do stays accepted.
+    #[test]
+    fn a_tar_whose_headers_readers_take_differently_is_reported() {
+        use crate::util::strict_tar::test_archives;
+
+        let manifest = test_archives::member("package/package.json", b'0', "", GOOD, |_| {});
+        let mut wrong = Vec::new();
+        for case in test_archives::cases(EVIL) {
+            // Plain, but reported for what follows its end.
+            let accepted = case.plain && case.what != "data after the end";
+            let mut tar = [manifest.clone(), case.tar].concat();
+            tar.resize(tar.len() + 1024, 0);
+            for (name, bytes) in [
+                ("p.gem", tar.clone()),
+                ("p.tgz", gz(&tar)),
+                ("p.tar.xz", xz(&tar)),
+            ] {
+                let got = duplicated_entry_path(name, &bytes);
+                if got.is_none() != accepted {
+                    wrong.push(format!("{} in {name}: {got:?}", case.what));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "judged wrongly: {wrong:#?}");
+    }
+
+    /// An xz sdist is read for its identity and unpacked for the scan too.
+    #[test]
+    fn a_repeated_path_in_an_xz_tar_is_reported() {
+        let one = tar_with(&[("p-1.0/PKG-INFO", GOOD)]);
+        assert_eq!(duplicated_entry_path("p-1.0.tar.xz", &xz(&one)), None);
+        let two = tar_with(&[("p-1.0/PKG-INFO", GOOD), ("p-1.0/PKG-INFO", EVIL)]);
+        assert_eq!(
+            duplicated_entry_path("p-1.0.tar.xz", &xz(&two)).as_deref(),
+            Some("p-1.0/PKG-INFO")
+        );
     }
 
     #[test]

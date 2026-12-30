@@ -483,8 +483,16 @@ async fn test_concurrent_prepare_creates_single_placeholder() {
     for _ in 0..10 {
         let svc = ScanResultService::new(pool.clone());
         handles.push(tokio::spawn(async move {
-            svc.prepare_scan_placeholder(artifact_id, repo_id, CHECKSUM_A, "dependency", 30, 30)
-                .await
+            svc.prepare_scan_placeholder(
+                artifact_id,
+                repo_id,
+                CHECKSUM_A,
+                "dependency",
+                30,
+                30,
+                None,
+            )
+            .await
         }));
     }
 

@@ -197,11 +197,11 @@ async fn create_session(
     .fetch_optional(&state.db)
     .await
     .map_err(|e| map_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    // The same answer `require_repo_write_access` below gives for a repository
+    // the caller may not see, so the two cannot be told apart.
     .ok_or_else(|| {
-        map_err(
-            StatusCode::NOT_FOUND,
-            format!("Repository '{}' not found", req.repository_key),
-        )
+        crate::error::AppError::NotFound(super::repositories::REPOSITORY_NOT_FOUND.to_string())
+            .into_response()
     })?;
     let repo_id = repo.0;
     let repo_promotion_only = repo.1;
@@ -400,6 +400,7 @@ async fn upload_chunk(
     // write and must require `write:artifacts`, matching the direct-write path.
     auth.require_scope("write:artifacts")
         .map_err(IntoResponse::into_response)?;
+    require_session_in_token_scope(&state.db, &auth, session_id).await?;
 
     let user_id = auth.user_id;
 
@@ -434,6 +435,7 @@ async fn upload_chunk(
     )
     .await
     .map_err(IntoResponse::into_response)?;
+    require_session_accepts_direct_upload(&state.db, session.repository_id, auth.is_admin).await?;
 
     let chunk_index = (start / session.chunk_size as i64) as i32;
 
@@ -522,6 +524,7 @@ async fn get_session_status(
     Path(session_id): Path<Uuid>,
 ) -> Result<Response, Response> {
     let user_id = auth.user_id;
+    require_session_in_token_scope(&state.db, &auth, session_id).await?;
 
     // C3: Verify user owns this session
     let session = UploadService::get_session(&state.db, session_id, Some(user_id))
@@ -535,6 +538,42 @@ async fn get_session_status(
 
     let status = session.status.clone();
     Ok(Json(session_status_response(&state.db, &session, &status).await).into_response())
+}
+
+/// Refuse a session whose repository is outside the presenting credential's
+/// repository restriction (GHSA-vp6w-f6jv-g8pc).
+///
+/// A session belongs to a user, and the user's restricted token must not reach
+/// one opened in a repository the token was not minted for: not its status
+/// document (repository key, path, artifact id), not a chunk, not a cancel, and
+/// not the completion lease. The answer is the unknown-session 404, whatever
+/// state the session is in, so the token does not learn that it exists.
+///
+/// Runs before any other read or write of the session. A credential without a
+/// repository restriction costs no query.
+async fn require_session_in_token_scope(
+    db: &sqlx::PgPool,
+    auth: &AuthExtension,
+    session_id: Uuid,
+) -> Result<(), Response> {
+    if matches!(
+        auth.allowed_repo_ids,
+        crate::models::access_scope::AccessScope::Admin
+    ) {
+        return Ok(());
+    }
+    let repository_id: Option<Uuid> = sqlx::query_scalar(
+        "SELECT repository_id FROM upload_sessions WHERE id = $1 AND user_id = $2",
+    )
+    .bind(session_id)
+    .bind(auth.user_id)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| map_upload_err(UploadError::from(e)))?;
+    match repository_id {
+        Some(repository_id) if auth.can_access_repo(repository_id) => Ok(()),
+        _ => Err(map_upload_err(UploadError::NotFound)),
+    }
 }
 
 /// The status document of `session`, reporting `status`. A completed
@@ -623,6 +662,9 @@ async fn complete(
     // the direct-write path.
     auth.require_scope("write:artifacts")
         .map_err(IntoResponse::into_response)?;
+    // Before the lease and before the `respond-async` status document: the
+    // repository gate in `complete_session_commit` runs after both.
+    require_session_in_token_scope(&state.db, &auth, session_id).await?;
 
     // C3: Verify user owns this session.
     //
@@ -751,6 +793,15 @@ async fn complete_session_commit(
         UploadService::release_commit_lease(&state.db, &session).await;
         return Err(e.into_response());
     }
+    // The promotion-only gate `create_session` applies, re-read here: the
+    // flag may have been set after the session was opened. The lease is
+    // released, as for a revoked grant above.
+    if let Err(rejection) =
+        require_session_accepts_direct_upload(&state.db, session.repository_id, auth.is_admin).await
+    {
+        UploadService::release_commit_lease(&state.db, &session).await;
+        return Err(rejection);
+    }
 
     // #4989: the `If-Match` / `If-None-Match` preconditions of the completing
     // request, honoured as the whole-body PUT honours them (#4186). Completion
@@ -815,7 +866,12 @@ async fn complete_session_commit(
     // completable, so it is failed rather than released and its staged chunks
     // are reclaimed by `complete`.
     if let Err(rejection) = proxy_helpers::reject_write_if_not_hosted(repo.repo_type.as_str()) {
-        UploadService::fail_committing(&state.db, &session, NOT_HOSTED_SESSION_ERROR).await;
+        if matches!(
+            UploadService::fail_committing(&state.db, &session, NOT_HOSTED_SESSION_ERROR).await,
+            Ok(true)
+        ) {
+            reclaim_failed_session_staging(state, session.id).await;
+        }
         return Err(rejection);
     }
     let storage = match state.storage_for_repo(&repo.storage_location()) {
@@ -863,7 +919,9 @@ async fn complete_session_commit(
     if let Err(rejection) =
         super::repositories::reject_generic_write_to_mcp_marked(&repo.format, replication_trusted)
     {
-        UploadService::fail_committing(&state.db, &session, MCP_SESSION_ERROR).await;
+        if let Some(lost) = fail_completion_lease(&state.db, &session, MCP_SESSION_ERROR).await {
+            return Err(lost);
+        }
         return Err(rejection);
     }
     // #5455: the source row's metadata a session carries is honoured only
@@ -1017,7 +1075,8 @@ async fn complete_session_commit(
         .as_ref()
         .is_some_and(|target| target.input == FinalizeInput::LocalFile)
         || (!replicated_metadata
-            && rpm_header_metadata_eligible(&repo.format, &session.artifact_path));
+            && rpm_header_metadata_eligible(&repo.format, &session.artifact_path))
+        || format_finalize::is_go_module_file(&repo.format, &session.artifact_path);
     let stream_assembly = !needs_local_file
         && repo.storage_backend != "filesystem"
         && storage.supports_streamed_assembly();
@@ -1086,7 +1145,11 @@ async fn complete_session_commit(
                 {
                     Ok(Ok(metadata)) => metadata,
                     Ok(Err(rejected)) => {
-                        UploadService::fail_committing(&state.db, &session, &rejected.0).await;
+                        if let Some(lost) =
+                            fail_completion_lease(&state.db, &session, &rejected.0).await
+                        {
+                            return Err(lost);
+                        }
                         return Err(map_err(StatusCode::BAD_REQUEST, rejected.0));
                     }
                     Err(_) => None,
@@ -1097,6 +1160,27 @@ async fn complete_session_commit(
     } else {
         None
     };
+
+    // #7409: a Go repository serves a row named after a module, with a
+    // version, at a path ending `.zip` or `.mod` as that module's zip or
+    // go.mod, so its bytes are held to what the goproxy PUT accepts. This
+    // also covers a peer replicating an older bad file.
+    if format_finalize::is_go_module_file(&repo.format, &session.artifact_path) {
+        let temp_path = temp_path.expect("a Go module file assembles locally");
+        if let Some(reason) = super::goproxy::go_stored_file_refusal(
+            &session.artifact_path,
+            completed_artifact_name(&session),
+            derived_version.as_deref(),
+            temp_path,
+        )
+        .await
+        {
+            if let Some(lost) = fail_completion_lease(&state.db, &session, &reason).await {
+                return Err(lost);
+            }
+            return Err(map_err(StatusCode::BAD_REQUEST, reason));
+        }
+    }
 
     // #1846: the format-native finalize, run over the verified bytes before
     // any byte is stored under the content-addressed key, so a package its
@@ -1114,7 +1198,9 @@ async fn complete_session_commit(
         match format_finalize::stage(&repo.format, &session.artifact_path, target, source).await {
             Ok(staged) => staged_native = Some(staged),
             Err(reason) => {
-                UploadService::fail_committing(&state.db, &session, &reason).await;
+                if let Some(lost) = fail_completion_lease(&state.db, &session, &reason).await {
+                    return Err(lost);
+                }
                 return Err(map_err(StatusCode::BAD_REQUEST, reason));
             }
         }
@@ -1126,7 +1212,11 @@ async fn complete_session_commit(
         )
         .await
         {
-            UploadService::fail_committing(&state.db, &session, &rejection.to_string()).await;
+            if let Some(lost) =
+                fail_completion_lease(&state.db, &session, &rejection.to_string()).await
+            {
+                return Err(lost);
+            }
             return Err(rejection.into_response());
         }
     }
@@ -1168,7 +1258,9 @@ async fn complete_session_commit(
                     if let Some(staged_key) = &staged_key {
                         let _ = storage.delete(staged_key).await;
                     }
-                    UploadService::fail_committing(&state.db, &session, &reason).await;
+                    if let Some(lost) = fail_completion_lease(&state.db, &session, &reason).await {
+                        return Err(lost);
+                    }
                     return Err(map_err(StatusCode::BAD_REQUEST, reason));
                 }
             }
@@ -1183,7 +1275,11 @@ async fn complete_session_commit(
                 if let Some(staged_key) = &staged_key {
                     let _ = storage.delete(staged_key).await;
                 }
-                UploadService::fail_committing(&state.db, &session, &rejection.to_string()).await;
+                if let Some(lost) =
+                    fail_completion_lease(&state.db, &session, &rejection.to_string()).await
+                {
+                    return Err(lost);
+                }
                 return Err(rejection.into_response());
             }
         }
@@ -1368,10 +1464,30 @@ async fn complete_session_commit(
                     .await;
             }
             let message = denial.exceeded_message();
-            UploadService::fail_committing(&state.db, &session, &message.to_lowercase()).await;
+            if let Some(lost) =
+                fail_completion_lease(&state.db, &session, &message.to_lowercase()).await
+            {
+                return Err(lost);
+            }
             return Err(denial.into_error().into_response());
         }
     }
+    // #6971 CU1/CU2/CU4: fence the artifact commit on the completion lease.
+    // The session row is locked inside this transaction so a completer that lost
+    // (or never held) the lease cannot upsert artifact rows or publish side
+    // effects after another completer/reclaimer owns the session.
+    match UploadService::lock_owned_commit_lease(&mut tx, &session).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = tx.rollback().await;
+            return Err(completion_lease_lost());
+        }
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(release_after_precommit_failure(&state.db, &session, e).await);
+        }
+    }
+
     // #4832: the `WHERE` is the live-overwrite rule of the
     // `enforce_path_immutability` gate above, applied atomically: that gate
     // runs outside this transaction, so two completions racing to one path
@@ -1389,6 +1505,17 @@ async fn complete_session_commit(
         &repo.format,
         repo.versioning_enabled,
     );
+    // GHSA-2f3m-rx6c-qp6f: check 2 of the gate, applied again here as
+    // `finalize_upload` does: a released row trashed since the gate comes back
+    // with its own bytes only.
+    let guard_released_tombstone = !versioning_active
+        && !crate::services::cache_classifier::is_explicitly_mutable_index(
+            &repo.format,
+            &session.artifact_path,
+        );
+    let released_path =
+        crate::services::cache_classifier::classify_stored(&repo.format, &session.artifact_path)
+            .is_immutable();
     let mut attempt = 0;
     let (inserted_artifact_id, replaced) = loop {
         attempt += 1;
@@ -1397,7 +1524,7 @@ async fn complete_session_commit(
                 match locked_precondition_gate(&mut tx, &session, precondition).await {
                     Ok(Some(gate)) => gate,
                     Ok(None) => {
-                        drop(tx);
+                        let _ = tx.rollback().await;
                         if !content_exists {
                             state
                                 .create_artifact_service(storage.clone())
@@ -1411,7 +1538,7 @@ async fn complete_session_commit(
                         return Err(precondition_failed(&session.artifact_path));
                     }
                     Err(e) => {
-                        drop(tx);
+                        let _ = tx.rollback().await;
                         return Err(release_after_precommit_failure(&state.db, &session, e).await);
                     }
                 }
@@ -1440,6 +1567,10 @@ async fn complete_session_commit(
                 OR $12
                 OR $13)
               AND (NOT $14 OR artifacts.is_deleted)
+              AND (NOT artifacts.is_deleted
+                OR NOT $15
+                OR (artifacts.version IS NULL AND NOT $16)
+                OR LOWER(artifacts.checksum_sha256) = LOWER(EXCLUDED.checksum_sha256))
             RETURNING id
             "#,
         ))
@@ -1457,12 +1588,38 @@ async fn complete_session_commit(
         .bind(mutable_replication)
         .bind(gate.replaces_current)
         .bind(gate.expect_absent)
+        .bind(guard_released_tombstone)
+        .bind(released_path)
         .fetch_optional(&mut *tx)
         .await;
         match inserted {
             Ok(None) if gate.expect_absent && attempt == 1 => continue,
             other => break (other, gate.replaced_key),
         }
+    };
+    // Storage GC may have removed the trashed row and recorded the release
+    // since the gate; the upsert waited for it, so the entry is visible now.
+    let mut refusal = "Artifact version already exists and is immutable".to_string();
+    let inserted_artifact_id = match inserted_artifact_id {
+        // A replay of the live row's own bytes changes no release.
+        Ok(Some(id)) if guard_released_tombstone && !identical_replay => {
+            match crate::services::release_ledger::refuse_other_bytes_after_write(
+                &mut tx,
+                session.repository_id,
+                &session.artifact_path,
+                &session.checksum_sha256,
+            )
+            .await
+            {
+                Ok(()) => Ok(Some(id)),
+                Err(crate::error::AppError::Conflict(message)) => {
+                    refusal = message;
+                    Ok(None)
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        other => other.map_err(|e| e.to_string()),
     };
     let artifact_id: Uuid = match inserted_artifact_id {
         Ok(Some(id)) => id,
@@ -1472,7 +1629,7 @@ async fn complete_session_commit(
             // the session stays retryable. An object this completion wrote
             // goes to storage GC's candidate sweep meanwhile (#4990); a retry
             // that commits makes it referenced again.
-            drop(tx);
+            let _ = tx.rollback().await;
             if !content_exists {
                 state
                     .create_artifact_service(storage.clone())
@@ -1480,16 +1637,44 @@ async fn complete_session_commit(
                     .await;
             }
             UploadService::release_commit_lease(&state.db, &session).await;
-            return Err(crate::error::AppError::Conflict(
-                "Artifact version already exists and is immutable".to_string(),
-            )
-            .into_response());
+            return Err(crate::error::AppError::Conflict(refusal).into_response());
         }
         Err(e) => {
-            drop(tx);
+            let _ = tx.rollback().await;
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
     };
+    // GHSA-wprr-wrrq-4m66: a PyPI release file keeps one set of bytes per
+    // repository, as on the twine upload. A replay of the live row's own bytes
+    // changes nothing. Refused like the upsert's own 409 above.
+    if repo.format.handler_key() == "pypi" && !identical_replay {
+        match crate::services::artifact_service::claim_pypi_file(
+            &mut tx,
+            session.repository_id,
+            &session.artifact_path,
+            artifact_name,
+            &session.checksum_sha256,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(crate::error::AppError::Conflict(message)) => {
+                drop(tx);
+                if !content_exists {
+                    state
+                        .create_artifact_service(storage.clone())
+                        .journal_unreferenced_upload_object(session.repository_id, &storage_key)
+                        .await;
+                }
+                UploadService::release_commit_lease(&state.db, &session).await;
+                return Err(crate::error::AppError::Conflict(message).into_response());
+            }
+            Err(e) => {
+                drop(tx);
+                return Err(release_after_precommit_failure(&state.db, &session, e).await);
+            }
+        }
+    }
     // #4989: an `If-Match` replace on a repository without revision history
     // leaves the old object with no row; storage GC's candidate sweep
     // re-checks every reference before deleting it (as on the whole-body PUT).
@@ -1499,7 +1684,7 @@ async fn complete_session_commit(
         )
         .await
         {
-            drop(tx);
+            let _ = tx.rollback().await;
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
     }
@@ -1509,7 +1694,7 @@ async fn complete_session_commit(
         if let Err(e) =
             crate::services::index_time::settle_written_row(&mut tx, artifact_id, hold_until).await
         {
-            drop(tx);
+            let _ = tx.rollback().await;
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
     }
@@ -1537,7 +1722,7 @@ async fn complete_session_commit(
         if let Err(e) =
             crate::services::index_time::adopt_replicated(&mut tx, artifact_id, at).await
         {
-            drop(tx);
+            let _ = tx.rollback().await;
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
     }
@@ -1556,8 +1741,10 @@ async fn complete_session_commit(
             ) {
                 Ok(document) => document,
                 Err(reason) => {
-                    drop(tx);
-                    UploadService::fail_committing(&state.db, &session, &reason).await;
+                    let _ = tx.rollback().await;
+                    if let Some(lost) = fail_completion_lease(&state.db, &session, &reason).await {
+                        return Err(lost);
+                    }
                     return Err(map_err(StatusCode::BAD_REQUEST, reason));
                 }
             }
@@ -1667,23 +1854,49 @@ async fn complete_session_commit(
             .map(|_| ())
         };
         if let Err(e) = written {
-            drop(tx);
-            UploadService::fail_committing(
+            let _ = tx.rollback().await;
+            if let Some(lost) = fail_completion_lease(
                 &state.db,
                 &session,
                 &format!("artifact metadata write failed: {e}"),
             )
-            .await;
+            .await
+            {
+                return Err(lost);
+            }
             return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
         }
     }
+    // #6971 CU1/CU4: finalize the session in the same fenced transaction as
+    // the artifact row so a stale completer cannot publish bytes without owning
+    // the terminal session state.
+    let finalize = match UploadService::finalize_completed_in_tx(&mut tx, &session).await {
+        Ok(ok) => ok,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            if let Some(lost) = fail_completion_lease(
+                &state.db,
+                &session,
+                &format!("artifact/session commit failed: {e}"),
+            )
+            .await
+            {
+                return Err(lost);
+            }
+            return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
+        }
+    };
+    if !finalize {
+        let _ = tx.rollback().await;
+        return Err(completion_lease_lost());
+    }
     if let Err(e) = tx.commit().await {
-        UploadService::fail_committing(
-            &state.db,
-            &session,
-            &format!("artifact commit failed: {e}"),
-        )
-        .await;
+        if let Some(lost) =
+            fail_completion_lease(&state.db, &session, &format!("artifact commit failed: {e}"))
+                .await
+        {
+            return Err(lost);
+        }
         return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
     }
 
@@ -1741,13 +1954,15 @@ async fn complete_session_commit(
                 error = %e,
                 "chunked completion committed the artifact row but not its format metadata"
             );
-            UploadService::fail_committing(
+            // #6971: the artifact transaction already moved the session to
+            // `completed`, so the lease is gone and `fail_committing` cannot
+            // match. This completer is still the one that committed.
+            return Err(fail_after_completed_commit(
                 &state.db,
-                &session,
+                session.id,
                 &format!("artifact metadata write failed: {e}"),
             )
-            .await;
-            return Err(map_err(StatusCode::INTERNAL_SERVER_ERROR, e));
+            .await);
         }
     } else if let Some((package_name, package_version)) =
         completed_package_catalog_entry(&session, &repo.format)
@@ -1810,14 +2025,6 @@ async fn complete_session_commit(
         &session.artifact_path,
     );
 
-    // Terminal transition, token-guarded. A lost lease here means the commit
-    // took longer than the 6h staleness window and a newer complete request
-    // reclaimed the session — the artifact upsert above is idempotent, so
-    // the only consequence is that the newer owner also finalizes.
-    let finalize_result = UploadService::finalize_completed(&state.db, &session).await;
-    settle_completed_session(&state.db, &session, finalize_result)
-        .await
-        .map_err(map_upload_err)?;
     drop(commit_renewal);
 
     // #3922: the staged chunks are no longer needed. Best-effort: a failure
@@ -1931,9 +2138,7 @@ async fn finish_stale_label_index_replication(
     is_replication_request: bool,
 ) -> Result<Response, Response> {
     let finalize_result = UploadService::finalize_completed(&state.db, session).await;
-    settle_completed_session(&state.db, session, finalize_result)
-        .await
-        .map_err(map_upload_err)?;
+    settle_completed_session(&state.db, session, finalize_result).await?;
     if let Err(e) =
         UploadService::purge_staged_chunks(&state.db, storage, session.id, session.total_chunks)
             .await
@@ -2057,6 +2262,7 @@ async fn cancel(
         .map_err(IntoResponse::into_response)?;
 
     let user_id = auth.user_id;
+    require_session_in_token_scope(&state.db, &auth, session_id).await?;
 
     // C3: Verify user owns this session
     let cancelled = UploadService::cancel_session(&state.db, session_id, user_id)
@@ -2146,41 +2352,93 @@ fn map_upload_err(e: UploadError) -> Response {
     )
 }
 
-/// Finish the post-artifact session transition without reporting success while
-/// the session still appears active. A database failure here happens after the
-/// artifact transaction committed and the temp file was removed, so replay is
-/// no longer safe: token-fence the session to `failed`, matching the existing
-/// post-commit metadata-failure policy, and propagate the database error.
+/// Finish a token-guarded `committing -> completed` transition made outside
+/// the artifact transaction (the stale label-index replication path). A lost
+/// lease answers 409: another completer owns the session, so this one must not
+/// report success nor go on to purge the staged chunks. On a database error
+/// only the lease owner may fail the session.
 async fn settle_completed_session(
     db: &sqlx::PgPool,
     session: &upload_service::UploadSession,
     finalize_result: Result<bool, UploadError>,
-) -> Result<(), UploadError> {
+) -> Result<(), Response> {
     match finalize_result {
         Ok(true) => Ok(()),
-        Ok(false) => {
-            tracing::warn!(
-                session = %session.id,
-                "chunked upload finalized but its completion lease was lost; \
-                 a newer complete request owns the session"
-            );
-            Ok(())
-        }
+        Ok(false) => Err(completion_lease_lost()),
+        Err(e) => match UploadService::fail_committing(
+            db,
+            session,
+            &format!("artifact committed but session completion update failed: {e}"),
+        )
+        .await
+        {
+            Ok(false) => Err(completion_lease_lost()),
+            Ok(true) => Err(map_upload_err(e)),
+            Err(fail_err) => {
+                tracing::warn!(
+                    session = %session.id,
+                    error = %fail_err,
+                    "could not mark the upload session failed; its lease will expire"
+                );
+                Err(map_upload_err(e))
+            }
+        },
+    }
+}
+
+/// Answer for a completer whose lease another completer now holds (#6971).
+const COMPLETION_LEASE_LOST: &str = "completion lease lost; session is owned by another completer";
+
+fn completion_lease_lost() -> Response {
+    map_err(StatusCode::CONFLICT, COMPLETION_LEASE_LOST)
+}
+
+/// Fail a committing session on a terminal completion error (#6971).
+///
+/// Returns `Some(409)` only when the lease was lost: another completer owns
+/// the session, so this one must not report its own failure as the session's
+/// outcome. Otherwise returns `None` and the caller answers with its own
+/// error. That includes a database error from the update itself: ownership
+/// is then unknown, the lease is left to expire, and the real cause of the
+/// failure is still the most useful answer.
+async fn fail_completion_lease(
+    db: &sqlx::PgPool,
+    session: &upload_service::UploadSession,
+    error: &str,
+) -> Option<Response> {
+    match UploadService::fail_committing(db, session, error).await {
+        Ok(true) => None,
+        Ok(false) => Some(completion_lease_lost()),
         Err(e) => {
             tracing::warn!(
                 session = %session.id,
                 error = %e,
-                "failed to mark upload session completed"
+                "could not mark the upload session failed; its lease will expire"
             );
-            UploadService::fail_committing(
-                db,
-                session,
-                &format!("artifact committed but session completion update failed: {e}"),
-            )
-            .await;
-            Err(e)
+            None
         }
     }
+}
+
+/// A failure AFTER the artifact transaction committed. That transaction also
+/// moved the session to `completed` (#6971), so the lease token is gone and
+/// [`UploadService::fail_committing`] cannot match. Mark the session `failed`
+/// with the cause, as before #6971, and answer 500: this completer committed,
+/// so it is not a lost lease.
+async fn fail_after_completed_commit(db: &sqlx::PgPool, session_id: Uuid, error: &str) -> Response {
+    match UploadService::fail_completed_after_commit(db, session_id, error).await {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            session = %session_id,
+            "upload session left `completed` before it could be marked failed"
+        ),
+        Err(e) => tracing::warn!(
+            session = %session_id,
+            error = %e,
+            "could not mark the committed upload session failed"
+        ),
+    }
+    map_err(StatusCode::INTERNAL_SERVER_ERROR, error)
 }
 
 /// A database failure BEFORE the artifact transaction commits (opening it,
@@ -2232,6 +2490,26 @@ fn reject_session_if_promotion_only(promotion_only: bool, is_admin: bool) -> Opt
         ))
     } else {
         None
+    }
+}
+
+/// [`reject_session_if_promotion_only`] for a session that is already open,
+/// against the repository's current flag.
+async fn require_session_accepts_direct_upload(
+    db: &sqlx::PgPool,
+    repository_id: Uuid,
+    is_admin: bool,
+) -> Result<(), Response> {
+    let promotion_only: bool =
+        sqlx::query_scalar("SELECT promotion_only FROM repositories WHERE id = $1")
+            .bind(repository_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| map_err(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .ok_or_else(|| map_err(StatusCode::NOT_FOUND, "Repository not found"))?;
+    match reject_session_if_promotion_only(promotion_only, is_admin) {
+        Some(rejection) => Err(rejection),
+        None => Ok(()),
     }
 }
 
@@ -4537,9 +4815,9 @@ mod tests {
 
     #[tokio::test]
     async fn create_session_returns_404_for_unknown_repo() {
-        // Drives the `ok_or_else(|| map_err(NOT_FOUND, ...))` branch at
-        // lines 139-144. Before #1168 this branch was never reached because
-        // the SQL itself errored on the phantom column.
+        // Drives the `ok_or_else` branch of the repository lookup. Before
+        // #1168 this branch was never reached because the SQL itself errored
+        // on the phantom column.
         let Some(f) = tdh::Fixture::setup("local", "generic").await else {
             return;
         };
@@ -4555,13 +4833,39 @@ mod tests {
         let (status, body) = tdh::send(app, req).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let err_msg = json["error"].as_str().unwrap_or_default();
-        assert!(
-            err_msg.contains("this-repo-does-not-exist-1168"),
-            "error must echo the missing key, got: {}",
-            err_msg
-        );
         f.teardown().await;
+        assert_eq!(json["code"], "NOT_FOUND");
+        assert_eq!(json["message"], "Repository not found");
+    }
+
+    /// Opening a session on a private repository the caller may not see
+    /// answers exactly what an unknown key does.
+    #[tokio::test]
+    async fn create_session_answers_a_hidden_and_an_unknown_key_alike() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        // `create_repo` makes a private repository; this user has no role on it.
+        let (outsider, outsider_name) = tdh::create_user(&f.pool).await;
+        let unknown = format!("unknown-{}", Uuid::new_v4().simple());
+        let mut answers = Vec::new();
+        for key in [f.repo_key.as_str(), unknown.as_str()] {
+            let app =
+                upload_router_with_auth(f.state.clone(), tdh::make_auth(outsider, &outsider_name));
+            let req = create_session_req(&serde_json::json!({
+                "repository_key": key,
+                "artifact_path": "a/b.bin",
+                "total_size": 3_i64,
+                "checksum_sha256": "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+            }));
+            let (status, body) = tdh::send(app, req).await;
+            answers.push((status, String::from_utf8_lossy(&body).into_owned()));
+        }
+        tdh::cleanup_user(&f.pool, outsider).await;
+        f.teardown().await;
+
+        assert_eq!(answers[0].0, StatusCode::NOT_FOUND, "{answers:?}");
+        assert_eq!(answers[0], answers[1], "hidden and unknown must match");
     }
 
     /// Insert a fine-grained permission rule granting `principal_id` the given
@@ -5540,7 +5844,7 @@ mod tests {
         // A closed pool is a database outage, which answers a retryable 503
         // since #4765 (it was 500); either way, never a 200.
         assert_eq!(
-            map_upload_err(err).status(),
+            err.status(),
             StatusCode::SERVICE_UNAVAILABLE,
             "the handler must not return 200 after losing the terminal update"
         );
@@ -5585,6 +5889,124 @@ mod tests {
             .bind(session_id)
             .execute(&f.pool)
             .await;
+        f.teardown().await;
+    }
+
+    /// #6971: the artifact transaction now also moves the session to
+    /// `completed`, so a failure in the post-commit format-metadata write can
+    /// no longer use the token-guarded `fail_committing` (it matches nothing).
+    /// It must still answer 500 and leave the session `failed` with the cause,
+    /// not a 409 "lease lost" over a session that reads `completed`.
+    #[tokio::test]
+    async fn post_commit_metadata_failure_answers_500_and_fails_the_session() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (session_id, staged) =
+            stage_completable_session_at(&f, b"post-commit-metadata", "meta/fail.bin").await;
+        let session = UploadService::complete_session(&f.pool, session_id, f.user_id)
+            .await
+            .expect("claim completion lease");
+        // What the fenced artifact transaction leaves behind on commit.
+        assert!(UploadService::finalize_completed(&f.pool, &session)
+            .await
+            .expect("finalize"));
+        assert!(
+            !UploadService::fail_committing(&f.pool, &session, "unused")
+                .await
+                .expect("fail_committing query"),
+            "the lease token is gone once the session is completed"
+        );
+
+        let response = fail_after_completed_commit(
+            &f.pool,
+            session_id,
+            "artifact metadata write failed: scripted",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let (status, message): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_message FROM upload_sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("read session");
+        assert_eq!(status, "failed");
+        assert!(
+            message
+                .as_deref()
+                .is_some_and(|m| m.contains("artifact metadata write failed")),
+            "the failure records its cause, got {message:?}"
+        );
+        // A failed session is reclaimed like any other terminal failure.
+        assert!(staged.exists().await);
+        reclaim_failed_session_staging(&f.state, session_id).await;
+        assert!(!staged.exists().await);
+
+        cleanup_staged_session(&f, session_id, &staged).await;
+        f.teardown().await;
+    }
+
+    /// #6971: on the stale label-index replication path the session is
+    /// finalized outside any artifact transaction. A completer whose lease was
+    /// reclaimed (`finalize_completed` -> `Ok(false)`) must answer 409, leave
+    /// the new owner's session untouched, and not purge its staged chunks.
+    #[tokio::test]
+    async fn stale_label_index_finish_with_a_lost_lease_answers_409_and_keeps_chunks() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let (session_id, staged) =
+            stage_completable_session_at(&f, b"stale-label-index", "proto/_labels").await;
+        let stale = UploadService::complete_session(&f.pool, session_id, f.user_id)
+            .await
+            .expect("claim completion lease");
+        sqlx::query(
+            "UPDATE upload_sessions \
+             SET committing_expires_at = NOW() - INTERVAL '1 minute' WHERE id = $1",
+        )
+        .bind(session_id)
+        .execute(&f.pool)
+        .await
+        .expect("expire lease");
+        let fresh = UploadService::complete_session(&f.pool, session_id, f.user_id)
+            .await
+            .expect("reclaim lease");
+        assert_ne!(stale.state_token, fresh.state_token);
+
+        let settled = settle_completed_session(&f.pool, &stale, Ok(false))
+            .await
+            .expect_err("a lost lease is not a success");
+        assert_eq!(settled.status(), StatusCode::CONFLICT);
+
+        let response = finish_stale_label_index_replication(
+            &f.state,
+            &stale,
+            staged.storage.as_ref(),
+            Uuid::new_v4(),
+            1,
+            "0".repeat(64),
+            false,
+        )
+        .await
+        .expect_err("a stale completer must not report success");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        let (status, token): (String, Option<Uuid>) =
+            sqlx::query_as("SELECT status, state_token FROM upload_sessions WHERE id = $1")
+                .bind(session_id)
+                .fetch_one(&f.pool)
+                .await
+                .expect("read session");
+        assert_eq!(status, "committing", "the new owner still holds the lease");
+        assert_eq!(token, fresh.state_token);
+        assert!(
+            staged.exists().await,
+            "the new owner's staged chunks are kept"
+        );
+
+        cleanup_staged_session(&f, session_id, &staged).await;
         f.teardown().await;
     }
 
@@ -8237,5 +8659,82 @@ mod tests {
         );
         assert_eq!(artifacts, 0, "the refused commit stored nothing");
         assert_eq!(error.as_deref(), Some(MCP_SESSION_ERROR));
+    }
+
+    /// A repository made promotion-only while a session is open takes neither
+    /// another chunk nor the completion. The session stays completable, so
+    /// clearing the flag lets the same upload finish.
+    #[tokio::test]
+    async fn open_session_follows_the_promotion_only_flag() {
+        use sha2::{Digest, Sha256};
+
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let payload = b"promotion-only while open".to_vec();
+        let auth = tdh::make_auth(f.user_id, &f.username);
+        let app = || upload_router_with_auth(f.state.clone(), auth.clone());
+        let create = serde_json::json!({
+            "repository_key": f.repo_key,
+            "artifact_path": "app/1.0/app.bin",
+            "total_size": payload.len() as i64,
+            "checksum_sha256": hex::encode(Sha256::digest(&payload)),
+            "chunk_size": 1024 * 1024_i64,
+        });
+        let (created, body) = tdh::send(
+            app(),
+            tdh::post(
+                "/".to_string(),
+                "application/json",
+                Bytes::from(serde_json::to_vec(&create).unwrap()),
+            ),
+        )
+        .await;
+        assert_eq!(
+            created,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let session: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let session: Uuid = session["session_id"].as_str().unwrap().parse().unwrap();
+        let chunk = || {
+            axum::http::Request::builder()
+                .method("PATCH")
+                .uri(format!("/{session}"))
+                .header(
+                    "content-range",
+                    format!("bytes 0-{}/{}", payload.len() - 1, payload.len()),
+                )
+                .body(axum::body::Body::from(payload.clone()))
+                .unwrap()
+        };
+
+        f.set_promotion_only(true).await;
+        let (chunk_refused, _) = tdh::send(app(), chunk()).await;
+        f.set_promotion_only(false).await;
+        let (chunk_taken, _) = tdh::send(app(), chunk()).await;
+        f.set_promotion_only(true).await;
+        let (complete_refused, _) = tdh::send(app(), complete_req(session)).await;
+        let (artifacts_refused, _) = repo_row_counts(&f).await;
+        f.set_promotion_only(false).await;
+        let (completed, body) = tdh::send(app(), complete_req(session)).await;
+        let (artifacts_completed, _) = repo_row_counts(&f).await;
+        f.teardown().await;
+
+        assert_eq!(chunk_refused, StatusCode::FORBIDDEN);
+        assert_eq!(chunk_taken, StatusCode::OK);
+        assert_eq!(complete_refused, StatusCode::FORBIDDEN);
+        assert_eq!(
+            artifacts_refused, 0,
+            "the refused completion stored nothing"
+        );
+        assert_eq!(
+            completed,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(artifacts_completed, 1);
     }
 }

@@ -84,7 +84,7 @@ pub struct AutoPromotionResult {
 /// the unscanned branch in practice, but are handled defensively as passes so
 /// the deny-by-default applies ONLY to genuinely-unscanned artifacts.
 pub(crate) fn check_scan_state_for_cve_rule(state: ScanState) -> Option<String> {
-    if state.is_unscanned() {
+    if ak_gates::scan::cve_rule_blocks_on_scan_state(state) {
         Some(format!(
             "Artifact has no completed security scan (scan state: {}); \
              a CVE severity rule requires a completed scan before auto-promotion",
@@ -92,6 +92,20 @@ pub(crate) fn check_scan_state_for_cve_rule(state: ScanState) -> Option<String> 
         ))
     } else {
         None
+    }
+}
+
+/// Whether a `max_cve_severity` rule looks at the finding counts in this state,
+/// or decides on the state alone. The match names every state, so one added
+/// later does not compile until it is given an answer here.
+fn cve_rule_reads_counts(state: ScanState) -> bool {
+    match state {
+        ScanState::Inconclusive | ScanState::ArchiveUnread => false,
+        ScanState::Completed
+        | ScanState::InProgress
+        | ScanState::Failed
+        | ScanState::NeverScanned
+        | ScanState::NotApplicable => true,
     }
 }
 
@@ -399,12 +413,12 @@ impl PromotionRuleService {
         // this artifact's format) and a `completed` scan both pass through to
         // the count-based check -- they must NOT be treated as unscanned.
         //
-        // A completed scan that could not grade an operating-system package
-        // records no findings, so the counts would pass it: its state is read
-        // first, and `os_release_unknown` is a violation whatever the counts say.
+        // A completed scan that could not grade the whole artifact may record
+        // no findings, so the counts would pass it: its state is read first,
+        // and is a violation whatever the counts say (`cve_rule_reads_counts`).
         if let Some(ref max_severity) = rule.max_cve_severity {
             let state = self.get_scan_state(artifact_id).await?;
-            if state == ScanState::Inconclusive {
+            if !cve_rule_reads_counts(state) {
                 violations.extend(check_scan_state_for_cve_rule(state));
             } else if let Some(scan) = self
                 .get_latest_scan(artifact_id, rule.target_repo_id, promoter_may_acknowledge)
@@ -599,18 +613,22 @@ impl PromotionRuleService {
 
     /// Fetch all `scan_results` rows for an artifact and classify the overall
     /// scan state. Thin DB wrapper around the pure
-    /// [`classify_scan_state`](crate::services::scan_state::classify_scan_state),
+    /// [`classify_gated_scan_state`](crate::services::scan_state::classify_gated_scan_state),
     /// shared with `PromotionPolicyService` so both promotion paths agree on
     /// what counts as "unscanned".
     async fn get_scan_state(&self, artifact_id: Uuid) -> Result<ScanState> {
         let rows: Vec<ScanStateRow> = sqlx::query_as(SCAN_STATE_SQL)
             .bind(artifact_id)
+            .bind(Option::<&str>::None)
             .fetch_all(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
-        let latest_completed =
-            crate::services::scan_state::latest_completed_per_scan_type(&self.db, artifact_id)
-                .await?;
+        let latest_completed = crate::services::scan_state::latest_completed_per_scan_type(
+            &self.db,
+            artifact_id,
+            None,
+        )
+        .await?;
 
         Ok(crate::services::scan_state::classify_gated_scan_state(
             &rows,
@@ -699,15 +717,20 @@ impl PromotionRuleService {
         }
         // #2535: require the signing key to still be active so a signature from
         // a revoked or rotated-away key does not satisfy the gate.
+        // GHSA-g5cx-gp8x-3whr: and require the marker to name the bytes the
+        // row holds now. Bytes written over a signed artifact under the same
+        // row were never signed.
         let signed: bool = sqlx::query_scalar::<_, bool>(
             r#"
             SELECT EXISTS(
                 SELECT 1 FROM signing_key_audit ska
                 JOIN signing_keys sk ON sk.id = ska.signing_key_id
+                JOIN artifacts a ON a.id = $1
                 WHERE sk.repository_id = $2
                   AND sk.is_active = true
                   AND ska.action = 'used_for_signing'
                   AND ska.details->>'artifact_id' = $1::TEXT
+                  AND ska.details->>'checksum_sha256' = LOWER(TRIM(a.checksum_sha256))
             )
             "#,
         )
@@ -896,12 +919,31 @@ mod tests {
             ScanState::Failed,
             ScanState::NeverScanned,
             ScanState::NotApplicable,
+            ScanState::Inconclusive,
+            ScanState::ArchiveUnread,
         ] {
             assert_eq!(
                 check_scan_state_for_cve_rule(state).is_some(),
                 state.is_unscanned(),
                 "block decision diverged from is_unscanned for {state:?}"
             );
+        }
+    }
+
+    #[test]
+    fn test_a_state_decided_without_counts_is_a_violation() {
+        for state in [ScanState::Inconclusive, ScanState::ArchiveUnread] {
+            assert!(!cve_rule_reads_counts(state), "{state:?}");
+            assert!(check_scan_state_for_cve_rule(state).is_some(), "{state:?}");
+        }
+        for state in [
+            ScanState::Completed,
+            ScanState::InProgress,
+            ScanState::Failed,
+            ScanState::NeverScanned,
+            ScanState::NotApplicable,
+        ] {
+            assert!(cve_rule_reads_counts(state), "{state:?}");
         }
     }
 
@@ -1180,10 +1222,11 @@ mod tests {
                 "INSERT INTO scan_results (id, artifact_id, repository_id, scan_type, status, \
                      findings_count, critical_count, high_count, medium_count, low_count, \
                      info_count, scan_completeness, scan_completeness_reason, completed_at, \
-                     created_at) \
+                     created_at, checksum_sha256) \
                  VALUES ($1, $2, $3, 'grype', $6, 0, 0, 0, 0, 0, 0, 'partial', $4, \
                          NOW() - make_interval(secs => $5::double precision), \
-                         NOW() - make_interval(secs => $5::double precision))",
+                         NOW() - make_interval(secs => $5::double precision), \
+                         (SELECT checksum_sha256 FROM artifacts WHERE id = $2))",
             )
             .bind(Uuid::new_v4())
             .bind(artifact)

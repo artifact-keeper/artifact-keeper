@@ -389,6 +389,10 @@ pub fn secret_env_present(name: &str) -> bool {
 /// Default for [`Config::http_header_read_timeout_secs`] (#4665).
 pub const DEFAULT_HTTP_HEADER_READ_TIMEOUT_SECS: u64 = 10;
 
+/// Default for [`Config::http_keep_alive_timeout_secs`] (#7509): longer than
+/// ingress-nginx's 60 s upstream idle timeout.
+pub const DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS: u64 = 75;
+
 /// Default listen IP for the gRPC and metrics listeners (#2161): every
 /// interface, which is what both listeners hard-coded before they were
 /// configurable.
@@ -1284,6 +1288,15 @@ pub struct Config {
     /// unaffected — only the install/reload ingress paths are gated.
     pub plugins_require_signed: bool,
 
+    /// When true, a WASM plugin must also ship a release signature
+    /// (`plugin.release.sig`), which covers `plugin.toml` together with the
+    /// module; `plugin.wasm.sig`, which covers the module alone, is then not
+    /// accepted. Off by default so plugins signed before release signatures
+    /// existed keep installing and reloading. Has no effect when
+    /// `plugins_require_signed` is false. Env:
+    /// `PLUGINS_REQUIRE_SIGNED_MANIFEST`.
+    pub plugins_require_signed_manifest: bool,
+
     /// Base64-encoded Ed25519 public key (32 raw bytes) used to verify plugin
     /// signatures. `None` when unset. Never exposed in API responses or logs.
     pub plugins_trusted_pubkey: Option<String>,
@@ -1674,15 +1687,24 @@ pub struct Config {
 
     /// How long, in seconds, an HTTP/1 connection may take to deliver a
     /// complete request head (request line plus headers) on the API and
-    /// metrics listeners (#4665). A client that connects and trickles header
-    /// bytes is disconnected when it expires, and
-    /// `ak_http_header_read_timeouts_total` is incremented, instead of
-    /// holding a socket open for as long as it likes. The clock restarts for
-    /// each request on a keep-alive connection, so an idle keep-alive
-    /// connection is closed after the same interval. HTTP/2 connections are
+    /// metrics listeners, measured from the first byte of the head (#4665).
+    /// A client that connects and trickles header bytes is disconnected when
+    /// it expires, and `ak_http_header_read_timeouts_total` is incremented,
+    /// instead of holding a socket open for as long as it likes. Idle
+    /// keep-alive connections are bounded separately by
+    /// [`Config::http_keep_alive_timeout_secs`]. HTTP/2 connections are
     /// unaffected. Env var: `HTTP_HEADER_READ_TIMEOUT_SECS`. Default 10. Set
     /// to 0 to disable the timeout.
     pub http_header_read_timeout_secs: u64,
+
+    /// How long, in seconds, an idle HTTP/1 keep-alive connection is held open
+    /// waiting for the next request on the API and metrics listeners (#7509).
+    /// Keep this above a reverse proxy's upstream idle timeout (ingress-nginx
+    /// keeps connections for 60 s by default), so the proxy does not send a
+    /// request just as the backend closes the connection. HTTP/2 connections
+    /// are unaffected. Env var: `HTTP_KEEP_ALIVE_TIMEOUT_SECS`. Default 75. Set
+    /// to 0 to disable the timeout.
+    pub http_keep_alive_timeout_secs: u64,
 
     /// Accept-queue length requested for the API listener (#4647): how many
     /// completed TCP handshakes the kernel holds while the process has not
@@ -2237,6 +2259,7 @@ redacted_debug!(Config {
     show plugins_enabled,
     show terraform_default_repo,
     show plugins_require_signed,
+    show plugins_require_signed_manifest,
     redact_option plugins_trusted_pubkey,
     show conda_attestation_require_verified,
     show conda_attestation_issuers,
@@ -2288,6 +2311,7 @@ redacted_debug!(Config {
     show global_request_timeout_secs,
     show proxy_scan_queue_wait_secs,
     show http_header_read_timeout_secs,
+    show http_keep_alive_timeout_secs,
     show http_listen_backlog,
     show upload_progress_window_secs,
     show upload_min_progress_bytes,
@@ -2413,6 +2437,7 @@ impl Default for Config {
             plugins_enabled: true,
             terraform_default_repo: None,
             plugins_require_signed: true,
+            plugins_require_signed_manifest: false,
             plugins_trusted_pubkey: None,
             conda_attestation_require_verified: true,
             conda_attestation_issuers: Vec::new(),
@@ -2470,6 +2495,7 @@ impl Default for Config {
             global_request_timeout_secs: 120,
             proxy_scan_queue_wait_secs: 60,
             http_header_read_timeout_secs: DEFAULT_HTTP_HEADER_READ_TIMEOUT_SECS,
+            http_keep_alive_timeout_secs: DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS,
             http_listen_backlog: 0,
             upload_progress_window_secs: 60,
             upload_min_progress_bytes: 16 * 1024,
@@ -2576,6 +2602,13 @@ impl Config {
     pub fn http_header_read_timeout(&self) -> Option<std::time::Duration> {
         (self.http_header_read_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(self.http_header_read_timeout_secs))
+    }
+
+    /// The HTTP/1 idle keep-alive timeout to hand the server (#7509); `None`
+    /// when `HTTP_KEEP_ALIVE_TIMEOUT_SECS=0` turned it off.
+    pub fn http_keep_alive_timeout(&self) -> Option<std::time::Duration> {
+        (self.http_keep_alive_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.http_keep_alive_timeout_secs))
     }
 
     /// The explicit API-listener backlog, or `None` for the OS maximum
@@ -2732,6 +2765,9 @@ impl Config {
             // insensitive) opts out; unset/empty/garbage keeps it required.
             plugins_require_signed: parse_opt_out_flag(
                 env::var("PLUGINS_REQUIRE_SIGNED").ok().as_deref(),
+            ),
+            plugins_require_signed_manifest: parse_opt_in_flag(
+                env::var("PLUGINS_REQUIRE_SIGNED_MANIFEST").ok().as_deref(),
             ),
             plugins_trusted_pubkey: env::var("PLUGINS_TRUSTED_PUBKEY")
                 .ok()
@@ -2919,6 +2955,10 @@ impl Config {
             http_header_read_timeout_secs: env_parse(
                 "HTTP_HEADER_READ_TIMEOUT_SECS",
                 DEFAULT_HTTP_HEADER_READ_TIMEOUT_SECS,
+            ),
+            http_keep_alive_timeout_secs: env_parse(
+                "HTTP_KEEP_ALIVE_TIMEOUT_SECS",
+                DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS,
             ),
             http_listen_backlog: env_parse("HTTP_LISTEN_BACKLOG", 0_u32),
             upload_progress_window_secs: env_parse("UPLOAD_PROGRESS_WINDOW_SECS", 60_u64),
@@ -4069,36 +4109,103 @@ mod tests {
     /// value, treats 0 as "off", and falls back to the default on garbage.
     #[test]
     fn test_http_header_read_timeout_parsing() {
+        type Raw = Option<&'static str>;
+        type Expected = (
+            Raw,
+            u64,
+            Option<std::time::Duration>,
+            Raw,
+            u64,
+            Option<std::time::Duration>,
+        );
         let _lock = ENV_MUTEX.lock().unwrap();
         let saved_db = env::var("DATABASE_URL").ok();
         let saved_jwt = env::var("JWT_SECRET").ok();
-        let saved = env::var("HTTP_HEADER_READ_TIMEOUT_SECS").ok();
+        let saved_header = env::var("HTTP_HEADER_READ_TIMEOUT_SECS").ok();
+        let saved_keep_alive = env::var("HTTP_KEEP_ALIVE_TIMEOUT_SECS").ok();
         env::set_var("DATABASE_URL", "postgresql://127.0.0.1:1/testdb");
         env::set_var("JWT_SECRET", STRONG_SECRET);
 
-        let cases: [(Option<&str>, u64, Option<std::time::Duration>); 4] = [
-            (None, 10, Some(std::time::Duration::from_secs(10))),
-            (Some("3"), 3, Some(std::time::Duration::from_secs(3))),
-            (Some("0"), 0, None),
-            (Some("ten"), 10, Some(std::time::Duration::from_secs(10))),
+        let cases: [Expected; 5] = [
+            (
+                None,
+                10,
+                Some(std::time::Duration::from_secs(10)),
+                None,
+                75,
+                Some(std::time::Duration::from_secs(75)),
+            ),
+            (
+                Some("3"),
+                3,
+                Some(std::time::Duration::from_secs(3)),
+                Some("20"),
+                20,
+                Some(std::time::Duration::from_secs(20)),
+            ),
+            (Some("0"), 0, None, Some("0"), 0, None),
+            (
+                Some("ten"),
+                10,
+                Some(std::time::Duration::from_secs(10)),
+                Some("seventy-five"),
+                75,
+                Some(std::time::Duration::from_secs(75)),
+            ),
+            (
+                Some("5"),
+                5,
+                Some(std::time::Duration::from_secs(5)),
+                Some("30"),
+                30,
+                Some(std::time::Duration::from_secs(30)),
+            ),
         ];
-        for (raw, secs, timeout) in cases {
-            match raw {
+        for (header_raw, header_secs, header_timeout, keep_raw, keep_secs, keep_timeout) in cases {
+            match header_raw {
                 Some(v) => env::set_var("HTTP_HEADER_READ_TIMEOUT_SECS", v),
                 None => env::remove_var("HTTP_HEADER_READ_TIMEOUT_SECS"),
             }
+            match keep_raw {
+                Some(v) => env::set_var("HTTP_KEEP_ALIVE_TIMEOUT_SECS", v),
+                None => env::remove_var("HTTP_KEEP_ALIVE_TIMEOUT_SECS"),
+            }
             let config = Config::from_env().expect("config should load");
-            assert_eq!(config.http_header_read_timeout_secs, secs, "{raw:?}");
-            assert_eq!(config.http_header_read_timeout(), timeout, "{raw:?}");
+            assert_eq!(
+                config.http_header_read_timeout_secs, header_secs,
+                "{header_raw:?}"
+            );
+            assert_eq!(
+                config.http_header_read_timeout(),
+                header_timeout,
+                "{header_raw:?}"
+            );
+            assert_eq!(
+                config.http_keep_alive_timeout_secs, keep_secs,
+                "{keep_raw:?}"
+            );
+            assert_eq!(
+                config.http_keep_alive_timeout(),
+                keep_timeout,
+                "{keep_raw:?}"
+            );
         }
         assert_eq!(
             Config::default().http_header_read_timeout_secs,
             DEFAULT_HTTP_HEADER_READ_TIMEOUT_SECS
         );
+        assert_eq!(
+            Config::default().http_keep_alive_timeout_secs,
+            DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_SECS
+        );
 
-        match saved {
+        match saved_header {
             Some(v) => env::set_var("HTTP_HEADER_READ_TIMEOUT_SECS", v),
             None => env::remove_var("HTTP_HEADER_READ_TIMEOUT_SECS"),
+        }
+        match saved_keep_alive {
+            Some(v) => env::set_var("HTTP_KEEP_ALIVE_TIMEOUT_SECS", v),
+            None => env::remove_var("HTTP_KEEP_ALIVE_TIMEOUT_SECS"),
         }
         match saved_db {
             Some(v) => env::set_var("DATABASE_URL", v),
@@ -4489,146 +4596,166 @@ mod tests {
     /// #5130: the published container is not the only way the backend is
     /// deployed. The Linux binaries attached to a release are built from the
     /// same tree and used to keep glibc's malloc, so a tarball deployment
-    /// still had the retaining allocator. Pin the release workflows too:
-    /// `release.yml` builds the assets, and `release-cli-caches.yml` must
-    /// warm the same feature set or the tag build compiles jemalloc cold.
+    /// still had the retaining allocator. Pin `release-binaries.yml` too, it
+    /// builds the assets.
     #[test]
     fn release_binaries_build_with_jemalloc_5130() {
-        for (name, workflow) in [
-            (
-                "release.yml",
-                include_str!("../../.github/workflows/release.yml"),
-            ),
-            (
-                "release-cli-caches.yml",
-                include_str!("../../.github/workflows/release-cli-caches.yml"),
-            ),
-        ] {
-            let features: Vec<&str> = workflow
-                .lines()
-                .map(str::trim)
-                .filter(|line| line.starts_with("features:"))
-                .collect();
-            assert_eq!(
-                features
-                    .iter()
-                    .filter(|line| **line == "features: vendored-openssl,jemalloc")
-                    .count(),
-                2,
-                "{name} must build both Linux release targets with jemalloc \
-                 (#5130); found {features:?}"
-            );
-            assert_eq!(
-                features
-                    .iter()
-                    .filter(|line| **line == "features: vendored-openssl")
-                    .count(),
-                3,
-                "{name} must leave the macOS and Windows release targets on \
-                 their platform allocator (#5130); found {features:?}"
-            );
-            assert!(
-                workflow.contains("--features ${{ matrix.features }}"),
-                "{name} declares per-target features but no longer passes them \
-                 to cargo, so the Linux tarball would ship glibc malloc again \
-                 (#5130)"
-            );
-            assert!(
-                workflow.contains("JEMALLOC_SYS_WITH_LG_PAGE=16"),
-                "{name} must build the aarch64 Linux jemalloc for 64 KiB pages, \
-                 or the tarball aborts on a 64 KiB-page kernel (#5130)"
-            );
-            assert!(
-                workflow.contains("CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"),
-                "{name} must set the aarch64 C compiler for the cross-built \
-                 jemalloc (#5130)"
-            );
-        }
+        let workflow = include_str!("../../.github/workflows/release-binaries.yml");
+        let features: Vec<&str> = workflow
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("{\"name\": \"artifact-keeper-"))
+            .collect();
+        assert_eq!(
+            features
+                .iter()
+                .filter(|line| {
+                    line.contains("-unknown-linux-gnu\"")
+                        && line.contains("\"features\": \"vendored-openssl,jemalloc\"}")
+                })
+                .count(),
+            2,
+            "release-binaries.yml must build both Linux release targets with jemalloc \
+             (#5130); found {features:?}"
+        );
+        assert_eq!(
+            features
+                .iter()
+                .filter(|line| {
+                    !line.contains("linux") && line.contains("\"features\": \"vendored-openssl\"}")
+                })
+                .count(),
+            3,
+            "release-binaries.yml must leave the macOS and Windows release targets on \
+             their platform allocator (#5130); found {features:?}"
+        );
+        assert!(
+            workflow.contains("--features ${{ matrix.features }}"),
+            "release-binaries.yml declares per-target features but no longer passes them \
+             to cargo, so the Linux tarball would ship glibc malloc again \
+             (#5130)"
+        );
+        assert!(
+            workflow.contains("JEMALLOC_SYS_WITH_LG_PAGE=16"),
+            "release-binaries.yml must build the aarch64 Linux jemalloc for 64 KiB pages, \
+             or the tarball aborts on a 64 KiB-page kernel (#5130)"
+        );
+        assert!(
+            workflow.contains("CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc"),
+            "release-binaries.yml must set the aarch64 C compiler for the cross-built \
+             jemalloc (#5130)"
+        );
     }
 
     /// #6218: with `codegen-units = 1` the 1.12 backend does not fit the
     /// 7 GiB macos-latest runner, which pages for most of the build and took
-    /// 145-167 min per macOS leg. Both release workflows must raise the unit
-    /// count on macOS only, with the same value. release-cli-caches.yml must
-    /// do it before `Cache Cargo` (rust-cache keys on CARGO_* variables);
-    /// release.yml restores no cache at all (#6178, see
-    /// `release_restores_no_build_cache_6178`). Linux and Windows keep the
-    /// profile's 1.
+    /// 145-167 min per macOS leg. release-binaries.yml must raise the unit count on
+    /// macOS only. Linux and Windows keep the profile's 1.
     #[test]
     fn release_macos_legs_raise_codegen_units_6218() {
         let step = "      - name: Use 16 codegen units on the 7 GiB macOS runners\n        \
                     if: runner.os == 'macOS'\n        \
                     run: echo \"CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16\" >> \"$GITHUB_ENV\"\n";
+        let workflow = include_str!("../../.github/workflows/release-binaries.yml");
+        assert!(
+            workflow.contains(step),
+            "release-binaries.yml must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 on \
+             macOS only, in the step named \"Use 16 codegen units on the 7 GiB \
+             macOS runners\" (#6218)"
+        );
+        assert_eq!(
+            workflow
+                .matches("CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
+                .count(),
+            1,
+            "release-binaries.yml must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS exactly \
+             once, in the macOS-only step (#6218)"
+        );
+    }
+
+    /// Lines of a workflow that restore a build cache or route rustc
+    /// through a compiler cache (#6178), comments skipped. A setup action's
+    /// explicit `cache: false` turns its cache off, so it passes.
+    fn build_cache_lines(workflow: &str) -> Vec<&str> {
+        const MARKERS: [&str; 7] = [
+            "Swatinem/rust-cache",
+            "actions/cache",
+            "cache-from",
+            "cache-to",
+            "shared-key",
+            "sccache",
+            "RUSTC_WRAPPER",
+        ];
+        workflow
+            .lines()
+            .filter(|line| {
+                let t = line.trim_start();
+                if t.starts_with('#') {
+                    return false;
+                }
+                let setup_cache = t.strip_prefix("cache:").is_some_and(|value| {
+                    let value = value.split('#').next().unwrap_or_default().trim();
+                    value.trim_matches(|c| c == '\'' || c == '"') != "false"
+                });
+                setup_cache
+                    || t.starts_with("cache-dependency-path:")
+                    || MARKERS.iter().any(|marker| line.contains(marker))
+            })
+            .collect()
+    }
+
+    /// #6178: release.yml restores no build cache. It used to restore a
+    /// `cli-<target>` rust-cache saved in main's scope and link it into the
+    /// binaries it signs, but any job on main, and any build script it
+    /// compiles, can write any key in that scope, and keys are
+    /// first-writer-wins. Every release build compiles from source. The ban
+    /// covers every job of release.yml and of release-binaries.yml, which
+    /// compiles for it, so a cache can't come back through another job.
+    #[test]
+    fn release_restores_no_build_cache_6178() {
         for (name, workflow) in [
             (
                 "release.yml",
                 include_str!("../../.github/workflows/release.yml"),
             ),
             (
-                "release-cli-caches.yml",
-                include_str!("../../.github/workflows/release-cli-caches.yml"),
+                "release-binaries.yml",
+                include_str!("../../.github/workflows/release-binaries.yml"),
             ),
         ] {
-            let at = workflow.find(step).unwrap_or_else(|| {
-                panic!(
-                    "{name} must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 on \
-                     macOS only, in the step named \"Use 16 codegen units on \
-                     the 7 GiB macOS runners\" (#6218)"
-                )
-            });
-            if name == "release-cli-caches.yml" {
-                let cache = workflow
-                    .find("      - name: Cache Cargo\n")
-                    .unwrap_or_else(|| panic!("{name} has no `Cache Cargo` step"));
-                assert!(
-                    at < cache,
-                    "{name} must set the codegen-units override before `Cache \
-                     Cargo`, or rust-cache keys it without the override (#6218)"
-                );
-            }
-            assert_eq!(
-                workflow
-                    .matches("CARGO_PROFILE_RELEASE_CODEGEN_UNITS")
-                    .count(),
-                1,
-                "{name} must set CARGO_PROFILE_RELEASE_CODEGEN_UNITS exactly \
-                 once, in the macOS-only step (#6218)"
+            let found = build_cache_lines(workflow);
+            assert!(
+                found.is_empty(),
+                "{name} must not restore a build cache or use a compiler \
+                 cache: a cache in main's scope can be written by any job on \
+                 main and would be linked into the signed binaries (#6178). \
+                 Found: {found:?}"
             );
         }
     }
 
-    /// #6178: release.yml restores no build cache. It used to restore the
-    /// `cli-<target>` rust-cache that release-cli-caches.yml saves in main's
-    /// scope and link it into the binaries it signs, but any job on main, and
-    /// any build script it compiles, can write any key in that scope, and
-    /// keys are first-writer-wins. Every release build compiles from source.
+    /// #6763: the #6178 check also catches a compiler cache (sccache through
+    /// `RUSTC_WRAPPER`), and lets a setup action's `cache: false` through.
     #[test]
-    fn release_restores_no_build_cache_6178() {
-        let workflow = include_str!("../../.github/workflows/release.yml");
-        let code: Vec<&str> = workflow
-            .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .collect();
-        for marker in [
-            "Swatinem/rust-cache",
-            "actions/cache",
-            "cache-from",
-            "cache-to",
-            "shared-key",
+    fn release_restores_no_build_cache_markers_6763() {
+        for line in [
+            "      - uses: mozilla-actions/sccache-action@abc",
+            "      RUSTC_WRAPPER: sccache",
+            "          CARGO_BUILD_RUSTC_WRAPPER: /usr/bin/ccache",
+            "          cache: true",
+            "          cache: npm",
+            "          cache-dependency-path: go.sum",
+            "      - uses: actions/cache/restore@abc",
         ] {
-            assert!(
-                !code.iter().any(|line| line.contains(marker)),
-                "release.yml must not restore a build cache ({marker}): a \
-                 cache in main's scope can be written by any job on main and \
-                 would be linked into the signed binaries (#6178)"
-            );
+            assert_eq!(build_cache_lines(line), [line], "missed: {line}");
         }
-        for line in &code {
-            let t = line.trim_start();
-            assert!(
-                !(t.starts_with("cache:") || t.starts_with("cache-dependency-path:")),
-                "release.yml must not turn on a setup action's cache: {line} (#6178)"
-            );
+        for line in [
+            "          cache: false",
+            "          cache: 'false'",
+            "          cache: \"false\" # off on purpose",
+            "      # RUSTC_WRAPPER: sccache",
+        ] {
+            assert!(build_cache_lines(line).is_empty(), "flagged: {line}");
         }
     }
 
@@ -7868,6 +7995,35 @@ mod tests {
                  from .env (#6160). Offending block:\n{backend}"
             );
         }
+    }
+
+    /// GHSA-r287-7f6f-qxxf: `development` drops `Secure` from the session
+    /// cookies and widens credentialed CORS, so neither the shipped compose
+    /// file nor a copied `.env.example` may select it for the operator.
+    #[test]
+    fn compose_and_env_example_do_not_default_to_development() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("backend crate has a parent directory (repo root)");
+
+        let compose = read_compose(repo_root, "docker-compose.yml");
+        let backend = compose_service_block(&compose, "backend");
+        let has_line = |text: &str, wanted: &str| text.lines().any(|l| l.trim() == wanted);
+        assert!(
+            has_line(&backend, "ENVIRONMENT: ${ENVIRONMENT:-production}"),
+            "docker-compose.yml's backend must default ENVIRONMENT to production"
+        );
+        assert!(
+            has_line(&backend, "AK_ENFORCE_HTTPS: ${AK_ENFORCE_HTTPS:-false}"),
+            "docker-compose.yml's backend must forward AK_ENFORCE_HTTPS from .env"
+        );
+
+        let env_example =
+            std::fs::read_to_string(repo_root.join(".env.example")).expect("read .env.example");
+        assert!(
+            has_line(&env_example, "ENVIRONMENT=production"),
+            ".env.example must set ENVIRONMENT=production"
+        );
     }
 
     // -----------------------------------------------------------------------

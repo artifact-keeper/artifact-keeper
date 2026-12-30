@@ -72,6 +72,11 @@ pub const READ_ARTIFACTS_SCOPE: &str = "read:artifacts";
 /// with this scope alone, so it implies [`READ_ARTIFACTS_SCOPE`] for reads.
 pub const WRITE_ARTIFACTS_SCOPE: &str = "write:artifacts";
 
+/// The account-management scope (admin-only to mint). A credential with a
+/// ceiling needs it to revoke an API token other than itself
+/// ([`AuthExtension::require_token_revocation`]).
+pub const WRITE_USERS_SCOPE: &str = "write:users";
+
 /// The principal a READ is decided for (GHSA-cq62-w9h8-9q63): `auth` when its
 /// credential may read artifacts ([`AuthExtension::reads_artifacts`]),
 /// otherwise `None`, i.e. anonymous.
@@ -382,7 +387,11 @@ impl AuthExtension {
     /// The per-scope decision is delegated to `has_scope` →
     /// `scopes_grant_access`, so the wildcard (`*`/`admin`) and bare-parent
     /// coverage semantics stay in the one canonical helper (#1316).
+    ///
+    /// Also refuses a JWT from a credential exchange: see
+    /// [`refuse_exchanged_jwt`](Self::refuse_exchanged_jwt).
     pub fn enforce_mint_ceiling(&self, requested: &[String]) -> crate::error::Result<()> {
+        self.refuse_exchanged_jwt()?;
         if self.is_admin {
             return Ok(());
         }
@@ -393,6 +402,63 @@ impl AuthExtension {
                      presenting credential",
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Gate for revoking API token `token_id` of this principal's own account
+    /// (GHSA-448r-gfhx-96g2), the revocation counterpart of
+    /// [`enforce_mint_ceiling`](Self::enforce_mint_ceiling). Ownership is the
+    /// caller's check; this one asks what the presenting credential may do.
+    ///
+    /// Allowed:
+    /// - a credential with no ceiling at all (`scopes: None` and no repository
+    ///   restriction: an interactive session or a username and password);
+    /// - a credential whose scopes grant [`WRITE_USERS_SCOPE`] (account
+    ///   management, which `admin` and `*` include) and that is not restricted
+    ///   to some repositories;
+    /// - an API token revoking itself, so a job can retire its own credential.
+    ///   The id is the one `AuthService::validate_api_token` recorded for this
+    ///   request; without one (a JWT, or no request scope) this arm refuses.
+    ///
+    /// Everything else is a 403 before the token is looked up, so the answer
+    /// does not say whether `token_id` exists.
+    pub fn require_token_revocation(&self, token_id: Uuid) -> crate::error::Result<()> {
+        let unrestricted = matches!(self.allowed_repo_ids, AccessScope::Admin);
+        if unrestricted && self.has_scope(WRITE_USERS_SCOPE) {
+            return Ok(());
+        }
+        let own = self.is_api_token
+            && crate::api::middleware::request_span::recorded_api_token() == Some(token_id);
+        if own {
+            return Ok(());
+        }
+        Err(AppError::Authorization(format!(
+            "This credential may not revoke that API token. Revoke it from the web UI, or \
+             after signing in with a password or SSO (`ak auth login --password`). An API \
+             token can revoke itself, and one with the {WRITE_USERS_SCOPE} scope and no \
+             repository restriction can revoke the others"
+        )))
+    }
+
+    /// Lifetime ceiling for token minting (GHSA-vjh7-jmh2-45xr): a short-lived
+    /// JWT that a password, a session or a stored registry refresh token was
+    /// exchanged for (OCI `/v2/token`, Conan) may not mint an API token, which
+    /// can outlive all of them. It has the shape of a login session, so only
+    /// the `session` claim tells them apart. Every mint route reaches this
+    /// through one of the two ceilings below and above. A JWT exchanged from an
+    /// API token carries scopes and is bounded by those instead.
+    ///
+    /// Reads a request-scoped value, so outside a request scope it refuses
+    /// nothing. `create_router` puts every route inside one.
+    fn refuse_exchanged_jwt(&self) -> crate::error::Result<()> {
+        if crate::api::middleware::request_span::presented_exchanged_jwt() {
+            return Err(AppError::Authorization(
+                "This sign-in cannot create API tokens or approve devices. Sign out and sign \
+                 in again in the web UI, or sign in at /api/v1/auth/login. Tokens from a \
+                 registry or package-client login are always refused here."
+                    .to_string(),
+            ));
         }
         Ok(())
     }
@@ -415,23 +481,31 @@ impl AuthExtension {
     /// restriction currently matches no repository cannot mint at all, since
     /// an empty restriction would be stored as none. Admins are not exempt: an
     /// admin token restricted to some repositories is still restricted.
+    ///
+    /// Also refuses a JWT from a credential exchange: see
+    /// [`refuse_exchanged_jwt`](Self::refuse_exchanged_jwt).
     pub fn mint_repo_ceiling(
         &self,
         requests_restriction: bool,
     ) -> crate::error::Result<Option<Vec<Uuid>>> {
-        match &self.allowed_repo_ids {
-            AccessScope::Admin => Ok(None),
-            AccessScope::Restricted(_) if requests_restriction => Err(AppError::Authorization(
+        use ak_gates::scope::MintCeiling;
+
+        self.refuse_exchanged_jwt()?;
+        let restriction = self.allowed_repo_ids.as_allowed_repo_ids();
+        match ak_gates::scope::mint_ceiling(restriction.map(<[Uuid]>::len), requests_restriction) {
+            MintCeiling::Unrestricted => Ok(None),
+            MintCeiling::RefusedNamesRestriction => Err(AppError::Authorization(
                 "A repository-restricted credential cannot set a repository restriction on \
                  the token it mints; the new token inherits the credential's own"
                     .to_string(),
             )),
-            AccessScope::Restricted(ids) if ids.is_empty() => Err(AppError::Authorization(
+            MintCeiling::RefusedEmpty => Err(AppError::Authorization(
                 "The presenting credential is restricted to repositories that match nothing, \
                  so it cannot mint a token"
                     .to_string(),
             )),
-            AccessScope::Restricted(ids) => Ok(Some(ids.clone())),
+            // Never `Ok(None)` here: a missing list fails closed as empty.
+            MintCeiling::Inherit => Ok(Some(restriction.unwrap_or_default().to_vec())),
         }
     }
 
@@ -460,9 +534,11 @@ impl AuthExtension {
     /// itself an unrestricted admin (GHSA-8jr5-m466-gr96). Such a token acts
     /// with its owner's repository grants, inside its restriction.
     fn with_scope_gated_admin(mut self) -> Self {
-        self.is_admin = self.is_admin
-            && self.has_scope("admin")
-            && matches!(self.allowed_repo_ids, AccessScope::Admin);
+        self.is_admin = ak_gates::access::effective_admin(
+            self.is_admin,
+            self.has_scope("admin"),
+            !matches!(self.allowed_repo_ids, AccessScope::Admin),
+        );
         self
     }
 
@@ -485,7 +561,8 @@ impl AuthExtension {
     /// the error message.
     pub fn require_unscoped_admin(&self, what: &str) -> crate::error::Result<()> {
         self.require_admin()?;
-        if matches!(self.allowed_repo_ids, AccessScope::Restricted(_)) {
+        let token_is_unrestricted = !matches!(self.allowed_repo_ids, AccessScope::Restricted(_));
+        if !ak_gates::access::unscoped_admin_allowed(self.is_admin, token_is_unrestricted) {
             return Err(AppError::Authorization(format!(
                 "Repository-scoped tokens cannot access {what}"
             )));
@@ -523,6 +600,11 @@ impl From<Claims> for AuthExtension {
         // principal carries `iat_ms` uniformly (#1394). Computed before the
         // partial move of `claims.allowed_repo_ids` below.
         let iat_ms = Some(claims.effective_iat_ms());
+        // For the download tickets this request may mint ([`ticket_minter`]).
+        crate::api::middleware::request_span::record_session_families(claims.session_families());
+        if claims.scopes.is_none() && !claims.session {
+            crate::api::middleware::request_span::record_exchanged_jwt();
+        }
         Self {
             user_id: claims.sub,
             username: claims.username,
@@ -557,6 +639,37 @@ impl From<User> for AuthExtension {
             // Basic username/password auth carries no JWT `iat`.
             iat_ms: None,
         }
+    }
+}
+
+/// The credential of the request in flight, for the download ticket it is about
+/// to mint (GHSA-232w-gqv5-g79g).
+///
+/// Refuses a principal that is token-shaped but presented no API token: that
+/// is a download ticket ([`DownloadTicketAuth`]). A ticket is single-use and
+/// short-lived, so it must not mint further, longer-lived ones, and there would
+/// be no credential to bind them to.
+pub(crate) fn ticket_minter(
+    auth: &AuthExtension,
+) -> Result<crate::services::auth_config_service::TicketMinter, AppError> {
+    use crate::api::middleware::request_span::{recorded_api_token, recorded_session_families};
+    use crate::services::auth_config_service::TicketMinter;
+
+    if !auth.is_api_token {
+        return Ok(TicketMinter {
+            api_token_id: None,
+            session_family_ids: recorded_session_families(),
+            credential_iat_ms: auth.iat_ms,
+        });
+    }
+    match recorded_api_token() {
+        Some(token_id) => Ok(TicketMinter {
+            api_token_id: Some(token_id),
+            ..TicketMinter::default()
+        }),
+        None => Err(AppError::Authorization(
+            "This credential cannot mint a download ticket".to_string(),
+        )),
     }
 }
 
@@ -984,16 +1097,16 @@ fn is_state_changing_method(method: &Method) -> bool {
 /// origin make a credentialed request. In production (`main.rs`) it honours
 /// only `CORS_ORIGINS` and never sets `Access-Control-Allow-Credentials`, so
 /// no cross-origin page gets a credentialed preflighted request through. With
-/// `ENVIRONMENT=development`, which is the default of the shipped
-/// `docker-compose.yml`, it DOES allow credentials, for `CORS_ORIGINS` and for
-/// any private-network or loopback origin, so dev mode trusts every such
-/// origin. A page there that also gets the `SameSite=Strict` cookie is
-/// same-site to the instance (another port on the same host), and where its
-/// browser stamps `Sec-Fetch-Site` (HTTPS, or `localhost`) the first rule
-/// refuses it. The remaining dev-mode gap: an instance served over plain HTTP
-/// on a private-network address, where the browser sends no Fetch Metadata,
-/// accepts a preflighted cookie mutation (JSON `POST`, `PUT`, `DELETE`) from a
-/// page on another port of the same host.
+/// `ENVIRONMENT=development`, which the shipped `docker-compose.yml` selected
+/// by default before GHSA-r287-7f6f-qxxf, it DOES allow credentials, for
+/// `CORS_ORIGINS` and for any private-network or loopback origin, so dev mode
+/// trusts every such origin. A page there that also gets the
+/// `SameSite=Strict` cookie is same-site to the instance (another port on the
+/// same host), and where its browser stamps `Sec-Fetch-Site` (HTTPS, or
+/// `localhost`) the first rule refuses it. The remaining dev-mode gap: an
+/// instance served over plain HTTP on a private-network address, where the
+/// browser sends no Fetch Metadata, accepts a preflighted cookie mutation
+/// (JSON `POST`, `PUT`, `DELETE`) from a page on another port of the same host.
 ///
 /// Whether the request *looks* like a browser ([`is_browser_request`]) is
 /// deliberately not read: a forged cookie-riding request can look like any
@@ -1391,35 +1504,34 @@ pub(crate) fn extracted_basic_credentials(
     }
 }
 
-/// Whether `path` is reachable by a principal flagged `must_change_password`.
+/// Whether a request to `path` by `caller` is one a principal flagged
+/// `must_change_password` may still make (GHSA-2h7w-h3r4-4x9h).
 ///
-/// A forced-rotation user is otherwise blocked from every route (see
-/// [`auth_middleware`]); this allowlist is the narrow set of endpoints that
-/// let them recover without admin intervention:
+/// A forced-rotation user is otherwise refused on every route behind
+/// [`auth_middleware`] and [`admin_middleware`]; these are the recovery
+/// routes, matched EXACTLY on the full request path (the middlewares read
+/// `OriginalUri`, so nest prefixes are not stripped; one trailing `/` is
+/// ignored):
 ///
-///   * the current-user self lookup (`.../me`, i.e. `GET /api/v1/auth/me`) —
-///     a read-only call the mandatory first-login change screen makes to
-///     render (who is logged in / which account is being rotated),
-///   * the self password-change route (`.../password`, e.g.
-///     `POST /api/v1/users/:id/password`) — clears the flag, and
-///   * logout (`.../auth/logout`) — lets the client end the session.
+///   * `/api/v1/auth/me`, the current-user lookup the change screen makes;
+///   * `/api/v1/users/me/password`, and `/api/v1/users/{id}/password` only
+///     when `{id}` is the caller's own id: the caller's own password change,
+///     which clears the flag;
+///   * `/api/v1/auth/logout`.
 ///
-/// Matching is by suffix of the FULL, un-stripped request path (see
-/// [`auth_middleware`], which reads `OriginalUri`). This middleware is layered
-/// *inside* the `/api/v1` + `/auth` nests, so `request.uri().path()` is the
-/// fully nest-stripped suffix — `GET /api/v1/auth/me` and
-/// `DELETE /api/v1/sbom/me` (id = "me") both arrive as exactly `/me`, which a
-/// stripped-path predicate cannot tell apart. The genuine self-lookup is
-/// therefore anchored to the full route `.../auth/me`, so impostors like
-/// `/api/v1/sbom/me`, `/api/v1/webhooks/me`, and `/api/v1/promotion-rules/me`
-/// stay gated. The admin reset / force-change routes
-/// (`.../password/reset`, `.../force-password-change`) deliberately do NOT
-/// match — they sit behind `admin_middleware`, not this one, and would not be
-/// self-recoverable. Only read-only / self-recovery endpoints are exempt;
-/// every state-changing API surface stays gated until the flag is cleared.
-fn path_exempt_from_password_change(path: &str) -> bool {
+/// Not a suffix test: `POST /api/v1/users/{other_id}/password` (an admin
+/// setting someone else's password), or any route whose last path segment
+/// the caller chooses, must not pass as a recovery route.
+fn path_exempt_from_password_change(path: &str, caller: Uuid) -> bool {
     let path = path.strip_suffix('/').unwrap_or(path);
-    path.ends_with("/auth/me") || path.ends_with("/password") || path.ends_with("/auth/logout")
+    match path {
+        "/api/v1/auth/me" | "/api/v1/auth/logout" | "/api/v1/users/me/password" => true,
+        _ => path
+            .strip_prefix("/api/v1/users/")
+            .and_then(|rest| rest.strip_suffix("/password"))
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .is_some_and(|id| id == caller),
+    }
 }
 
 /// 428 Precondition Required: the principal must rotate their password before
@@ -1433,24 +1545,25 @@ fn must_change_password_response() -> Response {
         .into_response()
 }
 
-/// Read the live `must_change_password` watermark for `user_id`.
-///
-/// The flag is not carried in JWT claims, so it is read from the DB on the
-/// request path (only for non-exempt routes — see [`auth_middleware`]). A
-/// missing row or query error is treated as "not flagged": the principal has
-/// already authenticated, and a transient DB hiccup must not convert a normal
-/// request into a forced-rotation lockout. Uses runtime `query_scalar` (not
-/// the compile-time macro) so it needs no offline SQLx cache.
-async fn principal_must_change_password(db: &sqlx::PgPool, user_id: Uuid) -> bool {
-    sqlx::query_scalar::<_, bool>(
-        "SELECT must_change_password FROM users WHERE id = $1 AND is_active = true",
-    )
-    .bind(user_id)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(false)
+/// The forced-rotation gate shared by [`auth_middleware`] and
+/// [`admin_middleware`]: `Some(response)` refuses the request. A flagged
+/// principal gets 428 except on [`path_exempt_from_password_change`]'s
+/// recovery routes. A failed read of the flag is a retryable 503, for a
+/// session and an API token alike, never "not flagged" (GHSA-2h7w-h3r4-4x9h):
+/// an API token's validation can be answered from cache, so the flag read can
+/// be the only database read of the request.
+async fn password_change_gate(db: &sqlx::PgPool, user_id: Uuid, path: &str) -> Option<Response> {
+    if path_exempt_from_password_change(path, user_id) {
+        return None;
+    }
+    match must_change_password_now(db, user_id).await {
+        Ok(false) => None,
+        Ok(true) => Some(must_change_password_response()),
+        Err(e) => {
+            tracing::error!(error = %e, "must_change_password lookup failed; refusing");
+            Some(service_unavailable_response())
+        }
+    }
 }
 
 /// What the optional-auth forced-rotation gate does with a request.
@@ -1470,9 +1583,9 @@ enum OptionalRotationGate {
 ///   the format routes: the token is the way in for an account that must
 ///   change its password. (`auth_middleware` still answers such a token with
 ///   428 on the management routes it guards; that is unchanged.)
-/// - Exact paths, not [`path_exempt_from_password_change`]'s suffixes: an
-///   artifact path is the caller's to choose, so
-///   `PUT .../artifacts/<x>/password` must not pass as a recovery route.
+/// - Exact paths, as in [`path_exempt_from_password_change`]: an artifact path
+///   is the caller's to choose, so `PUT .../artifacts/<x>/password` must not
+///   pass as a recovery route.
 ///   Open: `/api/v1/auth/logout` and `/api/v1/system/quota` (the web UI's
 ///   quota banner). `/api/v1/system/config`, which the UI reads before it can
 ///   render the password-change screen, is served, but to a flagged caller
@@ -1527,11 +1640,12 @@ fn is_session_jwt(ext: &AuthExtension) -> bool {
     ext.iat_ms.is_some() && !ext.is_api_token && ext.scopes.is_none()
 }
 
-/// The live `must_change_password` flag of `user_id`, failing closed: unlike
-/// [`principal_must_change_password`], a query error is an error, so the
-/// format routes answer a retryable 503 instead of admitting a session the
-/// flag may refuse. A missing or inactive row is `false`; the token checks
-/// already refuse it.
+/// The live `must_change_password` flag of `user_id`, failing closed: a query
+/// error is an error, so the caller answers a retryable 503 instead of
+/// admitting a principal the flag may refuse. A missing or inactive row is
+/// `false`; the credential checks already refuse it. Uses runtime
+/// `query_scalar` (not the compile-time macro) so it needs no offline SQLx
+/// cache.
 pub(crate) async fn must_change_password_now(
     db: &sqlx::PgPool,
     user_id: Uuid,
@@ -1592,6 +1706,34 @@ async fn refuse_session_that_must_change(
             AuthOutcome::Overloaded
         }
     }
+}
+
+/// Resolve again the header credential of a response that outlives its request,
+/// such as an event stream (GHSA-v8qm-gcx3-v24j).
+///
+/// The rules of [`auth_middleware`] at this moment: expiry, revocation,
+/// sign-out, password change, deactivation, the owner's live `is_admin` and a
+/// pending forced password change. Anything but `Resolved` means the credential
+/// no longer admits the caller, except the transient `Overloaded` and
+/// `RateLimited`. A request admitted by a download ticket presents no header
+/// credential (`NoCredential`): the ticket is spent and cannot admit it again.
+pub(crate) async fn recheck_credential(
+    auth_service: &AuthService,
+    headers: &HeaderMap,
+) -> AuthOutcome {
+    let outcome =
+        try_resolve_auth_outcome(auth_service, resolve_credential(headers).1, false).await;
+    if let AuthOutcome::Resolved(ext) = &outcome {
+        match must_change_password_now(auth_service.db(), ext.user_id).await {
+            Ok(false) => {}
+            Ok(true) => return AuthOutcome::InvalidCredential,
+            Err(e) => {
+                tracing::error!(error = %e, "must_change_password lookup failed; refusing");
+                return AuthOutcome::Overloaded;
+            }
+        }
+    }
+    outcome
 }
 
 /// Authentication middleware function - requires valid token
@@ -1759,10 +1901,10 @@ pub async fn auth_middleware(
                 .get::<OriginalUri>()
                 .map(|o| o.0.path().to_string())
                 .unwrap_or_else(|| request.uri().path().to_string());
-            if !path_exempt_from_password_change(&gate_path)
-                && principal_must_change_password(auth_service.db(), ext.user_id).await
+            if let Some(refusal) =
+                password_change_gate(auth_service.db(), ext.user_id, &gate_path).await
             {
-                return must_change_password_response();
+                return refusal;
             }
             // Insert BOTH shapes so handlers behind this middleware can
             // extract either `Extension<AuthExtension>` or
@@ -2903,11 +3045,29 @@ fn ticket_path_allowed(bound_path: Option<&str>, request_path: &str) -> bool {
     }
 }
 
-/// Resolve a download ticket to an [`AuthExtension`] without consuming it.
+/// Purpose of the ticket the Terraform module download mints for the archive
+/// location it hands out (#7339).
+pub(crate) const TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE: &str = "terraform-module-archive";
+
+/// Whether a `HEAD` may check this ticket without consuming it.
+///
+/// Only a Terraform module-archive ticket bound to the exact request path:
+/// go-getter sends a `HEAD` before the `GET` of the archive, and the `GET`
+/// stays the single use. Every other ticket is consumed on `HEAD`, to keep
+/// single-use for other ticket kinds.
+fn head_keeps_ticket(purpose: &str, bound_path: Option<&str>, request_path: &str) -> bool {
+    purpose == TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE && bound_path == Some(request_path)
+}
+
+/// Resolve a download ticket to an [`AuthExtension`].
 ///
 /// Wraps [`AuthConfigService::validate_download_ticket`], which atomically
 /// deletes the ticket on success (single-use enforcement) and rejects expired
-/// tickets via `expires_at > NOW()`. After the ticket is consumed, the
+/// tickets via `expires_at > NOW()`. A `HEAD` for a Terraform module archive
+/// with a ticket bound to that path uses
+/// [`AuthConfigService::peek_download_ticket`] instead, which applies the same
+/// checks and does not consume the ticket (see [`head_keeps_ticket`]); every
+/// other ticket is consumed on `HEAD` too. After the ticket is resolved, the
 /// owning user is loaded so the resulting extension carries the same identity
 /// downstream handlers see for any other auth method.
 async fn try_resolve_ticket_auth(
@@ -2920,12 +3080,34 @@ async fn try_resolve_ticket_auth(
         return None;
     }
 
-    let redeemed =
-        crate::services::auth_config_service::AuthConfigService::validate_download_ticket(
-            db, ticket,
-        )
-        .await
-        .ok()?;
+    // go-getter (Terraform and OpenTofu module archives) sends a `HEAD`
+    // before every `GET` of the same URL, and a consumed ticket would fail
+    // that `GET` (#7339). So a `HEAD` checks a module-archive ticket bound to
+    // this exact path without consuming it, and the `GET` is still the single
+    // use. Every other ticket (another purpose, an unbound ticket, or a path
+    // mismatch) is consumed on `HEAD` as before, to keep single-use for other
+    // ticket kinds.
+    use crate::services::auth_config_service::AuthConfigService;
+    let redeemed = if *method == Method::HEAD {
+        let peeked = AuthConfigService::peek_download_ticket(db, ticket)
+            .await
+            .ok()?;
+        if head_keeps_ticket(
+            &peeked.purpose,
+            peeked.resource_path.as_deref(),
+            request_path,
+        ) {
+            peeked
+        } else {
+            AuthConfigService::validate_download_ticket(db, ticket)
+                .await
+                .ok()?
+        }
+    } else {
+        AuthConfigService::validate_download_ticket(db, ticket)
+            .await
+            .ok()?
+    };
 
     if !ticket_path_allowed(redeemed.resource_path.as_deref(), request_path) {
         // Ticket has been consumed by validate_download_ticket; treat the
@@ -3394,10 +3576,10 @@ pub async fn admin_middleware(
     // ever changed, say -- could use every admin route while `auth_middleware`
     // refused it everywhere else. Same path exemptions, same 428, same
     // `OriginalUri` reasoning as in `auth_middleware`.
-    if !path_exempt_from_password_change(&gate_path)
-        && principal_must_change_password(auth_service.db(), auth_ext.user_id).await
+    if let Some(refusal) =
+        password_change_gate(auth_service.db(), auth_ext.user_id, &gate_path).await
     {
-        return must_change_password_response();
+        return refusal;
     }
 
     record_request_user(Some(&auth_ext));
@@ -3723,7 +3905,7 @@ pub(crate) fn extract_visibility_token(request: &Request) -> ExtractedToken<'_> 
 /// separates the two is which principals satisfy the ACL baseline once there,
 /// not whether an anonymous caller is turned away -- neither admits one.
 pub(crate) fn should_allow_repo_access(visibility: RepositoryVisibility, has_auth: bool) -> bool {
-    visibility.allows_anonymous_read() || has_auth
+    ak_gates::access::should_allow_repo_access(visibility.into(), has_auth)
 }
 
 /// Return true when the HTTP method is a write operation (POST, PUT, PATCH,
@@ -3974,20 +4156,43 @@ fn is_anonymous_readable_format_post(path: &str) -> bool {
 /// * any Fetch Metadata header (`Sec-Fetch-Mode` / `Sec-Fetch-Site`) — these
 ///   are forbidden request headers that every modern browser attaches to
 ///   every request (navigations *and* `fetch()`/XHR) in secure contexts, and
-///   that no package-manager client sends;
+///   that the common package-manager clients do not send (Node's built-in
+///   `fetch` does, so this is a heuristic);
 /// * an `Accept` header explicitly listing `text/html` — the classic HTML
 ///   navigation signal, covering older browsers and plain-HTTP deployments
 ///   where Fetch Metadata is not sent.
 ///
 /// Pure and header-only so the negotiation is unit-testable.
 pub(crate) fn is_browser_request(headers: &HeaderMap) -> bool {
-    if headers.contains_key("sec-fetch-mode") || headers.contains_key("sec-fetch-site") {
+    if has_fetch_metadata(headers) {
         return true;
     }
     headers
         .get(axum::http::header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("text/html"))
+}
+
+/// A Fetch Metadata header (`Sec-Fetch-Mode` / `Sec-Fetch-Site`). A heuristic
+/// for a browser: browsers always send it and the common package clients do
+/// not, but Node's built-in `fetch` sets `Sec-Fetch-Mode` too, so a Node-based
+/// tool also gets the browser form
+fn has_fetch_metadata(headers: &HeaderMap) -> bool {
+    headers.contains_key("sec-fetch-mode") || headers.contains_key("sec-fetch-site")
+}
+
+/// Marks a handler's [`unauthorized_response`] that `repo_visibility_middleware`
+/// may answer in its browser form (#6494)
+#[derive(Clone, Copy)]
+pub(crate) struct NegotiableChallenge;
+
+/// [`unauthorized_response`] for a handler that cannot see the request
+/// headers. `repo_visibility_middleware` drops the Basic challenge when the
+/// request carries Fetch Metadata
+pub(crate) fn negotiable_unauthorized_response() -> Response {
+    let mut response = unauthorized_response();
+    response.extensions_mut().insert(NegotiableChallenge);
+    response
 }
 
 /// Build a 401 response with `WWW-Authenticate` challenges for both Basic
@@ -4009,6 +4214,8 @@ pub(crate) fn unauthorized_response_for(headers: &HeaderMap) -> Response {
     challenge_unauthorized_response(!is_browser_request(headers))
 }
 
+const BEARER_CHALLENGE: &str = "Bearer realm=\"artifact-keeper\", charset=\"UTF-8\"";
+
 /// Shared 401 builder. `challenge_basic = false` omits the `Basic` (and the
 /// cargo-only `Cargo`) challenge for browser requests, keeping the `Bearer`
 /// challenge so the response stays RFC 7235-compliant without triggering the
@@ -4018,10 +4225,7 @@ fn challenge_unauthorized_response(challenge_basic: bool) -> Response {
     if challenge_basic {
         builder = builder.header("WWW-Authenticate", "Basic realm=\"artifact-keeper\"");
     }
-    builder = builder.header(
-        "WWW-Authenticate",
-        "Bearer realm=\"artifact-keeper\", charset=\"UTF-8\"",
-    );
+    builder = builder.header("WWW-Authenticate", BEARER_CHALLENGE);
     if challenge_basic {
         // Signals cargo 1.67+ to use the Cargo token protocol (sends the token
         // as the raw Authorization header value) rather than aborting on the
@@ -4445,6 +4649,7 @@ pub async fn repo_visibility_middleware(
             // handlers.  Uses sqlx::query() (not the macro) so no new entry
             // in the sqlx offline-query cache is required.
             use sqlx::Row;
+            let epoch = crate::api::repo_cache_epoch();
             let row = sqlx::query(
                 "SELECT id, format::text as format, repo_type::text as repo_type, \
                  upstream_url, storage_backend, storage_path, visibility, \
@@ -4501,11 +4706,8 @@ pub async fn repo_visibility_middleware(
                     curation_default_action: r.get("curation_default_action"),
                 };
                 // Populate the shared cache; evict stale entries on write.
-                {
-                    let mut cache = vis_state.repo_cache.write().await;
-                    cache.retain(|_, (_, at)| at.elapsed().as_secs() < REPO_CACHE_TTL_SECS);
-                    cache.insert(repo_key.to_string(), (entry.clone(), Instant::now()));
-                }
+                crate::api::store_repo(&vis_state.repo_cache, &repo_key, entry.clone(), epoch)
+                    .await;
                 Some(entry)
             } else {
                 // #3750: remember a confirmed miss for the same TTL, so the
@@ -4529,7 +4731,9 @@ pub async fn repo_visibility_middleware(
                     if miss_cache.len() > REPO_MISS_CACHE_MAX_ENTRIES {
                         miss_cache.clear();
                     }
-                    if query_succeeded {
+                    // Nor when a repository was created meanwhile: its
+                    // invalidation has already run.
+                    if query_succeeded && crate::api::repo_cache_epoch() == epoch {
                         miss_cache.insert(repo_key.to_string(), Instant::now());
                     }
                 }
@@ -4708,6 +4912,9 @@ pub async fn repo_visibility_middleware(
     // Insert auth extension for downstream handlers.
     record_request_user(auth_ext.as_ref());
     request.extensions_mut().insert(auth_ext.clone());
+    // The visibility this request is judged by, so a handler that needs it
+    // does not read the row again.
+    request.extensions_mut().insert(visibility);
     if authed_via_ticket {
         request.extensions_mut().insert(DownloadTicketAuth);
     } else if let (Some(_), Some(presented)) = (auth_ext.as_ref(), presented) {
@@ -5127,11 +5334,44 @@ pub async fn repo_visibility_middleware(
     // single seam that resolves the repo id for all format routes, so scoping
     // here gives every extractor call site per-tenant fairness without any
     // per-handler plumbing.
-    crate::util::bounded_archive::run_with_tenant_scope(
+    let fetch_metadata = has_fetch_metadata(request.headers());
+    let mut response = crate::util::bounded_archive::run_with_tenant_scope(
         crate::util::bounded_archive::TenantKey::Repo(repo.id),
         next.run(request),
     )
-    .await
+    .await;
+    // The virtual-members challenge (#6494) cannot see the request headers, so
+    // its browser form is chosen here
+    negotiate_challenge(fetch_metadata, &mut response);
+    response
+}
+
+/// The browser form of a [`negotiable_unauthorized_response`]: Bearer only
+/// when the request carried Fetch Metadata, so a browser shows no native login
+/// dialog. Fetch Metadata only: the JDK default Accept lists `text/html`, and
+/// Maven wagon, Ivy and sbt need the Basic challenge before they send
+/// credentials. Every other 401 passes through untouched
+pub(crate) fn negotiate_challenge(fetch_metadata: bool, response: &mut Response) {
+    if fetch_metadata
+        && response.status() == StatusCode::UNAUTHORIZED
+        && response.extensions().get::<NegotiableChallenge>().is_some()
+    {
+        let headers = response.headers_mut();
+        headers.remove(axum::http::header::WWW_AUTHENTICATE);
+        headers.insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static(BEARER_CHALLENGE),
+        );
+    }
+}
+
+/// [`negotiate_challenge`] for a handler outside `repo_visibility_middleware`
+pub(crate) fn negotiate_challenge_for(
+    request_headers: &HeaderMap,
+    mut response: Response,
+) -> Response {
+    negotiate_challenge(has_fetch_metadata(request_headers), &mut response);
+    response
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -9312,6 +9552,164 @@ mod tests {
         assert!(got.is_none(), "DB error must surface as None, not a panic");
     }
 
+    /// go-getter (Terraform and OpenTofu module archives) sends a `HEAD`
+    /// before the `GET` of the same ticketed URL (#7339). The `HEAD` must
+    /// authenticate without consuming a module-archive ticket bound to that
+    /// path, and the `GET` stays the single use: a second `GET` with the same
+    /// ticket is refused.
+    #[tokio::test]
+    async fn test_try_resolve_ticket_auth_head_does_not_consume_7339() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::auth_config_service::{AuthConfigService, TicketMinter};
+
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "/terraform/repo/v1/modules/ns/name/prov/1.0.0/archive";
+        let ticket = AuthConfigService::create_download_ticket_with_ttl(
+            &fx.pool,
+            fx.user_id,
+            &AccessScope::Admin,
+            &TicketMinter::default(),
+            TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE,
+            Some(path),
+            600,
+        )
+        .await
+        .expect("mint ticket");
+
+        let head_1 = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::HEAD, path).await;
+        let head_2 = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::HEAD, path).await;
+        let get_1 = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::GET, path).await;
+        let get_2 = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::GET, path).await;
+        let head_after = try_resolve_ticket_auth(&fx.pool, &ticket, &Method::HEAD, path).await;
+
+        let _ = sqlx::query("DELETE FROM download_tickets WHERE user_id = $1")
+            .bind(fx.user_id)
+            .execute(&fx.pool)
+            .await;
+        let user_id = fx.user_id;
+        fx.teardown().await;
+
+        assert_eq!(head_1.map(|a| a.user_id), Some(user_id), "first HEAD");
+        assert_eq!(
+            head_2.map(|a| a.user_id),
+            Some(user_id),
+            "a HEAD must not consume a module-archive ticket"
+        );
+        assert_eq!(
+            get_1.map(|a| a.user_id),
+            Some(user_id),
+            "the GET after the HEADs must authenticate"
+        );
+        assert!(get_2.is_none(), "the GET consumes the ticket: single use");
+        assert!(
+            head_after.is_none(),
+            "a consumed ticket authenticates nothing"
+        );
+    }
+
+    /// Only a module-archive ticket bound to the request path survives a
+    /// `HEAD` (#7339). Every other ticket keeps single-use on `HEAD`: an
+    /// unbound ticket, a ticket minted for another purpose, and a
+    /// module-archive ticket presented for another path are all consumed.
+    #[tokio::test]
+    async fn test_try_resolve_ticket_auth_head_consumes_other_tickets_7339() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::auth_config_service::{AuthConfigService, TicketMinter};
+
+        let Some(fx) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let path = "/terraform/repo/v1/modules/ns/name/prov/1.0.0/archive";
+        let mint = |purpose: &'static str, bound: Option<&'static str>| {
+            let pool = fx.pool.clone();
+            let user_id = fx.user_id;
+            async move {
+                AuthConfigService::create_download_ticket_with_ttl(
+                    &pool,
+                    user_id,
+                    &AccessScope::Admin,
+                    &TicketMinter::default(),
+                    purpose,
+                    bound,
+                    600,
+                )
+                .await
+                .expect("mint ticket")
+            }
+        };
+
+        // An unbound ticket (the UI download kind), even on a module path.
+        let unbound = mint("download", None).await;
+        let unbound_head = try_resolve_ticket_auth(&fx.pool, &unbound, &Method::HEAD, path).await;
+        let unbound_get = try_resolve_ticket_auth(&fx.pool, &unbound, &Method::GET, path).await;
+
+        // A bound ticket minted for another purpose.
+        let other = mint("download", Some(path)).await;
+        let other_head = try_resolve_ticket_auth(&fx.pool, &other, &Method::HEAD, path).await;
+        let other_get = try_resolve_ticket_auth(&fx.pool, &other, &Method::GET, path).await;
+
+        // A module-archive ticket presented for another path.
+        let archive = mint(TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE, Some(path)).await;
+        let wrong_path_head =
+            try_resolve_ticket_auth(&fx.pool, &archive, &Method::HEAD, "/other").await;
+        let archive_get = try_resolve_ticket_auth(&fx.pool, &archive, &Method::GET, path).await;
+
+        let _ = sqlx::query("DELETE FROM download_tickets WHERE user_id = $1")
+            .bind(fx.user_id)
+            .execute(&fx.pool)
+            .await;
+        let user_id = fx.user_id;
+        fx.teardown().await;
+
+        assert_eq!(
+            unbound_head.map(|a| a.user_id),
+            Some(user_id),
+            "the HEAD with an unbound ticket authenticates"
+        );
+        assert!(unbound_get.is_none(), "a HEAD consumes an unbound ticket");
+        assert_eq!(
+            other_head.map(|a| a.user_id),
+            Some(user_id),
+            "the HEAD with another purpose authenticates"
+        );
+        assert!(
+            other_get.is_none(),
+            "a HEAD consumes a ticket minted for another purpose"
+        );
+        assert!(
+            wrong_path_head.is_none(),
+            "a HEAD for another path must not authenticate"
+        );
+        assert!(
+            archive_get.is_none(),
+            "a HEAD for another path consumes the module-archive ticket"
+        );
+    }
+
+    #[test]
+    fn test_head_keeps_ticket_only_for_bound_module_archive() {
+        let p = "/terraform/repo/v1/modules/ns/name/prov/1.0.0/archive";
+        assert!(head_keeps_ticket(
+            TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE,
+            Some(p),
+            p
+        ));
+        assert!(!head_keeps_ticket(
+            TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE,
+            None,
+            p
+        ));
+        assert!(!head_keeps_ticket(
+            TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE,
+            Some(p),
+            "/other"
+        ));
+        assert!(!head_keeps_ticket("download", Some(p), p));
+        assert!(!head_keeps_ticket("download", None, p));
+    }
+
     #[tokio::test]
     async fn test_try_resolve_ticket_for_parts_db_unreachable_returns_none() {
         // Same shape as above, exercised through the parts-bundle wrapper that
@@ -11312,6 +11710,47 @@ mod tests {
         }
     }
 
+    /// #6494: a handler's own Basic-only 401 (`require_auth_basic`, npm,
+    /// conda, conan) reaches a browser with its challenge intact, only the
+    /// virtual-members challenge is negotiated
+    #[tokio::test]
+    async fn basic_only_handler_401_keeps_its_challenge_for_a_browser_6494() {
+        use axum::{middleware, routing::any, Router};
+        use tower::ServiceExt;
+
+        let state = make_vis_state(Some(("pub-repo".to_string(), make_cached_repo(true)))).await;
+        let app: Router = Router::new()
+            .fallback(any(|| async {
+                require_auth_basic(None, "npm").map(|_| StatusCode::OK)
+            }))
+            .layer(middleware::from_fn_with_state(
+                state,
+                repo_visibility_middleware,
+            ));
+        for fetch_metadata in [
+            vec![("sec-fetch-mode", "navigate"), ("accept", "text/html")],
+            vec![("sec-fetch-site", "same-origin")],
+        ] {
+            let mut req = axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("/npm/pub-repo/left-pad");
+            for (name, value) in &fetch_metadata {
+                req = req.header(*name, *value);
+            }
+            let resp = app
+                .clone()
+                .oneshot(req.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(
+                challenges_of(&resp),
+                vec!["Basic realm=\"npm\"".to_string()],
+                "{fetch_metadata:?}"
+            );
+        }
+    }
+
     /// A pool timeout or a closed pool while resolving the repository row
     /// is an outage, not "no such repository": an anonymous pull must get a
     /// retryable 503, not the 401 that Bazel and cargo treat as fatal.
@@ -12427,6 +12866,35 @@ mod tests {
             !state.repo_cache.read().await.contains_key("k"),
             "the shared helper must still evict the positive cache entry"
         );
+    }
+
+    /// A row read before a change must not enter the cache after the
+    /// invalidation of that change, or a repository just made private would
+    /// stay readable for the cache lifetime. A row read later is cached.
+    #[tokio::test]
+    async fn test_repo_row_from_before_an_invalidation_is_not_cached() {
+        let state = make_vis_state(None).await;
+        let store = |epoch| {
+            crate::api::store_repo(
+                &state.repo_cache,
+                "k",
+                make_cached_repo(/* is_public */ true),
+                epoch,
+            )
+        };
+
+        let before = crate::api::repo_cache_epoch();
+        crate::api::invalidate_repo_key(&state.repo_cache, &state.repo_miss_cache, "k").await;
+        store(before).await;
+        assert!(state.repo_cache.read().await.is_empty(), "after a change");
+
+        let before = crate::api::repo_cache_epoch();
+        crate::api::flush_repo_caches(&state.repo_cache, &state.repo_miss_cache).await;
+        store(before).await;
+        assert!(state.repo_cache.read().await.is_empty(), "after a flush");
+
+        store(crate::api::repo_cache_epoch()).await;
+        assert!(state.repo_cache.read().await.contains_key("k"), "control");
     }
 
     #[tokio::test]
@@ -13706,48 +14174,55 @@ mod tests {
 
     #[test]
     fn test_path_exempt_from_password_change_allowlist() {
-        // Recovery / change-screen routes: the current-user self lookup, the
-        // self password-change route, and logout (with or without a trailing
-        // slash). The helper now keys off the FULL request path (the middleware
-        // reads `OriginalUri`, not the nest-stripped suffix), so the self
-        // lookup is anchored to the exact `/auth/me` route.
-        assert!(path_exempt_from_password_change("/api/v1/auth/me"));
-        assert!(path_exempt_from_password_change("/api/v1/auth/me/"));
-        assert!(path_exempt_from_password_change(
-            "/api/v1/users/4040201f-c67a-4719-a292-79ec66a7bd2d/password"
-        ));
-        assert!(path_exempt_from_password_change("/users/abc/password/"));
-        assert!(path_exempt_from_password_change("/api/v1/auth/logout"));
-        assert!(path_exempt_from_password_change("/auth/logout/"));
+        let me = Uuid::parse_str("4040201f-c67a-4719-a292-79ec66a7bd2d").unwrap();
+        let other = Uuid::new_v4();
+        let exempt = |p: &str| path_exempt_from_password_change(p, me);
 
-        // The core of this finding: a bare `/me` (the stripped form, and any
-        // `/<resource>/me` whose terminal :id is the literal "me") is NOT the
-        // self lookup and must stay gated. Anchoring to `/auth/me` rejects the
-        // `DELETE /api/v1/sbom/me`, `/api/v1/webhooks/me`, and
-        // `/api/v1/promotion-rules/me` impostors that an `ends_with("/me")`
-        // suffix would have exempted.
-        assert!(!path_exempt_from_password_change("/me"));
-        assert!(!path_exempt_from_password_change("/api/v1/sbom/me"));
-        assert!(!path_exempt_from_password_change("/api/v1/webhooks/me"));
-        assert!(!path_exempt_from_password_change(
-            "/api/v1/promotion-rules/me"
-        ));
+        // Recovery routes, matched exactly on the FULL request path (the
+        // middleware reads `OriginalUri`), with or without a trailing slash:
+        // the self lookup, the caller's own password change, logout.
+        assert!(exempt("/api/v1/auth/me"));
+        assert!(exempt("/api/v1/auth/me/"));
+        assert!(exempt("/api/v1/auth/logout"));
+        assert!(exempt("/api/v1/users/me/password"));
+        assert!(exempt(&format!("/api/v1/users/{me}/password")));
+        assert!(exempt(&format!("/api/v1/users/{me}/password/")));
+        assert!(exempt(&format!(
+            "/api/v1/users/{}/password",
+            me.to_string().to_uppercase()
+        )));
 
-        // Everything else is gated, including the admin reset / force-change
-        // routes (which live behind admin_middleware, not this one), the
-        // token-management routes, and any route that merely contains
-        // "password" elsewhere.
-        assert!(!path_exempt_from_password_change(
-            "/api/v1/users/abc/password/reset"
+        // GHSA-2h7w-h3r4-4x9h: another user's password route is not recovery,
+        // nor is a non-id segment, nor any other route that merely ends in
+        // `/password`, `/auth/me` or `/auth/logout`.
+        assert!(!exempt(&format!("/api/v1/users/{other}/password")));
+        assert!(!exempt("/api/v1/users/abc/password"));
+        assert!(!exempt("/api/v1/admin/downloads/by-ip/password"));
+        assert!(!exempt(
+            "/api/v1/repositories/k/artifacts/com/x/1.0/password"
         ));
-        assert!(!path_exempt_from_password_change(
-            "/api/v1/users/abc/force-password-change"
-        ));
-        assert!(!path_exempt_from_password_change("/api/v1/repositories"));
-        assert!(!path_exempt_from_password_change("/api/v1/auth/tokens"));
-        // Stripped forms the middleware actually sees for token management.
-        assert!(!path_exempt_from_password_change("/tokens"));
-        assert!(!path_exempt_from_password_change("/tokens/abc"));
+        assert!(!exempt("/api/v1/x/auth/me"));
+        assert!(!exempt("/api/v1/x/auth/logout"));
+        assert!(!exempt("/users/abc/password/"));
+        assert!(!exempt("/auth/logout/"));
+        assert!(!exempt(&format!("/api/v1/users/{me}/x/password")));
+
+        // A bare `/me` and `/<resource>/me` (terminal :id "me") stay gated.
+        assert!(!exempt("/me"));
+        assert!(!exempt("/api/v1/sbom/me"));
+        assert!(!exempt("/api/v1/webhooks/me"));
+        assert!(!exempt("/api/v1/promotion-rules/me"));
+        assert!(!exempt("/api/v1/users/me"));
+
+        // Admin reset / force-change, token management and the rest.
+        assert!(!exempt(&format!("/api/v1/users/{me}/password/reset")));
+        assert!(!exempt(&format!(
+            "/api/v1/users/{me}/force-password-change"
+        )));
+        assert!(!exempt("/api/v1/repositories"));
+        assert!(!exempt("/api/v1/auth/tokens"));
+        assert!(!exempt("/tokens"));
+        assert!(!exempt("/tokens/abc"));
     }
 
     /// Build a flagged/unflagged non-admin `User` row and mint a real JWT for it
@@ -13974,6 +14449,295 @@ mod tests {
             StatusCode::OK,
             "unflagged principal must not be gated"
         );
+    }
+
+    /// GHSA-2h7w-h3r4-4x9h: the forced-rotation gate of `auth_middleware` and
+    /// `admin_middleware` exempts only the caller's own recovery routes, by
+    /// exact path, and refuses (503) when the flag cannot be read.
+    mod must_change_gate_exact {
+        use super::*;
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::user::User;
+        use axum::{body::Body, extract::ConnectInfo, routing::any, Router};
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        const OLD_PW: &str = "Gate-Old-Pa55-Word!";
+        const NEW_PW: &str = "Gate-New-Pa55-Word!";
+
+        /// An admin flagged `must_change_password`, watermark backdated so a
+        /// token minted now is valid.
+        async fn flagged_admin(pool: &sqlx::PgPool) -> User {
+            let id = Uuid::new_v4();
+            let name = format!("mcg-admin-{}", &id.to_string()[..8]);
+            let hash = AuthService::hash_password(OLD_PW).await.unwrap();
+            sqlx::query(
+                "INSERT INTO users (id, username, email, password_hash, auth_provider, \
+                 is_admin, is_active, must_change_password, password_changed_at, \
+                 privileges_changed_at) \
+                 VALUES ($1, $2, $3, $4, 'local', true, true, true, \
+                 NOW() - INTERVAL '60 seconds', NOW() - INTERVAL '60 seconds')",
+            )
+            .bind(id)
+            .bind(&name)
+            .bind(format!("{name}@test.local"))
+            .bind(hash)
+            .execute(pool)
+            .await
+            .expect("insert flagged admin");
+            sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+        }
+
+        fn req(
+            method: &str,
+            uri: &str,
+            bearer: &str,
+            body: Option<serde_json::Value>,
+        ) -> axum::http::Request<Body> {
+            let mut b = axum::http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("Authorization", format!("Bearer {bearer}"))
+                .extension(ConnectInfo(
+                    "198.51.100.79:1".parse::<SocketAddr>().unwrap(),
+                ));
+            let body = match body {
+                Some(v) => {
+                    b = b.header("Content-Type", "application/json");
+                    Body::from(v.to_string())
+                }
+                None => Body::empty(),
+            };
+            b.body(body).unwrap()
+        }
+
+        async fn status(app: &Router, r: axum::http::Request<Body>) -> u16 {
+            app.clone().oneshot(r).await.unwrap().status().as_u16()
+        }
+
+        async fn password_is(pool: &sqlx::PgPool, id: Uuid, pw: &str) -> bool {
+            let hash: Option<String> =
+                sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            match hash {
+                Some(h) => AuthService::verify_password(pw, &h).await.unwrap_or(false),
+                None => false,
+            }
+        }
+
+        /// Real router. A flagged admin's session cannot set another user's
+        /// password, nor reach any other route that merely ends in
+        /// `/password`; its own password change still works and clears the
+        /// flag.
+        #[tokio::test]
+        async fn a_flagged_admin_cannot_set_another_users_password() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let admin = flagged_admin(&pool).await;
+            let (other, _) = tdh::create_user(&pool).await;
+            let old_hash = AuthService::hash_password(OLD_PW).await.unwrap();
+            sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1")
+                .bind(other)
+                .bind(&old_hash)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let dir = std::env::temp_dir().join(format!("mcg-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+            let svc = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+            let app = crate::api::routes::create_router(state);
+            let session = svc.generate_tokens(&admin).unwrap().access_token;
+            let set_pw = |id: Uuid| {
+                req(
+                    "POST",
+                    &format!("/api/v1/users/{id}/password"),
+                    &session,
+                    Some(serde_json::json!({"new_password": NEW_PW})),
+                )
+            };
+
+            let list_users = status(&app, req("GET", "/api/v1/users", &session, None)).await;
+            let by_ip = status(
+                &app,
+                req(
+                    "GET",
+                    "/api/v1/admin/downloads/by-ip/password",
+                    &session,
+                    None,
+                ),
+            )
+            .await;
+            let set_other = status(&app, set_pw(other)).await;
+            let other_unchanged = password_is(&pool, other, OLD_PW).await;
+            let set_own = status(&app, set_pw(admin.id)).await;
+            let still_flagged: bool =
+                sqlx::query_scalar("SELECT must_change_password FROM users WHERE id = $1")
+                    .bind(admin.id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            // The own change revoked the session; a fresh one is not gated.
+            let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+                .bind(admin.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let fresh = svc.generate_tokens(&user).unwrap().access_token;
+            let after = status(&app, req("GET", "/api/v1/users", &fresh, None)).await;
+
+            eprintln!(
+                "flagged admin: GET /users {list_users}; GET .../by-ip/password {by_ip}; \
+                 POST /users/{{other}}/password {set_other} (other's password unchanged: \
+                 {other_unchanged}); POST /users/{{self}}/password {set_own} (still flagged: \
+                 {still_flagged}); after the change GET /users {after}"
+            );
+            for id in [admin.id, other] {
+                let _ = sqlx::query("DELETE FROM users WHERE id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(list_users, 428, "control: a normal route");
+            assert_eq!(by_ip, 428, "a route that merely ends in /password");
+            assert_eq!(set_other, 428, "another user's password route");
+            assert!(other_unchanged, "the other user's password must not change");
+            assert_eq!(set_own, 200, "the caller's own password change");
+            assert!(!still_flagged, "the own change clears the flag");
+            assert_eq!(after, 200, "control: not gated once the flag is cleared");
+        }
+
+        fn both_middlewares(svc: Arc<AuthService>) -> Router {
+            Router::new()
+                .nest(
+                    "/api/v1/repositories",
+                    Router::new().route("/", any(|| async { "ok" })).layer(
+                        axum::middleware::from_fn_with_state(svc.clone(), auth_middleware),
+                    ),
+                )
+                .nest(
+                    "/api/v1/admin",
+                    Router::new()
+                        .route("/users", any(|| async { "ok" }))
+                        .layer(axum::middleware::from_fn_with_state(svc, admin_middleware)),
+                )
+        }
+
+        /// (auth_middleware route, admin_middleware route).
+        async fn both(app: &Router, bearer: &str) -> (u16, u16) {
+            (
+                status(app, req("GET", "/api/v1/repositories", bearer, None)).await,
+                status(app, req("GET", "/api/v1/admin/users", bearer, None)).await,
+            )
+        }
+
+        /// A failed read of the flag refuses the request: for a session (the
+        /// flag column unreadable) already in the JWT validation, which reads
+        /// the same row, and with 503 for an API token whose validation is
+        /// cached (the database then unreachable). The recheck of an open
+        /// event stream calls that second case transient.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_failed_flag_read_is_refused() {
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return;
+            };
+            let admin = flagged_admin(&iso.pool).await;
+            let cfg = Arc::new(crate::config::Config::test_config());
+
+            let svc = Arc::new(AuthService::new(iso.pool.clone(), cfg.clone()));
+            let app = both_middlewares(svc.clone());
+            let session = svc.generate_tokens(&admin).unwrap().access_token;
+            let s_healthy = both(&app, &session).await;
+            sqlx::query("ALTER TABLE users RENAME COLUMN must_change_password TO hidden_for_test")
+                .execute(&iso.pool)
+                .await
+                .unwrap();
+            let s_unreadable = both(&app, &session).await;
+            sqlx::query("ALTER TABLE users RENAME COLUMN hidden_for_test TO must_change_password")
+                .execute(&iso.pool)
+                .await
+                .unwrap();
+            let s_restored = both(&app, &session).await;
+
+            let own = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .acquire_timeout(std::time::Duration::from_millis(500))
+                .connect_with((*iso.pool.connect_options()).clone())
+                .await
+                .unwrap();
+            let tsvc = Arc::new(AuthService::new(own.clone(), cfg.clone()));
+            let (token, _) = tsvc
+                .generate_api_token(admin.id, "mcg", vec!["*".to_string()], None)
+                .await
+                .unwrap();
+            let tapp = both_middlewares(tsvc.clone());
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            let t_healthy = both(&tapp, &token).await;
+            let r_healthy = recheck_credential(&tsvc, &headers).await;
+            sqlx::query("UPDATE users SET must_change_password = false WHERE id = $1")
+                .bind(admin.id)
+                .execute(&iso.pool)
+                .await
+                .unwrap();
+            let t_unflagged = both(&tapp, &token).await;
+            let r_unflagged = recheck_credential(&tsvc, &headers).await;
+            sqlx::query("UPDATE users SET must_change_password = true WHERE id = $1")
+                .bind(admin.id)
+                .execute(&iso.pool)
+                .await
+                .unwrap();
+            own.close().await;
+            let t_unreachable = both(&tapp, &token).await;
+            let r_unreachable = recheck_credential(&tsvc, &headers).await;
+
+            eprintln!(
+                "flag read, (auth_middleware, admin_middleware): session healthy {s_healthy:?}, \
+                 column unreadable {s_unreadable:?}, restored {s_restored:?}; API token healthy \
+                 {t_healthy:?}, unflagged {t_unflagged:?}, database unreachable {t_unreachable:?}"
+            );
+            assert_eq!(s_healthy, (428, 428), "control");
+            assert_eq!(s_restored, (428, 428), "control");
+            assert_eq!(t_healthy, (428, 428), "control");
+            assert_eq!(t_unflagged, (200, 200), "control: unflagged token passes");
+            for code in [s_unreadable.0, s_unreadable.1] {
+                assert!(
+                    matches!(code, 401 | 503),
+                    "session, flag unreadable: {s_unreadable:?}"
+                );
+            }
+            assert_eq!(
+                t_unreachable,
+                (503, 503),
+                "cached API token, database unreachable"
+            );
+            assert!(
+                matches!(r_healthy, AuthOutcome::InvalidCredential),
+                "recheck, flagged: {r_healthy:?}"
+            );
+            assert!(
+                matches!(r_unflagged, AuthOutcome::Resolved(_)),
+                "recheck, not flagged: {r_unflagged:?}"
+            );
+            assert!(
+                matches!(r_unreachable, AuthOutcome::Overloaded),
+                "recheck, flag unreadable: {r_unreachable:?}"
+            );
+        }
     }
 
     /// #5603: a non-admin refused on a nested admin route is audited with
@@ -17637,7 +18401,7 @@ mod tests {
 
         /// The optional-auth gate's decisions, and its failure mode: a failed
         /// read of the flag is a retryable 503, never an open gate (it used to
-        /// read the flag fail-open, through `principal_must_change_password`).
+        /// read the flag fail-open).
         #[tokio::test]
         async fn optional_rotation_gate_decides_and_fails_closed() {
             use super::super::{optional_rotation_gate, OptionalRotationGate};
@@ -17732,6 +18496,7 @@ mod tests {
                     &rig.pool,
                     rig.user,
                     &crate::models::access_scope::AccessScope::Admin,
+                    &crate::services::auth_config_service::TicketMinter::default(),
                     "download",
                     Some(path.as_str()),
                 )

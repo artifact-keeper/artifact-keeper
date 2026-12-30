@@ -51,6 +51,10 @@ pub enum AuditAction {
     RestoreStarted,
     RestoreCompleted,
     RestoreFailed,
+    /// A restore left out access-granting rows of archived users that exist
+    /// here only as another account with the same username
+    /// (GHSA-mchp-g5mw-mfrx).
+    RestoreIdentityRowsSkipped,
 
     // Peer instances
     PeerRegistered,
@@ -384,6 +388,7 @@ impl AuditAction {
             AuditAction::RestoreStarted => "RESTORE_STARTED",
             AuditAction::RestoreCompleted => "RESTORE_COMPLETED",
             AuditAction::RestoreFailed => "RESTORE_FAILED",
+            AuditAction::RestoreIdentityRowsSkipped => "RESTORE_IDENTITY_ROWS_SKIPPED",
             AuditAction::PeerRegistered => "PEER_REGISTERED",
             AuditAction::PeerUnregistered => "PEER_UNREGISTERED",
             AuditAction::PeerSyncStarted => "PEER_SYNC_STARTED",
@@ -1928,7 +1933,7 @@ async fn write_proxy_scan_blocked(
         "path": event.path,
         "checksum_sha256": event.checksum_sha256,
         "verdict": ctx.verdict.as_deref().unwrap_or("vulnerable"),
-        "max_severity": ctx.max_severity,
+        "max_severity": crate::services::proxy_scan_service::shown_severity(ctx.max_severity),
         "findings_count": ctx.findings_count,
         "scanned_at": ctx.scanned_at,
         "principal": principal.username,
@@ -2424,6 +2429,10 @@ mod tests {
         assert_eq!(AuditAction::RestoreStarted.as_str(), "RESTORE_STARTED");
         assert_eq!(AuditAction::RestoreCompleted.as_str(), "RESTORE_COMPLETED");
         assert_eq!(AuditAction::RestoreFailed.as_str(), "RESTORE_FAILED");
+        assert_eq!(
+            AuditAction::RestoreIdentityRowsSkipped.as_str(),
+            "RESTORE_IDENTITY_ROWS_SKIPPED"
+        );
     }
 
     #[test]

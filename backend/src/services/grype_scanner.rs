@@ -35,10 +35,10 @@ use crate::models::user::User;
 use crate::services::auth_service::AuthService;
 use crate::services::scanner_service::{
     cached_cli_version, capture_cli_version, fail_scan, format_grype_version,
-    is_oci_image_artifact, join_oci_image_ref, parse_grype_db_status, parse_oci_manifest_path,
-    resolve_scan_reference, validate_trivy_purl, CatalogedComponent, ScanOutput,
-    ScanReferenceResolution, ScanTarget, ScanWorkspace, Scanner, VersionCache, WorkspaceGuard,
-    VERSION_CACHE_MISS_TTL,
+    is_oci_image_artifact, is_oci_manifest, join_oci_image_ref, own_scan_digest,
+    parse_grype_db_status, parse_oci_manifest_path, resolve_scan_reference, target_is_oci_manifest,
+    validate_trivy_purl, CatalogedComponent, ScanOutput, ScanReferenceResolution, ScanTarget,
+    ScanWorkspace, Scanner, VersionCache, WorkspaceGuard, VERSION_CACHE_MISS_TTL,
 };
 use crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX;
 use crate::storage::StorageBackend;
@@ -413,23 +413,52 @@ struct GrypeRun {
 const CYCLONEDX_PACKAGE_TYPES: &[&str] =
     &["library", "application", "operating-system", "framework"];
 
-/// Read one CycloneDX `licenses` entry into a display string.
-///
-/// Syft emits three shapes: `{"license": {"id": "MIT"}}` (SPDX id),
-/// `{"license": {"name": "Dual License"}}` (non-SPDX text), and
-/// `{"expression": "MIT OR Apache-2.0"}` (SPDX expression). Taking only `id`
-/// would silently drop the licenses of every package whose declaration is not
-/// a clean SPDX id.
+/// Syft can put a compound declaration in a license name alongside an id
+/// (#6458). Keep the previously visible first value verbatim: canonicalizing
+/// it could hide a denied operand such as PSF-2.0 behind a LicenseRef.
 fn cyclonedx_license(component: &serde_json::Value) -> Option<String> {
+    use crate::services::spdx_licenses::{
+        conjunctive_spdx_expression, is_spdx_license_reference, is_valid_spdx_identifier,
+        sanitize_license_term,
+    };
+
     let entries = component.get("licenses")?.as_array()?;
-    entries.iter().find_map(|entry| {
+    let mut values = entries.iter().filter_map(|entry| {
         let text = entry
             .get("license")
             .and_then(|l| l.get("id").or_else(|| l.get("name")))
             .or_else(|| entry.get("expression"))
             .and_then(|v| v.as_str())?;
-        (!text.is_empty()).then(|| text.to_string())
-    })
+        (!text.trim().is_empty()).then_some(text)
+    });
+    let first = values.next()?;
+    let mut joined = first.to_owned();
+    // Only extend a single operand. A leading expression can have an
+    // exact policy rule that would stop matching if we appended to it.
+    if entries.len() == 1
+        || !(is_valid_spdx_identifier(first) || is_spdx_license_reference(first.trim()))
+    {
+        return Some(joined);
+    }
+
+    let mut seen = std::collections::HashSet::from([first.trim()]);
+    for value in values.map(str::trim) {
+        if !seen.insert(value) {
+            continue;
+        }
+        let term = if is_spdx_license_reference(value) {
+            Some(value.to_owned())
+        } else if is_valid_spdx_identifier(value) {
+            sanitize_license_term(value)
+        } else {
+            conjunctive_spdx_expression(value)
+        };
+        if let Some(term) = term {
+            joined.push_str(" AND ");
+            joined.push_str(&term);
+        }
+    }
+    Some(joined)
 }
 
 /// Syft records the ecosystem it catalogued a component from as a property;
@@ -608,6 +637,13 @@ fn completeness_for(truncated: bool) -> crate::services::scanner_service::ScanCo
     } else {
         crate::services::scanner_service::ScanCompleteness::Complete
     }
+}
+
+fn is_java_archive(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    [".jar", ".war", ".ear"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
 }
 
 fn parse_grype_output(
@@ -1269,16 +1305,19 @@ impl GrypeScanner {
     /// `body` is the in-hand manifest body for the artifact (the orchestrator
     /// loads it and threads it through `scan`). For a multi-arch image index it
     /// is used to resolve a concrete scannable child-platform digest before the
-    /// host/name qualification and join (#1971); for single-arch / malformed /
-    /// absent bodies the reference is unchanged (passthrough). Applicability
-    /// gates have no body at gate time and pass `None`, which resolves to
-    /// passthrough — gating stays on the PATH only, never on the index body.
+    /// host/name qualification and join (#1971); any other body is addressed by
+    /// the artifact's own digest ([`own_scan_digest`]). Applicability gates have
+    /// no body at gate time and pass `None`, which keeps the path's reference:
+    /// gating stays on the PATH only, and nothing is scanned with that ref.
     pub(crate) fn build_registry_image_ref(
         artifact: &Artifact,
         body: Option<&[u8]>,
     ) -> Option<String> {
         let (name, reference) = parse_oci_manifest_path(&artifact.path)?;
-        let resolved = resolve_scan_reference(body.unwrap_or_default(), reference).into_reference();
+        let resolved = match body {
+            Some(body) => own_scan_digest(body, &artifact.checksum_sha256),
+            None => reference.to_string(),
+        };
         let host = resolve_registry_host();
         let qualified_name = format!("{}/{}", host, name);
         Some(join_oci_image_ref(&qualified_name, &resolved))
@@ -1301,7 +1340,10 @@ impl GrypeScanner {
         body: Option<&[u8]>,
     ) -> Option<String> {
         let (name, reference) = parse_oci_manifest_path(&artifact.path)?;
-        let resolved = resolve_scan_reference(body.unwrap_or_default(), reference).into_reference();
+        let resolved = match body {
+            Some(body) => own_scan_digest(body, &artifact.checksum_sha256),
+            None => reference.to_string(),
+        };
         let host = resolve_registry_host();
         let qualified_name = format!("{}/{}/{}", host, repository_key, name);
         Some(join_oci_image_ref(&qualified_name, &resolved))
@@ -2187,7 +2229,7 @@ impl Scanner for GrypeScanner {
 
     fn is_applicable_for_target(&self, target: &ScanTarget<'_>) -> bool {
         let artifact = target.artifact;
-        if is_oci_image_artifact(artifact) {
+        if target_is_oci_manifest(target) {
             // Production OCI applicability is repository-aware: stored
             // artifact paths omit the routing key, so Grype must validate that
             // a ref can be built with the owning repository key restored.
@@ -2202,7 +2244,9 @@ impl Scanner for GrypeScanner {
             return crate::services::scanner_service::oci_target_is_scannable_image(target)
                 && Self::oci_registry_target(artifact, target, None).is_some();
         }
-        self.is_applicable(artifact)
+        // Any other file. Not `is_applicable`: it has only the path and the
+        // content type, and refuses a file that merely looks like a manifest.
+        true
     }
 
     /// Probe `grype --version` once and cache the parsed version string,
@@ -2296,7 +2340,7 @@ impl Scanner for GrypeScanner {
         // would see only the manifest JSON and return 0 findings (the #966
         // regression). `is_applicable` already filtered out OCI paths Grype
         // cannot build a ref for.
-        if is_oci_image_artifact(artifact) {
+        if is_oci_manifest(artifact, None, Some(content)) {
             // #1971: pass the in-hand manifest body so a multi-arch image index
             // is resolved to a concrete scannable child digest before grype
             // sees it (otherwise grype's default platform pick can catalog zero
@@ -2354,6 +2398,12 @@ impl GrypeScanner {
         let findings = Self::convert_findings(&run.report);
         let (packages, truncated) =
             merge_inventory(run.inventory, Self::convert_packages(&run.report));
+        // Grype opens a Java archive itself, so the raw file is a real scan.
+        let scan_completeness = if workspace.archive_unread() && !is_java_archive(&artifact.path) {
+            crate::services::scanner_service::ScanCompleteness::ArchiveUnread
+        } else {
+            completeness_for(truncated)
+        };
 
         info!(
             "Grype scan complete for {}: {} vulnerabilities, {} components, {} cataloged",
@@ -2379,7 +2429,7 @@ impl GrypeScanner {
         let mut output = ScanOutput {
             findings,
             packages,
-            scan_completeness: completeness_for(truncated),
+            scan_completeness,
             cataloged,
             vuln_db: None,
         };
@@ -2396,7 +2446,7 @@ impl GrypeScanner {
         content: &Bytes,
     ) -> Result<ScanOutput> {
         let artifact = target.artifact;
-        if is_oci_image_artifact(artifact) {
+        if target_is_oci_manifest(target) {
             if let Some(output) = self.scan_oci_layout_dir(artifact, target, content).await? {
                 return Ok(output);
             }
@@ -2421,6 +2471,18 @@ impl GrypeScanner {
         let _ = metadata;
         self.scan_file_pinned(artifact, content, target.expected_component)
             .await
+    }
+}
+
+/// Test-only: the token the grype scanner hands its registry client for a
+/// pull of `repo_key`, via the production minting path (GHSA-6cjp-mm5w-47wx).
+#[cfg(test)]
+impl GrypeScanner {
+    pub(crate) fn test_registry_token(&self, repo_key: &str) -> Option<String> {
+        self.registry_auth_env_for_repo(Some(repo_key))
+            .into_iter()
+            .find(|(k, _)| *k == "GRYPE_REGISTRY_AUTH_TOKEN")
+            .map(|(_, v)| v)
     }
 }
 
@@ -2664,6 +2726,208 @@ mod tests {
         // An unversioned component is still a component; only the empty name
         // is dropped.
         assert_eq!(packages[5].version, None);
+    }
+
+    // #6458: Grype 0.121.3 emits the simple id first and the compound
+    // declaration as a name. A clean package has no matches[].artifact.
+    #[test]
+    fn grype_inventory_keeps_conjunctive_licenses_6458() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+
+        let catalog = parse_cyclonedx_packages(
+            br#"{"components":[{
+                "type":"library","name":"dtf/joined","version":"1.0.0",
+                "purl":"pkg:composer/dtf/joined@1.0.0",
+                "licenses":[{"license":{"id":"ISC"}},{"license":{"name":"MIT AND PSF-2.0"}}]
+            }]}"#,
+        );
+        let (packages, truncated) = merge_inventory(catalog, vec![]);
+        assert!(!truncated);
+        assert_eq!(packages.len(), 1);
+        let license = packages[0].license.as_deref().unwrap();
+        assert_eq!(license, "ISC AND MIT AND LicenseRef-PSF-2.0");
+        assert_eq!(
+            license_standing(license, &["MIT".into()], &[]),
+            LicenseStanding::Denied
+        );
+    }
+
+    #[test]
+    fn cyclonedx_license_lists_6458() {
+        use serde_json::json;
+
+        let isc = json!({"license":{"id":"ISC"}});
+        let mit = json!({"license":{"id":"MIT"}});
+        let compound = json!({"license":{"name":"MIT AND PSF-2.0"}});
+        let exception = json!({"expression":"Apache-2.0 WITH LLVM-exception"});
+        let choice = json!({"expression":"MIT OR Apache-2.0"});
+        let free = json!({"license":{"name":"Public Domain"}});
+        for (licenses, expected) in [
+            (json!([compound, isc]), "MIT AND PSF-2.0"),
+            (json!([mit, isc]), "MIT AND ISC"),
+            (
+                json!([mit, exception]),
+                "MIT AND Apache-2.0 WITH LLVM-exception",
+            ),
+            (json!([mit, mit]), "MIT"),
+            (json!([mit, isc, mit]), "MIT AND ISC"),
+            (json!([isc, choice]), "ISC"),
+            (
+                json!([isc, {"license":{"name":"LicenseRef-Custom"}}]),
+                "ISC AND LicenseRef-Custom",
+            ),
+            (
+                json!([null, compound, {"license":{"id":""}}]),
+                "MIT AND PSF-2.0",
+            ),
+            (
+                json!([isc, {"license":{"name":"DocumentRef-a:LicenseRef-X"}}]),
+                "ISC AND DocumentRef-a:LicenseRef-X",
+            ),
+            (json!([choice, isc]), "MIT OR Apache-2.0"),
+            (json!([free, isc]), "Public Domain"),
+        ] {
+            assert_eq!(
+                cyclonedx_license(&json!({"licenses": licenses})).as_deref(),
+                Some(expected),
+                "{licenses}"
+            );
+        }
+        assert_eq!(cyclonedx_license(&json!({})), None);
+        assert_eq!(cyclonedx_license(&json!({"licenses":[null, {}]})), None);
+    }
+
+    #[test]
+    fn cyclonedx_preserves_visible_operands_and_policy_precedence_6458() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use serde_json::json;
+
+        // Grype can emit two names when the first expression contains
+        // an unknown identifier. Extending it would bypass an exact deny.
+        for first in [
+            "MIT AND CustomLicense",
+            "Apache-2.0 WITH Custom-exception",
+            "MIT AND PSF-2.0",
+            "MIT AND LicenseRef-Custom",
+        ] {
+            let component = json!({"licenses":[
+                {"license":{"name":first}}, {"license":{"name":"Zlib AND ISC"}}
+            ]});
+            let visible = cyclonedx_license(&component).unwrap();
+            let exact = [first.to_owned()];
+            assert_eq!(
+                license_standing(&visible, &exact, &[]),
+                LicenseStanding::Denied
+            );
+            assert_eq!(
+                license_standing(&visible, &[], &exact),
+                LicenseStanding::Accepted
+            );
+            assert_eq!(visible, first);
+        }
+
+        for first in ["MIT", "LicenseRef-Custom"] {
+            let component = json!({"licenses":[
+                {"license":{"name":first}}, {"license":{"id":"ISC"}}
+            ]});
+            let joined = cyclonedx_license(&component).unwrap();
+            assert_eq!(joined, format!("{first} AND ISC"));
+            let deny = [first.to_owned()];
+            for value in [first, joined.as_str()] {
+                assert_eq!(license_standing(value, &deny, &[]), LicenseStanding::Denied);
+            }
+
+            // Exact whole-expression rules take precedence over operand rules.
+            let exact = std::slice::from_ref(&joined);
+            assert_eq!(
+                license_standing(&joined, exact, exact),
+                LicenseStanding::Denied
+            );
+            assert_eq!(
+                license_standing(&joined, &deny, exact),
+                LicenseStanding::Accepted
+            );
+            assert_eq!(
+                license_standing(&joined, &[], &[first.to_owned()]),
+                LicenseStanding::Unlisted
+            );
+        }
+    }
+
+    #[test]
+    fn cyclonedx_join_preserves_normalized_reference_denials() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use serde_json::json;
+
+        let denied = ["LicenseRef-Custom".to_owned()];
+        for first in [
+            "LicenseRef-Custom.txt",
+            "LicenseRef-Custom.html",
+            "LicenseRef-Custom-",
+        ] {
+            let component = json!({"licenses":[
+                {"license":{"name":first}}, {"license":{"id":"MIT"}}
+            ]});
+            let joined = cyclonedx_license(&component).unwrap();
+            assert_eq!(joined, format!("{first} AND MIT"));
+            for value in [first, joined.as_str()] {
+                assert_eq!(
+                    license_standing(value, &denied, &[]),
+                    LicenseStanding::Denied,
+                    "{value}"
+                );
+            }
+            assert_eq!(
+                license_standing(&joined, &["LicenseRef-Other".into()], &[]),
+                LicenseStanding::Accepted
+            );
+        }
+    }
+
+    #[test]
+    fn cyclonedx_join_preserves_document_reference_denials() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use serde_json::json;
+
+        let reference = "DocumentRef-a:LicenseRef-X";
+        let component = json!({"licenses":[
+            {"license":{"name":reference}}, {"license":{"id":"MIT"}}
+        ]});
+        let joined = cyclonedx_license(&component).unwrap();
+        assert_eq!(joined, "DocumentRef-a:LicenseRef-X AND MIT");
+        for denied in [reference, "LicenseRef-X"] {
+            let rule = [denied.to_owned()];
+            for value in [reference, joined.as_str()] {
+                assert_eq!(license_standing(value, &rule, &[]), LicenseStanding::Denied);
+            }
+        }
+        assert_eq!(
+            license_standing(&joined, &["DocumentRef-b:LicenseRef-X".into()], &[]),
+            LicenseStanding::Accepted
+        );
+    }
+
+    #[test]
+    fn cyclonedx_unsupported_entries_do_not_discard_known_terms_6458() {
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        use serde_json::json;
+
+        let isc = json!({"license":{"id":"ISC"}});
+        let mit = json!({"license":{"id":"MIT"}});
+        for other in [
+            json!({"license":{"name":"Public Domain"}}),
+            json!({"expression":"MIT OR Apache-2.0"}),
+            json!({"license":{"name":"LicenseRef-"}}),
+        ] {
+            for licenses in [json!([isc, mit, other]), json!([isc, other, mit])] {
+                let joined = cyclonedx_license(&json!({"licenses": licenses})).unwrap();
+                assert_eq!(joined, "ISC AND MIT", "{licenses}");
+                assert_eq!(
+                    license_standing(&joined, &["MIT".into()], &[]),
+                    LicenseStanding::Denied
+                );
+            }
+        }
     }
 
     /// Syft names every catalogued FILE as a component whose `name` is its
@@ -3039,8 +3303,8 @@ mod tests {
             .get("GRYPE_REGISTRY_AUTH_TOKEN")
             .expect("scoped pull must inject a token");
         let claims = auth
-            .validate_access_token(token)
-            .expect("minted token must validate");
+            .scan_token_claims(token)
+            .expect("minted token must be a scan token");
         assert_eq!(claims.scan_pull_repo.as_deref(), Some("docker-private-a"));
     }
 
@@ -3516,36 +3780,80 @@ mod tests {
         );
     }
 
-    /// #1971 regression: a single-arch image body threaded into the builder
-    /// leaves the tag ref unchanged (passthrough) — identical to the no-body
-    /// path the existing tests assert.
-    #[test]
-    fn test_build_registry_image_ref_for_repo_single_arch_body_is_unchanged() {
-        let _env = EnvGuard::new();
-        let single_arch = br#"{"schemaVersion":2,"config":{"digest":"sha256:cfg"},"layers":[]}"#;
-        let a = make_test_artifact(
-            "nginx",
-            "application/vnd.oci.image.manifest.v1+json",
-            "v2/library/nginx/manifests/latest",
+    /// What grype is asked to scan, with no layers in local storage: the
+    /// digest of the stored bytes, whatever the path names, or an index's
+    /// child. A registry without that digest fails the scan.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grype_is_asked_for_the_stored_bytes_and_not_for_the_path() {
+        // Only the path part is compared, so the registry host does not matter.
+        let own = "a".repeat(64);
+        let other = format!("sha256:{}", "b".repeat(64));
+        let child = format!("sha256:{}", "c".repeat(64));
+        let image = r#"{"schemaVersion":2,"config":{
+            "mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:cfg","size":7},
+            "layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip",
+                       "digest":"sha256:l1","size":9}]}"#
+            .to_string();
+        let index = format!(
+            r#"{{"schemaVersion":2,"manifests":[{{"digest":"{child}",
+                "platform":{{"os":"linux","architecture":"amd64"}}}}]}}"#
         );
-        let with_body = GrypeScanner::build_registry_image_ref_for_repo(
-            &a,
-            "docker-local",
-            "local",
-            Some(single_arch),
-        )
-        .expect("ref must build");
-        let without_body =
-            GrypeScanner::build_registry_image_ref_for_repo(&a, "docker-local", "local", None)
-                .expect("ref must build");
-        assert_eq!(
-            with_body,
-            "localhost:8080/docker-local/library/nginx:latest"
+        let dir = tempfile::tempdir().expect("tempdir");
+        let asked = dir.path().join("asked");
+        let fake = dir.path().join("grype");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in registry:*) echo \"$1\" >> '{}' ;; *) exit 0 ;; esac\n\
+                 echo 'manifest unknown' >&2\n\
+                 exit 1\n",
+                asked.display()
+            ),
         );
-        assert_eq!(
-            with_body, without_body,
-            "single-arch body must be byte-for-byte identical to the no-body path"
-        );
+        let scanner = GrypeScanner::new(dir.path().to_string_lossy().into_owned())
+            .with_binary(Some(fake.clone()));
+
+        for (case, reference, body, wanted) in [
+            (
+                "another digest",
+                other.as_str(),
+                &image,
+                format!("sha256:{own}"),
+            ),
+            ("a tag", "1.0", &image, format!("sha256:{own}")),
+            ("an index", "1.0", &index, child.clone()),
+        ] {
+            let mut artifact = make_test_artifact(
+                "app",
+                "application/vnd.oci.image.manifest.v1+json",
+                &format!("v2/app/manifests/{reference}"),
+            );
+            artifact.checksum_sha256 = own.clone();
+            let body = Bytes::from(body.clone());
+            let target = ScanTarget {
+                artifact: &artifact,
+                repository_key: "docker-local",
+                repository_type: "local",
+                db: None,
+                storage: None,
+                manifest_body: Some(&body),
+                expected_component: None,
+                require_nonempty_catalog: false,
+                repository_format: Some("docker"),
+            };
+            let _ = std::fs::remove_file(&asked);
+            let result = scanner.scan_target(&target, None, &body).await;
+            let asked = std::fs::read_to_string(&asked).expect("grype was asked");
+            assert!(
+                asked
+                    .lines()
+                    .all(|line| line.ends_with(&format!("/docker-local/app@{wanted}"))),
+                "{case}: {asked}"
+            );
+            assert!(result.is_err(), "{case}: an unknown digest fails the scan");
+        }
     }
 
     /// Regression test for issue #1903 ("Cannot run Grype OCI scan on images

@@ -1,5 +1,5 @@
 {
- "_comment": "Fail-open sites per rule and file in backend/src production code; scripts/ci/check-fail-open.py check fails when one grows and `raises` when this file does (#6824). It only goes down.",
+ "_comment": "Fail-open sites per rule and file in backend/src and ak-gates production code; scripts/ci/check-fail-open.py check fails when one grows and `raises` when this file does (#6824). It only goes down.",
  "rules": {
   "status-sql": {
    "api/handlers/cocoapods.rs": 1,

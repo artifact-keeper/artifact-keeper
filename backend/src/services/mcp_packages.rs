@@ -18,7 +18,7 @@ use crate::formats::mcp::{
 };
 use crate::models::repository::RepositoryFormat;
 use crate::services::mcp_virtual_serve::{
-    hidden_member_shadow, serve_model, shadow_reason, HostedRow, ServeModel,
+    hidden_member_shadow, leaves_of, serve_model, shadow_reason, HostedRow, ServeModel,
 };
 use crate::storage::StorageLocation;
 
@@ -150,6 +150,38 @@ pub(crate) async fn principal_may_read(
         .await
 }
 
+/// Whether the principal may read every leaf member of the backing
+/// repository `repo`, by the rule a pull through the Virtual applies to each
+/// member: `public` and `internal` ones without a grant, `private` ones with
+/// `read`. `true` for a repository that is not a Virtual. A lookup walks every
+/// member, so its answer describes a member the caller cannot read as well
+/// (GHSA-x8m8-xf9j-gr58).
+pub(crate) async fn every_member_readable(
+    db: &PgPool,
+    repo: &BackingRepo,
+    user_id: Uuid,
+    is_admin: bool,
+) -> crate::error::Result<bool> {
+    use crate::services::repository_service::{RepoAccess, RepositoryService};
+    if is_admin || !repo.is_virtual() {
+        return Ok(true);
+    }
+    let private: Vec<Uuid> = leaves_of(db, repo.id)
+        .await
+        .map_err(|e| crate::error::AppError::Internal(e.detail()))?
+        .into_iter()
+        .filter(|m| !m.repo.visibility.allows_authenticated_read())
+        .map(|m| m.repo.id)
+        .collect();
+    if private.is_empty() {
+        return Ok(true);
+    }
+    let readable = RepositoryService::new(db.clone())
+        .repo_ids_user_can_access(&private, user_id, RepoAccess::READ)
+        .await?;
+    Ok(private.iter().all(|id| readable.contains(id)))
+}
+
 /// The `422 mcp_package_not_found` detail of a package whose backing
 /// repository the publisher cannot read. It names no repository and does not
 /// depend on whether the package exists.
@@ -171,7 +203,8 @@ pub fn unreadable_package_detail(pkg: &mcp::Package) -> String {
 /// Remote): the answer is now the same `422` whether the package exists or
 /// not. A caller who can read the repository keeps the precise answers.
 /// `open` resolves through the same backing repositories (#5452), so it is
-/// checked the same way.
+/// checked the same way. Behind a Virtual the publisher must be able to read
+/// every member as well ([`every_member_readable`]).
 pub async fn refuse_unreadable_backing(
     db: &PgPool,
     caller: &crate::api::middleware::auth::AuthExtension,
@@ -192,9 +225,13 @@ pub async fn refuse_unreadable_backing(
         let readable = match seen.get(&repo.id) {
             Some(r) => *r,
             None => {
-                let r = principal_may_read(db, caller, repo.id)
-                    .await
-                    .map_err(|e| McpError::Internal(e.to_string()))?;
+                let r = match principal_may_read(db, caller, repo.id).await {
+                    Ok(true) => {
+                        every_member_readable(db, repo, caller.user_id, caller.is_admin).await
+                    }
+                    other => other,
+                }
+                .map_err(|e| McpError::Internal(e.to_string()))?;
                 seen.insert(repo.id, r);
                 r
             }
@@ -2137,33 +2174,38 @@ pub(crate) async fn age_gate_verdict(
     existing_review: Option<Uuid>,
 ) -> Result<Option<GateOutcome>, ()> {
     use crate::services::age_gate_service::{
-        decide_age_gate_check, AgeGateCheckAction, AgeGateDecision, AgeGateService,
+        decide_age_gate_check, AgeGateCheckAction, AgeGateDecision, AgeGateReviewStatus,
+        AgeGateService,
     };
     let svc = ctx.age_gate.ok_or(())?;
     let meets =
         AgeGateService::meets_age_threshold(basis, params.age_gate_min_age_days, Utc::now());
-    match decide_age_gate_check(view, meets) {
+    let review_status = match decide_age_gate_check(view, meets) {
         AgeGateCheckAction::Allow
         | AgeGateCheckAction::AllowAlreadyApproved
         | AgeGateCheckAction::AllowAndAutoApprovePending => return Ok(None),
-        AgeGateCheckAction::BlockRejected
-        | AgeGateCheckAction::BlockAndResetReview
-        | AgeGateCheckAction::BlockAndRequestReview => {}
-    }
-    let review_id = if ctx.record_reviews {
+        AgeGateCheckAction::BlockRejected => AgeGateReviewStatus::Rejected,
+        AgeGateCheckAction::BlockAndResetReview | AgeGateCheckAction::BlockAndRequestReview => {
+            AgeGateReviewStatus::Pending
+        }
+    };
+    let (review_id, review_status) = if ctx.record_reviews {
         match svc
             .check(params, package, version, recorded_basis)
             .await
             .map_err(|_| ())?
         {
             AgeGateDecision::Allow => return Ok(None),
-            AgeGateDecision::Block { review_id, .. } => Some(review_id),
+            AgeGateDecision::Block {
+                review_id, status, ..
+            } => (Some(review_id), status),
         }
     } else {
-        existing_review
+        (existing_review, review_status)
     };
     Ok(Some(GateOutcome::AgeGate {
         review_id,
+        review_status,
         min_age_days: i64::from(params.age_gate_min_age_days),
         requested_age_days: basis.map(|b| AgeGateService::package_age_days(b, Utc::now())),
     }))
@@ -2942,6 +2984,11 @@ mod tests {
         assert_eq!(children[1].platform, "linux/arm64/v8");
         let gate = gate_digest_for(&bytes, &d('f'));
         assert!(gate == d('a') || gate == d('b'));
+        // A config without layers does not make it an image.
+        let mut with_config = body.clone();
+        with_config["config"] = serde_json::json!({"digest": d('e')});
+        let with_config = serde_json::to_vec(&with_config).unwrap();
+        assert_eq!(gate_digest_for(&with_config, &d('f')), gate);
         assert_eq!(gate_digest_for(b"{}", "sha256:x"), "sha256:x");
         assert!(index_children(b"not json").is_empty());
         assert!(index_children(b"{}").is_empty());

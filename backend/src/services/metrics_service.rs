@@ -137,7 +137,7 @@ pub fn install_otel_recorder(otel: impl metrics::Recorder + Send + Sync + 'stati
 /// Count one HTTP connection closed because the client did not deliver a
 /// complete request head within `HTTP_HEADER_READ_TIMEOUT_SECS` (#4665): a
 /// slow or stalled client, the slow-loris shape. Idle keep-alive connections
-/// closed by the same timer are not counted.
+/// closed by `HTTP_KEEP_ALIVE_TIMEOUT_SECS` are not counted.
 pub fn record_http_header_read_timeout() {
     counter!("ak_http_header_read_timeouts_total").increment(1);
 }
@@ -490,6 +490,9 @@ pub fn record_artifact_downloads(repo_key: &str, format: &str, count: u64) {
 /// every proxied `HEAD`) with `hit`, `miss` and `negative_hit`. Before
 /// #5322 only the buffered path counted, so streamed serves never moved the
 /// counter. A cache-only probe that falls through to a fetch counts once.
+/// The cache-only Maven SHA-1 probe for a JAR's checksum header does not
+/// count. A HEAD that then fetches an uncached sidecar still counts that
+/// separate buffered lookup.
 ///
 ///   * `hit` -- valid cached body returned to the caller
 ///   * `miss` -- streaming path: no servable entry (absent, evicted, or stale
@@ -717,6 +720,66 @@ pub fn register_conda_index_counters() {
     counter!("ak_conda_index_remark_failures_total").increment(0);
 }
 
+/// The `reason` values of `ak_ldap_reconcile_refused_total` (#7505).
+pub const LDAP_RECONCILE_REFUSAL_REASONS: [&str; 5] = [
+    "deactivate_cap",
+    "deactivate_last_admin",
+    "demote_cap",
+    "demote_last_admin",
+    "group_removal_cap",
+];
+
+/// An LDAP reconcile pass left a provider's batch unapplied (#7505). The pass
+/// refuses again every hour until someone acts, so any increase is worth an
+/// alert. `reason` is one of [`LDAP_RECONCILE_REFUSAL_REASONS`], `provider`
+/// is the LDAP provider's name, bounded by the configured providers.
+pub fn record_ldap_reconcile_refusal(provider: &str, reason: &'static str) {
+    counter!(
+        "ak_ldap_reconcile_refused_total",
+        "provider" => provider.to_string(),
+        "reason" => reason
+    )
+    .increment(1);
+}
+
+/// A successful group sync of one user by an LDAP reconcile pass (#7505),
+/// whether or not it changed a membership.
+pub fn record_ldap_reconcile_users_resynced(provider: &str) {
+    counter!(
+        "ak_ldap_reconcile_users_resynced_total",
+        "provider" => provider.to_string()
+    )
+    .increment(1);
+}
+
+/// Publish a provider's LDAP reconcile series at 0 at the start of a pass
+/// (#7505), so an alert on `increase()` sees the first refusal.
+/// `increment(0)` creates a series without changing it.
+pub fn register_ldap_reconcile_counters(provider: &str) {
+    metrics::describe_counter!(
+        "ak_ldap_reconcile_refused_total",
+        "Provider batches an LDAP reconcile pass refused to apply (deactivations, admin \
+         demotions or group membership removals), by provider and reason."
+    );
+    metrics::describe_counter!(
+        "ak_ldap_reconcile_users_resynced_total",
+        "Successful group syncs of a user by an LDAP reconcile pass, changed or not, by provider."
+    );
+    for reason in LDAP_RECONCILE_REFUSAL_REASONS {
+        counter!(
+            "ak_ldap_reconcile_refused_total",
+            "provider" => provider.to_string(),
+            "reason" => reason
+        )
+        .increment(0);
+    }
+    counter!(
+        "ak_ldap_reconcile_users_resynced_total",
+        "provider" => provider.to_string()
+    )
+    .increment(0);
+}
+
 /// Record a lookup against the npm attestation negative cache (#3764),
 /// which memoises the `404`s that `npm audit signatures` provokes on the
 /// `/-/npm/v1/attestations/{pkg}@{ver}` proxy path.
@@ -762,7 +825,9 @@ pub fn record_age_gate_blocked_request(repo_key: &str, format: &str) {
 /// which the age gate withheld at least one version. Incremented once per
 /// affected fetch — not once per withheld version — so it stays a
 /// request-rate signal (how often listings are filtered) rather than a
-/// version-volume signal. Same bounded-label contract as
+/// version-volume signal. An npm packument served from the computed-packument
+/// cache counts once, when it is computed, not on every hit (#7400). Same
+/// bounded-label contract as
 /// [`record_age_gate_blocked_request`].
 pub fn record_age_gate_filtered_metadata(repo_key: &str, format: &str) {
     counter!("ak_age_gate_filtered_metadata_total", "repository" => repo_key.to_string(), "format" => format.to_string()).increment(1);

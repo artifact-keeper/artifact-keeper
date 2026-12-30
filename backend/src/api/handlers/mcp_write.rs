@@ -27,7 +27,7 @@ use super::mcp::{
 };
 use super::proxy_helpers::RepoInfo;
 use crate::api::extractors::RequestBaseUrl;
-use crate::api::middleware::auth::AuthExtension;
+use crate::api::middleware::auth::{ticket_minter, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::mcp::{self as fmt, McpError, RegistryState, ServerStatus};
 use crate::services::audit_service::AuditAction;
@@ -324,6 +324,11 @@ pub async fn ticket_bundle_urls(
     let Some(auth) = auth else {
         return;
     };
+    // A caller that is itself a download ticket gets no further tickets, and
+    // the ticket of any other ends with its credential (GHSA-232w-gqv5-g79g).
+    let Ok(minter) = ticket_minter(auth) else {
+        return;
+    };
     let Some(packages) = entry
         .pointer_mut("/server/packages")
         .and_then(|p| p.as_array_mut())
@@ -343,6 +348,7 @@ pub async fn ticket_bundle_urls(
                 &state.db,
                 auth.user_id,
                 &auth.allowed_repo_ids,
+                &minter,
                 "mcpb-download",
                 Some(&path),
                 BUNDLE_TICKET_TTL_SECS,
@@ -477,8 +483,8 @@ fn unchecked_packages(
 /// Which checks a caller of `/validate` gets: the version-taken check for a
 /// repository holder (it would otherwise reveal a held version), package
 /// resolution for an authenticated caller who may read every mapped backing
-/// repository (it would otherwise reveal what a private backing repository
-/// holds).
+/// repository and every member of a mapped Virtual (it would otherwise reveal
+/// what a private one holds).
 async fn validate_scope(
     state: &SharedState,
     auth: Option<&AuthExtension>,
@@ -495,10 +501,13 @@ async fn validate_scope(
         surface::audience(&state.db, Some(a), repo.id).await == fmt::GateAudience::ReasonGated;
     let mut packages = true;
     for backing in settings.repos.values() {
-        if !matches!(
-            mcp_packages::caller_may_map(&state.db, a, backing.id).await,
-            Ok(true)
-        ) {
+        let readable = match mcp_packages::caller_may_map(&state.db, a, backing.id).await {
+            Ok(true) => {
+                mcp_packages::every_member_readable(&state.db, backing, a.user_id, a.is_admin).await
+            }
+            other => other,
+        };
+        if !matches!(readable, Ok(true)) {
             packages = false;
             break;
         }
@@ -1785,6 +1794,10 @@ async fn download_bundle(
         .storage_for_repo(&repo.storage_location())
         .map_err(internal)?;
     let stream = storage.get_stream(&key).await.map_err(internal)?;
+    let stream = crate::storage::verify::verify_row_serve(stream, &sha, file, size, false, || {
+        format!("{repo_key}/{name}/{version}/{file}")
+    })
+    .await?;
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/zip")

@@ -13,6 +13,7 @@ fn options() -> RestoreOptions {
         target_repository_id: None,
         allow_unverified_archive: false,
         actor: None,
+        rebind_identities_by_name: false,
     }
 }
 
@@ -133,7 +134,7 @@ async fn depth_archive_roundtrip_preserves_content_and_refuses_conflicts_4216() 
         assert_eq!(bytes, expected);
         let (status, xml) = native(&f, "GET", &format!("{root}/repodata/repomd.xml"), "").await;
         assert_eq!(status, StatusCode::OK);
-        assert!(String::from_utf8_lossy(&xml).contains("repodata/primary.xml.gz"));
+        assert!(String::from_utf8_lossy(&xml).contains("-primary.xml.gz\"/>"));
         let (status, primary) =
             native(&f, "GET", &format!("{root}/repodata/primary.xml.gz"), "").await;
         assert_eq!(status, StatusCode::OK);
@@ -520,6 +521,7 @@ async fn strict_restore_adds_no_subtransaction_per_row_4216() {
         &content,
         true,
         &IdentityRemap::default(),
+        &mut HeldBack::new(false),
     )
     .await
     .unwrap();

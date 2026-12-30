@@ -312,6 +312,43 @@ pub(crate) async fn publish_native(
     }
 }
 
+/// A hosted PyPI row stored under `name` for a file named after another
+/// project, as older data can hold one (uploads refuse it, #7406). Returns its
+/// id, as [`PublishedPackage::artifact_ids`].
+pub(crate) async fn seed_legacy_pypi_row(
+    fx: &Fixture,
+    repo_id: Uuid,
+    name: &str,
+    version: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Vec<Uuid> {
+    let path = format!("{name}/{version}/{filename}");
+    let id = tdh::seed_live_row(
+        &fx.pool,
+        repo_id,
+        (name, version, &path),
+        &sha256_hex(bytes),
+        bytes.len() as i64,
+        "application/octet-stream",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO artifact_metadata (artifact_id, format, metadata) VALUES ($1, 'pypi', $2)",
+    )
+    .bind(id)
+    .bind(serde_json::json!({
+        "name": name,
+        "normalized_name": name,
+        "version": version,
+        "filename": filename,
+    }))
+    .execute(&fx.pool)
+    .await
+    .expect("seed pypi metadata");
+    vec![id]
+}
+
 /// `(name, version, path)` as stored for `ids`, in `ids` order.
 pub(crate) async fn artifact_columns(
     pool: &sqlx::PgPool,
@@ -494,24 +531,17 @@ pub(crate) async fn mock_upstream(
     pypi_filename: Option<&str>,
 ) -> MockUpstream {
     let (server, ssrf) = tdh::non_loopback_mock_server().await;
-    let (_, filename) = native_file(format, name, version, b"", pypi_filename);
-    wiremock::Mock::given(wiremock::matchers::method("GET"))
-        .respond_with(PackageResponder {
-            format: format.to_string(),
-            name: name.to_string(),
-            version: version.to_string(),
-            filename,
-            body: body.to_vec(),
-            base: server.uri(),
-        })
-        .mount(&server)
-        .await;
-    sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2")
-        .bind(server.uri())
-        .bind(remote_id)
-        .execute(&fx.pool)
-        .await
-        .expect("point remote at mock upstream");
+    serve_package(
+        &server,
+        fx,
+        format,
+        remote_id,
+        name,
+        version,
+        body,
+        pypi_filename,
+    )
+    .await;
     let cache = tempfile::tempdir().expect("proxy cache dir");
     let cache_path = cache.path().to_str().expect("utf-8 cache path");
     let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), cache_path);
@@ -522,6 +552,61 @@ pub(crate) async fn mock_upstream(
         _ssrf: ssrf,
         _cache: cache,
     }
+}
+
+/// A second upstream beside `first`, for another Remote of the same Virtual.
+/// It listens on `first`'s address, which is what `first`'s SSRF guard allows,
+/// so `first` has to outlive it.
+pub(crate) async fn second_upstream(
+    first: &MockUpstream,
+    fx: &Fixture,
+    format: &str,
+    remote_id: Uuid,
+    name: &str,
+    version: &str,
+    body: &[u8],
+) -> wiremock::MockServer {
+    let listener = std::net::TcpListener::bind((first.server.address().ip(), 0))
+        .expect("bind second wiremock listener");
+    let server = wiremock::MockServer::builder()
+        .listener(listener)
+        .start()
+        .await;
+    serve_package(&server, fx, format, remote_id, name, version, body, None).await;
+    server
+}
+
+/// Mount the package on `server` and make it the upstream of the public
+/// Remote `remote_id`.
+#[allow(clippy::too_many_arguments)]
+async fn serve_package(
+    server: &wiremock::MockServer,
+    fx: &Fixture,
+    format: &str,
+    remote_id: Uuid,
+    name: &str,
+    version: &str,
+    body: &[u8],
+    pypi_filename: Option<&str>,
+) {
+    let (_, filename) = native_file(format, name, version, b"", pypi_filename);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(PackageResponder {
+            format: format.to_string(),
+            name: name.to_string(),
+            version: version.to_string(),
+            filename,
+            body: body.to_vec(),
+            base: server.uri(),
+        })
+        .mount(server)
+        .await;
+    sqlx::query("UPDATE repositories SET upstream_url = $1, is_public = true WHERE id = $2")
+        .bind(server.uri())
+        .bind(remote_id)
+        .execute(&fx.pool)
+        .await
+        .expect("point remote at mock upstream");
 }
 
 #[cfg(ak_test_shard = "handlers-3")]

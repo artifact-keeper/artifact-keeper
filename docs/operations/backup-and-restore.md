@@ -136,17 +136,56 @@ for example a fresh install. That server has its own bootstrap `admin` and
 its own seeded roles, each created with a random id. Before inserting any row,
 a restore matches archived users by `username`, roles by `name` and groups by
 `name` against the rows the server already has (#5856). When one exists under
-another id, every archived row that refers to it (a repository's
-`created_by`, an artifact's `uploaded_by`, `user_roles`, `role_assignments`,
-group members, fine-grained `permissions` of a user or group, webhooks, API
-tokens, and so on) is restored pointing at the existing row.
+another id, every archived row that records who did something (a
+repository's `created_by`, an artifact's `uploaded_by`, a webhook's
+`created_by`, and so on) is restored pointing at the existing row.
+
+An archived user or group whose id still exists on the target, under a new
+name, is not matched by name at all: it is the same row, and the archive's
+rows restore onto it by id.
+
+The rows that grant a matched user or group access are a different matter:
+a user's API tokens and their repository limits, `user_roles`,
+`role_assignments`, group memberships and fine-grained `permissions`, and a
+group's members and `permissions`. A matching name does not show that the
+live row is the one the archive was taken for; the archived user or group
+may have been deleted and the name given to someone else since
+(GHSA-mchp-g5mw-mfrx). By default a restore leaves those rows out. It stays
+`completed`, lists them per table with a row count and the archived
+usernames and group names in `identity_rows_skipped`, and writes one
+`RESTORE_IDENTITY_ROWS_SKIPPED` audit event with the same summary. The rows
+themselves, token hashes included, are never logged. An API token of
+another user that was minted with a left-out token is restored without its
+link to that token.
+
+When the accounts and groups are known to be the same, for example a fresh
+install whose `admin` should keep the archived `admin`'s roles, set
+`"rebind_identities_by_name": true` in the restore request. Roles, group
+memberships and permissions then carry over on the name. An API token
+carries over only when the archived user's email equals the live account's,
+ignoring case; otherwise it is left out and listed as above. A fresh
+install's `admin` is created with the email `admin@localhost`, so the
+archived `admin`'s API tokens carry over only if, before the restore, you
+set the target `admin`'s email to the archived `admin`'s email. Otherwise
+issue new tokens after the restore.
+
+Roles are matched by name whatever the option says: an archived role
+assignment that names a role the target also has (a seeded role such as
+`developer`, or a custom role created under the same name) is restored
+pointing at the target's role, with the target's definition of what that
+role may do. Check custom roles of the same name on both servers before a
+restore.
 
 The existing row itself is kept as it is. In particular the target's `admin`
-keeps its own password, and it takes over everything the archived `admin`
-owned, including the archived `admin`'s API tokens. Revoke those after the
-restore if the target's `admin` is not meant to hold them. Archived users
-that do not exist on the target are restored with their archived ids and
-password hashes.
+keeps its own password.
+
+**A restore brings back deleted accounts.** An archived user that does not
+exist on the target, under its id or its username, is restored with its
+archived id, password hash, admin flag, roles, group memberships and API
+tokens, which then work again. That is what restoring a backup means, but it
+also undoes an offboarding done since the backup. After restoring an older
+backup, review the users list and delete or deactivate any account that
+should stay removed, and revoke its tokens.
 
 ## A restore that stops partway
 

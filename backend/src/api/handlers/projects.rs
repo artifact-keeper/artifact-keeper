@@ -149,10 +149,15 @@ pub const PROJECT_ADMIN_ACTIONS: [&str; 4] = ["admin", "read", "write", "delete"
 /// `is_admin`, so with the admin arm first a repository-restricted admin token
 /// administered every project (GHSA-8jr5-m466-gr96).
 pub(crate) fn project_admin_allowed(auth: &AuthExtension, has_project_admin_grant: bool) -> bool {
-    matches!(
+    let token_is_unrestricted = matches!(
         auth.access_scope(),
         crate::models::access_scope::AccessScope::Admin
-    ) && (auth.is_admin || has_project_admin_grant)
+    );
+    ak_gates::access::project_admin_allowed(
+        token_is_unrestricted,
+        auth.is_admin,
+        has_project_admin_grant,
+    )
 }
 
 /// Gate for the per-project management endpoints (#2473): an unrestricted
@@ -598,12 +603,9 @@ pub async fn delete_project(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-    sqlx::query("DELETE FROM permissions WHERE target_type = 'project' AND target_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
+    // The project row goes first (#7228): its delete waits for a rule write
+    // that holds the row, so the rule DELETE below, a new statement, sees
+    // that rule and takes it too.
     let result = sqlx::query("DELETE FROM projects WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -614,6 +616,12 @@ pub async fn delete_project(
         let _ = tx.rollback().await;
         return Err(AppError::NotFound("Project not found".to_string()));
     }
+
+    sqlx::query("DELETE FROM permissions WHERE target_type = 'project' AND target_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     tx.commit()
         .await

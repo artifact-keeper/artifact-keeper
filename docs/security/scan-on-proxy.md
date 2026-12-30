@@ -80,7 +80,7 @@ Responses:
 | Vulnerable, record-only | `200` | `X-AK-Scan: recorded` |
 | Vulnerable and blocked by the policy | `403` | `{"error": "scan_blocked", "file": ...}` |
 | No conclusive verdict under fail-closed | `423` | `{"error": "scan_pending", "file": ...}`; retry later |
-| Scan still queued or running under fail-closed, npm tarball routes | `503` | The same `scan_pending` body with `Retry-After: 5`; see [Clients that do not retry a `423`](#clients-that-do-not-retry-a-423) |
+| Scan still queued or running under fail-closed, npm tarball and Cargo download routes | `503` | The same `scan_pending` body with `Retry-After: 5`; see [Clients that do not retry a `423`](#clients-that-do-not-retry-a-423) |
 | Scan configuration unreadable (database fault) | `503` | Retry later; never served unscanned |
 | Requested through the generic download route instead of the format route | `403` | `{"error": "scan_on_proxy_route_required", "file": ..., "handler": ...}`; see [The generic download route](#the-generic-download-route) |
 
@@ -177,10 +177,16 @@ zip, blocks it), and it must catalog it before a `clean` verdict counts.
 A coordinate the pin file cannot carry exactly (a space, a quote, a newline)
 is inconclusive and not scanned.
 
-The archive is still graded on what it contains too: the requirements in a
-module's `go.mod`, a `composer.lock` or `installed.json` shipped in a dist,
-a `conanfile.txt` or `conan.lock` in a recipe's sources, a binary in a
-package, a vendored package of any ecosystem the engine recognises. CocoaPods
+The archive is still graded on what it contains too: a `composer.lock` or
+`installed.json` shipped in a dist, a `conanfile.txt` or `conan.lock` in a
+recipe's sources, a binary in a package, a vendored package of any ecosystem
+the engine recognises. A Go module zip is the exception for dependency files
+(#7574): its `go.mod`, `go.sum`, any other ecosystem's lockfile or manifest and
+its `.github` YAML files are removed from the scan workspace first. A `require`
+line names a minimum version, not a package the zip ships. The consumer's build
+selects the version of each module, and the zip of that version is graded on
+its own coordinate when it is pulled through the Remote. A module zip is still
+graded on its own coordinate and on the binaries and archives it bundles. CocoaPods
 and Swift have no pin and are graded on their contents alone: a scan that ran
 to completion and found nothing is `clean`, recorded with how many components
 were cataloged (often `0`) and reused like any other verdict. See
@@ -452,16 +458,22 @@ A `423 scan_pending` therefore means what its body says: retry shortly. A retry
 to the same backend while the scan runs joins it, and one after the scan ends gets
 its verdict: the file is served, or `403` if the verdict blocks it. A
 `fail_closed` repository still serves no byte without a verdict. If another verdict
-is recorded for the same bytes while a scan runs, that one stands, and requests
-waiting on the scan get `423`, then that verdict on their retry.
+is recorded for the same bytes while a scan runs, the scan replaces it only when it
+found something at least as severe (more severe, if only this scan could not read the
+whole archive), or when that verdict does not block. Otherwise
+that verdict stands, and requests waiting on the scan get `423`, then that verdict on
+their retry. Two scans that say the same both count.
 
 #### Clients that do not retry a `423`
 
-npm retries a `503` but not a `423`. The npm tarball routes
-(`/npm/{key}/{package}/-/{file}`, scoped or not, Remote and Virtual) answer `503` with `Retry-After: 5` and the same `scan_pending` body
-when the refusal is one a retry resolves:
+npm retries a `503` but not a `423`, and Cargo fails the build on a `423`
+while it retries a `503` (`net.retry`). The npm tarball routes
+(`/npm/{key}/{package}/-/{file}`, scoped or not, Remote and Virtual) and the
+Cargo download route (`/cargo/{key}/api/v1/crates/{name}/{version}/download`,
+Remote and Virtual, #7261) answer `503` with `Retry-After: 5` and the same
+`scan_pending` body when the refusal is one a retry resolves:
 
-| Why the request was refused | npm tarball routes | Every other route |
+| Why the request was refused | npm tarball and Cargo download routes | Every other route |
 | --- | --- | --- |
 | The scan was still queued or running at one of the limits above, or there was no room to start it | `503`, `Retry-After: 5` | `423` |
 | No scanner, a scan that failed, a file over the 200 MiB cap | `423` | `423` |
@@ -475,14 +487,17 @@ first retry arrives while a queued scan still has its place. An install that is
 refused three times fails with `503`, not `423`.
 
 These responses are `5xx`, so they count in whatever watches the server error
-rate; the gate's own metrics still label them `inconclusive` / `locked`. Other
-formats' routes are unchanged.
+rate; the gate's own metrics still label them `inconclusive` / `locked`. All
+other routes keep the `423`. When the client is another Artifact Keeper
+instance with a Remote pointing here, its upstream circuit counts the `503` as
+a failure (`CallOutcome::of_status`), where a `423` counted as a success, so a
+run of pending scans can open that instance's circuit for this upstream.
 
 The table of scans belongs to one backend process:
 
-- A retry that reaches another replica starts a second scan there. Both record a
-  verdict for the digest, and whichever finishes second gets `423` and reads the
-  first one's verdict on retry.
+- A retry that reaches another replica starts a second scan there. The one
+  that finishes second compares its verdict with the first one's, as described above:
+  it answers with its own verdict, or with `423` when the first one is stricter.
 - A restart loses whatever was queued or running, and the next pull starts it
   again. Scans do not hold up a shutdown; a request still waiting on one does, for
   as long as its wait lasts, as any in-flight request does.
@@ -903,6 +918,13 @@ coordinate: an operating-system package of a release, or a Go, Composer or Conan
 coordinate. For the other formats (npm, PyPI, Cargo and the rest) a rescan's `clean`
 replaces a blocking verdict when it cataloged at least as many components as any
 earlier scan of the same bytes.
+
+A Go module zip in a Go Remote is rescanned as the `module@version` its cache path
+names, prepared exactly as for a pull, so its own `go.mod` requirements are not
+graded and a rescan can clear a verdict that counted them (#7574). When the zip is
+not that module version, the rescan is inconclusive (`RESCAN_REQUEST_PINNED`) and
+the engine is not run. A Go module zip cached by a Remote of another format is still
+rescanned as an ordinary file.
 
 **Hosted operating-system packages.** An upload to a hosted Debian, RPM or Alpine
 repository is graded on a release from one of these, in this order:

@@ -41,6 +41,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use sha2::Sha256;
@@ -254,8 +255,18 @@ fn credential_tag(username: &str, password: &str) -> Tag {
 
 #[derive(Debug, Clone, Copy)]
 struct SuccessEntry {
-    user_id: Uuid,
+    bind: CachedBind,
     expires_at: Instant,
+}
+
+/// Who a cached credential signed in as, and the provider configuration that
+/// accepted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CachedBind {
+    user_id: Uuid,
+    provider_id: Uuid,
+    /// `ldap_configs.updated_at` as read before the bind.
+    provider_updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -331,7 +342,7 @@ impl Drop for BindFlight {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Precheck {
     /// A still-valid successful bind for this exact credential.
-    Cached(Uuid),
+    Cached(CachedBind),
     /// This exact credential already failed and the negative entry is live.
     CachedFailure,
     /// The per-username distinct-failure cap is reached; do not bind.
@@ -448,7 +459,7 @@ impl Cache {
     ) -> Precheck {
         self.prune(now);
         if let Some(entry) = self.success.get(tag) {
-            return Precheck::Cached(entry.user_id);
+            return Precheck::Cached(entry.bind);
         }
         if self.failure.contains_key(tag) {
             return Precheck::CachedFailure;
@@ -478,7 +489,7 @@ impl Cache {
     pub(crate) fn record_success(
         &mut self,
         tag: Tag,
-        user_id: Uuid,
+        bind: CachedBind,
         settings: &Settings,
         now: Instant,
     ) {
@@ -489,7 +500,7 @@ impl Cache {
         self.success.insert(
             tag,
             SuccessEntry {
-                user_id,
+                bind,
                 expires_at: now + settings.success_ttl,
             },
         );
@@ -554,7 +565,8 @@ impl Cache {
     /// the user is deactivated or deleted, so the next request re-reads
     /// `is_active` and cannot be served by a pre-deactivation bind.
     pub(crate) fn invalidate_user(&mut self, user_id: Uuid) {
-        self.success.retain(|_, entry| entry.user_id != user_id);
+        self.success
+            .retain(|_, entry| entry.bind.user_id != user_id);
 
         let affected: Vec<String> = self
             .failure
@@ -723,6 +735,21 @@ async fn load_enabled_provider(
     Ok(Some((row, bind_password)))
 }
 
+/// Whether the provider that accepted `bind` is still enabled and has not been
+/// edited since. A cached credential must not outlive the directory
+/// configuration that vouched for it.
+async fn provider_unchanged(db: &PgPool, bind: &CachedBind) -> Result<bool, AppError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM ldap_configs \
+         WHERE id = $1 AND is_enabled = true AND updated_at = $2)",
+    )
+    .bind(bind.provider_id)
+    .bind(bind.provider_updated_at)
+    .fetch_one(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
 async fn check_login_budget(username: &str) -> Result<(), u64> {
     let Some(state) = rate_limit() else {
         // No router installed the shared limiter (unit tests, hand-built
@@ -832,10 +859,38 @@ pub(crate) async fn try_authenticate_with_settings(
             Err(precheck) => precheck,
         };
         match precheck {
-            Precheck::Cached(user_id) => {
-                return revalidate_cached(auth_service, user_id, &tag, username, path, method)
+            Precheck::Cached(bind) => match provider_unchanged(auth_service.db(), &bind).await {
+                Ok(true) => {
+                    return revalidate_cached(
+                        auth_service,
+                        bind.user_id,
+                        &tag,
+                        username,
+                        path,
+                        method,
+                    )
                     .await;
-            }
+                }
+                // Disabled, deleted or edited since the bind: forget the
+                // entry and decide as for a credential not seen before, which
+                // refuses a provider that is off and binds against one that
+                // changed.
+                Ok(false) => {
+                    cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove_success(&tag);
+                    continue;
+                }
+                Err(error) => {
+                    tracing::error!(
+                        user_id = %bind.user_id,
+                        error = %error,
+                        "Failed to re-check the provider of an LDAP Basic-auth cache hit; refusing"
+                    );
+                    return Outcome::Unavailable;
+                }
+            },
             Precheck::CachedFailure => {
                 audit_failure(auth_service.db(), username, path, method, "cached_failure").await;
                 return Outcome::Invalid;
@@ -1004,7 +1059,12 @@ async fn authenticate_uncached(
         }
     };
 
-    record_success(tag, user.id, settings, Instant::now());
+    let bind = CachedBind {
+        user_id: user.id,
+        provider_id: row.id,
+        provider_updated_at: row.updated_at,
+    };
+    record_success(tag, bind, settings, Instant::now());
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1119,11 +1179,11 @@ async fn sync_directory_user(
     Ok(user)
 }
 
-fn record_success(tag: &Tag, user_id: Uuid, settings: &Settings, now: Instant) {
+fn record_success(tag: &Tag, bind: CachedBind, settings: &Settings, now: Instant) {
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .record_success(*tag, user_id, settings, now);
+        .record_success(*tag, bind, settings, now);
 }
 
 fn record_failure(
@@ -1283,6 +1343,14 @@ mod tests {
         );
     }
 
+    fn bind_for(user_id: Uuid) -> CachedBind {
+        CachedBind {
+            user_id,
+            provider_id: Uuid::nil(),
+            provider_updated_at: DateTime::UNIX_EPOCH,
+        }
+    }
+
     #[test]
     fn test_success_cache_round_trip_and_ttl() {
         let mut cache = Cache::default();
@@ -1292,10 +1360,10 @@ mod tests {
         let now = Instant::now();
 
         assert_eq!(cache.precheck(&tag, "alice", &s, now), Precheck::Proceed);
-        cache.record_success(tag, user_id, &s, now);
+        cache.record_success(tag, bind_for(user_id), &s, now);
         assert_eq!(
             cache.precheck(&tag, "alice", &s, now + Duration::from_secs(1)),
-            Precheck::Cached(user_id)
+            Precheck::Cached(bind_for(user_id))
         );
         assert_eq!(
             cache.precheck(&tag, "alice", &s, now + s.success_ttl),
@@ -1381,7 +1449,7 @@ mod tests {
         let user_id = Uuid::new_v4();
         let good = credential_tag_with_key(b"k", "alice", "good");
         let bad = credential_tag_with_key(b"k", "alice", "bad");
-        cache.record_success(good, user_id, &s, now);
+        cache.record_success(good, bind_for(user_id), &s, now);
         cache.record_failure(bad, "alice", Some(user_id), &s, now);
         assert_eq!(cache.success_len(), 1);
         assert_eq!(cache.failure_len(), 1);
@@ -1504,6 +1572,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
         let dir = std::env::temp_dir().join(format!("ph-5484-ldap-{}", Uuid::new_v4()));
         let state = test_db_helpers::build_state(pool.clone(), dir.to_string_lossy().as_ref());
 
@@ -1568,6 +1637,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
 
         let suffix = Uuid::new_v4().simple().to_string();
         let username = format!("ldapbasic{suffix}");
@@ -1698,6 +1768,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
 
         let suffix = Uuid::new_v4().simple().to_string();
         let username = format!("ldapmissing{suffix}");
@@ -1772,6 +1843,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
 
         let suffix = Uuid::new_v4().simple().to_string();
         let username = format!("ldapcap{suffix}");
@@ -2029,6 +2101,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
         let suffix = Uuid::new_v4().simple().to_string();
         let dir_user = format!("ldapfmt{suffix}");
         let local_user = format!("localfmt{suffix}");
@@ -2177,6 +2250,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
         let suffix = Uuid::new_v4().simple().to_string();
         let dir_user = format!("ldaptotpfmt{suffix}");
         let dn = format!("uid={dir_user},ou=people,{BASE}");
@@ -2245,6 +2319,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
         let suffix = Uuid::new_v4().simple().to_string();
         let dir_user = format!("ldappad{suffix}");
         let dn = format!("uid={dir_user},ou=people,{BASE}");
@@ -2367,6 +2442,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
         let suffix = Uuid::new_v4().simple().to_string();
         let denied_user = format!("ldapguarddenied{suffix}");
         let allowed_user = format!("ldapguardallowed{suffix}");
@@ -2567,6 +2643,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
         let suffix = Uuid::new_v4().simple().to_string();
         let username = format!("ldaplock{suffix}");
         let dn = format!("uid={username},ou=people,{BASE}");
@@ -2622,6 +2699,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
         let suffix = Uuid::new_v4().simple().to_string();
         let username = format!("ldappar{suffix}");
         let dn = format!("uid={username},ou=people,{BASE}");
@@ -2655,6 +2733,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
         let suffix = Uuid::new_v4().simple().to_string();
         let username = format!("ldapdown{suffix}");
         let dn = format!("uid={username},ou=people,{BASE}");
@@ -2702,6 +2781,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
         let suffix = Uuid::new_v4().simple().to_string();
         let username = format!("ldapsvc{suffix}");
         let dn = format!("uid={username},ou=people,{BASE}");
@@ -2759,6 +2839,95 @@ mod tests {
         cleanup(&pool, provider_id, &username).await;
     }
 
+    /// A cached credential stops working as soon as its provider is disabled
+    /// or deleted, and is bound again after the provider was edited. The
+    /// control is a repeated request with the provider untouched, which is
+    /// answered from the cache without a bind.
+    #[tokio::test]
+    async fn test_cached_credential_follows_its_provider() {
+        if !encryption_key_available() {
+            return;
+        }
+        let Some(pool) = test_db_helpers::try_pool().await else {
+            return;
+        };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
+        let auth = test_auth_service(&pool);
+        for (change, still_accepted) in [
+            (
+                "UPDATE ldap_configs SET is_enabled = false WHERE id = $1",
+                false,
+            ),
+            ("DELETE FROM ldap_configs WHERE id = $1", false),
+            (
+                "UPDATE ldap_configs SET updated_at = NOW() + INTERVAL '1 second' WHERE id = $1",
+                true,
+            ),
+        ] {
+            let suffix = Uuid::new_v4().simple().to_string();
+            let username = format!("ldapstate{suffix}");
+            let dn = format!("uid={username},ou=people,{BASE}");
+            let (port, ops) = scripted_directory(&username, &dn, 0x00).await;
+            let provider_id = create_provider(&pool, &format!("state-{suffix}"), port).await;
+            insert_known_user(&pool, &username, &dn, provider_id).await;
+            let binds = || {
+                ops.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|op| **op == "bind")
+                    .count()
+            };
+            let attempt = || {
+                try_authenticate_with_settings(
+                    &auth,
+                    &username,
+                    "good-password",
+                    "/npm/private/pkg",
+                    "GET",
+                    settings(),
+                )
+            };
+
+            let first = attempt().await;
+            let after_first = binds();
+            let repeated = attempt().await;
+            let after_repeated = binds();
+            sqlx::query(change)
+                .bind(provider_id)
+                .execute(&pool)
+                .await
+                .expect("change the provider");
+            let changed = attempt().await;
+            let after_changed = binds();
+            cleanup(&pool, provider_id, &username).await;
+
+            assert!(matches!(first, Outcome::Resolved(_)), "{change}: {first:?}");
+            assert!(
+                matches!(repeated, Outcome::Resolved(_)),
+                "{change}: {repeated:?}"
+            );
+            assert_eq!(
+                after_first, after_repeated,
+                "control: served from the cache"
+            );
+            if still_accepted {
+                assert!(
+                    matches!(changed, Outcome::Resolved(_)),
+                    "{change}: {changed:?}"
+                );
+                assert!(after_changed > after_repeated, "{change}: must bind again");
+            } else {
+                // Not `Invalid` in every case: after a delete the account is no
+                // longer pinned, and any other enabled provider is tried. The
+                // lock keeps the ones other tests enable out.
+                assert!(
+                    !matches!(changed, Outcome::Resolved(_)),
+                    "{change}: {changed:?}"
+                );
+            }
+        }
+    }
+
     /// First bind for a directory user with no local row provisions it.
     #[tokio::test]
     async fn test_first_bind_provisions_unknown_directory_user() {
@@ -2768,6 +2937,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
         let suffix = Uuid::new_v4().simple().to_string();
         let username = format!("ldapnew{suffix}");
         let dn = format!("uid={username},ou=people,{BASE}");
@@ -2991,6 +3161,7 @@ mod tests {
         let Some(pool) = test_db_helpers::try_pool().await else {
             return;
         };
+        let _sso = test_db_helpers::sso_provider_serial_lock().await;
         let suffix = Uuid::new_v4().simple().to_string();
         let dir_user = format!("ldapmcp{suffix}");
         let local_user = format!("localmcp{suffix}");

@@ -29,6 +29,18 @@ const MAX_PKG_INFO_BYTES: u64 = 4 * 1024 * 1024;
 pub const SDIST_DECOMPRESSION_BUDGET_MSG: &str =
     "Source distribution expands beyond the decompression budget; refusing suspected decompression bomb";
 
+/// Entry-count ceiling for locating a wheel's METADATA (#3886), on upload and
+/// for the PEP 658 sidecar.
+///
+/// The shared ingest entry cap (`MAX_INGEST_ARCHIVE_ENTRIES`, 10,000 by
+/// default) is sized for walks that inflate or inspect every entry. Real
+/// wheels exceed it: `torch 2.12.0+cpu` ships 12,704 entries. This lookup
+/// inflates exactly ONE entry, capped, and matches the rest by their
+/// central-directory names, so the count only bounds a name comparison per
+/// entry and the parsed directory. The ceiling stays finite so a crafted
+/// archive cannot make the parse unbounded (GHSA-3c26-mq3c-g9vc).
+pub const MAX_WHEEL_METADATA_LOOKUP_ENTRIES: u64 = 1_000_000;
+
 /// PyPI format handler
 pub struct PypiHandler;
 
@@ -390,13 +402,14 @@ impl PypiHandler {
                 path.ends_with("PKG-INFO")
             };
             if is_pkg_info {
-                let mut content = String::new();
+                let mut content = Vec::new();
                 entry
                     .take(MAX_PKG_INFO_BYTES)
-                    .read_to_string(&mut content)
+                    .read_to_end(&mut content)
                     .map_err(|e| AppError::Validation(format!("Failed to read PKG-INFO: {}", e)))?;
 
-                return Self::parse_pkg_info(&content);
+                // Old packages carry Latin-1 author names.
+                return Self::parse_pkg_info(&String::from_utf8_lossy(&content));
             }
         }
 
@@ -416,16 +429,26 @@ impl PypiHandler {
     /// this reads a bounded amount regardless of the (up to 10 GiB) body size
     /// (#3107). The `METADATA` read is capped at [`MAX_PKG_INFO_BYTES`].
     pub fn extract_wheel_metadata_reader<R: Read + Seek>(reader: R) -> Result<PkgInfo> {
-        let mut archive = zip::ZipArchive::new(reader)
-            .map_err(|e| AppError::Validation(format!("Invalid wheel file: {}", e)))?;
+        Self::extract_wheel_metadata_reader_limited(reader, MAX_WHEEL_METADATA_LOOKUP_ENTRIES)
+    }
+
+    /// `_limited` seam for [`Self::extract_wheel_metadata_reader`]. A wheel
+    /// whose central directory declares more than `max_entries` entries is
+    /// refused before it is parsed (GHSA-3c26-mq3c-g9vc), and entries are
+    /// matched by their central-directory names, so only the METADATA entry
+    /// is opened.
+    pub fn extract_wheel_metadata_reader_limited<R: Read + Seek>(
+        reader: R,
+        max_entries: u64,
+    ) -> Result<PkgInfo> {
+        let mut archive =
+            crate::util::bounded_archive::open_ingest_zip_limited(reader, max_entries)?
+                .map_err(|e| AppError::Validation(format!("Invalid wheel file: {}", e)))?;
 
         for i in 0..archive.len() {
-            let file = archive
-                .by_index(i)
-                .map_err(|e| AppError::Validation(format!("Failed to read wheel entry: {}", e)))?;
-
-            let name = file
-                .name()
+            let name = archive
+                .name_for_index(i)
+                .ok_or_else(|| AppError::Validation("Failed to read wheel entry".to_string()))?
                 .map_err(|e| {
                     AppError::Validation(format!("Failed to read wheel entry name: {}", e))
                 })?
@@ -435,12 +458,15 @@ impl PypiHandler {
             // same predicate the `.metadata` sidecar serves by, so a vendored
             // decoy earlier in the archive cannot be what upload validates.
             if is_wheel_core_metadata_entry(&name) {
-                let mut content = String::new();
+                let file = archive.by_index(i).map_err(|e| {
+                    AppError::Validation(format!("Failed to read wheel entry: {}", e))
+                })?;
+                let mut content = Vec::new();
                 file.take(MAX_PKG_INFO_BYTES)
-                    .read_to_string(&mut content)
+                    .read_to_end(&mut content)
                     .map_err(|e| AppError::Validation(format!("Failed to read METADATA: {}", e)))?;
 
-                return Self::parse_pkg_info(&content);
+                return Self::parse_pkg_info(&String::from_utf8_lossy(&content));
             }
         }
 
@@ -498,6 +524,97 @@ impl PypiHandler {
             )
     }
 
+    /// A version as two spellings of it compare equal: the PEP 440 canonical form,
+    /// else the text with every run of other characters as one separator.
+    fn comparable_version(version: &str) -> String {
+        Self::canonical_version(version).unwrap_or_else(|| Self::normalize_name(version))
+    }
+
+    /// The project (normalized), the version as written, and the build and tags
+    /// (lowercased) a wheel file name spells (PEP 427).
+    fn wheel_identity(filename: &str) -> Option<(String, &str, String)> {
+        let parts: Vec<&str> = filename.strip_suffix(".whl")?.split('-').collect();
+        matches!(parts.len(), 5 | 6).then(|| {
+            (
+                Self::normalize_name(parts[0]),
+                parts[1],
+                parts[2..].join("-").to_ascii_lowercase(),
+            )
+        })
+    }
+
+    /// An sdist file name without its extension, and the extension.
+    fn split_sdist(filename: &str) -> Option<(&str, &str)> {
+        [".tar.gz", ".zip"]
+            .into_iter()
+            .find_map(|ext| filename.strip_suffix(ext).map(|stem| (stem, ext)))
+    }
+
+    /// The version an sdist file name writes after `project` (normalized). Older
+    /// names keep the project's own hyphens and a version can hold some too, so
+    /// the project decides where the name ends.
+    fn sdist_version<'a>(stem: &'a str, project: &str) -> Option<&'a str> {
+        let (at, _) = stem
+            .rmatch_indices('-')
+            .find(|(at, _)| Self::normalize_name(&stem[..*at]) == project)?;
+        Some(&stem[at + 1..])
+    }
+
+    /// Whether `filename` is a file an installer can take from an index: a wheel,
+    /// an sdist, or a legacy egg or `.tar.bz2`.
+    pub fn is_distribution_filename(filename: &str) -> bool {
+        Self::parse_filename(filename).is_ok()
+            || filename.ends_with(".egg")
+            || filename.ends_with(".tar.bz2")
+    }
+
+    /// Refuse a wheel or sdist whose file name spells another project or version
+    /// than the ones it is uploaded as (GHSA-wprr-wrrq-4m66). An installer reads
+    /// both from the file name. `project` is normalized. Other extensions spell
+    /// no version that can be read reliably and are not checked.
+    pub fn check_upload_filename(project: &str, version: &str, filename: &str) -> Result<()> {
+        let spelled = if filename.ends_with(".whl") {
+            Self::wheel_identity(filename)
+                .filter(|(name, _, _)| name == project)
+                .map(|(_, version, _)| version)
+        } else if let Some((stem, _)) = Self::split_sdist(filename) {
+            Self::sdist_version(stem, project)
+        } else {
+            return Ok(());
+        };
+        // A file name writes `1.0+cu118` as `1.0_cu118` and `1.0-5-gabc` as
+        // `1.0_5_gabc`, which PEP 440 does not read.
+        let same = |spelled: &str| {
+            Self::versions_match(spelled, version)
+                || Self::normalize_name(spelled) == Self::normalize_name(version)
+        };
+        if spelled.is_some_and(same) {
+            Ok(())
+        } else {
+            Err(AppError::Validation(
+                "Filename mismatch: the file name must name the project and version it is \
+                 uploaded as"
+                    .to_string(),
+            ))
+        }
+    }
+
+    /// What a release file of `project` (normalized) is, whatever the spelling of
+    /// its name: a wheel by version, build and tags, an sdist by version and
+    /// extension, anything else by its file name (GHSA-wprr-wrrq-4m66).
+    pub fn release_file_key(filename: &str, project: &str) -> String {
+        if let Some((name, version, tags)) = Self::wheel_identity(filename) {
+            let version = Self::comparable_version(version);
+            return format!("{name}-{version}-{tags}.whl");
+        }
+        Self::split_sdist(filename)
+            .and_then(|(stem, ext)| {
+                Self::sdist_version(stem, project)
+                    .map(|version| format!("{project}-{}{ext}", Self::comparable_version(version)))
+            })
+            .unwrap_or_else(|| filename.to_string())
+    }
+
     /// Validate an uploaded PyPI distribution against the name/version it is
     /// being published under, reading the archive metadata directly from the
     /// staged scratch file (#3107).
@@ -541,6 +658,10 @@ impl PypiHandler {
                     )?;
                     Ok(Some(pkg_info))
                 }
+                // A wheel over the entry ceiling is refused, not passed
+                // through: storing it would make every later walk parse its
+                // central directory (GHSA-3c26-mq3c-g9vc).
+                Err(e) if crate::util::bounded_archive::is_zip_entry_count_refusal(&e) => Err(e),
                 // Unparseable / metadata-less wheel: nothing to contradict.
                 Err(_) => Ok(None),
             }
@@ -568,13 +689,18 @@ impl PypiHandler {
         }
     }
 
-    /// Parse PKG-INFO or METADATA content (RFC 822 format)
+    /// Parse PKG-INFO or METADATA content (RFC 822 format). The headers end at the
+    /// first empty line: what follows is the description, whose lines can look like
+    /// fields. The first `Name` and the first `Version` are the package's.
     pub fn parse_pkg_info(content: &str) -> Result<PkgInfo> {
         let mut info = PkgInfo::default();
         let mut current_key: Option<String> = None;
         let mut current_value = String::new();
 
         for line in content.lines() {
+            if line.is_empty() && current_key.is_some() {
+                break;
+            }
             if line.starts_with(' ') || line.starts_with('\t') {
                 // Continuation line
                 if current_key.is_some() {
@@ -611,8 +737,8 @@ impl PypiHandler {
     fn set_pkg_info_field(info: &mut PkgInfo, key: &str, value: &str) {
         match key.to_lowercase().as_str() {
             "metadata-version" => info.metadata_version = Some(value.to_string()),
-            "name" => info.name = value.to_string(),
-            "version" => info.version = value.to_string(),
+            "name" if info.name.is_empty() => info.name = value.to_string(),
+            "version" if info.version.is_empty() => info.version = value.to_string(),
             "summary" => info.summary = Some(value.to_string()),
             "description" => info.description = Some(value.to_string()),
             "description-content-type" => info.description_content_type = Some(value.to_string()),
@@ -1397,6 +1523,16 @@ Requires-Dist: idna (<4,>=2.5)
     }
 
     #[test]
+    fn test_parse_pkg_info_description_does_not_replace_fields() {
+        for gap in ["\n", "Name: other\nVersion: 9\n\n", "\r\n"] {
+            let content =
+                format!("Name: real\nVersion: 1.0\n{gap}# Example\n\nname: CI\nversion: \"3\"\n");
+            let info = PypiHandler::parse_pkg_info(&content).unwrap();
+            assert_eq!((info.name.as_str(), info.version.as_str()), ("real", "1.0"));
+        }
+    }
+
+    #[test]
     fn test_parse_pkg_info_missing_name() {
         let content = "Version: 1.0.0\nSummary: No name\n";
         let result = PypiHandler::parse_pkg_info(content);
@@ -2064,6 +2200,66 @@ Project-URL: Documentation, https://docs.example.com
         .unwrap();
     }
 
+    /// GHSA-wprr-wrrq-4m66: spellings of one release file share a key, and other
+    /// files of the release do not.
+    #[test]
+    fn release_file_key_reads_spellings_as_one_file_7406() {
+        let key = |file: &str| PypiHandler::release_file_key(file, "proj");
+        for same in ["PROJ-6.0.tar.gz", "proj-06.0.tar.gz", "proj-6.0.0.tar.gz"] {
+            assert_eq!(key("proj-6.0.tar.gz"), key(same), "{same}");
+        }
+        for other in [
+            "proj-6.1.tar.gz",
+            "proj-6.0.zip",
+            "proj-6.0-py3-none-any.whl",
+        ] {
+            assert_ne!(key("proj-6.0.tar.gz"), key(other), "{other}");
+        }
+        assert_eq!(
+            key("proj-6.0-py3-none-any.whl"),
+            key("Proj-06.0-PY3-none-ANY.whl")
+        );
+        for other in [
+            "proj-6.0-1-py3-none-any.whl",
+            "proj-6.0-cp312-cp312-win_amd64.whl",
+        ] {
+            assert_ne!(key("proj-6.0-py3-none-any.whl"), key(other), "{other}");
+        }
+    }
+
+    /// GHSA-wprr-wrrq-4m66: the file name has to spell the project and version of
+    /// the upload. Versions outside PEP 440 and other extensions keep working.
+    #[test]
+    fn upload_filename_names_its_project_and_version_7406() {
+        let check = PypiHandler::check_upload_filename;
+        for (project, version, file) in [
+            ("proj", "6.0", "proj-6.0-py3-none-any.whl"),
+            ("proj", "6.0.0", "proj-6.0.tar.gz"),
+            ("foo-bar", "1.0", "foo-bar-1.0.tar.gz"),
+            ("foo-bar", "1.0", "foo.bar-1.0-1-py3-none-any.whl"),
+            ("proj", "1.0+cu118", "proj-1.0_cu118-py3-none-any.whl"),
+            ("proj", "1.0-5-gabc", "proj-1.0_5_gabc-py3-none-any.whl"),
+            ("proj", "1.0-5-gabc", "proj-1.0-5-gabc.tar.gz"),
+            ("proj", "banana", "proj-banana.zip"),
+            ("proj", "6.0", "proj-6.0-py3.8.egg"),
+        ] {
+            assert!(check(project, version, file).is_ok(), "{file} as {version}");
+        }
+        for (project, version, file) in [
+            ("proj", "6.0", "proj-6.1-py3-none-any.whl"),
+            ("proj", "6.0", "other-6.0-py3-none-any.whl"),
+            ("proj", "6.0", "pr-oj-6.0-py3-none-any.whl"),
+            ("proj", "6.0", "whatever.whl"),
+            ("proj", "6.0", "other-6.0.tar.gz"),
+            ("proj", "6.0", "proj-6.1.zip"),
+        ] {
+            assert!(
+                check(project, version, file).is_err(),
+                "{file} as {version}"
+            );
+        }
+    }
+
     /// Control: the budget bounds extension records, it does not reject them.
     /// A path over the 100-character ustar field is written as a GNU LongName
     /// by `tar::Builder`, and an ordinary sdist still parses.
@@ -2224,5 +2420,148 @@ Project-URL: Documentation, https://docs.example.com
             })
             .collect();
         assert!(accepted.is_empty(), "accepted:\n{}", accepted.join("\n"));
+    }
+}
+
+/// GHSA-3c26-mq3c-g9vc: the wheel upload gate opens the wheel behind the
+/// entry ceiling, so a central directory over it is refused before it is
+/// parsed, and a large but legitimate wheel still has its identity checked.
+#[cfg(ak_test_shard = "handlers-2")]
+#[cfg(test)]
+mod zip_entry_cap_tests {
+    use super::*;
+    use crate::util::bounded_archive;
+    use std::io::{Cursor, SeekFrom, Write};
+
+    /// Past the wheel lookup's entry ceiling (1,000,000).
+    const OVER_THE_WHEEL_CEILING: u64 = 2_000_000;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    /// Counts the bytes read through it, so a tail-only refusal can be told
+    /// from a parse of the central directory.
+    struct CountingReader<R> {
+        inner: R,
+        read: Arc<AtomicU64>,
+    }
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    impl<R: Seek> Seek for CountingReader<R> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// A valid wheel: `filler` empty stored entries, then the root METADATA.
+    fn wheel_with_entries(filler: u64) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for i in 0..filler {
+            zip.start_file(format!("demo/f{i:05}"), opts).unwrap();
+        }
+        zip.start_file("demo-1.0.dist-info/METADATA", opts).unwrap();
+        zip.write_all(b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n")
+            .unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// ZIP64 end records declaring `entries`, with nothing before them: the
+    /// declared count is all there is to refuse.
+    fn zip64_end_records(entries: u64) -> Vec<u8> {
+        let mut t = b"PK\x06\x06".to_vec();
+        t.extend_from_slice(&44u64.to_le_bytes()); // record size
+        t.extend_from_slice(&45u16.to_le_bytes()); // version made by
+        t.extend_from_slice(&45u16.to_le_bytes()); // version needed
+        t.extend_from_slice(&0u32.to_le_bytes()); // this disk
+        t.extend_from_slice(&0u32.to_le_bytes()); // disk with central dir
+        t.extend_from_slice(&entries.to_le_bytes()); // entries on this disk
+        t.extend_from_slice(&entries.to_le_bytes()); // total entries
+        t.extend_from_slice(&0u64.to_le_bytes()); // central dir size
+        t.extend_from_slice(&0u64.to_le_bytes()); // central dir offset
+        t.extend_from_slice(b"PK\x06\x07");
+        t.extend_from_slice(&0u32.to_le_bytes()); // disk with ZIP64 EOCD
+        t.extend_from_slice(&0u64.to_le_bytes()); // ZIP64 EOCD offset
+        t.extend_from_slice(&1u32.to_le_bytes()); // total disks
+        t.extend_from_slice(b"PK\x05\x06");
+        t.extend_from_slice(&0u16.to_le_bytes());
+        t.extend_from_slice(&0u16.to_le_bytes());
+        t.extend_from_slice(&u16::MAX.to_le_bytes());
+        t.extend_from_slice(&u16::MAX.to_le_bytes());
+        t.extend_from_slice(&u32::MAX.to_le_bytes());
+        t.extend_from_slice(&u32::MAX.to_le_bytes());
+        t.extend_from_slice(&0u16.to_le_bytes());
+        t
+    }
+
+    /// A wheel whose central directory declares more entries than the
+    /// upload gate's ceiling is refused by the gate, from the tail alone,
+    /// instead of being passed through as "no metadata".
+    #[test]
+    fn wheel_upload_gate_refuses_a_directory_over_the_entry_ceiling() {
+        let wheel = zip64_end_records(OVER_THE_WHEEL_CEILING);
+        let read = Arc::new(AtomicU64::new(0));
+        let gate = PypiHandler::validate_upload_file(
+            "demo",
+            "1.0",
+            "demo-1.0-py3-none-any.whl",
+            CountingReader {
+                inner: Cursor::new(&wheel),
+                read: read.clone(),
+            },
+        );
+        println!(
+            "validate_upload_file(.whl declaring {} entries) -> {:?} after reading {} bytes",
+            OVER_THE_WHEEL_CEILING,
+            gate.as_ref()
+                .map(|o| o.as_ref().map(|p| (&p.name, &p.version))),
+            read.load(Ordering::Relaxed)
+        );
+        assert!(
+            matches!(&gate, Err(AppError::Validation(m)) if m.contains("too many entries")),
+            "the gate refuses an over-ceiling wheel: {:?}",
+            gate.as_ref()
+                .map(|o| o.as_ref().map(|p| (&p.name, &p.version)))
+        );
+        let direct = PypiHandler::extract_wheel_metadata(&wheel);
+        assert!(
+            matches!(&direct, Err(AppError::Validation(m)) if m.contains("too many entries")),
+            "{:?}",
+            direct.as_ref().map(|p| (&p.name, &p.version))
+        );
+    }
+
+    /// The upload gate's ceiling is the wheel METADATA lookup's (#3886), not
+    /// the shared ingest one, so a wheel just past the shared ceiling still
+    /// has its declared identity checked.
+    #[test]
+    fn wheel_past_the_shared_ceiling_still_has_its_identity_checked() {
+        let cap = bounded_archive::max_ingest_archive_entries();
+        let wheel = wheel_with_entries(cap);
+        assert_eq!(
+            bounded_archive::declared_zip_entry_count(&mut Cursor::new(&wheel)),
+            Some(cap + 1)
+        );
+        let gate = PypiHandler::validate_upload_file(
+            "demo",
+            "1.0",
+            "demo-1.0-py3-none-any.whl",
+            Cursor::new(&wheel),
+        )
+        .expect("the wheel validates");
+        let info = gate.expect("its metadata was read");
+        assert_eq!((info.name.as_str(), info.version.as_str()), ("demo", "1.0"));
+        let mismatch = PypiHandler::validate_upload_file(
+            "other",
+            "1.0",
+            "other-1.0-py3-none-any.whl",
+            Cursor::new(&wheel),
+        );
+        assert!(mismatch.is_err(), "the identity is still enforced");
     }
 }

@@ -751,7 +751,9 @@ impl DependencyTrackService {
             );
         }
 
-        let client = crate::services::http_client::internal_service_client_builder()
+        // Every call but the version probe carries `X-Api-Key`, which must not
+        // follow a redirect to another origin.
+        let client = crate::services::http_client::credentialed_internal_service_client_builder()
             .timeout(Duration::from_secs(30))
             .https_only(!allow_http)
             .build()
@@ -2593,6 +2595,67 @@ mod tests {
             }
             assert_eq!(server.received_requests().await.unwrap().len(), 1);
         }
+    }
+
+    /// The API key and the uploaded SBOM stay on the configured origin.
+    #[tokio::test]
+    async fn test_api_key_does_not_follow_a_redirect_to_another_origin() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let (dtrack, _allowlisted) = tdh::non_loopback_mock_server().await;
+        let _no_proxy = tdh::pin_no_proxy(&dtrack);
+        // Another port on the same address is another origin.
+        let listener =
+            std::net::TcpListener::bind((dtrack.address().ip(), 0)).expect("bind other origin");
+        let other = MockServer::builder().listener(listener).start().await;
+        for (from, to) in [
+            ("/api/v1/project/moved", format!("{}/collect", other.uri())),
+            (
+                "/api/v1/project/renamed",
+                "/api/v1/project/current".to_string(),
+            ),
+        ] {
+            Mock::given(path(from))
+                .respond_with(ResponseTemplate::new(307).insert_header("location", to.as_str()))
+                .mount(&dtrack)
+                .await;
+        }
+        for (server, route) in [(&dtrack, "/api/v1/project/current"), (&other, "/collect")] {
+            Mock::given(path(route))
+                .respond_with(ResponseTemplate::new(204))
+                .mount(server)
+                .await;
+        }
+
+        // `new`, not `make_service`: the production client is under test.
+        let svc = DependencyTrackService::new(DependencyTrackConfig {
+            base_url: dtrack.uri(),
+            api_key: Some("test-key".to_string()),
+            api_key_file: None,
+            enabled: true,
+            auto_collections: false,
+            maven_excluded_classifiers: Default::default(),
+        })
+        .expect("service");
+
+        let moved = svc.delete_project("moved").await;
+        let renamed = svc.delete_project("renamed").await;
+
+        let at_other = other.received_requests().await.unwrap_or_default();
+        assert!(
+            at_other.is_empty(),
+            "the call followed the redirect to another origin: {at_other:?}"
+        );
+        assert!(moved.is_err(), "the redirect is reported: {moved:?}");
+        assert!(renamed.is_ok(), "control, same origin: {renamed:?}");
+        let at_dtrack = dtrack.received_requests().await.unwrap_or_default();
+        assert_eq!(at_dtrack.len(), 3);
+        assert!(
+            at_dtrack
+                .iter()
+                .all(|r| r.headers.contains_key("x-api-key")),
+            "control: the configured origin receives the key"
+        );
     }
 
     #[tokio::test]

@@ -280,25 +280,29 @@ impl NugetHandler {
         Some(out.to_ascii_lowercase())
     }
 
-    /// Extract nuspec from nupkg file
+    /// Extract nuspec from nupkg file. A package whose central directory
+    /// declares more entries than the shared ingest ceiling is refused before
+    /// it is parsed (GHSA-3c26-mq3c-g9vc), as the push path's reader does.
     pub fn extract_nuspec(content: &[u8]) -> Result<NuSpec> {
         let cursor = std::io::Cursor::new(content);
-        let mut archive = zip::ZipArchive::new(cursor)
+        let mut archive = crate::util::bounded_archive::open_ingest_zip(cursor)?
             .map_err(|e| AppError::Validation(format!("Invalid nupkg file: {}", e)))?;
 
         for i in 0..archive.len() {
-            let mut file = archive
-                .by_index(i)
-                .map_err(|e| AppError::Validation(format!("Failed to read nupkg entry: {}", e)))?;
-
-            let name = file
-                .name()
+            // Matched on the central-directory name, so only the nuspec
+            // entry is opened.
+            let name = archive
+                .name_for_index(i)
+                .ok_or_else(|| AppError::Validation("Failed to read nupkg entry".to_string()))?
                 .map_err(|e| {
                     AppError::Validation(format!("Failed to read nupkg entry name: {}", e))
                 })?
                 .into_owned();
 
             if name.ends_with(".nuspec") {
+                let mut file = archive.by_index(i).map_err(|e| {
+                    AppError::Validation(format!("Failed to read nupkg entry: {}", e))
+                })?;
                 // Bounded (#4102): the proxy scan gate parses UPSTREAM bytes
                 // here, so a nuspec entry that inflates without limit must
                 // not be read into memory whole.
@@ -1131,5 +1135,45 @@ mod tests {
         assert_eq!(repo.url, Some("https://github.com/user/repo".to_string()));
         assert_eq!(repo.branch, Some("main".to_string()));
         assert_eq!(repo.commit, Some("abc123".to_string()));
+    }
+}
+
+/// GHSA-3c26-mq3c-g9vc: the nuspec reader that `validate`, `parse_metadata`
+/// and the proxy scan gate share opens the package behind the entry ceiling.
+#[cfg(ak_test_shard = "services-2")]
+#[cfg(test)]
+mod zip_entry_cap_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn nupkg_with_entries(filler: u64) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for i in 0..filler {
+            zip.start_file(format!("content/f{i:05}"), opts).unwrap();
+        }
+        zip.start_file("Demo.nuspec", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?><package><metadata><id>Demo</id><version>1.0.0</version><authors>a</authors><description>d</description></metadata></package>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn nuspec_is_not_read_from_a_package_over_the_entry_ceiling() {
+        let cap = crate::util::bounded_archive::max_ingest_archive_entries();
+        let within = nupkg_with_entries(cap - 1);
+        let spec = NugetHandler::extract_nuspec(&within).expect("at the ceiling it parses");
+        assert_eq!(spec.metadata.id, "Demo");
+
+        let over = nupkg_with_entries(cap);
+        let err = NugetHandler::extract_nuspec(&over).expect_err("one past the ceiling");
+        println!("extract_nuspec({} entries) -> {err}", cap + 1);
+        assert!(
+            matches!(&err, AppError::Validation(m) if m.contains("too many entries")),
+            "{err}"
+        );
     }
 }
