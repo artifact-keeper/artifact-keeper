@@ -1311,9 +1311,7 @@ async fn target_taken<'e>(
 ///   replace is purged here, in the reserved transaction, so a promotion
 ///   refused or failed later restores it;
 /// * another row, live or deleted, names the object with other bytes: in the
-///   target on a repo-isolated backend, anywhere on a shared namespace (as
-///   [`super::publish_lock::object_still_published`] counts, deleted rows
-///   included). The same bytes at the key (content-addressed keys share one
+///   target on a repo-isolated backend, anywhere on a shared namespace. The same bytes at the key (content-addressed keys share one
 ///   object, and the source's own row on a shared backend) do not count:
 ///   writing them again changes nothing.
 ///
