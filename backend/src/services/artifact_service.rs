@@ -59,6 +59,7 @@ pub(crate) const ENQUEUE_DELETE_SYNC_TASKS_SQL: &str = r#"
                   AND prs.sync_enabled = true
                 ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
                     status = 'pending',
+                    created_at = NOW(),
                     retry_count = 0,
                     redrive_count = 0,
                     redrive_after = NULL,
@@ -118,6 +119,7 @@ pub(crate) const ENQUEUE_DELETE_SYNC_TASKS_BATCH_SQL: &str = r#"
                 ORDER BY pi.id, a.id
                 ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
                     status = 'pending',
+                    created_at = NOW(),
                     retry_count = 0,
                     redrive_count = 0,
                     redrive_after = NULL,
