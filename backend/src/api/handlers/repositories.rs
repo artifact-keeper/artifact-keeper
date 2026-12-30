@@ -34475,11 +34475,14 @@ mod tests {
         .fetch_all(&fx.pool)
         .await
         .expect("read candidates");
-        sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = ANY($1)")
-            .bind(&[shared.clone(), owned.clone()][..])
-            .execute(&fx.pool)
-            .await
-            .expect("clean candidates");
+        sqlx::query(
+            "DELETE FROM oci_gc_candidates WHERE storage_key = ANY($1) AND storage_path = $2",
+        )
+        .bind(&[shared.clone(), owned.clone()][..])
+        .bind(&location.path)
+        .execute(&fx.pool)
+        .await
+        .expect("clean candidates");
         sqlx::query("DELETE FROM repositories WHERE id = $1")
             .bind(repo_b)
             .execute(&fx.pool)
@@ -34728,8 +34731,11 @@ mod tests {
         .fetch_all(&fx.pool)
         .await
         .expect("read candidates");
-        sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1")
+        // Only this location: a test storing the same bytes elsewhere may hold
+        // its own slot for the same key.
+        sqlx::query("DELETE FROM oci_gc_candidates WHERE storage_key = $1 AND storage_path = $2")
             .bind(&shared_key)
+            .bind(&location.path)
             .execute(&fx.pool)
             .await
             .expect("clean candidates");
