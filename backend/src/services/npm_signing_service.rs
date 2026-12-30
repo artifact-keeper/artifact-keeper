@@ -7,14 +7,16 @@
 //! first boot and persisted (encrypted), so every replica signs with the same
 //! key id and a version's signature stays verifiable across restarts.
 
-use aws_lc_rs::encoding::AsDer;
-use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use p256::ecdsa::signature::Signer;
+use p256::ecdsa::SigningKey;
+use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
+use zeroize::Zeroizing;
 
 use crate::error::{AppError, Result};
 use crate::services::encryption::CredentialEncryption;
@@ -28,7 +30,7 @@ const SINGLETON_ID: i16 = 1;
 /// A generated and persisted ECDSA P-256 key pair.
 pub struct NpmSigningService {
     key_id: String,
-    key_pair: EcdsaKeyPair,
+    signing_key: SigningKey,
     public_key_der: Vec<u8>,
 }
 
@@ -44,8 +46,8 @@ impl NpmSigningService {
 
         let generated = Self::generate()?;
         let pkcs8 = generated
-            .key_pair
-            .to_pkcs8v1()
+            .signing_key
+            .to_pkcs8_der()
             .map_err(|_| AppError::Internal("failed to encode the npm signing key".to_string()))?;
         let inserted = sqlx::query(
             "INSERT INTO npm_signing_keys (id, key_id, algorithm, public_key_der, private_key_enc) \
@@ -55,7 +57,7 @@ impl NpmSigningService {
         .bind(&generated.key_id)
         .bind(KEY_TYPE)
         .bind(&generated.public_key_der)
-        .bind(encryption.encrypt(pkcs8.as_ref()))
+        .bind(encryption.encrypt(pkcs8.as_bytes()))
         .execute(pool)
         .await?;
         if inserted.rows_affected() == 1 {
@@ -70,35 +72,41 @@ impl NpmSigningService {
 
     /// Generate a fresh key pair without touching the database.
     pub(crate) fn generate() -> Result<Self> {
-        let pkcs8 =
-            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
-                .map_err(|_| {
-                    AppError::Internal("failed to generate the npm signing key".to_string())
-                })?;
-        Self::from_pkcs8(pkcs8.as_ref())
+        let mut scalar = Zeroizing::new([0u8; 32]);
+        SystemRandom::new().fill(scalar.as_mut()).map_err(|_| {
+            AppError::Internal("failed to generate the npm signing key".to_string())
+        })?;
+        let signing_key = SigningKey::from_bytes(scalar.as_ref().into()).map_err(|_| {
+            AppError::Internal("failed to generate the npm signing key".to_string())
+        })?;
+        Ok(Self::from_signing_key(signing_key))
     }
 
     fn from_pkcs8(pkcs8: &[u8]) -> Result<Self> {
-        let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8)
+        let signing_key = SigningKey::from_pkcs8_der(pkcs8)
             .map_err(|_| AppError::Internal("failed to parse the npm signing key".to_string()))?;
-        let public_key_der = key_pair
-            .public_key()
-            .as_der()
-            .map_err(|_| AppError::Internal("failed to encode the npm public key".to_string()))?
-            .as_ref()
+        Ok(Self::from_signing_key(signing_key))
+    }
+
+    fn from_signing_key(signing_key: SigningKey) -> Self {
+        let public_key_der = signing_key
+            .verifying_key()
+            .to_public_key_der()
+            .expect("a P-256 verifying key encodes as SPKI DER")
+            .as_bytes()
             .to_vec();
         let key_id = format!("SHA256:{}", BASE64.encode(Sha256::digest(&public_key_der)));
-        Ok(Self {
+        Self {
             key_id,
-            key_pair,
+            signing_key,
             public_key_der,
-        })
+        }
     }
 
     fn from_stored(encryption: &CredentialEncryption, stored: StoredKey) -> Result<Self> {
-        let pkcs8 = encryption.decrypt(&stored.private_key_enc).map_err(|e| {
+        let pkcs8 = Zeroizing::new(encryption.decrypt(&stored.private_key_enc).map_err(|e| {
             AppError::Internal(format!("could not decrypt the npm signing key: {e}"))
-        })?;
+        })?);
         let service = Self::from_pkcs8(&pkcs8)?;
         if service.key_id != stored.key_id {
             return Err(AppError::Internal(
@@ -125,6 +133,10 @@ impl NpmSigningService {
 
     /// The `dist.signatures` entry for one hosted version. npm verifies the
     /// base64 DER signature over `{name}@{version}:{integrity}`.
+    ///
+    /// Uses RFC 6979 deterministic ECDSA: the same key id, name, version and
+    /// integrity always produce the same DER signature, so a hosted packument's
+    /// ETag stays stable across requests and every replica signs identically.
     pub(crate) fn sign_version(
         &self,
         package_name: &str,
@@ -132,17 +144,10 @@ impl NpmSigningService {
         integrity: &str,
     ) -> Result<Value> {
         let message = format!("{package_name}@{version}:{integrity}");
-        let signature = self
-            .key_pair
-            .sign(&SystemRandom::new(), message.as_bytes())
-            .map_err(|_| {
-                AppError::Internal(format!(
-                    "failed to sign npm version {package_name}@{version}"
-                ))
-            })?;
+        let signature: p256::ecdsa::DerSignature = self.signing_key.sign(message.as_bytes());
         Ok(json!({
             "keyid": self.key_id,
-            "sig": BASE64.encode(signature.as_ref()),
+            "sig": BASE64.encode(signature.as_bytes()),
         }))
     }
 }
@@ -232,7 +237,7 @@ mod tests {
     #[test]
     fn a_stored_pkcs8_key_restores_the_same_key_id() {
         let generated = service();
-        let pkcs8 = generated.key_pair.to_pkcs8v1().expect("pkcs8");
+        let pkcs8 = generated.signing_key.to_pkcs8_der().expect("pkcs8");
         let restored = NpmSigningService::from_pkcs8(pkcs8.as_ref()).expect("restore");
         assert_eq!(restored.key_id, generated.key_id);
         assert_eq!(restored.public_key_der, generated.public_key_der);
