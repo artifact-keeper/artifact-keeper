@@ -2137,33 +2137,38 @@ pub(crate) async fn age_gate_verdict(
     existing_review: Option<Uuid>,
 ) -> Result<Option<GateOutcome>, ()> {
     use crate::services::age_gate_service::{
-        decide_age_gate_check, AgeGateCheckAction, AgeGateDecision, AgeGateService,
+        decide_age_gate_check, AgeGateCheckAction, AgeGateDecision, AgeGateReviewStatus,
+        AgeGateService,
     };
     let svc = ctx.age_gate.ok_or(())?;
     let meets =
         AgeGateService::meets_age_threshold(basis, params.age_gate_min_age_days, Utc::now());
-    match decide_age_gate_check(view, meets) {
+    let review_status = match decide_age_gate_check(view, meets) {
         AgeGateCheckAction::Allow
         | AgeGateCheckAction::AllowAlreadyApproved
         | AgeGateCheckAction::AllowAndAutoApprovePending => return Ok(None),
-        AgeGateCheckAction::BlockRejected
-        | AgeGateCheckAction::BlockAndResetReview
-        | AgeGateCheckAction::BlockAndRequestReview => {}
-    }
-    let review_id = if ctx.record_reviews {
+        AgeGateCheckAction::BlockRejected => AgeGateReviewStatus::Rejected,
+        AgeGateCheckAction::BlockAndResetReview | AgeGateCheckAction::BlockAndRequestReview => {
+            AgeGateReviewStatus::Pending
+        }
+    };
+    let (review_id, review_status) = if ctx.record_reviews {
         match svc
             .check(params, package, version, recorded_basis)
             .await
             .map_err(|_| ())?
         {
             AgeGateDecision::Allow => return Ok(None),
-            AgeGateDecision::Block { review_id, .. } => Some(review_id),
+            AgeGateDecision::Block {
+                review_id, status, ..
+            } => (Some(review_id), status),
         }
     } else {
-        existing_review
+        (existing_review, review_status)
     };
     Ok(Some(GateOutcome::AgeGate {
         review_id,
+        review_status,
         min_age_days: i64::from(params.age_gate_min_age_days),
         requested_age_days: basis.map(|b| AgeGateService::package_age_days(b, Utc::now())),
     }))
