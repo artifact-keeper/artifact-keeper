@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use crate::error::{AppError, Result};
 use crate::models::plugin::{Plugin, PluginSourceType, PluginStatus};
+use crate::services::plugin_registry::ActivePlugin;
 use crate::services::wasm_plugin_service::{module_sha256, WasmPluginService};
 
 /// Notification channel a replica publishes on after it changed a plugin; the
@@ -89,6 +90,23 @@ pub(crate) async fn upsert_module<'e, E: sqlx::PgExecutor<'e>>(
     Ok(())
 }
 
+/// Whether `active` runs with what the manifest of `plugin` says now: its
+/// version, format key, capabilities and limits. A reload can change these
+/// without changing the module. A row without a readable manifest has nothing
+/// to load instead, so it counts as current.
+fn runs_current_manifest(active: &ActivePlugin, plugin: &Plugin) -> bool {
+    let Some(manifest) = WasmPluginService::stored_manifest(plugin) else {
+        return true;
+    };
+    active.version == plugin.version
+        && manifest
+            .format
+            .as_ref()
+            .is_some_and(|f| f.key == active.format_key)
+        && active.capabilities == manifest.to_capabilities()
+        && active.limits == manifest.to_resource_limits()
+}
+
 impl WasmPluginService {
     /// Store `wasm` as the module of `plugin_id`, replacing any earlier one
     /// (what a reload through another replica does).
@@ -98,7 +116,7 @@ impl WasmPluginService {
     }
 
     /// The sha256 of the stored module of `plugin_id`, if one is stored.
-    async fn stored_module_sha256(&self, plugin_id: Uuid) -> Result<Option<String>> {
+    pub(crate) async fn stored_module_sha256(&self, plugin_id: Uuid) -> Result<Option<String>> {
         sqlx::query_scalar("SELECT sha256 FROM plugin_modules WHERE plugin_id = $1")
             .bind(plugin_id)
             .fetch_optional(self.db())
@@ -227,8 +245,8 @@ impl WasmPluginService {
     }
 
     /// Bring this replica's registry in line with the `plugins` table: load
-    /// every active plugin that is missing or whose stored module changed,
-    /// and unload every plugin that is no longer active. A plugin that fails
+    /// every active plugin that is missing or whose stored module or manifest
+    /// changed, and unload every plugin that is no longer active. A plugin that fails
     /// to load is logged and counted, and its shared status is left alone.
     pub async fn reconcile_registry(&self) -> Result<ReconcileReport> {
         let plugins = self.list_wasm_plugins().await?;
@@ -243,10 +261,14 @@ impl WasmPluginService {
                 continue;
             }
             wanted.insert(plugin.id);
-            let registered = self.registry().get_by_id(plugin.id).await.is_some();
+            let up_to_date = self
+                .registry()
+                .get_by_id(plugin.id)
+                .await
+                .is_some_and(|active| runs_current_manifest(&active, plugin));
             let current = self.loaded_modules().lock().await.get(&plugin.id).cloned();
             let stored = self.stored_module_sha256(plugin.id).await.ok().flatten();
-            if registered && current.is_some() && (stored.is_none() || current == stored) {
+            if up_to_date && current.is_some() && (stored.is_none() || current == stored) {
                 continue;
             }
             match self.activate_plugin_at_startup(plugin).await {
@@ -526,6 +548,240 @@ mod tests {
         service.registry().get_by_id(id).await.is_some()
     }
 
+    /// A plugin ZIP for `name` that asks for format key `key`.
+    fn plugin_zip_for_key(name: &str, key: &str, wasm: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let manifest = format!(
+            "[plugin]\nname = \"{name}\"\nversion = \"1.0.0\"\n\n\
+             [format]\nkey = \"{key}\"\ndisplay_name = \"Key test\"\nextensions = [\".kt\"]\n"
+        );
+        let mut out = std::io::Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut out);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (entry, bytes) in [("plugin.toml", manifest.as_bytes()), ("plugin.wasm", wasm)] {
+            zip.start_file(entry, opts).expect("entry");
+            zip.write_all(bytes).expect("bytes");
+        }
+        zip.finish().expect("zip");
+        out.into_inner()
+    }
+
+    /// The owner and type of format key `key`.
+    async fn key_owner(pool: &PgPool, key: &str) -> Option<(Option<Uuid>, String)> {
+        sqlx::query_as(
+            "SELECT plugin_id, handler_type::text FROM format_handlers WHERE format_key = $1",
+        )
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .expect("format handler")
+    }
+
+    /// An install refused because its format key is a core one leaves nothing
+    /// a reconcile could load, and the same plugin installs once its key is
+    /// free. The core handler is untouched.
+    #[tokio::test]
+    async fn an_install_refused_for_its_format_key_leaves_no_plugin() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let a = replica(&pool, dir.path());
+        let name = unique_name();
+        let wasm = component(b"refused");
+        assert_eq!(
+            key_owner(&pool, "npm").await,
+            Some((None, "core".to_string())),
+            "control: npm is a core format"
+        );
+
+        let refused = a
+            .install_from_zip(&plugin_zip_for_key(&name, "npm", &wasm))
+            .await;
+        let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM plugins WHERE name = $1")
+            .bind(&name)
+            .fetch_all(&pool)
+            .await
+            .expect("plugin rows");
+        let retried = a
+            .install_from_zip(&plugin_zip_for_key(&name, &name, &wasm))
+            .await;
+        sqlx::query("DELETE FROM plugins WHERE name = $1")
+            .bind(&name)
+            .execute(&pool)
+            .await
+            .expect("clean up plugin");
+        sqlx::query("DELETE FROM format_handlers WHERE format_key = $1")
+            .bind(&name)
+            .execute(&pool)
+            .await
+            .expect("clean up key");
+
+        assert!(
+            matches!(refused, Err(AppError::Conflict(_))),
+            "control: {refused:?}"
+        );
+        assert!(left.is_empty(), "the refused plugin is still stored");
+        assert!(retried.is_ok(), "{retried:?}");
+        assert_eq!(
+            key_owner(&pool, "npm").await,
+            Some((None, "core".to_string()))
+        );
+    }
+
+    /// A format key whose plugin is gone (as deletes through the API used to
+    /// leave it) does not block installing the plugin again. Control: a key
+    /// another plugin owns is still refused.
+    #[tokio::test]
+    async fn a_format_key_left_by_a_deleted_plugin_can_be_installed_again() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let a = replica(&pool, dir.path());
+        let name = unique_name();
+        let zip = plugin_zip(&name, &component(b"again"));
+        let first = a.install_from_zip(&zip).await.expect("install").plugin_id;
+        let other = a
+            .install_from_zip(&plugin_zip_for_key(
+                &unique_name(),
+                &name,
+                &component(b"other"),
+            ))
+            .await;
+        a.registry().unregister(first).await.expect("unregister");
+        sqlx::query("DELETE FROM plugins WHERE id = $1")
+            .bind(first)
+            .execute(&pool)
+            .await
+            .expect("delete the row only");
+        assert_eq!(
+            key_owner(&pool, &name).await,
+            Some((None, "wasm".to_string())),
+            "control: the key is left without an owner"
+        );
+
+        let again = a.install_from_zip(&zip).await;
+        let owner = key_owner(&pool, &name).await;
+        sqlx::query("DELETE FROM plugins WHERE name = $1")
+            .bind(&name)
+            .execute(&pool)
+            .await
+            .expect("clean up plugin");
+        sqlx::query("DELETE FROM format_handlers WHERE format_key = $1")
+            .bind(&name)
+            .execute(&pool)
+            .await
+            .expect("clean up key");
+
+        assert!(
+            matches!(other, Err(AppError::Conflict(_))),
+            "control: {other:?}"
+        );
+        let again = again.expect("install again").plugin_id;
+        assert_eq!(owner, Some((Some(again), "wasm".to_string())));
+    }
+
+    /// Installing a plugin again with its format key replaces it in place, on
+    /// every replica: same id, new module, and the key keeps its owner, so
+    /// repositories that use the format need no `force`. Control: the same
+    /// name with another key is still refused and changes nothing.
+    #[tokio::test]
+    async fn installing_a_plugin_again_updates_it_in_place() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (replica(&pool, dir_a.path()), replica(&pool, dir_b.path()));
+        let name = unique_name();
+        let first = a
+            .install_from_zip(&plugin_zip(&name, &component(b"one")))
+            .await
+            .expect("install");
+        let updated = b
+            .install_from_zip(&plugin_zip(&name, &component(b"two")))
+            .await;
+        let other_key = b
+            .install_from_zip(&plugin_zip_for_key(
+                &name,
+                &unique_name(),
+                &component(b"three"),
+            ))
+            .await;
+        let modules: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT p.id, m.wasm FROM plugins p JOIN plugin_modules m ON m.plugin_id = p.id \
+             WHERE p.name = $1",
+        )
+        .bind(&name)
+        .fetch_all(&pool)
+        .await
+        .expect("stored module");
+        let owner = key_owner(&pool, &name).await;
+        a.uninstall_plugin(first.plugin_id, true)
+            .await
+            .expect("uninstall");
+
+        assert!(
+            !first.updated,
+            "control: the first install is not an update"
+        );
+        let updated = updated.expect("install over the installed plugin");
+        assert!(updated.updated);
+        assert_eq!(updated.plugin_id, first.plugin_id);
+        assert_eq!(modules, [(first.plugin_id, component(b"two"))]);
+        assert_eq!(owner, Some((Some(first.plugin_id), "wasm".to_string())));
+        assert!(
+            matches!(other_key, Err(AppError::Conflict(_))),
+            "control: {other_key:?}"
+        );
+    }
+
+    /// Updating a plugin an administrator disabled stores the new version and
+    /// leaves the plugin disabled: its status, its format key, and what every
+    /// replica has loaded. Control: enabling it loads the new version.
+    #[tokio::test]
+    async fn updating_a_disabled_plugin_does_not_enable_it() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (replica(&pool, dir_a.path()), replica(&pool, dir_b.path()));
+        let name = unique_name();
+        let id = a
+            .install_from_zip(&plugin_zip(&name, &component(b"one")))
+            .await
+            .expect("install")
+            .plugin_id;
+        a.disable_wasm_plugin(id).await.expect("disable");
+
+        let updated = a
+            .install_from_zip(&plugin_zip(&name, &component(b"two")))
+            .await;
+        let loaded_by_update = registered(&a, id).await;
+        b.reconcile_registry().await.expect("reconcile B");
+        let loaded_on_b = registered(&b, id).await;
+        let status_after = status(&pool, id).await;
+        let key_enabled: bool =
+            sqlx::query_scalar("SELECT is_enabled FROM format_handlers WHERE format_key = $1")
+                .bind(&name)
+                .fetch_one(&pool)
+                .await
+                .expect("format key");
+        let stored = stored_sha(&pool, id).await;
+        a.enable_wasm_plugin(id).await.expect("enable");
+        let loaded_when_enabled = a.loaded_modules().lock().await.get(&id).cloned();
+        a.uninstall_plugin(id, true).await.expect("uninstall");
+
+        assert!(updated.expect("update").updated);
+        assert_eq!(status_after, "disabled");
+        assert!(!key_enabled, "the format key stays disabled");
+        assert!(!loaded_by_update, "the update must not load the plugin");
+        assert!(!loaded_on_b, "nor may another replica");
+        let two = Some(module_sha256(&component(b"two")));
+        assert_eq!(stored, two, "the new version is stored");
+        assert_eq!(loaded_when_enabled, two, "control: enabling loads it");
+    }
+
     /// #6639: a plugin installed through replica A loads on replica B, whose
     /// `PLUGINS_DIR` never saw the file, from the stored module; B caches it,
     /// and a second reconcile changes nothing.
@@ -722,6 +978,105 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(left, 0, "the stored module goes with the plugin");
+    }
+
+    /// Store a manifest for `id` that allows `/ext` requests and 7 seconds, or
+    /// one that allows neither, as a reload through another replica does.
+    async fn store_manifest(pool: &PgPool, id: Uuid, version: &str, wide: bool) {
+        sqlx::query(
+            "UPDATE plugins SET version = $2, manifest = manifest || $3, updated_at = NOW() \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(version)
+        .bind(serde_json::json!({
+            "capabilities": { "handle_request": wide },
+            "requirements": { "timeout_secs": if wide { 7 } else { 1 } },
+        }))
+        .execute(pool)
+        .await
+        .expect("store manifest");
+    }
+
+    /// The version, `/ext` capability and timeout `id` runs with on `service`.
+    async fn runs_with(service: &WasmPluginService, id: Uuid) -> Option<(String, bool, u32)> {
+        let active = service.registry().get_by_id(id).await?;
+        Some((
+            active.version.clone(),
+            active.capabilities.handle_request,
+            active.limits.timeout_secs,
+        ))
+    }
+
+    /// A reload through A that changes only `plugin.toml` reaches B: the same
+    /// module, with the new capabilities and limits. Control: a reconcile with
+    /// nothing changed does not load the plugin again.
+    #[tokio::test]
+    async fn a_changed_manifest_reaches_a_replica_that_has_the_module() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (replica(&pool, dir_a.path()), replica(&pool, dir_b.path()));
+        let id = a
+            .install_from_zip(&plugin_zip(&unique_name(), &component(b"manifest")))
+            .await
+            .expect("install on A")
+            .plugin_id;
+        store_manifest(&pool, id, "1.0.0", true).await;
+        b.reconcile_registry().await.expect("reconcile B");
+        let before = runs_with(&b, id).await;
+
+        store_manifest(&pool, id, "1.0.1", false).await;
+        b.reconcile_registry().await.expect("reconcile B");
+        let after = runs_with(&b, id).await;
+        let generation = |b: Option<Arc<ActivePlugin>>| b.map(|p| p.internal_version);
+        let loaded = generation(b.registry().get_by_id(id).await);
+        b.reconcile_registry().await.expect("reconcile B");
+        let unchanged = generation(b.registry().get_by_id(id).await);
+        a.uninstall_plugin(id, true).await.expect("uninstall");
+
+        assert_eq!(before, Some(("1.0.0".to_string(), true, 7)), "control");
+        assert_eq!(
+            after,
+            Some(("1.0.1".to_string(), false, 1)),
+            "B must run with the narrower manifest"
+        );
+        assert_eq!(
+            unchanged, loaded,
+            "control: nothing changed, not loaded again"
+        );
+    }
+
+    /// A replica that read the plugin's row before a reload through A, and
+    /// loads the module after it, runs the new module with the new manifest.
+    #[tokio::test]
+    async fn a_module_is_not_run_with_the_manifest_of_an_earlier_one() {
+        let Some(pool) = crate::api::handlers::test_db_helpers::try_pool().await else {
+            return;
+        };
+        let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (replica(&pool, dir_a.path()), replica(&pool, dir_b.path()));
+        let id = a
+            .install_from_zip(&plugin_zip(&unique_name(), &component(b"earlier")))
+            .await
+            .expect("install on A")
+            .plugin_id;
+        store_manifest(&pool, id, "1.0.0", true).await;
+        let read_before = b.get_wasm_plugin(id).await.expect("row");
+
+        let later = component(b"later");
+        store_manifest(&pool, id, "2.0.0", false).await;
+        a.store_plugin_module(id, &later).await.expect("module");
+        b.activate_plugin_at_startup(&read_before)
+            .await
+            .expect("load on B");
+        let loaded = b.loaded_modules().lock().await.get(&id).cloned();
+        let runs = runs_with(&b, id).await;
+        a.uninstall_plugin(id, true).await.expect("uninstall");
+
+        assert_eq!(loaded, Some(module_sha256(&later)), "control: new module");
+        assert_eq!(runs, Some(("2.0.0".to_string(), false, 1)));
     }
 
     /// The listener reconciles B as soon as A publishes a change.

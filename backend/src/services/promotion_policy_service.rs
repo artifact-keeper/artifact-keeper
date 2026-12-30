@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::models::sbom::PolicyAction;
 use crate::services::policy_service::PolicyService;
-use crate::services::scan_state::{classify_scan_state, ScanState, ScanStateRow, SCAN_STATE_SQL};
+use crate::services::scan_state::{ScanState, ScanStateRow, SCAN_STATE_SQL};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyViolation {
@@ -288,7 +288,7 @@ pub(crate) const OPEN_FINDING_COUNTS_SQL: &str = concat!(
                AS findings_count
     FROM rowless r
     LEFT JOIN by_identity ON TRUE
-    HAVING EXISTS (SELECT 1 FROM scan_results WHERE artifact_id = $1 AND status = 'completed')
+    HAVING EXISTS (SELECT 1 FROM current_scan_results WHERE artifact_id = $1 AND status = 'completed')
 "#
 );
 
@@ -472,25 +472,13 @@ fn evaluate_license_policy(
     let mut unknown_found = Vec::new();
 
     for license in &summary.licenses_found {
-        let normalized = license.to_uppercase();
-
-        if policy
-            .denied_licenses
-            .iter()
-            .any(|d| d.to_uppercase() == normalized)
-        {
-            denied_found.push(license.clone());
-            continue;
-        }
-
-        if !policy.allowed_licenses.is_empty()
-            && !policy
-                .allowed_licenses
-                .iter()
-                .any(|a| a.to_uppercase() == normalized)
-            && !policy.allow_unknown
-        {
-            unknown_found.push(license.clone());
+        use crate::services::spdx_licenses::{license_standing, LicenseStanding};
+        match license_standing(license, &policy.denied_licenses, &policy.allowed_licenses) {
+            LicenseStanding::Denied => denied_found.push(license.clone()),
+            LicenseStanding::Unlisted if !policy.allow_unknown => {
+                unknown_found.push(license.clone())
+            }
+            LicenseStanding::Unlisted | LicenseStanding::Accepted => {}
         }
     }
 
@@ -697,9 +685,12 @@ impl PromotionPolicyService {
 
             // #4994: the same `block_uncataloged` the download gate enforces.
             if policy.block_uncataloged {
-                let uncataloged =
-                    crate::services::scan_state::any_latest_uncataloged(&self.db, artifact_id)
-                        .await?;
+                let uncataloged = crate::services::scan_state::any_latest_uncataloged(
+                    &self.db,
+                    artifact_id,
+                    None,
+                )
+                .await?;
                 if crate::services::policy_service::block_uncataloged_violated(
                     policy.block_uncataloged,
                     uncataloged,
@@ -913,10 +904,20 @@ impl PromotionPolicyService {
     async fn get_scan_state(&self, artifact_id: Uuid) -> Result<ScanState> {
         let rows: Vec<ScanStateRow> = sqlx::query_as(SCAN_STATE_SQL)
             .bind(artifact_id)
+            .bind(Option::<&str>::None)
             .fetch_all(&self.db)
             .await?;
+        let latest_completed = crate::services::scan_state::latest_completed_per_scan_type(
+            &self.db,
+            artifact_id,
+            None,
+        )
+        .await?;
 
-        Ok(classify_scan_state(&rows))
+        Ok(crate::services::scan_state::classify_gated_scan_state(
+            &rows,
+            &latest_completed,
+        ))
     }
 
     #[cfg(test)]
@@ -1017,15 +1018,20 @@ impl PromotionPolicyService {
         // Check if the artifact has been signed (has a signing audit entry).
         // #2535: require the signing key to still be active so a signature from
         // a revoked or rotated-away key does not satisfy the gate.
+        // GHSA-g5cx-gp8x-3whr: and require the marker to name the bytes the
+        // row holds now. Bytes written over a signed artifact under the same
+        // row were never signed.
         let signed: bool = sqlx::query_scalar(
             r#"
             SELECT EXISTS(
                 SELECT 1 FROM signing_key_audit ska
                 JOIN signing_keys sk ON sk.id = ska.signing_key_id
+                JOIN artifacts a ON a.id = $1
                 WHERE sk.repository_id = $2
                   AND sk.is_active = true
                   AND ska.action = 'used_for_signing'
                   AND ska.details->>'artifact_id' = $1::TEXT
+                  AND ska.details->>'checksum_sha256' = LOWER(TRIM(a.checksum_sha256))
             )
             "#,
         )
@@ -2629,12 +2635,13 @@ mod tests {
             INSERT INTO scan_results (
                 artifact_id, repository_id, scan_type, status,
                 findings_count, critical_count, high_count, medium_count, low_count, info_count,
-                started_at, completed_at, created_at
+                started_at, completed_at, created_at, checksum_sha256
             )
             VALUES ($1, $2, $3, 'completed', $4 + $5, $4, $5, 0, 0, 0,
                     NOW() - make_interval(secs => $6::double precision),
                     NOW() - make_interval(secs => $6::double precision),
-                    NOW() - make_interval(secs => $6::double precision))
+                    NOW() - make_interval(secs => $6::double precision),
+                    (SELECT checksum_sha256 FROM artifacts WHERE id = $1))
             RETURNING id
             "#,
         )
@@ -2746,6 +2753,132 @@ mod tests {
             .await;
     }
 
+    /// GHSA-x3mh-8r9w-7f29: a completed scan that could not grade an
+    /// operating-system package is no scan to `block_unscanned`, so the
+    /// promotion is refused. The same row without the reason is a scan.
+    #[tokio::test]
+    async fn block_unscanned_refuses_an_os_package_no_scan_graded() {
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        let Some(pool) = sig_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let svc = PromotionPolicyService::new(pool.clone());
+        let repo = seed_repo(&pool).await;
+        sqlx::query(
+            "INSERT INTO scan_policies \
+                (name, repository_id, max_severity, block_unscanned, block_on_fail, \
+                 is_enabled, require_signature) \
+             VALUES ($1, $2, 'critical', true, false, true, false)",
+        )
+        .bind(format!("x3mh-unscanned-{repo}"))
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("seed block_unscanned policy");
+
+        let mut refused = Vec::new();
+        for reason in [Some(OS_RELEASE_UNKNOWN_REASON), None] {
+            let artifact = seed_artifact(&pool, repo).await;
+            sqlx::query(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                     scan_completeness, scan_completeness_reason, started_at, completed_at) \
+                 VALUES ($1, $2, 'grype', 'completed', 'partial', $3, NOW(), NOW())",
+            )
+            .bind(artifact)
+            .bind(repo)
+            .bind(reason)
+            .execute(&pool)
+            .await
+            .expect("seed scan");
+            let result = svc
+                .evaluate_artifact(artifact, repo)
+                .await
+                .expect("evaluate");
+            let unscanned = result
+                .violations
+                .iter()
+                .find(|v| v.rule == "block-unscanned")
+                .and_then(|v| v.details.as_ref())
+                .map(|d| d["scan_state"].clone());
+            refused.push(unscanned);
+        }
+
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+        assert_eq!(
+            refused,
+            [Some(serde_json::json!("os_release_unknown")), None]
+        );
+    }
+
+    /// A rescan that fails after a scan that could not grade the package does
+    /// not make it a scanned one: `block_unscanned` still refuses the promotion.
+    #[tokio::test]
+    async fn block_unscanned_still_refuses_after_a_failed_rescan() {
+        use crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON;
+        let Some(pool) = sig_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let svc = PromotionPolicyService::new(pool.clone());
+        let repo = seed_repo(&pool).await;
+        sqlx::query(
+            "INSERT INTO scan_policies \
+                (name, repository_id, max_severity, block_unscanned, block_on_fail, \
+                 is_enabled, require_signature) \
+             VALUES ($1, $2, 'critical', true, false, true, false)",
+        )
+        .bind(format!("x3mh-failed-rescan-{repo}"))
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("seed block_unscanned policy");
+        let artifact = seed_artifact(&pool, repo).await;
+        // (status, reason, age in seconds): could not grade, then the rescan failed.
+        let scans: [(&str, Option<&str>, f64); 2] = [
+            ("completed", Some(OS_RELEASE_UNKNOWN_REASON), 60.0),
+            ("failed", None, 0.0),
+        ];
+        for (status, reason, age) in scans {
+            sqlx::query(
+                "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                     scan_completeness, scan_completeness_reason, started_at, completed_at, \
+                     created_at, checksum_sha256) \
+                 VALUES ($1, $2, 'grype', $3, 'partial', $4, \
+                         NOW() - make_interval(secs => $5::double precision), \
+                         NOW() - make_interval(secs => $5::double precision), \
+                         NOW() - make_interval(secs => $5::double precision), \
+                         (SELECT checksum_sha256 FROM artifacts WHERE id = $1))",
+            )
+            .bind(artifact)
+            .bind(repo)
+            .bind(status)
+            .bind(reason)
+            .bind(age)
+            .execute(&pool)
+            .await
+            .expect("seed scan");
+        }
+        let result = svc
+            .evaluate_artifact(artifact, repo)
+            .await
+            .expect("evaluate");
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+        let unscanned = result
+            .violations
+            .iter()
+            .find(|v| v.rule == "block-unscanned")
+            .and_then(|v| v.details.as_ref())
+            .map(|d| d["scan_state"].clone());
+        assert_eq!(unscanned, Some(serde_json::json!("os_release_unknown")));
+    }
+
     /// Insert a minimal signing_keys row (no real key material is needed: the
     /// gate never decrypts the key, it only reads `is_active`).
     async fn seed_key(pool: &PgPool, repo: Uuid, is_active: bool) -> Uuid {
@@ -2773,13 +2906,28 @@ mod tests {
         .expect("failed to create signing config");
     }
 
+    /// A marker for the bytes `artifact_id` holds now, as signing writes it.
     async fn seed_used_for_signing(pool: &PgPool, key_id: Uuid, artifact_id: Uuid) {
+        seed_used_for_signing_of(pool, key_id, artifact_id, None).await;
+    }
+
+    /// A marker naming the bytes `checksum`, or the current ones when `None`.
+    async fn seed_used_for_signing_of(
+        pool: &PgPool,
+        key_id: Uuid,
+        artifact_id: Uuid,
+        checksum: Option<&str>,
+    ) {
         sqlx::query(
             "INSERT INTO signing_key_audit (signing_key_id, action, details) \
-             VALUES ($1, 'used_for_signing', jsonb_build_object('artifact_id', $2::text))",
+             SELECT $1, 'used_for_signing', \
+                    jsonb_build_object('artifact_id', $2::text, 'checksum_sha256', \
+                                       COALESCE($3, LOWER(TRIM(a.checksum_sha256)))) \
+               FROM artifacts a WHERE a.id = $2",
         )
         .bind(key_id)
         .bind(artifact_id)
+        .bind(checksum)
         .execute(pool)
         .await
         .expect("failed to insert used_for_signing audit row");
@@ -2834,6 +2982,17 @@ mod tests {
                 .await
                 .expect("gate query failed"),
             "a signature from a revoked key must not satisfy the gate"
+        );
+
+        // (d) GHSA-g5cx-gp8x-3whr: a marker for other bytes than the row holds
+        // now (the row was overwritten after it was signed) -> gate false.
+        let overwritten = seed_artifact(&pool, repo).await;
+        seed_used_for_signing_of(&pool, active_key, overwritten, Some(&"b".repeat(64))).await;
+        assert!(
+            !svc.check_artifact_signature(overwritten, repo)
+                .await
+                .expect("gate query failed"),
+            "a signature over other bytes must not satisfy the gate"
         );
     }
 
@@ -3246,5 +3405,30 @@ mod tests {
             .find(|g| g.rule == "require-signature")
             .expect("require-signature reported");
         assert!(!sig.passed, "{sig:?}");
+    }
+}
+
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod compound_license_tests {
+    use super::*;
+
+    #[test]
+    fn a_denied_license_inside_a_compound_expression_is_a_violation() {
+        let summary = LicenseSummary {
+            licenses_found: vec!["GPL-3.0-only AND MIT".to_string()],
+            denied_licenses: vec![],
+            unknown_licenses: vec![],
+        };
+        let policy = LicensePolicyConfig {
+            name: "no-gpl".to_string(),
+            allowed_licenses: vec![],
+            denied_licenses: vec!["GPL-3.0-only".to_string()],
+            allow_unknown: false,
+            action: PolicyAction::Block,
+        };
+        let violations = evaluate_license_policy(&summary, &policy);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains("denied"));
     }
 }

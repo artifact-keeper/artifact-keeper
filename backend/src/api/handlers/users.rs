@@ -18,9 +18,8 @@ use crate::error::{AppError, Result};
 use crate::models::user::{AuthProvider, User};
 use crate::services::audit_export::details as audit_details;
 use crate::services::audit_service::{
-    api_token_audit_entry, api_token_mint_audit_entry, audit_fire_and_forget,
-    password_change_audit_entry, sessions_invalidated_audit_entry, AuditAction, AuditEntry,
-    ResourceType,
+    api_token_mint_audit_entry, audit_fire_and_forget, password_change_audit_entry,
+    sessions_invalidated_audit_entry, AuditAction, AuditEntry, ResourceType,
 };
 use crate::services::auth_service::{
     invalidate_user_token_cache_entries, invalidate_user_tokens, AuthService,
@@ -265,7 +264,7 @@ pub async fn list_users(
     // Shared clamp: per_page=0 would otherwise divide by zero in total_pages
     // and saturate to u32::MAX (#1783 LOW). See clamp_per_page docs.
     let per_page = crate::api::handlers::repositories::clamp_per_page(query.per_page);
-    let offset = ((page - 1) * per_page) as i64;
+    let offset = ak_gates::bounds::offset_for(page, per_page);
 
     // #3557: the free-text term is a literal substring, so `%`/`_`/`\` in it
     // must match themselves; escaped here and matched under `ESCAPE '\'`.
@@ -564,13 +563,6 @@ pub async fn update_user(
     if matches!(payload.is_active, Some(false)) {
         invalidate_user_token_cache_entries(id);
         invalidate_user_tokens(id);
-
-        // DB-backed refresh-token family revocation (#1174 / PR #1190 review):
-        // a deactivated user must lose every refresh token on every replica.
-        let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
-        if let Err(e) = auth_service.revoke_all_refresh_token_families(id).await {
-            tracing::warn!(user_id = %id, error = %e, "Failed to revoke refresh-token families on deactivation");
-        }
     }
 
     // #1821: an admin demotion/promotion is a privilege change. `is_admin` is
@@ -618,6 +610,23 @@ pub async fn update_user(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?
     .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+
+    // The pre-mark above cannot reject an API-token validation that read the
+    // user between it and this UPDATE: that entry is dated after the mark.
+    // Marking again now that the change is committed does.
+    if privilege_changed || matches!(payload.is_active, Some(false)) {
+        invalidate_user_token_cache_entries(id);
+    }
+    if matches!(payload.is_active, Some(false)) {
+        // DB-backed refresh-token family revocation (#1174 / PR #1190 review):
+        // a deactivated user must lose every refresh token on every replica.
+        // After the UPDATE: a sign-in that still read the account as active is
+        // either swept here or refused (`persist_session_refresh_jti`).
+        let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+        if let Err(e) = auth_service.revoke_all_refresh_token_families(id).await {
+            tracing::warn!(user_id = %id, error = %e, "Failed to revoke refresh-token families on deactivation");
+        }
+    }
 
     // #3723: the setup gate is latched off at runtime once the ACTIVE built-in
     // admin is no longer pending a password change, and is never re-evaluated
@@ -1223,12 +1232,13 @@ pub async fn create_api_token(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
     // 400, not axum's 422, for a refused unknown field (#4226).
     crate::api::extractors::Json(payload): crate::api::extractors::Json<CreateUserApiTokenRequest>,
 ) -> Result<Json<ApiTokenCreatedResponse>> {
     // Users can only create tokens for themselves unless admin
     auth.require_self_or_admin(id, "Cannot create tokens for other users")?;
-    create_api_token_inner(&state, &auth, id, payload).await
+    create_api_token_inner(&state, &auth, &headers, id, payload).await
 }
 
 /// Shared token-mint for both `POST /users/:id/tokens` (self-or-admin) and
@@ -1238,6 +1248,7 @@ pub async fn create_api_token(
 async fn create_api_token_inner(
     state: &SharedState,
     auth: &AuthExtension,
+    headers: &axum::http::HeaderMap,
     id: Uuid,
     payload: CreateUserApiTokenRequest,
 ) -> Result<Json<ApiTokenCreatedResponse>> {
@@ -1249,6 +1260,13 @@ async fn create_api_token_inner(
     // `write:users`.
     crate::services::token_service::enforce_admin_only_scopes(&payload.scopes, auth.is_admin)
         .map_err(AppError::Authorization)?;
+
+    // A CI OIDC exchanged credential must not outlive its CI token by minting
+    // an API token, as `/profile/access-tokens`, `/auth/tokens` and the
+    // repository-token route already refuse (GHSA-rcx4-wrm2-5m2r). Keyed on
+    // the caller, so an administrator can still issue a token for a CI
+    // account through `/users/{id}/tokens`.
+    crate::services::token_service::refuse_ci_account_mint(&state.db, auth.user_id).await?;
 
     // Delegation ceiling (#2996): a scoped credential may not mint a token
     // that exceeds its own scopes. Interactive sessions (`scopes: None`)
@@ -1269,8 +1287,18 @@ async fn create_api_token_inner(
     };
 
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+    // The new token expires no later than the credential minting it, and is
+    // revoked with it (GHSA-756c-4f93-5cmr).
+    let presenter =
+        crate::api::middleware::auth::mint_presenter(&auth_service, headers, auth).await?;
     let minted = auth_service
-        .generate_api_token_with_policy(id, &payload.name, payload.scopes, payload.expires_in_days)
+        .generate_api_token_with_policy(
+            id,
+            &payload.name,
+            payload.scopes,
+            payload.expires_in_days,
+            presenter,
+        )
         .await?;
     // If this write fails the plaintext is never returned, so the
     // unrestricted row is unusable.
@@ -1316,7 +1344,7 @@ async fn create_api_token_inner(
     ),
     responses(
         (status = 200, description = "API token revoked successfully"),
-        (status = 403, description = "Cannot revoke other users' tokens"),
+        (status = 403, description = "Cannot revoke other users' tokens, or the presenting token may revoke only itself"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1340,20 +1368,15 @@ async fn revoke_api_token_inner(
     user_id: Uuid,
     token_id: Uuid,
 ) -> Result<()> {
+    auth.require_token_revocation(token_id)?;
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
-    auth_service.revoke_api_token(token_id, user_id).await?;
-
-    audit_fire_and_forget(
-        state.db.clone(),
-        api_token_audit_entry(
-            AuditAction::ApiTokenRevoked,
-            auth.user_id,
-            token_id,
-            None,
-            "user",
-        ),
-    )
-    .await;
+    // The root's API_TOKEN_REVOKED row is written by the call that revokes
+    // it, before the cascade, so a cascade error and the retry it invites
+    // cannot lose it; a repeat DELETE only finishes the cascade
+    // (GHSA-756c-4f93-5cmr).
+    auth_service
+        .revoke_api_token_as(token_id, user_id, auth.user_id, Some("user"))
+        .await?;
 
     Ok(())
 }
@@ -1950,10 +1973,11 @@ pub async fn list_current_user_tokens(
 pub async fn create_current_user_api_token(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
+    headers: axum::http::HeaderMap,
     // 400, not axum's 422, for a refused unknown field (#4226).
     crate::api::extractors::Json(payload): crate::api::extractors::Json<CreateUserApiTokenRequest>,
 ) -> Result<Json<ApiTokenCreatedResponse>> {
-    create_api_token_inner(&state, &auth, auth.user_id, payload).await
+    create_api_token_inner(&state, &auth, &headers, auth.user_id, payload).await
 }
 
 /// Revoke one of the authenticated caller's own API tokens.
@@ -1968,6 +1992,7 @@ pub async fn create_current_user_api_token(
     ),
     responses(
         (status = 200, description = "API token revoked successfully"),
+        (status = 403, description = "The presenting token may revoke only itself"),
     ),
     security(("bearer_auth" = []))
 )]
@@ -4883,7 +4908,7 @@ mod token_list_restriction_tests_6943 {
                 .await
                 .expect("fetch user");
         let session = auth_service
-            .generate_tokens(&user)
+            .generate_session_tokens(&user)
             .expect("mint session")
             .access_token;
 

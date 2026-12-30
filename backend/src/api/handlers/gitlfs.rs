@@ -34,6 +34,17 @@ use crate::models::repository::RepositoryType;
 
 const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
 
+/// Ceiling on a batch request body. A batch is JSON naming objects by oid and
+/// size (about 100 bytes each, git-lfs sends 100 per request by default), and
+/// an anonymous caller reaches it on a public repository (#6757), so it must
+/// not inherit the 2 GB object ceiling before `Bytes` buffers it.
+const BATCH_BODY_MAX_BYTES: usize = 1024 * 1024;
+
+/// Objects per batch request. Each one costs a database lookup and the body
+/// cap alone still lets an anonymous caller name about ten thousand. Ten times
+/// git-lfs's default `lfs.transfer.batchSize`, the batch answers 413 above it.
+const BATCH_MAX_OBJECTS: usize = 1000;
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -41,7 +52,10 @@ const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
 pub fn router() -> Router<SharedState> {
     Router::new()
         // Batch API
-        .route("/:repo_key/objects/batch", post(batch))
+        .route(
+            "/:repo_key/objects/batch",
+            post(batch).layer(DefaultBodyLimit::max(BATCH_BODY_MAX_BYTES)),
+        )
         // Object upload and download
         .route(
             "/:repo_key/objects/:oid",
@@ -319,6 +333,17 @@ async fn batch(
         lfs_error_response(StatusCode::BAD_REQUEST, &format!("Invalid JSON: {}", e))
     })?;
 
+    if request.objects.len() > BATCH_MAX_OBJECTS {
+        return Err(lfs_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!(
+                "Too many objects in batch: {} (max {})",
+                request.objects.len(),
+                BATCH_MAX_OBJECTS
+            ),
+        ));
+    }
+
     if request.operation != "download" && request.operation != "upload" {
         return Err(lfs_error_response(
             StatusCode::BAD_REQUEST,
@@ -329,8 +354,9 @@ async fn batch(
     // Upload requires authentication AND repository write authorization.
     //
     // `repo_visibility_middleware` routes the batch POST through the read path
-    // because it is the download/upload *negotiation* (a read-only member and a
-    // public-repo non-member must be able to `git lfs pull`). That means the
+    // because it is the download/upload *negotiation* (a read-only member, a
+    // public-repo non-member and, on a public repository, an anonymous caller
+    // must be able to `git lfs pull`, #6757). That means the
     // upload branch is responsible for its own write gate: authentication alone
     // is not sufficient — a read-only member / public-repo non-member must not
     // be able to negotiate an upload. Route the check through the canonical
@@ -630,7 +656,8 @@ async fn upload_object(
         &artifact_path,
         &storage_key,
     )
-    .await;
+    .await
+    .map_err(IntoResponse::into_response)?;
 
     // Insert artifact record
     let mut tx = super::publish_quota::begin_admitted_publish(
@@ -667,6 +694,14 @@ async fn upload_object(
             crate::api::handlers::db_err_message(&e),
         )
     })?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(|e| {
+            lfs_error_response(
+                crate::api::handlers::db_status(&e),
+                crate::api::handlers::db_err_message(&e),
+            )
+        })?;
     tx.commit().await.map_err(|e| {
         lfs_error_response(
             crate::api::handlers::db_status(&e),
@@ -674,8 +709,6 @@ async fn upload_object(
         )
     })?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -852,6 +885,9 @@ async fn download_object(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_response(&e, lfs_error_response))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
+            .await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;

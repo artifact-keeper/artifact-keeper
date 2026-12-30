@@ -30,7 +30,10 @@
 //! listening, so this is a best-effort latency optimisation layered on top of
 //! the existing TTLs, not a consistency proof: on listener startup and on
 //! every reconnect the affected caches are conservatively flushed because
-//! notifications may have been missed while not listening. If a replica stays
+//! notifications may have been missed while not listening. Every invalidation
+//! and flush also moves a counter that a cache fill notes before it reads the
+//! database, so a value read before a change is not stored after the
+//! invalidation of that change (GHSA-q435-hgxc-x6x3). If a replica stays
 //! disconnected, the TTL remains the final safety bound.
 
 use std::sync::Arc;
@@ -44,7 +47,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::api::{invalidate_repo_key, RepoCache, RepoMissCache};
+use crate::api::{flush_repo_caches, invalidate_repo_key, RepoCache, RepoMissCache};
 use crate::services::auth_service;
 use crate::services::npm_packument_cache::NpmPackumentCache;
 use crate::services::permission_service::PermissionService;
@@ -93,6 +96,12 @@ pub const AGE_GATE_INVALIDATION_CHANNEL: &str = "ak_age_gate_invalidation_v1";
 /// re-runs bcrypt for every cached API token, on each event.
 pub const FORMAT_INDEX_INVALIDATION_CHANNEL: &str = "ak_format_index_invalidation_v1";
 
+/// Channel of [`InvalidationEvent::QuarantineConfigChanged`], same envelope,
+/// same listener. A channel of its own for the reason given on
+/// [`FORMAT_INDEX_INVALIDATION_CHANNEL`]. Older replicas do not listen here
+/// and keep converging by the settings cache TTL (30 s).
+pub const QUARANTINE_CONFIG_INVALIDATION_CHANNEL: &str = "ak_quarantine_config_invalidation_v1";
+
 /// Payload schema version expected inside each notification envelope.
 pub const CACHE_INVALIDATION_VERSION: u8 = 1;
 
@@ -103,8 +112,9 @@ pub const CACHE_INVALIDATION_VERSION: u8 = 1;
 pub enum InvalidationEvent {
     /// `api_tokens.revoked_at` transitioned NULL → non-NULL.
     ApiTokenRevoked { token_id: Uuid },
-    /// The user was deactivated (`users.is_active` → false) or hard-deleted;
-    /// every cached API-token validation for them must be rejected.
+    /// The user was deactivated (`users.is_active` → false), hard-deleted, or
+    /// had `users.is_admin` changed (migration 472); no cached API-token
+    /// validation for them may be answered from the cache.
     UserApiTokensInvalidated { user_id: Uuid },
     /// An auth-relevant column of `repositories` changed (`key`, `format`,
     /// `repo_type`, `upstream_url`, `storage_backend`, `storage_path`,
@@ -120,9 +130,15 @@ pub enum InvalidationEvent {
     /// the computed packument for `package` (#2490). `repo_keys` lists the
     /// hosting repository and every virtual repository containing it; each
     /// replica drops all of its cached packument variants (full/corgi ×
-    /// gzip/identity × base URL) for those keys, so a publish handled by one
-    /// replica is immediately visible through every replica instead of only
-    /// converging per-variant via stale-while-revalidate reads.
+    /// gzip/identity × base URL) for those repositories, so a publish handled
+    /// by one replica is immediately visible through every replica instead of
+    /// only converging per-variant via stale-while-revalidate reads.
+    ///
+    /// The scopes are repository ids, the packument cache's key since
+    /// GHSA-r6vp-hhh9-xm97 (a repository key can be reused by another
+    /// repository). The field keeps its wire name so a replica on the previous
+    /// release still parses the event during a rolling upgrade; it matches
+    /// none of its key-scoped entries, which then age out by their TTL.
     ///
     /// Emitted application-side by [`notify_npm_packument_invalidated`], not
     /// by a migration-142 trigger.
@@ -159,7 +175,13 @@ pub enum InvalidationEvent {
     /// A crate's version set changed (publish or delete) in `repo_keys[0]`
     /// (#6606). `repo_keys` lists that repository and every Virtual serving
     /// it; each replica drops its cached sparse-index files of `crates`
-    /// (lowercased names) under those keys.
+    /// (lowercased names) under those scopes.
+    ///
+    /// The scopes are repository ids, the index cache's key since
+    /// GHSA-r6vp-hhh9-xm97 (a repository key can be reused by another
+    /// repository). The field keeps its wire name so a replica on the previous
+    /// release still parses the event during a rolling upgrade; it matches
+    /// none of its key-scoped entries, which then age out by their TTL.
     ///
     /// Emitted by `cargo::invalidate_crate_index_caches` on
     /// [`FORMAT_INDEX_INVALIDATION_CHANNEL`].
@@ -179,6 +201,13 @@ pub enum InvalidationEvent {
         gas: Vec<(String, String)>,
         virtual_ids: Option<Vec<Uuid>>,
     },
+    /// The quarantine settings of `repo_id` in `repository_config` were
+    /// written or removed. Each replica drops its cached copy, so an upload
+    /// is held or let through by the new settings at once.
+    ///
+    /// Emitted by the migration 504 triggers on
+    /// [`QUARANTINE_CONFIG_INVALIDATION_CHANNEL`].
+    QuarantineConfigChanged { repo_id: Uuid },
 }
 
 /// Versioned wrapper matching the exact JSON the triggers emit.
@@ -236,6 +265,9 @@ pub async fn apply_invalidation_event(
     match event {
         InvalidationEvent::ApiTokenRevoked { token_id } => {
             auth_service::mark_api_token_revoked(*token_id);
+            // JWTs exchanged from the token carry its id as their root
+            // family (GHSA-r977-7gg9-r3gc): refuse them here at once too.
+            auth_service::mark_session_family_revoked(*token_id);
         }
         InvalidationEvent::UserApiTokensInvalidated { user_id } => {
             auth_service::invalidate_user_token_cache_entries(*user_id);
@@ -243,17 +275,24 @@ pub async fn apply_invalidation_event(
         InvalidationEvent::RepositoryChanged { old_key, new_key } => {
             invalidate_repo_key(&handles.repo_cache, &handles.repo_miss_cache, old_key).await;
             invalidate_repo_key(&handles.repo_cache, &handles.repo_miss_cache, new_key).await;
+            // The proxy's key lookup and sidecar memo, so a rename or a
+            // create elsewhere is not answered from them here.
+            crate::services::proxy_service::forget_repository_keys(&[old_key, new_key]).await;
         }
         InvalidationEvent::RepositoryDeleted { key } => {
             invalidate_repo_key(&handles.repo_cache, &handles.repo_miss_cache, key).await;
+            crate::services::proxy_service::forget_repository_keys(&[key]).await;
         }
         InvalidationEvent::PermissionsChanged => {
             handles.permission_service.invalidate_cache();
         }
         InvalidationEvent::NpmPackumentInvalidated { repo_keys, package } => {
             if let Some(cache) = handles.npm_packument_cache.as_ref() {
-                for repo_key in repo_keys {
-                    cache.invalidate_package(repo_key, package).await;
+                // Repository ids since GHSA-r6vp-hhh9-xm97. A scope that is not
+                // an id was sent by a replica on the previous release and names
+                // a key-scoped entry this replica never writes: nothing to drop.
+                for repo_id in repo_keys.iter().filter_map(|s| s.parse::<Uuid>().ok()) {
+                    cache.invalidate_package(repo_id, package).await;
                 }
             }
         }
@@ -268,7 +307,7 @@ pub async fn apply_invalidation_event(
             virtual_ids,
         } => {
             crate::services::age_gate_service::forget_decision_memos(
-                *repo_id,
+                Some(*repo_id),
                 virtual_ids.as_deref(),
             );
         }
@@ -290,6 +329,9 @@ pub async fn apply_invalidation_event(
             )
             .await;
         }
+        InvalidationEvent::QuarantineConfigChanged { repo_id } => {
+            crate::services::quarantine_service::invalidate_config_cache(*repo_id);
+        }
     }
 }
 
@@ -304,13 +346,16 @@ pub async fn apply_invalidation_event(
 /// database blip for a cold-cache burst of upstream registry refetches.
 pub async fn conservative_flush_all(handles: &CacheInvalidationHandles) {
     let flushed_token_entries = auth_service::flush_all_api_token_cache_entries();
-    handles.repo_cache.write().await.clear();
-    handles.repo_miss_cache.write().await.clear();
+    flush_repo_caches(&handles.repo_cache, &handles.repo_miss_cache).await;
     handles.permission_service.invalidate_cache();
+    // Quarantine settings changes may have been missed: an upload accepted on
+    // the old ones is never held.
+    crate::services::quarantine_service::flush_config_cache();
+    // Repository renames, creates and deletes may have been missed too.
+    crate::services::proxy_service::forget_all_repository_keys().await;
     // Age-gate decisions (#6345) may have been missed too: a rejected
     // version must not stay listed for the memo windows.
-    crate::services::age_gate_maven::forget_all_listings();
-    crate::api::handlers::maven::forget_virtual_metadata_merges(None);
+    crate::services::age_gate_service::forget_decision_memos(None, None);
     counter!("ak_cache_invalidation_conservative_flushes_total").increment(1);
     tracing::info!(
         flushed_token_entries,
@@ -817,6 +862,7 @@ async fn connect_and_flush(
             CONDA_REPODATA_INVALIDATION_CHANNEL,
             AGE_GATE_INVALIDATION_CHANNEL,
             FORMAT_INDEX_INVALIDATION_CHANNEL,
+            QUARANTINE_CONFIG_INVALIDATION_CHANNEL,
         ])
         .await
     {
@@ -881,6 +927,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: "\"test-etag\"".to_string(),
+            stale_since: None,
         }
     }
 
@@ -945,6 +992,9 @@ mod tests {
                 package: "@acme/webapp".to_string(),
             },
             InvalidationEvent::UpstreamFilterChanged {
+                repo_id: Uuid::new_v4(),
+            },
+            InvalidationEvent::QuarantineConfigChanged {
                 repo_id: Uuid::new_v4(),
             },
         ];
@@ -1095,21 +1145,24 @@ mod tests {
     }
 
     /// #2490: applying the npm event must drop every cached variant of the
-    /// package in every listed repo key, and nothing else.
+    /// package in every listed repository, and nothing else. The scopes are
+    /// repository ids (GHSA-r6vp-hhh9-xm97); a key-scoped scope from a replica
+    /// on the previous release is ignored.
     #[tokio::test]
     async fn applying_npm_packument_invalidated_evicts_listed_repo_keys_only() {
         let cache = in_process_packument_cache();
         let mut handles = test_handles();
         handles.npm_packument_cache = Some(cache.clone());
+        let (local, virtual_repo, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 
         // Both Accept variants of the target package in the hosting repo and
         // a containing virtual, plus two bystanders (other package, other
         // repo).
         let mut targeted = Vec::new();
-        for repo_key in ["npm-local", "npm-virtual"] {
+        for repo_id in [local, virtual_repo] {
             for abbreviated in [false, true] {
                 let key = npm_packument_cache::cache_key(
-                    repo_key,
+                    repo_id,
                     "@acme/webapp",
                     abbreviated,
                     false,
@@ -1120,8 +1173,8 @@ mod tests {
             }
         }
         let bystanders = [
-            npm_packument_cache::cache_key("npm-virtual", "other-pkg", false, false, "http://a"),
-            npm_packument_cache::cache_key("npm-other", "@acme/webapp", false, false, "http://a"),
+            npm_packument_cache::cache_key(virtual_repo, "other-pkg", false, false, "http://a"),
+            npm_packument_cache::cache_key(other, "@acme/webapp", false, false, "http://a"),
         ];
         for key in &bystanders {
             cache.store(key, cached_packument_entry()).await;
@@ -1130,7 +1183,11 @@ mod tests {
         apply_invalidation_event(
             &handles,
             &InvalidationEvent::NpmPackumentInvalidated {
-                repo_keys: vec!["npm-local".to_string(), "npm-virtual".to_string()],
+                repo_keys: vec![
+                    local.to_string(),
+                    "npm-local-from-an-older-replica".to_string(),
+                    virtual_repo.to_string(),
+                ],
                 package: "@acme/webapp".to_string(),
             },
         )
@@ -1454,8 +1511,8 @@ mod tests {
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
-        let (repo_id, repo_key, _dir) = tdh::create_repo(&pool, "local", "cargo").await;
-        let (virtual_id, virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "cargo").await;
+        let (repo_id, _repo_key, _dir) = tdh::create_repo(&pool, "local", "cargo").await;
+        let (virtual_id, _virtual_key, _vdir) = tdh::create_repo(&pool, "virtual", "cargo").await;
         sqlx::query(
             "INSERT INTO virtual_repo_members (virtual_repo_id, member_repo_id, priority) \
              VALUES ($1, $2, 1)",
@@ -1467,7 +1524,8 @@ mod tests {
         .expect("virtual member");
 
         let cache_b: crate::api::IndexCache = Arc::new(RwLock::new(HashMap::new()));
-        for key in [format!("{repo_key}:serde"), format!("{virtual_key}:serde")] {
+        // Index entries are keyed by repository id (GHSA-r6vp-hhh9-xm97).
+        for key in [format!("{repo_id}:serde"), format!("{virtual_id}:serde")] {
             cache_b
                 .write()
                 .await
@@ -1491,7 +1549,6 @@ mod tests {
             &pool,
             &cache_a,
             repo_id,
-            &repo_key,
             &["Serde".to_string()],
         )
         .await;
@@ -1548,5 +1605,138 @@ mod tests {
         pairs.sort();
         assert_eq!(pairs, want, "every pair exactly once");
         assert!(payloads.len() > 1);
+    }
+
+    // -- changes made on another replica ------------------------------------
+
+    /// Whether `check` answers `want` within 10 s.
+    async fn becomes<F, Fut>(want: bool, check: F) -> bool
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        for _ in 0..100 {
+            if check().await == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// Moving a repository out of a project, and deleting the project, reach
+    /// a replica that did not handle the change: grants inherited from the
+    /// project stop at once instead of after the 30 s cache TTL. The change is
+    /// written directly to the database, so only the trigger can announce it.
+    #[tokio::test]
+    async fn project_change_reaches_another_replica_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let handles = CacheInvalidationHandles {
+            permission_service: Arc::new(PermissionService::new(pool.clone())),
+            ..test_handles()
+        };
+        let shutdown = CancellationToken::new();
+        let listener =
+            start_cache_invalidation_listener(pool.clone(), handles.clone(), shutdown.clone())
+                .await;
+
+        let mut outcomes = Vec::new();
+        for change in [
+            "UPDATE repositories SET project_id = NULL WHERE project_id = $1",
+            "DELETE FROM projects WHERE id = $1",
+        ] {
+            let project_id: Uuid =
+                sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id")
+                    .bind(format!("inval-{}", Uuid::new_v4().simple()))
+                    .fetch_one(&pool)
+                    .await
+                    .expect("create project");
+            tdh::grant_permission(&pool, "user", user_id, "project", project_id, &["read"]).await;
+            sqlx::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
+                .bind(repo_id)
+                .bind(project_id)
+                .execute(&pool)
+                .await
+                .expect("put the repository in the project");
+            let may_read = || async {
+                handles
+                    .permission_service
+                    .check_permission(user_id, "repository", repo_id, "read", false)
+                    .await
+                    .expect("permission check")
+            };
+            let granted = becomes(true, may_read).await;
+            sqlx::query(change)
+                .bind(project_id)
+                .execute(&pool)
+                .await
+                .expect("take the repository out of the project");
+            let withdrawn = becomes(false, may_read).await;
+            outcomes.push((change, granted, withdrawn));
+            let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+                .bind(project_id)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM projects WHERE id = $1")
+                .bind(project_id)
+                .execute(&pool)
+                .await;
+        }
+        shutdown.cancel();
+        let _ = listener.await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+
+        for (change, granted, withdrawn) in outcomes {
+            assert!(granted, "control: the project grant applies ({change})");
+            assert!(withdrawn, "the inherited grant must stop ({change})");
+        }
+    }
+
+    /// Quarantine settings written on another replica are used here at once,
+    /// for a write and for a removal of the setting.
+    #[tokio::test]
+    async fn quarantine_settings_change_reaches_another_replica_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::quarantine_service::resolve_config;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let shutdown = CancellationToken::new();
+        let listener =
+            start_cache_invalidation_listener(pool.clone(), test_handles(), shutdown.clone()).await;
+
+        // The setting is the opposite of the instance default, so both steps
+        // are visible whatever the environment sets.
+        let default = resolve_config(&pool, repo_id).await.enabled;
+        let enabled = || async { resolve_config(&pool, repo_id).await.enabled };
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', $2)",
+        )
+        .bind(repo_id)
+        .bind((!default).to_string())
+        .execute(&pool)
+        .await
+        .expect("write the setting");
+        let written = becomes(!default, enabled).await;
+        sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("remove the setting");
+        let removed = becomes(default, enabled).await;
+
+        shutdown.cancel();
+        let _ = listener.await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        assert!(written, "a setting written elsewhere must apply here");
+        assert!(removed, "a setting removed elsewhere must stop here");
     }
 }

@@ -1213,6 +1213,18 @@ impl<R: Read> Read for BudgetReader<R> {
     }
 }
 
+/// Seeking neither spends the budget nor gives any back, so re-reading counts.
+impl<R: Seek> Seek for BudgetReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+
+    /// Forwarded: the default seeks, which empties a `BufReader`.
+    fn stream_position(&mut self) -> io::Result<u64> {
+        self.inner.stream_position()
+    }
+}
+
 /// Whether an `io::Error` raised during an archive walk is a [`BudgetReader`]
 /// budget breach rather than a genuine I/O or format error.
 ///
@@ -1252,6 +1264,12 @@ pub fn budgeted<R: Read>(reader: R) -> impl Read {
 /// pick a budget appropriate to the payload, and unit tests use it to drive a
 /// tiny budget against a tiny fixture.
 pub fn budgeted_to<R: Read>(reader: R, budget: u64) -> impl Read {
+    BudgetReader::new(reader, budget)
+}
+
+/// [`budgeted_to`] for a random-access reader: at most `budget` bytes are read
+/// in all, so opening a ZIP cannot load a larger central directory than that.
+pub fn budgeted_seekable<R: Read + Seek>(reader: R, budget: u64) -> impl Read + Seek {
     BudgetReader::new(reader, budget)
 }
 
@@ -1349,7 +1367,7 @@ pub fn read_metadata_from_tar_gz_limited<R: Read>(
     max_entry: u64,
 ) -> Result<Option<Vec<u8>>> {
     read_metadata_from_decoded_tar_limited(
-        flate2::read::GzDecoder::new(reader),
+        flate2::read::MultiGzDecoder::new(reader),
         matches,
         max_total,
         max_entries,

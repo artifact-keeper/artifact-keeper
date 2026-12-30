@@ -43,6 +43,11 @@ A key that gained a reference between the two steps (for example a re-upload
 of the same content into another repository) is kept, and its record is
 dropped. That is counted in `ak_storage_gc_deletes_skipped_live_total`.
 
+A blob marked for the sweep is not reported present: `HEAD` on it answers `404
+BLOB_UNKNOWN` and a mount from it falls back to an upload session (#6970). The
+client uploads the blob again, which clears the mark, so a push never relies on
+a blob the sweep is about to delete.
+
 Uploads honour the same record (#4980). An upload whose content is already
 stored skips the write, and one that writes does so before its row commits, so
 a GC delete could otherwise land between the upload's write (or its check that
@@ -72,6 +77,13 @@ stored:
   answered `503 SERVICE_UNAVAILABLE` ("retry the upload") and commits nothing.
   A retry after the lease ages out succeeds; the candidate sweep later
   re-checks the record and keeps the object.
+- Every delete that holds a lease (GC, the trash purge, the repository delete
+  job) runs only while the lease is still its own and has more than a minute
+  left, and is cut off a minute before the lease ends (#6968). A delete that
+  started late (a slow store, a stalled process, a job worker that lost its
+  claim) would otherwise land after an upload trusted the object again. Such
+  a key is kept and counted in `ak_storage_gc_deletes_skipped_lease_total`;
+  the candidate sweep retries it with a fresh re-check.
 
 A repository delete hands its objects to the same record and re-checks
 references before each delete (#4311): every storage key the deleted
@@ -146,6 +158,7 @@ transaction and keep their own cap of 1,000 rows each per pass.
 | `ak_storage_gc_bytes_freed_total` | counter | `sweep` | Bytes freed, where the sweep knows the size. |
 | `ak_storage_gc_delete_failures_total` | counter | `sweep` | Deletes that failed and were left for a retry. |
 | `ak_storage_gc_deletes_skipped_live_total` | counter | `sweep` | Claimed keys found referenced again just before the delete, and kept. |
+| `ak_storage_gc_deletes_skipped_lease_total` | counter | `sweep` | Claimed keys kept because the claim's lease lapsed, or was taken over, before the delete could run within it (#6968). |
 | `ak_storage_gc_budget_stops_total` | counter | `budget` | Passes that stopped on a budget (`keys`, `bytes`, `time`). |
 | `ak_storage_gc_journal_rows` | gauge | | `oci_gc_candidates` rows waiting for a sweep, including failed deletes waiting to be retried. |
 | `ak_storage_gc_journal_oldest_age_seconds` | gauge | | Age of the oldest of those rows. |
@@ -163,3 +176,8 @@ same database keeps its old in-transaction deletes and ignores nothing it needs:
 it treats the new `oci_gc_candidates` rows like the ones repository deletes
 write, after the same grace window, and its push path already refuses a digest
 under a live blob tombstone.
+
+Blob GC (`BLOB_GC_ENABLED`) must stay off while any replica that doesn't write
+`manifest_blob_refs` on push is running (releases before 1.2.1). Such a replica
+tags a manifest without its refs, and the readiness gate is checked once per
+tick, so the blobs of a manifest it pushes during a tick can be swept. Finish the upgrade, then turn blob GC on (#6970).

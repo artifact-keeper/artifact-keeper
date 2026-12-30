@@ -17,9 +17,7 @@ use uuid::Uuid;
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
-use crate::services::audit_service::{
-    api_token_audit_entry, api_token_mint_audit_entry, audit_fire_and_forget, AuditAction,
-};
+use crate::services::audit_service::{api_token_mint_audit_entry, audit_fire_and_forget};
 use crate::services::auth_service::{
     invalidate_user_token_cache_entries, invalidate_user_tokens, AuthService,
 };
@@ -670,6 +668,7 @@ pub async fn create_token(
     State(state): State<SharedState>,
     Extension(auth): Extension<AuthExtension>,
     Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
     // 400, not axum's 422, for a refused unknown field (#4226).
     crate::api::extractors::Json(payload): crate::api::extractors::Json<CreateTokenRequest>,
 ) -> Result<Json<CreateTokenResponse>> {
@@ -706,6 +705,10 @@ pub async fn create_token(
     svc.get(id).await?;
 
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+    // The new token expires no later than the credential minting it, and is
+    // revoked with it (GHSA-756c-4f93-5cmr).
+    let presenter =
+        crate::api::middleware::auth::mint_presenter(&auth_service, &headers, &auth).await?;
     let minted = auth_service
         .generate_api_token_with_value(
             id,
@@ -713,6 +716,7 @@ pub async fn create_token(
             payload.scopes,
             payload.expires_in_days,
             payload.token,
+            presenter,
         )
         .await?;
     let token_id = minted.id;
@@ -937,19 +941,13 @@ pub async fn revoke_token(
     svc.get(id).await?;
 
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
-    auth_service.revoke_api_token(token_id, id).await?;
-
-    audit_fire_and_forget(
-        state.db.clone(),
-        api_token_audit_entry(
-            AuditAction::ApiTokenRevoked,
-            auth.user_id,
-            token_id,
-            None,
-            "service_account",
-        ),
-    )
-    .await;
+    // The root's API_TOKEN_REVOKED row is written by the call that revokes
+    // it, before the cascade, so a cascade error and the retry it invites
+    // cannot lose it; a repeat DELETE only finishes the cascade
+    // (GHSA-756c-4f93-5cmr).
+    auth_service
+        .revoke_api_token_as(token_id, id, auth.user_id, Some("service_account"))
+        .await?;
 
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -1277,6 +1275,7 @@ mod tests {
                 State(state.clone()),
                 Extension(auth.clone()),
                 Path(id),
+                axum::http::HeaderMap::new(),
                 crate::api::extractors::Json(
                     serde_json::from_value(serde_json::json!({"name": "t", "scopes": ["read"]}))
                         .unwrap(),

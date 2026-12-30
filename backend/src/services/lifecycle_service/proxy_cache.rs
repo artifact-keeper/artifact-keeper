@@ -151,7 +151,7 @@ macro_rules! proxy_cache_retention_where {
             "                < NOW() - make_interval(days => $2::INT)\n",
             "            AND NOT EXISTS (\n",
             "                SELECT 1 FROM proxy_download_statistics d\n",
-            "                WHERE d.proxy_cache_id = p.id\n",
+            "                WHERE d.repository_id = p.repository_id AND d.path = p.path\n",
             "                  AND d.downloaded_at > NOW() - make_interval(days => $2::INT)\n",
             "            )\n",
             "        ELSE false\n",

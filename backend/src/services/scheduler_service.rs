@@ -121,6 +121,71 @@ fn report_lifecycle_cycle(results: &[PolicyExecutionResult]) {
     metrics_service::record_cleanup("lifecycle", totals.items_removed() as u64);
 }
 
+/// The blob-GC readiness gate (#1408): whether every live image manifest has
+/// its `manifest_blob_refs`, so a live mark and sweep may run this tick.
+///
+/// While some manifest lacks refs, the refs backfill runs again before the
+/// gate is re-checked (#6970). The startup pass runs once, so a transient
+/// read failure there used to keep blob GC off until the next restart. The
+/// backfill is additive and idempotent, and a pass still running elsewhere
+/// in this process is not repeated.
+pub(crate) async fn blob_gc_refs_ready(
+    service: &crate::services::storage_gc_service::StorageGcService,
+    gate_db: &PgPool,
+) -> bool {
+    use crate::services::manifest_blob_refs_backfill as backfill;
+    match backfill::any_live_manifest_missing_refs(gate_db).await {
+        Ok(false) => return true,
+        Ok(true) => {}
+        Err(e) => {
+            tracing::warn!(
+                "Blob GC: could not verify manifest_blob_refs readiness ({}); \
+                 forcing dry-run this tick",
+                e
+            );
+            return false;
+        }
+    }
+    if let Some(stats) = backfill::run_backfill_exclusive(gate_db, service.storage_registry()).await
+    {
+        tracing::info!(
+            candidates_scanned = stats.candidates_scanned,
+            edges_inserted = stats.edges_inserted,
+            candidates_failed = stats.candidates_failed,
+            "Blob GC: retried the manifest_blob_refs backfill for the readiness gate"
+        );
+    }
+    match backfill::any_live_manifest_missing_refs(gate_db).await {
+        Ok(false) => true,
+        Ok(true) => {
+            // #3285: name the offending digests. Without this, diagnosing a
+            // stuck gate meant reconstructing the gate query by hand against
+            // the database.
+            let blockers = backfill::list_live_manifests_missing_refs(
+                gate_db,
+                backfill::GATE_BLOCKER_SAMPLE_LIMIT,
+            )
+            .await
+            .unwrap_or_default();
+            tracing::warn!(
+                blocking_manifests = %backfill::describe_gate_blockers(&blockers),
+                "Blob GC: manifest_blob_refs is incomplete for one or more live \
+                 image manifests (backfill unfinished or partially failed); \
+                 forcing dry-run this tick and retrying next tick"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                "Blob GC: could not verify manifest_blob_refs readiness ({}); \
+                 forcing dry-run this tick",
+                e
+            );
+            false
+        }
+    }
+}
+
 /// The remainder of the scheduled storage-GC tick (#3503): the blob-GC
 /// mark + sweep behind their dry-run/readiness gates, then the post-GC
 /// storage-stats recompute.
@@ -186,49 +251,16 @@ pub(crate) async fn run_storage_gc_tick_follow_on(
     //     object storage briefly unreachable when bodies were
     //     read) would make live layers look orphaned and GC would
     //     delete them. We skip the *live* pass while refs are
-    //     incomplete or the readiness query itself fails; the
-    //     next tick re-checks and resumes once refs are complete.
+    //     incomplete or the readiness query itself fails. Each
+    //     live tick retries the backfill first (#6970), so GC
+    //     resumes once refs are complete, without a restart.
     //
     //  2. Dry-run default: unless BLOB_GC_ENABLED is set, the
     //     pass runs in dry-run mode and never deletes. A dry-run
     //     pass is always safe to run, even when the readiness
     //     gate is not yet satisfied, so we only enforce the gate
     //     when about to delete for real.
-    let mut blob_gc_dry_run_this_tick = blob_gc_dry_run;
-    if !blob_gc_dry_run_this_tick {
-        match crate::services::manifest_blob_refs_backfill::any_live_manifest_missing_refs(gate_db)
-            .await
-        {
-            Ok(true) => {
-                // #3285: name the offending digests. Without this,
-                // diagnosing a stuck gate meant reconstructing the
-                // gate query by hand against the database.
-                let blockers =
-                    crate::services::manifest_blob_refs_backfill::list_live_manifests_missing_refs(
-                        gate_db,
-                        crate::services::manifest_blob_refs_backfill::GATE_BLOCKER_SAMPLE_LIMIT,
-                    )
-                    .await
-                    .unwrap_or_default();
-                tracing::warn!(
-                    blocking_manifests = %crate::services::manifest_blob_refs_backfill::describe_gate_blockers(&blockers),
-                    "Blob GC: manifest_blob_refs is incomplete for one or more live \
-                     image manifests (startup backfill unfinished or partially \
-                     failed); forcing dry-run this tick and retrying next tick"
-                );
-                blob_gc_dry_run_this_tick = true;
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "Blob GC: could not verify manifest_blob_refs readiness ({}); \
-                     forcing dry-run this tick",
-                    e
-                );
-                blob_gc_dry_run_this_tick = true;
-            }
-            Ok(false) => {}
-        }
-    }
+    let blob_gc_dry_run_this_tick = blob_gc_dry_run || !blob_gc_refs_ready(service, gate_db).await;
 
     // Two-phase mark-and-sweep (#1660). Phase A marks aged orphan
     // candidates (`pending_delete_at`, a pure row update with no
@@ -550,6 +582,34 @@ impl ScheduledJob for McpIntrospectionJob {
     }
 }
 
+/// Rules whose target row is gone (#7228): artifact rules after a hard
+/// delete, any rule restored from an older backup. DB-only and idempotent
+/// (`IdempotentDbOnly`).
+struct PermissionTargetSweepJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for PermissionTargetSweepJob {
+    async fn tick(&mut self) {
+        match crate::services::permission_service::delete_rules_on_missing_targets(&self.db).await {
+            Ok(removed) => {
+                for rule in &removed {
+                    tracing::info!(
+                        rule_id = %rule.id,
+                        target_type = %rule.target_type,
+                        target_id = %rule.target_id,
+                        "Removed permission rule {} on {} {}: its target is gone",
+                        rule.id,
+                        rule.target_type,
+                        rule.target_id
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("Permission rule target sweep failed: {}", e),
+        }
+    }
+}
+
 /// API-token cache invalidation map prune.
 ///
 /// The invalidation map records when each user's API-token cache entries
@@ -600,6 +660,31 @@ impl ScheduledJob for JtiCleanupJob {
             }
             Err(e) => {
                 tracing::warn!("totp_pending_jti cleanup failed: {}", e);
+            }
+        }
+    }
+}
+
+/// Finish API-token revocation cascades that stopped partway
+/// (GHSA-756c-4f93-5cmr): a revoked token whose children are still live.
+/// No lease: every pass is idempotent, and two replicas racing on the same
+/// tree retry a deadlocked pass.
+struct UnfinishedRevocationSweepJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for UnfinishedRevocationSweepJob {
+    async fn tick(&mut self) {
+        match crate::services::auth_service::sweep_unfinished_revocations(&self.db).await {
+            Ok(0) => {}
+            Ok(n) => {
+                tracing::warn!(
+                    revoked = n,
+                    "Revoked API tokens minted with a token that was already revoked (a revocation cascade that had not finished)"
+                );
+            }
+            Err(e) => {
+                tracing::warn!("unfinished API token revocation sweep failed: {}", e);
             }
         }
     }
@@ -687,6 +772,20 @@ impl ScheduledJob for SsoSessionCleanupJob {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(rows_deleted = n, "Removed expired SSO login sessions"),
                     Err(e) => tracing::warn!("Expired SSO session cleanup failed: {}", e),
+                }
+                // The SAML assertion replay cache (GHSA-rppm-2gv9-j7rr).
+                match crate::services::saml_service::cleanup_expired_consumed_assertions(
+                    db,
+                    auth_config::SSO_SESSION_CLEANUP_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::info!(rows_deleted = n, "Removed expired used SAML assertions")
+                    }
+                    Err(e) => tracing::warn!("Used SAML assertion cleanup failed: {}", e),
                 }
             },
         )
@@ -809,6 +908,50 @@ impl ScheduledJob for MetricsSnapshotRetentionJob {
                         "Metric snapshot retention pass"
                     ),
                     Err(e) => tracing::warn!("Metric snapshot retention pass failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// Scan result retention (#7233): deletes scan results that a newer complete
+/// scan of the same artifact and scan type replaced, once they are older than
+/// `SCAN_RESULT_RETENTION_DAYS` (default 365), with their findings. Without it
+/// `scan_results` and `scan_findings` grow with every scan for as long as the
+/// instance runs. One replica at a time; the lease is renewed for the whole
+/// pass and a lost lease stops it between batches (#3502).
+struct ScanResultRetentionJob {
+    db: PgPool,
+    lease_name: &'static str,
+    days: i32,
+}
+
+impl ScheduledJob for ScanResultRetentionJob {
+    async fn tick(&mut self) {
+        use crate::services::scan_result_retention as retention;
+        let (db, days) = (&self.db, self.days);
+        with_renewed_lease(
+            &self.db,
+            self.lease_name,
+            retention::SCAN_RESULT_RETENTION_LEASE_TTL_SECS,
+            "Another replica owns the scan result retention lease",
+            |lost| async move {
+                match retention::prune_superseded_scan_results(
+                    db,
+                    days,
+                    retention::SCAN_RESULT_RETENTION_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        retention_days = days,
+                        scan_results_deleted = n,
+                        "Scan result retention pass"
+                    ),
+                    Err(e) => tracing::warn!("Scan result retention pass failed: {}", e),
                 }
             },
         )
@@ -1422,6 +1565,49 @@ impl ScheduledJob for RecatalogJob {
     }
 }
 
+/// Proxy-cache placeholder sweep (#6648): deletes the catalog placeholders
+/// older than the fill timeout, left by fills that never committed. One
+/// replica at a time; the lease is renewed for the whole pass and a lost lease
+/// stops it between batches.
+struct PlaceholderSweepJob {
+    db: PgPool,
+    older_than: Duration,
+}
+
+/// Scheduler lease of [`PlaceholderSweepJob`].
+const PLACEHOLDER_SWEEP_LEASE_NAME: &str = "proxy_cache_placeholder_sweep";
+
+impl ScheduledJob for PlaceholderSweepJob {
+    async fn tick(&mut self) {
+        use crate::services::proxy_catalog;
+        let (db, older_than) = (&self.db, self.older_than);
+        with_renewed_lease(
+            db,
+            PLACEHOLDER_SWEEP_LEASE_NAME,
+            300.0,
+            "Another replica owns the proxy-cache placeholder sweep lease",
+            |lost| async move {
+                match proxy_catalog::sweep_unfilled_placeholders(
+                    db,
+                    older_than,
+                    proxy_catalog::PLACEHOLDER_SWEEP_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        removed = n,
+                        "Removed proxy-cache placeholders of fills that never committed"
+                    ),
+                    Err(e) => tracing::warn!("Proxy-cache placeholder sweep failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
 /// Chunked upload session cleanup + orphaned staging sweeps.
 ///
 /// #1654: the DB-tracked session reaper only covers uploads that inserted a
@@ -1693,6 +1879,12 @@ pub fn spawn_all(
         TokenInvalidationPruneJob,
     ));
     tokio::spawn(run_on_interval(
+        secs(150),
+        secs(3600),
+        Skip,
+        PermissionTargetSweepJob { db: db.clone() },
+    ));
+    tokio::spawn(run_on_interval(
         secs(90),
         secs(3600),
         Burst,
@@ -1700,6 +1892,14 @@ pub fn spawn_all(
             db: db.clone(),
             grace: chrono::Duration::hours(24),
         },
+    ));
+    // At startup (which also finishes cascades an older replica skipped during
+    // a rolling upgrade), then hourly.
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(0),
+        secs(3600),
+        Delay,
+        UnfinishedRevocationSweepJob { db: db.clone() },
     ));
     tokio::spawn(run_on_interval(
         jittered_startup_delay(15),
@@ -1777,6 +1977,23 @@ pub fn spawn_all(
                 db: db.clone(),
                 lease_name: analytics::METRICS_SNAPSHOT_RETENTION_LEASE_NAME,
                 service: AnalyticsService::new(db.clone()),
+                days,
+            },
+        ));
+    }
+    // `SCAN_RESULT_RETENTION_DAYS` (default 365; zero or negative keeps every
+    // scan result).
+    if let Some(days) =
+        crate::services::scan_result_retention::scan_result_retention_days_from_env()
+    {
+        use crate::services::scan_result_retention as retention;
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(900),
+            retention::SCAN_RESULT_RETENTION_INTERVAL,
+            Delay,
+            ScanResultRetentionJob {
+                db: db.clone(),
+                lease_name: retention::SCAN_RESULT_RETENTION_LEASE_NAME,
                 days,
             },
         ));
@@ -2014,6 +2231,15 @@ pub fn spawn_all(
             ));
         }
     }
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(300),
+        secs(3600),
+        Delay,
+        PlaceholderSweepJob {
+            db: db.clone(),
+            older_than: crate::services::proxy_service::fill_timeout(&config.proxy_upstream),
+        },
+    ));
     // Off with PROXY_CACHE_RECATALOG_INTERVAL_SECS=0.
     if let Some(proxy) = proxy_service.as_ref() {
         use crate::services::proxy_cache_recatalog as recatalog;
@@ -3452,13 +3678,19 @@ async fn run_curation_sync_cycle_for(
                     // Typed dispatch (#2947): pattern + publisher_trust +
                     // popularity rules all apply, with the upstream metadata
                     // blob as the evaluation context.
+                    let version = crate::services::version_semantics::evaluated_version(
+                        &entry.format,
+                        &entry.version,
+                        entry.release.as_deref(),
+                        entry.primary_metadata.as_ref(),
+                    );
                     let eval = curation
                         .evaluate_package_typed(
                             *staging_id,
                             default_action,
                             &entry.format,
                             &entry.package_name,
-                            &entry.version,
+                            &version,
                             entry.architecture.as_deref(),
                             &entry.metadata,
                             &popularity_source,
@@ -4286,6 +4518,101 @@ mod tests {
             before,
             "a tick that lost its lease must abandon its remaining workloads: \
              the post-GC storage-stats recompute must not have run"
+        );
+    }
+
+    /// #6970 (OB1): the startup `manifest_blob_refs` backfill ran once, so a
+    /// manifest it could not read then (a storage blip) kept the readiness
+    /// gate closed, and blob GC off, until a restart. The gate now retries the
+    /// backfill: a live tagged manifest without refs whose body is readable
+    /// has its refs after one gate check. The global gate verdict depends on
+    /// every other test's rows, so only this manifest's refs are asserted.
+    #[tokio::test]
+    async fn blob_gc_readiness_gate_retries_the_refs_backfill_6970() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::storage::StorageLocation;
+
+        let Some(fixture) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let registry = std::sync::Arc::new(crate::storage::StorageRegistry::new(
+            std::collections::HashMap::new(),
+            "filesystem".to_string(),
+        ));
+        let seed = uuid::Uuid::new_v4().simple().to_string();
+        let config = format!("sha256:{}{}", seed, seed);
+        let layer = format!("sha256:{}{}", seed.chars().rev().collect::<String>(), seed);
+        let body = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": config,
+                "size": 2
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": layer,
+                "size": 3
+            }]
+        })
+        .to_string();
+        let digest = format!(
+            "sha256:{}",
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()))
+        );
+        registry
+            .backend_for(&StorageLocation {
+                backend: "filesystem".to_string(),
+                path: fixture.storage_dir.to_string_lossy().into_owned(),
+            })
+            .expect("filesystem backend")
+            .put(
+                &format!("oci-manifests/{digest}"),
+                bytes::Bytes::from(body.clone()),
+            )
+            .await
+            .expect("store the manifest body");
+        // Tagged with no refs: what a startup backfill that failed to read the
+        // body leaves behind.
+        sqlx::query(
+            "INSERT INTO oci_tags (repository_id, name, tag, manifest_digest, manifest_content_type) \
+             VALUES ($1, 'gate/retry', 'latest', $2, 'application/vnd.oci.image.manifest.v1+json')",
+        )
+        .bind(fixture.repo_id)
+        .bind(&digest)
+        .execute(&fixture.pool)
+        .await
+        .expect("insert tagged manifest");
+
+        let gc = crate::services::storage_gc_service::StorageGcService::new(
+            fixture.pool.clone(),
+            registry,
+        );
+        let _ = blob_gc_refs_ready(&gc, &fixture.pool).await;
+
+        let refs: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM manifest_blob_refs WHERE repository_id = $1 AND manifest_digest = $2",
+        )
+        .bind(fixture.repo_id)
+        .bind(&digest)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("count refs");
+        let _ = sqlx::query("DELETE FROM manifest_blob_refs WHERE repository_id = $1")
+            .bind(fixture.repo_id)
+            .execute(&fixture.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM oci_tags WHERE repository_id = $1")
+            .bind(fixture.repo_id)
+            .execute(&fixture.pool)
+            .await;
+        fixture.teardown().await;
+
+        assert_eq!(
+            refs, 2,
+            "a closed readiness gate must retry the refs backfill, which records the \
+             config and layer refs of a manifest it can read now"
         );
     }
 
@@ -7458,6 +7785,48 @@ mod tests {
         );
     }
 
+    /// The scan result retention job runs by default and not when retention
+    /// is turned off (#7233).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_the_scan_result_retention_job_unless_it_is_off() {
+        use crate::services::scan_result_retention::SCAN_RESULT_RETENTION_DAYS_ENV as ENV;
+        let on = tasks_started_by_spawn_all(&[(ENV, None)]).await;
+        let off = tasks_started_by_spawn_all(&[(ENV, Some("0"))]).await;
+        assert_eq!(on, off + 1, "default: one more job ({on} vs {off})");
+    }
+
+    /// A pass on an unreachable database skips without panicking, and a pass
+    /// as lease holder releases the lease afterwards.
+    #[tokio::test]
+    async fn scan_result_retention_job_runs_as_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        ScanResultRetentionJob {
+            db: closed_pool().await,
+            lease_name: "test-scan-result-retention-unused",
+            days: 3650,
+        }
+        .tick()
+        .await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let lease = unique_lease("scan-result-retention");
+        ScanResultRetentionJob {
+            db: pool.clone(),
+            lease_name: lease,
+            days: 36500,
+        }
+        .tick()
+        .await;
+        let lease_live = lease_row(&pool, lease).await.map(|(_, live)| live);
+        delete_lease(&pool, lease).await;
+        assert_eq!(
+            lease_live,
+            Some(false),
+            "the lease is released after the pass"
+        );
+    }
+
     /// The metric snapshot retention job runs by default and not when
     /// retention is turned off (#6659).
     #[tokio::test(start_paused = true)]
@@ -8657,5 +9026,125 @@ mod tests {
         );
         assert!(pypi.1.is_some(), "the pypi verdict is recorded");
         assert_ne!(pypi.0, "pending", "the pypi row is decided");
+    }
+
+    /// GHSA-483p-hm66-v5qh: a version-bounded rule on a synced RPM or Debian
+    /// catalog is decided by the distribution's own ordering, epoch and
+    /// release included, by the sync and by a bulk re-evaluation alike.
+    #[tokio::test]
+    async fn test_curation_sync_orders_rpm_and_debian_versions_like_the_distribution() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (server, _allowlisted) = tdh::non_loopback_mock_server().await;
+        // (epoch, version, release), and the same versions as Debian writes them.
+        let rpms = [
+            ("1", "4.0.0~rc1", "3"),
+            ("1", "3.9.0", "7"),
+            ("1", "4.0.0", "1"),
+            ("1", "4.1.0", "1"),
+        ];
+        let packages: String = rpms
+            .iter()
+            .map(|(e, v, r)| {
+                format!(
+                    r#"<package type="rpm"><name>tls</name><arch>x86_64</arch><version epoch="{e}" ver="{v}" rel="{r}"/><checksum type="sha256" pkgid="YES">{e}{v}{r}</checksum><location href="Packages/tls-{v}-{r}.x86_64.rpm"/></package>"#
+                )
+            })
+            .collect();
+        mount_rpm_upstream(
+            &server,
+            "/rpm",
+            "repodata/primary.xml.gz",
+            gzip(
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><metadata xmlns="http://linux.duke.edu/metadata/common" packages="4">{packages}</metadata>"#
+                )
+                .as_bytes(),
+            ),
+        )
+        .await;
+        let index: String = ["3.5.4-1~deb13u1", "3.5.4~rc1-1", "3.5.4-1", "3.5.5-1"]
+            .iter()
+            .map(|v| {
+                format!(
+                    "Package: tls\nVersion: {v}\nArchitecture: amd64\nFilename: pool/main/t/tls/tls_{v}_amd64.deb\nSHA256: {v}\n\n"
+                )
+            })
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/deb/Packages.gz"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_bytes(gzip(index.as_bytes())),
+            )
+            .mount(&server)
+            .await;
+
+        let (user, _name) = tdh::create_user(&pool).await;
+        let svc = crate::services::curation_service::CurationService::new(pool.clone());
+        let mut wrong = Vec::new();
+        for (format, constraint, blocked) in [
+            ("rpm", "< 1:4.0.0-1", ["3.9.0", "4.0.0~rc1"]),
+            // The version alone, as the catalog lists it.
+            ("rpm", "< 4.0.0", ["3.9.0", "4.0.0~rc1"]),
+            ("debian", "< 3.5.4-1", ["3.5.4-1~deb13u1", "3.5.4~rc1-1"]),
+        ] {
+            let staging = uuid::Uuid::new_v4();
+            let upstream = format!("{}/{}", server.uri(), &format[..3]);
+            let remote =
+                seed_curation_pair_for(&pool, staging, &upstream, format, format == "rpm").await;
+            svc.create_rule(
+                Some(staging),
+                "tls",
+                constraint,
+                "*",
+                "block",
+                10,
+                "version bound",
+                "pattern",
+                &serde_json::json!({}),
+                user,
+            )
+            .await
+            .expect("create rule");
+
+            let result = run_curation_sync_cycle_for(&pool, Some(&[staging]), None).await;
+            let synced = blocked_versions(&pool, staging).await;
+            sqlx::query(
+                "UPDATE curation_packages SET status = 'pending' WHERE staging_repo_id = $1",
+            )
+            .bind(staging)
+            .execute(&pool)
+            .await
+            .expect("reset the catalog");
+            let updated = svc.re_evaluate_pending(staging, "review").await;
+            let re_evaluated = blocked_versions(&pool, staging).await;
+            delete_curation_repos(&pool, &[staging, remote]).await;
+
+            result.expect("sync");
+            assert_eq!(updated.expect("re-evaluate"), 4, "{format}: catalog size");
+            for (path, got) in [("sync", synced), ("re-evaluation", re_evaluated)] {
+                if got != blocked {
+                    wrong.push(format!(
+                        "{format} {path}: `{constraint}` blocked {got:?}, want {blocked:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    async fn blocked_versions(pool: &PgPool, staging_id: uuid::Uuid) -> Vec<String> {
+        let mut versions: Vec<String> = sqlx::query_scalar(
+            "SELECT version FROM curation_packages \
+             WHERE staging_repo_id = $1 AND status = 'blocked'",
+        )
+        .bind(staging_id)
+        .fetch_all(pool)
+        .await
+        .expect("read blocked versions");
+        versions.sort();
+        versions
     }
 }

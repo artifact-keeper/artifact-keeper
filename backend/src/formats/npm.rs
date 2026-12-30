@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use tar::Archive;
@@ -126,7 +126,7 @@ impl NpmHandler {
         use crate::util::bounded_archive::budgeted;
 
         // Budget the decoded stream before the tar reader sees it (#3672).
-        let gz = GzDecoder::new(tarball);
+        let gz = MultiGzDecoder::new(tarball);
         let mut archive = Archive::new(budgeted(gz));
 
         for entry in archive
@@ -668,6 +668,173 @@ pub fn generate_packument(
         license: None,
         readme: None,
     }
+}
+
+/// The `name`/`version` an npm tarball claims for ITSELF, read from the
+/// root `package.json`. Prefer `package/`, but also accept a single differently
+/// named top-level directory, as used by DefinitelyTyped (#5149).
+///
+/// Returns `None` when the entry is absent, unparseable, or carries a
+/// non-string / empty name or version — including the JSON-number version
+/// shape. Every one of those is "this tarball does not state a usable
+/// identity", which the caller must treat as inconclusive, never clean.
+pub(crate) fn npm_claimed_identity(tarball: &[u8]) -> Option<(String, String)> {
+    use crate::util::bounded_archive as bounded;
+
+    // Late metadata needs a separate entry budget; both byte limits still apply (#5148).
+    let max_entries = std::env::var("MAX_NPM_IDENTITY_ARCHIVE_ENTRIES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(100_000);
+    let body = match npm_identity_metadata_limited(
+        tarball,
+        bounded::max_ingest_decompressed_bytes(),
+        max_entries,
+        bounded::MAX_INGEST_METADATA_ENTRY_BYTES,
+    ) {
+        Ok(body) => body?,
+        Err(error) => {
+            tracing::warn!(%error, "npm identity metadata probe failed");
+            return None;
+        }
+    };
+    identity_of_manifest(&body)
+}
+
+fn identity_of_manifest(body: &[u8]) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let name = v.get("name")?.as_str()?.trim().to_string();
+    let version = v.get("version")?.as_str()?.trim().to_string();
+    (!name.is_empty() && !version.is_empty()).then_some((name, version))
+}
+
+/// The identity in each `<directory>/package.json` of a tarball, `None` for one
+/// that states none. npm drops the first component of every path, so any of them
+/// can end up as the package's own manifest. Empty when the tarball cannot be
+/// read, or holds more of them than any package has.
+pub(crate) fn npm_identities_in_every_directory(tarball: &[u8]) -> Vec<Option<(String, String)>> {
+    use crate::util::bounded_archive as bounded;
+    use std::path::Component;
+    const MAX_MANIFESTS: usize = 16;
+    const MAX_ENTRIES: usize = 100_000;
+
+    let read = || -> crate::error::Result<Vec<Option<(String, String)>>> {
+        let invalid =
+            |e: std::io::Error| AppError::Validation(format!("Invalid npm identity archive: {e}"));
+        let decoded = flate2::read::MultiGzDecoder::new(tarball);
+        let mut archive = tar::Archive::new(bounded::budgeted_to(
+            decoded,
+            bounded::max_ingest_decompressed_bytes(),
+        ));
+        let mut found = Vec::new();
+        for (index, entry) in archive.entries().map_err(invalid)?.enumerate() {
+            if index == MAX_ENTRIES {
+                return Ok(Vec::new());
+            }
+            let mut entry = entry.map_err(invalid)?;
+            let is_manifest = {
+                let path = entry.path().map_err(invalid)?;
+                let mut names = path
+                    .components()
+                    .filter(|c| *c != Component::CurDir)
+                    .skip(1);
+                names
+                    .next()
+                    .is_some_and(|c| c.as_os_str() == "package.json")
+                    && names.next().is_none()
+            };
+            if !is_manifest {
+                continue;
+            }
+            if found.len() == MAX_MANIFESTS {
+                return Ok(Vec::new());
+            }
+            let body = bounded::read_capped(
+                &mut entry,
+                bounded::MAX_INGEST_METADATA_ENTRY_BYTES,
+                "npm package.json",
+            )?;
+            found.push(identity_of_manifest(&body));
+        }
+        Ok(found)
+    };
+    read().unwrap_or_else(|error| {
+        tracing::warn!(%error, "npm identity metadata probe failed");
+        Vec::new()
+    })
+}
+
+/// Prefer `package/package.json`; accept another root only after a bounded
+/// full walk confirms a single top-level directory (#5149).
+pub(crate) fn npm_identity_metadata_limited(
+    tarball: &[u8],
+    max_total: u64,
+    max_entries: u64,
+    max_entry: u64,
+) -> crate::error::Result<Option<Vec<u8>>> {
+    use crate::util::bounded_archive as bounded;
+    use std::path::{Component, Path};
+
+    let decoded = flate2::read::MultiGzDecoder::new(tarball);
+    let mut archive = tar::Archive::new(bounded::budgeted_to(decoded, max_total));
+    let invalid = |error: std::io::Error| {
+        AppError::Validation(format!("Invalid npm identity archive: {error}"))
+    };
+    let mut root = None;
+    let mut ambiguous = false;
+    let mut fallback = None;
+    for (index, entry) in archive.entries().map_err(invalid)?.enumerate() {
+        if index as u64 >= max_entries {
+            return Err(AppError::Validation(format!(
+                "npm identity archive exceeds {max_entries} entries"
+            )));
+        }
+        let mut entry = entry.map_err(invalid)?;
+        let path = entry.path().map_err(invalid)?.into_owned();
+        if path == Path::new("package/package.json") {
+            if !entry.header().entry_type().is_file() {
+                return Ok(None);
+            }
+            return bounded::read_capped(&mut entry, max_entry, "npm package.json").map(Some);
+        }
+
+        let mut components = path.components().filter(|c| *c != Component::CurDir);
+        if components
+            .clone()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            ambiguous = true;
+            continue;
+        }
+        let Some(Component::Normal(first)) = components.next() else {
+            ambiguous = true;
+            continue;
+        };
+        match &root {
+            Some(previous) if previous != first => ambiguous = true,
+            None => root = Some(first.to_os_string()),
+            _ => {}
+        }
+        let second = components.next();
+        if second.is_none() && !entry.header().entry_type().is_dir() {
+            ambiguous = true;
+        }
+        if second == Some(Component::Normal(std::ffi::OsStr::new("package.json")))
+            && components.next().is_none()
+        {
+            if fallback.is_some() || !entry.header().entry_type().is_file() {
+                ambiguous = true;
+                continue;
+            }
+            fallback = Some(bounded::read_capped(
+                &mut entry,
+                max_entry,
+                "npm package.json",
+            )?);
+        }
+    }
+    Ok(if ambiguous { None } else { fallback })
 }
 
 #[cfg(ak_test_shard = "services-2")]

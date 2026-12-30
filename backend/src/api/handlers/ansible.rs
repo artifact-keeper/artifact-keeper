@@ -995,6 +995,7 @@ struct GalaxySource {
     key: String,
     is_remote: bool,
     upstream_url: Option<String>,
+    held: crate::services::quarantine_service::HeldRows,
 }
 
 /// The sources the metadata routes read for `repo` on behalf of `auth`.
@@ -1003,8 +1004,12 @@ async fn galaxy_sources(
     auth: Option<&AuthExtension>,
     repo: &RepoInfo,
 ) -> Result<Vec<GalaxySource>, Response> {
+    let held = crate::services::quarantine_service::HeldRows::in_index_of(
+        repo.repo_type == RepositoryType::Virtual,
+    );
     if repo.repo_type != RepositoryType::Virtual {
         return Ok(vec![GalaxySource {
+            held,
             id: repo.id,
             key: repo.key.clone(),
             is_remote: repo.repo_type == RepositoryType::Remote,
@@ -1018,6 +1023,7 @@ async fn galaxy_sources(
     Ok(members
         .into_iter()
         .map(|m| GalaxySource {
+            held,
             id: m.id,
             is_remote: m.repo_type == RepositoryType::Remote,
             key: m.key,
@@ -1177,9 +1183,13 @@ async fn collection_info_from(
     name: &str,
 ) -> Result<Option<serde_json::Value>, Response> {
     let collection_name = format!("{}-{}", namespace, name);
-    let local =
-        proxy_helpers::find_artifact_by_name_lowercase(&state.db, source.id, &collection_name)
-            .await?;
+    let local = proxy_helpers::find_artifact_by_name_lowercase(
+        &state.db,
+        source.id,
+        &collection_name,
+        source.held,
+    )
+    .await?;
 
     // Remote (proxy) repository: answering 404 here does not merely omit a
     // detail page, it silently empties the VERSION LIST. When the client has a
@@ -1318,9 +1328,13 @@ async fn versions_from(
     name: &str,
 ) -> Result<Vec<serde_json::Value>, Response> {
     let collection_name = format!("{}-{}", namespace, name);
-    let artifacts =
-        proxy_helpers::list_artifacts_by_name_lowercase(&state.db, source.id, &collection_name)
-            .await?;
+    let artifacts = proxy_helpers::list_artifacts_by_name_lowercase(
+        &state.db,
+        source.id,
+        &collection_name,
+        source.held,
+    )
+    .await?;
 
     let mut versions: Vec<serde_json::Value> = artifacts
         .iter()
@@ -1784,8 +1798,10 @@ async fn upload_collection(
 
     proxy_helpers::ensure_unique_artifact_path(
         &state.db,
+        crate::models::repository::RepositoryFormat::Ansible,
         repo.id,
         &artifact_path,
+        &digests.sha256,
         "Collection version already exists",
     )
     .await?;
@@ -2651,6 +2667,69 @@ mod tests {
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(format!("--{}--\r\n", boundary).as_bytes());
         Bytes::from(out)
+    }
+
+    /// What ansible-core's `prepare_multipart` really sends: the `file` part as
+    /// base64 text wrapped at 76 columns, its headers in `email.mime` order.
+    fn galaxy_cli_base64_multipart(filename: &str, text: &[u8], sha256: &str) -> Bytes {
+        let mut out = format!(
+            "--BOUNDARY\r\nContent-Disposition: form-data; name=\"sha256\"\r\n\r\n{sha256}\r\n\
+             --BOUNDARY\r\nContent-Transfer-Encoding: base64\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\r\n"
+        )
+        .into_bytes();
+        for line in text.chunks(76) {
+            out.extend_from_slice(line);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"\r\n--BOUNDARY--\r\n");
+        Bytes::from(out)
+    }
+
+    /// #7562: the collection `ansible-galaxy` publishes as base64 is stored and
+    /// served as the file the client has, and text that is not base64 is a 400
+    /// that stores nothing.
+    #[tokio::test]
+    async fn test_ansible_publish_decodes_the_clients_base64_part_7562() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let Some(f) = tdh::Fixture::setup("local", "ansible").await else {
+            return;
+        };
+        let body: Vec<u8> = (0..5000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let sha = format!("{:x}", Sha256::digest(&body));
+        let publish = |name: &str, text: &[u8]| {
+            tdh::send(
+                f.router_with_auth(super::router()),
+                tdh::post(
+                    format!("/{}/api/v3/artifacts/collections/", f.repo_key),
+                    "multipart/form-data; boundary=BOUNDARY",
+                    galaxy_cli_base64_multipart(name, text, &sha),
+                ),
+            )
+        };
+        let text = STANDARD.encode(&body);
+        let stored = publish("community-example-1.0.0.tar.gz", text.as_bytes()).await;
+        let cut = &text.as_bytes()[..text.len() - 1];
+        let refused = publish("community-example-2.0.0.tar.gz", cut).await;
+        let download = |version: &str| {
+            tdh::send(
+                f.router_with_auth(super::router()),
+                tdh::get(format!(
+                    "/{}/download/community-example-{version}.tar.gz",
+                    f.repo_key
+                )),
+            )
+        };
+        let served = download("1.0.0").await;
+        let missing = download("2.0.0").await;
+        f.teardown().await;
+
+        assert_eq!(stored.0, StatusCode::ACCEPTED, "{:?}", stored.1);
+        assert_eq!(served.0, StatusCode::OK);
+        assert!(served.1[..] == body[..], "served bytes are not the file");
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{:?}", refused.1);
+        assert_eq!(missing.0, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

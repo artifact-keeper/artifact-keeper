@@ -12,7 +12,7 @@
    "services/quarantine_service.rs": 4
   },
   "wildcard-allow": {
-   "services/policy_service.rs": 4,
+   "services/policy_service.rs": 3,
    "services/quarantine_service.rs": 1
   }
  }

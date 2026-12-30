@@ -1,0 +1,11 @@
+---
+section: Fixed
+issues: [#6648, #6580]
+risk: low
+migration: online
+affects: [remote, scanning, database]
+action_required: false
+---
+- **A proxy fill that never commits no longer leaves a 0-byte placeholder row in the cache catalog** (#6648, #6580). A cold miss records its download against a `proxy_cache_artifacts` placeholder (`size_bytes = 0`, no checksum) that the fill replaces when it commits. A fill that ended without committing left it for good (a client that went away without a detached drain, and every disconnect before 1.12.0, an upstream body that broke off or came short, the stream deadline or object ceiling, a digest mismatch, a failed storage, sidecar or catalog write, a buffered fill that failed, a pod that died mid-fill), and it counted in `proxy_artifact_count` (admin stats and analytics) and as `pending_ingest` in the proxy scan view. Download history readers (the blast-radius report, package download counts, the `no_downloads_days` lifecycle check, the fill's digest attribution) now join on the `(repository_id, path)` a serve was recorded at instead of `proxy_cache_id`, so the placeholder can go: a streaming fill removes its own when it ends without committing, and an hourly sweep on one replica removes those created and last touched longer ago than the fill timeout (`PROXY_UPSTREAM_FETCH_DEADLINE_SECS` plus 60 s, 11 minutes by default), including those earlier releases left. The download history keeps every serve.
+  Trade-off: a download recorded with no digest of its own (before 1.12, or a fill that never committed) is now attributed in the blast-radius report and in package download counts to whatever is cached at its path today, also after an eviction and re-cache. On a mutable path (a tag, a SNAPSHOT) that can count a pull against later bytes. The same row also keeps a re-cached entry at that path from `no_downloads_days` eviction. A placeholder that carries a quarantine release stays (the release applies to the next fill of that path) and still counts in `proxy_artifact_count` until a fill commits there.
+  **Migration 478** builds a partial index on `proxy_cache_artifacts (cached_at)` over placeholder rows only, `CONCURRENTLY` at boot, so proxy serves keep going while it builds and the sweep never scans the whole catalog. Contributed by @nicola-preda.

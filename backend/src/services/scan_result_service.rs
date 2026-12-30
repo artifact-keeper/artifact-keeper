@@ -216,6 +216,12 @@ impl InventoryStatus {
 // Pure helper functions (no DB, testable in isolation)
 // ---------------------------------------------------------------------------
 
+/// A finding count as `i32`: one past `i32::MAX` stays there, so a very large
+/// count is never scored as a small or negative one.
+pub(crate) fn count_as_i32(count: i64) -> i32 {
+    i32::try_from(count).unwrap_or(i32::MAX)
+}
+
 /// Compute a security score from severity counts using the penalty weight model.
 ///
 /// Returns `(score, grade)` where score is clamped to `[0, 100]`.
@@ -225,11 +231,9 @@ pub(crate) fn compute_security_score(
     medium: i32,
     low: i32,
 ) -> (i32, Grade) {
-    let penalty = critical * Severity::Critical.penalty_weight()
-        + high * Severity::High.penalty_weight()
-        + medium * Severity::Medium.penalty_weight()
-        + low * Severity::Low.penalty_weight();
-    let score = (100 - penalty).clamp(0, 100);
+    // `ak_gates::bounds::security_score`: the weights of
+    // `Severity::penalty_weight`, summed without overflow.
+    let score = ak_gates::bounds::security_score(critical, high, medium, low);
     let grade = Grade::from_score(score);
     (score, grade)
 }
@@ -381,7 +385,8 @@ pub(crate) fn proxy_gate_refuses(
             severity_threshold,
             proxy_scan_action,
         )
-        .blocks(max_severity.and_then(Severity::from_str_loose))
+        .decide_stored(max_severity)
+            == crate::services::proxy_scan_service::SeverityDecision::Blocks
 }
 
 /// Whether a repository's proxy scan gate would refuse a stored `vulnerable`
@@ -1037,6 +1042,21 @@ macro_rules! scan_result_columns {
     };
 }
 
+/// The `pin_identity` of a hosted scan of a stored image: a manifest under
+/// [`OCI_MANIFEST_STORAGE_PREFIX`](crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX),
+/// read with its layers. The same bytes uploaded as a file are one JSON
+/// document, and a scan of that says nothing about the image. Every reuse
+/// lookup compares the pin, so this keeps the two apart. The scan records it,
+/// so it still holds if the artifact row changes later. No coordinate looks
+/// like this, they all contain `|`. An image scan from before this value
+/// existed has no pin, may be a copy of a file scan, and is not reused.
+pub(crate) const OCI_MANIFEST_SCAN_IDENTITY: &str = "oci-manifest";
+
+/// [`OCI_MANIFEST_SCAN_IDENTITY`] for an artifact that is read as a manifest
+/// but is not stored as one: an uploader can put any bytes at an image's path
+/// in a container repository. Its result answers for no image.
+pub(crate) const OCI_MANIFEST_FILE_SCAN_IDENTITY: &str = "oci-manifest-file";
+
 /// Filters every reusable completed scan must pass: same bytes, scanner and
 /// pin, a gradeable local verdict, inside the TTL. `$1::bpchar` because
 /// `checksum_sha256` is `CHAR(64)` and sqlx binds `&str` as `text`: without
@@ -1048,6 +1068,8 @@ macro_rules! reusable_scan_filters {
          AND scan_type = $2 \
          AND status = 'completed' \
          AND scan_completeness <> 'not_cataloged' \
+         AND COALESCE(scan_completeness_reason, '') NOT LIKE 'the distribution release of this%' \
+         AND COALESCE(scan_completeness_reason, '') NOT LIKE 'the archive could not be fully%' \
          AND origin = 'local_scan' \
          AND pin_identity IS NOT DISTINCT FROM $5 \
          AND completed_at > NOW() - (CASE WHEN findings_count = 0 THEN $4 ELSE $3 END || ' days')::interval"
@@ -1756,7 +1778,13 @@ impl ScanResultService {
     /// pattern in `main.rs`) so no new compile-time-verified query is added
     /// and offline `cargo sqlx prepare` is not required.
     ///
+    /// `oci_identity` is the pin of a scan that reads the artifact as an OCI
+    /// manifest, `None` for a file. A completed row of another kind is not
+    /// handed back: the scanner would not reuse it, and would run on that very
+    /// row.
+    ///
     /// Returns `(scan_result_id, inserted)`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn prepare_scan_placeholder(
         &self,
         artifact_id: Uuid,
@@ -1765,6 +1793,7 @@ impl ScanResultService {
         scan_type: &str,
         ttl_days: i32,
         zero_findings_ttl_days: i32,
+        oci_identity: Option<&str>,
     ) -> Result<(Uuid, bool)> {
         let mut tx = self
             .db
@@ -1791,6 +1820,10 @@ impl ScanResultService {
             .map_err(|e| AppError::Database(e.to_string()))?;
 
         // 1. Reusable completed scan for these exact bytes (the #1373 path).
+        //    Not a scan that left an operating-system package ungraded or an
+        //    archive not fully read: the scanner never reuses one, so it would
+        //    run again on this very row, and a failure would then overwrite the
+        //    row that says so. Such a rescan gets a row of its own.
         let completed: Option<(Uuid,)> = sqlx::query_as(
             r#"
             SELECT id
@@ -1800,6 +1833,10 @@ impl ScanResultService {
               AND scan_type = $3
               AND status = 'completed'
               AND origin = 'local_scan'
+              AND COALESCE(scan_completeness_reason, '') <> ALL($6)
+              AND CASE WHEN $7::text IS NULL
+                       THEN COALESCE(pin_identity, '') <> ALL($8)
+                       ELSE pin_identity = $7 END
               AND completed_at > NOW() - (
                   CASE WHEN findings_count = 0 THEN $5 ELSE $4 END || ' days'
               )::interval
@@ -1812,6 +1849,18 @@ impl ScanResultService {
         .bind(scan_type)
         .bind(ttl_days.to_string())
         .bind(zero_findings_ttl_days.to_string())
+        .bind(vec![
+            crate::services::scan_state::OS_RELEASE_UNKNOWN_REASON,
+            crate::services::scan_state::OS_RELEASE_DISAGREES_REASON,
+            crate::services::scan_state::OS_PACKAGE_IN_GENERIC_REASON,
+            crate::services::scan_state::ARCHIVE_UNREAD_REASON,
+            crate::services::scan_state::ARCHIVE_UNREAD_IN_GENERIC_REASON,
+        ])
+        .bind(oci_identity)
+        .bind(vec![
+            OCI_MANIFEST_SCAN_IDENTITY,
+            OCI_MANIFEST_FILE_SCAN_IDENTITY,
+        ])
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -2482,6 +2531,41 @@ impl ScanResultService {
             scan_completed();
         }
         Ok(row.map(|(checksum,)| checksum))
+    }
+
+    /// Record on a `running` scan row the checksum of the bytes the worker is
+    /// about to scan (GHSA-g5cx-gp8x-3whr). A row a trigger prepared carries
+    /// the checksum the artifact held when the scan was requested; when the
+    /// artifact was overwritten before the worker read it, the verdict the
+    /// worker writes into that row is about other bytes, and filed under the
+    /// requested checksum it would speak for those bytes if they came back.
+    /// A terminal row is left as it is. Returns whether the row was stamped.
+    pub async fn stamp_running_scan_checksum(&self, scan_id: Uuid, checksum: &str) -> Result<bool> {
+        // As `reopen_failed_scan`: a queued job writes only while it holds
+        // its claim.
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        if !crate::services::scan_queue::claim_still_held(&mut tx).await? {
+            return Ok(false);
+        }
+        let stamped = sqlx::query(
+            "UPDATE scan_results SET checksum_sha256 = $2 \
+             WHERE id = $1 AND status = 'running' \
+               AND checksum_sha256 IS DISTINCT FROM $2::bpchar",
+        )
+        .bind(scan_id)
+        .bind(checksum)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .rows_affected();
+        tx.commit()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(stamped > 0)
     }
 
     /// Put a trigger's pre-allocated row that an earlier attempt of the same
@@ -3408,14 +3492,14 @@ impl ScanResultService {
         )
         .await?;
 
-        let critical = counts.critical as i32;
-        let high = counts.high as i32;
-        let medium = counts.medium as i32;
-        let low = counts.low as i32;
-        let acknowledged = counts.acknowledged as i32;
+        let critical = count_as_i32(counts.critical);
+        let high = count_as_i32(counts.high);
+        let medium = count_as_i32(counts.medium);
+        let low = count_as_i32(counts.low);
+        let acknowledged = count_as_i32(counts.acknowledged);
         // Open vulnerabilities of every severity: what the dashboard's
         // "Open Findings" tile counts across all repositories.
-        let total = counts.open as i32;
+        let total = count_as_i32(counts.open);
 
         let (score, grade) = compute_security_score(critical, high, medium, low);
 
@@ -4372,6 +4456,16 @@ mod tests {
     }
 
     #[test]
+    fn test_count_past_i32_still_costs() {
+        assert_eq!(count_as_i32(7), 7);
+        assert_eq!(count_as_i32(i64::from(i32::MAX)), i32::MAX);
+        for critical in [1i64 << 31, 1 << 32, i64::MAX] {
+            let (score, grade) = compute_security_score(count_as_i32(critical), 0, 0, 0);
+            assert_eq!((score, grade), (0, Grade::F), "{critical}");
+        }
+    }
+
+    #[test]
     fn test_compute_security_score_one_critical() {
         let (score, grade) = compute_security_score(1, 0, 0, 0);
         assert_eq!(score, 75);
@@ -4561,6 +4655,8 @@ mod tests {
                         Some("low"),
                         Some("info"),
                         Some("junk"),
+                        Some("unread:critical"),
+                        Some("unread:low"),
                         None,
                     ] {
                         let ctx = format!("{format} {block} {threshold} {severity:?}");
@@ -6537,7 +6633,7 @@ mod tests {
                 "an imported row must not short-circuit the artifact's own scan"
             );
             let (placeholder, _) = svc
-                .prepare_scan_placeholder(aid, repo_id, &ck, "grype", 3650, 3650)
+                .prepare_scan_placeholder(aid, repo_id, &ck, "grype", 3650, 3650, None)
                 .await
                 .expect("prepare");
             assert_ne!(
@@ -6552,6 +6648,127 @@ mod tests {
             assert!(bogus.is_err(), "origin is constrained to known values");
 
             cleanup_repo(&pool, repo_id).await;
+        }
+
+        /// A rescan of a package whose completed scan could not grade it gets
+        /// a row of its own, so a failure cannot overwrite the row that says so:
+        /// the completed row stays completed and keeps its reason. A completed
+        /// scan with any other reason is still handed back.
+        #[tokio::test]
+        async fn a_rescan_of_an_ungraded_os_package_does_not_run_on_its_completed_row() {
+            use crate::services::scan_state::{
+                OS_PACKAGE_IN_GENERIC_REASON, OS_RELEASE_DISAGREES_REASON,
+                OS_RELEASE_UNKNOWN_REASON,
+            };
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            let reasons = [
+                (Some(OS_RELEASE_UNKNOWN_REASON), false),
+                (Some(OS_RELEASE_DISAGREES_REASON), false),
+                (Some(OS_PACKAGE_IN_GENERIC_REASON), false),
+                (Some("partial rootfs extraction"), true),
+                (None, true),
+            ];
+            let mut seen = Vec::new();
+            for (i, (reason, handed_back)) in reasons.iter().enumerate() {
+                let (aid, ck) = insert_test_artifact(&pool, repo_id, &format!("os-{i}")).await;
+                let scan_id = seed_completed_scan_with_pin(&svc, aid, repo_id, &ck, None).await;
+                sqlx::query("UPDATE scan_results SET scan_completeness_reason = $2 WHERE id = $1")
+                    .bind(scan_id)
+                    .bind(*reason)
+                    .execute(&pool)
+                    .await
+                    .expect("reason");
+                let (prepared, inserted) = svc
+                    .prepare_scan_placeholder(aid, repo_id, &ck, "grype", 3650, 3650, None)
+                    .await
+                    .expect("prepare");
+                // The rescan fails on whatever row it was given.
+                svc.fail_scan(prepared, "scanner crashed", None, chrono::Utc::now())
+                    .await
+                    .expect("fail");
+                let status: String =
+                    sqlx::query_scalar("SELECT status FROM scan_results WHERE id = $1")
+                        .bind(scan_id)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("status");
+                seen.push((*handed_back, prepared == scan_id, inserted, status));
+            }
+            cleanup_repo(&pool, repo_id).await;
+            for (handed_back, same_row, inserted, status) in seen {
+                assert_eq!(same_row, handed_back);
+                assert_eq!(inserted, !handed_back);
+                let expected = if handed_back { "failed" } else { "completed" };
+                assert_eq!(status, expected);
+            }
+        }
+
+        /// A scan that could not establish an operating-system package's
+        /// release is a verdict for nothing: a byte-identical upload does not
+        /// reuse it, the artifact's own rescan does not, and a promotion does
+        /// not carry it. The same row without the reason is all three.
+        #[tokio::test]
+        async fn a_scan_with_no_distribution_release_is_neither_reused_nor_carried() {
+            use crate::services::scan_state::{
+                OS_RELEASE_DISAGREES_REASON, OS_RELEASE_UNKNOWN_REASON,
+            };
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let svc = ScanResultService::new(pool.clone());
+            let repo_id = insert_test_repo(&pool).await;
+            let reasons = [
+                (Some(OS_RELEASE_UNKNOWN_REASON), false),
+                (Some(OS_RELEASE_DISAGREES_REASON), false),
+                (None, true),
+            ];
+            let mut seen = Vec::new();
+            for (i, (reason, usable)) in reasons.iter().enumerate() {
+                let (aid, ck) = insert_test_artifact(&pool, repo_id, &format!("rel-{i}")).await;
+                let scan_id = seed_completed_scan_with_pin(&svc, aid, repo_id, &ck, None).await;
+                sqlx::query("UPDATE scan_results SET scan_completeness_reason = $2 WHERE id = $1")
+                    .bind(scan_id)
+                    .bind(*reason)
+                    .execute(&pool)
+                    .await
+                    .expect("reason");
+                let reused = svc
+                    .find_reusable_scan(&ck, "grype", 3650, 3650, None)
+                    .await
+                    .expect("reusable")
+                    .map(|scan| scan.id);
+                let own = svc
+                    .find_own_reusable_scan(aid, &ck, "grype", 3650, 3650, None)
+                    .await
+                    .expect("own")
+                    .map(|scan| scan.id);
+                let carried: bool = sqlx::query_scalar(FIND_CARRYABLE_SCAN_SQL)
+                    .bind(&ck)
+                    .bind("grype")
+                    .bind("3650")
+                    .bind("3650")
+                    .bind(None::<&str>)
+                    .bind(aid)
+                    .bind(scan_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("carryable");
+                let row = (
+                    *usable,
+                    reused == Some(scan_id),
+                    own == Some(scan_id),
+                    carried,
+                );
+                seen.push(row);
+            }
+            cleanup_repo(&pool, repo_id).await;
+            for (usable, reused, own, carried) in seen {
+                assert_eq!((reused, own, carried), (usable, usable, usable));
+            }
         }
 
         /// #4425: a reused row (`source_scan_id` set) is never a dedup
@@ -6659,7 +6876,188 @@ mod tests {
         /// cast (which demotes the CHAR(64) checksum to a filter) or a
         /// query/index predicate drift fails here. Sequential scan is off so
         /// the assertion is about the index being usable, not about row
-        /// estimates on a test-sized table.
+        /// estimates on a test-sized table. The statement is planned against
+        /// an empty temporary copy of `scan_results` with the same indexes
+        /// (a temporary table shadows the real one in this session), so the
+        /// choice does not depend on how far other tests' rows have grown one
+        /// index or another: on an empty table every candidate index costs
+        /// about the same and the size of an index decides.
+        /// Migration 492 (GHSA-g5cx-gp8x-3whr) on a session's own copies of
+        /// the three tables it reads, so no other test's rows are touched.
+        /// The file is sent the way sqlx applies a `-- no-transaction`
+        /// migration: one simple-protocol query, outside a transaction.
+        ///
+        /// It stamps a scan row that names no bytes with the artifact's
+        /// checksum when the artifact row was not written after the scan, and
+        /// also when the row carries findings (a finding attributed to the
+        /// current bytes can only refuse them). A clean row older than the
+        /// artifact's last write stays unstamped. Rows an interrupted earlier
+        /// run stamped are left as they are, the walk crosses batches, and a
+        /// second run changes nothing.
+        #[tokio::test]
+        async fn migration_492_stamps_only_rows_whose_bytes_are_known() {
+            let Some(pool) = db_helpers::try_pool().await else {
+                return;
+            };
+            let mut conn = pool.acquire().await.expect("conn").detach();
+            for stmt in [
+                "CREATE TEMP TABLE artifacts (id uuid PRIMARY KEY, \
+                     checksum_sha256 char(64) NOT NULL, updated_at timestamptz NOT NULL)",
+                "CREATE TEMP TABLE scan_results (id uuid PRIMARY KEY, artifact_id uuid NOT NULL, \
+                     checksum_sha256 char(64), created_at timestamptz NOT NULL, \
+                     findings_count integer NOT NULL DEFAULT 0)",
+                "CREATE TEMP TABLE scan_findings (scan_result_id uuid NOT NULL)",
+            ] {
+                sqlx::query(stmt)
+                    .execute(&mut conn)
+                    .await
+                    .expect("temp table");
+            }
+            let sum = |n: u128| format!("{n:064x}");
+            let (art, current, earlier) = (Uuid::new_v4(), sum(1), sum(2));
+            sqlx::query(
+                "INSERT INTO artifacts VALUES ($1, $2, TIMESTAMPTZ '2026-06-01 00:00:00+00')",
+            )
+            .bind(art)
+            .bind(&current)
+            .execute(&mut conn)
+            .await
+            .expect("artifact");
+            // label, created_at relative to the artifact's write, findings,
+            // a finding row, the checksum already on the row.
+            let cases: [(&str, &str, i32, bool, Option<&str>); 6] = [
+                ("after", "1 hour", 0, false, None),
+                ("same", "0", 0, false, None),
+                ("before_clean", "-1 hour", 0, false, None),
+                ("before_counted", "-1 hour", 2, false, None),
+                ("before_finding_row", "-1 hour", 0, true, None),
+                (
+                    "stamped_earlier",
+                    "-1 hour",
+                    0,
+                    false,
+                    Some(earlier.as_str()),
+                ),
+            ];
+            let mut ids = std::collections::HashMap::new();
+            for (label, offset, findings, finding_row, stamp) in cases {
+                let id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO scan_results VALUES ($1, $2, $3, \
+                         TIMESTAMPTZ '2026-06-01 00:00:00+00' + $4::interval, $5)",
+                )
+                .bind(id)
+                .bind(art)
+                .bind(stamp)
+                .bind(offset)
+                .bind(findings)
+                .execute(&mut conn)
+                .await
+                .expect("scan row");
+                if finding_row {
+                    sqlx::query("INSERT INTO scan_findings VALUES ($1)")
+                        .bind(id)
+                        .execute(&mut conn)
+                        .await
+                        .expect("finding row");
+                }
+                ids.insert(label, id);
+            }
+            // Enough clean rows from after the write to need several batches.
+            sqlx::query(
+                "INSERT INTO scan_results (id, artifact_id, created_at) \
+                 SELECT gen_random_uuid(), $1, TIMESTAMPTZ '2026-06-02 00:00:00+00' \
+                 FROM generate_series(1, 12000)",
+            )
+            .bind(art)
+            .execute(&mut conn)
+            .await
+            .expect("bulk rows");
+
+            const MIGRATION: &str =
+                include_str!("../../migrations/492_scan_results_checksum_backfill.sql");
+            async fn snapshot(conn: &mut sqlx::PgConnection) -> Vec<(Uuid, Option<String>)> {
+                sqlx::query_as("SELECT id, checksum_sha256 FROM scan_results ORDER BY id")
+                    .fetch_all(conn)
+                    .await
+                    .expect("snapshot")
+            }
+            sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATION))
+                .execute(&mut conn)
+                .await
+                .expect("492 runs as one simple query");
+            let first = snapshot(&mut conn).await;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATION))
+                .execute(&mut conn)
+                .await
+                .expect("492 runs again");
+            let second = snapshot(&mut conn).await;
+            let unstamped_bulk: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM scan_results \
+                 WHERE created_at = TIMESTAMPTZ '2026-06-02 00:00:00+00' \
+                   AND checksum_sha256 IS NULL",
+            )
+            .fetch_one(&mut conn)
+            .await
+            .expect("bulk count");
+            let stamp_of = |label: &str| {
+                first
+                    .iter()
+                    .find(|(id, _)| id == &ids[label])
+                    .and_then(|(_, sum)| sum.clone())
+            };
+            let got: Vec<(&str, Option<String>)> = [
+                "after",
+                "same",
+                "before_clean",
+                "before_counted",
+                "before_finding_row",
+                "stamped_earlier",
+            ]
+            .into_iter()
+            .map(|label| (label, stamp_of(label)))
+            .collect();
+            drop(conn);
+
+            assert_eq!(
+                got,
+                vec![
+                    ("after", Some(current.clone())),
+                    ("same", Some(current.clone())),
+                    ("before_clean", None),
+                    ("before_counted", Some(current.clone())),
+                    ("before_finding_row", Some(current.clone())),
+                    ("stamped_earlier", Some(earlier.clone())),
+                ]
+            );
+            assert_eq!(unstamped_bulk, 0, "the walk stopped before the last batch");
+            assert_eq!(first, second, "a second run changed rows");
+        }
+
+        /// GHSA-g5cx-gp8x-3whr: `artifact_current_scan_ids` keeps migration
+        /// 316's definition until the backfill (492) has finished, so a
+        /// replica of the previous release, which counts findings through it
+        /// and still serves during a rolling upgrade, does not stop seeing
+        /// rows the backfill has yet to stamp. 486 must not redefine it; 493,
+        /// after 492, does.
+        #[test]
+        fn the_current_scan_ids_switch_waits_for_the_backfill() {
+            const M486: &str =
+                include_str!("../../migrations/486_scan_verdicts_bound_to_bytes.sql");
+            const M493: &str = include_str!("../../migrations/493_scan_ids_bound_to_bytes.sql");
+            let defines = |sql: &str| {
+                sql.lines()
+                    .filter(|l| !l.trim_start().starts_with("--"))
+                    .any(|l| l.contains("FUNCTION artifact_current_scan_ids"))
+            };
+            assert!(!defines(M486), "486 redefines artifact_current_scan_ids");
+            assert!(
+                defines(M493),
+                "493 does not switch artifact_current_scan_ids"
+            );
+            assert!(M493.contains("artifact_scan_ids_for(p_artifact_id, NULL)"));
+        }
+
         #[tokio::test]
         async fn find_reusable_scan_can_use_the_dedup_index() {
             let Some(pool) = db_helpers::try_pool().await else {
@@ -6670,9 +7068,20 @@ mod tests {
             for stmt in [
                 "SET LOCAL enable_seqscan = off",
                 "SET LOCAL plan_cache_mode = force_generic_plan",
+                "CREATE TEMP TABLE scan_results \
+                 (LIKE public.scan_results INCLUDING INDEXES) ON COMMIT DROP",
             ] {
                 sqlx::query(stmt).execute(&mut *tx).await.expect("set");
             }
+            let dedup_index: String = sqlx::query_scalar(
+                "SELECT indexname FROM pg_indexes \
+                 WHERE schemaname = pg_my_temp_schema()::regnamespace::text \
+                   AND tablename = 'scan_results' \
+                   AND indexdef LIKE '%(checksum_sha256, scan_type, pin_identity)%'",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .expect("the copy of idx_scan_results_dedup_local");
             sqlx::query(sqlx::AssertSqlSafe(&*format!(
                 "PREPARE ak4426_reuse (text, text, text, text, text) AS {FIND_REUSABLE_SCAN_SQL}"
             )))
@@ -6692,8 +7101,8 @@ mod tests {
                 .expect("deallocate");
             let plan = plans.join("\n");
             assert!(
-                plan.contains("idx_scan_results_dedup_local"),
-                "find_reusable_scan must use the dedup index, got:\n{plan}"
+                plan.contains(&dedup_index),
+                "find_reusable_scan must use the dedup index ({dedup_index}), got:\n{plan}"
             );
             let index_cond = plans
                 .iter()

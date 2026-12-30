@@ -57,7 +57,6 @@ use crate::services::upload_service::UploadSession;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FinalizeContext<'a> {
     pub repository_id: Uuid,
-    pub repository_key: &'a str,
     pub artifact_path: &'a str,
     pub size_bytes: i64,
     pub checksum_sha256: &'a str,
@@ -67,7 +66,6 @@ impl<'a> From<&'a UploadSession> for FinalizeContext<'a> {
     fn from(session: &'a UploadSession) -> Self {
         Self {
             repository_id: session.repository_id,
-            repository_key: &session.repository_key,
             artifact_path: &session.artifact_path,
             size_bytes: session.total_size,
             checksum_sha256: &session.checksum_sha256,
@@ -503,11 +501,15 @@ pub(crate) fn native_target(
 /// package for every format whose finalize reads one.
 pub(crate) fn needs_local_file(format: &RepositoryFormat, artifact_path: Option<&str>) -> bool {
     match artifact_path {
-        Some(path) => native_target(format, path)
-            .is_some_and(|target| target.input == FinalizeInput::LocalFile),
+        Some(path) => {
+            native_target(format, path)
+                .is_some_and(|target| target.input == FinalizeInput::LocalFile)
+                || is_go_module_file(format, path)
+        }
         None => matches!(
             format,
-            RepositoryFormat::Incus
+            RepositoryFormat::Go
+                | RepositoryFormat::Incus
                 | RepositoryFormat::Lxc
                 | RepositoryFormat::Debian
                 | RepositoryFormat::Nuget
@@ -515,6 +517,14 @@ pub(crate) fn needs_local_file(format: &RepositoryFormat, artifact_path: Option<
                 | RepositoryFormat::Rpm
         ),
     }
+}
+
+/// Whether an upload into a `format` repository at `artifact_path` may be
+/// served by the goproxy routes as a module zip or go.mod (#7409), so its
+/// bytes are checked as one and need a local file.
+pub(crate) fn is_go_module_file(format: &RepositoryFormat, artifact_path: &str) -> bool {
+    *format == RepositoryFormat::Go
+        && (artifact_path.ends_with(".zip") || artifact_path.ends_with(".mod"))
 }
 
 /// The `(package, version)` of an npm tarball at the registry URL layout
@@ -1087,14 +1097,12 @@ pub(crate) async fn record(
                     )
                     .await;
             }
-            crate::api::handlers::maven::invalidate_maven_metadata_cache(
+            crate::api::handlers::maven::invalidate_maven_caches_after_delete(
+                &state.db,
                 context.repository_id,
-                &coords.group_id,
-                &coords.artifact_id,
+                &[(coords.group_id.clone(), coords.artifact_id.clone())],
             )
             .await;
-            crate::api::handlers::maven::invalidate_maven_prefixes_cache(context.repository_id)
-                .await;
             Ok(())
         }
         StagedNativeFinalize::Npm(npm) => {
@@ -1127,7 +1135,6 @@ pub(crate) async fn record(
             crate::api::handlers::npm::invalidate_packument_caches(
                 state,
                 context.repository_id,
-                context.repository_key,
                 &package_name,
             )
             .await;

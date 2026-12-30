@@ -531,6 +531,42 @@ async fn eviction_keeps_proxy_download_history_4539() {
     );
 }
 
+/// #6648: a recent download protects the entry at its path even when the
+/// serve was linked to an earlier catalog row of that path, the placeholder
+/// of a fill that never committed, since removed. On main the predicate
+/// joined `proxy_cache_id` and evicted it.
+#[tokio::test]
+async fn no_downloads_counts_a_serve_linked_to_a_removed_placeholder_6648() {
+    let Some(cache) = RemoteCache::setup("pypi", ProxyCacheScope::unscoped()).await else {
+        return;
+    };
+    let path = "simple/re/re-1.whl";
+    let entry = cache.entry(path, 90, Some(45)).await;
+    sqlx::query(
+        "INSERT INTO proxy_download_statistics \
+           (proxy_cache_id, repository_id, path, downloaded_at) \
+         VALUES ($1, $2, $3, NOW() - INTERVAL '1 day')",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(cache.fx.repo_id)
+    .bind(path)
+    .execute(&cache.fx.pool)
+    .await
+    .expect("seed a serve of the removed placeholder");
+
+    let policy = cache.policy("no_downloads_days", json!({"days": 30})).await;
+    let run = cache
+        .service()
+        .execute_policy(policy.id, false)
+        .await
+        .expect("run");
+    assert!(run.errors.is_empty(), "{:?}", run.errors);
+    assert_eq!(run.proxy_cache.entries_matched, 0);
+    cache
+        .assert_entry(&entry, true, "downloaded inside the window")
+        .await;
+}
+
 /// An entry cached before #3454 records unscoped keys; the sweep reaches
 /// them. A row recording keys outside this repository's cache keeps its row
 /// and is reported, and the foreign objects it points at are not touched.

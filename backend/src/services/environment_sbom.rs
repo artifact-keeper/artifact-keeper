@@ -58,7 +58,8 @@ use serde_json::{json, Value};
 use crate::models::sbom::SbomFormat;
 use crate::services::conda_identity::CondaPurl;
 use crate::services::environment_lock::{
-    Ecosystem, EdgeKind, LockFormat, LockedEnvironment, LockedPackage, PackageHash, Scope,
+    Ecosystem, EdgeKind, LockEdge, LockFormat, LockedEnvironment, LockedPackage, PackageHash,
+    Scope, UnresolvedKind,
 };
 
 /// Property namespaced so it cannot collide with a scanner-produced property.
@@ -107,11 +108,12 @@ pub fn generate_environment_sbom(
     name: &str,
     format: SbomFormat,
 ) -> EnvironmentSbom {
+    let index = ScopeIndex::new(env);
     let documents = env
         .scopes()
         .into_iter()
         .map(|scope| {
-            let document = generate_scope_document(env, name, format, &scope);
+            let document = index.document(name, format, &scope);
             ScopedSbom { scope, document }
         })
         .collect();
@@ -123,16 +125,80 @@ pub fn generate_environment_sbom(
 /// The per-scope half of [`generate_environment_sbom`], so a caller that
 /// streams or budgets its output (the `/sbom/environment` route, #4670) can
 /// hold one document at a time instead of every platform's at once.
+///
+/// A caller rendering several graphs of one environment builds a
+/// [`ScopeIndex`] once and asks it for each document instead.
 pub fn generate_scope_document(
     env: &LockedEnvironment,
     name: &str,
     format: SbomFormat,
     scope: &Scope,
 ) -> Value {
-    let graph = ScopeGraph::build(env, scope);
-    match format {
-        SbomFormat::CycloneDX => cyclonedx_document(env, name, &graph),
-        SbomFormat::SPDX => spdx_document(env, name, &graph),
+    ScopeIndex::new(env).document(name, format, scope)
+}
+
+/// The rows of every graph of one environment, sorted out by scope in one
+/// pass over the packages, edges and unresolved entries.
+///
+/// Filtering the whole environment once per graph costs the number of graphs
+/// times the number of rows, which a lockfile with many environment and
+/// platform pairs turns into billions of comparisons for one request
+/// (GHSA-pvhg-qq6c-fwj7); over this index each graph costs its own rows.
+pub struct ScopeIndex<'a> {
+    format: LockFormat,
+    by_scope: HashMap<&'a Scope, ScopeRows<'a>>,
+}
+
+/// One graph's packages and edges in document order, and its unresolved
+/// counts by kind.
+#[derive(Default)]
+struct ScopeRows<'a> {
+    packages: Vec<&'a LockedPackage>,
+    edges: Vec<&'a LockEdge>,
+    unparsed: usize,
+    missing: usize,
+}
+
+impl<'a> ScopeIndex<'a> {
+    pub fn new(env: &'a LockedEnvironment) -> Self {
+        let mut by_scope: HashMap<&'a Scope, ScopeRows<'a>> = HashMap::new();
+        for pkg in &env.packages {
+            by_scope.entry(&pkg.scope).or_default().packages.push(pkg);
+        }
+        for edge in &env.edges {
+            by_scope.entry(&edge.scope).or_default().edges.push(edge);
+        }
+        for entry in &env.unresolved {
+            let rows = by_scope.entry(&entry.scope).or_default();
+            match entry.kind {
+                UnresolvedKind::Unparsed => rows.unparsed += 1,
+                UnresolvedKind::MissingDependency => rows.missing += 1,
+                _ => {}
+            }
+        }
+        ScopeIndex {
+            format: env.format,
+            by_scope,
+        }
+    }
+
+    /// The SBOM document of one graph, as [`generate_scope_document`].
+    pub fn document(&self, name: &str, format: SbomFormat, scope: &Scope) -> Value {
+        let empty = ScopeRows::default();
+        let rows = self.by_scope.get(scope).unwrap_or(&empty);
+        // Document-level entries count toward every graph.
+        let global = Scope::global();
+        let (unparsed, missing) = match self.by_scope.get(&global) {
+            Some(doc) if *scope != global => {
+                (rows.unparsed + doc.unparsed, rows.missing + doc.missing)
+            }
+            _ => (rows.unparsed, rows.missing),
+        };
+        let graph = ScopeGraph::build(self.format, scope, rows, (unparsed, missing));
+        match format {
+            SbomFormat::CycloneDX => cyclonedx_document(name, &graph),
+            SbomFormat::SPDX => spdx_document(name, &graph),
+        }
     }
 }
 
@@ -156,11 +222,19 @@ struct ScopeGraph<'a> {
     constrains: BTreeMap<usize, Vec<String>>,
     /// Package indexes nothing (emitted) points at: the root layer.
     roots: BTreeSet<usize>,
+    /// Unresolved entries of this graph and of the whole document, by kind.
+    unparsed: usize,
+    missing: usize,
 }
 
 impl<'a> ScopeGraph<'a> {
-    fn build(env: &'a LockedEnvironment, scope: &Scope) -> Self {
-        let packages: Vec<&LockedPackage> = env.packages_in(scope).collect();
+    fn build(
+        lock_format: LockFormat,
+        scope: &Scope,
+        rows: &ScopeRows<'a>,
+        (unparsed, missing): (usize, usize),
+    ) -> Self {
+        let packages: Vec<&'a LockedPackage> = rows.packages.clone();
         let key_to_index: HashMap<&str, usize> = packages
             .iter()
             .enumerate()
@@ -169,7 +243,7 @@ impl<'a> ScopeGraph<'a> {
 
         let mut edges: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         let mut constrains: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-        for edge in env.edges_in(scope) {
+        for edge in rows.edges.iter().copied() {
             // Both ends are keys of packages in this same scope by parser
             // construction; a miss would be a parser bug, so skip defensively
             // rather than panic on a document we are only rendering.
@@ -220,13 +294,15 @@ impl<'a> ScopeGraph<'a> {
 
         ScopeGraph {
             scope: scope.clone(),
-            lock_format: env.format,
+            lock_format,
             packages,
             refs,
             purls,
             edges,
             constrains,
             roots,
+            unparsed,
+            missing,
         }
     }
 }
@@ -406,7 +482,7 @@ fn spdx_checksum(hash: &PackageHash) -> Option<Value> {
 // CycloneDX 1.5
 // ---------------------------------------------------------------------------
 
-fn cyclonedx_document(env: &LockedEnvironment, name: &str, graph: &ScopeGraph) -> Value {
+fn cyclonedx_document(name: &str, graph: &ScopeGraph) -> Value {
     let root_ref = root_ref(graph.lock_format, &graph.scope);
 
     let components: Vec<Value> = graph
@@ -481,29 +557,16 @@ fn cyclonedx_document(env: &LockedEnvironment, name: &str, graph: &ScopeGraph) -
         },
         "components": components,
         "dependencies": dependencies,
-        // `env` is the parse result; its unresolved rows say how much of the
-        // lockfile the graph covers, which is metadata about the document,
-        // not a component of it.
-        "properties": coverage_properties(env, &graph.scope),
+        // The parse's unresolved rows say how much of the lockfile the graph
+        // covers, which is metadata about the document, not a component of it.
+        "properties": coverage_properties(graph),
     })
 }
 
 /// `artifact-keeper:unresolved` markers so "we understood 380 of 400" stays
 /// visible to a document consumer. Counts are per-scope.
-fn coverage_properties(env: &LockedEnvironment, scope: &Scope) -> Vec<Value> {
-    let mut unparsed = 0usize;
-    let mut missing = 0usize;
-    for entry in &env.unresolved {
-        if &entry.scope == scope || entry.scope == Scope::global() {
-            match entry.kind {
-                crate::services::environment_lock::UnresolvedKind::Unparsed => unparsed += 1,
-                crate::services::environment_lock::UnresolvedKind::MissingDependency => {
-                    missing += 1
-                }
-                _ => {}
-            }
-        }
-    }
+fn coverage_properties(graph: &ScopeGraph) -> Vec<Value> {
+    let (unparsed, missing) = (graph.unparsed, graph.missing);
     let mut props = Vec::new();
     if unparsed > 0 {
         props.push(
@@ -567,7 +630,7 @@ fn spdx_ids(graph: &ScopeGraph) -> Vec<String> {
         .collect()
 }
 
-fn spdx_document(env: &LockedEnvironment, name: &str, graph: &ScopeGraph) -> Value {
+fn spdx_document(name: &str, graph: &ScopeGraph) -> Value {
     let ids = spdx_ids(graph);
 
     let mut packages: Vec<Value> = Vec::with_capacity(graph.packages.len() + 1);
@@ -635,7 +698,7 @@ fn spdx_document(env: &LockedEnvironment, name: &str, graph: &ScopeGraph) -> Val
         }
     }
 
-    let unparsed = coverage_properties(env, &graph.scope);
+    let unparsed = coverage_properties(graph);
     let comment = if unparsed.is_empty() {
         String::new()
     } else {
@@ -1827,5 +1890,118 @@ package:
             assert!(edges.contains(&("tool".to_string(), "helper".to_string())));
             assert!(edges.contains(&("tool".to_string(), "helper2".to_string())));
         }
+    }
+
+    fn bare_package(scope: &Scope, key: &str) -> LockedPackage {
+        LockedPackage {
+            scope: scope.clone(),
+            ecosystem: Ecosystem::Cargo,
+            name: key.to_string(),
+            version: Some("1.0.0".to_string()),
+            build: None,
+            subdir: None,
+            url: None,
+            source: None,
+            hashes: Vec::new(),
+            key: key.to_string(),
+            is_root: false,
+        }
+    }
+
+    fn bare_env(packages: Vec<LockedPackage>) -> LockedEnvironment {
+        LockedEnvironment {
+            format: LockFormat::CargoLock,
+            format_version: None,
+            environments: Vec::new(),
+            platforms: Vec::new(),
+            packages,
+            edges: Vec::new(),
+            unresolved: Vec::new(),
+        }
+    }
+
+    fn coverage_of(document: &Value) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = document["properties"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                Some((
+                    p["name"].as_str()?.to_string(),
+                    p["value"].as_str()?.to_string(),
+                ))
+            })
+            .filter(|(name, _)| name.ends_with("-entries") || name.ends_with("-dependencies"))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// The per-graph coverage counts read off the scope index match the
+    /// rule they always had: a graph's own unresolved entries plus the
+    /// document-level ones.
+    #[test]
+    fn coverage_counts_a_graphs_own_and_the_documents_entries() {
+        use crate::services::environment_lock::{UnresolvedEntry, UnresolvedKind};
+        let a = Scope::platform("linux-64".to_string());
+        let b = Scope::platform("osx-arm64".to_string());
+        let mut env = bare_env(vec![bare_package(&a, "x"), bare_package(&b, "y")]);
+        for (scope, kind) in [
+            (Scope::global(), UnresolvedKind::Unparsed),
+            (a.clone(), UnresolvedKind::MissingDependency),
+            (b.clone(), UnresolvedKind::Unparsed),
+            (b.clone(), UnresolvedKind::Ambiguous),
+        ] {
+            env.unresolved.push(UnresolvedEntry {
+                scope,
+                kind,
+                subject: "s".to_string(),
+                reason: "r".to_string(),
+            });
+        }
+        let sbom = generate_environment_sbom(&env, "Cargo.lock", SbomFormat::CycloneDX);
+        let pair = |n: &str, v: &str| (n.to_string(), v.to_string());
+        assert_eq!(
+            coverage_of(sbom.document_for(&a).unwrap()),
+            vec![
+                pair("artifact-keeper:missing-dependencies", "1"),
+                pair("artifact-keeper:unparsed-entries", "1"),
+            ]
+        );
+        assert_eq!(
+            coverage_of(sbom.document_for(&b).unwrap()),
+            vec![pair("artifact-keeper:unparsed-entries", "2")]
+        );
+    }
+
+    /// GHSA-pvhg-qq6c-fwj7: rendering filtered every row of the environment
+    /// once per graph, so many small graphs beside one large one cost their
+    /// number times the large one's rows. Over the scope index each graph
+    /// costs its own rows.
+    #[test]
+    fn many_graphs_render_in_time_linear_in_the_rows() {
+        let big = Scope::platform("big".to_string());
+        let mut packages: Vec<LockedPackage> = (0..1_000)
+            .map(|i| bare_package(&Scope::platform(format!("p{i}")), "x"))
+            .collect();
+        packages.push(bare_package(&big, "root"));
+        let mut env = bare_env(packages);
+        env.edges = (0..500_000)
+            .map(|i| crate::services::environment_lock::LockEdge {
+                scope: big.clone(),
+                from: "root".to_string(),
+                to: format!("absent-{i}"),
+                kind: EdgeKind::Runtime,
+                requirement: String::new(),
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let sbom = generate_environment_sbom(&env, "Cargo.lock", SbomFormat::CycloneDX);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(sbom.documents.len(), 1_001);
     }
 }

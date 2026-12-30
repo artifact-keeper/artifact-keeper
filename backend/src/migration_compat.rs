@@ -173,6 +173,130 @@ async fn decide(conn: &mut PgConnection, migrator: &Migrator, enabled: bool) -> 
     }
 }
 
+/// What the ledger says about the migrations this binary embeds, the check
+/// behind `SKIP_MIGRATIONS=true` (#6591).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct EmbeddedState {
+    /// Embedded versions the ledger has no row for.
+    pub missing: Vec<i64>,
+    /// Embedded versions whose row says the migration failed.
+    pub failed: Vec<i64>,
+    /// Embedded versions applied with a different checksum.
+    pub changed: Vec<i64>,
+}
+
+/// Compare the embedded `(version, checksum)` pairs with the ledger's
+/// `(version, success, checksum)` rows. Rows this binary does not embed (a
+/// newer release migrated the database, the rollback case) are ignored. Pure.
+pub(crate) fn embedded_state(
+    embedded: &[(i64, &[u8])],
+    applied: &[(i64, bool, Vec<u8>)],
+) -> EmbeddedState {
+    let rows: std::collections::HashMap<i64, (bool, &[u8])> = applied
+        .iter()
+        .map(|(v, ok, sum)| (*v, (*ok, sum.as_slice())))
+        .collect();
+    let mut state = EmbeddedState::default();
+    for (version, checksum) in embedded {
+        match rows.get(version) {
+            None => state.missing.push(*version),
+            Some((false, _)) => state.failed.push(*version),
+            Some((true, sum)) if sum != checksum => state.changed.push(*version),
+            Some((true, _)) => {}
+        }
+    }
+    state
+}
+
+/// At most ten versions, then how many more.
+fn version_list(versions: &[i64]) -> String {
+    const SHOWN: usize = 10;
+    let head: Vec<String> = versions.iter().take(SHOWN).map(i64::to_string).collect();
+    match versions.len().saturating_sub(SHOWN) {
+        0 => format!("[{}]", head.join(", ")),
+        more => format!("[{}] and {more} more", head.join(", ")),
+    }
+}
+
+/// Why `SKIP_MIGRATIONS=true` must not start on `state`, or `None` when every
+/// embedded migration is applied.
+fn skip_refusal(state: &EmbeddedState, has_ledger: bool) -> Option<String> {
+    if state.missing.is_empty() && state.failed.is_empty() {
+        return None;
+    }
+    let mut why = Vec::new();
+    if !has_ledger {
+        why.push(format!(
+            "the database has no migration ledger (_sqlx_migrations), so none of this \
+             release's {} migrations is applied",
+            state.missing.len()
+        ));
+    } else if !state.missing.is_empty() {
+        why.push(format!(
+            "the database has not applied {} migration(s) this release needs: {}",
+            state.missing.len(),
+            version_list(&state.missing)
+        ));
+    }
+    if !state.failed.is_empty() {
+        why.push(format!(
+            "migration(s) {} are recorded as failed (success = false) in _sqlx_migrations, \
+             db-migrate stops on them too, so check what they left behind and repair them by \
+             hand first",
+            version_list(&state.failed)
+        ));
+    }
+    Some(format!(
+        "refusing to start with SKIP_MIGRATIONS=true: {}. Run `artifact-keeper db-migrate` \
+         with this release's image (the pre-upgrade migration Job) and start again, or unset \
+         SKIP_MIGRATIONS so the server applies them at startup",
+        why.join(", and ")
+    ))
+}
+
+/// The `SKIP_MIGRATIONS=true` startup check (#6591): fail when `migrator`
+/// embeds a migration the database has not applied, or one recorded as
+/// failed, so a pod whose migration Job failed or never ran does not serve on
+/// an older schema. A ledger ahead of the binary (a rollback) starts.
+///
+/// A checksum that differs is logged and starts: the version is applied, the
+/// ledger repairs rewrite checksums of migrations edited after release
+/// ([`crate::migration_repair::repair_migration_ledger`]), and an older binary
+/// rolled back onto such a ledger embeds the earlier text.
+///
+/// Reads the ledger without the migration lock. A row is written only once
+/// its migration succeeded, so a migration Job still running makes this
+/// refuse, and the restarted pod starts once the Job is done.
+pub async fn require_embedded_applied(db: &sqlx::PgPool, migrator: &Migrator) -> Result<()> {
+    let has_ledger: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(db)
+        .await?;
+    let applied: Vec<(i64, bool, Vec<u8>)> = if has_ledger {
+        sqlx::query_as("SELECT version, success, checksum FROM _sqlx_migrations")
+            .fetch_all(db)
+            .await?
+    } else {
+        Vec::new()
+    };
+    let embedded: Vec<(i64, &[u8])> = migrator
+        .iter()
+        .filter(|m| !m.migration_type.is_down_migration())
+        .map(|m| (m.version, m.checksum.as_ref()))
+        .collect();
+    let state = embedded_state(&embedded, &applied);
+    if !state.changed.is_empty() {
+        tracing::warn!(
+            versions = ?state.changed,
+            "SKIP_MIGRATIONS=true: these applied migrations have a different checksum in \
+             _sqlx_migrations than in this binary. They are applied, so startup goes on"
+        );
+    }
+    match skip_refusal(&state, has_ledger) {
+        Some(msg) => Err(AppError::Config(msg)),
+        None => Ok(()),
+    }
+}
+
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
@@ -244,6 +368,70 @@ mod tests {
         assert_eq!(
             verdict(&[row(421, "contract drop gadget")], &known),
             Verdict::NewerContract(vec![421])
+        );
+    }
+
+    #[test]
+    fn embedded_state_ignores_newer_rows_and_sorts_the_rest() {
+        let embedded: [(i64, &[u8]); 4] = [(1, b"a"), (2, b"b"), (3, b"c"), (4, b"d")];
+        let applied = [
+            (1, true, b"a".to_vec()),
+            (2, true, b"other".to_vec()),
+            (3, false, b"c".to_vec()),
+            (9, true, b"newer".to_vec()),
+        ];
+        assert_eq!(
+            embedded_state(&embedded, &applied),
+            EmbeddedState {
+                missing: vec![4],
+                failed: vec![3],
+                changed: vec![2],
+            }
+        );
+        assert_eq!(
+            embedded_state(&embedded[..1], &applied),
+            EmbeddedState::default()
+        );
+    }
+
+    #[test]
+    fn skip_refusal_names_the_versions_and_the_fix() {
+        assert_eq!(skip_refusal(&EmbeddedState::default(), true), None);
+        let changed_only = EmbeddedState {
+            changed: vec![5],
+            ..Default::default()
+        };
+        assert_eq!(skip_refusal(&changed_only, true), None);
+
+        let both = EmbeddedState {
+            missing: vec![469, 470],
+            failed: vec![468],
+            changed: vec![],
+        };
+        let msg = skip_refusal(&both, true).unwrap();
+        assert!(
+            msg.contains("not applied 2 migration(s) this release needs: [469, 470]"),
+            "{msg}"
+        );
+        assert!(msg.contains("[468] are recorded as failed"), "{msg}");
+        assert!(msg.contains("artifact-keeper db-migrate"), "{msg}");
+
+        let fresh = EmbeddedState {
+            missing: (1..=470).collect(),
+            ..Default::default()
+        };
+        let msg = skip_refusal(&fresh, false).unwrap();
+        assert!(msg.contains("no migration ledger"), "{msg}");
+        assert!(msg.contains("470 migrations"), "{msg}");
+    }
+
+    #[test]
+    fn version_list_caps_at_ten() {
+        assert_eq!(version_list(&[7]), "[7]");
+        let many: Vec<i64> = (1..=12).collect();
+        assert_eq!(
+            version_list(&many),
+            "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10] and 2 more"
         );
     }
 

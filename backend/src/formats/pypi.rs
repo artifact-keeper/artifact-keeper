@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -363,7 +363,7 @@ impl PypiHandler {
         // LongName/LongLink and PAX extension records inside `entries().next()`,
         // so the per-entry cap below runs only after such a record has already
         // been read in full. Same placement as #3526 / #3662.
-        let gz = GzDecoder::new(reader);
+        let gz = MultiGzDecoder::new(reader);
         let mut archive = Archive::new(budgeted(gz));
 
         // A budget breach surfaces as an `io::Error` during the walk; keep it
@@ -390,13 +390,14 @@ impl PypiHandler {
                 path.ends_with("PKG-INFO")
             };
             if is_pkg_info {
-                let mut content = String::new();
+                let mut content = Vec::new();
                 entry
                     .take(MAX_PKG_INFO_BYTES)
-                    .read_to_string(&mut content)
+                    .read_to_end(&mut content)
                     .map_err(|e| AppError::Validation(format!("Failed to read PKG-INFO: {}", e)))?;
 
-                return Self::parse_pkg_info(&content);
+                // Old packages carry Latin-1 author names.
+                return Self::parse_pkg_info(&String::from_utf8_lossy(&content));
             }
         }
 
@@ -435,12 +436,12 @@ impl PypiHandler {
             // same predicate the `.metadata` sidecar serves by, so a vendored
             // decoy earlier in the archive cannot be what upload validates.
             if is_wheel_core_metadata_entry(&name) {
-                let mut content = String::new();
+                let mut content = Vec::new();
                 file.take(MAX_PKG_INFO_BYTES)
-                    .read_to_string(&mut content)
+                    .read_to_end(&mut content)
                     .map_err(|e| AppError::Validation(format!("Failed to read METADATA: {}", e)))?;
 
-                return Self::parse_pkg_info(&content);
+                return Self::parse_pkg_info(&String::from_utf8_lossy(&content));
             }
         }
 
@@ -568,13 +569,18 @@ impl PypiHandler {
         }
     }
 
-    /// Parse PKG-INFO or METADATA content (RFC 822 format)
+    /// Parse PKG-INFO or METADATA content (RFC 822 format). The headers end at the
+    /// first empty line: what follows is the description, whose lines can look like
+    /// fields. The first `Name` and the first `Version` are the package's.
     pub fn parse_pkg_info(content: &str) -> Result<PkgInfo> {
         let mut info = PkgInfo::default();
         let mut current_key: Option<String> = None;
         let mut current_value = String::new();
 
         for line in content.lines() {
+            if line.is_empty() && current_key.is_some() {
+                break;
+            }
             if line.starts_with(' ') || line.starts_with('\t') {
                 // Continuation line
                 if current_key.is_some() {
@@ -611,8 +617,8 @@ impl PypiHandler {
     fn set_pkg_info_field(info: &mut PkgInfo, key: &str, value: &str) {
         match key.to_lowercase().as_str() {
             "metadata-version" => info.metadata_version = Some(value.to_string()),
-            "name" => info.name = value.to_string(),
-            "version" => info.version = value.to_string(),
+            "name" if info.name.is_empty() => info.name = value.to_string(),
+            "version" if info.version.is_empty() => info.version = value.to_string(),
             "summary" => info.summary = Some(value.to_string()),
             "description" => info.description = Some(value.to_string()),
             "description-content-type" => info.description_content_type = Some(value.to_string()),
@@ -1394,6 +1400,16 @@ Requires-Dist: idna (<4,>=2.5)
         assert_eq!(info.requires_python, Some(">=3.7".to_string()));
         assert_eq!(info.classifiers.as_ref().map(|c| c.len()), Some(2));
         assert_eq!(info.requires_dist.as_ref().map(|d| d.len()), Some(2));
+    }
+
+    #[test]
+    fn test_parse_pkg_info_description_does_not_replace_fields() {
+        for gap in ["\n", "Name: other\nVersion: 9\n\n", "\r\n"] {
+            let content =
+                format!("Name: real\nVersion: 1.0\n{gap}# Example\n\nname: CI\nversion: \"3\"\n");
+            let info = PypiHandler::parse_pkg_info(&content).unwrap();
+            assert_eq!((info.name.as_str(), info.version.as_str()), ("real", "1.0"));
+        }
     }
 
     #[test]

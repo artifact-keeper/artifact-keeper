@@ -2379,9 +2379,14 @@ mod tests {
             crate::services::scanner_service::parse_oci_manifest_path("v2/a/manifests/").is_none()
         );
         for id in [slashed, plain, file, no_name, no_ref] {
-            crate::services::scanner_service::enqueue_scan_on_upload(&pool, repo, id)
-                .await
-                .expect("enqueue");
+            crate::services::scanner_service::enqueue_scan_on_upload(
+                &pool,
+                repo,
+                id,
+                PRIORITY_HOSTED,
+            )
+            .await
+            .expect("enqueue");
         }
         let mut jobs: Vec<(String, Option<String>, Option<Uuid>)> = sqlx::query_as(
             "SELECT kind, digest, artifact_id FROM scan_queue ORDER BY kind, digest",

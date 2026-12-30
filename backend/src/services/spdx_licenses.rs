@@ -425,6 +425,15 @@ fn is_spdx_idstring(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
 }
 
+/// A standalone reference can be joined as written, without wrapping it
+/// in another LicenseRef or looking it up in the license ID list.
+pub(crate) fn is_spdx_license_reference(term: &str) -> bool {
+    if let Some(id) = term.strip_prefix("LicenseRef-") {
+        return is_spdx_idstring(id);
+    }
+    term.starts_with("DocumentRef-") && term.contains(':') && is_spdx_simple_expression(term)
+}
+
 /// A `simple-expression` operand: `license-id ["+"]`, `LicenseRef-<id>` or
 /// `DocumentRef-<id>:LicenseRef-<id>`.
 fn is_spdx_simple_expression(term: &str) -> bool {
@@ -611,6 +620,56 @@ pub fn conjunctive_spdx_expression(term: &str) -> Option<String> {
     Some(out)
 }
 
+/// Canonical conjunctive terms of `license`, or `None` when it is not a plain
+/// conjunction (#7417).
+///
+/// A conjunction is flattened to its canonical operands: parentheses are
+/// dropped (`AND` is associative and `WITH` binds tighter), and each operand
+/// is rewritten as [`canonical_operand`] does. A lone id or an opaque
+/// `LicenseRef-...` returns `None` so callers treat the whole field as one
+/// indivisible term; an `OR` expression returns `None` so a choice between
+/// arms is never flattened into terms that all apply.
+pub(crate) fn conjunctive_terms(license: &str) -> Option<Vec<String>> {
+    let trimmed = license.trim();
+    if trimmed.chars().count() > LICENSE_TERM_INPUT_CAP {
+        return None;
+    }
+    let tokens = tokenize_spdx_expression(trimmed)?;
+    if tokens.iter().any(|t| matches!(t, SpdxToken::Or)) || !is_compound_spdx_expression(trimmed) {
+        return None;
+    }
+    let mut terms = Vec::new();
+    let mut current = String::new();
+    let mut after_with = false;
+    for token in &tokens {
+        match token {
+            SpdxToken::And => {
+                if !current.is_empty() {
+                    terms.push(std::mem::take(&mut current));
+                }
+            }
+            SpdxToken::With => {
+                current.push_str(" WITH ");
+                after_with = true;
+            }
+            SpdxToken::Term(t) => {
+                let piece = if after_with {
+                    (*t).to_string()
+                } else {
+                    canonical_operand(t)
+                };
+                current.push_str(&piece);
+                after_with = false;
+            }
+            SpdxToken::Open | SpdxToken::Close | SpdxToken::Or => {}
+        }
+    }
+    if !current.is_empty() {
+        terms.push(current);
+    }
+    (!terms.is_empty()).then_some(terms)
+}
+
 /// One license operand of an expression in canonical form (#6379): a
 /// listed id (with an optional `+`) in its canonical case, a `LicenseRef-`
 /// or `DocumentRef-` reference as written, anything else wrapped as
@@ -627,6 +686,182 @@ fn canonical_operand(term: &str) -> String {
         return format!("{canonical}{plus}");
     }
     sanitize_license_term(term).unwrap_or_else(|| "LicenseRef-NOASSERTION".to_string())
+}
+
+/// Where a package's declared license stands against a policy's lists.
+/// Ordered worst first, so `AND` is a minimum and `OR`, short of a denial, a
+/// maximum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LicenseStanding {
+    /// Named on the denylist.
+    Denied,
+    /// Not denied, but the policy has an allowlist and this is not on it.
+    Unlisted,
+    /// Not denied, and on the allowlist (or the policy has none).
+    Accepted,
+}
+
+fn listed(list: &[String], term: &str) -> bool {
+    list.iter().any(|entry| entry.eq_ignore_ascii_case(term))
+}
+
+/// Whether `term` is on the denylist, as written or without its `+`
+/// ("or later"): denying a license denies the same license or later.
+fn denied_term(denied: &[String], term: &str) -> bool {
+    listed(denied, term) || listed(denied, term.trim_end_matches('+'))
+}
+
+fn term_standing(term: &str, denied: &[String], allowed: &[String]) -> LicenseStanding {
+    // Joining a reference must preserve the standalone checks for suffixes
+    // and embedded LicenseRefs as well as the fully qualified reference.
+    if denied_term(denied, term)
+        || (is_spdx_license_reference(term) && names_a_denied_license(term, denied))
+    {
+        LicenseStanding::Denied
+    } else if !allowed.is_empty() && !listed(allowed, term) {
+        LicenseStanding::Unlisted
+    } else {
+        LicenseStanding::Accepted
+    }
+}
+
+/// Standing of a declared license, which may be an SPDX expression.
+///
+/// A license string named verbatim on either list is decided by that entry.
+/// Otherwise a compound expression is decided operand by operand: every
+/// license joined by `AND` binds the user, so the expression stands as its
+/// worst operand. `OR` offers a choice, so against an allowlist it stands as
+/// its best operand; a DENIED operand denies the expression all the same, so
+/// a denied license cannot pass by being offered beside another one, and the
+/// answer does not depend on whether the declaration is tidy. An exception
+/// attached with `WITH` does not change which license it is, and `+` ("or
+/// later") does not either.
+///
+/// Text that is not a well-formed compound expression cannot be decided
+/// operand by operand, and real package metadata is full of it: a single id
+/// in parentheses, `and` / `or` in lower case, `MIT/GPL-3.0-only`,
+/// `GPL-3.0-only, MIT`, an unbalanced parenthesis. Such text is refused when
+/// it NAMES a denied license anywhere ([`names_a_denied_license`]), so a
+/// denylist does not depend on the declaration being tidy; otherwise it is
+/// compared whole, as before.
+pub fn license_standing(license: &str, denied: &[String], allowed: &[String]) -> LicenseStanding {
+    let license = license.trim();
+    if listed(denied, license) {
+        return LicenseStanding::Denied;
+    }
+    if listed(allowed, license) {
+        return LicenseStanding::Accepted;
+    }
+    let tokens = if is_compound_spdx_expression(license) {
+        tokenize_spdx_expression(license)
+    } else {
+        None
+    };
+    let Some(tokens) = tokens else {
+        if names_a_denied_license(license, denied) {
+            return LicenseStanding::Denied;
+        }
+        return term_standing(license, denied, allowed);
+    };
+    let mut eval = StandingEvaluator {
+        tokens: &tokens,
+        pos: 0,
+        denied,
+        allowed,
+    };
+    eval.or_expr()
+}
+
+/// Whether free-form license text names a license on the denylist: the text
+/// is cut at every character an SPDX identifier cannot contain (spaces,
+/// parentheses, `/`, `,`, `&`, `;`, `|`, `:`, quotes ...), each piece loses
+/// surrounding `.` and `-` and a `.html` / `.txt` ending, and is looked up
+/// with and without a trailing `+`. Linear in the text.
+fn names_a_denied_license(license: &str, denied: &[String]) -> bool {
+    if denied.is_empty() {
+        return false;
+    }
+    license
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '+')))
+        .map(|piece| {
+            // Sentence and URL forms: `GPL-3.0-only.`, `.../GPL-3.0-only.html`.
+            let piece = piece.trim_matches(|c| c == '.' || c == '-');
+            let lower = piece.to_ascii_lowercase();
+            match [".html", ".txt"].iter().find(|ext| lower.ends_with(*ext)) {
+                Some(ext) => &piece[..piece.len() - ext.len()],
+                None => piece,
+            }
+        })
+        .filter(|piece| !piece.is_empty())
+        .any(|piece| denied_term(denied, piece))
+}
+
+/// Evaluates a token stream [`is_compound_spdx_expression`] already accepted,
+/// so the grammar and the nesting depth are known to be in bounds.
+struct StandingEvaluator<'a, 't> {
+    tokens: &'a [SpdxToken<'t>],
+    pos: usize,
+    denied: &'a [String],
+    allowed: &'a [String],
+}
+
+impl<'t> StandingEvaluator<'_, 't> {
+    fn peek(&self) -> Option<SpdxToken<'t>> {
+        self.tokens.get(self.pos).copied()
+    }
+
+    fn or_expr(&mut self) -> LicenseStanding {
+        let mut standing = self.and_expr();
+        while self.peek() == Some(SpdxToken::Or) {
+            self.pos += 1;
+            let other = self.and_expr();
+            // A denied license is denied wherever it is named: offering an
+            // alternative beside it does not make the package acceptable.
+            standing = if standing == LicenseStanding::Denied || other == LicenseStanding::Denied {
+                LicenseStanding::Denied
+            } else {
+                standing.max(other)
+            };
+        }
+        standing
+    }
+
+    fn and_expr(&mut self) -> LicenseStanding {
+        let mut standing = self.with_expr();
+        while self.peek() == Some(SpdxToken::And) {
+            self.pos += 1;
+            standing = standing.min(self.with_expr());
+        }
+        standing
+    }
+
+    fn with_expr(&mut self) -> LicenseStanding {
+        match self.peek() {
+            Some(SpdxToken::Open) => {
+                self.pos += 1;
+                let standing = self.or_expr();
+                if self.peek() == Some(SpdxToken::Close) {
+                    self.pos += 1;
+                }
+                standing
+            }
+            Some(SpdxToken::Term(term)) => {
+                self.pos += 1;
+                let standing = term_standing(term, self.denied, self.allowed);
+                if self.peek() == Some(SpdxToken::With) {
+                    // `<license> WITH <exception>`: the exception token is
+                    // consumed and the license decides.
+                    self.pos += 2;
+                }
+                standing
+            }
+            // Unreachable on an accepted expression; fail toward refusal.
+            _ => {
+                self.pos += 1;
+                LicenseStanding::Denied
+            }
+        }
+    }
 }
 
 #[cfg(ak_test_shard = "services-2")]
@@ -692,6 +927,40 @@ mod tests {
         let over = format!("{at_cap} AND ISC AND Zlib");
         assert!(over.len() > LICENSE_TERM_INPUT_CAP);
         assert_eq!(conjunctive_spdx_expression(&over), None);
+    }
+
+    /// #7417: terms are canonical conjunctive operands, and nothing that is
+    /// not a plain conjunction is split (so an `OR` is never widened).
+    #[test]
+    fn conjunctive_terms_flattens_without_widening_7417() {
+        assert_eq!(
+            conjunctive_terms("MIT AND LicenseRef-PSF-2.0 AND ISC"),
+            Some(vec![
+                "MIT".to_string(),
+                "LicenseRef-PSF-2.0".to_string(),
+                "ISC".to_string()
+            ])
+        );
+        assert_eq!(
+            conjunctive_terms("(MIT WITH Classpath-exception-2.0) AND mit AND Acme-EULA"),
+            Some(vec![
+                "MIT WITH Classpath-exception-2.0".to_string(),
+                "MIT".to_string(),
+                "LicenseRef-Acme-EULA".to_string()
+            ])
+        );
+        for opaque in [
+            "ISC",
+            "LicenseRef-Proprietary",
+            "MIT OR Apache-2.0",
+            "MIT AND (ISC OR Zlib)",
+            "GPL v2 and MIT",
+            "",
+        ] {
+            assert_eq!(conjunctive_terms(opaque), None, "{opaque:?}");
+        }
+        let over = format!("MIT{}", " AND MIT".repeat(LICENSE_TERM_INPUT_CAP));
+        assert_eq!(conjunctive_terms(&over), None);
     }
 
     #[test]
@@ -885,5 +1154,235 @@ mod tests {
             .join(" AND ");
         assert!(long.len() > 255);
         assert!(is_compound_spdx_expression(&long));
+    }
+
+    fn lists(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_denied_operand_denies_an_and_expression() {
+        let denied = lists(&["GPL-3.0-only"]);
+        for expr in [
+            "GPL-3.0-only AND MIT",
+            "MIT AND GPL-3.0-only",
+            "MIT AND (Apache-2.0 AND gpl-3.0-only)",
+            "GPL-3.0-only WITH Classpath-exception-2.0 AND MIT",
+        ] {
+            assert_eq!(
+                license_standing(expr, &denied, &[]),
+                LicenseStanding::Denied,
+                "{expr}"
+            );
+        }
+    }
+
+    /// GHSA-2jfp-mc9m-x79q: a denied license is refused however untidily it
+    /// is declared. None of these is a well-formed compound expression, and
+    /// each used to be compared whole and accepted.
+    #[test]
+    fn untidy_text_naming_a_denied_license_is_denied() {
+        let denied = vec!["GPL-3.0-only".to_string()];
+        let nested = format!("{}GPL-3.0-only AND MIT{}", "(".repeat(40), ")".repeat(40));
+        for text in [
+            "(GPL-3.0-only)",
+            "GPL-3.0-only and MIT",
+            "gpl-3.0-only or MIT",
+            "GPL-3.0-only AND MIT)",
+            "(GPL-3.0-only AND MIT",
+            "GPL-3.0-only AND",
+            "GPL-3.0-only AND My_License",
+            "GPL-3.0-only AND MIT;",
+            "MIT/GPL-3.0-only",
+            "GPL-3.0-only, MIT",
+            "GPL-3.0-only & MIT",
+            "MIT | GPL-3.0-only",
+            "\"GPL-3.0-only\"",
+            "GPL-3.0-only+",
+            nested.as_str(),
+        ] {
+            assert_eq!(
+                license_standing(text, &denied, &[]),
+                LicenseStanding::Denied,
+                "{text}"
+            );
+            // The same with an allowlist: the denylist still decides.
+            assert_eq!(
+                license_standing(text, &denied, &["MIT".to_string()]),
+                LicenseStanding::Denied,
+                "{text} (allowlist)"
+            );
+        }
+        // Text that names no denied license is compared whole, as before.
+        for text in [
+            "Custom Commercial - see LICENSE",
+            "MIT/Apache-2.0",
+            "(MIT)",
+            "GPL-3.0-onlyish",
+        ] {
+            assert_eq!(
+                license_standing(text, &denied, &[]),
+                LicenseStanding::Accepted,
+                "{text}"
+            );
+            assert_eq!(
+                license_standing(text, &denied, &["MIT".to_string()]),
+                LicenseStanding::Unlisted,
+                "{text} (allowlist)"
+            );
+        }
+        // No denylist: nothing to name.
+        assert_eq!(
+            license_standing("(GPL-3.0-only)", &[], &[]),
+            LicenseStanding::Accepted
+        );
+    }
+
+    #[test]
+    fn a_denied_operand_of_or_denies_the_expression() {
+        let denied = lists(&["GPL-3.0-only"]);
+        for expr in [
+            "GPL-3.0-only OR MIT",
+            "MIT OR GPL-3.0-only",
+            "GPL-3.0-only OR GPL-3.0-only",
+            "MIT OR Apache-2.0 AND GPL-3.0-only",
+            "(MIT OR Apache-2.0) AND GPL-3.0-only",
+            "MIT OR (Apache-2.0 OR (BSD-3-Clause OR GPL-3.0-only))",
+        ] {
+            assert_eq!(
+                license_standing(expr, &denied, &[]),
+                LicenseStanding::Denied,
+                "{expr}"
+            );
+        }
+        assert_eq!(
+            license_standing("MIT OR Apache-2.0", &denied, &[]),
+            LicenseStanding::Accepted
+        );
+        // Against an allowlist, OR still stands as its best operand.
+        assert_eq!(
+            license_standing("MIT OR Proprietary-Thing", &denied, &lists(&["MIT"])),
+            LicenseStanding::Accepted
+        );
+        assert_eq!(
+            license_standing("MIT OR GPL-3.0-only", &denied, &lists(&["MIT"])),
+            LicenseStanding::Denied
+        );
+    }
+
+    /// "Or later" is the same license for a denylist, alone, inside a
+    /// well-formed expression, and with an exception.
+    #[test]
+    fn or_later_does_not_escape_the_denylist() {
+        for (denied, expr) in [
+            ("GPL-3.0-only", "GPL-3.0-only+"),
+            ("GPL-3.0-only", "GPL-3.0-only+ AND MIT"),
+            ("GPL-3.0-only", "MIT AND GPL-3.0-only+"),
+            ("GPL-3.0-only", "GPL-3.0-only+ WITH Classpath-exception-2.0"),
+            ("GPL-3.0", "GPL-3.0+ AND MIT"),
+            ("GPL-3.0", "(GPL-3.0+ OR MIT) AND Apache-2.0"),
+        ] {
+            assert_eq!(
+                license_standing(expr, &lists(&[denied]), &[]),
+                LicenseStanding::Denied,
+                "{expr} against {denied}"
+            );
+        }
+        // An entry written with `+` is matched as written.
+        assert_eq!(
+            license_standing("GPL-3.0 AND MIT", &lists(&["GPL-3.0+"]), &[]),
+            LicenseStanding::Accepted
+        );
+    }
+
+    /// Sentence, label and URL forms that name a denied license.
+    #[test]
+    fn punctuated_text_naming_a_denied_license_is_denied() {
+        let denied = lists(&["GPL-3.0-only"]);
+        for text in [
+            "Licensed under GPL-3.0-only.",
+            "(GPL-3.0-only.)",
+            "License:GPL-3.0-only",
+            "GPL-3.0-only:foo",
+            "SPDX-License-Identifier:GPL-3.0-only",
+            "https://spdx.org/licenses/GPL-3.0-only.html",
+            "https://spdx.org/licenses/GPL-3.0-only.txt",
+            "GPL-3.0-only-",
+            "see GPL-3.0-only+.",
+        ] {
+            assert_eq!(
+                license_standing(text, &denied, &[]),
+                LicenseStanding::Denied,
+                "{text}"
+            );
+        }
+        for text in [
+            "GPL-3.0-onlyish",
+            "xGPL-3.0-only",
+            "LicenseRef-GPL-3.0-only",
+            "MIT-0.",
+        ] {
+            assert_eq!(
+                license_standing(text, &lists(&["GPL-3.0-only", "MIT"]), &[]),
+                LicenseStanding::Accepted,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_allowlist_is_applied_per_operand() {
+        let allowed = lists(&["MIT", "Apache-2.0"]);
+        assert_eq!(
+            license_standing("MIT AND Apache-2.0", &[], &allowed),
+            LicenseStanding::Accepted
+        );
+        assert_eq!(
+            license_standing("MIT AND BSD-3-Clause", &[], &allowed),
+            LicenseStanding::Unlisted
+        );
+    }
+
+    #[test]
+    fn a_verbatim_list_entry_and_plain_text_are_compared_whole() {
+        assert_eq!(
+            license_standing("MIT AND ISC", &lists(&["mit and isc"]), &[]),
+            LicenseStanding::Denied
+        );
+        assert_eq!(
+            license_standing("GPL v2 or later", &lists(&["GPL-2.0-only"]), &[]),
+            LicenseStanding::Accepted
+        );
+        assert_eq!(
+            license_standing("MIT", &lists(&["MIT"]), &lists(&["MIT"])),
+            LicenseStanding::Denied
+        );
+    }
+
+    proptest::proptest! {
+        /// AND stands as its worse side; OR as its better side unless either
+        /// is denied, which denies it; and both are symmetric.
+        #[test]
+        fn and_is_a_minimum_and_or_a_maximum_short_of_a_denial(
+            a in proptest::sample::select(vec!["MIT", "ISC", "GPL-3.0-only", "BSD-3-Clause"]),
+            b in proptest::sample::select(vec!["MIT", "ISC", "GPL-3.0-only", "BSD-3-Clause"]),
+        ) {
+            let denied = lists(&["GPL-3.0-only"]);
+            let allowed = lists(&["MIT", "ISC"]);
+            let one = |x: &str| license_standing(x, &denied, &allowed);
+            let and = one(&format!("{a} AND {b}"));
+            let or = one(&format!("{a} OR {b}"));
+            proptest::prop_assert_eq!(and, one(a).min(one(b)));
+            let either_denied =
+                one(a) == LicenseStanding::Denied || one(b) == LicenseStanding::Denied;
+            let expected_or = if either_denied {
+                LicenseStanding::Denied
+            } else {
+                one(a).max(one(b))
+            };
+            proptest::prop_assert_eq!(or, expected_or);
+            proptest::prop_assert_eq!(and, one(&format!("{b} AND {a}")));
+            proptest::prop_assert_eq!(or, one(&format!("{b} OR {a}")));
+        }
     }
 }

@@ -1,5 +1,10 @@
 //! Artifact Keeper - Main Entry Point
 
+// Optimised builds compute the layout of every nested async fn, and the
+// longest proxy call chains nest deeper than the default limit of 128
+// ("queries overflow the depth limit"). Debug and test builds do not reach it.
+#![recursion_limit = "256"]
+
 // ---------------------------------------------------------------------------
 // Global allocator selection (non-Windows only)
 // ---------------------------------------------------------------------------
@@ -268,19 +273,13 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
 
     // Run migrations (skip with SKIP_MIGRATIONS=true when they run out of
     // band, e.g. `artifact-keeper db-migrate` in a pre-upgrade Job). The
-    // ledger repairs run either way (#2686).
+    // ledger repairs run either way (#2686), and a skipped start still
+    // refuses a database behind this binary (#6591).
     let skip_migrations = std::env::var("SKIP_MIGRATIONS")
         .unwrap_or_default()
         .eq_ignore_ascii_case("true");
 
-    if skip_migrations {
-        artifact_keeper_backend::migration_repair::repair_migration_ledger(&db_pool).await?;
-        tracing::info!("SKIP_MIGRATIONS=true, skipping automatic database migrations");
-    } else {
-        tracing::info!("Running database migrations...");
-        artifact_keeper_backend::migration_repair::apply_schema_migrations(&db_pool).await?;
-        tracing::info!("Database migrations complete");
-    }
+    artifact_keeper_backend::migration_repair::prepare_schema(&db_pool, skip_migrations).await?;
 
     // Provision admin user on first boot; returns true when setup lock is needed
     let setup_required = provision_admin_user(
@@ -679,11 +678,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         let storage_registry = storage_registry.clone();
         tokio::spawn(async move {
             let blob_refs_backfill_stats =
-                artifact_keeper_backend::services::manifest_blob_refs_backfill::run_backfill(
+                artifact_keeper_backend::services::manifest_blob_refs_backfill::run_backfill_exclusive(
                     &db_pool,
                     storage_registry,
                 )
-                .await;
+                .await
+                .unwrap_or_default();
             // A failed candidate (body missing from storage, over-cap, DB write
             // error) leaves that manifest ref-less, which keeps the blob-GC
             // readiness gate closed — the feature stays OFF. This log is the
@@ -694,8 +694,8 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
                     edges_inserted = blob_refs_backfill_stats.edges_inserted,
                     candidates_failed = blob_refs_backfill_stats.candidates_failed,
                     "manifest_blob_refs backfill left {} live manifest(s) un-backfilled; \
-                     blob GC will stay gated off until they are resolved (re-pushed, or \
-                     the offending tag deleted)",
+                     blob GC stays gated off until they are resolved (the blob-GC tick \
+                     retries the backfill, or re-push them, or delete the offending tag)",
                     blob_refs_backfill_stats.candidates_failed
                 );
             } else {
@@ -707,6 +707,12 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
             }
         });
     }
+
+    // Move stored migration source credentials off the passphrase that earlier
+    // releases built into the source (GHSA-jjvh-93qm-xp34).
+    tokio::spawn(
+        artifact_keeper_backend::services::migration_credentials::run_reencryption(db_pool.clone()),
+    );
 
     // Maintenance of the first-class `oci_manifests` existence table (#1683 /
     // #4433): at startup the backfill of manifests committed before migration
@@ -2041,6 +2047,7 @@ async fn initialize_wasm_plugins_if_enabled(
         plugins_dir,
         config.plugins_require_signed,
         config.plugins_trusted_pubkey.clone(),
+        config.plugins_require_signed_manifest,
     )
     .await
     .map(Some)
@@ -2051,6 +2058,7 @@ async fn initialize_wasm_plugins(
     plugins_dir: PathBuf,
     require_signed: bool,
     trusted_pubkey: Option<String>,
+    require_signed_manifest: bool,
 ) -> Result<(Arc<PluginRegistry>, Arc<WasmPluginService>)> {
     tracing::info!("Initializing WASM plugin system");
 
@@ -2065,13 +2073,16 @@ async fn initialize_wasm_plugins(
     // Create WASM plugin service. The signature policy gates the install/reload
     // ingress paths; startup loading below intentionally reuses already-trusted
     // DB records and is not re-gated.
-    let wasm_service = Arc::new(WasmPluginService::new(
-        db_pool.clone(),
-        registry.clone(),
-        plugins_dir.clone(),
-        require_signed,
-        trusted_pubkey,
-    ));
+    let wasm_service = Arc::new(
+        WasmPluginService::new(
+            db_pool.clone(),
+            registry.clone(),
+            plugins_dir.clone(),
+            require_signed,
+            trusted_pubkey,
+        )
+        .with_signed_manifest_required(require_signed_manifest),
+    );
 
     // Ensure plugins directory exists
     wasm_service.ensure_plugins_dir().await?;
@@ -2247,22 +2258,18 @@ async fn bootstrap_oidc_from_env(db: &sqlx::PgPool) -> Result<()> {
             // group and group-based admin elevation stops (#3420). Log the
             // transition either way — silently changing who is admin, in
             // either direction, is the part operators cannot audit.
-            if let Some(current) = existing.iter().find(|c| c.id == id) {
+            if existing.iter().any(|c| c.id == id) {
                 // #3507: the replace above is applied to a *complete* desired
                 // mapping instead of the handful of keys OIDC_* derives, so
                 // admin-API-set keys the environment does not own survive the
                 // boot. Env-owned keys still win, and an env-owned key the
-                // environment stopped setting is still deleted.
-                let plan = plan_mapping_reconcile(
-                    &current.attribute_mapping,
-                    update.attribute_mapping.as_ref(),
-                );
+                // environment stopped setting is still deleted. Read from the
+                // row because API responses drop the ownership marker (#7506)
+                let current = AuthConfigService::get_oidc_stored_attribute_mapping(db, id).await?;
+                let plan = plan_mapping_reconcile(&current, update.attribute_mapping.as_ref());
                 warn_discarded_mapping_keys(&name, &plan.discarded);
                 update.attribute_mapping = Some(plan.desired);
-                match plan_admin_group_reconcile(
-                    update.admin_group.as_deref(),
-                    &current.attribute_mapping,
-                ) {
+                match plan_admin_group_reconcile(update.admin_group.as_deref(), &current) {
                     AdminGroupReconcile::Set { from: None, to } => tracing::info!(
                         "OIDC provider '{}': OIDC_ADMIN_GROUP sets the admin group to '{}'",
                         name,
@@ -4224,7 +4231,7 @@ mod tests {
         };
         let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (_, service_a) =
-            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None)
+            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None, false)
                 .await
                 .expect("replica A starts");
 
@@ -4251,11 +4258,11 @@ mod tests {
         std::fs::remove_dir_all(dir_a.path()).unwrap();
 
         let (registry_b, _) =
-            initialize_wasm_plugins(iso.pool.clone(), dir_b.path().into(), false, None)
+            initialize_wasm_plugins(iso.pool.clone(), dir_b.path().into(), false, None, false)
                 .await
                 .expect("replica B starts");
         let (registry_a, _) =
-            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None)
+            initialize_wasm_plugins(iso.pool.clone(), dir_a.path().into(), false, None, false)
                 .await
                 .expect("replica A restarts without its file");
         let status: String = sqlx::query_scalar("SELECT status::text FROM plugins WHERE id = $1")
@@ -4723,6 +4730,34 @@ mod tests {
         assert!(err.contains("Listener configuration"), "{err}");
     }
 
+    /// #6591: with SKIP_MIGRATIONS=true a binary that embeds a migration the
+    /// database has not applied refuses to start instead of serving on the
+    /// older schema.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_server_with_skip_migrations_refuses_a_database_behind_it_6591() {
+        let Some(boot) = Boot::prepare(&[
+            ("SKIP_MIGRATIONS", "true".into()),
+            ("PLUGINS_ENABLED", "false".into()),
+        ])
+        .await
+        else {
+            return;
+        };
+        let latest = artifact_keeper_backend::MIGRATOR
+            .iter()
+            .map(|m| m.version)
+            .max()
+            .expect("migrations");
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
+            .bind(latest)
+            .execute(&boot.iso.pool)
+            .await
+            .expect("unrecord the latest migration");
+        let err = boot.startup_error().await;
+        assert!(err.contains("SKIP_MIGRATIONS=true"), "{err}");
+        assert!(err.contains(&format!("[{latest}]")), "{err}");
+    }
+
     /// A default backend without a proxy-cache arm whose filesystem facade
     /// cannot be created, with remote repositories configured, refuses to
     /// start rather than black-holing their traffic (#2670, #3923).
@@ -4827,6 +4862,57 @@ mod tests {
         let providers = AuthConfigService::list_oidc(&iso).await.unwrap();
         set_only_env(OIDC_ENV, &[]);
         assert!(!providers[0].is_enabled, "env-seeded provider is disabled");
+    }
+
+    /// #7506: the admin API does not return the env ownership marker, and an
+    /// admin replace built from what it returns (the Terraform provider's PUT)
+    /// does not stop the next boot from removing a claim `OIDC_*` set
+    #[tokio::test]
+    async fn bootstrap_oidc_removes_an_env_claim_after_an_admin_replace_7506() {
+        use artifact_keeper_backend::services::auth_config_service::{
+            AuthConfigService, UpdateOidcConfigRequest,
+        };
+        let Some(iso) = artifact_keeper_backend::testing::try_isolated_pool().await else {
+            return;
+        };
+        std::env::set_var("JWT_SECRET", "boot-test-jwt-secret-at-least-32-bytes");
+        let owned = [OIDC_ENV, &["OIDC_GROUPS_CLAIM"]].concat();
+        let base = [
+            ("OIDC_ISSUER", "https://issuer.example.com"),
+            ("OIDC_CLIENT_ID", "ak-boot"),
+            ("OIDC_CLIENT_SECRET", "oidc-boot-secret"),
+        ];
+
+        let mut env = base.to_vec();
+        env.push(("OIDC_GROUPS_CLAIM", "groups"));
+        set_only_env(&owned, &env);
+        bootstrap_oidc_from_env(&iso).await.expect("create");
+        let provider = AuthConfigService::list_oidc(&iso).await.unwrap().remove(0);
+        assert!(
+            provider.attribute_mapping.get("env_owned_keys").is_none(),
+            "{}",
+            provider.attribute_mapping
+        );
+
+        let mut mapping = provider.attribute_mapping.clone();
+        mapping["email_claim"] = serde_json::json!("mail");
+        let replace: UpdateOidcConfigRequest = serde_json::from_value(serde_json::json!({
+            "attribute_mapping": mapping,
+            "attribute_mapping_replace": true,
+        }))
+        .unwrap();
+        AuthConfigService::update_oidc(&iso, provider.id, replace)
+            .await
+            .expect("admin replace");
+
+        set_only_env(&owned, &base);
+        bootstrap_oidc_from_env(&iso).await.expect("reconcile");
+        let mapping = AuthConfigService::get_oidc(&iso, provider.id)
+            .await
+            .unwrap()
+            .attribute_mapping;
+        set_only_env(&owned, &[]);
+        assert_eq!(mapping, serde_json::json!({"email_claim": "mail"}));
     }
 
     const LDAP_ENV: &[&str] = &["LDAP_NAME", "LDAP_URL", "LDAP_BASE_DN"];

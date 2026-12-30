@@ -48,11 +48,25 @@ use crate::storage::{StorageLocation, StorageRegistry};
 /// soft-deletes exactly this shape for the image it names, so every row this
 /// repair could pick up for a deleted digest under that image is tombstoned by
 /// that delete (#4450, #4466). One definition keeps the two from drifting.
+///
+/// The one-argument form takes the row's alias, for a statement that compares
+/// two `artifacts` rows.
 macro_rules! reindex_manifest_path_shape_sql {
     () => {
-        "(a.path LIKE '%/manifest.json' \
-          OR a.path LIKE '%/list.manifest.json' \
-          OR a.path LIKE '%/manifests/%')"
+        $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("a")
+    };
+    ($t:literal) => {
+        concat!(
+            "(",
+            $t,
+            ".path LIKE '%/manifest.json' \
+          OR ",
+            $t,
+            ".path LIKE '%/list.manifest.json' \
+          OR ",
+            $t,
+            ".path LIKE '%/manifests/%')"
+        )
     };
 }
 pub(crate) use reindex_manifest_path_shape_sql;

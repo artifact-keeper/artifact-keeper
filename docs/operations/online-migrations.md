@@ -172,6 +172,16 @@ Job an `activeDeadlineSeconds` of at least 30 minutes, the migration
 `statement_timeout`. A Job that starts while another process holds the lock
 waits for it, so the deadline is what bounds a stuck upgrade.
 
+From 1.14.0 a replica started with `SKIP_MIGRATIONS=true` checks that every
+migration its image embeds is applied, and refuses to start otherwise, naming
+the missing or failed versions and pointing at `db-migrate` (#6591). A Job that
+failed or never ran then stops the rollout instead of new pods serving on the
+old schema. A pod that starts while the Job is still migrating exits and starts
+on a later restart, once the Job is done. Pods of the previous release keep
+starting, a ledger ahead of the image is the rollback case. `db-migrate` itself
+does not read `SKIP_MIGRATIONS`, so a Job that inherits the Deployment's
+environment still migrates.
+
 One index per migration. `CONCURRENTLY` cannot share a file with anything else,
 and a file that builds two indexes has two ways to fail half-way.
 
