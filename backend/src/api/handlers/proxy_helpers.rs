@@ -17982,6 +17982,122 @@ mod scanned_proxy_file_tests {
         assert_eq!(record_only.status(), StatusCode::OK);
         assert_eq!(scan_header(&record_only), "recorded");
     }
+
+    async fn enable_scan_on_proxy_7401(pool: &sqlx::PgPool, repo_id: Uuid, action: &str) {
+        sqlx::query(
+            "INSERT INTO scan_configs (repository_id, scan_enabled, scan_on_upload, \
+                 scan_on_proxy, block_on_policy_violation, severity_threshold, proxy_scan_action) \
+             VALUES ($1, true, false, true, false, 'high', $2) \
+             ON CONFLICT (repository_id) DO UPDATE \
+                 SET scan_on_proxy = true, proxy_scan_action = EXCLUDED.proxy_scan_action",
+        )
+        .bind(repo_id)
+        .bind(action)
+        .execute(pool)
+        .await
+        .expect("seed a scanning Remote's scan_configs row");
+    }
+
+    /// Runs `fut` with WARN logs captured, plus a live control line.
+    async fn warn_logs_7401<F: std::future::Future>(fut: F) -> (F::Output, String) {
+        let capture = tdh::LogCapture::default();
+        let guard = capture.install(tracing::Level::WARN);
+        let out = fut.await;
+        tracing::warn!("7401 capture control");
+        drop(guard);
+        let logs = capture.text();
+        assert!(logs.contains("7401 capture control"), "{logs}");
+        (out, logs)
+    }
+
+    /// The gate commits a `fail_open` or `record_only` first pull before its
+    /// verdict exists and scans it after, so that commit is not a scan gap
+    /// (#7401).
+    #[tokio::test]
+    async fn gated_first_pull_is_not_reported_unscanned_7401() {
+        for action in [ProxyScanAction::FailOpen, ProxyScanAction::RecordOnly] {
+            let bytes = format!("fake-7401-{action:?}-{}", Uuid::new_v4()).into_bytes();
+            let Some((fx, state, proxy, upstream)) = rig(Some(bytes)).await else {
+                return;
+            };
+            enable_scan_on_proxy_7401(&fx.pool, fx.repo_id, action.as_db_str()).await;
+            let base = upstream.uri();
+            let file = FakeFormat::default();
+            let mut req = request(fx.repo_id, &fx.repo_key, &base, action);
+            let ctx = crate::api::middleware::download_telemetry::DownloadContext::default();
+            req.ctx = Some(&ctx);
+            let (resp, logs) =
+                warn_logs_7401(serve_scanned_proxy_file(&state, &proxy, &req, &file)).await;
+            let resp = resp.unwrap_or_else(|r| panic!("{action:?} withheld: {}", r.status()));
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers()["X-AK-Scan"], "pending", "{action:?}");
+            fx.teardown().await;
+            assert!(
+                !logs.contains("cached UNSCANNED"),
+                "{action:?}: a file the gate scans after commit is not cached UNSCANNED: {logs}"
+            );
+        }
+    }
+
+    /// An npm packument, a PyPI simple page or a PEP 658 `.metadata` file is
+    /// metadata the gate never scans, so caching one is not a scan gap. A
+    /// file of the same scanning Remote cached outside the gate still is
+    /// (#7401).
+    #[tokio::test]
+    async fn version_listings_are_not_reported_unscanned_7401() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let cases = [
+            ("npm", "left-pad", "left-pad/-/left-pad-1.0.0.tgz"),
+            ("pypi", "simple/left-pad/", "packages/left_pad-1.0.0.tar.gz"),
+            (
+                "pypi",
+                "simple/left-pad/left_pad-1.0.0-py3-none-any.whl.metadata",
+                "packages/left_pad-1.0.0.tar.gz",
+            ),
+        ];
+        for (format, listing, file) in cases {
+            let Some(fx) = tdh::Fixture::setup("remote", format).await else {
+                return;
+            };
+            enable_scan_on_proxy_7401(&fx.pool, fx.repo_id, "fail_open").await;
+            let storage = fx.storage_dir.to_str().unwrap().to_string();
+            let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage);
+            let upstream = wiremock::MockServer::start().await;
+            for p in [listing, file] {
+                Mock::given(method("GET"))
+                    .and(path(format!("/{p}")))
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_bytes(format!("7401 {p}").into_bytes()),
+                    )
+                    .mount(&upstream)
+                    .await;
+            }
+            let repo = build_remote_repo_with_format(
+                fx.repo_id,
+                &fx.repo_key,
+                &upstream.uri(),
+                RepositoryFormat::Generic,
+            );
+
+            let (fetched, listing_logs) =
+                warn_logs_7401(proxy.fetch_artifact_with_cache_path(&repo, listing, listing)).await;
+            fetched.expect("listing fetch");
+            let (fetched, file_logs) =
+                warn_logs_7401(proxy.fetch_artifact_with_cache_path(&repo, file, file)).await;
+            fetched.expect("file fetch");
+            fx.teardown().await;
+
+            assert!(
+                !listing_logs.contains("cached UNSCANNED"),
+                "{format}: a version listing is not cached UNSCANNED: {listing_logs}"
+            );
+            assert!(
+                file_logs.contains("cached UNSCANNED") && file_logs.contains(file),
+                "{format}: a file cached outside the gate still warns: {file_logs}"
+            );
+        }
+    }
 }
 
 #[allow(clippy::disallowed_methods)]
