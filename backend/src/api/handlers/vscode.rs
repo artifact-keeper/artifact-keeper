@@ -3470,6 +3470,18 @@ macro_rules! hosted_gallery_listed {
     };
 }
 
+/// The OFFSET of the page `query` names. A page number past `i64::MAX` is the
+/// largest page, so it lists nothing.
+fn hosted_gallery_offset(query: &HostedGalleryQuery) -> i64 {
+    let (_, _, offset) = ak_gates::bounds::page_offset_i64(
+        i64::try_from(query.page_number).unwrap_or(i64::MAX),
+        query.page_size as i64,
+        1,
+        HOSTED_GALLERY_PAGE_SIZE as i64,
+    );
+    offset
+}
+
 /// One page of extensions and the count of every match. Search and paging run
 /// over distinct extension ids in SQL, so no repository is too large to list
 /// in full; only the named page's versions are then read. The search text is
@@ -3479,8 +3491,7 @@ async fn hosted_gallery_search(
     repo: &RepoInfo,
     query: &HostedGalleryQuery,
 ) -> Result<(Vec<HostedExtension>, i64), Response> {
-    let offset =
-        (query.page_number.saturating_sub(1) as i64).saturating_mul(query.page_size as i64);
+    let offset = hosted_gallery_offset(query);
     let (total, page) = sqlx::query_as::<_, (i64, Vec<String>)>(concat!(
         r#"
         WITH newest AS (
@@ -9889,6 +9900,24 @@ mod hosted_gallery_tests {
                 page_size: 10,
             }
         );
+    }
+
+    /// A page number too large for an `i64` is a page past the end, not a
+    /// negative OFFSET.
+    #[test]
+    fn hosted_gallery_offset_is_never_negative() {
+        let offset = |page_number: usize| {
+            hosted_gallery_offset(&HostedGalleryQuery {
+                page_number,
+                page_size: 10,
+                ..HostedGalleryQuery::default()
+            })
+        };
+        assert_eq!(offset(0), 0);
+        assert_eq!(offset(1), 0);
+        assert_eq!(offset(3), 20);
+        assert_eq!(offset(1 << 63), i64::MAX);
+        assert_eq!(offset(usize::MAX), i64::MAX);
     }
 
     impl HostedExtension {

@@ -511,7 +511,7 @@ async fn download_module(
                         upstream_url,
                         proxy,
                     };
-                    return remote_module_download(&remote, &coords).await;
+                    return remote_module_download(&state, auth.as_ref(), &remote, &coords).await;
                 }
             }
             // Virtual repo (#4598): answer the way the resolving member does,
@@ -530,9 +530,17 @@ async fn download_module(
 
     // Return 204 with X-Terraform-Get header pointing to the archive download
     // URL served by `download_module_archive`, carrying the archive-type hint
-    // go-getter needs to unpack it (#4590).
+    // go-getter needs to unpack it (#4590), and a ticket for an authenticated
+    // caller, who sends no credentials there.
     let archive = hosted_module_archive_type(&state, &repo, artifact.id, &coords).await;
-    let download_url = coords.archive_url(&repo_key, archive, None);
+    let download_url = with_module_archive_ticket(
+        &state,
+        auth.as_ref(),
+        &coords,
+        &repo_key,
+        coords.archive_url(&repo_key, archive, None),
+    )
+    .await;
 
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
@@ -570,16 +578,73 @@ fn build_module_archive_url(
         .map(|s| format!("//{s}"))
         .unwrap_or_default();
     format!(
-        "{}/{}/v1/modules/{}/{}/{}/{}/archive{}?archive={}",
-        MOUNT_PREFIX,
-        repo_key,
-        namespace,
-        name,
-        provider,
-        version,
+        "{}{}?archive={}",
+        module_archive_request_path(repo_key, namespace, name, provider, version),
         subdir,
         archive.getter_hint()
     )
+}
+
+/// The exact request path of a module's `/archive` route: what a client
+/// fetches the advertised `X-Terraform-Get` location at once go-getter has
+/// split off the `//<subdir>` and the query. A module archive ticket is bound
+/// to it (tickets match by exact path, so nothing else authenticates).
+fn module_archive_request_path(
+    repo_key: &str,
+    namespace: &str,
+    name: &str,
+    provider: &str,
+    version: &str,
+) -> String {
+    format!(
+        "{}/{}/v1/modules/{}/{}/{}/{}/archive",
+        MOUNT_PREFIX, repo_key, namespace, name, provider, version
+    )
+}
+
+/// Whether `location` is this server's own `/archive` route at
+/// `archive_path`: the path itself, optionally followed by a `//<subdir>` or a
+/// query. An upstream's own location (`git::`, `s3::`, an absolute URL) is not.
+fn is_own_module_archive(location: &str, archive_path: &str) -> bool {
+    location
+        .strip_prefix(archive_path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("//") || rest.starts_with('?'))
+}
+
+/// Add a download ticket to a module `X-Terraform-Get` location.
+///
+/// Terraform and OpenTofu send the registry credentials to `/download` but
+/// not to the location it advertises, so a private repository answered the
+/// archive fetch with 401 and `init` failed. As for the provider
+/// `download_url` and the mirror archives (#3588), an authenticated caller
+/// gets a single-use ticket bound to the exact archive path. An anonymous
+/// caller (public repository) and a location on another server are left
+/// unchanged, and so is the location when a ticket cannot be minted.
+async fn with_module_archive_ticket(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
+    coords: &ModuleCoords<'_>,
+    repo_key: &str,
+    location: String,
+) -> String {
+    let archive_path = coords.archive_request_path(repo_key);
+    if !is_own_module_archive(&location, &archive_path) {
+        return location;
+    }
+    match mint_path_ticket(
+        state,
+        auth,
+        &archive_path,
+        crate::api::middleware::auth::TERRAFORM_MODULE_ARCHIVE_TICKET_PURPOSE,
+    )
+    .await
+    {
+        Some(ticket) => {
+            let sep = if location.contains('?') { '&' } else { '?' };
+            format!("{location}{sep}ticket={ticket}")
+        }
+        None => location,
+    }
 }
 
 /// Stream a module's archive — the bytes `X-Terraform-Get` points a client at.
@@ -691,6 +756,18 @@ impl ModuleCoords<'_> {
             self.version,
             archive,
             subdir,
+        )
+    }
+
+    /// The exact `/archive` request path under `repo_key` (see
+    /// [`module_archive_request_path`]).
+    fn archive_request_path(&self, repo_key: &str) -> String {
+        module_archive_request_path(
+            repo_key,
+            self.namespace,
+            self.name,
+            self.provider,
+            self.version,
         )
     }
 
@@ -1239,12 +1316,17 @@ async fn sniff_upstream_module_archive(
 /// `GET .../download` on a remote repository: the `204` + `X-Terraform-Get`
 /// answer, pointing at this server's `/archive` with the archive hint when the
 /// upstream archive is one we serve, or at the upstream's own location when
-/// it is not.
+/// it is not. This server's own `/archive` gets an authenticated caller's
+/// ticket.
 async fn remote_module_download(
+    state: &SharedState,
+    auth: Option<&AuthExtension>,
     remote: &RemoteModuleUpstream<'_>,
     coords: &ModuleCoords<'_>,
 ) -> Result<Response, Response> {
-    let location = remote_module_location(remote, coords, &remote.repo.key).await?;
+    let key = &remote.repo.key;
+    let location = remote_module_location(remote, coords, key).await?;
+    let location = with_module_archive_ticket(state, auth, coords, key, location).await;
     Ok(module_location_response(location))
 }
 
@@ -1397,9 +1479,10 @@ async fn virtual_module_download(
             };
             crate::services::artifact_service::record_download(&state.db, artifact_id, ctx).await;
             let archive = hosted_module_archive_type(state, &info, artifact_id, coords).await;
-            return Ok(module_location_response(
-                coords.archive_url(&repo.key, archive, None),
-            ));
+            let location = coords.archive_url(&repo.key, archive, None);
+            let location =
+                with_module_archive_ticket(state, auth, coords, &repo.key, location).await;
+            return Ok(module_location_response(location));
         }
         if member.repo_type != RepositoryType::Remote {
             continue;
@@ -1415,7 +1498,11 @@ async fn virtual_module_download(
             proxy,
         };
         match remote_module_location(&remote, coords, &repo.key).await {
-            Ok(location) => return Ok(module_location_response(location)),
+            Ok(location) => {
+                let location =
+                    with_module_archive_ticket(state, auth, coords, &repo.key, location).await;
+                return Ok(module_location_response(location));
+            }
             Err(resp) if resp.status() == StatusCode::NOT_FOUND => {}
             // A member that holds the archive has it and refuses it: final (#3220).
             Err(resp) if proxy_helpers::is_member_policy_block_response(&resp) => {
@@ -1515,32 +1602,29 @@ async fn latest_module_version(
     let repo = resolve_terraform_repo(&state.db, &repo_key).await?;
     let module_name = build_module_name(&namespace, &name, &provider);
 
-    let artifact = sqlx::query!(
+    let rows: Vec<(String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
         r#"
-        SELECT version, created_at
+        SELECT version, MIN(created_at)
         FROM artifacts
         WHERE repository_id = $1
           AND name = $2
           AND is_deleted = false
           AND version IS NOT NULL
-        ORDER BY created_at DESC
-        LIMIT 1
+        GROUP BY version
         "#,
-        repo.id,
-        module_name
     )
-    .fetch_optional(&state.db)
+    .bind(repo.id)
+    .bind(&module_name)
+    .fetch_all(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
-    .ok_or_else(|| {
+    .map_err(crate::api::handlers::db_err)?;
+    let (version, created_at) = latest_module_row(&rows).ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
             format!("No versions found for module {}", module_name),
         )
             .into_response()
     })?;
-
-    let version = artifact.version.unwrap_or_default();
 
     let json = serde_json::json!({
         "id": format!("{}/{}/{}/{}", namespace, name, provider, version),
@@ -1551,7 +1635,7 @@ async fn latest_module_version(
         "provider": provider,
         "description": "",
         "source": "",
-        "published_at": artifact.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "published_at": created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         "downloads": 0,
         "verified": false,
     });
@@ -1561,6 +1645,21 @@ async fn latest_module_version(
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(serde_json::to_string(&json).unwrap()))
         .unwrap())
+}
+
+/// The latest of a module's `(version, published)` rows (#7409): the highest
+/// release by semver precedence, else the highest prerelease. A version that
+/// is not semver ranks below every one that is, the latest upload first.
+fn latest_module_row(
+    rows: &[(String, chrono::DateTime<chrono::Utc>)],
+) -> Option<&(String, chrono::DateTime<chrono::Utc>)> {
+    let rank = |version: &str| {
+        semver::Version::parse(version.strip_prefix('v').unwrap_or(version))
+            .ok()
+            .map(|parsed| (parsed.pre.is_empty(), parsed))
+    };
+    rows.iter()
+        .max_by(|a, b| rank(&a.0).cmp(&rank(&b.0)).then(a.1.cmp(&b.1)))
 }
 
 // ---------------------------------------------------------------------------
@@ -4779,6 +4878,33 @@ mod tests {
         );
     }
 
+    /// Only this server's own `/archive` location gets a module archive
+    /// ticket: a ticket on an upstream's location would hand a credential to
+    /// another server, and a near-miss path would be bound to nothing.
+    #[test]
+    fn test_is_own_module_archive() {
+        let path = module_archive_request_path("repo", "ns", "name", "prov", "1.0.0");
+        assert_eq!(
+            path,
+            "/terraform/repo/v1/modules/ns/name/prov/1.0.0/archive"
+        );
+        for own in [
+            path.clone(),
+            format!("{path}?archive=tar.gz"),
+            format!("{path}//modules/vpc?archive=zip"),
+        ] {
+            assert!(is_own_module_archive(&own, &path), "{own} is own");
+        }
+        for other in [
+            "git::https://example.com/net.git?ref=v1.0.0".to_string(),
+            "https://cdn.example/blob?sig=abc&archive=tar.gz".to_string(),
+            format!("{path}x?archive=tar.gz"),
+            "/terraform/other/v1/modules/ns/name/prov/1.0.0/archive?archive=zip".to_string(),
+        ] {
+            assert!(!is_own_module_archive(&other, &path), "{other} is not own");
+        }
+    }
+
     #[test]
     fn test_build_module_archive_url_with_subdir_4590() {
         // go-getter splits `//subdir` off before the query and moves the query
@@ -6775,6 +6901,129 @@ mod tests {
         );
     }
 
+    /// Terraform and OpenTofu send the registry credentials to the module
+    /// `/download` but not to the `X-Terraform-Get` location it advertises,
+    /// so on a private repository an authenticated `init` resolved the version
+    /// and then took a flat `401` on the archive. Same contract as the provider
+    /// `download_url` and the mirror archives (#3588): the location carries a
+    /// `ticket` (next to the `archive` hint), the ticket is a live single-use
+    /// row owned by the caller, and it is bound to EXACTLY the archive path
+    /// the client fetches; an anonymous caller gets the plain location.
+    #[tokio::test]
+    async fn test_module_download_advertises_ticketed_archive_url() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::auth_config_service::AuthConfigService;
+
+        let Some(fx) = tdh::Fixture::setup("local", "terraform").await else {
+            return;
+        };
+        let tarball: &[u8] = b"\x1f\x8b terraform module tarball bytes";
+        let (published, _) = publish_module(&fx, "dtf/net/aws/1.0.0", tarball.to_vec()).await;
+
+        let doc_path = format!(
+            "{}/{}/v1/modules/dtf/net/aws/1.0.0/download",
+            MOUNT_PREFIX, fx.repo_key
+        );
+        async fn advertised_with(
+            app: axum::Router,
+            path: String,
+        ) -> (axum::http::StatusCode, String) {
+            let request = crate::api::handlers::test_db_helpers::get(path);
+            let response = tower::ServiceExt::oneshot(app, request)
+                .await
+                .expect("module download");
+            let status = response.status();
+            let location = response
+                .headers()
+                .get("X-Terraform-Get")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            (status, location)
+        }
+
+        // The download document, fetched WITH credentials as the client does.
+        let (doc_status, advertised) =
+            advertised_with(fx.router_with_auth(mounted_router()), doc_path.clone()).await;
+        let resolved = if advertised.is_empty() {
+            String::new()
+        } else {
+            resolve_advertised(&format!("http://ak.test{}", doc_path), &advertised)
+        };
+        let ticket = resolved
+            .split_once("ticket=")
+            .map(|(_, t)| t.split('&').next().unwrap_or_default().to_string())
+            .unwrap_or_default();
+        let resolved_path = resolved
+            .split_once('?')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_else(|| resolved.clone());
+
+        // Redeem the ticket the way the visibility middleware does.
+        let redeemed = if ticket.is_empty() {
+            None
+        } else {
+            AuthConfigService::validate_download_ticket(&fx.pool, &ticket)
+                .await
+                .ok()
+        };
+
+        // An ANONYMOUS reader of a public repository needs no ticket.
+        let (anon_status, anon_location) =
+            advertised_with(fx.router_anon(mounted_router()), doc_path.clone()).await;
+
+        let user_id = fx.user_id;
+        let expected_path = format!(
+            "{}/{}/v1/modules/dtf/net/aws/1.0.0/archive",
+            MOUNT_PREFIX, fx.repo_key
+        );
+        fx.teardown().await;
+
+        assert_eq!(published, axum::http::StatusCode::CREATED, "publish");
+        assert_eq!(
+            doc_status,
+            axum::http::StatusCode::NO_CONTENT,
+            "module download"
+        );
+        assert!(
+            advertised.contains("?archive=tar.gz&ticket="),
+            "an authenticated caller must be handed a ticketed archive location \
+             that keeps the archive hint (the client sends no credentials there), \
+             got {advertised:?}"
+        );
+
+        let crate::services::auth_config_service::DownloadTicket {
+            user_id: ticket_user,
+            purpose,
+            resource_path: bound_path,
+            repo_scope,
+        } = redeemed.expect("the advertised ticket must be a live, redeemable ticket");
+        assert!(
+            repo_scope.is_some(),
+            "the ticket must record the caller's repository scope (GHSA-2mfv-xg68-gq4p)"
+        );
+        assert_eq!(ticket_user, user_id, "the ticket must be the caller's");
+        assert_eq!(purpose, "terraform-module-archive");
+        assert_eq!(
+            bound_path.as_deref(),
+            Some(resolved_path.as_str()),
+            "the ticket must be bound to the exact archive path the client fetches"
+        );
+        assert_eq!(resolved_path, expected_path);
+
+        assert_eq!(
+            anon_status,
+            axum::http::StatusCode::NO_CONTENT,
+            "anonymous download"
+        );
+        assert_eq!(
+            anon_location,
+            format!("{expected_path}?archive=tar.gz"),
+            "an anonymous caller gets no ticket: the plain location is already \
+             reachable on a public repository"
+        );
+    }
+
     /// Publish a module through the real upload handler, returning the status
     /// and response body.
     async fn publish_module(
@@ -7581,6 +7830,72 @@ mod catalog_registration_tests {
         let row = row.expect("a terraform module upload must write a packages row (#3659)");
         assert_eq!(row.version, "1.4.0");
         assert_eq!(row.versions, vec!["1.4.0".to_string()]);
+    }
+
+    /// #7409: the latest module version is the highest release by semver,
+    /// not the last upload (on main 1.3.0, then 1.40.0-beta.1).
+    #[tokio::test]
+    async fn latest_module_version_is_the_highest_release_7409() {
+        let Some(fx) = tdh::Fixture::setup("local", "terraform").await else {
+            return;
+        };
+        let base = format!(
+            "{}/{}/v1/modules/acme/latest7409/aws",
+            super::MOUNT_PREFIX,
+            fx.repo_key
+        );
+        let mut got = Vec::new();
+        for version in ["1.20.0", "1.3.0", "1.40.0-beta.1"] {
+            let (status, body) = tdh::send(
+                fx.router_with_auth(mounted()),
+                tdh::put(
+                    format!("{base}/{version}"),
+                    bytes::Bytes::from(format!("PK\x03\x04module {version}")),
+                ),
+            )
+            .await;
+            assert!(
+                status.is_success(),
+                "{version}: {status} {}",
+                String::from_utf8_lossy(&body)
+            );
+            if version != "1.20.0" {
+                let (status, body) =
+                    tdh::send(fx.router_with_auth(mounted()), tdh::get(base.clone())).await;
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                got.push(format!(
+                    "{status} {}",
+                    json["version"].as_str().unwrap_or("-")
+                ));
+            }
+        }
+        fx.teardown().await;
+        assert_eq!(got, ["200 OK 1.20.0", "200 OK 1.20.0"]);
+    }
+
+    #[test]
+    fn latest_module_row_ranks_releases_above_prereleases_7409() {
+        let at = |s: i64| chrono::DateTime::from_timestamp(s, 0).unwrap();
+        let rows = |vs: &[&str]| -> Vec<(String, chrono::DateTime<chrono::Utc>)> {
+            vs.iter()
+                .enumerate()
+                .map(|(i, v)| (v.to_string(), at(i as i64)))
+                .collect()
+        };
+        for (versions, want) in [
+            (&["1.20.0", "1.3.0", "1.40.0-beta.1"][..], "1.20.0"),
+            (&["1.0.0-alpha", "1.0.0-beta"][..], "1.0.0-beta"),
+            (&["v2.0.0", "1.9.0"][..], "v2.0.0"),
+            (&["main", "1.0.0", "dev"][..], "1.0.0"),
+            (&["main", "dev"][..], "dev"),
+        ] {
+            let rows = rows(versions);
+            assert_eq!(
+                super::latest_module_row(&rows).map(|r| r.0.as_str()),
+                Some(want),
+                "{versions:?}"
+            );
+        }
     }
 
     /// A provider upload must register the catalog row under the registry
