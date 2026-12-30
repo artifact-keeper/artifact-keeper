@@ -1076,6 +1076,59 @@ fn decode_go_metadata_body(
     }
 }
 
+/// A list can advertise a tag before the public mirror has fetched its ZIP.
+/// Probe at most one candidate per request, through the repository's normal
+/// upstream policy. A failed HEAD leaves the local waiting period in force.
+async fn confirm_go_zip(
+    state: &SharedState,
+    params: &crate::services::age_gate_service::AgeGateRepoParams,
+    module: &str,
+    versions: &[&str],
+) -> Result<(), Response> {
+    use crate::services::age_gate_service::{upstream_fingerprint, AgeGateMode, AgeGateService};
+    if params.age_gate_mode != AgeGateMode::UpstreamPublishTime || params.age_gate_min_age_days == 0
+    {
+        return Ok(());
+    }
+    AgeGateService::require_enforceable(params).map_err(|e| e.into_response())?;
+    let (Some(proxy), Some(url)) = (state.proxy_service.as_ref(), params.upstream_url.as_deref())
+    else {
+        return Ok(());
+    };
+    let fingerprint = upstream_fingerprint(Some(url));
+    let candidate = crate::services::age_gate_go::probe_candidate(
+        &state.db,
+        params.id,
+        &fingerprint,
+        module,
+        versions,
+    )
+    .await
+    .map_err(crate::api::handlers::db_err)?;
+    let Some(version) = candidate else {
+        return Ok(());
+    };
+    let repo = proxy_helpers::build_remote_repo_with_format(
+        params.id,
+        &params.key,
+        url,
+        RepositoryFormat::Go,
+    );
+    let path = build_go_upstream_path(module, &version, "zip");
+    let cached = matches!(proxy.go_zip_cached_upstream(&repo, &path).await, Ok(true));
+    crate::services::age_gate_go::record_probe(
+        &state.db,
+        params.id,
+        &fingerprint,
+        module,
+        &version,
+        cached,
+    )
+    .await
+    .map_err(crate::api::handlers::db_err)?;
+    Ok(())
+}
+
 /// Filter a `@v/list` document through the serving repository's download age
 /// gate. Parsing and rebuilding are pure; the policy runs through the shared
 /// batch evaluation, so the version list and the `.zip` download gate decide
@@ -1102,6 +1155,15 @@ async fn filter_go_version_list(
         .into_iter()
         .map(|version| (version, None))
         .collect();
+    if params.age_gate_mode == crate::services::age_gate_service::AgeGateMode::UpstreamPublishTime {
+        let mut candidates: Vec<_> = versions
+            .iter()
+            .filter_map(|(v, _)| Some((go_latest_rank(v)?, v.as_str())))
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+        let ordered: Vec<_> = candidates.into_iter().map(|(_, v)| v).collect();
+        confirm_go_zip(state, &params, module, &ordered).await?;
+    }
     let blocked = age_gate
         .evaluate_versions_batch(&params, module, &versions)
         .await
@@ -1128,6 +1190,7 @@ async fn go_latest_version_is_blocked(
     if !crate::services::age_gate_service::AgeGateService::gating_requested(&params) {
         return Ok(false);
     }
+    confirm_go_zip(state, &params, module, &[version]).await?;
     let blocked = age_gate
         .evaluate_versions_batch(&params, module, &[(version.to_string(), None)])
         .await
@@ -1163,8 +1226,8 @@ async fn enforce_go_zip_age_gate(
             module,
         ));
     };
-    // Lookup-only pass first: the common case (version already observed via a
-    // listing) needs no upstream round-trip.
+    confirm_go_zip(state, &params, module, &[version]).await?;
+    // A prior observation or cached ZIP confirmation avoids the .info fetch.
     let mut basis = svc
         .download_basis(&params, module, version, None, false)
         .await

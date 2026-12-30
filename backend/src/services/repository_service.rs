@@ -2019,13 +2019,22 @@ impl RepositoryService {
             // the repository row locked; `save_upstream_auth` takes a share
             // lock on the same row, so a concurrent credential write either
             // lands first (and this sees it) or waits for this commit.
-            let stored: Option<Option<String>> = sqlx::query_scalar(
-                "SELECT upstream_url FROM repositories WHERE id = $1 FOR UPDATE",
+            let stored: Option<(Option<String>, bool)> = sqlx::query_as(
+                "SELECT upstream_url, format = 'go' AND age_gate_enabled
+                    AND age_gate_mode = 'upstream_publish_time'
+                 FROM repositories WHERE id = $1 FOR UPDATE",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
-            if let Some(stored) = stored {
+            if let Some((stored, uses_go_index)) = stored {
+                // Serialize with the policy writer, including when a repoint
+                // waits for a concurrent enabling transaction.
+                if uses_go_index && !super::age_gate_go::supports_upstream(Some(new_url)) {
+                    return Err(AppError::Conflict(
+                        "Switch the Go age gate to first_seen or disable it before changing the upstream away from https://proxy.golang.org".into(),
+                    ));
+                }
                 if upstream_url_origin_changes(stored.as_deref(), new_url)
                     && crate::services::upstream_auth::get_upstream_auth_type_in(&mut tx, id)
                         .await?
@@ -6580,6 +6589,50 @@ mod tests {
                 .bind(id)
                 .execute(pool)
                 .await;
+        }
+
+        #[tokio::test]
+        async fn go_index_repoint_requires_a_compatible_policy() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let service = RepositoryService::new(pool.clone());
+            let mut req =
+                make_create_req(&Uuid::new_v4().simple().to_string(), RepositoryFormat::Go);
+            req.repo_type = RepositoryType::Remote;
+            req.upstream_url = Some("https://proxy.golang.org".into());
+            let repo = service.create(req).await.unwrap();
+            sqlx::query("UPDATE repositories SET age_gate_enabled = true, age_gate_mode = 'upstream_publish_time' WHERE id = $1")
+                .bind(repo.id).execute(&pool).await.unwrap();
+            let repoint = || UpdateRepositoryRequest {
+                visibility: None,
+                versioning_enabled: None,
+                key: None,
+                name: None,
+                description: None,
+                is_public: None,
+                quota_bytes: None,
+                upstream_url: Some("https://mirror.example.org".into()),
+                promotion_only: None,
+                project_id: None,
+                trusted_gpg_key: None,
+                curation_allow_unverified: None,
+                curation_enabled: None,
+                curation_default_action: None,
+            };
+            assert!(matches!(
+                service.update(repo.id, repoint()).await,
+                Err(AppError::Conflict(_))
+            ));
+            let current = service.get_by_key(&repo.key).await.unwrap();
+            assert_eq!(current.upstream_url, repo.upstream_url);
+            sqlx::query("UPDATE repositories SET age_gate_mode = 'first_seen' WHERE id = $1")
+                .bind(repo.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            service.update(repo.id, repoint()).await.unwrap();
+            cleanup_repo(&pool, repo.id).await;
         }
 
         /// Happy-path: create commits the INSERT inside a transaction and

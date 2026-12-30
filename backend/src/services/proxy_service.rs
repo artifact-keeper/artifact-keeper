@@ -9718,6 +9718,24 @@ impl ProxyService {
             .await
     }
 
+    /// Probe the public mirror without filling either cache. A local hit or
+    /// a fallback GET cannot prove the mirror already holds the ZIP.
+    pub(crate) async fn go_zip_cached_upstream(
+        &self,
+        repo: &Repository,
+        zip_path: &str,
+    ) -> Result<bool> {
+        self.ensure_origin_policy_allows(repo).await?;
+        let url = self
+            .gated_upstream_url(repo, &format!("cached-only/{zip_path}"))
+            .await?;
+        Ok(self
+            .upstream_client
+            .head_headers(&url, repo.id)
+            .await?
+            .is_some())
+    }
+
     /// Answer a client's `HEAD` of `path` (#5322): the headers
     /// [`Self::fetch_artifact_streaming`] would answer a GET with, without
     /// downloading a body that would only be thrown away.

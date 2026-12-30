@@ -7,6 +7,7 @@ use anyhow::ensure;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 type Time = DateTime<Utc>;
 const PROXY: &str = "https://proxy.golang.org";
@@ -164,7 +165,7 @@ async fn store_page(
 }
 
 pub async fn run(db: PgPool) {
-    let client = match reqwest::Client::builder()
+    let client = match super::http_client::base_client_builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -188,14 +189,86 @@ pub async fn run(db: PgPool) {
     }
 }
 
-fn basis(seen: Time, indexed: Option<Time>, start: Time, end: Time, now: Time, days: i32) -> Time {
-    if end < now - TimeDelta::minutes(10) || end > now {
-        return seen;
+/// Try unseen candidates before retrying failed probes. A newest tag which
+/// isn't cached must not starve older releases on every list request.
+pub(crate) async fn probe_candidate(
+    db: &PgPool,
+    repo_id: Uuid,
+    fingerprint: &str,
+    module: &str,
+    versions: &[&str],
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT v FROM unnest($4::text[]) WITH ORDINALITY AS versions(v, pos)
+         LEFT JOIN age_gate_version_observations o ON o.repository_id = $1
+             AND o.upstream_fingerprint = $2 AND o.package_name = $3 AND o.package_version = v
+         WHERE o.go_zip_cached_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM go_module_index WHERE module_path = $3 AND version = v)
+         ORDER BY o.go_zip_probe_failed_at NULLS FIRST, pos LIMIT 1",
+    )
+    .bind(repo_id)
+    .bind(fingerprint)
+    .bind(module)
+    .bind(versions)
+    .fetch_optional(db)
+    .await
+}
+
+pub(crate) async fn record_probe(
+    db: &PgPool,
+    repo_id: Uuid,
+    fingerprint: &str,
+    module: &str,
+    version: &str,
+    cached: bool,
+) -> sqlx::Result<()> {
+    if cached {
+        sqlx::query(
+            "INSERT INTO age_gate_version_observations
+            (repository_id, upstream_fingerprint, package_name, package_version, go_zip_cached_at)
+            VALUES ($1, $2, $3, $4, now())
+            ON CONFLICT (repository_id, upstream_fingerprint, package_name, package_version)
+            DO UPDATE SET go_zip_cached_at = EXCLUDED.go_zip_cached_at
+            WHERE age_gate_version_observations.go_zip_cached_at IS NULL",
+        )
+        .bind(repo_id)
+        .bind(fingerprint)
+        .bind(module)
+        .bind(version)
+        .execute(db)
+        .await?;
+    } else {
+        // A failed probe never creates an observation for a requested name.
+        sqlx::query("UPDATE age_gate_version_observations SET go_zip_probe_failed_at = now()
+            WHERE repository_id = $1 AND upstream_fingerprint = $2 AND package_name = $3
+              AND package_version = $4 AND go_zip_cached_at IS NULL
+              AND (go_zip_probe_failed_at IS NULL OR go_zip_probe_failed_at < now() - interval '1 minute')")
+            .bind(repo_id).bind(fingerprint).bind(module).bind(version).execute(db).await?;
     }
-    // A hit is positive evidence even during a backfill. Absence only
-    // establishes a lower bound once the feed passed our observation.
+    Ok(())
+}
+
+fn basis(
+    seen: Time,
+    cached: Option<Time>,
+    indexed: Option<Time>,
+    start: Time,
+    end: Time,
+    now: Time,
+    days: i32,
+) -> Time {
+    if end < now - TimeDelta::minutes(10) || end > now {
+        // Staleness cannot make a version younger than the local observation
+        // eligible before its already known index timestamp permits it.
+        return indexed.map_or(seen, |at| at.max(seen));
+    }
+    // A tag can appear in @v/list before the mirror fetches its contents.
+    // Only a cached ZIP and a feed past that proof bound the age of a miss.
     indexed.unwrap_or_else(|| {
-        if end > seen && start <= now - TimeDelta::days(i64::from(days)) {
+        if cached.is_some_and(|at| end > at)
+            && end > seen
+            && start <= now - TimeDelta::days(i64::from(days))
+        {
             start.min(seen)
         } else {
             seen
@@ -203,29 +276,106 @@ fn basis(seen: Time, indexed: Option<Time>, start: Time, end: Time, now: Time, d
     })
 }
 
-/// Read both the window and the matching rows in a single MVCC snapshot.
+/// Use one snapshot for the index and its coverage. A request resolves the
+/// supplied versions. The scheduler resolves only pending reviews, including
+/// versions which have not been requested again since the index caught up.
 pub(super) async fn resolve(
     db: &PgPool,
-    module: &str,
+    repo_id: Uuid,
+    fingerprint: &str,
     days: i32,
-    seen: &mut HashMap<String, Time>,
-) -> sqlx::Result<()> {
-    let names = seen.keys().map(String::as_str).collect::<Vec<_>>();
-    let rows: Vec<(String, Option<Time>, Time, Time, Time)> = sqlx::query_as(
-        "SELECT v, i.indexed_at, w.covered_from, w.through_at, now()
-         FROM go_module_index_window w CROSS JOIN unnest($2::text[]) AS versions(v)
-         LEFT JOIN go_module_index i ON i.module_path = $1 AND i.version = v",
-    )
-    .bind(module)
-    .bind(names)
-    .fetch_all(db)
-    .await?;
-    for (version, indexed, start, end, now) in rows {
-        if let Some(time) = seen.get_mut(&version) {
-            *time = basis(*time, indexed, start, end, now, days);
+    mut requested: Option<(&str, &mut HashMap<String, Time>)>,
+) -> sqlx::Result<Vec<Uuid>> {
+    let (module, names) = requested
+        .as_ref()
+        .map(|(module, times)| {
+            (
+                *module,
+                times.keys().map(String::as_str).collect::<Vec<_>>(),
+            )
+        })
+        .unzip();
+    #[derive(sqlx::FromRow)]
+    struct Evidence {
+        version: String,
+        first_seen_at: Time,
+        go_zip_cached_at: Option<Time>,
+        indexed_at: Option<Time>,
+        covered_from: Option<Time>,
+        through_at: Option<Time>,
+        evaluated: Time,
+        review_id: Option<Uuid>,
+        recorded: Option<Time>,
+    }
+    let rows: Vec<Evidence> = sqlx::query_as(
+        "SELECT o.package_version AS version, o.first_seen_at, o.go_zip_cached_at,
+                i.indexed_at, w.covered_from, w.through_at, now() AS evaluated,
+                r.id AS review_id, r.upstream_published_at AS recorded
+         FROM age_gate_version_observations o
+         LEFT JOIN go_module_index_window w ON true
+         LEFT JOIN go_module_index i ON i.module_path = o.package_name AND i.version = o.package_version
+         LEFT JOIN age_gate_reviews r ON r.repository_id = o.repository_id
+            AND r.package_name = o.package_name AND r.package_version = o.package_version
+            AND r.basis_mode = 'upstream_publish_time' AND r.basis_upstream_fingerprint = $2
+            AND r.status = 'pending'
+         WHERE o.repository_id = $1 AND o.upstream_fingerprint = $2
+           AND CASE WHEN $3::text IS NULL THEN r.id IS NOT NULL
+                    ELSE o.package_name = $3 AND o.package_version = ANY($4::text[]) END",
+    ).bind(repo_id).bind(fingerprint).bind(module).bind(names).fetch_all(db).await?;
+    let mut ids = Vec::new();
+    let mut times = Vec::new();
+    for row in rows {
+        let at = match (row.covered_from, row.through_at) {
+            (Some(start), Some(end)) => basis(
+                row.first_seen_at,
+                row.go_zip_cached_at,
+                row.indexed_at,
+                start,
+                end,
+                row.evaluated,
+                days,
+            ),
+            _ => row.first_seen_at,
+        };
+        if let Some((_, requested)) = requested.as_mut() {
+            requested.insert(row.version, at);
+        }
+        if let Some(id) = row.review_id {
+            if row.recorded != Some(at) || row.evaluated - at >= TimeDelta::days(i64::from(days)) {
+                ids.push(id);
+                times.push(at);
+            }
         }
     }
-    Ok(())
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The local fallback and the index have the same policy identity. An
+    // earlier verified time must replace the fallback even inside debounce.
+    // Check status again so concurrent manual decisions always win.
+    sqlx::query_scalar(
+        "WITH changed AS (
+           UPDATE age_gate_reviews r SET upstream_published_at = b.at,
+             status = CASE WHEN b.eligible THEN 'approved' ELSE 'pending' END,
+             reviewed_by = CASE WHEN b.eligible THEN NULL ELSE r.reviewed_by END,
+             reviewed_at = CASE WHEN b.eligible THEN now() ELSE r.reviewed_at END,
+             review_reason = CASE WHEN b.eligible THEN $6 ELSE r.review_reason END,
+             approved_through = NULL
+           FROM (SELECT id, at, now() - at >= $3::int * interval '24 hours' AS eligible
+                 FROM unnest($4::uuid[], $5::timestamptz[]) AS x(id, at)) b
+           WHERE r.repository_id = $1 AND r.id = b.id AND r.status = 'pending'
+             AND r.basis_mode = 'upstream_publish_time' AND r.basis_upstream_fingerprint = $2
+           RETURNING r.id, r.status
+         ) SELECT id FROM changed WHERE status = 'approved'",
+    )
+    .bind(repo_id)
+    .bind(fingerprint)
+    .bind(days)
+    .bind(ids)
+    .bind(times)
+    .bind(super::age_gate_service::AUTO_APPROVE_REASON)
+    .fetch_all(db)
+    .await
 }
 
 #[cfg(ak_test_shard = "services-1")]
@@ -254,14 +404,49 @@ mod tests {
         let seen = now - TimeDelta::minutes(2);
         let start = now - TimeDelta::days(2);
         let fresh = now - TimeDelta::seconds(30);
-        assert_eq!(basis(seen, None, start, fresh, now, 1), start);
-        assert_eq!(basis(seen, None, start, seen, now, 1), seen);
-        assert_eq!(basis(seen, None, start, fresh, now, 3), seen);
-        assert_eq!(basis(seen, Some(fresh), start, fresh, now, 1), fresh);
-        assert_eq!(basis(seen, Some(start), start, fresh, now, 1), start);
+        assert_eq!(basis(seen, None, None, start, fresh, now, 1), seen);
+        assert_eq!(basis(seen, Some(fresh), None, start, fresh, now, 1), seen);
+        assert_eq!(basis(seen, Some(seen), None, start, fresh, now, 1), start);
+        assert_eq!(basis(seen, Some(seen), None, start, seen, now, 1), seen);
+        assert_eq!(basis(seen, Some(seen), None, start, fresh, now, 3), seen);
         assert_eq!(
-            basis(seen, Some(start), start, now - TimeDelta::hours(1), now, 1),
+            basis(seen, Some(seen), Some(fresh), start, fresh, now, 1),
+            fresh
+        );
+        assert_eq!(
+            basis(seen, Some(seen), Some(start), start, fresh, now, 1),
+            start
+        );
+        assert_eq!(
+            basis(
+                seen,
+                Some(seen),
+                Some(start),
+                start,
+                now - TimeDelta::hours(1),
+                now,
+                1
+            ),
             seen
+        );
+    }
+
+    #[test]
+    fn stale_index_cannot_shorten_a_known_wait() {
+        let now = Utc::now();
+        let listed = now - TimeDelta::days(2);
+        let indexed = now - TimeDelta::hours(2);
+        assert_eq!(
+            basis(
+                listed,
+                None,
+                Some(indexed),
+                listed,
+                now - TimeDelta::hours(1),
+                now,
+                1
+            ),
+            indexed
         );
     }
 
@@ -322,9 +507,119 @@ mod tests {
         store_page(&db, None, floor, floor, now, &[entry])
             .await
             .unwrap();
-        let mut times = HashMap::from([("v1.0.0".into(), seen), ("v2.0.0".into(), seen)]);
-        resolve(&db, "example.org/M", 1, &mut times).await.unwrap();
-        assert_eq!(times["v1.0.0"], floor);
+        sqlx::query("CREATE TEMP TABLE age_gate_version_observations (LIKE public.age_gate_version_observations INCLUDING ALL)").execute(&db).await.unwrap();
+        sqlx::query(
+            "CREATE TEMP TABLE age_gate_reviews (LIKE public.age_gate_reviews INCLUDING ALL)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let repo = Uuid::new_v4();
+        sqlx::query("INSERT INTO age_gate_version_observations
+            (repository_id, upstream_fingerprint, package_name, package_version, first_seen_at, go_zip_cached_at)
+            SELECT $1, 'fp', 'example.org/M', v, $2, CASE WHEN v = 'v1.0.0' THEN $2::timestamptz END
+            FROM unnest(ARRAY['v1.0.0','v2.0.0','v3.0.0']) AS x(v)")
+            .bind(repo).bind(seen).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO age_gate_reviews
+            (repository_id, package_name, package_version, status, upstream_published_at, basis_mode, basis_upstream_fingerprint)
+            SELECT repository_id, package_name, package_version, 'pending', first_seen_at, 'upstream_publish_time', 'fp'
+            FROM age_gate_version_observations").execute(&db).await.unwrap();
+        // A reopened pending review still carries the reopening user's ID.
+        // Automatic approval must not turn it into a manual exception.
+        sqlx::query(
+            "UPDATE age_gate_reviews SET reviewed_by = $1 WHERE package_version = 'v1.0.0'",
+        )
+        .bind(Uuid::new_v4())
+        .execute(&db)
+        .await
+        .unwrap();
+        let module = "example.org/M";
+        let candidates = ["v4.0.0", "v3.0.0", "v2.0.0", "v1.0.0"];
+        record_probe(&db, repo, "fp", module, "v4.0.0", false)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM age_gate_version_observations")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(count, 3, "a failed ZIP probe cannot start the clock");
+        sqlx::query("INSERT INTO age_gate_version_observations (repository_id, upstream_fingerprint, package_name, package_version)
+            VALUES ($1, 'fp', 'example.org/M', 'v4.0.0')").bind(repo).execute(&db).await.unwrap();
+        assert_eq!(
+            probe_candidate(&db, repo, "fp", module, &candidates)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("v4.0.0")
+        );
+        record_probe(&db, repo, "fp", module, "v4.0.0", false)
+            .await
+            .unwrap();
+        assert_eq!(
+            probe_candidate(&db, repo, "fp", module, &candidates)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("v3.0.0")
+        );
+        record_probe(&db, repo, "fp", module, "v4.0.0", true)
+            .await
+            .unwrap();
+        let mut times = HashMap::from([("v2.0.0".into(), seen), ("v3.0.0".into(), seen)]);
+        assert!(
+            resolve(&db, repo, "fp", 1, Some(("example.org/M", &mut times)))
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(times["v2.0.0"], now);
+        assert_eq!(
+            times["v3.0.0"], seen,
+            "a listing alone cannot age an index miss"
+        );
+        assert_eq!(resolve(&db, repo, "fp", 1, None).await.unwrap().len(), 1);
+        let approved: (String, Time, Option<Uuid>) = sqlx::query_as(
+            "SELECT package_version, upstream_published_at, reviewed_by
+             FROM age_gate_reviews WHERE status = 'approved'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(approved, ("v1.0.0".into(), floor, None));
+        // A later backfill supplies an older exact timestamp. Reconcile
+        // the listing immediately, leaving an explicit rejection intact.
+        let old = now - TimeDelta::hours(25);
+        sqlx::query(
+            "UPDATE age_gate_reviews SET status = 'rejected' WHERE package_version = 'v3.0.0'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE go_module_index SET indexed_at = $1 WHERE version = 'v2.0.0'")
+            .bind(old)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO go_module_index VALUES ('example.org/M', 'v3.0.0', $1)")
+            .bind(old)
+            .execute(&db)
+            .await
+            .unwrap();
+        let ids = resolve(&db, repo, "fp", 1, Some((module, &mut times)))
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        let reconciled: (String, Time) = sqlx::query_as(
+            "SELECT package_version, upstream_published_at FROM age_gate_reviews WHERE id = $1 AND status = 'approved'"
+        ).bind(ids[0]).fetch_one(&db).await.unwrap();
+        assert_eq!(reconciled, ("v2.0.0".into(), old));
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM age_gate_reviews WHERE package_version = 'v3.0.0'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(status, "rejected");
+        assert!(resolve(&db, repo, "fp", 1, None).await.unwrap().is_empty());
     }
 }
