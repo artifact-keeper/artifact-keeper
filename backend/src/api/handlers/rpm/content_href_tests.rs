@@ -257,6 +257,11 @@ async fn virtual_documents_follow_the_callers_member_set_6975() {
     .execute(&f.pool)
     .await
     .unwrap();
+    // A second, public member, so an anonymous caller may read the virtual
+    // repository but not the first member.
+    let (public_id, _public_key, _public_dir) = tdh::create_repo(&f.pool, "local", "rpm").await;
+    tdh::publish_repo(&f.pool, public_id).await;
+    tdh::link_virtual_member(&f.pool, f.repo_id, public_id, 1).await;
     let base = format!("/rpm/{}", f.repo_key);
     put_rpm(&f, &member_key, "packages/alpha-1.0-1.noarch.rpm", "alpha").await;
     let first = ok(&f, &format!("{base}/repodata/repomd.xml")).await;
@@ -286,6 +291,7 @@ async fn virtual_documents_follow_the_callers_member_set_6975() {
         .execute(&f.pool)
         .await
         .ok();
+    tdh::cleanup(&f.pool, public_id, f.user_id).await;
     tdh::cleanup(&f.pool, member_id, f.user_id).await;
     f.teardown().await;
 }
