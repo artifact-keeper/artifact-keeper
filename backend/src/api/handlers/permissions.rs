@@ -447,6 +447,51 @@ async fn validate_mcp_namespace_target(
     Ok(())
 }
 
+/// A rule names a target that exists (#7228): a repository, project or group
+/// row, a live artifact, or the nil `system` sentinel. Anything else is a 400,
+/// as a missing principal is (#2503).
+///
+/// The row is held `FOR KEY SHARE` until the write commits, so a concurrent
+/// delete of the target either lands first (the rule is refused) or waits and
+/// then removes the new rule with its target (the 481 triggers, and
+/// `delete_project`, which deletes the project before its rules).
+async fn lock_rule_target(
+    conn: &mut sqlx::PgConnection,
+    target_type: &str,
+    target_id: Uuid,
+) -> Result<()> {
+    use crate::services::permission_service::{SYSTEM_SENTINEL_ID, SYSTEM_TARGET_TYPE};
+    let query = match target_type {
+        "repository" => "SELECT 1 FROM repositories WHERE id = $1 FOR KEY SHARE",
+        "project" => "SELECT 1 FROM projects WHERE id = $1 FOR KEY SHARE",
+        "group" => "SELECT 1 FROM groups WHERE id = $1 FOR KEY SHARE",
+        "artifact" => "SELECT 1 FROM artifacts WHERE id = $1 AND NOT is_deleted FOR KEY SHARE",
+        SYSTEM_TARGET_TYPE if target_id == SYSTEM_SENTINEL_ID => return Ok(()),
+        SYSTEM_TARGET_TYPE => {
+            return Err(AppError::Validation(format!(
+                "target_type '{SYSTEM_TARGET_TYPE}' requires the nil target_id, got {target_id}"
+            )))
+        }
+        other => {
+            return Err(AppError::Validation(format!(
+                "Invalid target_type '{other}': expected one of repository, project, group, \
+                 artifact, {SYSTEM_TARGET_TYPE}"
+            )))
+        }
+    };
+    let found: Option<i32> = sqlx::query_scalar(query)
+        .bind(target_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    if found.is_none() {
+        return Err(AppError::Validation(format!(
+            "target_id {target_id} does not exist as a {target_type}"
+        )));
+    }
+    Ok(())
+}
+
 /// Create a permission
 #[utoipa::path(
     post,
@@ -456,6 +501,7 @@ async fn validate_mcp_namespace_target(
     request_body = CreatePermissionRequest,
     responses(
         (status = 200, description = "Permission created successfully", body = PermissionResponse),
+        (status = 400, description = "Invalid payload, or a principal or target that does not exist"),
         (status = 409, description = "Permission already exists"),
         (status = 500, description = "Internal server error")
     ),
@@ -518,10 +564,9 @@ pub async fn create_permission(
     // data-modifying CTE, so create answers with the same
     // principal_name/target_name a follow-up GET reports. Before this the
     // handler ran a bare `INSERT ... RETURNING <columns>` and hard-coded both
-    // display fields to `None`; there was no transaction and no second query,
-    // so the round-trip count is unchanged (still one autocommit statement on
-    // the pool) -- what changed is that the one statement now also resolves
-    // the names, instead of needing a follow-up SELECT to do it.
+    // display fields to `None`. The one statement now also resolves the
+    // names, instead of needing a follow-up SELECT to do it. It runs in the
+    // transaction that holds the target row (#7228).
     //
     // Being one statement is what makes it atomic: any failure, including the
     // unique violation the CTE's INSERT raises on a duplicate grant, rolls the
@@ -555,6 +600,12 @@ pub async fn create_permission(
         .as_ref()
         .map(crate::services::permission_service::PermissionConditions::to_json)
         .unwrap_or_else(|| serde_json::json!({}));
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    lock_rule_target(&mut tx, &payload.target_type, payload.target_id).await?;
     let permission: PermissionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*query))
         .bind(&payload.principal_type)
         .bind(payload.principal_id)
@@ -562,9 +613,12 @@ pub async fn create_permission(
         .bind(payload.target_id)
         .bind(&payload.actions)
         .bind(conditions_json)
-        .fetch_one(&state.db)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_permission_write_error)?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     state.permission_service.invalidate_cache();
     state
@@ -651,6 +705,7 @@ pub async fn get_permission(
     request_body = CreatePermissionRequest,
     responses(
         (status = 200, description = "Permission updated successfully", body = PermissionResponse),
+        (status = 400, description = "Invalid payload, or a principal or target that does not exist"),
         (status = 404, description = "Permission not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -722,6 +777,12 @@ pub async fn update_permission(
         .as_ref()
         .map(crate::services::permission_service::PermissionConditions::to_json)
         .unwrap_or_else(|| serde_json::json!({}));
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    lock_rule_target(&mut tx, &payload.target_type, payload.target_id).await?;
     let permission: PermissionRow = sqlx::query_as(sqlx::AssertSqlSafe(&*query))
         .bind(id)
         .bind(&payload.principal_type)
@@ -730,10 +791,13 @@ pub async fn update_permission(
         .bind(payload.target_id)
         .bind(&payload.actions)
         .bind(conditions_json)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(map_permission_write_error)?
         .ok_or_else(|| AppError::NotFound("Permission not found".to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
     state.permission_service.invalidate_cache();
     state
@@ -1379,9 +1443,10 @@ mod tests {
         assert_eq!(created["principal_name"], service_account_name);
         assert_eq!(created["target_name"], repo_name);
 
-        let global_target_id = Uuid::new_v4();
+        // #7228: a write needs a target that exists, and `system` names none
+        let global_target_id = crate::services::permission_service::SYSTEM_SENTINEL_ID;
         let permission_id =
-            seed_permission(&pool, "user", admin_id, "global", global_target_id).await;
+            seed_permission(&pool, "user", admin_id, "system", global_target_id).await;
         let updated = response_json(
             state.clone(),
             auth.clone(),
@@ -1391,7 +1456,7 @@ mod tests {
                     json!({
                         "principal_type": "service_account",
                         "principal_id": service_account_id,
-                        "target_type": "global",
+                        "target_type": "system",
                         "target_id": global_target_id,
                         "actions": ["admin"]
                     })
@@ -2597,5 +2662,161 @@ mod tests {
             .execute(&pool)
             .await;
         tdh::cleanup(&pool, repo_id, admin_id).await;
+    }
+
+    /// #7228: a rule write for a target that does not exist answers 400 and
+    /// writes nothing, on create and on update. A live artifact, a group, a
+    /// project, a repository and the nil `system` sentinel still take rules.
+    #[tokio::test]
+    async fn rule_write_for_a_missing_target_is_400_7228() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (group_id, _) = tdh::create_group(&pool).await;
+        let (repo_id, _, _dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let state = tdh::build_state(pool.clone(), "/tmp");
+        let auth = tdh::admin_auth(admin_id, &admin_name);
+        let tag = Uuid::new_v4().simple().to_string();
+        let project_id: Uuid =
+            sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $2) RETURNING id")
+                .bind(format!("t7228{}", &tag[..10]))
+                .bind(format!("Project {}", &tag[..8]))
+                .fetch_one(&pool)
+                .await
+                .expect("seed project");
+        let seed_artifact = |deleted: bool| {
+            let pool = pool.clone();
+            let path = format!("t7228/{}/{deleted}.bin", tag);
+            async move {
+                sqlx::query_scalar::<_, Uuid>(
+                    "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                     checksum_sha256, content_type, storage_key, is_deleted) \
+                     VALUES ($1, $2, 'blob', 1, $3, 'application/octet-stream', $2, $4) \
+                     RETURNING id",
+                )
+                .bind(repo_id)
+                .bind(path)
+                .bind("0".repeat(64))
+                .bind(deleted)
+                .fetch_one(&pool)
+                .await
+                .expect("seed artifact")
+            }
+        };
+        let artifact_id = seed_artifact(false).await;
+        let soft_deleted = seed_artifact(true).await;
+        let body = |target_type: &str, target_id: Uuid| {
+            Bytes::from(
+                json!({
+                    "principal_type": "user",
+                    "principal_id": user_id,
+                    "target_type": target_type,
+                    "target_id": target_id,
+                    "actions": ["read"]
+                })
+                .to_string(),
+            )
+        };
+        let rules = || async {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permissions WHERE principal_id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        };
+
+        for (target_type, target_id) in [
+            ("repository", Uuid::new_v4()),
+            ("project", Uuid::new_v4()),
+            ("group", Uuid::new_v4()),
+            ("artifact", Uuid::new_v4()),
+            ("artifact", soft_deleted),
+            ("system", Uuid::new_v4()),
+            ("global", Uuid::new_v4()),
+        ] {
+            let (status, resp) = tdh::send(
+                permission_app(state.clone(), auth.clone()),
+                tdh::post(
+                    "/".to_string(),
+                    "application/json",
+                    body(target_type, target_id),
+                ),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{target_type} {target_id}: {}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+        assert_eq!(rules().await, 0, "a refused write persists nothing");
+
+        let mut created = Vec::new();
+        for (target_type, target_id) in [
+            ("repository", repo_id),
+            ("project", project_id),
+            ("group", group_id),
+            ("artifact", artifact_id),
+            (
+                "system",
+                crate::services::permission_service::SYSTEM_SENTINEL_ID,
+            ),
+        ] {
+            let rule = response_json(
+                state.clone(),
+                auth.clone(),
+                tdh::post(
+                    "/".to_string(),
+                    "application/json",
+                    body(target_type, target_id),
+                ),
+            )
+            .await;
+            created.push(rule["id"].as_str().unwrap().to_string());
+        }
+        assert_eq!(rules().await, 5);
+
+        // Update cannot move a rule onto a missing target either
+        let (status, resp) = tdh::send(
+            permission_app(state.clone(), auth.clone()),
+            tdh::put_json(
+                format!("/{}", created[0]),
+                body("repository", Uuid::new_v4()),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            String::from_utf8_lossy(&resp)
+        );
+        let target: Uuid =
+            sqlx::query_scalar("SELECT target_id FROM permissions WHERE id = $1::uuid")
+                .bind(&created[0])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            target, repo_id,
+            "the refused update left the rule as it was"
+        );
+
+        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM artifacts WHERE id = ANY($1)")
+            .bind(vec![artifact_id, soft_deleted])
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM projects WHERE id = $1")
+            .bind(project_id)
+            .execute(&pool)
+            .await;
+        cleanup_permission_fixtures(&pool, repo_id, admin_id, &[user_id], &[group_id]).await;
     }
 }
