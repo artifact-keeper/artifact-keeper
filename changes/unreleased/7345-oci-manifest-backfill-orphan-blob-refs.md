@@ -1,10 +1,6 @@
 ---
 section: Fixed
 issues: [#7345]
-risk: low
-migration: none
-affects: [docker]
-action_required: false
 ---
 - **The OCI manifest backfill no longer retries stale `manifest_blob_refs` edges whose `artifacts` row is gone** (#7345). Arm 3 of the candidate scan excluded a digest only when a deleted `artifacts` row existed and no live one did, so edge rows left behind by a purge with no `artifacts` row at all stayed candidates forever: every pass read the missing body (404), logged a failure and retried, and on a 19-million-row `manifest_blob_refs` table the scan held the database. For a sha256 digest, the edge-only arm of the candidate scan and insert-time re-check now requires a live `artifacts` row with the matching checksum in the same repository, regardless of its path.
 
