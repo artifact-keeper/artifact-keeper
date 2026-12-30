@@ -1,4 +1,4 @@
--- 471_npm_signing_key.sql
+-- 509_npm_signing_key.sql
 -- #6603: one instance-wide ECDSA P-256 key signs the `dist` of every hosted
 -- npm version, so `npm audit signatures` can verify packages served from a
 -- Local/Staging repository and from a Virtual that mixes hosted and proxied
