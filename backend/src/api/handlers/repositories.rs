@@ -8291,6 +8291,9 @@ async fn collect_repo_maven_derived_keys(state: &SharedState, repo_id: Uuid) -> 
 /// proxy timeout. Poll the returned job at
 /// `GET /api/v1/repository-deletions/{id}`. A second delete while the job
 /// runs returns the same job.
+///
+/// A repository whose signing key another repository's signing config uses is
+/// refused with 409 until that config unbinds it (#7522).
 #[utoipa::path(
     delete,
     path = "/{key}",
@@ -8305,6 +8308,7 @@ async fn collect_repo_maven_derived_keys(state: &SharedState, repo_id: Uuid) -> 
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Insufficient permissions"),
         (status = 404, description = "Repository not found"),
+        (status = 409, description = "Another repository's signing config uses a signing key of this repository"),
     )
 )]
 pub async fn delete_repository(
@@ -8343,7 +8347,11 @@ pub async fn delete_repository(
     // read reaches it) and the key can be reused. The rows, the objects
     // (journaled and re-checked per key, see `delete_job`), the OCI upload
     // temp objects and the proxy-cache subtree are removed by the job.
-    let (job, created) = delete_job::enqueue(&state.db, &repo, auth.user_id).await?;
+    // Only a signing administrator learns which repositories bind its keys.
+    let name_bindings = auth
+        .require_unscoped_admin("repository signing administration")
+        .is_ok();
+    let (job, created) = delete_job::enqueue(&state.db, &repo, auth.user_id, name_bindings).await?;
 
     // Remove the deleted repo from the in-memory caches. The negative cache is
     // cleared rather than seeded (#3750): the next probe re-confirms the miss
