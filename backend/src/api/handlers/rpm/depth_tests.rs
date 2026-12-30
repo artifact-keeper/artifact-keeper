@@ -734,7 +734,7 @@ async fn production_router_loopback_http_contract_4216() {
         .text()
         .await
         .unwrap()
-        .contains("repodata/primary.xml.gz"));
+        .contains("-primary.xml.gz\"/>"));
     // The repository is private: without credentials neither the per-root
     // metadata nor the package is served, and nothing can be written.
     for url in [
@@ -805,6 +805,7 @@ fn only_populated_or_root_renders_are_cacheable_4216() {
         repo_ids: vec![uuid::Uuid::nil()],
         live_rpm_count,
         latest_update: None,
+        row_digest: 0,
     };
     assert!(
         cache_root_render("", &fp(0)),
