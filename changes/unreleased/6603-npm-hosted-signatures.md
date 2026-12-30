@@ -1,7 +1,7 @@
 ---
 section: Fixed
 issues: [#6603]
-risk: low
+risk: behavior-change
 migration: online
 affects: [npm, virtual]
 action_required: false
