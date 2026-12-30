@@ -1104,6 +1104,9 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
         ),
     );
     app_state.set_age_gate_service(age_gate_service);
+    tokio::spawn(artifact_keeper_backend::services::age_gate_go::run(
+        db_pool.clone(),
+    ));
     // #4467: move age-gate state recorded under the pre-#4467 fingerprint of a
     // credentialed upstream URL to the userinfo-free one, so the upgrade does
     // not restart first-seen clocks or void approvals. Background, idempotent.

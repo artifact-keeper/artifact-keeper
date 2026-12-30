@@ -1096,9 +1096,8 @@ async fn filter_go_version_list(
     if !crate::services::age_gate_service::AgeGateService::gating_requested(&params) {
         return Ok(body.to_string());
     }
-    // `@v/list` lines carry no timestamps; under `first_seen` (the only mode
-    // Go supports) the basis is this server's own observation of each listed
-    // version — the upstream-served document is the existence evidence.
+    // `@v/list` lines carry no timestamps; the shared service resolves the
+    // index window or the local observation in one batch.
     let versions: Vec<(String, Option<chrono::DateTime<chrono::Utc>>)> = parse_version_list(body)
         .into_iter()
         .map(|version| (version, None))
@@ -1119,7 +1118,6 @@ async fn go_latest_version_is_blocked(
     repository_id: uuid::Uuid,
     module: &str,
     version: &str,
-    time: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<bool, Response> {
     let Some(age_gate) = state.age_gate_service.as_ref() else {
         return Ok(false);
@@ -1131,7 +1129,7 @@ async fn go_latest_version_is_blocked(
         return Ok(false);
     }
     let blocked = age_gate
-        .evaluate_versions_batch(&params, module, &[(version.to_string(), time)])
+        .evaluate_versions_batch(&params, module, &[(version.to_string(), None)])
         .await
         .map_err(|e| e.into_response())?;
     Ok(blocked.contains(version))
@@ -1139,8 +1137,8 @@ async fn go_latest_version_is_blocked(
 
 /// Enforce the download age gate for one repository serving `module@version`
 /// as a `.zip` (#2264). Policy is re-resolved from the repositories row; the
-/// caller's struct only pre-screens. Under `first_seen` — the only mode Go
-/// supports — an existing observation is the basis; otherwise a successful
+/// caller's struct only pre-screens. Both modes need a local
+/// observation to bound index lag; otherwise a successful
 /// upstream `.info` fetch is the existence evidence that starts the clock. A
 /// version with no basis blocks (451, review row created), so an unpublished
 /// name cannot be pre-aged by requesting it early.
@@ -2605,7 +2603,7 @@ async fn latest_version(
 
     // Same policy for the local-rows arm: a remote repository's hydrated
     // artifact must not advertise a version its download gate withholds.
-    if go_latest_version_is_blocked(state, *holder, module, version, None).await? {
+    if go_latest_version_is_blocked(state, *holder, module, version).await? {
         return Err((StatusCode::NOT_FOUND, "no latest version available").into_response());
     }
 
@@ -2642,13 +2640,8 @@ async fn upstream_latest(
     let Some(version) = version.filter(|v| outranks(v)) else {
         return Ok(None);
     };
-    let time = json
-        .as_ref()
-        .and_then(|j| j.get("Time"))
-        .and_then(|t| t.as_str())
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.with_timezone(&chrono::Utc));
-    if go_latest_version_is_blocked(state, source_repo_id, module, version, time).await? {
+    // The publisher controls Time. Only the public index can date this release.
+    if go_latest_version_is_blocked(state, source_repo_id, module, version).await? {
         return Ok(None);
     }
     // The response body is the upstream's bytes VERBATIM (the decoded copy

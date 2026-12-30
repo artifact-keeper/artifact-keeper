@@ -702,10 +702,10 @@ pub async fn update_repo_age_gate(
     // false-assurance gap flagged on #2930. Disabling is always allowed.
     if body.enabled {
         let format = AgeGateService::normalize_format(repo.format.clone());
-        if !AgeGateService::supports_format_mode(&format, mode) {
+        if !AgeGateService::supports_upstream(&format, mode, repo.upstream_url.as_deref()) {
             return Err(AppError::Validation(format!(
                 "The age gate cannot be enforced for format {:?} in '{}' mode; \
-                 supported today: npm, pypi, and vscode (both modes), go (first_seen), \
+                 supported today: npm, pypi, maven and vscode (both modes), go (first_seen or upstream_publish_time on https://proxy.golang.org), \
                  cargo (upstream_publish_time)",
                 repo.format,
                 mode.as_str()
@@ -1247,7 +1247,7 @@ mod tests {
     /// Enabling the gate on a (format, mode) pair the server cannot enforce
     /// is rejected up front — recording an operator's intent every seam then
     /// fails closed on (or silently ignores) is the #2930 false-assurance
-    /// gap. Go has no trustworthy publish-time resolver, so only `first_seen`
+    /// gap. Without the public Go proxy only `first_seen`
     /// is accepted; disabling is always allowed.
     #[tokio::test]
     async fn put_repo_age_gate_rejects_unenforceable_format_mode_db() {
@@ -1278,7 +1278,7 @@ mod tests {
         assert_eq!(
             status,
             axum::http::StatusCode::BAD_REQUEST,
-            "go has no publish-time resolver: enabling that mode must be rejected"
+            "private proxies must not inherit the public Go index clock"
         );
 
         let (status, body) = tdh::send(
@@ -1292,6 +1292,22 @@ mod tests {
         let cfg: AgeGateConfigResponse = serde_json::from_slice(&body).expect("valid config body");
         assert!(cfg.enabled);
         assert_eq!(cfg.mode, "first_seen");
+
+        sqlx::query(
+            "UPDATE repositories SET upstream_url = 'https://proxy.golang.org' WHERE id = $1",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (status, _) = tdh::send(
+            config_app(state.clone(), caller.clone()),
+            put(serde_json::json!({
+                "enabled": true, "min_age_days": 1, "mode": "upstream_publish_time"
+            })),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
 
         // Disabling is always allowed, whatever mode rides along.
         let (status, _body) = tdh::send(
