@@ -111,6 +111,7 @@ jobs:
       - name: Verify every harness
         uses: model-checking/kani-github-action@f838096619a707b0f6b2118cf435eaccfa33e51f # v1.1
         with:
+          # Bump together with KANI_VERSION in kani.yml and formal/README.md.
           kani-version: 0.68.0
           working-directory: formal/kani/maven-order
           args: --output-format=terse

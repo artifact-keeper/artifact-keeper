@@ -15,9 +15,15 @@ dependencies, and gives each one a harness that states its guarantee.
 
 It covers one class of defect from #6821: a decision rule that is wrong inside
 one function, including integer overflow and boundary mistakes. It does not
-cover a route that forgets to call the rule (#6826, #6827, #6862), rules that
-go wrong over time or across replicas (#6834, #6837, #6868), or parsers of
-untrusted input (#6829, #6869).
+cover a route that forgets to call the rule (#6826, #6862), rules that go
+wrong over time or across replicas (#6834, #6837, #6868), or parsers of
+untrusted input (#6829). #6827 and #6869 were closed on 2026-12-21 as
+duplicates.
+
+The Maven version sort is proved outside this epic (#7429): Kani harnesses on
+the backend's own source file in `formal/kani/maven-order`, and experimental
+Rattle proofs about a model in `formal/rattle`. Both run in
+`.github/workflows/formal.yml`.
 
 The surveys found 84 candidate functions: about 28 that can take a harness as
 they are, about 40 that need a small refactor first, and the rest better
@@ -37,29 +43,37 @@ once it has been seen to fail). In addition:
   kills.
 - A status or action compared as a string becomes a typed enum with an
   `Unknown` variant before it is proved, as `QuarantineStatus` was (#6824).
-- The Kani job stays under 5 minutes. A harness that takes more than 30
+- The Kani job is meant to stay under 5 minutes. Its last run (2026-12-10,
+  branch `kani/parallel-mutants`) took about 9: four and a half for the
+  harnesses and as long for the mutants. A harness that takes more than 30
   seconds needs a stated reason.
 - A Lean model is retired when each of its theorems has a named harness.
 
 ## Work, in order
 
-Status as of 2026-12-09. Each phase is one branch, stacked on the one before.
+Status as of 2026-12-29. Each phase is one branch, stacked on the one before.
+The stack has been rebased onto `main`; its last branch is
+`kani/parallel-mutants`.
 
 ### K0: foundations and the download gate (branch `kani/download-gate`)
 - [x] `ak-gates` crate; `QuarantineStatus`, `download_decision`, `admin_quarantine_allowed` moved into it
 - [x] 10 harnesses covering all 8 theorems of `Quarantine/DownloadGate.lean`, plus exact decoding of the status column
 - [x] `kani-mutants.py`, `check-kani-harnesses.py`, `.github/workflows/kani.yml`
 - [x] `formal/README.md`: which tool for which guarantee, and the theorem-to-harness table
-- [ ] Decide: extend `check-fail-open.py` to scan `ak-gates`, or record that the crate's lint and proofs replace it there
+- [x] `check-fail-open.py` scans `ak-gates` as well, with no baseline entries; its tests and proofs are left out
+- [x] The mutants run in parallel on private copies of the crate, and the harnesses four at a time (branch `kani/parallel-mutants`)
 - [ ] Decide: retire `Quarantine/DownloadGate.lean` and its oracle vectors, or keep both for now
 
 ### K1: the rest of the scan, quarantine and age-gate core (branch `kani/scan-gates`; #6830, #6863)
 - [x] `status_after_scan`, composed with `download_decision`: findings never download
-- [x] `classify_scan_state`, `any_scanner_failed` over a typed scan-row status, bounded at four rows
+- [x] `classify_scan_state`, `classify_gated_scan_state`, `any_scanner_failed` over a typed scan-row status, bounded at four rows
 - [x] `block_unscanned_violated`, `block_uncataloged_violated`, `ScanState::is_unscanned`, `post_scan_gates`, the CVE rule's scan-state check
 - [x] `decide_age_gate_check` over a typed review status
 - [x] `AgeGatePolicy::is_relaxed_by`, `require_may_relax_review`
-- [ ] `review_identity_match`, and the copy of the age-gate rule in `classify_versions_for_metadata_listing`: one rule [backend-touch]
+- [ ] `review_identity_match`, and the copy of the age-gate rule in `classify_versions_for_metadata_listing`: one rule, shared with the proved `decide_age_gate_check` [backend-touch]
+- [ ] File coverage of an age-gate approval: which files of a version a manual approval speaks for (`approval_predates_file`) [backend-touch]
+- [ ] The per-version file-hold state machine in `quarantine_service.rs` (`other_file_after`) [backend-touch]
+- [ ] `post_scan_status_decision` in `scanner_service.rs` over a typed status [backend-touch]
 - [x] `classify_hold_source` over a typed hold source (branch `kani/holds`)
 - [x] `quarantine_until`, `quarantine_until_from_release`: no overflow for any configured duration (branch `kani/holds`)
 

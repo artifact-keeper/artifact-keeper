@@ -5,8 +5,9 @@
 # the same text where it is harmless: in a test module, a comment, a string
 # (for the Rust rules), a module outside the gate, a blessed macro or the
 # schema layer (for the SQL rule). A count that falls only notices, a raised
-# baseline fails `raises`, and a renamed gate module fails `check`. Each case
-# runs against a throwaway src tree; ~5s.
+# baseline fails `raises`, and a renamed gate module fails `check`. The ak-gates
+# crate is read next to the src tree, without its tests and proofs. Each case
+# runs against a throwaway tree; ~5s.
 # shellcheck disable=SC2015 # `ok` and `ko` never fail
 set -euo pipefail
 
@@ -20,7 +21,8 @@ ok() { echo "  ok   $1"; pass=$((pass + 1)); }
 ko() { echo "  FAIL $1"; fail=$((fail + 1)); }
 
 src="$tmp/src"
-mkdir -p "$src/services" "$src/api/handlers" "$src/db"
+gates="$tmp/crates/ak-gates/src"
+mkdir -p "$src/services" "$src/api/handlers" "$src/db" "$gates"
 cat >"$src/services/quarantine_service.rs" <<'RS'
 pub fn gate(status: Option<&str>) -> Result<(), ()> {
     match status {
@@ -84,6 +86,37 @@ pub const CHECK: &str = "CHECK (quarantine_status IN ('unscanned', 'clean', 'fla
      'quarantined', 'released', 'rejected'))";
 RS
 printf 'pub mod services;\n' >"$src/lib.rs"
+printf 'pub mod access;\n#[cfg(kani)]\nmod harnesses;\n' >"$gates/lib.rs"
+cat >"$gates/access.rs" <<'RS'
+pub fn allowed(s: Option<u8>) -> bool {
+    // Not code: `_ => true`.
+    match s {
+        Some(1) => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn t(s: Option<u8>) -> bool {
+        match s {
+            _ => true,
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    fn any(s: Option<u8>, r: Result<u8, ()>) -> bool {
+        let _ = r.ok();
+        match s {
+            Some(1) => false,
+            _ => true,
+        }
+    }
+}
+RS
+printf 'pub fn h(s: Option<u8>) -> bool { match s { _ => true } }\n' >"$gates/harnesses.rs"
 
 run() { # <args...>
   status=0
@@ -222,6 +255,36 @@ without $Q 'async fn gate(db: &Db) -> Result<(), ()> { if let Ok(true) = read(db
 without services/other.rs 'fn f(r: Result<bool, ()>) -> Option<bool> { r.ok() }' \
   ".ok() outside the gate modules passes"
 
+echo "ak-gates"
+G=crates/ak-gates/src/access.rs
+with_gates() { # <text> <label> <rule> -- appending <text> to ak-gates fails <rule>
+  cp "$gates/access.rs" "$tmp/saved"
+  printf '%s\n' "$1" >>"$gates/access.rs"
+  run check
+  expect 1 "file=backend/$G,line=$(wc -l <"$gates/access.rs"),title=Fail-open ratchet: $3::backend/$G has 1 " "$2"
+  cp "$tmp/saved" "$gates/access.rs"
+}
+run list
+expect 0 "" "list runs on a tree with ak-gates"
+[ ! -s "$tmp/out" ] && ok "test and cfg(kani) code in ak-gates is not counted, inline or in its own file" \
+  || { ko "test and cfg(kani) code in ak-gates is not counted, inline or in its own file"; cat "$tmp/out"; }
+with_gates 'pub fn f(s: Option<u8>) -> bool { match s { Some(1) => false, _ => true } }' \
+  "_ => true in ak-gates fails, with the crate's path and line" wildcard-allow
+with_gates 'pub fn f(r: Result<bool, ()>) -> bool { r.unwrap_or(true) }' \
+  ".unwrap_or(true) in ak-gates fails" swallowed-read
+cp "$gates/access.rs" "$tmp/saved"
+sed -i '/^#\[cfg(kani)\]$/d' "$gates/access.rs"
+run check
+expect 1 "title=Fail-open ratchet: wildcard-allow::backend/$G" \
+  "the same proof code without its cfg(kani) is counted"
+cp "$tmp/saved" "$gates/access.rs"
+mv "$tmp/crates/ak-gates" "$tmp/crates/ak-gate"
+run check
+expect 1 "gate module missing::backend/crates/ak-gates/src " "a missing ak-gates crate fails check"
+run write
+expect 1 "not in the tree: backend/crates/ak-gates/src" "a missing ak-gates crate fails write"
+mv "$tmp/crates/ak-gate" "$tmp/crates/ak-gates"
+
 echo "baseline"
 printf '%s\n' 'fn f(r: Result<bool, ()>) -> Option<bool> { r.ok() }' >>"$src/$P"
 run write
@@ -252,7 +315,7 @@ mv "$src/services/scan_states.rs" "$src/services/scan_state.rs"
 echo "the tree"
 status=0
 python3 "$C" check >"$tmp/out" 2>&1 || status=$?
-expect 0 "" "backend/src is within the committed baseline"
+expect 0 "" "the tree is within the committed baseline"
 
 echo "check-fail-open.py self-test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

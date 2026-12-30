@@ -1,8 +1,9 @@
 //! The scan half of the gates: what an artifact's `scan_results` rows say
 //! about whether it has been vetted, and the policy gates that read that.
 //!
-//! The backend reduces each row to a [`ScanRow`] (its status, and two facts
-//! read out of its error text) and asks the questions here. The text matching
+//! The backend reduces each row to a [`ScanRow`] (its status, two facts read
+//! out of its error text, and its completeness reason) and asks the questions
+//! here. The text matching
 //! stays in the backend; every decision taken on the result is in this file.
 
 /// The value of `scan_results.status`, plus [`ScanRowStatus::Unknown`] for a
@@ -60,6 +61,29 @@ impl ScanRowStatus {
     }
 }
 
+/// What `scan_results.scan_completeness_reason` says the scan could not grade.
+/// The backend maps each exact string it writes to one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub enum CompletenessReason {
+    /// The distribution release of an operating-system package could not be
+    /// established.
+    OsReleaseUnknown,
+    /// The package names another release than the repository's setting.
+    OsReleaseDisagrees,
+    /// An operating-system package in a repository with no distribution. Not
+    /// refused.
+    OsPackageInGeneric,
+    /// Scanned before packages were graded against a release. Not refused.
+    OsPackageNotRegraded,
+    /// The scan did not see the whole archive.
+    ArchiveUnread,
+    /// The same in a repository that holds any kind of file. Not refused.
+    ArchiveUnreadInGeneric,
+    /// No reason, or one that does not change how the row is gated.
+    Other,
+}
+
 /// One `scan_results` row, reduced to what the gates read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
@@ -71,6 +95,8 @@ pub struct ScanRow {
     /// The row's error text carries the "retrying after a failed attempt"
     /// prefix (#5942). Only meaningful on a `Running` row.
     pub retry_marker: bool,
+    /// What the scan could not grade. Only meaningful on a `Completed` row.
+    pub completeness: CompletenessReason,
 }
 
 impl ScanRow {
@@ -112,6 +138,71 @@ impl ScanRow {
             | ScanRowStatus::Unknown => false,
         }
     }
+
+    /// The completeness reason of a completed scan; `Other` on any other row.
+    fn completed_reason(self) -> CompletenessReason {
+        match self.status {
+            ScanRowStatus::Completed => self.completeness,
+            ScanRowStatus::Pending
+            | ScanRowStatus::Running
+            | ScanRowStatus::Failed
+            | ScanRowStatus::NotApplicable
+            | ScanRowStatus::Unknown => CompletenessReason::Other,
+        }
+    }
+
+    /// A completed scan that could not grade an operating-system package for
+    /// want of its release, where that is refused.
+    pub fn is_inconclusive(self) -> bool {
+        match self.completed_reason() {
+            CompletenessReason::OsReleaseUnknown | CompletenessReason::OsReleaseDisagrees => true,
+            CompletenessReason::OsPackageInGeneric
+            | CompletenessReason::OsPackageNotRegraded
+            | CompletenessReason::ArchiveUnread
+            | CompletenessReason::ArchiveUnreadInGeneric
+            | CompletenessReason::Other => false,
+        }
+    }
+
+    /// A completed scan that did not see the whole archive, where that is
+    /// refused.
+    pub fn is_refused_archive_unread(self) -> bool {
+        match self.completed_reason() {
+            CompletenessReason::ArchiveUnread => true,
+            CompletenessReason::OsReleaseUnknown
+            | CompletenessReason::OsReleaseDisagrees
+            | CompletenessReason::OsPackageInGeneric
+            | CompletenessReason::OsPackageNotRegraded
+            | CompletenessReason::ArchiveUnreadInGeneric
+            | CompletenessReason::Other => false,
+        }
+    }
+
+    /// A completed scan that left an operating-system package ungraded,
+    /// refused or not.
+    pub fn left_os_package_ungraded(self) -> bool {
+        match self.completed_reason() {
+            CompletenessReason::OsReleaseUnknown
+            | CompletenessReason::OsReleaseDisagrees
+            | CompletenessReason::OsPackageInGeneric
+            | CompletenessReason::OsPackageNotRegraded => true,
+            CompletenessReason::ArchiveUnread
+            | CompletenessReason::ArchiveUnreadInGeneric
+            | CompletenessReason::Other => false,
+        }
+    }
+
+    /// A completed scan that did not see the whole archive, refused or not.
+    pub fn left_archive_unread(self) -> bool {
+        match self.completed_reason() {
+            CompletenessReason::ArchiveUnread | CompletenessReason::ArchiveUnreadInGeneric => true,
+            CompletenessReason::OsReleaseUnknown
+            | CompletenessReason::OsReleaseDisagrees
+            | CompletenessReason::OsPackageInGeneric
+            | CompletenessReason::OsPackageNotRegraded
+            | CompletenessReason::Other => false,
+        }
+    }
 }
 
 /// An artifact's overall scan state, from all of its `scan_results` rows.
@@ -134,7 +225,7 @@ pub enum ScanState {
     /// Some scanner's last completed scan could not grade an operating-system
     /// package: its distribution release is unknown, or disagrees with the
     /// repository's (GHSA-x3mh-8r9w-7f29). Holds whatever another scanner
-    /// completed. Decided from the scans' completeness, not by
+    /// completed. Decided by [`classify_gated_scan_state`], never by
     /// [`classify_scan_state`].
     Inconclusive,
     /// Some scanner's last completed scan did not see the whole archive, in a
@@ -202,6 +293,49 @@ pub fn classify_scan_state(rows: &[ScanRow]) -> ScanState {
     } else {
         ScanState::Failed
     }
+}
+
+/// The scan state every gate that honours `block_unscanned` reads.
+///
+/// [`classify_scan_state`] over all the artifact's rows, unless some
+/// scanner's last completed scan is refused for what it could not grade: an
+/// ungraded operating-system package is `Inconclusive`, else an unread
+/// archive is `ArchiveUnread`, whatever else completed and whatever failed
+/// since. The second argument is one row per scanner: its latest completed.
+pub fn classify_gated_scan_state(
+    rows: &[ScanRow],
+    latest_completed_per_scan_type: &[ScanRow],
+) -> ScanState {
+    if latest_completed_per_scan_type
+        .iter()
+        .any(|r| r.is_inconclusive())
+    {
+        return ScanState::Inconclusive;
+    }
+    if latest_completed_per_scan_type
+        .iter()
+        .any(|r| r.is_refused_archive_unread())
+    {
+        return ScanState::ArchiveUnread;
+    }
+    classify_scan_state(rows)
+}
+
+/// Whether any scanner's last completed scan left an operating-system package
+/// ungraded, refused or not. The input is one row per scanner: its latest
+/// completed.
+pub fn any_scanner_left_os_package_ungraded(latest_completed_per_scan_type: &[ScanRow]) -> bool {
+    latest_completed_per_scan_type
+        .iter()
+        .any(|r| r.left_os_package_ungraded())
+}
+
+/// Whether any scanner's last completed scan did not see the whole archive,
+/// refused or not. The input is one row per scanner: its latest completed.
+pub fn any_scanner_left_archive_unread(latest_completed_per_scan_type: &[ScanRow]) -> bool {
+    latest_completed_per_scan_type
+        .iter()
+        .any(|r| r.left_archive_unread())
 }
 
 /// Whether any scanner's latest row is a failure (#3142). The input is one
@@ -332,6 +466,31 @@ mod proofs {
         f
     }
 
+    /// The refusals the gated classifier reads from the latest completed
+    /// rows, by the same kind of plain loop.
+    struct Refusals {
+        os_release: bool,
+        archive: bool,
+    }
+
+    fn refusals(rows: &[ScanRow]) -> Refusals {
+        let mut f = Refusals {
+            os_release: false,
+            archive: false,
+        };
+        let mut i = 0;
+        while i < rows.len() {
+            let r = rows[i];
+            if r.status == ScanRowStatus::Completed {
+                f.os_release |= r.completeness == CompletenessReason::OsReleaseUnknown
+                    || r.completeness == CompletenessReason::OsReleaseDisagrees;
+                f.archive |= r.completeness == CompletenessReason::ArchiveUnread;
+            }
+            i += 1;
+        }
+        f
+    }
+
     /// The whole precedence table, both directions, over every set of up to
     /// four rows.
     #[kani::proof]
@@ -422,6 +581,135 @@ mod proofs {
         );
     }
 
+    /// The gated table, both directions: a refused operating-system package,
+    /// then a refused archive, then the ungated precedence. The two slices are
+    /// independent, which covers more than the rows the backend reads.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn gated_classification_follows_its_table() {
+        let storage: [ScanRow; MAX_ROWS] = kani::any();
+        let rows = any_rows(&storage);
+        let latest_storage: [ScanRow; MAX_ROWS] = kani::any();
+        let latest = any_rows(&latest_storage);
+        let f = facts(rows);
+        let refused = refusals(latest);
+        let expected = if refused.os_release {
+            ScanState::Inconclusive
+        } else if refused.archive {
+            ScanState::ArchiveUnread
+        } else if f.completed {
+            ScanState::Completed
+        } else if f.in_progress {
+            ScanState::InProgress
+        } else if f.genuine_failure {
+            ScanState::Failed
+        } else if rows.is_empty() {
+            ScanState::NeverScanned
+        } else if f.all_not_applicable {
+            ScanState::NotApplicable
+        } else {
+            ScanState::Failed
+        };
+        let state = classify_gated_scan_state(rows, latest);
+        assert_eq!(state, expected);
+        kani::cover!(state == ScanState::Completed);
+        kani::cover!(state == ScanState::InProgress);
+        kani::cover!(state == ScanState::Failed);
+        kani::cover!(state == ScanState::NeverScanned);
+        kani::cover!(state == ScanState::NotApplicable);
+        kani::cover!(state == ScanState::Inconclusive);
+        kani::cover!(state == ScanState::ArchiveUnread);
+        kani::cover!(
+            state == ScanState::Inconclusive && refused.os_release && refused.archive,
+            "both refusals present"
+        );
+    }
+
+    /// One refused latest-completed row leaves the artifact unscanned,
+    /// whatever the other rows of either set hold.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn a_refused_scan_is_never_vetted() {
+        let storage: [ScanRow; MAX_ROWS] = kani::any();
+        let rows = any_rows(&storage);
+        let latest_storage: [ScanRow; MAX_ROWS] = kani::any();
+        let latest = any_rows(&latest_storage);
+        let at: usize = kani::any();
+        // `at` indexes a row of the slice.
+        kani::assume(at < latest.len());
+        let row = latest[at];
+        let refused = row.status == ScanRowStatus::Completed
+            && (row.completeness == CompletenessReason::OsReleaseUnknown
+                || row.completeness == CompletenessReason::OsReleaseDisagrees
+                || row.completeness == CompletenessReason::ArchiveUnread);
+        if refused {
+            assert!(classify_gated_scan_state(rows, latest).is_unscanned());
+        }
+        kani::cover!(
+            refused && facts(rows).completed && latest.len() == MAX_ROWS,
+            "refused beside a completed scan"
+        );
+        kani::cover!(refused && rows.is_empty());
+    }
+
+    /// With no refused row the gated classifier is the ungated one: a reason
+    /// that is not refused changes nothing.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn without_a_refusal_the_gated_state_is_the_plain_one() {
+        let storage: [ScanRow; MAX_ROWS] = kani::any();
+        let rows = any_rows(&storage);
+        let latest_storage: [ScanRow; MAX_ROWS] = kani::any();
+        let latest = any_rows(&latest_storage);
+        let refused = refusals(latest);
+        if !refused.os_release && !refused.archive {
+            assert_eq!(
+                classify_gated_scan_state(rows, latest),
+                classify_scan_state(rows)
+            );
+        }
+        kani::cover!(
+            !refused.os_release
+                && !refused.archive
+                && any_scanner_left_os_package_ungraded(latest)
+                && any_scanner_left_archive_unread(latest),
+            "both kinds of reason that are not refused"
+        );
+        kani::cover!(!refused.os_release && !refused.archive && latest.is_empty());
+    }
+
+    /// The two "left ungraded" readings are exact over completed rows, and
+    /// every refused row is one of them.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn left_ungraded_is_exact() {
+        let storage: [ScanRow; MAX_ROWS] = kani::any();
+        let latest = any_rows(&storage);
+        let mut os_package = false;
+        let mut archive = false;
+        let mut i = 0;
+        while i < latest.len() {
+            let r = latest[i];
+            if r.status == ScanRowStatus::Completed {
+                os_package |= r.completeness == CompletenessReason::OsReleaseUnknown
+                    || r.completeness == CompletenessReason::OsReleaseDisagrees
+                    || r.completeness == CompletenessReason::OsPackageInGeneric
+                    || r.completeness == CompletenessReason::OsPackageNotRegraded;
+                archive |= r.completeness == CompletenessReason::ArchiveUnread
+                    || r.completeness == CompletenessReason::ArchiveUnreadInGeneric;
+            }
+            i += 1;
+        }
+        assert_eq!(any_scanner_left_os_package_ungraded(latest), os_package);
+        assert_eq!(any_scanner_left_archive_unread(latest), archive);
+        let refused = refusals(latest);
+        assert!(!refused.os_release || os_package);
+        assert!(!refused.archive || archive);
+        kani::cover!(os_package && !refused.os_release);
+        kani::cover!(archive && !refused.archive);
+        kani::cover!(!os_package && !archive && latest.len() == MAX_ROWS);
+    }
+
     /// `any_scanner_failed` is exactly: some row is a genuine failure, or a
     /// running row reopened after one. A "does not apply" row never counts.
     #[kani::proof]
@@ -502,22 +790,29 @@ mod proofs {
         kani::cover!(enabled && state == ScanState::ArchiveUnread);
     }
 
-    /// End to end over rows: with `block_unscanned` set, an artifact gets
-    /// past the gate only with a completed scan or with every row saying the
-    /// scanner does not apply.
+    /// Over rows, through the classifier the gates call: with
+    /// `block_unscanned` set, an artifact gets past the gate exactly when no
+    /// scanner's last completed scan is refused and either a scan completed or
+    /// every row says the scanner does not apply.
     #[kani::proof]
     #[kani::unwind(6)]
     fn block_unscanned_passes_only_vetted_artifacts() {
         let storage: [ScanRow; MAX_ROWS] = kani::any();
         let rows = any_rows(&storage);
+        let latest_storage: [ScanRow; MAX_ROWS] = kani::any();
+        let latest = any_rows(&latest_storage);
         let f = facts(rows);
-        let violated = block_unscanned_violated(true, classify_scan_state(rows));
+        let refused = refusals(latest);
+        let violated = block_unscanned_violated(true, classify_gated_scan_state(rows, latest));
         assert_eq!(
             !violated,
-            f.completed || (!rows.is_empty() && f.all_not_applicable)
+            !refused.os_release
+                && !refused.archive
+                && (f.completed || (!rows.is_empty() && f.all_not_applicable))
         );
         kani::cover!(violated && rows.len() == MAX_ROWS);
         kani::cover!(!violated && !f.completed);
+        kani::cover!(violated && f.completed, "refused despite a completed scan");
     }
 
     /// `block_uncataloged` fires exactly when it is set and the artifact is

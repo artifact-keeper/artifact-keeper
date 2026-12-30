@@ -23,7 +23,7 @@
     )
 )]
 
-use ak_gates::scan::{ScanRow, ScanRowStatus};
+use ak_gates::scan::{CompletenessReason, ScanRow, ScanRowStatus};
 
 /// Terminal status persisted (#1470) when a scanner reports
 /// `is_applicable() == false` for an artifact (see
@@ -53,7 +53,7 @@ pub(crate) const RETRYING_AFTER_FAILURE_PREFIX: &str = "retrying after a failed 
 ///
 /// The CVE engine grades a Debian, RPM or Alpine package only against a
 /// release, so such a scan assessed nothing however many components it
-/// cataloged. The exact string is the signal: [`ScanStateRow::is_inconclusive`]
+/// cataloged. The exact string is the signal: [`completeness_reason`]
 /// compares it, so no other format's `partial` or `not_cataloged` row, each of
 /// which carries its own reason, changes how it is gated. The reasons start with
 /// [`OS_RELEASE_REASON_PREFIX`], which the scan-reuse query excludes.
@@ -220,10 +220,11 @@ pub(crate) async fn latest_completed_per_scan_type<'e>(
 /// operating-system package for want of its release. Input must be the rows
 /// returned by [`LATEST_COMPLETED_PER_SCAN_TYPE_SQL`]: a later scan that graded
 /// the package clears this, and a later scan that failed does not.
+#[cfg(test)]
 pub(crate) fn any_scanner_inconclusive(latest_completed_per_scan_type: &[ScanStateRow]) -> bool {
     latest_completed_per_scan_type
         .iter()
-        .any(ScanStateRow::is_inconclusive)
+        .any(|row| row.facts().is_inconclusive())
 }
 
 /// Whether ANY scanner's last completed scan left an operating-system package
@@ -233,18 +234,7 @@ pub(crate) fn any_scanner_inconclusive(latest_completed_per_scan_type: &[ScanSta
 pub(crate) fn any_scanner_left_os_package_ungraded(
     latest_completed_per_scan_type: &[ScanStateRow],
 ) -> bool {
-    latest_completed_per_scan_type.iter().any(|row| {
-        row.status == "completed"
-            && matches!(
-                row.scan_completeness_reason.as_deref(),
-                Some(
-                    OS_RELEASE_UNKNOWN_REASON
-                        | OS_RELEASE_DISAGREES_REASON
-                        | OS_PACKAGE_IN_GENERIC_REASON
-                        | OS_PACKAGE_NOT_REGRADED_REASON
-                )
-            )
-    })
+    ak_gates::scan::any_scanner_left_os_package_ungraded(&facts_of(latest_completed_per_scan_type))
 }
 
 /// Whether ANY scanner's last completed scan did not see the whole archive,
@@ -254,40 +244,46 @@ pub(crate) fn any_scanner_left_os_package_ungraded(
 pub(crate) fn any_scanner_left_archive_unread(
     latest_completed_per_scan_type: &[ScanStateRow],
 ) -> bool {
-    latest_completed_per_scan_type.iter().any(|row| {
-        row.status == "completed"
-            && matches!(
-                row.scan_completeness_reason.as_deref(),
-                Some(ARCHIVE_UNREAD_REASON | ARCHIVE_UNREAD_IN_GENERIC_REASON)
-            )
-    })
+    ak_gates::scan::any_scanner_left_archive_unread(&facts_of(latest_completed_per_scan_type))
 }
 
-/// [`classify_scan_state`], except that an artifact some scanner's last completed
-/// scan could not grade is [`ScanState::Inconclusive`] whatever else completed
-/// and whatever failed since: any-completed-wins would otherwise call it
-/// scanned. Every gate that honours `block_unscanned` classifies through this.
-/// The second argument is the rows of [`LATEST_COMPLETED_PER_SCAN_TYPE_SQL`].
+/// [`ak_gates::scan::classify_scan_state`], except that an artifact some
+/// scanner's last completed scan could not grade is [`ScanState::Inconclusive`]
+/// or [`ScanState::ArchiveUnread`] whatever else completed and whatever failed
+/// since: any-completed-wins would otherwise call it scanned. Every gate that
+/// honours `block_unscanned` classifies through this. The second argument is
+/// the rows of [`LATEST_COMPLETED_PER_SCAN_TYPE_SQL`]. The rule itself is
+/// [`ak_gates::scan::classify_gated_scan_state`].
 pub(crate) fn classify_gated_scan_state(
     rows: &[ScanStateRow],
     latest_completed_per_scan_type: &[ScanStateRow],
 ) -> ScanState {
-    if any_scanner_inconclusive(latest_completed_per_scan_type) {
-        return ScanState::Inconclusive;
+    ak_gates::scan::classify_gated_scan_state(
+        &facts_of(rows),
+        &facts_of(latest_completed_per_scan_type),
+    )
+}
+
+/// Decode `scan_results.scan_completeness_reason`. Exact match only; NULL and
+/// any other text are [`CompletenessReason::Other`].
+fn completeness_reason(raw: Option<&str>) -> CompletenessReason {
+    let Some(raw) = raw else {
+        return CompletenessReason::Other;
+    };
+    match raw {
+        OS_RELEASE_UNKNOWN_REASON => CompletenessReason::OsReleaseUnknown,
+        OS_RELEASE_DISAGREES_REASON => CompletenessReason::OsReleaseDisagrees,
+        OS_PACKAGE_IN_GENERIC_REASON => CompletenessReason::OsPackageInGeneric,
+        OS_PACKAGE_NOT_REGRADED_REASON => CompletenessReason::OsPackageNotRegraded,
+        ARCHIVE_UNREAD_REASON => CompletenessReason::ArchiveUnread,
+        ARCHIVE_UNREAD_IN_GENERIC_REASON => CompletenessReason::ArchiveUnreadInGeneric,
+        _ => CompletenessReason::Other,
     }
-    if latest_completed_per_scan_type.iter().any(|row| {
-        row.status == "completed"
-            && row.scan_completeness_reason.as_deref() == Some(ARCHIVE_UNREAD_REASON)
-    }) {
-        return ScanState::ArchiveUnread;
-    }
-    classify_scan_state(rows)
 }
 
 /// One `scan_results` row reduced to the only fields that matter for deciding
-/// whether an artifact is "scanned" for gating: its status and whether the row
-/// is a "not applicable" marker (a `failed` row whose `error_message` says the
-/// scanner does not apply to this format).
+/// whether an artifact is "scanned" for gating: its status, its error text
+/// (which may carry a marker) and the reason a completed scan was incomplete.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub(crate) struct ScanStateRow {
     pub(crate) status: String,
@@ -296,16 +292,17 @@ pub(crate) struct ScanStateRow {
 }
 
 impl ScanStateRow {
-    /// The row as the decisions in `ak_gates::scan` read it: its status, and
-    /// whether its error text carries either marker. The text matching is
-    /// here; every decision taken on the result is in `ak_gates::scan`,
-    /// where it is proved.
+    /// The row as the decisions in `ak_gates::scan` read it: its status,
+    /// whether its error text carries either marker, and its completeness
+    /// reason. The text matching is here; every decision taken on the result
+    /// is in `ak_gates::scan`, where it is proved.
     pub(crate) fn facts(&self) -> ScanRow {
         let error = self.error_message.as_deref();
         ScanRow {
             status: ScanRowStatus::parse(&self.status),
             does_not_apply_marker: error.is_some_and(|m| m.contains(NOT_APPLICABLE_MARKER)),
             retry_marker: error.is_some_and(|m| m.starts_with(RETRYING_AFTER_FAILURE_PREFIX)),
+            completeness: completeness_reason(self.scan_completeness_reason.as_deref()),
         }
     }
 
@@ -316,16 +313,6 @@ impl ScanStateRow {
     #[cfg(test)]
     pub(crate) fn is_retrying_after_failure(&self) -> bool {
         self.facts().is_retrying_after_failure()
-    }
-
-    /// A completed scan of an operating-system package with no release: see
-    /// [`OS_RELEASE_UNKNOWN_REASON`].
-    fn is_inconclusive(&self) -> bool {
-        self.status == "completed"
-            && matches!(
-                self.scan_completeness_reason.as_deref(),
-                Some(OS_RELEASE_UNKNOWN_REASON | OS_RELEASE_DISAGREES_REASON)
-            )
     }
 
     /// A row is "not applicable" (the scanner does not apply to this format,
@@ -342,8 +329,8 @@ impl ScanStateRow {
 }
 
 /// Classification of an artifact's overall scan state for promotion gating:
-/// from its rows ([`classify_scan_state`]) and from what its completed scans
-/// could grade ([`classify_gated_scan_state`]).
+/// from its rows and from what its completed scans could grade
+/// ([`classify_gated_scan_state`]).
 /// Defined in `ak_gates::scan`, next to the Kani proofs of how it is derived
 /// and of which states the gates block.
 pub(crate) use ak_gates::scan::ScanState;
@@ -356,7 +343,9 @@ pub(crate) use ak_gates::scan::ScanState;
 /// else if rows exist and they are all "not applicable" markers ->
 /// `NotApplicable`; else (no rows) -> `NeverScanned`. A row with a status
 /// this build does not recognise counts as a failure, never as "not
-/// applicable". The rule itself is `ak_gates::scan::classify_scan_state`.
+/// applicable". The rule itself is `ak_gates::scan::classify_scan_state`; the
+/// gates call [`classify_gated_scan_state`], which falls back to it.
+#[cfg(test)]
 pub(crate) fn classify_scan_state(rows: &[ScanStateRow]) -> ScanState {
     ak_gates::scan::classify_scan_state(&facts_of(rows))
 }
@@ -378,6 +367,62 @@ mod tests {
         ScanStateRow {
             scan_completeness_reason: Some(reason.to_string()),
             ..row("completed", None)
+        }
+    }
+
+    /// Every reason this module writes has its own variant; NULL, unknown text
+    /// and near misses are `Other`.
+    #[test]
+    fn test_completeness_reason_matches_exact_strings() {
+        for (raw, wanted) in [
+            (
+                OS_RELEASE_UNKNOWN_REASON,
+                CompletenessReason::OsReleaseUnknown,
+            ),
+            (
+                OS_RELEASE_DISAGREES_REASON,
+                CompletenessReason::OsReleaseDisagrees,
+            ),
+            (
+                OS_PACKAGE_IN_GENERIC_REASON,
+                CompletenessReason::OsPackageInGeneric,
+            ),
+            (
+                OS_PACKAGE_NOT_REGRADED_REASON,
+                CompletenessReason::OsPackageNotRegraded,
+            ),
+            (ARCHIVE_UNREAD_REASON, CompletenessReason::ArchiveUnread),
+            (
+                ARCHIVE_UNREAD_IN_GENERIC_REASON,
+                CompletenessReason::ArchiveUnreadInGeneric,
+            ),
+            (OS_RELEASE_REASON_PREFIX, CompletenessReason::Other),
+            ("some other reason", CompletenessReason::Other),
+            ("", CompletenessReason::Other),
+        ] {
+            assert_eq!(completeness_reason(Some(raw)), wanted, "{raw:?}");
+            assert_eq!(completed_with_reason(raw).facts().completeness, wanted);
+            let longer = format!("{raw} ");
+            assert_eq!(
+                completeness_reason(Some(&longer)),
+                CompletenessReason::Other,
+                "{longer:?}"
+            );
+        }
+        assert_eq!(completeness_reason(None), CompletenessReason::Other);
+    }
+
+    /// Only a completed scan's reason counts.
+    #[test]
+    fn test_a_reason_on_an_unfinished_row_is_not_read() {
+        for reason in [OS_RELEASE_UNKNOWN_REASON, ARCHIVE_UNREAD_REASON] {
+            let rows = [ScanStateRow {
+                status: "failed".to_string(),
+                ..completed_with_reason(reason)
+            }];
+            assert_eq!(classify_gated_scan_state(&rows, &rows), ScanState::Failed);
+            assert!(!any_scanner_left_os_package_ungraded(&rows));
+            assert!(!any_scanner_left_archive_unread(&rows));
         }
     }
 
