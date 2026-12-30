@@ -22,6 +22,7 @@ use crate::error::{AppError, Result};
 use crate::formats::mcp::{GateOutcome, PackagePin, StoredVersion};
 use crate::services::mcp_lint::{self, LintSummary};
 use crate::services::mcp_packages::{self, GateCtx};
+use crate::services::scan_result_service::{compute_security_score, count_as_i32};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -195,11 +196,11 @@ async fn package_health(
 ) -> Result<PackageHealth> {
     let (scanned, counts) = package_counts(db, &pin.resolved.artifact_ids).await?;
     let (score, grade) = if scanned {
-        let (s, g) = crate::services::scan_result_service::compute_security_score(
-            counts.critical as i32,
-            counts.high as i32,
-            counts.medium as i32,
-            counts.low as i32,
+        let (s, g) = compute_security_score(
+            count_as_i32(counts.critical),
+            count_as_i32(counts.high),
+            count_as_i32(counts.medium),
+            count_as_i32(counts.low),
         );
         (Some(s), Some(g.as_char()))
     } else {

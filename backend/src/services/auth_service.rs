@@ -4922,7 +4922,11 @@ impl AuthService {
         };
 
         let expires_at = resolved.expires_in_days.map(|days| {
-            let clamped = days.clamp(1, 3650); // Cap at ~10 years
+            // Cap at ~10 years
+            let clamped = days.clamp(
+                1,
+                crate::services::token_expiry_policy::ABSOLUTE_MAX_EXPIRY_DAYS,
+            );
             Utc::now() + Duration::days(clamped)
         });
         // A token never outlives the credential that minted it

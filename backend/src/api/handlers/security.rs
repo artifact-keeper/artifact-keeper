@@ -1866,9 +1866,7 @@ pub(crate) async fn list_scans(
     };
 
     let filters = query.validated_filters()?;
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = (page - 1) * per_page;
+    let (_, per_page, offset) = scan_list_paging(query.page, query.per_page);
 
     let (scans, total) = list_scans_served(
         &state,
@@ -1997,6 +1995,17 @@ async fn scan_listing_artifact_id(
     }
 }
 
+/// Clamp the paging of a scan listing to `(page, per_page, offset)`. A page
+/// size of 0 lists no rows, with the real total.
+fn scan_list_paging(page: Option<i64>, per_page: Option<i64>) -> (i64, i64, i64) {
+    ak_gates::bounds::page_offset_i64(page.unwrap_or(1), per_page.unwrap_or(20), 0, 100)
+}
+
+/// [`scan_list_paging`] with the default and cap of the findings listing.
+fn finding_list_paging(page: Option<i64>, per_page: Option<i64>) -> (i64, i64, i64) {
+    ak_gates::bounds::page_offset_i64(page.unwrap_or(1), per_page.unwrap_or(50), 0, 200)
+}
+
 /// One page of scan rows for a listing, and their total, as `auth` may see
 /// them (#5253): the scans of an MCP server version the caller is not served
 /// are left out in SQL, so `total` counts only what is listed. A listing of
@@ -2079,9 +2088,7 @@ async fn list_findings(
     let scan = scan_visible_to(&state, &auth, scan, query.artifact_id).await?;
 
     let filters = query.validated_filters()?;
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(50).min(200);
-    let offset = (page - 1) * per_page;
+    let (_, per_page, offset) = finding_list_paging(query.page, query.per_page);
 
     let (findings, total) = svc
         .list_findings(scan.id, &filters, offset, per_page)
@@ -2584,8 +2591,8 @@ async fn list_acknowledgements(
     FindingAcknowledgementService::new(state.db.clone())
         .authorize_every_repository(&AckActor::new(auth.user_id, auth.access_scope()))
         .await?;
-    let page = i64::from(query.page.unwrap_or(1).max(1));
-    let per_page = i64::from(query.per_page.unwrap_or(50).clamp(1, 200));
+    let (_, per_page, offset) =
+        ak_gates::bounds::page_offset_within(query.page, query.per_page, 50, 1, 200);
     let (rows, total) = FindingAcknowledgementService::new(state.db.clone())
         .list(
             AcknowledgementFilter {
@@ -2594,8 +2601,8 @@ async fn list_acknowledgements(
                 advisory: query.advisory.as_deref(),
                 include_inactive: query.include_inactive,
             },
-            (page - 1) * per_page,
-            per_page,
+            offset,
+            i64::from(per_page),
         )
         .await?;
     Ok(Json(AcknowledgementListResponse {
@@ -3640,9 +3647,7 @@ async fn list_artifact_scans(
     let artifact_id = scan_listing_artifact_id(&state, &auth, artifact_id).await?;
 
     let filters = query.validated_filters()?;
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = (page - 1) * per_page;
+    let (_, per_page, offset) = scan_list_paging(query.page, query.per_page);
 
     let (scans, total) = list_scans_served(
         &state,
@@ -3697,9 +3702,7 @@ async fn list_repo_scans(
     let repo = repo.id;
 
     let filters = query.validated_filters()?;
-    let page = query.page.unwrap_or(1);
-    let per_page = query.per_page.unwrap_or(20).min(100);
-    let offset = (page - 1) * per_page;
+    let (_, per_page, offset) = scan_list_paging(query.page, query.per_page);
 
     let (scans, total) = list_scans_served(
         &state,
@@ -3962,9 +3965,7 @@ fn floor_scanned_at(
 
 /// Clamp paging input to `(page, per_page, offset)`.
 fn proxy_scan_paging(page: Option<i64>, per_page: Option<i64>) -> (i64, i64, i64) {
-    let page = page.unwrap_or(1).max(1);
-    let per_page = per_page.unwrap_or(50).clamp(1, 200);
-    (page, per_page, (page - 1) * per_page)
+    ak_gates::bounds::page_offset_i64(page.unwrap_or(1), per_page.unwrap_or(50), 1, 200)
 }
 
 impl ProxyScanEntry {
@@ -11619,30 +11620,6 @@ echo '{"matches":[{"vulnerability":{"id":"CVE-2020-0001","severity":"High"},"art
     // Pure helper functions (testable without DB)
     // -----------------------------------------------------------------------
 
-    /// Compute scan list pagination values.
-    /// Returns `(page, per_page, offset)`.
-    fn compute_scan_pagination(
-        raw_page: Option<i64>,
-        raw_per_page: Option<i64>,
-    ) -> (i64, i64, i64) {
-        let page = raw_page.unwrap_or(1);
-        let per_page = raw_per_page.unwrap_or(20).min(100);
-        let offset = (page - 1) * per_page;
-        (page, per_page, offset)
-    }
-
-    /// Compute findings pagination values.
-    /// Returns `(page, per_page, offset)`.
-    fn compute_findings_pagination(
-        raw_page: Option<i64>,
-        raw_per_page: Option<i64>,
-    ) -> (i64, i64, i64) {
-        let page = raw_page.unwrap_or(1);
-        let per_page = raw_per_page.unwrap_or(50).min(200);
-        let offset = (page - 1) * per_page;
-        (page, per_page, offset)
-    }
-
     /// Build the trigger scan response message for a single artifact.
     fn build_artifact_scan_message(artifact_id: Uuid) -> TriggerScanResponse {
         TriggerScanResponse {
@@ -11679,76 +11656,91 @@ echo '{"matches":[{"vulnerability":{"id":"CVE-2020-0001","severity":"High"},"art
     }
 
     // -----------------------------------------------------------------------
-    // compute_scan_pagination
+    // scan_list_paging
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_compute_scan_pagination_defaults() {
-        let (page, per_page, offset) = compute_scan_pagination(None, None);
+    fn test_scan_list_paging_defaults() {
+        let (page, per_page, offset) = scan_list_paging(None, None);
         assert_eq!(page, 1);
         assert_eq!(per_page, 20);
         assert_eq!(offset, 0);
     }
 
     #[test]
-    fn test_compute_scan_pagination_page_2() {
-        let (page, per_page, offset) = compute_scan_pagination(Some(2), Some(50));
+    fn test_scan_list_paging_page_2() {
+        let (page, per_page, offset) = scan_list_paging(Some(2), Some(50));
         assert_eq!(page, 2);
         assert_eq!(per_page, 50);
         assert_eq!(offset, 50);
     }
 
     #[test]
-    fn test_compute_scan_pagination_page_3() {
-        let (page, per_page, offset) = compute_scan_pagination(Some(3), Some(10));
+    fn test_scan_list_paging_page_3() {
+        let (page, per_page, offset) = scan_list_paging(Some(3), Some(10));
         assert_eq!(page, 3);
         assert_eq!(per_page, 10);
         assert_eq!(offset, 20);
     }
 
     #[test]
-    fn test_compute_scan_pagination_capped_per_page() {
-        let (_page, per_page, _offset) = compute_scan_pagination(Some(1), Some(500));
+    fn test_scan_list_paging_capped_per_page() {
+        let (_page, per_page, _offset) = scan_list_paging(Some(1), Some(500));
         assert_eq!(per_page, 100);
     }
 
     #[test]
-    fn test_compute_scan_pagination_large_page() {
-        let (page, per_page, offset) = compute_scan_pagination(Some(100), Some(20));
+    fn test_scan_list_paging_out_of_range() {
+        assert_eq!(scan_list_paging(None, Some(0)), (1, 0, 0));
+        assert_eq!(scan_list_paging(Some(3), Some(0)), (3, 0, 0));
+        assert_eq!(scan_list_paging(Some(0), None), (1, 20, 0));
+        assert_eq!(scan_list_paging(Some(-5), Some(-5)), (1, 0, 0));
+    }
+
+    #[test]
+    fn test_scan_list_paging_large_page() {
+        let (page, per_page, offset) = scan_list_paging(Some(100), Some(20));
         assert_eq!(page, 100);
         assert_eq!(per_page, 20);
         assert_eq!(offset, 1980);
     }
 
     // -----------------------------------------------------------------------
-    // compute_findings_pagination
+    // finding_list_paging
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_compute_findings_pagination_defaults() {
-        let (page, per_page, offset) = compute_findings_pagination(None, None);
+    fn test_finding_list_paging_defaults() {
+        let (page, per_page, offset) = finding_list_paging(None, None);
         assert_eq!(page, 1);
         assert_eq!(per_page, 50);
         assert_eq!(offset, 0);
     }
 
     #[test]
-    fn test_compute_findings_pagination_page_2() {
-        let (page, per_page, offset) = compute_findings_pagination(Some(2), Some(100));
+    fn test_finding_list_paging_page_2() {
+        let (page, per_page, offset) = finding_list_paging(Some(2), Some(100));
         assert_eq!(page, 2);
         assert_eq!(per_page, 100);
         assert_eq!(offset, 100);
     }
 
     #[test]
-    fn test_compute_findings_pagination_capped() {
-        let (_page, per_page, _offset) = compute_findings_pagination(Some(1), Some(1000));
+    fn test_finding_list_paging_capped() {
+        let (_page, per_page, _offset) = finding_list_paging(Some(1), Some(1000));
         assert_eq!(per_page, 200);
     }
 
     #[test]
-    fn test_compute_findings_pagination_page_3_custom() {
-        let (page, per_page, offset) = compute_findings_pagination(Some(3), Some(25));
+    fn test_finding_list_paging_out_of_range() {
+        assert_eq!(finding_list_paging(None, Some(0)), (1, 0, 0));
+        assert_eq!(finding_list_paging(Some(0), None), (1, 50, 0));
+        assert_eq!(finding_list_paging(Some(-5), Some(-5)), (1, 0, 0));
+    }
+
+    #[test]
+    fn test_finding_list_paging_page_3_custom() {
+        let (page, per_page, offset) = finding_list_paging(Some(3), Some(25));
         assert_eq!(page, 3);
         assert_eq!(per_page, 25);
         assert_eq!(offset, 50);
