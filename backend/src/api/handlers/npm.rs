@@ -3125,6 +3125,20 @@ async fn npm_meta_keys_answer(
     let mut any_unreachable = false;
     let mut unreadable: Vec<String> = Vec::new();
 
+    // Insert the instance key first so a Remote member cannot shadow its
+    // key id with different key material in the merged document (#6603).
+    if let Some(signing) = state.npm_signing_service() {
+        let entry = signing.key_entry();
+        let key_id = entry
+            .get("keyid")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        if seen_key_ids.insert(key_id) {
+            keys.push(entry);
+        }
+    }
+
     for member in &members {
         if member.repo_type != RepositoryType::Remote {
             continue;
