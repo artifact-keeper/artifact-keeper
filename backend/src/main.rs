@@ -991,26 +991,45 @@ pub async fn run_server(shutdown_token: Option<CancellationToken>) -> Result<()>
     app_state.set_scanner_service(scanner_service);
 
     // #6603: load the instance-wide key that signs hosted npm versions (and
-    // generate it on first boot). Without it the keys endpoint answers 404 and
-    // npm skips signature verification, so a load failure degrades that
-    // feature rather than failing startup.
-    match artifact_keeper_backend::services::npm_signing_service::NpmSigningService::load_or_create(
-        &db_pool,
-        &config.jwt_secret,
-    )
-    .await
-    {
-        Ok(service) => {
-            tracing::info!(
-                key_id = %service.key_id(),
-                "Hosted npm versions are signed with the instance key"
-            );
-            let _ = app_state.npm_signing.set(Arc::new(service));
+    // generate it on first boot). A transient database error must not leave
+    // this replica unsigned for its whole lifetime, so retry a few times
+    // before degrading to an unsigned startup.
+    const NPM_KEY_LOAD_ATTEMPTS: u32 = 3;
+    let mut npm_signing = None;
+    for attempt in 1..=NPM_KEY_LOAD_ATTEMPTS {
+        match artifact_keeper_backend::services::npm_signing_service::NpmSigningService::load_or_create(
+            &db_pool,
+            &config.jwt_secret,
+        )
+        .await
+        {
+            Ok(service) => {
+                npm_signing = Some(service);
+                break;
+            }
+            Err(err) if attempt < NPM_KEY_LOAD_ATTEMPTS => {
+                tracing::warn!(
+                    error = %err,
+                    attempt,
+                    "Retrying the npm signing key load"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
+                    .await;
+            }
+            Err(err) => tracing::warn!(
+                error = %err,
+                "Hosted npm signatures disabled: could not load the npm signing key; \
+                 if JWT_SECRET changed, restore the original secret or delete the \
+                 single row in npm_signing_keys (id = 1) to generate a fresh key and restart"
+            ),
         }
-        Err(err) => tracing::warn!(
-            error = %err,
-            "Hosted npm signatures disabled: could not load the npm signing key"
-        ),
+    }
+    if let Some(service) = npm_signing {
+        tracing::info!(
+            key_id = %service.key_id(),
+            "Hosted npm versions are signed with the instance key"
+        );
+        let _ = app_state.npm_signing.set(Arc::new(service));
     }
 
     // Migrations started through the API run until the listeners close and
