@@ -24037,6 +24037,36 @@ echo "{\"matches\":[$matches]}"
         }
     }
 
+    /// #7416: npm installs a tarball's single top-level directory whatever it
+    /// is called, so a shrinkwrap in `foo/` pins the dependencies that get
+    /// installed and must be graded, not merely staged.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_gap_7416_shrinkwrap_in_a_named_root_is_graded() {
+        use tar::EntryType::Regular;
+        for dir in ["foo", "package"] {
+            let manifest_path = format!("{dir}/package.json");
+            let shrinkwrap_path = format!("{dir}/npm-shrinkwrap.json");
+            let content = gzip(&scan_gap_tar(&[
+                (manifest_path.as_str(), SCAN_GAP_MANIFEST, Regular),
+                (shrinkwrap_path.as_str(), SCAN_GAP_SHRINKWRAP, Regular),
+            ]));
+            let (verdict, completeness) = scan_gap_verdict(
+                "widget/-/widget-1.0.0.tgz",
+                ComponentEcosystem::Npm,
+                content,
+            )
+            .await;
+            let verdict = verdict.expect("a verdict");
+            assert!(
+                verdict.is_vulnerable(),
+                "{dir}/: the pinned vulnerable dependency must be graded"
+            );
+            assert_eq!(verdict.findings_count, 1, "{dir}/: one pinned finding");
+            assert_eq!(completeness, "complete", "{dir}/");
+        }
+    }
+
     /// A shrinkwrap over the 64 MiB copy limit was skipped without a word.
     #[cfg(unix)]
     #[tokio::test]

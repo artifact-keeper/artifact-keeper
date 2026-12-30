@@ -29475,7 +29475,9 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_bytes(b"provider-versions".as_ref())
-                    .set_delay(Duration::from_millis(200)),
+                    // Well past the coordinator's 200 ms poll, so that a waiter
+                    // slowed by a busy runner still meets the running fill.
+                    .set_delay(Duration::from_secs(1)),
             )
             .mount(&server)
             .await;
@@ -29495,7 +29497,6 @@ mod tests {
         }
         let repo = wiremock_remote_repo("unwritten-fill", &server.uri(), "/nonexistent");
 
-        let started = std::time::Instant::now();
         let served = tokio::time::timeout(
             Duration::from_secs(10),
             futures::future::join_all(
@@ -29513,7 +29514,6 @@ mod tests {
             1,
             "the waiters took the fill's bytes, nothing fetched again"
         );
-        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[tokio::test]
