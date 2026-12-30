@@ -21964,6 +21964,110 @@ mod metadata_races_6974_tests {
         assert_eq!(status, StatusCode::CREATED, "PUT {path}");
     }
 
+    /// Migration 510: a file an old release stored without its coordinates is
+    /// listed again. The index is built from them, so without the backfill the
+    /// upload would silently leave `maven-metadata.xml`. Runs on temporary
+    /// tables, so no other test's rows are touched.
+    #[tokio::test]
+    async fn rows_without_coordinates_are_backfilled_6974() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        // A connection of its own: the file commits, so it cannot run inside a
+        // transaction, and the temporary tables go with the session.
+        let mut conn = pool.acquire().await.expect("connection").detach();
+        sqlx::raw_sql(
+            "CREATE TEMP TABLE repositories (id INT PRIMARY KEY, format TEXT); \
+             CREATE TEMP TABLE artifacts (id UUID PRIMARY KEY, repository_id INT, path TEXT, \
+                 version VARCHAR(255)); \
+             CREATE TEMP TABLE artifact_metadata (artifact_id UUID UNIQUE NOT NULL \
+                 REFERENCES artifacts(id) ON DELETE CASCADE, format TEXT, \
+                 metadata JSONB NOT NULL, properties JSONB DEFAULT '{}'); \
+             INSERT INTO repositories VALUES (1, 'maven'), (2, 'gradle'), (3, 'generic'); \
+             INSERT INTO artifacts SELECT lpad(n::text, 32, '0')::uuid, repo, path, version \
+             FROM (VALUES \
+                 (1, 1, 'com/acme/lib/1.0/lib-1.0.jar', 'acme'), \
+                 (2, 2, '/com/acme/lib/1.1/lib-1.1-src.tar.gz', NULL), \
+                 (3, 1, 'com/acme/lib/2.0-SNAPSHOT/lib-2.0-20260101.120000-1.pom', '2.0-SNAPSHOT'), \
+                 (4, 1, 'com/acme/lib/3.0/lib-3.0.jar', '3.0'), \
+                 (5, 1, 'com/acme/lib/4.0/lib-4.0.jar', '4.0'), \
+                 (6, 1, 'com/acme/lib/1.0/lib-1.0.jar.sha1', 'x'), \
+                 (7, 1, 'docs/a/b/readme.txt', 'x'), \
+                 (8, 1, 'com/acme/lib/maven-metadata.xml', 'x'), \
+                 (9, 3, 'com/acme/lib/1.0/lib-1.0.jar', 'x'), \
+                 (10, 1, repeat('g/', 1000) || 'lib/1.0/lib-1.0.jar', 'x'), \
+                 (11, 1, 'com/acme/a.b_c/1.0/a.b_c-1.0.jar', NULL), \
+                 (12, 1, 'com/acme/axb_c/1.0/a.b_c-1.0.jar', 'x'), \
+                 (13, 1, 'com/acme/sbt-foo_2.12_1.0/2.0.4/sbt-foo-2.0.4.jar', 'com'), \
+                 (14, 1, 'com/acme/lib/1.0/lib-1.00.jar', 'x'), \
+                 (15, 1, 'com/acme/lib/1.0/lib-1.0-.jar', 'x'), \
+                 (16, 1, 'com/acme/lib/5.0/lib-5.0.tar.gz', NULL), \
+                 (17, 1, 'com/acme/sbt-foo_2.12/1.0-SNAPSHOT/sbt-foo-1.0-20260101.120000-12-tests.jar', NULL), \
+                 (18, 1, 'com/acme/lib/1.0-SNAPSHOT/lib-1.0-SNAPSHOT-sources.jar', NULL)) \
+                 AS v (n, repo, path, version); \
+             INSERT INTO artifact_metadata (artifact_id, format, metadata, properties) \
+             SELECT lpad(n::text, 32, '0')::uuid, 'maven', m::jsonb, p::jsonb FROM (VALUES \
+                 (4, '{\"groupId\": \"kept\", \"artifactId\": \"kept\"}', '{}'), \
+                 (5, '{\"note\": 1}', '{\"k\": \"v\"}')) AS v (n, m, p);",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("fixture");
+
+        const MIGRATION: &str =
+            include_str!("../../../migrations/510_maven_missing_coordinates.sql");
+        for run in 1..=2 {
+            sqlx::raw_sql(MIGRATION)
+                .execute(&mut conn)
+                .await
+                .unwrap_or_else(|e| panic!("run {run}: {e}"));
+        }
+
+        type Row = (i32, i32, String, Option<String>, Option<serde_json::Value>);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT right(a.id::text, 4)::int, a.repository_id, a.path, a.version::text, \
+                 am.metadata || jsonb_build_object('props', am.properties) \
+             FROM artifacts a LEFT JOIN artifact_metadata am ON am.artifact_id = a.id ORDER BY a.id",
+        )
+        .fetch_all(&mut conn)
+        .await
+        .expect("read back");
+        assert_eq!(rows.len(), 18);
+
+        // The upload's own parser says what a repaired row has to hold.
+        let mut repaired = Vec::new();
+        for (id, repo, path, version, metadata) in rows {
+            if id == 4 {
+                let kept =
+                    serde_json::json!({"groupId": "kept", "artifactId": "kept", "props": {}});
+                assert_eq!((version.as_deref(), metadata), (Some("3.0"), Some(kept)));
+                continue;
+            }
+            let coords = crate::formats::maven::MavenHandler::parse_coordinates(&path);
+            // Sidecars and an index have no coordinates of their own; other
+            // formats and a path past the index size stay as they are.
+            let skipped = matches!(id, 6 | 8 | 10) || repo == 3;
+            let Some(coords) = coords.ok().filter(|_| !skipped) else {
+                assert_eq!((version.as_deref(), metadata), (Some("x"), None), "{path}");
+                continue;
+            };
+            let mut expected = serde_json::json!({"groupId": coords.group_id,
+                "artifactId": coords.artifact_id, "version": coords.version,
+                "extension": coords.extension, "props": {}});
+            if let Some(classifier) = coords.classifier {
+                expected["classifier"] = classifier.into();
+            }
+            if id == 5 {
+                expected["note"] = 1.into();
+                expected["props"] = serde_json::json!({"k": "v"});
+            }
+            assert_eq!(version.as_ref(), Some(&coords.version), "{path}");
+            assert_eq!(metadata, Some(expected), "{path}");
+            repaired.push(id);
+        }
+        assert_eq!(repaired, [1, 2, 3, 5, 11, 13, 16, 17, 18]);
+    }
+
     async fn deploy(fx: &tdh::Fixture, version: &str) {
         let dir = format!("{GROUP}/lib/{version}");
         put(fx, &format!("{dir}/lib-{version}.pom"), pom(version)).await;
