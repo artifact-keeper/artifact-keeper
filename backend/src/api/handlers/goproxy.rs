@@ -2158,7 +2158,7 @@ fn go_zip_identity(
     bytes: &Bytes,
 ) -> crate::api::handlers::proxy_scan_archive::ArchiveIdentity {
     use crate::api::handlers::proxy_scan_archive::ArchiveIdentity;
-    match go_zip_mismatch(module, version, bytes) {
+    match go_zip_mismatch(module, version, &mut std::io::Cursor::new(&bytes[..])) {
         Some(refusal) => refusal,
         None => ArchiveIdentity::coordinate_pinned(
             crate::services::scanner_service::ComponentEcosystem::Go,
@@ -2168,18 +2168,18 @@ fn go_zip_identity(
     }
 }
 
-/// How `bytes` fails to be the module zip of `module@version`, or `None` when
+/// How `zip` fails to be the module zip of `module@version`, or `None` when
 /// it is one: a readable zip whose every entry is under `module@version/` and
 /// whose `go.mod`, if it has one, declares `module`.
-fn go_zip_mismatch(
+fn go_zip_mismatch<R: std::io::Read + std::io::Seek>(
     module: &str,
     version: &str,
-    bytes: &Bytes,
+    zip: &mut R,
 ) -> Option<crate::api::handlers::proxy_scan_archive::ArchiveIdentity> {
     use crate::api::handlers::proxy_scan_archive::{
-        read_zip_entry, zip_entry_names, ArchiveIdentity,
+        read_zip_entry_from, zip_entry_names_from, ArchiveIdentity,
     };
-    let Some(names) = zip_entry_names(bytes) else {
+    let Some(names) = zip_entry_names_from(&mut *zip) else {
         return Some(ArchiveIdentity::Unreadable(
             "not a readable module zip".to_string(),
         ));
@@ -2193,7 +2193,7 @@ fn go_zip_mismatch(
             "entry {stray:?} is not under {prefix}"
         )));
     }
-    match read_zip_entry(bytes, &format!("{prefix}go.mod")) {
+    match read_zip_entry_from(zip, &format!("{prefix}go.mod")) {
         Err(e) => Some(ArchiveIdentity::Unreadable(e)),
         Ok(None) => None,
         Ok(Some(body)) => match go_mod_module_path(&body) {
@@ -2212,14 +2212,19 @@ fn go_zip_mismatch(
 /// or `None` when it is. On top of [`go_zip_mismatch`] it holds the zip to
 /// the path rules of Go's own `zip.CheckZip`: no entry path twice, also when
 /// only the case differs, and no empty, `.` or `..` element or backslash
-/// after the `module@version/` prefix.
-pub(crate) fn go_upload_zip_refusal(module: &str, version: &str, body: &Bytes) -> Option<String> {
-    use crate::api::handlers::proxy_scan_archive::{zip_entry_names, ArchiveIdentity};
+/// after the `module@version/` prefix. Only the central directory and the
+/// `go.mod` are read, never the whole zip.
+fn go_upload_zip_refusal<R: std::io::Read + std::io::Seek>(
+    module: &str,
+    version: &str,
+    mut zip: R,
+) -> Option<String> {
+    use crate::api::handlers::proxy_scan_archive::{zip_entry_names_from, ArchiveIdentity};
     let refuse = |why: String| Some(format!("not a module zip for {module}@{version}: {why}"));
-    if let Some(why) = crate::services::archive_entry_paths::zip_module_duplicate(body) {
+    if let Some(why) = crate::services::archive_entry_paths::zip_module_duplicate(&mut zip) {
         return refuse(why);
     }
-    match go_zip_mismatch(module, version, body) {
+    match go_zip_mismatch(module, version, &mut zip) {
         Some(ArchiveIdentity::Disagrees(why) | ArchiveIdentity::Unreadable(why)) => {
             return refuse(why)
         }
@@ -2227,7 +2232,7 @@ pub(crate) fn go_upload_zip_refusal(module: &str, version: &str, body: &Bytes) -
     }
     let prefix = format!("{module}@{version}/");
     let mut folded = std::collections::HashMap::new();
-    for name in zip_entry_names(body).unwrap_or_default() {
+    for name in zip_entry_names_from(&mut zip).unwrap_or_default() {
         let Some(rest) = name.strip_prefix(&prefix) else {
             continue;
         };
@@ -2255,7 +2260,7 @@ pub(crate) fn go_upload_zip_refusal(module: &str, version: &str, body: &Bytes) -
 
 /// Why a published `.mod` is not the go.mod of `module` (#7409), or `None`
 /// when it declares that module path.
-pub(crate) fn go_upload_mod_refusal(module: &str, version: &str, body: &[u8]) -> Option<String> {
+fn go_upload_mod_refusal(module: &str, version: &str, body: &[u8]) -> Option<String> {
     let why = match go_mod_module_path(body) {
         Some(declared) if declared == module => return None,
         Some(declared) => format!("it declares module {declared}"),
@@ -2269,46 +2274,55 @@ pub(crate) fn go_upload_mod_refusal(module: &str, version: &str, body: &[u8]) ->
 /// as (#7409): a row named `module` at `version` ending in `.zip` is the
 /// module zip, one ending in `.mod` its go.mod. `None` for every other row.
 /// A body over Go's own limits (500 MiB for a zip, 16 MiB for a go.mod) is
-/// refused before it is read.
+/// refused before it is read, and a zip is read in place, not into memory.
 pub(crate) async fn go_stored_file_refusal(
     artifact_path: &str,
     module: &str,
     version: Option<&str>,
     file: &std::path::Path,
 ) -> Option<String> {
-    const MAX_ZIP: u64 = 500 << 20;
-    const MAX_MOD: u64 = 16 << 20;
     let version = version?;
-    let (zip, max) = if artifact_path.ends_with(".zip") {
-        (true, MAX_ZIP)
-    } else if artifact_path.ends_with(".mod") {
-        (false, MAX_MOD)
-    } else {
+    let zip = artifact_path.ends_with(".zip");
+    if !zip && !artifact_path.ends_with(".mod") {
         return None;
-    };
-    let size = tokio::fs::metadata(file)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if size > max {
-        return Some(format!(
-            "not a module file for {module}@{version}: {size} bytes is over Go's {max} byte limit"
-        ));
     }
-    let body = match tokio::fs::read(file).await {
-        Ok(body) => Bytes::from(body),
-        Err(e) => return Some(format!("not a module file for {module}@{version}: {e}")),
-    };
     let (module, version) = (module.to_string(), version.to_string());
+    let file = file.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        if zip {
-            go_upload_zip_refusal(&module, &version, &body)
-        } else {
-            go_upload_mod_refusal(&module, &version, &body)
-        }
+        std::fs::File::open(file)
+            .map(std::io::BufReader::new)
+            .and_then(|file| go_module_file_refusal(zip, &module, &version, file))
+            .unwrap_or_else(|e| Some(format!("not a module file for {module}@{version}: {e}")))
     })
     .await
     .unwrap_or_else(|_| Some("module file check failed".to_string()))
+}
+
+/// [`go_stored_file_refusal`] for the opened `file`, a module zip when `zip`
+/// and a go.mod otherwise.
+fn go_module_file_refusal<R: std::io::Read + std::io::Seek>(
+    zip: bool,
+    module: &str,
+    version: &str,
+    mut file: R,
+) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    const MAX_ZIP: u64 = 500 << 20;
+    const MAX_MOD: u64 = 16 << 20;
+    let max = if zip { MAX_ZIP } else { MAX_MOD };
+    let size = file.seek(std::io::SeekFrom::End(0))?;
+    if size > max {
+        return Ok(Some(format!(
+            "not a module file for {module}@{version}: {size} bytes is over Go's {max} byte limit"
+        )));
+    }
+    file.rewind()?;
+    if zip {
+        return Ok(go_upload_zip_refusal(module, version, file));
+    }
+    let mut body = Vec::new();
+    file.take(MAX_MOD).read_to_end(&mut body)?;
+    Ok(go_upload_mod_refusal(module, version, &body))
 }
 
 /// The module path a `go.mod` declares: the first `module` directive, in
@@ -2640,7 +2654,7 @@ async fn upload_zip(
             .into_response());
     }
 
-    if let Some(refusal) = go_upload_zip_refusal(module, version, &body) {
+    if let Some(refusal) = go_upload_zip_refusal(module, version, std::io::Cursor::new(&body[..])) {
         return Err((StatusCode::BAD_REQUEST, refusal).into_response());
     }
 
@@ -5802,6 +5816,79 @@ mod hosted_semver_7409_tests {
         assert_eq!(
             latest, "200 OK v1.0.0",
             "the refused v9.9.9 must not rank first"
+        );
+    }
+
+    /// Counts the bytes read of a file, seeks aside.
+    struct CountedReads<R> {
+        inner: R,
+        read: u64,
+    }
+
+    impl<R: std::io::Read> std::io::Read for CountedReads<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl<R: std::io::Seek> std::io::Seek for CountedReads<R> {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// The chunked and REST paths check a module zip of up to 500 MiB: the
+    /// check reads its directory and go.mod, not the files in it, and still
+    /// refuses what the goproxy PUT refuses.
+    #[tokio::test]
+    async fn a_stored_module_zip_is_not_read_whole_7409() {
+        const MODULE: &str = "example.com/demo";
+        const VERSION: &str = "v1.0.0";
+        let big = vec![b'x'; 8 << 20];
+        let zip = |go_mod: &[u8]| {
+            zip_with(&[
+                ("example.com/demo@v1.0.0/go.mod", go_mod),
+                ("example.com/demo@v1.0.0/big.txt", &big[..]),
+            ])
+        };
+        let good = zip(b"module example.com/demo\n");
+        let other = zip(b"module example.com/other\n");
+
+        let mut counted = CountedReads {
+            inner: std::io::Cursor::new(&good[..]),
+            read: 0,
+        };
+        let refusal = super::go_module_file_refusal(true, MODULE, VERSION, &mut counted)
+            .expect("an in-memory file reads");
+        assert_eq!(refusal, None);
+        assert!(
+            counted.read < 1 << 20,
+            "read {} of {} bytes",
+            counted.read,
+            good.len()
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("module.zip");
+        let mut verdicts = Vec::new();
+        for body in [&good, &other] {
+            std::fs::write(&file, body).expect("write zip");
+            verdicts.push(
+                super::go_stored_file_refusal("v1.0.0.zip", MODULE, Some(VERSION), &file).await,
+            );
+        }
+        assert_eq!(
+            verdicts,
+            [
+                None,
+                Some(
+                    "not a module zip for example.com/demo@v1.0.0: \
+                     go.mod declares module example.com/other"
+                        .to_string()
+                )
+            ]
         );
     }
 

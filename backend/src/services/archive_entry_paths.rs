@@ -40,7 +40,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use sha2::{Digest, Sha256};
 
@@ -348,22 +348,30 @@ fn moves_later_members<R: Read>(entry: &mut tar::Entry<'_, R>) -> bool {
 /// The raw names of a zip's central-directory records, in order, one per
 /// record (the zip crate keeps only the last record of a repeated name).
 /// `None` when the directory cannot be walked.
-fn zip_central_names(bytes: &[u8], start: u64) -> Option<Vec<String>> {
-    let mut pos = usize::try_from(start).ok()?;
+fn zip_central_names<R: Read + Seek>(zip: &mut R, start: u64) -> Option<Vec<String>> {
+    zip.seek(SeekFrom::Start(start)).ok()?;
     let mut names = Vec::new();
-    while bytes.get(pos..pos + 4) == Some(&ZIP_CENTRAL_HEADER_SIG[..]) {
+    loop {
+        let mut header = [0u8; ZIP_CENTRAL_HEADER_LEN];
+        let (sig, fields) = header.split_at_mut(ZIP_CENTRAL_HEADER_SIG.len());
+        match zip.read_exact(sig) {
+            Ok(()) if *sig == ZIP_CENTRAL_HEADER_SIG => {}
+            Ok(()) => return Some(names),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Some(names),
+            Err(_) => return None,
+        }
         if names.len() as u64 > MAX_SCAN_EXTRACTED_ENTRIES {
             return None;
         }
-        let header = bytes.get(pos..pos + ZIP_CENTRAL_HEADER_LEN)?;
-        let field = |at: usize| usize::from(u16::from_le_bytes([header[at], header[at + 1]]));
+        zip.read_exact(fields).ok()?;
+        let field = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
         let (name_len, extra_len, comment_len) = (field(28), field(30), field(32));
-        let name_start = pos + ZIP_CENTRAL_HEADER_LEN;
-        let name = bytes.get(name_start..name_start + name_len)?;
-        names.push(String::from_utf8_lossy(name).into_owned());
-        pos = name_start + name_len + extra_len + comment_len;
+        let mut name = vec![0u8; usize::from(name_len)];
+        zip.read_exact(&mut name).ok()?;
+        names.push(String::from_utf8_lossy(&name).into_owned());
+        let skipped = u64::from(extra_len) + u64::from(comment_len);
+        std::io::copy(&mut zip.by_ref().take(skipped), &mut std::io::sink()).ok()?;
     }
-    Some(names)
 }
 
 fn is_dir_name(name: &str) -> bool {
@@ -375,7 +383,7 @@ fn is_dir_name(name: &str) -> bool {
 /// a `.conda`) more than one info payload, or two payload entries at one path.
 fn zip_duplicate(filename: &str, bytes: &[u8], budget: u64) -> Option<String> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
-    if let Some(dup) = zip_entry_duplicate(bytes, &archive).ok()? {
+    if let Some(dup) = zip_entry_duplicate(archive.clone()).ok()? {
         return Some(dup);
     }
     if !filename.to_ascii_lowercase().ends_with(".conda") {
@@ -391,15 +399,16 @@ fn zip_duplicate(filename: &str, bytes: &[u8], budget: u64) -> Option<String> {
 /// directory record and by decoded name, or `Err` when the walk cannot
 /// finish (more than [`MAX_SCAN_EXTRACTED_ENTRIES`] entries, or a name that
 /// cannot be read).
-fn zip_entry_duplicate(
-    bytes: &[u8],
-    archive: &zip::ZipArchive<Cursor<&[u8]>>,
-) -> Result<Option<String>, ()> {
+fn zip_entry_duplicate<R: Read + Seek>(archive: zip::ZipArchive<R>) -> Result<Option<String>, ()> {
     if archive.len() as u64 > MAX_SCAN_EXTRACTED_ENTRIES {
         return Err(());
     }
+    let start = archive.central_directory_start();
+    let decoded_names = (0..archive.len())
+        .map(|i| Some(archive.name_for_index(i)?.ok()?.into_owned()))
+        .collect::<Option<Vec<_>>>();
     let mut records = Tree::new();
-    for name in zip_central_names(bytes, archive.central_directory_start()).ok_or(())? {
+    for name in zip_central_names(&mut archive.into_inner(), start).ok_or(())? {
         if is_dir_name(&name) {
             records.add_dir();
         } else if let Some(dup) = records.add(&name)? {
@@ -407,8 +416,7 @@ fn zip_entry_duplicate(
         }
     }
     let mut decoded = Tree::new();
-    for i in 0..archive.len() {
-        let name = archive.name_for_index(i).ok_or(())?.map_err(|_| ())?;
+    for name in decoded_names.ok_or(())? {
         if !is_dir_name(&name) {
             if let Some(dup) = decoded.add(&name)? {
                 return Ok(Some(dup));
@@ -418,18 +426,40 @@ fn zip_entry_duplicate(
     Ok(None)
 }
 
+/// What [`zip_module_duplicate`] reads of a module zip at most. It reads the
+/// central directory twice, so a directory up to half of this passes.
+const MAX_MODULE_ZIP_DIRECTORY_READ: u64 = 128 * 1024 * 1024;
+
 /// Why a Go module zip fails the duplicate walk (#7409): two entries at one
 /// path, or a zip the walk cannot finish, which is refused rather than let
-/// through. Only the zip walk runs, a module zip is never a tar.
-pub(crate) fn zip_module_duplicate(bytes: &[u8]) -> Option<String> {
-    let Ok(archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
-        return Some("not a readable zip".to_string());
-    };
-    match zip_entry_duplicate(bytes, &archive) {
-        Ok(dup) => dup.map(|path| format!("entry {path:?} appears twice")),
-        Err(()) => Some(format!(
+/// through. Only the zip walk runs, a module zip is never a tar. Reads the
+/// central directory only, up to [`MAX_MODULE_ZIP_DIRECTORY_READ`].
+pub(crate) fn zip_module_duplicate<R: Read + Seek>(zip: R) -> Option<String> {
+    zip_module_duplicate_limited(zip, MAX_MODULE_ZIP_DIRECTORY_READ)
+}
+
+/// `_limited` seam for [`zip_module_duplicate`].
+fn zip_module_duplicate_limited<R: Read + Seek>(mut zip: R, max_read: u64) -> Option<String> {
+    let unwalkable = || {
+        Some(format!(
             "more than {MAX_SCAN_EXTRACTED_ENTRIES} entries or an unreadable entry name"
-        )),
+        ))
+    };
+    if bounded_archive::check_declared_zip_entry_count_limited(&mut zip, MAX_SCAN_EXTRACTED_ENTRIES)
+        .is_err()
+    {
+        return unwalkable();
+    }
+    let Ok(archive) = zip::ZipArchive::new(bounded_archive::budgeted_seekable(zip, max_read))
+    else {
+        return Some(format!(
+            "not a readable zip, or its central directory is over {} bytes",
+            max_read / 2
+        ));
+    };
+    match zip_entry_duplicate(archive) {
+        Ok(dup) => dup.map(|path| format!("entry {path:?} appears twice")),
+        Err(()) => unwalkable(),
     }
 }
 
@@ -1232,6 +1262,18 @@ mod tests {
             &[("pkg-1.0/PKG-INFO", b"Name: pkg\nVersion: 1.0\n")],
         );
         assert_eq!(duplicated_entry_path("pkg-1.0.tar.gz", &gz(&tar)), None);
+    }
+
+    /// #7409: opening a module zip loads its whole central directory, so one
+    /// too large to hold is refused while it is read.
+    #[test]
+    fn a_module_zip_with_an_oversized_directory_is_refused_7409() {
+        let names: Vec<String> = (0..64).map(|i| format!("m@v1.0.0/{i:01000}")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), GOOD)).collect();
+        let zip = zip_with(&entries);
+        let check = |max_read| zip_module_duplicate_limited(Cursor::new(&zip[..]), max_read);
+        assert_eq!(check(1 << 20), None);
+        assert!(check(32 * 1024).is_some());
     }
 
     #[test]
