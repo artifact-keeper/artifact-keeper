@@ -611,6 +611,56 @@ pub fn conjunctive_spdx_expression(term: &str) -> Option<String> {
     Some(out)
 }
 
+/// Canonical conjunctive terms of `license`, or `None` when it is not a plain
+/// conjunction (#7417).
+///
+/// A conjunction is flattened to its canonical operands: parentheses are
+/// dropped (`AND` is associative and `WITH` binds tighter), and each operand
+/// is rewritten as [`canonical_operand`] does. A lone id or an opaque
+/// `LicenseRef-...` returns `None` so callers treat the whole field as one
+/// indivisible term; an `OR` expression returns `None` so a choice between
+/// arms is never flattened into terms that all apply.
+pub(crate) fn conjunctive_terms(license: &str) -> Option<Vec<String>> {
+    let trimmed = license.trim();
+    if trimmed.chars().count() > LICENSE_TERM_INPUT_CAP {
+        return None;
+    }
+    let tokens = tokenize_spdx_expression(trimmed)?;
+    if tokens.iter().any(|t| matches!(t, SpdxToken::Or)) || !is_compound_spdx_expression(trimmed) {
+        return None;
+    }
+    let mut terms = Vec::new();
+    let mut current = String::new();
+    let mut after_with = false;
+    for token in &tokens {
+        match token {
+            SpdxToken::And => {
+                if !current.is_empty() {
+                    terms.push(std::mem::take(&mut current));
+                }
+            }
+            SpdxToken::With => {
+                current.push_str(" WITH ");
+                after_with = true;
+            }
+            SpdxToken::Term(t) => {
+                let piece = if after_with {
+                    (*t).to_string()
+                } else {
+                    canonical_operand(t)
+                };
+                current.push_str(&piece);
+                after_with = false;
+            }
+            SpdxToken::Open | SpdxToken::Close | SpdxToken::Or => {}
+        }
+    }
+    if !current.is_empty() {
+        terms.push(current);
+    }
+    (!terms.is_empty()).then_some(terms)
+}
+
 /// One license operand of an expression in canonical form (#6379): a
 /// listed id (with an optional `+`) in its canonical case, a `LicenseRef-`
 /// or `DocumentRef-` reference as written, anything else wrapped as
@@ -864,6 +914,40 @@ mod tests {
         let over = format!("{at_cap} AND ISC AND Zlib");
         assert!(over.len() > LICENSE_TERM_INPUT_CAP);
         assert_eq!(conjunctive_spdx_expression(&over), None);
+    }
+
+    /// #7417: terms are canonical conjunctive operands, and nothing that is
+    /// not a plain conjunction is split (so an `OR` is never widened).
+    #[test]
+    fn conjunctive_terms_flattens_without_widening_7417() {
+        assert_eq!(
+            conjunctive_terms("MIT AND LicenseRef-PSF-2.0 AND ISC"),
+            Some(vec![
+                "MIT".to_string(),
+                "LicenseRef-PSF-2.0".to_string(),
+                "ISC".to_string()
+            ])
+        );
+        assert_eq!(
+            conjunctive_terms("(MIT WITH Classpath-exception-2.0) AND mit AND Acme-EULA"),
+            Some(vec![
+                "MIT WITH Classpath-exception-2.0".to_string(),
+                "MIT".to_string(),
+                "LicenseRef-Acme-EULA".to_string()
+            ])
+        );
+        for opaque in [
+            "ISC",
+            "LicenseRef-Proprietary",
+            "MIT OR Apache-2.0",
+            "MIT AND (ISC OR Zlib)",
+            "GPL v2 and MIT",
+            "",
+        ] {
+            assert_eq!(conjunctive_terms(opaque), None, "{opaque:?}");
+        }
+        let over = format!("MIT{}", " AND MIT".repeat(LICENSE_TERM_INPUT_CAP));
+        assert_eq!(conjunctive_terms(&over), None);
     }
 
     #[test]
