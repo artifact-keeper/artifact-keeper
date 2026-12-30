@@ -277,7 +277,9 @@ pub struct CreateRepositoryRequest {
     /// When true, uploads to Generic/Mlmodel repos append immutable revisions
     /// to `artifact_versions` instead of overwriting (#2367). Defaults to false.
     pub versioning_enabled: bool,
-    /// Custom format key for WASM plugin handlers (e.g. "rpm-custom").
+    /// Custom format key for WASM plugin handlers (e.g. "rpm-custom"). Must
+    /// name an enabled plugin handler; it does not replace the check that
+    /// `format` itself is enabled.
     pub format_key: Option<String>,
     /// Optional project to assign the repository to at creation (#2472).
     /// `None` leaves the repository unassigned (legacy behavior).
@@ -366,8 +368,10 @@ pub enum RepoVisibility {
     /// Repo-scoped API token: visibility is restricted to exactly the set of
     /// repository IDs the token is allowed to access. Unlike [`Self::User`],
     /// this does NOT widen to public repos or to all of the owner's grants —
-    /// the listing must reflect only the token's scope. The IDs were already
-    /// validated against the owner's access when the token was minted.
+    /// the listing must reflect only the token's scope. The IDs are NOT
+    /// validated against the owner's access when the token is minted (a
+    /// selector may name any repository), so `list_repositories` narrows
+    /// them to what the owner lists first (GHSA-gj2p-hv3v-g2cr).
     Ids(Vec<Uuid>),
 }
 
@@ -1014,6 +1018,15 @@ pub(crate) fn should_reject_disabled_format(format_enabled: Option<bool>) -> boo
     format_enabled == Some(false)
 }
 
+fn reject_disabled_format(format_key: &str, format_enabled: Option<bool>) -> Result<()> {
+    if should_reject_disabled_format(format_enabled) {
+        return Err(AppError::Validation(format!(
+            "Format handler '{format_key}' is disabled. Enable it before creating repositories."
+        )));
+    }
+    Ok(())
+}
+
 /// Pure parse of a user-supplied format string into a built-in
 /// [`RepositoryFormat`] variant. Returns `None` for strings that do not match
 /// any built-in variant; callers are expected to fall back to the
@@ -1276,8 +1289,8 @@ impl RepositoryService {
     ///
     /// 1. If `s` matches a built-in variant (see [`parse_format_str`]), return
     ///    `(variant, None)`.
-    /// 2. Otherwise look up `s` in `format_handlers` (lower-cased). If the row
-    ///    exists and `is_enabled = true`, return
+    /// 2. Otherwise look up `s` (lower-cased) among the plugin rows of
+    ///    `format_handlers`. If the row exists and `is_enabled = true`, return
     ///    `(RepositoryFormat::Generic, Some(format_key))`: the repo is stored
     ///    as Generic but the custom plugin key is preserved so the runtime
     ///    plugin dispatcher can route requests to it.
@@ -1294,12 +1307,7 @@ impl RepositoryService {
             return Ok((builtin, None));
         }
         let format_lower = s.to_lowercase();
-        let is_enabled: Option<bool> =
-            sqlx::query_scalar("SELECT is_enabled FROM format_handlers WHERE format_key = $1")
-                .bind(&format_lower)
-                .fetch_optional(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
+        let is_enabled: Option<bool> = self.plugin_handler_enabled(&format_lower).await?;
         match is_enabled {
             Some(true) => Ok((RepositoryFormat::Generic, Some(format_lower))),
             Some(false) => Err(AppError::Validation(format!(
@@ -1308,6 +1316,72 @@ impl RepositoryService {
             ))),
             None => Err(AppError::Validation(format!("Invalid format: {}", s))),
         }
+    }
+
+    /// Whether the plugin handler `key` is enabled; `None` when no plugin has
+    /// that key. A built-in handler's key (`oci`) is not a plugin's.
+    async fn plugin_handler_enabled(&self, key: &str) -> Result<Option<bool>> {
+        sqlx::query_scalar(
+            "SELECT is_enabled FROM format_handlers \
+             WHERE format_key = $1 AND handler_type = 'wasm'",
+        )
+        .bind(key)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Refuse a repository whose format handler is disabled (T044), or whose
+    /// `format_key` names no enabled plugin. Returns the plugin's key, the only
+    /// `format_key` that may be stored.
+    ///
+    /// A built-in format's key is refused even when it repeats `format`: uploads
+    /// go to whatever plugin is bound to the stored key.
+    ///
+    /// `format_key` comes from the request unless `format` itself named a
+    /// plugin, so it never stands in for the built-in format's own check.
+    ///
+    /// This is the only place a disabled handler is enforced: serving an
+    /// existing repository does not read `is_enabled`. A handler disabled
+    /// between this check and the insert still gets the new repository.
+    async fn check_format_enabled(
+        &self,
+        format: &RepositoryFormat,
+        format_key: Option<&str>,
+    ) -> Result<Option<String>> {
+        // A blank key selects no plugin.
+        let plugin = format_key.filter(|key| !key.trim().is_empty());
+
+        if let Some(key) = plugin {
+            if crate::formats::get_core_handler(&key.trim().to_lowercase()).is_some() {
+                return Err(AppError::Validation(format!(
+                    "Invalid format_key: '{key}' is a built-in format, not a plugin. \
+                     Set `format` only."
+                )));
+            }
+            let enabled = self.plugin_handler_enabled(key).await?;
+            if enabled.is_none() {
+                return Err(AppError::Validation(format!(
+                    "Invalid format_key: no plugin format handler is named '{key}'"
+                )));
+            }
+            reject_disabled_format(key, enabled)?;
+            // A plugin repository is stored as Generic (see `resolve_format`),
+            // so the plugin's own row is the one that decides.
+            if *format == RepositoryFormat::Generic {
+                return Ok(Some(key.to_string()));
+            }
+        }
+
+        let built_in = format_handler_key(format);
+        let enabled: Option<bool> =
+            sqlx::query_scalar("SELECT is_enabled FROM format_handlers WHERE format_key = $1")
+                .bind(&built_in)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        reject_disabled_format(&built_in, enabled)?;
+        Ok(plugin.map(str::to_string))
     }
 
     /// Create a new repository
@@ -1357,43 +1431,9 @@ impl RepositoryService {
         // Validate remote repository has upstream URL and it is safe to contact
         validate_remote_upstream(&req.repo_type, &req.upstream_url, &req.format)?;
 
-        // Check if format handler is enabled (T044).
-        //
-        // Two cases:
-        //  * Built-in format (req.format_key = None): check the row keyed by
-        //    the canonical enum name (e.g. "maven").
-        //  * Plugin format (req.format_key = Some(plugin_key)): the caller
-        //    resolved this via `resolve_format`, which already issued its own
-        //    SELECT against `format_handlers`. The re-check below is
-        //    intentional: we re-read `is_enabled` under our own SELECT to
-        //    narrow the TOCTOU window opened by resolve_format.
-        //
-        // Note: this re-check NARROWS but does not eliminate the TOCTOU window
-        // between resolve_format() and insert. A plugin disabled between the two
-        // SELECTs could still produce a repo bound to a now-disabled plugin, but
-        // (1) request-time format dispatch reads `format_handlers` per request, so
-        // the bound repo fails subsequent operations cleanly, and (2) plugin
-        // install/disable is admin-only, so the race is bounded by admin actions.
-        // A true single-tx fix with SELECT FOR SHARE is tracked as a v1.2.1
-        // hardening follow-up.
-        let format_key = req
-            .format_key
-            .clone()
-            .unwrap_or_else(|| format_handler_key(&req.format));
-        let format_enabled: Option<bool> =
-            sqlx::query_scalar("SELECT is_enabled FROM format_handlers WHERE format_key = $1")
-                .bind(&format_key)
-                .fetch_optional(&self.db)
-                .await
-                .map_err(|e| AppError::Database(e.to_string()))?;
-
-        // If format handler exists and is disabled, reject repository creation
-        if should_reject_disabled_format(format_enabled) {
-            return Err(AppError::Validation(format!(
-                "Format handler '{}' is disabled. Enable it before creating repositories.",
-                format_key
-            )));
-        }
+        let plugin_key = self
+            .check_format_enabled(&req.format, req.format_key.as_deref())
+            .await?;
 
         // ak-4q87: wrap INSERT + optional `format_key` UPDATE in a single
         // transaction so a failure of the UPDATE rolls back the INSERT.
@@ -1450,7 +1490,7 @@ impl RepositoryService {
             Ok(repo) => {
                 // Set custom format_key for WASM plugin handlers. Runs inside
                 // the same tx so an UPDATE failure rolls back the INSERT.
-                if let Some(ref fk) = req.format_key {
+                if let Some(ref fk) = plugin_key {
                     sqlx::query("UPDATE repositories SET format_key = $1 WHERE id = $2")
                         .bind(fk)
                         .bind(repo.id)
@@ -2198,8 +2238,12 @@ impl RepositoryService {
         if result.rows_affected() == 0 {
             return Err(AppError::NotFound("Repository not found".to_string()));
         }
+        self.remove_from_search_index(id);
+        Ok(())
+    }
 
-        // Remove repository from search index (non-blocking)
+    /// Remove a deleted repository from the search index (non-blocking).
+    pub fn remove_from_search_index(&self, id: Uuid) {
         if let Some(ref search) = self.search_service {
             let search = search.clone();
             let repo_id_str = id.to_string();
@@ -2213,8 +2257,6 @@ impl RepositoryService {
                 }
             });
         }
-
-        Ok(())
     }
 
     /// Add a member repository to a virtual repository.
@@ -6469,11 +6511,22 @@ mod tests {
             let suffix = format!("{}", uuid::Uuid::new_v4().simple());
             let service = RepositoryService::new(pool.clone());
             let mut req = make_create_req(&suffix, RepositoryFormat::Generic);
-            req.format_key = Some("wasm:custom-handler".to_string());
-            let repo = service
-                .create(req)
-                .await
-                .expect("create with format_key should commit");
+            let format_key = format!("wasm:{suffix}");
+            sqlx::query(
+                "INSERT INTO format_handlers (format_key, handler_type, display_name) \
+                 VALUES ($1, 'wasm', 'test handler')",
+            )
+            .bind(&format_key)
+            .execute(&pool)
+            .await
+            .expect("insert plugin handler");
+            req.format_key = Some(format_key.clone());
+            let created = service.create(req).await;
+            let _ = sqlx::query("DELETE FROM format_handlers WHERE format_key = $1")
+                .bind(&format_key)
+                .execute(&pool)
+                .await;
+            let repo = created.expect("create with format_key should commit");
 
             let stored: Option<String> =
                 sqlx::query_scalar("SELECT format_key FROM repositories WHERE id = $1")
@@ -6481,7 +6534,7 @@ mod tests {
                     .fetch_one(&pool)
                     .await
                     .expect("fetch format_key");
-            assert_eq!(stored.as_deref(), Some("wasm:custom-handler"));
+            assert_eq!(stored, Some(format_key));
 
             cleanup_repo(&pool, repo.id).await;
         }

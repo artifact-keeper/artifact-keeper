@@ -13,7 +13,9 @@ use uuid::Uuid;
 use crate::api::validation::validate_outbound_sso_url;
 use crate::error::{AppError, Result};
 use crate::models::access_scope::AccessScope;
+use crate::services::auth_service::is_token_invalidated_replica_safe;
 use crate::services::encryption::{decrypt_credentials, encrypt_credentials};
+use crate::services::oidc_env_bootstrap::ENV_OWNED_KEYS_MARKER;
 
 /// A consumed download ticket: who minted it, what for, the path it is bound
 /// to, and the repository restriction of the minting credential.
@@ -25,6 +27,95 @@ pub struct DownloadTicket {
     /// `None` for a ticket minted before its scope was recorded
     /// (GHSA-2mfv-xg68-gq4p); redemption refuses those.
     pub repo_scope: Option<AccessScope>,
+}
+
+/// The credential a download ticket is minted with (GHSA-232w-gqv5-g79g). The
+/// ticket ends with it: redemption refuses a ticket whose API token was
+/// revoked, deleted or expired, whose session signed out, or that is older
+/// than the owner's last credential change.
+///
+/// Built by `api::middleware::auth::ticket_minter` for the request in flight.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TicketMinter {
+    /// The API token that minted the ticket.
+    pub api_token_id: Option<Uuid>,
+    /// The families that end the access token that minted the ticket
+    /// (`Claims::session_families`). One of them can be the id of an API token
+    /// that the access token was exchanged from.
+    pub session_family_ids: Vec<Uuid>,
+    /// The issued-at of that access token, in milliseconds. `None` for a
+    /// password, whose ticket is as old as its row.
+    pub credential_iat_ms: Option<i64>,
+}
+
+/// An unexpired `download_tickets` row. Every reader of a ticket turns it into
+/// a [`DownloadTicket`] through [`TicketRow::admit`] and nowhere else, so none
+/// can skip the check of the minting credential (GHSA-232w-gqv5-g79g).
+#[derive(FromRow)]
+struct TicketRow {
+    user_id: Uuid,
+    purpose: String,
+    resource_path: Option<String>,
+    created_at: DateTime<Utc>,
+    scope_recorded: bool,
+    allowed_repo_ids: Option<Vec<Uuid>>,
+    api_token_id: Option<Uuid>,
+    session_family_ids: Option<Vec<Uuid>>,
+    credential_iat_ms: Option<i64>,
+}
+
+impl TicketRow {
+    /// The ticket of `row`, unless there is none or the credential that minted
+    /// it has ended (see [`TicketMinter`]); both get the same answer. The state
+    /// of the API token and of the session is read from their rows, so a
+    /// revocation on another replica counts at once.
+    async fn admit(row: Option<Self>, pool: &PgPool) -> Result<DownloadTicket> {
+        let invalid = || AppError::Authentication("Invalid or expired download ticket".into());
+        let row = row.ok_or_else(invalid)?;
+
+        let minter_live: bool = sqlx::query_scalar(
+            r#"SELECT ($1::uuid IS NULL OR EXISTS (
+                   SELECT 1 FROM api_tokens
+                   WHERE id = $1
+                     AND revoked_at IS NULL
+                     AND (expires_at IS NULL OR expires_at > NOW())
+               )) AND NOT EXISTS (
+                   SELECT 1 FROM session_family_revocations WHERE family_id = ANY($2)
+               ) AND NOT EXISTS (
+                   SELECT 1 FROM api_tokens
+                   WHERE id = ANY($2)
+                     AND (revoked_at IS NOT NULL OR expires_at <= NOW())
+               )"#,
+        )
+        .bind(row.api_token_id)
+        .bind(row.session_family_ids.as_deref())
+        .fetch_one(pool)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        if !minter_live {
+            return Err(invalid());
+        }
+
+        // A password change, reset or TOTP change ends the sessions of the
+        // user, and with them their tickets. API tokens survive those events.
+        if row.api_token_id.is_none() {
+            let issued_at_ms = row
+                .credential_iat_ms
+                .unwrap_or_else(|| row.created_at.timestamp_millis());
+            if is_token_invalidated_replica_safe(pool, row.user_id, issued_at_ms).await? {
+                return Err(invalid());
+            }
+        }
+
+        Ok(DownloadTicket {
+            user_id: row.user_id,
+            purpose: row.purpose,
+            resource_path: row.resource_path,
+            repo_scope: row
+                .scope_recorded
+                .then(|| AccessScope::from(row.allowed_repo_ids)),
+        })
+    }
 }
 
 /// Validate an OIDC `issuer_url` against the SSO outbound-URL SSRF guard
@@ -730,6 +821,18 @@ pub fn merge_attribute_mapping(
     }
 }
 
+/// Drop the env bootstrap's ownership marker from an OIDC `attribute_mapping`.
+///
+/// The marker is server-side bookkeeping for the `OIDC_*` reconcile (#3507),
+/// not a claim mapping, so the admin API neither returns it nor accepts it
+/// (#7506)
+pub fn without_env_owned_marker(mut mapping: serde_json::Value) -> serde_json::Value {
+    if let Some(map) = mapping.as_object_mut() {
+        map.remove(ENV_OWNED_KEYS_MARKER);
+    }
+    mapping
+}
+
 // ---------------------------------------------------------------------------
 // Service implementation
 // ---------------------------------------------------------------------------
@@ -777,6 +880,23 @@ impl AuthConfigService {
         .ok_or_else(|| AppError::NotFound(format!("OIDC config {id} not found")))?;
 
         Ok(Self::oidc_row_to_response(row))
+    }
+
+    /// The stored `attribute_mapping` of one OIDC provider, env ownership
+    /// marker included, for the `OIDC_*` reconcile. Every API response drops
+    /// the marker (#7506)
+    pub async fn get_oidc_stored_attribute_mapping(
+        pool: &PgPool,
+        id: Uuid,
+    ) -> Result<serde_json::Value> {
+        sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT attribute_mapping FROM oidc_configs WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to get OIDC config: {e}")))?
+        .ok_or_else(|| AppError::NotFound(format!("OIDC config {id} not found")))
     }
 
     /// Internal helper that returns the decrypted client secret.
@@ -892,6 +1012,10 @@ impl AuthConfigService {
         validate_oidc_issuer(&issuer_url)?;
         let client_id = req.client_id.unwrap_or(existing.client_id);
         let scopes = req.scopes.unwrap_or(existing.scopes);
+        let stored_marker = existing
+            .attribute_mapping
+            .get(ENV_OWNED_KEYS_MARKER)
+            .cloned();
         // Issue #1191: deep-merge attribute_mapping by default. Callers that
         // want the legacy wholesale-replace behavior must opt in.
         let mut attribute_mapping = match req.attribute_mapping {
@@ -899,6 +1023,12 @@ impl AuthConfigService {
             Some(patch) => merge_attribute_mapping(&existing.attribute_mapping, &patch),
             None => existing.attribute_mapping,
         };
+        // An admin API client never sees the env ownership marker (#7506), so
+        // its wholesale replace keeps the stored one. Only the env bootstrap,
+        // which sends a new marker, changes it
+        if let (Some(map), Some(marker)) = (attribute_mapping.as_object_mut(), stored_marker) {
+            map.entry(ENV_OWNED_KEYS_MARKER).or_insert(marker);
+        }
         if let Some(group) = req.admin_group {
             if let Some(map) = attribute_mapping.as_object_mut() {
                 map.insert("admin_group".to_string(), serde_json::Value::String(group));
@@ -1089,7 +1219,7 @@ impl AuthConfigService {
             client_id: row.client_id,
             has_secret: !row.client_secret_encrypted.is_empty(),
             scopes: row.scopes,
-            attribute_mapping: row.attribute_mapping,
+            attribute_mapping: without_env_owned_marker(row.attribute_mapping),
             is_enabled: row.is_enabled,
             auto_create_users: row.auto_create_users,
             pkce_enabled: row.pkce_enabled,
@@ -2135,6 +2265,42 @@ impl AuthConfigService {
         Ok(session)
     }
 
+    /// [`Self::validate_sso_session`] for a pending request that must have
+    /// been started at one provider: the row is consumed only when its
+    /// `provider_type` and `provider_id` match, so a state started at another
+    /// provider (another SAML configuration, or an OIDC login) is neither
+    /// accepted nor used up (GHSA-rppm-2gv9-j7rr).
+    pub async fn consume_sso_session_for_provider(
+        executor: impl sqlx::PgExecutor<'_>,
+        state: &str,
+        provider_type: &str,
+        provider_id: Uuid,
+    ) -> Result<SsoSession> {
+        let session = sqlx::query_as::<_, SsoSession>(
+            r#"
+            DELETE FROM sso_sessions
+            WHERE state = $1 AND provider_type = $2 AND provider_id = $3
+            RETURNING id, provider_type, provider_id, state, nonce, pkce_code_verifier,
+                      created_at, expires_at
+            "#,
+        )
+        .bind(state)
+        .bind(provider_type)
+        .bind(provider_id)
+        .fetch_optional(executor)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to validate SSO session: {e}")))?
+        .ok_or_else(|| AppError::Authentication("Invalid or expired SSO state".to_string()))?;
+
+        if session.expires_at < Utc::now() {
+            return Err(AppError::Authentication(
+                "SSO session has expired".to_string(),
+            ));
+        }
+
+        Ok(session)
+    }
+
     /// Remove expired SSO sessions: the login state of SSO flows that were
     /// started but never completed (#6657). Deletes in batches of
     /// `batch_size` rows, one short statement each, until none are left or
@@ -2286,15 +2452,26 @@ impl AuthConfigService {
     /// `repo_scope` is the repository restriction of the credential minting
     /// the ticket. It is stored with the ticket and restored when the ticket
     /// is redeemed, so a ticket never reads more than its minter could
-    /// (GHSA-2mfv-xg68-gq4p).
+    /// (GHSA-2mfv-xg68-gq4p). `minter` is that credential itself, which the
+    /// ticket does not outlive (GHSA-232w-gqv5-g79g).
     pub async fn create_download_ticket(
         pool: &PgPool,
         user_id: Uuid,
         repo_scope: &AccessScope,
+        minter: &TicketMinter,
         purpose: &str,
         resource_path: Option<&str>,
     ) -> Result<String> {
-        Self::insert_download_ticket(pool, user_id, repo_scope, purpose, resource_path, None).await
+        Self::insert_download_ticket(
+            pool,
+            user_id,
+            repo_scope,
+            minter,
+            purpose,
+            resource_path,
+            None,
+        )
+        .await
     }
 
     /// Like [`Self::create_download_ticket`] but with an explicit lifetime.
@@ -2309,6 +2486,7 @@ impl AuthConfigService {
         pool: &PgPool,
         user_id: Uuid,
         repo_scope: &AccessScope,
+        minter: &TicketMinter,
         purpose: &str,
         resource_path: Option<&str>,
         ttl_secs: i64,
@@ -2317,6 +2495,7 @@ impl AuthConfigService {
             pool,
             user_id,
             repo_scope,
+            minter,
             purpose,
             resource_path,
             Some(ttl_secs),
@@ -2328,6 +2507,7 @@ impl AuthConfigService {
         pool: &PgPool,
         user_id: Uuid,
         repo_scope: &AccessScope,
+        minter: &TicketMinter,
         purpose: &str,
         resource_path: Option<&str>,
         ttl_secs: Option<i64>,
@@ -2344,10 +2524,11 @@ impl AuthConfigService {
         sqlx::query(
             r#"INSERT INTO download_tickets
                    (ticket, user_id, purpose, resource_path, expires_at,
-                    scope_recorded, allowed_repo_ids)
+                    scope_recorded, allowed_repo_ids,
+                    api_token_id, session_family_ids, credential_iat_ms)
                VALUES ($1, $2, $3, $4,
                        NOW() + make_interval(secs => COALESCE($5, 30)::double precision),
-                       true, $6)"#,
+                       true, $6, $7, $8, $9)"#,
         )
         .bind(&ticket)
         .bind(user_id)
@@ -2355,6 +2536,9 @@ impl AuthConfigService {
         .bind(resource_path)
         .bind(ttl_secs)
         .bind(repo_scope.as_allowed_repo_ids())
+        .bind(minter.api_token_id)
+        .bind(&minter.session_family_ids)
+        .bind(minter.credential_iat_ms)
         .execute(pool)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -2363,30 +2547,38 @@ impl AuthConfigService {
     }
 
     /// Validate and consume a download ticket (single-use).
+    ///
+    /// Refuses, with the same answer as an unknown ticket, one whose minting
+    /// credential no longer admits its owner ([`TicketRow::admit`]).
     pub async fn validate_download_ticket(pool: &PgPool, ticket: &str) -> Result<DownloadTicket> {
-        let (user_id, purpose, resource_path, scope_recorded, allowed_repo_ids): (
-            Uuid,
-            String,
-            Option<String>,
-            bool,
-            Option<Vec<Uuid>>,
-        ) = sqlx::query_as(
+        let row: Option<TicketRow> = sqlx::query_as(
             r#"DELETE FROM download_tickets
                WHERE ticket = $1 AND expires_at > NOW()
-               RETURNING user_id, purpose, resource_path, scope_recorded, allowed_repo_ids"#,
+               RETURNING user_id, purpose, resource_path, created_at, scope_recorded,
+                      allowed_repo_ids, api_token_id, session_family_ids, credential_iat_ms"#,
         )
         .bind(ticket)
         .fetch_optional(pool)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        .ok_or_else(|| AppError::Authentication("Invalid or expired download ticket".into()))?;
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        TicketRow::admit(row, pool).await
+    }
 
-        Ok(DownloadTicket {
-            user_id,
-            purpose,
-            resource_path,
-            repo_scope: scope_recorded.then(|| AccessScope::from(allowed_repo_ids)),
-        })
+    /// Validate a download ticket WITHOUT consuming it, for a `HEAD` that
+    /// precedes the `GET` of the same URL. It refuses everything that
+    /// [`Self::validate_download_ticket`] refuses.
+    pub async fn peek_download_ticket(pool: &PgPool, ticket: &str) -> Result<DownloadTicket> {
+        let row: Option<TicketRow> = sqlx::query_as(
+            r#"SELECT user_id, purpose, resource_path, created_at, scope_recorded,
+                      allowed_repo_ids, api_token_id, session_family_ids, credential_iat_ms
+               FROM download_tickets
+               WHERE ticket = $1 AND expires_at > NOW()"#,
+        )
+        .bind(ticket)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        TicketRow::admit(row, pool).await
     }
 
     /// Clean up expired download tickets. Intended to be called periodically.

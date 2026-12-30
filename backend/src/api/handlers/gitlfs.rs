@@ -40,6 +40,11 @@ const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
 /// not inherit the 2 GB object ceiling before `Bytes` buffers it.
 const BATCH_BODY_MAX_BYTES: usize = 1024 * 1024;
 
+/// Objects per batch request. Each one costs a database lookup and the body
+/// cap alone still lets an anonymous caller name about ten thousand. Ten times
+/// git-lfs's default `lfs.transfer.batchSize`, the batch answers 413 above it.
+const BATCH_MAX_OBJECTS: usize = 1000;
+
 // ---------------------------------------------------------------------------
 // Router
 // ---------------------------------------------------------------------------
@@ -327,6 +332,17 @@ async fn batch(
     let request: BatchRequest = serde_json::from_slice(&body).map_err(|e| {
         lfs_error_response(StatusCode::BAD_REQUEST, &format!("Invalid JSON: {}", e))
     })?;
+
+    if request.objects.len() > BATCH_MAX_OBJECTS {
+        return Err(lfs_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            &format!(
+                "Too many objects in batch: {} (max {})",
+                request.objects.len(),
+                BATCH_MAX_OBJECTS
+            ),
+        ));
+    }
 
     if request.operation != "download" && request.operation != "upload" {
         return Err(lfs_error_response(
@@ -640,7 +656,8 @@ async fn upload_object(
         &artifact_path,
         &storage_key,
     )
-    .await;
+    .await
+    .map_err(IntoResponse::into_response)?;
 
     // Insert artifact record
     let mut tx = super::publish_quota::begin_admitted_publish(
@@ -677,6 +694,14 @@ async fn upload_object(
             crate::api::handlers::db_err_message(&e),
         )
     })?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(|e| {
+            lfs_error_response(
+                crate::api::handlers::db_status(&e),
+                crate::api::handlers::db_err_message(&e),
+            )
+        })?;
     tx.commit().await.map_err(|e| {
         lfs_error_response(
             crate::api::handlers::db_status(&e),
@@ -684,8 +709,6 @@ async fn upload_object(
         )
     })?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -862,6 +885,9 @@ async fn download_object(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_response(&e, lfs_error_response))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
+            .await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;

@@ -48,6 +48,7 @@ use crate::services::scanner_service::{
     is_conda_payload_member, max_scan_extracted_bytes, MAX_SCAN_EXTRACTED_ENTRIES,
 };
 use crate::util::bounded_archive;
+use crate::util::strict_tar::global_pax_is_plain;
 
 /// Size of a zip central-directory file header before its variable fields.
 const ZIP_CENTRAL_HEADER_LEN: usize = 46;
@@ -224,8 +225,7 @@ fn tar_walk<R: Read>(
             Err(_) => return Err(()),
         };
         walked = true;
-        if entry.header().entry_type().is_pax_global_extensions()
-            && moves_later_members(entry.pax_extensions())
+        if entry.header().entry_type().is_pax_global_extensions() && moves_later_members(&mut entry)
         {
             return Ok(Some(GLOBAL_PAX_RECORD));
         }
@@ -323,22 +323,26 @@ fn same_file_copy<R: Read>(entry: &mut tar::Entry<'_, R>) -> Option<(u32, [u8; 3
 /// resizes the members after it
 const GLOBAL_PAX_RECORD: &str = "(global pax path, linkpath or size)";
 
-/// Whether a global pax header carries a record that Python's tarfile (pip)
-/// or node-tar (npm) applies to later members while tar-rs ignores it. A
-/// global `path` gives every later member without its own the same name, so
-/// pip extracts the last of them there. A header that does not parse counts
-/// as one
-fn moves_later_members(records: std::io::Result<Option<tar::PaxExtensions<'_>>>) -> bool {
-    let Ok(Some(mut records)) = records else {
+/// Whether Python's tarfile (pip) or node-tar (npm) takes from this global pax
+/// header something tar-rs ignores: a record they apply to later members, or
+/// the extended header or long name standing before it, which npm keeps for the
+/// next file. A global `path` gives every later member without its own the same
+/// name, so pip extracts the last of them there. A header that is not well
+/// formed counts as one, and so does one npm finds too large to read
+fn moves_later_members<R: Read>(entry: &mut tar::Entry<'_, R>) -> bool {
+    const MAX_HEADER_BYTES: u64 = 1024 * 1024;
+    if entry.size() > MAX_HEADER_BYTES || entry.path_bytes() != entry.header().path_bytes() {
         return true;
-    };
-    records.any(|record| match record {
-        Ok(record) => {
-            let key = record.key_bytes();
-            matches!(key, b"path" | b"linkpath" | b"size") || key.starts_with(b"GNU.sparse.")
-        }
+    }
+    let mut body = Vec::new();
+    if entry.read_to_end(&mut body).is_err() || !global_pax_is_plain(&body) {
+        return true;
+    }
+    // The body is read, so any record left here came from the header before it.
+    match entry.pax_extensions() {
+        Ok(records) => records.is_some_and(|mut records| records.next().is_some()),
         Err(_) => true,
-    })
+    }
 }
 
 /// The raw names of a zip's central-directory records, in order, one per
@@ -1179,6 +1183,9 @@ mod tests {
             b"20 linkpath=../../x\n",
             b"11 size=24\n",
             b"32 GNU.sparse.name=pkg/PKG-INFO\n",
+            // tar-rs stops reading at the empty line, pip and npm do not
+            b"\n25 path=pkg-1.0/PKG-INFO\n",
+            b"\n11 size=24\n",
         ] {
             let tar = tar_with_global_pax(record, entries);
             let want = Some(GLOBAL_PAX_RECORD.to_string());

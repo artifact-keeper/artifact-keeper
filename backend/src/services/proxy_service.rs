@@ -2137,7 +2137,7 @@ fn validate_upstream_response_status(
 /// Used by [`ProxyService::validate_cache_path`] so a doubly-encoded request
 /// cannot smuggle a dot segment past validation and have the URL parser decode it
 /// back into one afterwards.
-fn is_dot_segment(segment: &str) -> bool {
+pub(crate) fn is_dot_segment(segment: &str) -> bool {
     let lower = segment.to_ascii_lowercase();
     matches!(lower.as_str(), "." | "%2e")
         || matches!(lower.as_str(), ".." | ".%2e" | "%2e." | "%2e%2e")
@@ -2243,15 +2243,28 @@ enum StreamWriteOutcome {
     /// stream was truncated/interrupted mid-body. Committing it would poison
     /// the cache and serve a corrupt archive (#1912).
     RejectTruncated { expected: u64, actual: u64 },
+    /// The tee went away before the upstream body was complete (a cancelled
+    /// fill), so the bytes written are a prefix of unknown length (#7212).
+    RejectIncomplete { actual: u64 },
 }
 
 /// Classify a completed streaming cache write. `expected_len` is the upstream
 /// `Content-Length` when known; truncation is only enforced when it is present
 /// (a chunked/auto-decompressed response strips it, so we cannot validate and
-/// must not falsely reject).
-fn classify_stream_write(bytes_written: u64, expected_len: Option<u64>) -> StreamWriteOutcome {
+/// must not falsely reject). `upstream_complete` says the tee saw the end of
+/// the upstream body, the only signal a body without a length has (#7212).
+fn classify_stream_write(
+    bytes_written: u64,
+    expected_len: Option<u64>,
+    upstream_complete: bool,
+) -> StreamWriteOutcome {
     if bytes_written == 0 {
         return StreamWriteOutcome::RejectEmpty;
+    }
+    if !upstream_complete {
+        return StreamWriteOutcome::RejectIncomplete {
+            actual: bytes_written,
+        };
     }
     match expected_len {
         Some(expected) if bytes_written != expected => StreamWriteOutcome::RejectTruncated {
@@ -3308,7 +3321,14 @@ pub(crate) fn normalize_cache_path(path: &str) -> &str {
 /// * `#` anywhere is refused.
 /// * In the path part (before the first `?`), any segment with `;`, an
 ///   ASCII control character or a `%` not followed by two hex digits is
-///   refused. Valid escapes (`%2F`, `%20`) and Go's `!` case-escaping pass.
+///   refused. Valid escapes (`%2F`, `%20`) and Go's `!` case-escaping pass,
+///   except an escape no path needs ([`has_needless_escape`]): `x%2etgz` is
+///   `x.tgz` to the upstream and another name to every check made here.
+/// * A `.` or `..` segment in the path part is refused: URL parsing folds it,
+///   so the request would leave the path that was checked, up to the
+///   upstream's root. A path that is also a cache key is refused by
+///   [`ProxyService::validate_cache_path`] already; this covers the fetches
+///   that are not cached or are cached under another key.
 /// * A `?` must start a query the handler built: non-empty and with no `/`,
 ///   so a decoded `?` inside a path (`x.jar?/../y.pom`, `x.jar?`) cannot
 ///   push the rest of the path into the query string.
@@ -3334,6 +3354,12 @@ pub(crate) fn check_upstream_fetch_path(fetch_path: &str) -> Result<()> {
     if has_ambiguous_path_chars(path) {
         return refuse("';', '\\', control characters or a '%' that is not a valid escape");
     }
+    if has_needless_escape(path) {
+        return refuse("a percent-encoded letter, digit, '-', '.', '_' or '%'");
+    }
+    if path.split('/').any(is_dot_segment) {
+        return refuse("a '.' or '..' segment");
+    }
     // URL parsing trims trailing spaces, so `x.jar ` would fetch `x.jar`.
     if query.is_none() && path.ends_with(' ') {
         return refuse("a trailing space");
@@ -3342,6 +3368,29 @@ pub(crate) fn check_upstream_fetch_path(fetch_path: &str) -> Result<()> {
         return refuse("a '?' inside the path");
     }
     Ok(())
+}
+
+/// Whether `path` holds an escape that no URL path needs: a letter, a digit,
+/// `-`, `.` or `_`, which are always written plainly, or `%25`, which is an
+/// escape encoded a second time. Such a path names the same upstream file as
+/// its plain spelling but does not look like it.
+///
+/// `%7E` is left out although `~` is as plain: older URL encoders write it,
+/// and a file link taken from an upstream's index arrives here as a relative
+/// path (PyPI, Composer).
+fn has_needless_escape(path: &str) -> bool {
+    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
+    let bytes = path.as_bytes();
+    bytes.iter().enumerate().any(|(i, &b)| {
+        if b != b'%' {
+            return false;
+        }
+        match (hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            (Some(high), Some(low)) => char::from_u32(high * 16 + low)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '%')),
+            _ => false,
+        }
+    })
 }
 
 /// Refuse a CLIENT-DERIVED proxied path or path segment that is not a plain
@@ -3399,6 +3448,37 @@ pub(crate) fn proxy_serve_key(
         cache_key: cache_key.to_string(),
         scannable,
     }
+}
+
+/// `path` with its percent-escapes decoded until nothing changes, at most
+/// eight times: the name an upstream that decodes once more would read.
+pub(crate) fn fully_decoded_path(path: &str) -> String {
+    let mut name = path.as_bytes().to_vec();
+    for _ in 0..8 {
+        let next = urlencoding::decode_binary(&name).into_owned();
+        if next == name {
+            break;
+        }
+        name = next;
+    }
+    String::from_utf8_lossy(&name).into_owned()
+}
+
+/// Whether a segment of `path`, decoded and lowercased, ends in one of
+/// `extensions` (lowercase, with the dot).
+///
+/// For a format that tells packages from repository metadata by path: a name
+/// that ends like a package is a package wherever it lies and however it is
+/// spelled, so a metadata rule is asked only after this one said no. A segment
+/// before the last counts too, because an upstream may ignore what follows
+/// the file (`x.rpm/y.asc`).
+///
+/// So metadata in a directory that is itself named like a package
+/// (`dists/foo.deb/Packages`) is handled as a package.
+pub(crate) fn path_names_package(path: &str, extensions: &[&str]) -> bool {
+    let name = fully_decoded_path(path).to_ascii_lowercase();
+    name.split(['/', '\\'])
+        .any(|segment| extensions.iter().any(|ext| segment.ends_with(ext)))
 }
 
 /// [`proxy_serve_key`] for a route whose every file is a package (an npm
@@ -3728,6 +3808,48 @@ impl CacheStore {
         mutability: Option<cache_classifier::Mutability>,
         prefetched_body: Option<Result<Bytes>>,
     ) -> Result<Option<CachedBody>> {
+        let read = self
+            .read_verified(
+                cache_key,
+                metadata_key,
+                allow_stale,
+                preloaded_metadata,
+                mutability,
+                prefetched_body,
+            )
+            .await?;
+        Ok(read.map(|(body, _)| body))
+    }
+
+    /// A fresh read that also answers with the Package Age Policy hold in the sidecar
+    /// the body was verified against, which this read may have loaded itself.
+    async fn get_with_hold(
+        &self,
+        cache_key: &str,
+        metadata_key: &str,
+        preloaded_metadata: Option<CacheMetadata>,
+        mutability: Option<cache_classifier::Mutability>,
+    ) -> Result<Option<(CachedBody, Option<DateTime<Utc>>)>> {
+        self.read_verified(
+            cache_key,
+            metadata_key,
+            false,
+            preloaded_metadata,
+            mutability,
+            None,
+        )
+        .await
+    }
+
+    async fn read_verified(
+        &self,
+        cache_key: &str,
+        metadata_key: &str,
+        allow_stale: bool,
+        preloaded_metadata: Option<CacheMetadata>,
+        mutability: Option<cache_classifier::Mutability>,
+        prefetched_body: Option<Result<Bytes>>,
+    ) -> Result<Option<(CachedBody, Option<DateTime<Utc>>)>> {
         // Per-branch proxy-cache observability (#1263 follow-up / PR #1284).
         // Only the FRESH lookup (`allow_stale == false`) is counted: that is
         // the single per-request cache-read decision the original PR
@@ -3832,13 +3954,16 @@ impl CacheStore {
                 } else {
                     None
                 };
-                Ok(Some(CachedBody {
-                    content,
-                    content_type: metadata.content_type,
-                    content_encoding: metadata.content_encoding,
-                    upstream_etag: metadata.upstream_etag,
-                    stale_since,
-                }))
+                Ok(Some((
+                    CachedBody {
+                        content,
+                        content_type: metadata.content_type,
+                        content_encoding: metadata.content_encoding,
+                        upstream_etag: metadata.upstream_etag,
+                        stale_since,
+                    },
+                    metadata.quarantine_until,
+                )))
             }
             Err(AppError::NotFound(_)) => {
                 if !allow_stale {
@@ -4465,6 +4590,12 @@ impl CachePersister {
         }
         let tee_digest_slot = Arc::new(std::sync::Mutex::new(None::<String>));
         let tee_digest_slot_writer = Arc::clone(&tee_digest_slot);
+        // #7212: set at upstream EOF, or at the last advertised byte, before
+        // `tx` is dropped. A tee dropped earlier (its fill cancelled) closes
+        // the channel the same way a finished body does, so without this a
+        // body with no `Content-Length` committed whatever prefix it had.
+        let upstream_complete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let upstream_complete_writer = Arc::clone(&upstream_complete);
 
         // Spawn the storage writer. It consumes the channel as a stream
         // and calls put_stream against a private staging key, never
@@ -4506,7 +4637,11 @@ impl CachePersister {
                 .await;
 
             match put_result {
-                Ok(result) => match classify_stream_write(result.bytes_written, expected_len) {
+                Ok(result) => match classify_stream_write(
+                    result.bytes_written,
+                    expected_len,
+                    upstream_complete_writer.load(std::sync::atomic::Ordering::Acquire),
+                ) {
                     StreamWriteOutcome::Commit => {
                         // #2274 digest-gated commit: when the caller pinned an
                         // expected content-addressable digest (the OCI
@@ -4880,8 +5015,8 @@ impl CachePersister {
                         }
                     }
                     rejected => {
-                        // Reject path for both guards (#1365 empty, #1912
-                        // truncated): writing a sidecar would mark a corrupt
+                        // Reject path for every guard (#1365 empty, #1912
+                        // truncated, #7212 incomplete): writing a sidecar would mark a corrupt
                         // object as a fresh cache hit. An empty body (a 204, a
                         // 200 with `Content-Length: 0`, or a HEAD-style probe
                         // reaching the download path) would serve
@@ -4900,6 +5035,14 @@ impl CachePersister {
                         // serving rejected bytes from this key, because none
                         // were ever written there.
                         match rejected {
+                            StreamWriteOutcome::RejectIncomplete { actual } => {
+                                tracing::debug!(
+                                    cache_key = %cache_key_for_writer,
+                                    written_bytes = actual,
+                                    "proxy cache fill ended before the upstream body did; not \
+                                     caching the partial object (#7212)"
+                                );
+                            }
                             StreamWriteOutcome::RejectTruncated { expected, actual } => {
                                 tracing::warn!(
                                     cache_key = %cache_key_for_writer,
@@ -5029,6 +5172,8 @@ impl CachePersister {
                                     publish_entry
                                         .tail
                                         .store(true, std::sync::atomic::Ordering::Release);
+                                    upstream_complete
+                                        .store(true, std::sync::atomic::Ordering::Release);
                                     if let Some(hasher) = tee_hasher.take() {
                                         if let Ok(mut slot) = tee_digest_slot.lock() {
                                             *slot = Some(hasher.finalize_hex());
@@ -5083,6 +5228,7 @@ impl CachePersister {
             publish_entry
                 .tail
                 .store(true, std::sync::atomic::Ordering::Release);
+            upstream_complete.store(true, std::sync::atomic::Ordering::Release);
             // upstream EOF: publish the tee-computed digest (when a
             // non-SHA-256 commit gate is in play and no `Content-Length` was
             // advertised, #3487) BEFORE dropping tx, so the writer's
@@ -8445,25 +8591,21 @@ impl ProxyService {
             let mutability = self.effective_mutability(repo, cache_path).await;
             let cached = self
                 .cache_store
-                .get(
+                .get_with_hold(
                     &cache_key,
                     &metadata_key,
-                    false,
                     metadata.clone(),
                     Some(mutability),
                 )
                 .await?;
-            if cached.is_some() {
+            if let Some((body, hold)) = cached {
                 // Package Age Policy (#1770): a follower re-checking the
                 // cache must not serve an entry the leader just wrote
-                // under an active hold. The sidecar load mirrors the
-                // B6-safe stance (read error -> no hold known), and the
-                // hold is evaluated against the SAME sidecar revision the
-                // body was verified against.
-                if let Some(metadata) = &metadata {
-                    check_quarantine_until(metadata.quarantine_until)?;
-                }
-                return Ok(cached);
+                // under an active hold. The hold comes from the sidecar the
+                // body was verified against, which the read above loaded
+                // itself when `metadata` is `None`.
+                check_quarantine_until(hold)?;
+                return Ok(Some(body));
             }
             // #1609: a remote cluster leader may have just recorded a
             // negative (404) sidecar while this follower was polling. Surface
@@ -8487,7 +8629,7 @@ impl ProxyService {
                     "{LEADER_FETCH_DEADLINE_MESSAGE}: {cache_key}"
                 )));
             }
-            Ok(cached)
+            Ok(None)
         };
         let on_timeout =
             || AppError::Storage(format!("{HYDRATION_WAIT_TIMEOUT_MESSAGE}: {}", cache_key));
@@ -13253,10 +13395,13 @@ impl ProxyService {
     /// from their first proxy fetch.
     ///
     /// A version listing (npm packument, PyPI simple page, `maven-metadata.xml`,
-    /// Cargo sparse index) is never held (#5933): upstream bumps its
+    /// Cargo sparse index, and the Go, Composer, RubyGems, Hex, Pub, Conan and
+    /// CRAN listings, #7237) is never held (#5933): upstream bumps its
     /// `Last-Modified` on every publish, so one young release used to hold the
     /// whole listing and every older version with it. The young version's
     /// file is still held when it is fetched.
+    /// A repository index (Debian, RPM, Alpine, Conda, Helm) is never held
+    /// either (#7237): upstream re-dates it on every sync.
     async fn quarantine_until_for_new_entry(
         &self,
         repo: &Repository,
@@ -17710,20 +17855,28 @@ mod tests {
     #[test]
     fn test_classify_stream_write_rejects_empty() {
         assert_eq!(
-            classify_stream_write(0, None),
+            classify_stream_write(0, None, true),
             StreamWriteOutcome::RejectEmpty
         );
         assert_eq!(
-            classify_stream_write(0, Some(10)),
+            classify_stream_write(0, Some(10), true),
+            StreamWriteOutcome::RejectEmpty
+        );
+        // A tee dropped before its first byte (a HEAD) still reads as empty
+        assert_eq!(
+            classify_stream_write(0, None, false),
             StreamWriteOutcome::RejectEmpty
         );
     }
 
     #[test]
     fn test_classify_stream_write_commits_when_length_unknown_or_matching() {
-        assert_eq!(classify_stream_write(11, None), StreamWriteOutcome::Commit);
         assert_eq!(
-            classify_stream_write(11, Some(11)),
+            classify_stream_write(11, None, true),
+            StreamWriteOutcome::Commit
+        );
+        assert_eq!(
+            classify_stream_write(11, Some(11), true),
             StreamWriteOutcome::Commit
         );
     }
@@ -17731,7 +17884,7 @@ mod tests {
     #[test]
     fn test_classify_stream_write_rejects_size_mismatch() {
         assert_eq!(
-            classify_stream_write(11, Some(100)),
+            classify_stream_write(11, Some(100), true),
             StreamWriteOutcome::RejectTruncated {
                 expected: 100,
                 actual: 11,
@@ -17739,12 +17892,24 @@ mod tests {
         );
         // A body longer than advertised is equally corrupt; reject it too.
         assert_eq!(
-            classify_stream_write(120, Some(100)),
+            classify_stream_write(120, Some(100), true),
             StreamWriteOutcome::RejectTruncated {
                 expected: 100,
                 actual: 120,
             }
         );
+    }
+
+    /// #7212: a tee dropped before the upstream body ended never commits,
+    /// whatever it wrote and whether or not a length was advertised.
+    #[test]
+    fn test_classify_stream_write_rejects_an_incomplete_body_7212() {
+        for expected_len in [None, Some(11), Some(100)] {
+            assert_eq!(
+                classify_stream_write(11, expected_len, false),
+                StreamWriteOutcome::RejectIncomplete { actual: 11 }
+            );
+        }
     }
 
     /// #1912 regression: a truncated upstream body (bytes written < the
@@ -24843,6 +25008,141 @@ mod tests {
         (format!("http://{addr}"), hits)
     }
 
+    /// #7212 through the real serve path: a cold fill over an upstream that
+    /// sends its body chunked (no `Content-Length`) and is cancelled with its
+    /// client commits nothing, with `PROXY_UPSTREAM_FINISH_FILL_ON_DISCONNECT`
+    /// off and with no detached-fill permit free. On main the prefix got a
+    /// sidecar and a catalog row, and the next request was served it from the
+    /// cache as the whole object.
+    #[tokio::test]
+    async fn test_cancelled_chunked_fill_commits_nothing_7212() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let path = "big.bin";
+        for (label, settings) in [
+            (
+                "finish fill off",
+                crate::config::ProxyUpstreamSettings {
+                    finish_fill_on_disconnect: false,
+                    ..Default::default()
+                },
+            ),
+            (
+                "no detached permit",
+                crate::config::ProxyUpstreamSettings {
+                    max_detached_fills: 0,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let (upstream, hits) = spawn_stalled_chunked_upstream(65536).await;
+            let (repo_id, repo_key, repo_dir) = tdh::create_repo(&pool, "remote", "generic").await;
+            let tmp = std::env::temp_dir().join(format!("ak-7212-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp).expect("create tmp dir");
+            let proxy = Arc::unwrap_or_clone(tdh::build_proxy_service_with_fs(
+                pool.clone(),
+                tmp.to_str().unwrap(),
+            ))
+            .with_upstream_settings(settings);
+            let mut repo = wiremock_remote_repo(&repo_key, &upstream, tmp.to_str().unwrap());
+            repo.id = repo_id;
+
+            let handle = proxy
+                .fetch_artifact_streaming(&repo, path)
+                .await
+                .expect("the first fetch starts");
+            assert_eq!(
+                handle.content_length, None,
+                "{label}: the upstream is chunked"
+            );
+            let metadata_key =
+                ProxyService::cache_metadata_key(proxy.cache_scope(), &repo_key, path)
+                    .expect("metadata key");
+            let mut fill_done = tee_publish_done(&metadata_key).expect("a cold fill tees");
+            let mut body = handle.body;
+            let first = body.next().await.expect("a first chunk").expect("chunk ok");
+            assert!(!first.is_empty());
+            drop(body);
+            tokio::time::timeout(Duration::from_secs(10), fill_done.wait_for(|done| *done))
+                .await
+                .expect("the fill ends")
+                .expect("publish signal");
+
+            let sidecar = proxy.load_cache_metadata_pub(&metadata_key).await;
+            let catalog_rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1",
+            )
+            .bind(repo_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count catalog rows");
+            let again = proxy
+                .fetch_artifact_streaming(&repo, path)
+                .await
+                .expect("the second fetch starts");
+            drop(again);
+            let upstream_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+
+            tdh::cleanup(&pool, repo_id, Uuid::nil()).await;
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_dir_all(&repo_dir);
+
+            assert!(
+                sidecar.is_none(),
+                "{label}: no sidecar vouches for the prefix, got {:?}",
+                sidecar.map(|m| m.size_bytes)
+            );
+            assert_eq!(catalog_rows, 0, "{label}: no catalog row for the prefix");
+            assert_eq!(
+                upstream_hits, 2,
+                "{label}: the next request goes upstream again"
+            );
+        }
+    }
+
+    /// An upstream that answers `200` with a chunked body, sends one chunk of
+    /// `sent` bytes and then stalls with the connection open (#7212). Returns
+    /// the base URL and a counter of the requests it answered.
+    async fn spawn_stalled_chunked_upstream(
+        sent: usize,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind chunked upstream");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                         Transfer-Encoding: chunked\r\n\r\n{sent:x}\r\n"
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&vec![b'c'; sent]).await;
+                    let _ = socket.write_all(b"\r\n").await;
+                    let _ = socket.flush().await;
+                    let _ = socket.read(&mut buf).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
     /// #4758 end to end, on the filesystem backend (which pins no
     /// `storage_etag`): a cached `__content__` that no longer has the size its
     /// sidecar vouches for must not be served. Before the fix the hit path
@@ -28859,6 +29159,111 @@ mod tests {
         assert_eq!(hits_after_late, 2, "a later request fetches again");
     }
 
+    /// An object store that refuses every write, as a versioned bucket does
+    /// for an object at its version limit (#7444), and holds nothing.
+    struct WriteRefusingStorage;
+
+    #[async_trait::async_trait]
+    impl ServiceStorageBackend for WriteRefusingStorage {
+        async fn put(&self, key: &str, _content: Bytes) -> Result<()> {
+            Err(AppError::Storage(format!("too many versions of {key}")))
+        }
+        async fn get(&self, key: &str) -> Result<Bytes> {
+            Err(AppError::NotFound(key.to_string()))
+        }
+        async fn exists(&self, _key: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn delete(&self, _key: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn list(&self, _prefix: Option<&str>) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn copy(&self, _source: &str, dest: &str) -> Result<()> {
+            Err(AppError::Storage(format!("too many versions of {dest}")))
+        }
+        async fn size(&self, key: &str) -> Result<u64> {
+            Err(AppError::NotFound(key.to_string()))
+        }
+        async fn put_stream(
+            &self,
+            key: &str,
+            _stream: ServiceBoxStream<'static, Result<Bytes>>,
+        ) -> Result<ServicePutStreamResult> {
+            Err(AppError::Storage(format!("too many versions of {key}")))
+        }
+    }
+
+    /// #7444: the cache write of a buffered fill fails. Every request that
+    /// waited on the fill is answered with the fetched bytes once it ends,
+    /// and the upstream is asked once. Under the advisory-lock coordinator
+    /// the waiters used to poll the cache until their 65-second timeout.
+    async fn assert_waiters_get_an_unwritten_fill(advisory: bool) {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/providers/acme/thing/versions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"provider-versions".as_ref())
+                    .set_delay(Duration::from_millis(200)),
+            )
+            .mount(&server)
+            .await;
+        let mut proxy = ProxyService::new(
+            pool,
+            Arc::new(RealStorageService::new(Arc::new(WriteRefusingStorage))),
+            crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+        );
+        if advisory {
+            proxy.coordinator = HydrationCoordinator::Advisory(
+                crate::services::proxy_hydration::AdvisoryLockCoordinator::new(
+                    Arc::new(crate::services::cluster_lock::InMemoryClusterLock::default()),
+                    Duration::from_millis(200),
+                    crate::services::proxy_hydration::DEFAULT_PROXY_HYDRATION_WAIT_TIMEOUT,
+                ),
+            );
+        }
+        let repo = wiremock_remote_repo("unwritten-fill", &server.uri(), "/nonexistent");
+
+        let started = std::time::Instant::now();
+        let served = tokio::time::timeout(
+            Duration::from_secs(10),
+            futures::future::join_all(
+                (0..4).map(|_| proxy.fetch_artifact(&repo, "v1/providers/acme/thing/versions")),
+            ),
+        )
+        .await
+        .expect("every waiter is answered once the fill ends");
+        for result in served {
+            let (body, _) = result.expect("served");
+            assert_eq!(body.as_ref(), b"provider-versions");
+        }
+        assert_eq!(
+            server.received_requests().await.unwrap_or_default().len(),
+            1,
+            "the waiters took the fill's bytes, nothing fetched again"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn waiters_get_an_unwritten_fill_7444() {
+        assert_waiters_get_an_unwritten_fill(false).await;
+    }
+
+    #[tokio::test]
+    async fn waiters_get_an_unwritten_fill_with_advisory_locks_7444() {
+        assert_waiters_get_an_unwritten_fill(true).await;
+    }
+
     // -- get_cache_ttl_for_repo: DB lookup with default fallback -------------
 
     #[tokio::test]
@@ -31420,6 +31825,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// A reader that remembers a sidecar as absent still re-reads it for the body, so
+    /// a hold in what it finds there applies: another replica may have just written
+    /// the entry.
+    #[tokio::test]
+    async fn a_hold_in_a_sidecar_remembered_as_absent_still_applies() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM".as_ref()))
+            .mount(&server)
+            .await;
+        let tmp = std::env::temp_dir().join(format!("ak-held-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("create tmp");
+        let proxy = tdh::build_proxy_service_with_fs(pool, tmp.to_str().unwrap());
+        let key = format!("held-{}", Uuid::new_v4());
+        let mut repo = remote_repo_for(&key, &server.uri(), tmp.to_str().unwrap());
+        repo.format = RepositoryFormat::Generic;
+        let path = "pkg/file.txt";
+        let content_key = ProxyService::cache_storage_key(&proxy.cache_scope, &key, path).unwrap();
+        let metadata_key =
+            ProxyService::cache_metadata_key(&proxy.cache_scope, &key, path).unwrap();
+
+        proxy_metadata_lru()
+            .await
+            .insert(metadata_key.clone(), None)
+            .await;
+        let body: &[u8] = b"HELD-BYTES";
+        let mut sidecar = sample_cache_metadata("held");
+        sidecar.quarantine_until = Some(Utc::now() + chrono::Duration::hours(6));
+        sidecar.checksum_sha256 = StorageService::calculate_hash(body);
+        sidecar.size_bytes = body.len() as i64;
+        proxy
+            .storage
+            .put(&content_key, Bytes::from_static(body))
+            .await
+            .unwrap();
+        proxy
+            .storage
+            .put(
+                &metadata_key,
+                Bytes::from(serde_json::to_vec(&sidecar).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        // With no sidecar passed in, as after a read error too, the read reports the
+        // hold of the sidecar it loaded for itself.
+        let (_, hold) = proxy
+            .cache_store
+            .get_with_hold(&content_key, &metadata_key, None, None)
+            .await
+            .unwrap()
+            .expect("a fresh entry");
+        assert_eq!(hold, sidecar.quarantine_until);
+
+        let result = proxy.fetch_artifact(&repo, path).await;
+        invalidate_proxy_metadata_lru(&metadata_key).await;
+        std::fs::remove_dir_all(&tmp).ok();
+        match result {
+            Err(AppError::Conflict(_)) => {}
+            Err(other) => panic!("expected the hold to surface, got {other:?}"),
+            Ok((served, _)) => panic!("served {:?} past an active hold", served),
+        }
+    }
+
     fn sample_cache_metadata(etag: &str) -> CacheMetadata {
         let now = Utc::now();
         CacheMetadata {
@@ -33091,10 +33565,16 @@ mod upstream_filter_cache_tests {
         );
         let svc = tdh::build_proxy_service_with_fs(pool.clone(), dir.to_str().unwrap());
         let mut outcomes = Vec::new();
+        // Uncached: no cache key is checked, so only the fetch check refuses.
+        for path in ["org/../../secret", "org/./acme/w-1.0.jar"] {
+            outcomes.push((path, svc.fetch_upstream_direct(&repo, path).await.err()));
+        }
         for path in [
             "org/acme/w/1.0/w-1.0.jar;x.pom",
             "org/acme/w/1.0/w-1.0.jar%zz",
             "org/acme/w/1.0/w-1.0.jar?/../w-1.0.pom",
+            "org/acme/w/1.0/w-1.0%2ejar",
+            "org/acme/../../secret/w-1.0.jar",
         ] {
             outcomes.push((path, svc.fetch_artifact(&repo, path).await.err()));
             outcomes.push((path, svc.fetch_artifact_streaming(&repo, path).await.err()));
@@ -33364,6 +33844,20 @@ mod upstream_fetch_path_tests {
             "api/v1/crates/serde/1.0.0/download",
             "extensions/Publisher%20Name/My%20Extension/1.0.0%2Bbuild/download",
             "sha256:0123abcd",
+            // Escapes an upstream's own index links carry.
+            "whl/cpu/torch-2.12.0%2Bcpu-cp313-cp313-win_amd64.whl",
+            "packages/pkg-1.0%7Erc1.tar.gz",
+            "pool/main/f/foo/foo_1%3a2.0_amd64.deb",
+            "%40scope%2Fname",
+            "files/caf%C3%A9%20%28copy%29.txt",
+            // Only the path is checked, and an absolute URL is the upstream's.
+            "v2/conans/search?q=%7a%6C%69b%25",
+            "https://files.example/pkg%2D1.0%2Ewhl",
+            // Dots that are part of a name, and dots in a query.
+            "packages/a..b/-/a..b-1.0..tgz",
+            ".hidden/..name/...",
+            "v2/conans/search?q=..",
+            "https://charts.example/stable/../chart-1.0.0.tgz",
         ] {
             assert!(check_upstream_fetch_path(ok).is_ok(), "{ok}");
         }
@@ -33376,6 +33870,35 @@ mod upstream_fetch_path_tests {
             crate::api::handlers::oci_v2::build_remote_tags_list_path(10, None),
         ] {
             assert!(check_upstream_fetch_path(&built).is_ok(), "{built}");
+        }
+    }
+
+    #[test]
+    fn a_package_ending_counts_in_any_spelling_and_segment() {
+        let extensions = &[".rpm", ".tar.bz2"];
+        for package in [
+            "x.rpm",
+            "repodata/x.rpm",
+            "repodata/X.RPM",
+            "repodata/x%2erpm",
+            "repodata/x%252Erpm",
+            "repodata/..%2fPackages%2fx.rpm",
+            "x.rpm/y.asc",
+            "x.rpm\\y.asc",
+            "a/b.Tar.BZ2/",
+        ] {
+            assert!(path_names_package(package, extensions), "{package}");
+        }
+        for other in [
+            "",
+            "repodata/repomd.xml",
+            "x.rpm.asc",
+            "rpm/x.xml",
+            "repodata/abc-primary.xml.zst",
+            "x.tar.bz2.sig",
+            "caf%C3%A9%FF.xml",
+        ] {
+            assert!(!path_names_package(other, extensions), "{other}");
         }
     }
 
@@ -33394,6 +33917,27 @@ mod upstream_fetch_path_tests {
             "org/acme/w/1.0/w-1.0.jar?/../w-1.0.pom",
             "org/acme/w/1.0/w-1.0.jar\\..\\x.pom",
             "org/acme/w/1.0/w-1.0.jar ",
+            // Escapes no path needs: another spelling of a plain name.
+            "noarch/x-1.0-0%2econda",
+            "noarch/x-1.0-0%2Econda",
+            "l%6fdash/-/lodash-4.17.21.tgz",
+            "l%6Fdash",
+            "pkg/-/pkg-1%2e0.0.tgz",
+            "pkg/-/pkg%2D1.0.0.tgz",
+            "pkg/-/my%5fpkg-1.0.0.tgz",
+            "pkg/-/pkg-%31.0.0.tgz",
+            "a/%2e%2e/b",
+            "@scope%252Fname",
+            "pkg/-/pkg-1.0.0%252etgz",
+            "a%2etgz?limit=100",
+            // Dot segments, wherever they stand.
+            "..",
+            "./x.rpm",
+            "a/./b",
+            "a/..",
+            "/../a",
+            "v2/org/../../secret/tags/list?n=101",
+            "v1/modules/../../admin/x/1.0.0/download",
         ] {
             assert!(
                 matches!(check_upstream_fetch_path(bad), Err(AppError::Validation(_))),

@@ -84,7 +84,12 @@ reached. A step that fails is retried, up to five runs, then the job is marked
 2. **delete_rows**: deletes the repository's artifact rows and older revisions
    in batches of 500. Each batch records its storage keys in
    `oci_gc_candidates` in the same transaction, then the repository row itself
-   is deleted (the remaining dependent rows cascade).
+   is deleted (the remaining dependent rows cascade). That last transaction
+   locks the repository row first, which waits for any upload still
+   committing a row into the repository and holds off later ones, and
+   records the keys of every row and OCI object left before the delete
+   (#6968). An upload that committed after the last batch is purged with the
+   rest instead of leaving its object behind.
 3. **purge**: for each recorded key, the job takes the key's
    `oci_gc_candidates` slot (the record every upload commit takes first,
    #4980), checks whether any other repository on the same storage references

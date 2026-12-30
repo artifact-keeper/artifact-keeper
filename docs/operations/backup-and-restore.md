@@ -106,12 +106,28 @@ ran. Read `status`, not just the HTTP code:
     example `Failed to restore 2 of 40 row(s) into 'artifacts': id=... (insert
     or update on table "artifacts" violates foreign key constraint ...)`.
     The server log has the same table and key at WARN, never the row itself.
+  - Stored artifacts that changed since the backup (#6976). One message gives
+    the count and names each by repository and path; see below.
 - `excluded` lists the categories the archive does not carry. Whatever the
   `status`, a restore never brings these back.
 
 Rows that already exist on the target server are kept as they are: every
 table restores with `ON CONFLICT DO NOTHING`, so a restore adds what is
 missing and never overwrites a live row, a live setting or a live group.
+
+The stored bytes those rows describe are kept too when they changed since the
+backup (#6976). Before writing an archived object, a restore reads the live
+`artifacts` rows (trashed ones included) that point at its storage key from
+the same storage location. If one of them has a checksum that differs from
+what the archive recorded for that repository's row (or, for a repository
+the archive has no row for, from every row it recorded for that key), the
+artifact was redeployed after the backup: the object is left as it is, it is
+not counted in `artifacts_restored`, and the restore ends `partial` with a
+message naming it. Writing the archived bytes there would leave the newer row
+over the older bytes, and every download would fail its integrity check. An
+object whose live rows all match the archive is written again, which repairs
+bytes that were lost or damaged, and an object no live row points at is
+restored as before.
 
 ## Restoring into another server
 

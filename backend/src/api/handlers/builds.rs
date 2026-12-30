@@ -1,7 +1,7 @@
 //! Build management handlers.
 
 use axum::{
-    extract::{Extension, Path, Query, State},
+    extract::{DefaultBodyLimit, Extension, Path, Query, State},
     http::StatusCode,
     routing::{get, post},
     Router,
@@ -351,6 +351,13 @@ fn list_order_clause(sort_by: Option<&str>, desc: bool) -> String {
     format!("ORDER BY {column} {direction} NULLS LAST, id {direction}")
 }
 
+/// Request-body limit of `POST /:id/artifacts`. A CI job posts the whole
+/// artifact list of a build in one request, a few hundred bytes per artifact,
+/// so a large multi-module build (thousands of artifacts) passes the 1 MiB
+/// control-route default. `routes.rs` holds anonymous callers on this nest to
+/// the default, so only a signed-in caller gets this much.
+pub(crate) const BUILD_ARTIFACTS_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Create build routes
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -361,7 +368,11 @@ pub fn router() -> Router<SharedState> {
             "/:id",
             get(get_build).put(update_build).delete(delete_build),
         )
-        .route("/:id/artifacts", post(add_build_artifacts))
+        .route(
+            "/:id/artifacts",
+            post(add_build_artifacts)
+                .layer(DefaultBodyLimit::max(BUILD_ARTIFACTS_BODY_LIMIT_BYTES)),
+        )
 }
 
 #[derive(Debug, Deserialize, IntoParams, ToSchema)]

@@ -120,6 +120,45 @@ fn visible_groups_predicate(group_id_expr: &str, user_param: &str) -> String {
     )
 }
 
+/// Gate for every group-management write (create, rename, delete, membership).
+///
+/// Group changes decide who reaches which repositories, so they are wielded
+/// only through an unrestricted credential: a credential restricted to a
+/// repository allowlist (a repository-scoped API token, or a CI OIDC session
+/// carrying its identity mapping's repository list) is refused before the
+/// admin arm and before its owner's `admin` rule on `target_type`/`target_id`
+/// is consulted, mirroring `projects::has_system_repo_admin` (token scope
+/// binds ahead of admin, #3901; GHSA-xv72-69q2-vg45). Within that, a global
+/// admin passes and anyone else needs `admin` on the target.
+async fn require_group_admin(
+    state: &SharedState,
+    auth: &AuthExtension,
+    target_type: &str,
+    target_id: Uuid,
+    denied: &str,
+) -> Result<()> {
+    if !matches!(
+        auth.access_scope(),
+        crate::models::access_scope::AccessScope::Admin
+    ) {
+        return Err(AppError::Authorization(
+            "Repository-scoped credentials cannot manage groups".to_string(),
+        ));
+    }
+    if auth.is_admin {
+        return Ok(());
+    }
+    let has_perm = state
+        .permission_service
+        .check_permission(auth.user_id, target_type, target_id, "admin", false)
+        .await?;
+    if has_perm {
+        Ok(())
+    } else {
+        Err(AppError::Authorization(denied.to_string()))
+    }
+}
+
 /// Create group routes
 pub fn router() -> Router<SharedState> {
     Router::new()
@@ -417,24 +456,15 @@ pub async fn create_group(
     // must not be able to create groups even if its user has admin perms.
     auth.require_scope("write")?;
 
-    // Fine-grained permission check: non-admins need "admin" on the system sentinel.
-    if !auth.is_admin {
-        let has_perm = state
-            .permission_service
-            .check_permission(
-                auth.user_id,
-                SYSTEM_TARGET_TYPE,
-                SYSTEM_SENTINEL_ID,
-                "admin",
-                false,
-            )
-            .await?;
-        if !has_perm {
-            return Err(AppError::Authorization(
-                "Insufficient permissions to create groups".to_string(),
-            ));
-        }
-    }
+    // Unrestricted credential, then admin or "admin" on the system sentinel.
+    require_group_admin(
+        &state,
+        &auth,
+        SYSTEM_TARGET_TYPE,
+        SYSTEM_SENTINEL_ID,
+        "Insufficient permissions to create groups",
+    )
+    .await?;
 
     let group: CreatedGroupRow = sqlx::query_as(
         r#"
@@ -636,18 +666,15 @@ pub async fn update_group(
     // GHSA-vvc3-h39c-mrq5: require the write scope on the token.
     auth.require_scope("write")?;
 
-    // Fine-grained permission check: non-admins need "admin" on the target group.
-    if !auth.is_admin {
-        let has_perm = state
-            .permission_service
-            .check_permission(auth.user_id, "group", id, "admin", false)
-            .await?;
-        if !has_perm {
-            return Err(AppError::Authorization(
-                "Insufficient permissions to update this group".to_string(),
-            ));
-        }
-    }
+    // Unrestricted credential, then admin or "admin" on the target group.
+    require_group_admin(
+        &state,
+        &auth,
+        "group",
+        id,
+        "Insufficient permissions to update this group",
+    )
+    .await?;
 
     let before: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT name, description FROM groups WHERE id = $1")
@@ -733,18 +760,15 @@ pub async fn delete_group(
     // GHSA-vvc3-h39c-mrq5: deletion needs the delete scope.
     auth.require_scope("delete")?;
 
-    // Fine-grained permission check: non-admins need "admin" on the target group.
-    if !auth.is_admin {
-        let has_perm = state
-            .permission_service
-            .check_permission(auth.user_id, "group", id, "admin", false)
-            .await?;
-        if !has_perm {
-            return Err(AppError::Authorization(
-                "Insufficient permissions to delete this group".to_string(),
-            ));
-        }
-    }
+    // Unrestricted credential, then admin or "admin" on the target group.
+    require_group_admin(
+        &state,
+        &auth,
+        "group",
+        id,
+        "Insufficient permissions to delete this group",
+    )
+    .await?;
 
     let member_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM user_group_members WHERE group_id = $1")
@@ -879,18 +903,15 @@ pub async fn add_members(
     // GHSA-vvc3-h39c-mrq5: enforce write scope on token.
     auth.require_scope("write")?;
 
-    // Fine-grained permission check: non-admins need "admin" on the target group.
-    if !auth.is_admin {
-        let has_perm = state
-            .permission_service
-            .check_permission(auth.user_id, "group", id, "admin", false)
-            .await?;
-        if !has_perm {
-            return Err(AppError::Authorization(
-                "Insufficient permissions to manage group membership".to_string(),
-            ));
-        }
-    }
+    // Unrestricted credential, then admin or "admin" on the target group.
+    require_group_admin(
+        &state,
+        &auth,
+        "group",
+        id,
+        "Insufficient permissions to manage group membership",
+    )
+    .await?;
 
     ensure_membership_editable(&state.db, id).await?;
 
@@ -960,18 +981,15 @@ pub async fn remove_members(
     // GHSA-vvc3-h39c-mrq5: removing members is destructive; require delete scope.
     auth.require_scope("delete")?;
 
-    // Fine-grained permission check: non-admins need "admin" on the target group.
-    if !auth.is_admin {
-        let has_perm = state
-            .permission_service
-            .check_permission(auth.user_id, "group", id, "admin", false)
-            .await?;
-        if !has_perm {
-            return Err(AppError::Authorization(
-                "Insufficient permissions to manage group membership".to_string(),
-            ));
-        }
-    }
+    // Unrestricted credential, then admin or "admin" on the target group.
+    require_group_admin(
+        &state,
+        &auth,
+        "group",
+        id,
+        "Insufficient permissions to manage group membership",
+    )
+    .await?;
 
     ensure_membership_editable(&state.db, id).await?;
 
@@ -2519,6 +2537,109 @@ mod tests {
         );
     }
 
+    /// #7217: deleting a group through `DELETE /api/v1/groups/{id}` removes
+    /// the rules that target it (`target_type = 'group'`), which grant
+    /// visibility and mutation of the group. Pre-fix they stayed listed in
+    /// `GET /api/v1/permissions` with `target_name: null`. A rule on another
+    /// group and the user principal stay.
+    #[tokio::test]
+    async fn test_delete_group_removes_rules_targeting_it_7217() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("ph-grp-target-{}", Uuid::new_v4()));
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let (holder_id, _) = tdh::create_user(&pool).await;
+        let (doomed, _) = tdh::create_group(&pool).await;
+        let (kept, _) = tdh::create_group(&pool).await;
+        let admin = tdh::admin_auth(admin_id, &admin_name);
+        let permissions = || {
+            tdh::router_with_auth_ext(
+                crate::api::handlers::permissions::router(),
+                state.clone(),
+                admin.clone(),
+            )
+        };
+        let mut rules = Vec::new();
+        for target in [doomed, kept] {
+            let body = serde_json::json!({
+                "principal_type": "user",
+                "principal_id": holder_id,
+                "target_type": "group",
+                "target_id": target,
+                "actions": ["admin"],
+            });
+            let (status, body) = tdh::send(
+                permissions(),
+                tdh::post(
+                    "/".to_string(),
+                    "application/json",
+                    bytes::Bytes::from(body.to_string()),
+                ),
+            )
+            .await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+            let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            rules.push(created["id"].as_str().unwrap().to_string());
+        }
+
+        let (status, _) = tdh::send(
+            tdh::router_with_auth_ext(router(), state.clone(), admin.clone()),
+            axum::http::Request::builder()
+                .method("DELETE")
+                .uri(format!("/{doomed}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let (_, body) = tdh::send(
+            permissions(),
+            tdh::get(format!("/?principal_id={holder_id}&per_page=100")),
+        )
+        .await;
+        let listed: Vec<String> = serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            ["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_string())
+            .collect();
+        let holder_kept: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+                .bind(holder_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+            .bind(holder_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM groups WHERE id = ANY($1)")
+            .bind(vec![doomed, kept])
+            .execute(&pool)
+            .await;
+        tdh::cleanup_user(&pool, holder_id).await;
+        tdh::cleanup_user(&pool, admin_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(status.is_success(), "delete_group answered {status}");
+        assert_eq!(
+            listed,
+            vec![rules[1].clone()],
+            "only the rule on the remaining group may stay"
+        );
+        assert!(holder_kept, "the user principal is not deleted");
+    }
+
     /// Router-level (#4027): `GET /{id}/members` dispatches to the list handler
     /// instead of answering 405, also for an LDAP-synced group whose membership
     /// is read-only locally, and pages walk the whole group in a stable order
@@ -2938,5 +3059,350 @@ mod tests {
         assert!(before, "the member reads through the group grant");
         assert!(deleted.is_ok(), "delete_group: {deleted:?}");
         assert!(!after, "a deleted group's grant must stop at once");
+    }
+
+    /// GHSA-xv72-69q2-vg45: group management must not be reachable through a
+    /// credential restricted to a repository allowlist, whatever group- or
+    /// system-target `admin` rules its owner holds. Every route is driven with
+    /// a repository-restricted API token, a repository-restricted CI-style
+    /// session JWT (`scopes: None`, minted and decoded by the real
+    /// `AuthService`), and two unrestricted controls from the same owner that
+    /// must keep working. Each credential gets a fresh fixture.
+    mod restricted_credentials {
+        use super::*;
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::access_scope::AccessScope;
+        use crate::models::user::User;
+        use crate::services::auth_service::AuthService;
+        use axum::extract::{Path, State};
+        use axum::Extension;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Cred {
+            /// `*`-scoped API token restricted to one unrelated repository.
+            RestrictedApiToken,
+            /// Session JWT with `scopes: None` and a repository list, the
+            /// shape the CI OIDC exchange mints from an identity mapping.
+            RestrictedCiJwt,
+            /// Control: the same API token with no repository restriction.
+            UnrestrictedApiToken,
+            /// Control: the same session JWT with no repository restriction.
+            UnrestrictedJwt,
+        }
+
+        const ALL: [Cred; 4] = [
+            Cred::RestrictedApiToken,
+            Cred::RestrictedCiJwt,
+            Cred::UnrestrictedApiToken,
+            Cred::UnrestrictedJwt,
+        ];
+
+        impl Cred {
+            fn restricted(self) -> bool {
+                matches!(self, Cred::RestrictedApiToken | Cred::RestrictedCiJwt)
+            }
+        }
+
+        struct Fx {
+            pool: sqlx::PgPool,
+            state: SharedState,
+            dir: std::path::PathBuf,
+            /// Non-admin service account holding `admin` on `group` and on
+            /// the system sentinel.
+            owner: Uuid,
+            owner_name: String,
+            /// Seeded member of `group`.
+            member: Uuid,
+            /// Not a member of `group`.
+            outsider: Uuid,
+            group: Uuid,
+            /// The only repository the restricted credentials may reach.
+            repo: Uuid,
+            /// Name used for create/rename, so teardown can find it.
+            new_name: String,
+        }
+
+        impl Fx {
+            async fn setup() -> Option<Self> {
+                let pool = tdh::try_pool().await?;
+                let dir = std::env::temp_dir().join(format!("grp-xv72-{}", Uuid::new_v4()));
+                let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+                let owner = Uuid::new_v4();
+                let member = Uuid::new_v4();
+                let outsider = Uuid::new_v4();
+                let owner_name = format!("grp-xv72-sa-{owner}");
+                for (id, name, sa) in [
+                    (owner, owner_name.clone(), true),
+                    (member, format!("grp-xv72-m-{member}"), false),
+                    (outsider, format!("grp-xv72-o-{outsider}"), false),
+                ] {
+                    sqlx::query(
+                        r#"INSERT INTO users
+                             (id, username, email, password_hash, auth_provider,
+                              is_admin, is_active, is_service_account)
+                           VALUES ($1, $2, $3, 'unused', 'local', false, true, $4)"#,
+                    )
+                    .bind(id)
+                    .bind(&name)
+                    .bind(format!("{name}@test.local"))
+                    .bind(sa)
+                    .execute(&pool)
+                    .await
+                    .expect("seed user");
+                }
+                let group = Uuid::new_v4();
+                sqlx::query("INSERT INTO groups (id, name) VALUES ($1, $2)")
+                    .bind(group)
+                    .bind(format!("grp-xv72-{group}"))
+                    .execute(&pool)
+                    .await
+                    .expect("seed group");
+                sqlx::query("INSERT INTO user_group_members (user_id, group_id) VALUES ($1, $2)")
+                    .bind(member)
+                    .bind(group)
+                    .execute(&pool)
+                    .await
+                    .expect("seed membership");
+                sqlx::query(
+                    r#"INSERT INTO permissions
+                         (id, principal_type, principal_id, target_type, target_id, actions)
+                       VALUES ($1, 'service_account', $2, 'group', $3, ARRAY['admin']),
+                              ($4, 'service_account', $2, 'system', $5, ARRAY['admin'])"#,
+                )
+                .bind(Uuid::new_v4())
+                .bind(owner)
+                .bind(group)
+                .bind(Uuid::new_v4())
+                .bind(SYSTEM_SENTINEL_ID)
+                .execute(&pool)
+                .await
+                .expect("seed owner admin rules");
+                Some(Self {
+                    pool,
+                    state,
+                    dir,
+                    owner,
+                    owner_name,
+                    member,
+                    outsider,
+                    group,
+                    repo: Uuid::new_v4(),
+                    new_name: format!("grp-xv72-new-{}", Uuid::new_v4()),
+                })
+            }
+
+            async fn auth(&self, cred: Cred) -> AuthExtension {
+                let token = |scope: AccessScope| AuthExtension {
+                    is_api_token: true,
+                    is_service_account: true,
+                    scopes: Some(vec!["*".to_string()]),
+                    allowed_repo_ids: scope,
+                    ..tdh::make_auth(self.owner, &self.owner_name)
+                };
+                match cred {
+                    Cred::RestrictedApiToken => token(AccessScope::Restricted(vec![self.repo])),
+                    Cred::UnrestrictedApiToken => token(AccessScope::Admin),
+                    Cred::RestrictedCiJwt => self.session(Some(vec![self.repo])).await,
+                    Cred::UnrestrictedJwt => self.session(None).await,
+                }
+            }
+
+            /// Mint and decode a session JWT with `scopes: None` through the
+            /// real `AuthService`, then build the request principal the way
+            /// the auth middleware does.
+            async fn session(&self, repos: Option<Vec<Uuid>>) -> AuthExtension {
+                let svc = AuthService::new(
+                    self.pool.clone(),
+                    std::sync::Arc::new(self.state.config.clone()),
+                );
+                let user: User = sqlx::query_as("SELECT * FROM users WHERE id = $1")
+                    .bind(self.owner)
+                    .fetch_one(&self.pool)
+                    .await
+                    .expect("load owner");
+                let pair = svc
+                    .generate_tokens_with_scope(&user, None, repos.clone())
+                    .expect("mint session");
+                let claims = svc
+                    .validate_access_token(&pair.access_token)
+                    .expect("decode session");
+                let auth = AuthExtension::from(claims);
+                assert!(auth.scopes.is_none(), "session carries no action scopes");
+                assert_eq!(
+                    matches!(auth.access_scope(), AccessScope::Restricted(_)),
+                    repos.is_some()
+                );
+                auth
+            }
+
+            async fn is_member(&self, user: Uuid) -> bool {
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM user_group_members \
+                     WHERE user_id = $1 AND group_id = $2)",
+                )
+                .bind(user)
+                .bind(self.group)
+                .fetch_one(&self.pool)
+                .await
+                .expect("membership read")
+            }
+
+            async fn group_name(&self) -> Option<String> {
+                sqlx::query_scalar("SELECT name FROM groups WHERE id = $1")
+                    .bind(self.group)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .expect("group read")
+            }
+
+            async fn created_exists(&self) -> bool {
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM groups WHERE name = $1)")
+                    .bind(&self.new_name)
+                    .fetch_one(&self.pool)
+                    .await
+                    .expect("created read")
+            }
+
+            async fn teardown(self) {
+                let _ = sqlx::query("DELETE FROM permissions WHERE principal_id = $1")
+                    .bind(self.owner)
+                    .execute(&self.pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM groups WHERE id = $1 OR name = $2")
+                    .bind(self.group)
+                    .bind(&self.new_name)
+                    .execute(&self.pool)
+                    .await;
+                for user in [self.owner, self.member, self.outsider] {
+                    tdh::cleanup_user(&self.pool, user).await;
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        /// A restricted credential is refused with the scope message and
+        /// changes nothing; an unrestricted one succeeds and takes effect.
+        fn check(route: &str, cred: Cred, outcome: Result<()>, changed: bool) {
+            if cred.restricted() {
+                assert!(
+                    matches!(&outcome, Err(AppError::Authorization(m)) if m.contains("Repository-scoped")),
+                    "{route} with {cred:?} must be refused: {outcome:?}"
+                );
+                assert!(!changed, "{route} with {cred:?} must change nothing");
+            } else {
+                assert!(outcome.is_ok(), "{route} with {cred:?}: {outcome:?}");
+                assert!(changed, "{route} with {cred:?} must take effect");
+            }
+        }
+
+        #[tokio::test]
+        async fn create_group_refuses_repository_restricted_credentials() {
+            for cred in ALL {
+                let Some(fx) = Fx::setup().await else {
+                    return;
+                };
+                let auth = fx.auth(cred).await;
+                let outcome = create_group(
+                    State(fx.state.clone()),
+                    Extension(Some(auth)),
+                    Json(CreateGroupRequest {
+                        name: fx.new_name.clone(),
+                        description: None,
+                    }),
+                )
+                .await
+                .map(|_| ());
+                let changed = fx.created_exists().await;
+                fx.teardown().await;
+                check("create_group", cred, outcome, changed);
+            }
+        }
+
+        #[tokio::test]
+        async fn update_group_refuses_repository_restricted_credentials() {
+            for cred in ALL {
+                let Some(fx) = Fx::setup().await else {
+                    return;
+                };
+                let auth = fx.auth(cred).await;
+                let outcome = update_group(
+                    State(fx.state.clone()),
+                    Extension(Some(auth)),
+                    Path(fx.group),
+                    Json(CreateGroupRequest {
+                        name: fx.new_name.clone(),
+                        description: None,
+                    }),
+                )
+                .await
+                .map(|_| ());
+                let changed = fx.group_name().await.as_deref() == Some(fx.new_name.as_str());
+                fx.teardown().await;
+                check("update_group", cred, outcome, changed);
+            }
+        }
+
+        #[tokio::test]
+        async fn delete_group_refuses_repository_restricted_credentials() {
+            for cred in ALL {
+                let Some(fx) = Fx::setup().await else {
+                    return;
+                };
+                let auth = fx.auth(cred).await;
+                let outcome = delete_group(
+                    State(fx.state.clone()),
+                    Extension(Some(auth)),
+                    Path(fx.group),
+                )
+                .await;
+                let changed = fx.group_name().await.is_none();
+                fx.teardown().await;
+                check("delete_group", cred, outcome, changed);
+            }
+        }
+
+        #[tokio::test]
+        async fn add_members_refuses_repository_restricted_credentials() {
+            for cred in ALL {
+                let Some(fx) = Fx::setup().await else {
+                    return;
+                };
+                let auth = fx.auth(cred).await;
+                let outcome = add_members(
+                    State(fx.state.clone()),
+                    Extension(Some(auth)),
+                    Path(fx.group),
+                    Json(MembersRequest {
+                        user_ids: vec![fx.outsider],
+                    }),
+                )
+                .await;
+                let changed = fx.is_member(fx.outsider).await;
+                fx.teardown().await;
+                check("add_members", cred, outcome, changed);
+            }
+        }
+
+        #[tokio::test]
+        async fn remove_members_refuses_repository_restricted_credentials() {
+            for cred in ALL {
+                let Some(fx) = Fx::setup().await else {
+                    return;
+                };
+                let auth = fx.auth(cred).await;
+                let outcome = remove_members(
+                    State(fx.state.clone()),
+                    Extension(Some(auth)),
+                    Path(fx.group),
+                    Json(MembersRequest {
+                        user_ids: vec![fx.member],
+                    }),
+                )
+                .await;
+                let changed = !fx.is_member(fx.member).await;
+                fx.teardown().await;
+                check("remove_members", cred, outcome, changed);
+            }
+        }
     }
 }

@@ -23,6 +23,10 @@
 #                             exercise the script's negative path
 #   - FAIL_LOGIN              if "1", login returns 401
 #   - FAIL_PERMISSION_CODE    if set, permission grants return this status
+#   - ADMIN_PASSWORD          if set, the mock checks credentials: this is the
+#                             admin account's current password, and "admin" is
+#                             a fresh install that forces a change first.
+#                             Unset, any login succeeds.
 #
 # This test deliberately uses no test framework other than bash + python3 +
 # curl, all of which are already required by the docker image.
@@ -52,6 +56,9 @@ MOCK_URL="http://127.0.0.1:$MOCK_PORT"
 # A passing test must end up with this exact value at the API key file path.
 EXPECTED_KEY="odt_TEST_FAKE_DO_NOT_USE_AUTOMATION"
 MASKED_KEY="odt_********ECRET"  # what GET /team would expose (the broken path)
+TEST_ADMIN_PASSWORD="test-operator-password"
+# The admin password the compose files and init-dtrack.sh used to fall back to.
+OLD_DEFAULT_PASSWORD='ArtifactKeeper2026!'
 REQUIRED_PERMISSIONS=(
   BOM_UPLOAD
   PROJECT_CREATION_UPLOAD
@@ -64,6 +71,7 @@ REQUIRED_PERMISSIONS=(
 cat > "$WORK_DIR/mock_dtrack.py" <<PYEOF
 import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qsl
 
 EXPECTED_KEY = os.environ["EXPECTED_KEY"]
 MASKED_KEY   = os.environ["MASKED_KEY"]
@@ -79,11 +87,14 @@ SEED_FOREIGN = os.environ.get("SEED_FOREIGN_PUBLIC_ID", "").strip()
 FAIL_PUT_KEY_ONCE = os.environ.get("FAIL_PUT_KEY_ONCE", "0") == "1"
 FAIL_LOGIN = os.environ.get("FAIL_LOGIN", "0") == "1"
 FAIL_PERMISSION_CODE = os.environ.get("FAIL_PERMISSION_CODE", "").strip()
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
 state = {
     "keys": ([{"publicId": SEED_FOREIGN, "maskedKey": MASKED_KEY}]
              if SEED_FOREIGN else []),
     "put_key_count": 0,
+    "password": ADMIN_PASSWORD,
+    "force_change": ADMIN_PASSWORD == "admin",
     "put_key_failed_once": False,
     # Set of permission names granted to the Automation team. Tracks the
     # exact calls the script makes against POST /api/v1/permission/.../team/...
@@ -116,6 +127,8 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/api/version":
             return self._send(200, b'{"version":"4.11.0"}')
+        if self.path == "/mock/password":
+            return self._send(200, state["password"].encode(), ctype="text/plain")
         if self.path == "/api/v1/team":
             teams = [{
                 "uuid": TEAM_UUID,
@@ -129,10 +142,21 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self._read_body()
+        form = dict(parse_qsl(body.decode("utf-8", "replace")))
         if self.path == "/api/v1/user/forceChangePassword":
+            # DT 4.14: accepts any account whose current password is right,
+            # whether or not a change is being forced.
+            if ADMIN_PASSWORD:
+                if form.get("password") != state["password"]:
+                    return self._send(401)
+                state["password"] = form.get("newPassword", "")
+                state["force_change"] = False
             return self._send(200)
         if self.path == "/api/v1/user/login":
             if FAIL_LOGIN:
+                return self._send(401)
+            if ADMIN_PASSWORD and (state["force_change"]
+                                   or form.get("password") != state["password"]):
                 return self._send(401)
             # DT login returns a bare JWT string, not JSON.
             return self._send(200, b"eyJhbGciOiJIUzI1NiJ9.mockjwt.signature",
@@ -236,7 +260,8 @@ chmod +x "$SANDBOXED"
 run_init() {
   local out_prefix="$1"; shift
   set +e
-  DEPENDENCY_TRACK_URL="$MOCK_URL" "$@" \
+  DEPENDENCY_TRACK_URL="$MOCK_URL" \
+  DEPENDENCY_TRACK_ADMIN_PASSWORD="$TEST_ADMIN_PASSWORD" "$@" \
     "$SANDBOXED" > "$WORK_DIR/${out_prefix}.out" 2> "$WORK_DIR/${out_prefix}.err"
   local rc=$?
   set -e
@@ -254,7 +279,7 @@ file_mode() {
 
 fail() {
   echo "FAIL: $1" >&2
-  for f in init init2 init2_permrepair init2_force init2_authfail init2_permfail init2_unreachable init3 init4 init5 init6 init7 init8; do
+  for f in init init2 init2_permrepair init2_force init2_authfail init2_permfail init2_unreachable init3 init4 init5 init6 init7 init8 init9 init10 init11 init12 init13 init14 init15; do
     if [ -f "$WORK_DIR/${f}.out" ] || [ -f "$WORK_DIR/${f}.err" ]; then
       echo "--- ${f} stdout ---" >&2; cat "$WORK_DIR/${f}.out" >&2 || true
       echo "--- ${f} stderr ---" >&2; cat "$WORK_DIR/${f}.err" >&2 || true
@@ -534,4 +559,75 @@ OSV_LINE="$(grep 'google.osv.enabled' "$CONFIG_LOG")"
 echo "$OSV_LINE" | grep -q '"propertyValue":"PyPI,npm"' || \
   fail "Phase 8: DTRACK_INIT_OSV_ECOSYSTEMS override not honored (got: $OSV_LINE)"
 
-echo "PASS: init-dtrack.sh — bug #978 + foreign-key safety rail (#1041 follow-up) + OSV opt-in (#1972)"
+# ─────────────────────────────────────────────────────────────────────────────
+# Admin password (GHSA-69f9-mff2-rqmg): there is no built-in password any more.
+# A fresh install needs DEPENDENCY_TRACK_ADMIN_PASSWORD; an install that still
+# has the old built-in one keeps working, and setting the variable replaces it.
+# ─────────────────────────────────────────────────────────────────────────────
+admin_password() { curl -sf "$MOCK_URL/mock/password"; }
+reset_volume() {
+  rm -f "$KEY_FILE" "$PUBLIC_ID_MARKER" "$SHARED_DIR/.dtrack-bootstrapped"
+  : > "$KEY_LOG"
+  : > "$PERM_LOG"
+}
+
+# Phase 9: fresh install, no password (or the old built-in one, spelled out).
+# The init must refuse and leave Dependency-Track as it was.
+for GIVEN in "" "$OLD_DEFAULT_PASSWORD"; do
+  reset_volume
+  start_mock ADMIN_PASSWORD=admin
+  INIT_RC9=$(run_init init9 env DEPENDENCY_TRACK_ADMIN_PASSWORD="$GIVEN")
+  [ "$INIT_RC9" -ne 0 ] || fail "Phase 9: fresh install without its own password (given '$GIVEN') succeeded"
+  grep -q 'DEPENDENCY_TRACK_ADMIN_PASSWORD' "$WORK_DIR/init9.err" || \
+    fail "Phase 9: the error does not name DEPENDENCY_TRACK_ADMIN_PASSWORD"
+  [ "$(admin_password)" = "admin" ] || fail "Phase 9: the admin password was changed to '$(admin_password)'"
+  [ ! -f "$KEY_FILE" ] || fail "Phase 9: an API key was provisioned"
+done
+
+# Phase 10: fresh install with a password.
+reset_volume
+start_mock ADMIN_PASSWORD=admin
+INIT_RC10=$(run_init init10)
+[ "$INIT_RC10" -eq 0 ] || fail "Phase 10: fresh install exited $INIT_RC10 (expected 0)"
+[ "$(admin_password)" = "$TEST_ADMIN_PASSWORD" ] || fail "Phase 10: admin password is '$(admin_password)'"
+[ -s "$KEY_FILE" ] || fail "Phase 10: no API key provisioned"
+
+# Phase 11: upgraded install that never set the variable. Nothing breaks: the
+# key and the password stay, permissions are still repaired, and it warns.
+KEY_BEFORE="$(cat "$KEY_FILE")"
+: > "$PERM_LOG"
+start_mock ADMIN_PASSWORD="$OLD_DEFAULT_PASSWORD"
+INIT_RC11=$(run_init init11 env DEPENDENCY_TRACK_ADMIN_PASSWORD=)
+[ "$INIT_RC11" -eq 0 ] || fail "Phase 11: upgrade without the variable exited $INIT_RC11 (expected 0)"
+[ "$(cat "$KEY_FILE")" = "$KEY_BEFORE" ] || fail "Phase 11: the API key changed"
+[ "$(admin_password)" = "$OLD_DEFAULT_PASSWORD" ] || fail "Phase 11: the admin password changed without the operator asking"
+[ "$(wc -l < "$PERM_LOG" | tr -d ' ')" -eq "${#REQUIRED_PERMISSIONS[@]}" ] || fail "Phase 11: permissions were not verified"
+grep -q 'WARNING.*DEPENDENCY_TRACK_ADMIN_PASSWORD' "$WORK_DIR/init11.err" || \
+  fail "Phase 11: no warning that names DEPENDENCY_TRACK_ADMIN_PASSWORD"
+
+# Phase 12: the same install with a key rotation requested still completes.
+INIT_RC12=$(run_init init12 env DEPENDENCY_TRACK_ADMIN_PASSWORD= DTRACK_INIT_FORCE_ROTATE=true)
+[ "$INIT_RC12" -eq 0 ] || fail "Phase 12: forced rotation on an upgraded install exited $INIT_RC12 (expected 0)"
+
+# Phase 13: the operator sets the variable. The old password is replaced and
+# the API key the backend uses is untouched.
+KEY_BEFORE="$(cat "$KEY_FILE")"
+start_mock ADMIN_PASSWORD="$OLD_DEFAULT_PASSWORD"
+INIT_RC13=$(run_init init13)
+[ "$INIT_RC13" -eq 0 ] || fail "Phase 13: password replacement exited $INIT_RC13 (expected 0)"
+[ "$(admin_password)" = "$TEST_ADMIN_PASSWORD" ] || fail "Phase 13: admin password is still '$(admin_password)'"
+[ "$(cat "$KEY_FILE")" = "$KEY_BEFORE" ] || fail "Phase 13: the API key changed"
+
+# Phase 14: running again with the variable set changes nothing.
+INIT_RC14=$(run_init init14)
+[ "$INIT_RC14" -eq 0 ] || fail "Phase 14: rerun exited $INIT_RC14 (expected 0)"
+[ "$(admin_password)" = "$TEST_ADMIN_PASSWORD" ] || fail "Phase 14: admin password is '$(admin_password)'"
+
+# Phase 15: a password the operator chose in the Dependency-Track UI is never
+# replaced, whatever the variable says.
+start_mock ADMIN_PASSWORD=chosen-in-the-ui
+INIT_RC15=$(run_init init15)
+[ "$INIT_RC15" -eq 0 ] || fail "Phase 15: existing install exited $INIT_RC15 (expected 0)"
+[ "$(admin_password)" = "chosen-in-the-ui" ] || fail "Phase 15: the operator's password was replaced"
+
+echo "PASS: init-dtrack.sh — admin password handling + bug #978 + foreign-key safety rail (#1041 follow-up) + OSV opt-in (#1972)"

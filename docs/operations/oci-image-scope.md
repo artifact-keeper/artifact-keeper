@@ -25,6 +25,13 @@ answers `404` under that image; deleted only through its tags, it resolves
 only while an index live under the image references it. Other images are not
 affected by either delete.
 
+Only an administrator can delete by digest, whether through
+`DELETE /v2/<name>/manifests/<digest>` (`403 DENIED` for anyone else) or the
+REST artifact delete (`409`). A token of an administrator needs the `admin`
+scope for it and must not be limited to some repositories. Deleting a tag
+needs only the repository's `delete` permission, and never removes a manifest
+that a live index references.
+
 A **blob** digest resolves under an image when it was uploaded or mounted
 under the image, or when a manifest that resolves under the image references
 it (the first such read records a link, so later reads are one lookup).

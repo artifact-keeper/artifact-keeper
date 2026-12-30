@@ -534,6 +534,7 @@ route PUT /api/v1/repositories/:key/allowlist write
 route GET /api/v1/repositories/:key/artifacts metadata-leading-to-bytes
 route POST /api/v1/repositories/:key/artifacts write
 route POST /api/v1/repositories/:key/artifacts-missing write
+route DELETE /api/v1/repositories/:key/artifacts-by-sha256/:sha256/*path write
 route DELETE /api/v1/repositories/:key/artifacts/*path write
 route GET /api/v1/repositories/:key/artifacts/*path serves-bytes probe=/api/v1/repositories/{repo}/artifacts/demo/demo-1.0.0.bin
 route POST /api/v1/repositories/:key/artifacts/*path write
@@ -604,6 +605,8 @@ route POST /api/v1/repositories/:key/rpm/repodata/rebuild write
 route GET /api/v1/repositories/:key/security metadata-only
 route PUT /api/v1/repositories/:key/security write
 route GET /api/v1/repositories/:key/security/coverage/artifacts metadata-only
+route GET /api/v1/repositories/:key/security/os-release metadata-only
+route PUT /api/v1/repositories/:key/security/os-release write
 route GET /api/v1/repositories/:key/security/proxy-sbom metadata-only
 route GET /api/v1/repositories/:key/security/proxy-scans metadata-only
 route POST /api/v1/repositories/:key/security/proxy-scans/rescan write
@@ -1170,7 +1173,8 @@ dispatch GET /api/v1/instances/:id/proxy/*path api/handlers/remote_instances.rs:
 dispatch PATCH /api/v1/instances/:id/proxy/*path api/handlers/remote_instances.rs::proxy_patch api/handlers/remote_instances.rs::send_proxy_request
 dispatch POST /api/v1/instances/:id/proxy/*path api/handlers/remote_instances.rs::proxy_post api/handlers/remote_instances.rs::send_proxy_request
 dispatch PUT /api/v1/instances/:id/proxy/*path api/handlers/remote_instances.rs::proxy_put api/handlers/remote_instances.rs::send_proxy_request
-dispatch DELETE /api/v1/repositories/:key/artifacts/*path api/handlers/repositories.rs::delete_artifact
+dispatch DELETE /api/v1/repositories/:key/artifacts-by-sha256/:sha256/*path api/handlers/repositories.rs::delete_artifact_by_checksum api/handlers/repositories.rs::delete_artifact_if
+dispatch DELETE /api/v1/repositories/:key/artifacts/*path api/handlers/repositories.rs::delete_artifact_if
 dispatch GET /api/v1/repositories/:key/artifacts/*path api/handlers/repositories.rs::get_artifact_metadata
 dispatch POST /api/v1/repositories/:key/artifacts/*path api/handlers/repositories.rs::upload_artifact_multipart_with_path
 dispatch PUT /api/v1/repositories/:key/artifacts/*path api/handlers/repositories.rs::upload_artifact
@@ -1215,7 +1219,7 @@ dispatch GET /rpm/:repo_key/*upstream_path api/handlers/rpm.rs::upstream_proxy a
 dispatch PUT /rpm/:repo_key/*upstream_path api/handlers/rpm.rs::upload_relative
 dispatch GET /rpm/:repo_key/packages/*path api/handlers/rpm.rs::download_package
 dispatch PUT /rpm/:repo_key/packages/*path api/handlers/rpm.rs::upload_package_put
-dispatch GET /rpm/:repo_key/repodata/*path api/handlers/rpm.rs::root_repodata api/handlers/rpm.rs::root_repodata_static
+dispatch GET /rpm/:repo_key/repodata/*path api/handlers/rpm.rs::root_repodata api/handlers/rpm.rs::root_repodata_static api/handlers/rpm.rs::upstream_proxy
 dispatch GET /swagger-ui/*rest external:utoipa-swagger-ui
 dispatch GET /swift/:repo_key/:scope/:name/*version_path api/handlers/swift.rs::version_path_handler
 dispatch PUT /swift/:repo_key/:scope/:name/*version_path api/handlers/swift.rs::publish_release_from_wildcard
@@ -1299,7 +1303,8 @@ arm api/handlers/maven.rs::download metadata-leading-to-bytes `if MavenHandler::
 arm api/handlers/maven.rs::download metadata-only `if MavenHandler::is_prefixes_file(&path)`
 arm api/handlers/maven.rs::upload write `if let Some((base_path, checksum_type)) = parse_checksum_path(&path)`
 arm api/handlers/maven.rs::upload write `if MavenHandler::is_metadata(&path)`
-arm api/handlers/maven.rs::upload write `if existing.is_some()`
+arm api/handlers/maven.rs::upload write `if existing.is_some() && !republishable`
+arm api/handlers/maven.rs::upload write `if existing.is_none()`
 arm api/handlers/maven.rs::upload write `if MavenHandler::is_pom(&path)`
 arm api/handlers/maven.rs::upload write `if MavenHandler::is_pom(&path) #2`
 arm api/handlers/maven.rs::upload write `if let Some(classifier) = &coords.classifier`
@@ -1316,6 +1321,7 @@ arm api/handlers/npm.rs::npm_meta_local_stub metadata-only `match endpoint => "w
 arm api/handlers/npm.rs::npm_meta_local_stub guard `match endpoint => _`
 arm api/handlers/nuget.rs::registration_subresource metadata-leading-to-bytes `if repo.repo_type == RepositoryType::Remote`
 arm api/handlers/nuget.rs::registration_subresource metadata-leading-to-bytes `if repo.repo_type == RepositoryType::Virtual`
+arm api/handlers/nuget.rs::v2_odata guard `if has_dot_segment(&odata)`
 arm api/handlers/nuget.rs::v2_odata metadata-only `if odata.eq_ignore_ascii_case("$metadata")`
 arm api/handlers/nuget.rs::v2_odata serves-bytes probe=/nuget/{repo}/v2/package/demo/1.0.0 `if let Some(rest) = odata.strip_prefix("package/")`
 arm api/handlers/nuget.rs::v2_odata metadata-leading-to-bytes `if repo.repo_type == RepositoryType::Remote`
@@ -1352,15 +1358,19 @@ arm api/handlers/remote_instances.rs::send_proxy_request guard `match acquire_pr
 arm api/handlers/remote_instances.rs::send_proxy_request serves-bytes probe=/api/v1/instances/demo/proxy/api/v1/repositories `match tokio::time::timeout_at(deadline, req.send()).await => Ok(Ok(resp))`
 arm api/handlers/remote_instances.rs::send_proxy_request guard `match tokio::time::timeout_at(deadline, req.send()).await => Ok(Err(e))`
 arm api/handlers/remote_instances.rs::send_proxy_request guard `match tokio::time::timeout_at(deadline, req.send()).await => Err(_elapsed)`
-arm api/handlers/repositories.rs::delete_artifact write `if query.permanent`
-arm api/handlers/repositories.rs::delete_artifact write `if query.permanent #2`
-arm api/handlers/repositories.rs::delete_artifact write `if query.permanent && crate::services::repository_service::format_handler_key(&repo.format) == "oci"`
-arm api/handlers/repositories.rs::delete_artifact write `if crate::api::handlers::proxy_helpers::promotion_only_blocks_direct_delete(repo.promotion_only, auth.is_admin || auth.is_service_account)`
-arm api/handlers/repositories.rs::delete_artifact write `if delete_blocked_by_immutability(&repo.format, &path, auth.is_admin)`
-arm api/handlers/repositories.rs::delete_artifact write `if crate::services::repository_service::format_handler_key(&repo.format) == "oci"`
-arm api/handlers/repositories.rs::delete_artifact write `if matches!(repo.format, RepositoryFormat::Maven | RepositoryFormat::Gradle)`
-arm api/handlers/repositories.rs::delete_artifact write `if repo.format == RepositoryFormat::Cargo`
-arm api/handlers/repositories.rs::delete_artifact write `if is_npm_family_format(&repo.format)`
+arm api/handlers/repositories.rs::delete_artifact_by_checksum guard `if !crate::formats::agent_plugins::is_sha256_hex(&sha256)`
+arm api/handlers/repositories.rs::delete_artifact_if guard `if !row_has_expected_bytes(&mut *tx, artifact_id, expected).await?`
+arm api/handlers/repositories.rs::delete_artifact_if guard `if !row_has_expected_bytes(&state.db, artifact_id, expected).await?`
+arm api/handlers/repositories.rs::delete_artifact_if write `if query.permanent`
+arm api/handlers/repositories.rs::delete_artifact_if write `if query.permanent #2`
+arm api/handlers/repositories.rs::delete_artifact_if write `if query.permanent && crate::services::repository_service::format_handler_key(&repo.format) == "oci"`
+arm api/handlers/repositories.rs::delete_artifact_if write `if crate::api::handlers::proxy_helpers::promotion_only_blocks_direct_delete(repo.promotion_only, auth.is_admin || auth.is_service_account)`
+arm api/handlers/repositories.rs::delete_artifact_if write `if delete_blocked_by_immutability(&repo.format, &path, auth.is_admin)`
+arm api/handlers/repositories.rs::delete_artifact_if write `if crate::services::repository_service::format_handler_key(&repo.format) == "oci"`
+arm api/handlers/repositories.rs::delete_artifact_if write `if matches!(repo.format, RepositoryFormat::Maven | RepositoryFormat::Gradle)`
+arm api/handlers/repositories.rs::delete_artifact_if write `if repo.format == RepositoryFormat::Cargo`
+arm api/handlers/repositories.rs::delete_artifact_if write `if is_npm_family_format(&repo.format)`
+arm api/handlers/repositories.rs::download_artifact guard `if let Some(answer) = super::generic_route_gate::direct_remote(&state, &repo, &path).await`
 arm api/handlers/repositories.rs::download_artifact metadata-leading-to-bytes `if repo.format == RepositoryFormat::Ansible && repo.repo_type != RepositoryType::Virtual`
 arm api/handlers/repositories.rs::download_artifact guard `if !mcp_generic_path_visible(&state, auth.as_ref(), &repo, &path).await?`
 arm api/handlers/repositories.rs::download_artifact metadata-leading-to-bytes `if let Some((artifact_id, doc)) = mcp_generic_server_json(&state, &repo, &path, &base).await?`
@@ -1387,6 +1397,7 @@ arm api/handlers/rpm.rs::download_package guard `if depth > 0`
 arm api/handlers/rpm.rs::download_package serves-bytes probe=/rpm/{repo}/packages/demo-1.0.0-1.x86_64.rpm `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => Some(a)`
 arm api/handlers/rpm.rs::download_package serves-bytes probe=/rpm/{repo}/packages/demo-1.0.0-1.x86_64.rpm `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => None`
 arm api/handlers/rpm.rs::root_repodata guard `if rpm_layout::depth(&state.db, repo.id).await.map_err(IntoResponse::into_response)? > 0`
+arm api/handlers/rpm.rs::root_repodata serves-bytes probe=/rpm/{repo}/repodata/demo-1.0.0-1.x86_64.rpm `if repo.repo_type == RepositoryType::Remote && rpm_path_names_package(&path)`
 arm api/handlers/rpm.rs::root_repodata metadata-leading-to-bytes `match path.as_str() => "repomd.xml"`
 arm api/handlers/rpm.rs::root_repodata metadata-leading-to-bytes `match path.as_str() => "primary.xml.gz"`
 arm api/handlers/rpm.rs::root_repodata metadata-leading-to-bytes `match path.as_str() => "filelists.xml.gz"`
@@ -1409,7 +1420,7 @@ arm api/handlers/rpm.rs::upstream_proxy serves-bytes probe=/rpm/{repo}/Packages/
 arm api/handlers/rpm.rs::upstream_proxy guard `match (&repo.upstream_url, &state.proxy_service) => _`
 arm api/handlers/rubygems.rs::download_gem serves-bytes probe=/gems/{repo}/gems/demo-1.0.0.gem `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => Some(a)`
 arm api/handlers/rubygems.rs::download_gem serves-bytes probe=/gems/{repo}/gems/demo-1.0.0.gem `match proxy_helpers::find_servable_local_by_filename_suffix(&state, repo.id, filename).await? => None`
-arm api/handlers/sbt.rs::check_exists metadata-only `if artifact.content_type.is_empty()`
+arm api/handlers/sbt.rs::check_exists metadata-only `if stored_content_type.is_empty()`
 arm api/handlers/sbt.rs::download_by_path serves-bytes probe=/ivy/{repo}/acme/demo/1.0.0/jars/demo-1.0.0.jar `if repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual`
 arm api/handlers/sbt.rs::download_by_path serves-bytes probe=/ivy/{repo}/acme/demo/1.0.0/jars/demo-1.0.0.jar `match artifact => Some(a)`
 arm api/handlers/sbt.rs::download_by_path serves-bytes probe=/ivy/{repo}/acme/demo/1.0.0/jars/demo-1.0.0.jar `match artifact => None`
@@ -1503,13 +1514,11 @@ egress services/proxy_cache_recatalog.rs::read_sidecar internal-read
 egress services/proxy_cache_rekey.rs::duplicate_sidecar cross-repo-copy
 egress services/proxy_service.rs::cached_artifact_by_path route-helper
 egress services/proxy_service.rs::evict_corrupt_cache_entry internal-read
-egress services/proxy_service.rs::fetch_buffered_with_cache_path route-helper
 egress services/proxy_service.rs::fetch_dists_with_revalidation route-helper
 egress services/proxy_service.rs::forget_cached_sidecar_miss not-a-storage-read
 egress services/proxy_service.rs::get_cache_ttl_override not-a-storage-read
 egress services/proxy_service.rs::get_cached route-helper
 egress services/proxy_service.rs::get_cached_artifact_by_path_ignoring_expiry route-helper
-egress services/proxy_service.rs::get_inner route-helper
 egress services/proxy_service.rs::get_stale_if_error_grace_override not-a-storage-read
 egress services/proxy_service.rs::handle_streaming_leader_upstream_error route-helper
 egress services/proxy_service.rs::last_stale_served_at not-a-storage-read
@@ -1519,6 +1528,7 @@ egress services/proxy_service.rs::open_cached_stream_prefetched route-helper
 egress services/proxy_service.rs::open_committed_cache_body route-helper
 egress services/proxy_service.rs::read_cached_with_revalidation route-helper
 egress services/proxy_service.rs::read_release_epoch internal-read
+egress services/proxy_service.rs::read_verified route-helper
 egress services/proxy_service.rs::repo_identity_by_key not-a-storage-read
 egress services/proxy_service.rs::tee_stream route-helper
 egress services/quality_check_service.rs::fetch_artifact_content internal-read

@@ -637,6 +637,31 @@ impl ScheduledJob for JtiCleanupJob {
     }
 }
 
+/// Finish API-token revocation cascades that stopped partway
+/// (GHSA-756c-4f93-5cmr): a revoked token whose children are still live.
+/// No lease: every pass is idempotent, and two replicas racing on the same
+/// tree retry a deadlocked pass.
+struct UnfinishedRevocationSweepJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for UnfinishedRevocationSweepJob {
+    async fn tick(&mut self) {
+        match crate::services::auth_service::sweep_unfinished_revocations(&self.db).await {
+            Ok(0) => {}
+            Ok(n) => {
+                tracing::warn!(
+                    revoked = n,
+                    "Revoked API tokens minted with a token that was already revoked (a revocation cascade that had not finished)"
+                );
+            }
+            Err(e) => {
+                tracing::warn!("unfinished API token revocation sweep failed: {}", e);
+            }
+        }
+    }
+}
+
 /// Health monitoring.
 ///
 /// Singleton lease (cluster_work): without it every replica writes a
@@ -719,6 +744,20 @@ impl ScheduledJob for SsoSessionCleanupJob {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(rows_deleted = n, "Removed expired SSO login sessions"),
                     Err(e) => tracing::warn!("Expired SSO session cleanup failed: {}", e),
+                }
+                // The SAML assertion replay cache (GHSA-rppm-2gv9-j7rr).
+                match crate::services::saml_service::cleanup_expired_consumed_assertions(
+                    db,
+                    auth_config::SSO_SESSION_CLEANUP_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::info!(rows_deleted = n, "Removed expired used SAML assertions")
+                    }
+                    Err(e) => tracing::warn!("Used SAML assertion cleanup failed: {}", e),
                 }
             },
         )
@@ -841,6 +880,50 @@ impl ScheduledJob for MetricsSnapshotRetentionJob {
                         "Metric snapshot retention pass"
                     ),
                     Err(e) => tracing::warn!("Metric snapshot retention pass failed: {}", e),
+                }
+            },
+        )
+        .await;
+    }
+}
+
+/// Scan result retention (#7233): deletes scan results that a newer complete
+/// scan of the same artifact and scan type replaced, once they are older than
+/// `SCAN_RESULT_RETENTION_DAYS` (default 365), with their findings. Without it
+/// `scan_results` and `scan_findings` grow with every scan for as long as the
+/// instance runs. One replica at a time; the lease is renewed for the whole
+/// pass and a lost lease stops it between batches (#3502).
+struct ScanResultRetentionJob {
+    db: PgPool,
+    lease_name: &'static str,
+    days: i32,
+}
+
+impl ScheduledJob for ScanResultRetentionJob {
+    async fn tick(&mut self) {
+        use crate::services::scan_result_retention as retention;
+        let (db, days) = (&self.db, self.days);
+        with_renewed_lease(
+            &self.db,
+            self.lease_name,
+            retention::SCAN_RESULT_RETENTION_LEASE_TTL_SECS,
+            "Another replica owns the scan result retention lease",
+            |lost| async move {
+                match retention::prune_superseded_scan_results(
+                    db,
+                    days,
+                    retention::SCAN_RESULT_RETENTION_BATCH_SIZE,
+                    Some(&lost),
+                )
+                .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        retention_days = days,
+                        scan_results_deleted = n,
+                        "Scan result retention pass"
+                    ),
+                    Err(e) => tracing::warn!("Scan result retention pass failed: {}", e),
                 }
             },
         )
@@ -1776,6 +1859,14 @@ pub fn spawn_all(
             grace: chrono::Duration::hours(24),
         },
     ));
+    // At startup (which also finishes cascades an older replica skipped during
+    // a rolling upgrade), then hourly.
+    tokio::spawn(run_on_interval(
+        jittered_startup_delay(0),
+        secs(3600),
+        Delay,
+        UnfinishedRevocationSweepJob { db: db.clone() },
+    ));
     tokio::spawn(run_on_interval(
         jittered_startup_delay(15),
         secs(60),
@@ -1852,6 +1943,23 @@ pub fn spawn_all(
                 db: db.clone(),
                 lease_name: analytics::METRICS_SNAPSHOT_RETENTION_LEASE_NAME,
                 service: AnalyticsService::new(db.clone()),
+                days,
+            },
+        ));
+    }
+    // `SCAN_RESULT_RETENTION_DAYS` (default 365; zero or negative keeps every
+    // scan result).
+    if let Some(days) =
+        crate::services::scan_result_retention::scan_result_retention_days_from_env()
+    {
+        use crate::services::scan_result_retention as retention;
+        tokio::spawn(run_on_interval(
+            jittered_startup_delay(900),
+            retention::SCAN_RESULT_RETENTION_INTERVAL,
+            Delay,
+            ScanResultRetentionJob {
+                db: db.clone(),
+                lease_name: retention::SCAN_RESULT_RETENTION_LEASE_NAME,
                 days,
             },
         ));
@@ -3536,13 +3644,19 @@ async fn run_curation_sync_cycle_for(
                     // Typed dispatch (#2947): pattern + publisher_trust +
                     // popularity rules all apply, with the upstream metadata
                     // blob as the evaluation context.
+                    let version = crate::services::version_semantics::evaluated_version(
+                        &entry.format,
+                        &entry.version,
+                        entry.release.as_deref(),
+                        entry.primary_metadata.as_ref(),
+                    );
                     let eval = curation
                         .evaluate_package_typed(
                             *staging_id,
                             default_action,
                             &entry.format,
                             &entry.package_name,
-                            &entry.version,
+                            &version,
                             entry.architecture.as_deref(),
                             &entry.metadata,
                             &popularity_source,
@@ -7637,6 +7751,48 @@ mod tests {
         );
     }
 
+    /// The scan result retention job runs by default and not when retention
+    /// is turned off (#7233).
+    #[tokio::test(start_paused = true)]
+    async fn spawn_all_starts_the_scan_result_retention_job_unless_it_is_off() {
+        use crate::services::scan_result_retention::SCAN_RESULT_RETENTION_DAYS_ENV as ENV;
+        let on = tasks_started_by_spawn_all(&[(ENV, None)]).await;
+        let off = tasks_started_by_spawn_all(&[(ENV, Some("0"))]).await;
+        assert_eq!(on, off + 1, "default: one more job ({on} vs {off})");
+    }
+
+    /// A pass on an unreachable database skips without panicking, and a pass
+    /// as lease holder releases the lease afterwards.
+    #[tokio::test]
+    async fn scan_result_retention_job_runs_as_lease_holder() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        ScanResultRetentionJob {
+            db: closed_pool().await,
+            lease_name: "test-scan-result-retention-unused",
+            days: 3650,
+        }
+        .tick()
+        .await;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let lease = unique_lease("scan-result-retention");
+        ScanResultRetentionJob {
+            db: pool.clone(),
+            lease_name: lease,
+            days: 36500,
+        }
+        .tick()
+        .await;
+        let lease_live = lease_row(&pool, lease).await.map(|(_, live)| live);
+        delete_lease(&pool, lease).await;
+        assert_eq!(
+            lease_live,
+            Some(false),
+            "the lease is released after the pass"
+        );
+    }
+
     /// The metric snapshot retention job runs by default and not when
     /// retention is turned off (#6659).
     #[tokio::test(start_paused = true)]
@@ -8836,5 +8992,125 @@ mod tests {
         );
         assert!(pypi.1.is_some(), "the pypi verdict is recorded");
         assert_ne!(pypi.0, "pending", "the pypi row is decided");
+    }
+
+    /// GHSA-483p-hm66-v5qh: a version-bounded rule on a synced RPM or Debian
+    /// catalog is decided by the distribution's own ordering, epoch and
+    /// release included, by the sync and by a bulk re-evaluation alike.
+    #[tokio::test]
+    async fn test_curation_sync_orders_rpm_and_debian_versions_like_the_distribution() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (server, _allowlisted) = tdh::non_loopback_mock_server().await;
+        // (epoch, version, release), and the same versions as Debian writes them.
+        let rpms = [
+            ("1", "4.0.0~rc1", "3"),
+            ("1", "3.9.0", "7"),
+            ("1", "4.0.0", "1"),
+            ("1", "4.1.0", "1"),
+        ];
+        let packages: String = rpms
+            .iter()
+            .map(|(e, v, r)| {
+                format!(
+                    r#"<package type="rpm"><name>tls</name><arch>x86_64</arch><version epoch="{e}" ver="{v}" rel="{r}"/><checksum type="sha256" pkgid="YES">{e}{v}{r}</checksum><location href="Packages/tls-{v}-{r}.x86_64.rpm"/></package>"#
+                )
+            })
+            .collect();
+        mount_rpm_upstream(
+            &server,
+            "/rpm",
+            "repodata/primary.xml.gz",
+            gzip(
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><metadata xmlns="http://linux.duke.edu/metadata/common" packages="4">{packages}</metadata>"#
+                )
+                .as_bytes(),
+            ),
+        )
+        .await;
+        let index: String = ["3.5.4-1~deb13u1", "3.5.4~rc1-1", "3.5.4-1", "3.5.5-1"]
+            .iter()
+            .map(|v| {
+                format!(
+                    "Package: tls\nVersion: {v}\nArchitecture: amd64\nFilename: pool/main/t/tls/tls_{v}_amd64.deb\nSHA256: {v}\n\n"
+                )
+            })
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/deb/Packages.gz"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_bytes(gzip(index.as_bytes())),
+            )
+            .mount(&server)
+            .await;
+
+        let (user, _name) = tdh::create_user(&pool).await;
+        let svc = crate::services::curation_service::CurationService::new(pool.clone());
+        let mut wrong = Vec::new();
+        for (format, constraint, blocked) in [
+            ("rpm", "< 1:4.0.0-1", ["3.9.0", "4.0.0~rc1"]),
+            // The version alone, as the catalog lists it.
+            ("rpm", "< 4.0.0", ["3.9.0", "4.0.0~rc1"]),
+            ("debian", "< 3.5.4-1", ["3.5.4-1~deb13u1", "3.5.4~rc1-1"]),
+        ] {
+            let staging = uuid::Uuid::new_v4();
+            let upstream = format!("{}/{}", server.uri(), &format[..3]);
+            let remote =
+                seed_curation_pair_for(&pool, staging, &upstream, format, format == "rpm").await;
+            svc.create_rule(
+                Some(staging),
+                "tls",
+                constraint,
+                "*",
+                "block",
+                10,
+                "version bound",
+                "pattern",
+                &serde_json::json!({}),
+                user,
+            )
+            .await
+            .expect("create rule");
+
+            let result = run_curation_sync_cycle_for(&pool, Some(&[staging]), None).await;
+            let synced = blocked_versions(&pool, staging).await;
+            sqlx::query(
+                "UPDATE curation_packages SET status = 'pending' WHERE staging_repo_id = $1",
+            )
+            .bind(staging)
+            .execute(&pool)
+            .await
+            .expect("reset the catalog");
+            let updated = svc.re_evaluate_pending(staging, "review").await;
+            let re_evaluated = blocked_versions(&pool, staging).await;
+            delete_curation_repos(&pool, &[staging, remote]).await;
+
+            result.expect("sync");
+            assert_eq!(updated.expect("re-evaluate"), 4, "{format}: catalog size");
+            for (path, got) in [("sync", synced), ("re-evaluation", re_evaluated)] {
+                if got != blocked {
+                    wrong.push(format!(
+                        "{format} {path}: `{constraint}` blocked {got:?}, want {blocked:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    async fn blocked_versions(pool: &PgPool, staging_id: uuid::Uuid) -> Vec<String> {
+        let mut versions: Vec<String> = sqlx::query_scalar(
+            "SELECT version FROM curation_packages \
+             WHERE staging_repo_id = $1 AND status = 'blocked'",
+        )
+        .bind(staging_id)
+        .fetch_all(pool)
+        .await
+        .expect("read blocked versions");
+        versions.sort();
+        versions
     }
 }

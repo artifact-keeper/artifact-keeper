@@ -24,20 +24,22 @@
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::Extension;
 use axum::Router;
-use base64::Engine;
 use bytes::Bytes;
 use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::error_helpers::{map_db_err, map_storage_err};
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
-use crate::api::middleware::auth::{require_auth_basic, require_auth_basic_scope, AuthExtension};
+use crate::api::middleware::auth::{
+    require_auth_basic, require_auth_basic_scope, AuthExtension, DownloadTicketAuth,
+    PresentedCredential,
+};
 use crate::api::SharedState;
 use crate::models::repository::RepositoryType;
 use crate::services::auth_service::AuthService;
@@ -370,49 +372,6 @@ async fn ping(
         .unwrap())
 }
 
-/// Expiry of the credential the caller actually presented, or `None` when it
-/// never expires (a real username/password login) or cannot be determined.
-///
-/// `users_authenticate` mints a JWT from whatever credential authenticated the
-/// request, and that JWT is itself accepted as a Conan Basic password by
-/// `repo_visibility_middleware` — so an uncapped mint here is a renewal loop:
-/// present an API token that expires in five minutes, get a full-TTL bearer,
-/// re-present that bearer before each expiry, and access outlives the token
-/// forever. That is exactly the escape `/v2/token` closes with
-/// `cap_access_expiry` (#3460); this is the fourth arm of it.
-///
-/// `AuthExtension` carries no expiry, so re-derive it from the same header, in
-/// the same order `try_resolve_auth_outcome` tries the credential: a bcrypt
-/// password (which never expires) first, then JWT, then API token. Both
-/// re-validations hit the token caches the middleware populated moments
-/// earlier, so this costs no extra bcrypt work.
-async fn presented_credential_expiry(
-    headers: &HeaderMap,
-    auth_service: &AuthService,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    let header = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
-    let secret = match header {
-        Some(v) if v.len() > 6 && v[..6].eq_ignore_ascii_case("basic ") => {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(&v[6..])
-                .ok()?;
-            let pair = String::from_utf8(decoded).ok()?;
-            pair.split_once(':')?.1.to_string()
-        }
-        Some(v) if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") => v[7..].to_string(),
-        Some(_) => return None,
-        None => headers.get("x-api-key")?.to_str().ok()?.to_string(),
-    };
-    if let Ok(claims) = auth_service.validate_access_token_async(&secret).await {
-        return chrono::DateTime::from_timestamp(claims.exp, 0);
-    }
-    auth_service
-        .validate_api_token(&secret)
-        .await
-        .ok()?
-        .expires_at
-}
-
 // ---------------------------------------------------------------------------
 // POST /conan/{repo_key}/v2/users/authenticate
 // ---------------------------------------------------------------------------
@@ -420,8 +379,9 @@ async fn presented_credential_expiry(
 async fn users_authenticate(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
+    presented: Option<Extension<PresentedCredential>>,
+    ticket: Option<Extension<DownloadTicketAuth>>,
     Path(repo_key): Path<String>,
-    headers: HeaderMap,
 ) -> Result<Response, Response> {
     // Validate repo exists and is conan format
     let _repo = resolve_conan_repo(&state.db, &repo_key).await?;
@@ -431,8 +391,27 @@ async fn users_authenticate(
     // JWT can inherit the presenting credential's action-scope ceiling and
     // repository allow-list (#2430) — a read-only API token presented here
     // must not exchange up into a full-access Bearer JWT.
+    //
+    // A download ticket is a single-use, short-lived, read-only credential.
+    // It must not be exchanged for an access token, which is reusable and
+    // can mint other credentials (GHSA-462q-22qv-6crj): a ticket principal
+    // is answered like a request with no credential.
+    let auth = auth.filter(|_| ticket.is_none());
     let ext = require_auth_basic(auth, "conan")?;
     let user_id = ext.user_id;
+
+    // The minted JWT must never outlive the credential presented here, or
+    // re-presenting it renews access past that credential's expiry or
+    // revocation (#3460, GHSA-r977-7gg9-r3gc). `repo_visibility_middleware`
+    // records the credential where it validated it, for every carrier it
+    // accepts. The JWT is capped at the credential's expiry, and joins its
+    // family: the API token's id, or a presented JWT's own family. Revoking
+    // that API token (or signing out that session) refuses the minted JWT
+    // and every JWT exchanged from it. Without a recorded credential (a
+    // download ticket) there is nothing to bound the JWT by: refuse.
+    let Some(Extension(presented)) = presented else {
+        return Err(conan_auth_required());
+    };
 
     // Issue a real JWT access token. The Conan client stores the body of this
     // response and sends it back as `Authorization: Bearer <token>` on later
@@ -455,26 +434,17 @@ async fn users_authenticate(
     .fetch_optional(&state.db)
     .await
     .map_err(map_db_err)?
-    .ok_or_else(|| {
-        Response::builder()
-            .status(StatusCode::UNAUTHORIZED)
-            .header("WWW-Authenticate", "Basic realm=\"conan\"")
-            .body(Body::from("Authentication required"))
-            .unwrap()
-    })?;
+    .ok_or_else(conan_auth_required)?;
 
     let auth_service =
         AuthService::new(state.db.clone(), std::sync::Arc::new(state.config.clone()));
-    // Cap the minted JWT at the presenting credential's own expiry (#3460):
-    // this exchange must never EXTEND lifetime, or chaining it renews access
-    // past the API token that anchored it. See `presented_credential_expiry`.
-    let credential_exp = presented_credential_expiry(&headers, &auth_service).await;
     let tokens = auth_service
-        .generate_tokens_with_scope_capped(
+        .generate_exchange_tokens(
             &user,
             ext.scopes.clone(),
             ext.access_scope().as_allowed_repo_ids().map(<[_]>::to_vec),
-            credential_exp,
+            presented.expires_at,
+            presented.root_family_id,
         )
         .map_err(|_| {
             Response::builder()
@@ -488,6 +458,15 @@ async fn users_authenticate(
         .header(CONTENT_TYPE, "text/plain")
         .body(Body::from(tokens.access_token))
         .unwrap())
+}
+
+/// The 401 `users_authenticate` answers when it will not mint a token.
+fn conan_auth_required() -> Response {
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header("WWW-Authenticate", "Basic realm=\"conan\"")
+        .body(Body::from("Authentication required"))
+        .unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -529,9 +508,11 @@ struct SearchQuery {
 /// member repositories. Returns the list of recipe references
 /// (`name/version@user/channel`) for one repository matching `like_pattern`.
 ///
-/// The pattern matches the name, `name/version` or the full reference, as on
-/// a Remote and on conan_server, so `conan list "name/*"` and
-/// `conan list name/version` find a hosted recipe (#6501)
+/// The pattern matches the name, `name/version`, `name/version@user` or the
+/// full reference, as on a Remote and on conan_server (which tries every
+/// prefix of the reference), so `conan list "name/*"`, `conan list
+/// name/version` (#6501) and `conan list "name/*@user"` (#7279) find a hosted
+/// recipe
 async fn search_recipes_for_repo(
     db: &PgPool,
     repository_id: uuid::Uuid,
@@ -563,6 +544,8 @@ async fn search_recipes_for_repo(
           AND (
             a.name LIKE $2
             OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0') LIKE $2
+            OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0')
+               || '@' || COALESCE(am.metadata->>'user', '_') LIKE $2
             OR a.name || '/' || COALESCE(am.metadata->>'version', a.version, '0.0.0')
                || '@' || COALESCE(am.metadata->>'user', '_')
                || '/' || COALESCE(am.metadata->>'channel', '_') LIKE $2
@@ -1585,11 +1568,21 @@ async fn recipe_revision_exists_for_repo(
     .await
 }
 
-/// Storage key of the newest stored `conaninfo.txt` of each package id of a
-/// recipe revision. Backs the configuration in [`hosted_package_search`]
-/// (#4334).
+/// The newest stored `conaninfo.txt` of one package id, with the quarantine
+/// fields the download decision needs.
+#[derive(sqlx::FromRow)]
+struct ConanInfoRow {
+    package_id: String,
+    artifact_id: uuid::Uuid,
+    storage_key: String,
+    quarantine_status: Option<String>,
+    quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// The newest stored `conaninfo.txt` of each package id of a recipe revision.
+/// Backs the configuration in [`hosted_package_search`] (#4334).
 #[allow(clippy::too_many_arguments)]
-async fn conaninfo_keys_for_recipe_revision(
+async fn conaninfo_rows_for_recipe_revision(
     db: &PgPool,
     repository_id: uuid::Uuid,
     name: &str,
@@ -1597,11 +1590,12 @@ async fn conaninfo_keys_for_recipe_revision(
     user: &str,
     channel: &str,
     revision: &str,
-) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as::<_, (String, String)>(
+) -> Result<Vec<ConanInfoRow>, sqlx::Error> {
+    sqlx::query_as::<_, ConanInfoRow>(
         r#"
         SELECT DISTINCT ON (am.metadata->>'packageId')
-               am.metadata->>'packageId', a.storage_key
+               am.metadata->>'packageId' AS package_id, a.id AS artifact_id,
+               a.storage_key, a.quarantine_status, a.quarantine_until
         FROM artifacts a
         JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
@@ -1639,8 +1633,9 @@ async fn conaninfo_keys_for_recipe_revision(
 /// settings and options (`conan list -p "os=Linux"`, `conan download -p ...`).
 /// An empty object here made every such filter match nothing (#4334).
 /// `list_only` (the client's own flag, for callers that only want the ids)
-/// skips reading the files. A `conaninfo.txt` that cannot be read leaves that
-/// id's object empty rather than failing the search.
+/// skips reading the files. A `conaninfo.txt` that cannot be read, or whose own
+/// download is refused (a hold, a rejection, the scan policy), leaves that id's
+/// object empty rather than failing the search.
 #[allow(clippy::too_many_arguments)]
 async fn hosted_package_search(
     state: &SharedState,
@@ -1680,7 +1675,7 @@ async fn hosted_package_search(
         return Ok((packages, true));
     }
 
-    let keys = conaninfo_keys_for_recipe_revision(
+    let rows = conaninfo_rows_for_recipe_revision(
         db,
         repository_id,
         name,
@@ -1694,11 +1689,28 @@ async fn hosted_package_search(
     let storage = state
         .storage_for_repo(location)
         .map_err(|e| e.into_response())?;
-    for (package_id, storage_key) in keys {
-        let Some(entry) = packages.get_mut(&package_id) else {
+    // Stored file content, so the decision is the file route's own, uncached.
+    let candidates: Vec<crate::services::quarantine_service::ListingCandidate<'_>> = rows
+        .iter()
+        .map(|r| crate::services::quarantine_service::ListingCandidate {
+            artifact_id: r.artifact_id,
+            quarantine_status: r.quarantine_status.as_deref(),
+            quarantine_until: r.quarantine_until,
+        })
+        .collect();
+    let refused =
+        crate::services::quarantine_service::listing_refusals_fresh(db, repository_id, &candidates)
+            .await
+            .map_err(|e| e.into_response())?;
+    for row in &rows {
+        if refused.contains(&row.artifact_id) {
+            continue;
+        }
+        let package_id = &row.package_id;
+        let Some(entry) = packages.get_mut(package_id) else {
             continue;
         };
-        match storage.get(&storage_key).await {
+        match storage.get(&row.storage_key).await {
             Ok(bytes) => {
                 *entry = serde_json::json!({
                     "content": String::from_utf8_lossy(&bytes),
@@ -2242,8 +2254,10 @@ async fn serve_stored_conan_file(
             &proxy_helpers::StoredRow {
                 repo,
                 filename,
+                artifact_id: file.artifact_id,
                 storage_key: file.storage_key,
                 size_bytes: file.size_bytes,
+                is_head: ctx.is_head,
             },
             ConanArchive {
                 reference: Some((name.to_string(), version.to_string())),
@@ -2251,11 +2265,19 @@ async fn serve_stored_conan_file(
         )
         .await?
     } else {
+        let body = storage
+            .get_stream(file.storage_key)
+            .await
+            .map_err(map_storage_err)?;
         proxy_helpers::StoredRowBody {
-            body: storage
-                .get_stream(file.storage_key)
-                .await
-                .map_err(map_storage_err)?,
+            body: proxy_helpers::verify_opened_row(
+                &state.db,
+                repo,
+                file.artifact_id,
+                ctx.is_head,
+                body,
+            )
+            .await?,
             scan: None,
         }
     };
@@ -2529,8 +2551,6 @@ async fn recipe_file_upload(
     )
     .await?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -3000,6 +3020,14 @@ async fn insert_conan_artifact(
             .await
             .map_err(map_db_err)?;
     }
+    // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
+    crate::services::quarantine_service::apply_upload_hold_hosted(
+        &mut tx,
+        repository_id,
+        artifact_id,
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
     tx.commit().await.map_err(map_db_err)?;
     Ok(artifact_id)
 }
@@ -3886,8 +3914,6 @@ async fn package_file_upload(
     )
     .await?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -4081,6 +4107,12 @@ async fn conan_remove(
         )
             .into_response());
     }
+    // A release repository's content leaves it through an approver, as for the
+    // REST artifact delete.
+    proxy_helpers::reject_direct_delete_if_promotion_only(
+        repo.promotion_only,
+        ext.is_admin || ext.is_service_account,
+    )?;
 
     let removed = soft_delete_conan_artifacts(state, repo.id, &target)
         .await
@@ -4218,9 +4250,22 @@ async fn remove_package_revision(
 // the tests — #2657)
 // ---------------------------------------------------------------------------
 
-/// Convert a Conan glob pattern to a SQL LIKE pattern.
+/// Convert a Conan glob pattern to a SQL LIKE pattern. Only `*` is a
+/// wildcard: a `%` or `_` in the pattern matches itself (#7279), so the
+/// `_` placeholder of `name/1.0@_/_` does not match any one character
 fn conan_glob_to_like(pattern: &str) -> String {
-    pattern.replace('*', "%")
+    let mut like = String::with_capacity(pattern.len());
+    for c in pattern.chars() {
+        match c {
+            '*' => like.push('%'),
+            '%' | '_' | '\\' => {
+                like.push('\\');
+                like.push(c);
+            }
+            _ => like.push(c),
+        }
+    }
+    like
 }
 
 /// Conan's display form of a recipe reference (`conans/model/recipe_ref.py`
@@ -5253,6 +5298,14 @@ mod tests {
         assert_eq!(conan_glob_to_like(""), "");
     }
 
+    /// #7279: only `*` is a wildcard, `_` and `%` match themselves
+    #[test]
+    fn test_conan_glob_to_like_escapes_like_wildcards() {
+        assert_eq!(conan_glob_to_like("zlib/*@_/_"), r"zlib/%@\_/\_");
+        assert_eq!(conan_glob_to_like("a%b"), r"a\%b");
+        assert_eq!(conan_glob_to_like(r"a\b"), r"a\\b");
+    }
+
     // -----------------------------------------------------------------------
     // build_conan_reference
     // -----------------------------------------------------------------------
@@ -5524,6 +5577,7 @@ mod tests {
                 plugins_enabled: true,
                 terraform_default_repo: None,
                 plugins_require_signed: true,
+                plugins_require_signed_manifest: false,
                 plugins_trusted_pubkey: None,
                 conda_attestation_require_verified: true,
                 conda_attestation_issuers: Vec::new(),
@@ -5581,6 +5635,7 @@ mod tests {
                 upload_max_in_flight_per_principal: 64,
                 rate_limit_enabled: true,
                 rate_limit_auth_per_window: 120,
+                rate_limit_sso_per_window: 120,
                 rate_limit_api_per_window: 5000,
                 rate_limit_registry_per_window: 100000,
                 rate_limit_registry_per_ip_per_window: 50000,
@@ -5784,10 +5839,16 @@ mod tests {
         /// `Some(auth)` here — not a bare `AuthExtension`. Inserting the bare
         /// value would leave the handler's `Option<AuthExtension>` lookup
         /// empty and `require_auth_basic` would return 401.
+        ///
+        /// `make_auth` models a password principal, so the credential expiry
+        /// `repo_visibility_middleware` would record for it is "never".
         pub fn router_with_auth(state: SharedState, auth: AuthExtension) -> Router {
             super::router()
                 .with_state(state)
                 .layer(Extension::<Option<AuthExtension>>(Some(auth)))
+                .layer(Extension(
+                    crate::api::middleware::auth::PresentedCredential::PASSWORD,
+                ))
         }
 
         /// Build the conan router + state with NO auth injected. Used for
@@ -7107,6 +7168,72 @@ mod tests {
             }
             assert!(found[4].1.is_empty(), "control: another name finds nothing");
         }
+
+        /// #7279: `conan list "name/*@user"` and `"name/*@user/channel"`, and
+        /// the version range lookup for `name/[>=1.0]@user/channel`, found
+        /// nothing on a hosted repo. conan_server matches the pattern against
+        /// every prefix of the reference, so `@user` alone finds the channels
+        /// of that user
+        #[tokio::test]
+        async fn search_matches_user_and_channel_7279() {
+            let Some(f) = TestFixture::setup("local").await else {
+                return;
+            };
+
+            for (version, user, channel) in [
+                ("1.0", "acme", "stable"),
+                ("1.1", "acme", "testing"),
+                ("2.0", "other", "stable"),
+                ("3.0", "_", "_"),
+            ] {
+                let _ = seed_recipe_row(
+                    &f.pool,
+                    f.repo_id,
+                    "t79lib",
+                    version,
+                    user,
+                    channel,
+                    "rev1",
+                    "conanfile.py",
+                )
+                .await;
+            }
+
+            let mut found = Vec::new();
+            for q in [
+                "t79lib/*@acme",
+                "t79lib/*@acme/stable",
+                "t79lib/*@acme/*",
+                "t79lib/1.0@acme/stable",
+                "t79lib/*@nobody",
+                "t79lib/*",
+            ] {
+                let (status, body) = f
+                    .get(format!(
+                        "/{}/v2/conans/search?q={}",
+                        f.repo_key,
+                        urlencoding::encode(q)
+                    ))
+                    .await;
+                assert_eq!(status, StatusCode::OK, "q={q}");
+                let mut results = parse_search_results(&body).await;
+                results.sort();
+                found.push((q, results));
+            }
+            f.teardown().await;
+
+            let acme = vec![
+                "t79lib/1.0@acme/stable".to_string(),
+                "t79lib/1.1@acme/testing".to_string(),
+            ];
+            let stable = vec!["t79lib/1.0@acme/stable".to_string()];
+            assert_eq!(found[0].1, acme, "q={}", found[0].0);
+            assert_eq!(found[1].1, stable, "q={}", found[1].0);
+            assert_eq!(found[2].1, acme, "q={}", found[2].0);
+            assert_eq!(found[3].1, stable, "q={}", found[3].0);
+            assert!(found[4].1.is_empty(), "control: another user finds nothing");
+            assert_eq!(found[5].1.len(), 4, "control: name/* finds every reference");
+        }
     }
 
     // ========================================================================
@@ -8417,8 +8544,8 @@ mod tests {
         // HIGH-bug regression (commit c4fc666): uploading to the same
         // (repo, path) twice must succeed. Before c4fc666, the second upload
         // collided with the soft-deleted row on UNIQUE(repository_id, path)
-        // and returned 500 because cleanup_soft_deleted_artifact was not
-        // called between the UPDATE (soft-delete) and the INSERT.
+        // and returned 500 because the soft-deleted row was not
+        // removed between the UPDATE (soft-delete) and the INSERT.
         // ------------------------------------------------------------------
         #[tokio::test]
         async fn package_file_upload_reupload_same_path_succeeds() {
@@ -10695,7 +10822,6 @@ mod agent2_recipe_reads {
     /// DB-backed; no-ops when no database is configured.
     #[tokio::test]
     async fn test_3460_conan_authenticate_caps_the_minted_jwt_at_the_credential_expiry() {
-        use crate::api::handlers::conan::tests::test_helpers;
         use crate::api::handlers::test_db_helpers as tdh;
         use crate::services::auth_service::AuthService;
         use axum::body::Body;
@@ -10715,12 +10841,12 @@ mod agent2_recipe_reads {
         let base_ttl_minutes = state.config.jwt_access_token_expiry_minutes;
         let auth_service = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
 
-        // `GET /v2/users/authenticate` carrying `Basic <username>:<secret>`.
+        // `GET /conan/<repo>/v2/users/authenticate` carrying `Basic <username>:<secret>`.
         let req = |secret: &str| {
             let enc =
                 base64::engine::general_purpose::STANDARD.encode(format!("{username}:{secret}"));
             axum::http::Request::builder()
-                .uri(format!("/{repo_key}/v2/users/authenticate"))
+                .uri(format!("/conan/{repo_key}/v2/users/authenticate"))
                 .header(AUTHORIZATION, format!("Basic {enc}"))
                 .body(Body::empty())
                 .unwrap()
@@ -10737,10 +10863,8 @@ mod agent2_recipe_reads {
             )
             .await
             .expect("mint long-lived token");
-        let app = test_helpers::router_with_auth(
-            state.clone(),
-            test_helpers::make_auth(user_id, &username),
-        );
+        // Through the real middleware, which records the credential's expiry.
+        let app = crate::api::routes::create_router(state.clone());
         let (status, body) = tdh::send(app, req(&long_tok)).await;
         assert_eq!(status, StatusCode::OK, "authenticate must succeed");
         let jwt = String::from_utf8(body.to_vec()).expect("jwt body");
@@ -10770,10 +10894,8 @@ mod agent2_recipe_reads {
         .execute(&pool)
         .await
         .expect("shorten expiry");
-        let app = test_helpers::router_with_auth(
-            state.clone(),
-            test_helpers::make_auth(user_id, &username),
-        );
+        // Through the real middleware, which records the credential's expiry.
+        let app = crate::api::routes::create_router(state.clone());
         let (status, body) = tdh::send(app, req(&short_tok)).await;
         assert_eq!(status, StatusCode::OK, "authenticate must succeed");
         let jwt = String::from_utf8(body.to_vec()).expect("jwt body");
@@ -10791,6 +10913,716 @@ mod agent2_recipe_reads {
         );
 
         tdh::cleanup_user(&pool, user_id).await;
+    }
+}
+
+// ===========================================================================
+// GHSA-r977-7gg9-r3gc: `users/authenticate` caps the JWT it mints at the
+// presented credential's own expiry, whichever carrier presents it.
+//
+// Every request goes through `create_router`, so `repo_visibility_middleware`
+// resolves the credential and records its expiry the way it does in
+// production.
+// ===========================================================================
+
+#[allow(clippy::disallowed_methods)]
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod exchange_expiry_cap {
+    use super::tests::test_helpers::{cleanup, create_user};
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::models::user::User;
+    use crate::services::auth_service::AuthService;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use base64::Engine as _;
+    use sqlx::PgPool;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    /// Slack, in seconds, between "capped at the credential's expiry" and
+    /// what the clock shows a moment later.
+    const SLACK: i64 = 5;
+
+    /// How a credential is carried to `users/authenticate`: every form
+    /// `repo_visibility_middleware` accepts for a header credential.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Carrier {
+        Basic,
+        Bearer,
+        XApiKey,
+        Token,
+        ApiKey,
+        Bare,
+        Cookie,
+    }
+
+    impl Carrier {
+        /// The carriers an API token is accepted on.
+        const FOR_API_TOKEN: [Carrier; 6] = [
+            Carrier::Basic,
+            Carrier::Bearer,
+            Carrier::XApiKey,
+            Carrier::Token,
+            Carrier::ApiKey,
+            Carrier::Bare,
+        ];
+
+        /// The carriers a JWT is accepted on (`ApiKey` and `X-API-Key` take
+        /// API tokens only).
+        const FOR_JWT: [Carrier; 5] = [
+            Carrier::Basic,
+            Carrier::Bearer,
+            Carrier::Token,
+            Carrier::Bare,
+            Carrier::Cookie,
+        ];
+
+        fn header(self, username: &str, secret: &str) -> (&'static str, String) {
+            match self {
+                Carrier::Basic => (
+                    "Authorization",
+                    format!(
+                        "Basic {}",
+                        base64::engine::general_purpose::STANDARD
+                            .encode(format!("{username}:{secret}"))
+                    ),
+                ),
+                Carrier::Bearer => ("Authorization", format!("Bearer {secret}")),
+                Carrier::XApiKey => ("X-API-Key", secret.to_string()),
+                Carrier::Token => ("Authorization", format!("Token {secret}")),
+                Carrier::ApiKey => ("Authorization", format!("ApiKey {secret}")),
+                Carrier::Bare => ("Authorization", secret.to_string()),
+                Carrier::Cookie => ("Cookie", format!("ak_access_token={secret}")),
+            }
+        }
+    }
+
+    /// A non-admin user with a password and a public local Conan repository.
+    struct Fx {
+        pool: PgPool,
+        state: crate::api::SharedState,
+        auth: AuthService,
+        user: User,
+        password: String,
+        repo_id: Uuid,
+        repo_key: String,
+        base_ttl_secs: i64,
+        _token_policy: tdh::TokenPolicySerialGuard,
+    }
+
+    impl Fx {
+        async fn new(pool: &PgPool) -> Self {
+            // An API-token expiry policy set by another test must not move
+            // the expiries these tests measure.
+            let token_policy = tdh::token_policy_serial_lock().await;
+            let (user_id, _username, password) = create_user(pool).await;
+            let (repo_id, repo_key, dir) = tdh::create_repo(pool, "local", "conan").await;
+            tdh::publish_repo(pool, repo_id).await;
+            let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+            let auth = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+            let base_ttl_secs = state.config.jwt_access_token_expiry_minutes * 60;
+            let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(pool)
+                .await
+                .expect("load user");
+            Self {
+                pool: pool.clone(),
+                state,
+                auth,
+                user,
+                password,
+                repo_id,
+                repo_key,
+                base_ttl_secs,
+                _token_policy: token_policy,
+            }
+        }
+
+        /// An API token (`read:artifacts`) whose expiry is `secs` from now.
+        async fn api_token_expiring_in(&self, name: &str, secs: i64) -> (String, Uuid) {
+            let (tok, id) = self
+                .auth
+                .generate_api_token(self.user.id, name, vec!["read:artifacts".into()], Some(1))
+                .await
+                .expect("mint API token");
+            sqlx::query(
+                "UPDATE api_tokens SET expires_at = NOW() + make_interval(secs => $2) \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(secs as f64)
+            .execute(&self.pool)
+            .await
+            .expect("shorten API token expiry");
+            (tok, id)
+        }
+
+        /// An access JWT whose `exp` is `secs` from now.
+        fn jwt_expiring_in(&self, secs: i64) -> String {
+            let exp = chrono::Utc::now() + chrono::Duration::seconds(secs);
+            self.auth
+                .generate_tokens_with_scope_capped(&self.user, None, None, Some(exp))
+                .expect("mint JWT")
+                .access_token
+        }
+
+        async fn send(&self, req: Request<Body>) -> (StatusCode, String) {
+            let (status, body) =
+                tdh::send(crate::api::routes::create_router(self.state.clone()), req).await;
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+
+        /// `GET /conan/<repo>/v2/users/authenticate` with `secret` on
+        /// `carrier`. Returns the status and, on 200, the minted JWT.
+        async fn exchange(&self, carrier: Carrier, secret: &str) -> (StatusCode, Option<String>) {
+            let (name, value) = carrier.header(&self.user.username, secret);
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(format!("/conan/{}/v2/users/authenticate", self.repo_key))
+                .header(name, value)
+                .body(Body::empty())
+                .unwrap();
+            let (status, body) = self.send(req).await;
+            let jwt = (status == StatusCode::OK)
+                .then(|| body.trim().to_string())
+                .filter(|t| !t.is_empty());
+            (status, jwt)
+        }
+
+        /// Seconds until the JWT's `exp`.
+        fn remaining(&self, jwt: &str) -> i64 {
+            let claims = self
+                .auth
+                .validate_access_token(jwt)
+                .expect("minted JWT validates");
+            claims.exp - chrono::Utc::now().timestamp()
+        }
+
+        /// An interactive session's access token (it carries a session
+        /// family, like a web login).
+        fn session(&self) -> String {
+            self.auth
+                .generate_tokens(&self.user)
+                .expect("session")
+                .access_token
+        }
+
+        /// `POST /api/v1/auth/logout` with `Bearer <jwt>`.
+        async fn logout(&self, jwt: &str) -> StatusCode {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/logout")
+                .header("Authorization", format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .unwrap();
+            self.send(req).await.0
+        }
+
+        /// `DELETE /api/v1/auth/tokens/{id}` by the owner.
+        async fn revoke(&self, token_id: Uuid) -> StatusCode {
+            let req = Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/auth/tokens/{token_id}"))
+                .header("Authorization", format!("Bearer {}", self.session()))
+                .body(Body::empty())
+                .unwrap();
+            self.send(req).await.0
+        }
+
+        /// `GET /v2/token` with `authorization`: the status and the bearer.
+        async fn v2_token(&self, authorization: String) -> (StatusCode, Option<String>) {
+            let req = Request::builder()
+                .uri("/v2/token")
+                .header("Authorization", authorization)
+                .body(Body::empty())
+                .unwrap();
+            let (status, body) = self.send(req).await;
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            (status, v["token"].as_str().map(String::from))
+        }
+
+        /// Wait out this replica's cached "not revoked" verdicts, as a change
+        /// made in the database by another replica is seen once they age out.
+        async fn past_revocation_cache_ttl(&self) {
+            let ttl = crate::services::auth_service::session_revocation_cache_ttl();
+            tokio::time::sleep(ttl + std::time::Duration::from_millis(250)).await;
+        }
+
+        /// `GET /api/v1/auth/me` with `Bearer <jwt>`.
+        async fn me(&self, jwt: &str) -> StatusCode {
+            let req = Request::builder()
+                .uri("/api/v1/auth/me")
+                .header("Authorization", format!("Bearer {jwt}"))
+                .body(Body::empty())
+                .unwrap();
+            self.send(req).await.0
+        }
+
+        async fn cleanup(&self) {
+            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+                .bind(self.user.id)
+                .execute(&self.pool)
+                .await;
+            cleanup(&self.pool, self.repo_id, self.user.id).await;
+        }
+    }
+
+    /// Exchange `secret` on every carrier and list the ones that did not
+    /// answer 200 with a JWT capped at `left` seconds.
+    async fn uncapped(fx: &Fx, carriers: &[Carrier], secret: &str, left: i64) -> Vec<String> {
+        let mut bad = Vec::new();
+        for &c in carriers {
+            let (status, jwt) = fx.exchange(c, secret).await;
+            let rem = jwt.as_deref().map(|j| fx.remaining(j));
+            if status != StatusCode::OK || !rem.is_some_and(|r| r <= left + SLACK) {
+                bad.push(format!("{c:?} -> {status}, JWT exp in {rem:?}s"));
+            }
+        }
+        bad
+    }
+
+    /// An API token with 300 s left exchanges into a JWT capped at 300 s on
+    /// every carrier the middleware accepts it on, not only `Basic`, `Bearer`
+    /// and `X-API-Key`.
+    #[tokio::test]
+    async fn authenticate_caps_every_carrier_at_the_api_token_expiry() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let left: i64 = 300;
+        let (tok, _id) = fx.api_token_expiring_in("conan-cap-carriers", left).await;
+
+        let bad = uncapped(&fx, &Carrier::FOR_API_TOKEN, &tok, left).await;
+        fx.cleanup().await;
+
+        assert!(
+            bad.is_empty(),
+            "an API token with {left}s left must exchange into a JWT capped at its expiry on \
+             every carrier (base TTL {}s); not capped: {bad:?}",
+            fx.base_ttl_secs
+        );
+    }
+
+    /// A JWT with 300 s left, presented again, is capped at its own `exp` on
+    /// every carrier a JWT is accepted on, including the session cookie.
+    #[tokio::test]
+    async fn authenticate_caps_every_carrier_at_the_presented_jwt_expiry() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let left: i64 = 300;
+        let jwt = fx.jwt_expiring_in(left);
+
+        let bad = uncapped(&fx, &Carrier::FOR_JWT, &jwt, left).await;
+        fx.cleanup().await;
+
+        assert!(
+            bad.is_empty(),
+            "a JWT with {left}s left must exchange into a JWT capped at its own exp on every \
+             carrier; not capped: {bad:?}"
+        );
+    }
+
+    /// A password does not expire: the Conan login with a username and
+    /// password still gets the full access TTL.
+    #[tokio::test]
+    async fn authenticate_with_a_password_gets_the_full_ttl() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let (status, jwt) = fx.exchange(Carrier::Basic, &fx.password.clone()).await;
+        let rem = jwt.as_deref().map(|j| fx.remaining(j));
+        fx.cleanup().await;
+
+        assert_eq!(status, StatusCode::OK, "password login succeeds");
+        assert!(
+            rem.is_some_and(|r| r > fx.base_ttl_secs - 120),
+            "a password login gets the base TTL ({}s): {rem:?}s",
+            fx.base_ttl_secs
+        );
+    }
+
+    /// A principal with no recorded credential expiry (a download ticket, or
+    /// a middleware that does not record one) gets no JWT: there is nothing
+    /// to cap it at.
+    #[tokio::test]
+    async fn authenticate_without_a_recorded_expiry_is_refused() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let auth = super::tests::test_helpers::make_auth(fx.user.id, &fx.user.username);
+        let app = super::router()
+            .with_state(fx.state.clone())
+            .layer(axum::Extension::<Option<super::AuthExtension>>(Some(auth)));
+        let req = Request::builder()
+            .uri(format!("/{}/v2/users/authenticate", fx.repo_key))
+            .body(Body::empty())
+            .unwrap();
+        let (status, body) = tdh::send(app, req).await;
+        fx.cleanup().await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(&body[..], b"Authentication required");
+    }
+
+    /// Revoking the API token ends every JWT exchanged from it: the JWTs
+    /// already minted are refused on `/api/v1` and can no longer be exchanged
+    /// again, whichever carrier presented the token. Before the revocation the
+    /// chain works, and never outlives the token.
+    #[tokio::test]
+    async fn authenticate_chain_ends_when_the_api_token_is_revoked() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let left: i64 = 300;
+        let (tok, tok_id) = fx.api_token_expiring_in("conan-cap-renew", left).await;
+        let session = fx
+            .auth
+            .generate_tokens(&fx.user)
+            .expect("session")
+            .access_token;
+
+        // The chain before revocation: Token <API token> -> J1, Bearer <J1> -> J2.
+        let (s1, j1) = fx.exchange(Carrier::Token, &tok).await;
+        let j1 = j1.unwrap_or_else(|| panic!("Token exchange of the API token: {s1}"));
+        let j1_rem = fx.remaining(&j1);
+        let (s2, j2) = fx.exchange(Carrier::Bearer, &j1).await;
+        let j2 = j2.unwrap_or_else(|| panic!("Bearer exchange of J1: {s2}"));
+        let j2_rem = fx.remaining(&j2);
+        let me_before = fx.me(&j2).await;
+
+        // The owner revokes the API token.
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/v1/auth/tokens/{tok_id}"))
+            .header("Authorization", format!("Bearer {session}"))
+            .body(Body::empty())
+            .unwrap();
+        let (revoke_status, revoke_body) = fx.send(req).await;
+
+        let after_token = fx.exchange(Carrier::Bearer, &tok).await.0;
+        let me_j1 = fx.me(&j1).await;
+        let me_j2 = fx.me(&j2).await;
+        let mut re_exchange = Vec::new();
+        for (name, jwt) in [("J1", &j1), ("J2", &j2)] {
+            for c in [Carrier::Token, Carrier::Bearer, Carrier::Basic] {
+                let (status, _) = fx.exchange(c, jwt).await;
+                if status != StatusCode::UNAUTHORIZED {
+                    re_exchange.push(format!("{c:?} <{name}> -> {status}"));
+                }
+            }
+        }
+        let session_after = fx.me(&session).await;
+        fx.cleanup().await;
+
+        assert_eq!(
+            me_before,
+            StatusCode::OK,
+            "control: J2 works before revocation"
+        );
+        assert!(
+            revoke_status.is_success(),
+            "revocation succeeds: {revoke_status} {revoke_body}"
+        );
+        assert_eq!(
+            after_token,
+            StatusCode::UNAUTHORIZED,
+            "the revoked API token itself no longer authenticates"
+        );
+        assert_eq!(
+            (me_j1, me_j2),
+            (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+            "JWTs exchanged from a revoked API token are refused on /api/v1"
+        );
+        assert!(
+            re_exchange.is_empty(),
+            "JWTs exchanged from a revoked API token cannot be exchanged again: {re_exchange:?}"
+        );
+        assert_eq!(
+            session_after,
+            StatusCode::OK,
+            "the owner's own session is not affected"
+        );
+        assert!(
+            j1_rem <= left + SLACK && j2_rem <= j1_rem + SLACK,
+            "the chain is capped at the API token's expiry: J1 {j1_rem}s, J2 {j2_rem}s"
+        );
+    }
+
+    /// The revocation is read from the database, so it holds on a replica
+    /// that did not handle the revocation, once that replica's cached
+    /// verdict ages out.
+    #[tokio::test]
+    async fn authenticate_chain_ends_when_the_api_token_is_revoked_elsewhere() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let (tok, tok_id) = fx.api_token_expiring_in("conan-cap-replica", 300).await;
+        let (s1, j1) = fx.exchange(Carrier::ApiKey, &tok).await;
+        let j1 = j1.unwrap_or_else(|| panic!("ApiKey exchange of the API token: {s1}"));
+        let me_before = fx.me(&j1).await;
+
+        // Revoked behind this process's back, as another replica would.
+        sqlx::query("UPDATE api_tokens SET revoked_at = NOW() WHERE id = $1")
+            .bind(tok_id)
+            .execute(&fx.pool)
+            .await
+            .expect("revoke");
+        fx.past_revocation_cache_ttl().await;
+        let me_j1 = fx.me(&j1).await;
+        let (re_status, _) = fx.exchange(Carrier::Bearer, &j1).await;
+        fx.cleanup().await;
+
+        assert_eq!(me_before, StatusCode::OK, "control: J1 works before");
+        assert_eq!(me_j1, StatusCode::UNAUTHORIZED, "J1 on /api/v1");
+        assert_eq!(re_status, StatusCode::UNAUTHORIZED, "J1 exchanged again");
+    }
+
+    /// Signing out with a JWT exchanged from an API token ends that JWT (and
+    /// anything exchanged from it), not the API token: a fresh exchange of
+    /// the still-valid token works on Conan and on `/v2/token`. Logout used
+    /// to record the token's id as a signed-out family, which refused every
+    /// later exchange of the token for days.
+    #[tokio::test]
+    async fn logout_with_an_exchanged_jwt_does_not_disable_the_api_token() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let (tok, _) = fx.api_token_expiring_in("logout-exchanged", 3600).await;
+        let (s1, j1) = fx.exchange(Carrier::Token, &tok).await;
+        let j1 = j1.unwrap_or_else(|| panic!("Token exchange of the API token: {s1}"));
+        let me_before = fx.me(&j1).await;
+
+        let logout = fx.logout(&j1).await;
+        let me_j1 = fx.me(&j1).await;
+        let (s2, j2) = fx.exchange(Carrier::Bearer, &tok).await;
+        let me_j2 = match j2.as_deref() {
+            Some(j) => fx.me(j).await,
+            None => s2,
+        };
+        let (s3, bearer) = fx.v2_token(format!("Bearer {tok}")).await;
+        let me_bearer = match bearer.as_deref() {
+            Some(b) => fx.me(b).await,
+            None => s3,
+        };
+        fx.cleanup().await;
+
+        assert_eq!(me_before, StatusCode::OK, "control: J1 works before logout");
+        assert!(logout.is_success(), "logout: {logout}");
+        assert_eq!(me_j1, StatusCode::UNAUTHORIZED, "the signed-out JWT ends");
+        assert_eq!(
+            (me_j2, me_bearer),
+            (StatusCode::OK, StatusCode::OK),
+            "a fresh exchange of the API token (Conan, /v2/token) still works"
+        );
+    }
+
+    /// Signing out with a JWT exchanged from a web session does not sign out
+    /// that session; signing out of the session ends the exchanged JWT.
+    #[tokio::test]
+    async fn logout_and_the_session_a_jwt_was_exchanged_from() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+
+        // Logout with the exchanged JWT keeps the session.
+        let s1 = fx.session();
+        let (st, j1) = fx.exchange(Carrier::Bearer, &s1).await;
+        let j1 = j1.unwrap_or_else(|| panic!("Bearer exchange of the session: {st}"));
+        let j1_before = fx.me(&j1).await;
+        let logout_j1 = fx.logout(&j1).await;
+        let j1_after = fx.me(&j1).await;
+        let s1_after = fx.me(&s1).await;
+
+        // Logout of the session ends the JWT exchanged from it.
+        let s2 = fx.session();
+        let (st, j2) = fx.exchange(Carrier::Bearer, &s2).await;
+        let j2 = j2.unwrap_or_else(|| panic!("Bearer exchange of the session: {st}"));
+        let j2_before = fx.me(&j2).await;
+        let logout_s2 = fx.logout(&s2).await;
+        let s2_after = fx.me(&s2).await;
+        let j2_after = fx.me(&j2).await;
+        let (re_j2, _) = fx.exchange(Carrier::Bearer, &j2).await;
+        fx.cleanup().await;
+
+        assert_eq!((j1_before, j2_before), (StatusCode::OK, StatusCode::OK));
+        assert!(logout_j1.is_success() && logout_s2.is_success());
+        assert_eq!(
+            j1_after,
+            StatusCode::UNAUTHORIZED,
+            "the signed-out JWT ends"
+        );
+        assert_eq!(
+            s1_after,
+            StatusCode::OK,
+            "signing out an exchanged JWT keeps the session it came from"
+        );
+        assert_eq!(s2_after, StatusCode::UNAUTHORIZED, "the session ends");
+        assert_eq!(
+            (j2_after, re_j2),
+            (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+            "a JWT exchanged from a signed-out session ends, and cannot be exchanged"
+        );
+    }
+
+    /// An API token whose expiry is brought forward (the database's
+    /// `expires_at`, not the JWT's capped `exp`) ends the JWTs exchanged
+    /// from it.
+    #[tokio::test]
+    async fn authenticate_chain_ends_when_the_api_token_expires() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let (tok, tok_id) = fx.api_token_expiring_in("conan-cap-expire", 300).await;
+        let (s1, j1) = fx.exchange(Carrier::Token, &tok).await;
+        let j1 = j1.unwrap_or_else(|| panic!("Token exchange of the API token: {s1}"));
+        let me_before = fx.me(&j1).await;
+        sqlx::query("UPDATE api_tokens SET expires_at = NOW() - interval '1 second' WHERE id = $1")
+            .bind(tok_id)
+            .execute(&fx.pool)
+            .await
+            .expect("expire");
+        fx.past_revocation_cache_ttl().await;
+        let me_after = fx.me(&j1).await;
+        let (re, _) = fx.exchange(Carrier::Bearer, &j1).await;
+        fx.cleanup().await;
+
+        assert_eq!(me_before, StatusCode::OK, "control: J1 works before");
+        assert_eq!(me_after, StatusCode::UNAUTHORIZED, "J1 on /api/v1");
+        assert_eq!(re, StatusCode::UNAUTHORIZED, "J1 exchanged again");
+    }
+
+    /// An API token without an expiry (the usual CI token) exchanges into a
+    /// full-lifetime JWT, which still ends when the token is revoked.
+    #[tokio::test]
+    async fn authenticate_chain_of_a_non_expiring_api_token_ends_on_revocation() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let (tok, tok_id) = fx.api_token_expiring_in("conan-cap-forever", 300).await;
+        sqlx::query("UPDATE api_tokens SET expires_at = NULL WHERE id = $1")
+            .bind(tok_id)
+            .execute(&fx.pool)
+            .await
+            .expect("no expiry");
+        let (s1, j1) = fx.exchange(Carrier::Token, &tok).await;
+        let j1 = j1.unwrap_or_else(|| panic!("Token exchange of the API token: {s1}"));
+        let left = fx.remaining(&j1);
+        let me_before = fx.me(&j1).await;
+        let revoke = fx.revoke(tok_id).await;
+        let me_after = fx.me(&j1).await;
+        let (re, _) = fx.exchange(Carrier::Bearer, &j1).await;
+        fx.cleanup().await;
+
+        assert!(
+            left > fx.base_ttl_secs - SLACK,
+            "a non-expiring token exchanges into a full-lifetime JWT: {left}s"
+        );
+        assert_eq!(me_before, StatusCode::OK, "control: J1 works before");
+        assert!(revoke.is_success(), "revocation: {revoke}");
+        assert_eq!(
+            (me_after, re),
+            (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED),
+            "J1 on /api/v1 and exchanged again"
+        );
+    }
+
+    /// `docker login -p <bearer>`: the `/v2/token` Basic slot with a JWT as
+    /// the password keeps the bearer's link to its API token.
+    #[tokio::test]
+    async fn v2_token_basic_jwt_swap_ends_when_the_api_token_is_revoked() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let (tok, tok_id) = fx.api_token_expiring_in("v2-basic-jwt", 300).await;
+        let (s1, b1) = fx.v2_token(format!("Bearer {tok}")).await;
+        let b1 = b1.unwrap_or_else(|| panic!("/v2/token with the API token: {s1}"));
+        let basic =
+            base64::engine::general_purpose::STANDARD.encode(format!("{}:{b1}", fx.user.username));
+        let (s2, b2) = fx.v2_token(format!("Basic {basic}")).await;
+        let b2 = b2.unwrap_or_else(|| panic!("/v2/token Basic with the bearer: {s2}"));
+        let me_before = fx.me(&b2).await;
+        let revoke = fx.revoke(tok_id).await;
+        let me_after = fx.me(&b2).await;
+        fx.cleanup().await;
+
+        assert_eq!(me_before, StatusCode::OK, "control: B2 works before");
+        assert!(revoke.is_success(), "revocation: {revoke}");
+        assert_eq!(me_after, StatusCode::UNAUTHORIZED, "B2 on /api/v1");
+    }
+
+    /// `/v2/token` exchanges an API token into a bearer in the token's family
+    /// too: revoking the token ends the bearer and its swap.
+    #[tokio::test]
+    async fn v2_token_bearer_ends_when_the_api_token_is_revoked() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fx::new(&pool).await;
+        let (tok, tok_id) = fx.api_token_expiring_in("v2-token-revoke", 300).await;
+        let v2_token = |bearer: String| {
+            Request::builder()
+                .uri("/v2/token")
+                .header("Authorization", format!("Bearer {bearer}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let (status, body) = fx.send(v2_token(tok.clone())).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let bearer = v["token"]
+            .as_str()
+            .unwrap_or_else(|| panic!("/v2/token with the API token: {status} {body}"))
+            .to_string();
+        let (swap_before, _) = fx.send(v2_token(bearer.clone())).await;
+
+        // The owner revokes the API token.
+        let session = fx
+            .auth
+            .generate_tokens(&fx.user)
+            .expect("session")
+            .access_token;
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/api/v1/auth/tokens/{tok_id}"))
+            .header("Authorization", format!("Bearer {session}"))
+            .body(Body::empty())
+            .unwrap();
+        let (revoke_status, _) = fx.send(req).await;
+        let me_after = fx.me(&bearer).await;
+        let (swap_after, _) = fx.send(v2_token(bearer.clone())).await;
+        let (conan_after, _) = fx.exchange(Carrier::Bearer, &bearer).await;
+        fx.cleanup().await;
+
+        assert_eq!(
+            swap_before,
+            StatusCode::OK,
+            "control: the swap works before"
+        );
+        assert!(revoke_status.is_success(), "revocation: {revoke_status}");
+        assert_eq!(me_after, StatusCode::UNAUTHORIZED, "bearer on /api/v1");
+        assert_eq!(
+            swap_after,
+            StatusCode::UNAUTHORIZED,
+            "bearer swapped on /v2/token"
+        );
+        assert_eq!(
+            conan_after,
+            StatusCode::UNAUTHORIZED,
+            "bearer exchanged on Conan"
+        );
     }
 }
 
@@ -11779,6 +12611,53 @@ mod package_search_settings_4334 {
         assert_eq!(keys, ["pid_linux", "pid_macos", "pid_windows"]);
     }
 
+    /// The search returns the content of a stored file, so a `conaninfo.txt`
+    /// whose own download is refused contributes no content; the other
+    /// binaries of the recipe revision keep theirs.
+    #[tokio::test]
+    async fn hosted_search_leaves_out_the_conaninfo_of_a_held_binary() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (user_id, _u, _p) = create_user(&pool).await;
+        let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
+        let state = build_state(pool.clone(), dir.to_str().unwrap());
+        let auth = make_auth(user_id, "u");
+        publish(&state, &auth, &repo_key).await;
+        for (pid, status) in [("pid_linux", "quarantined"), ("pid_macos", "rejected")] {
+            let held = sqlx::query(
+                "UPDATE artifacts a SET quarantine_status = $3 FROM artifact_metadata am \
+                 WHERE am.artifact_id = a.id AND a.repository_id = $1 \
+                   AND am.metadata->>'packageId' = $2",
+            )
+            .bind(repo_id)
+            .bind(pid)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .expect("hold the binary");
+            assert_eq!(held.rows_affected(), 3, "{pid}");
+        }
+
+        let app = router_with_auth(state, auth);
+        let (status, body) = send(
+            app,
+            tdh::get(format!(
+                "/{repo_key}/v2/conans/osq/1.0/_/_/revisions/rr1/search?list_only=False"
+            )),
+        )
+        .await;
+        cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(v["pid_linux"]["content"].is_null(), "quarantined: {v}");
+        assert!(v["pid_macos"]["content"].is_null(), "rejected: {v}");
+        let kept = v["pid_windows"]["content"].as_str().unwrap_or_default();
+        assert!(kept.contains("os=Windows"), "control: {v}");
+    }
+
     /// A virtual repository's search carries its hosted member's configuration
     /// too.
     #[tokio::test]
@@ -12120,6 +12999,64 @@ mod remove_4333 {
 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(score, (0, 0));
+    }
+
+    /// On a `promotion_only` repository every `conan remove` route refuses an
+    /// ordinary principal, as the REST artifact delete does; an administrator
+    /// may still retract a release.
+    #[tokio::test]
+    async fn remove_from_a_promotion_only_repository_needs_an_admin() {
+        let Some(pool) = try_pool().await else {
+            return;
+        };
+        let (user_id, _u, _p) = create_user(&pool).await;
+        let (repo_id, repo_key, dir) = create_conan_repo(&pool, "local").await;
+        let state = build_state(pool.clone(), dir.to_str().unwrap());
+        let auth = make_auth(user_id, "u");
+        publish(&state, &auth, &repo_key, "rrA", &["pidA"]).await;
+        let flag = |on: bool| {
+            sqlx::query("UPDATE repositories SET promotion_only = $2 WHERE id = $1")
+                .bind(repo_id)
+                .bind(on)
+                .execute(&pool)
+        };
+        flag(true).await.expect("set promotion_only");
+        let recipe = format!("/{repo_key}/v2/conans/rmme/1.0/_/_");
+
+        let member = router_with_auth(state.clone(), auth.clone());
+        let mut refused = Vec::new();
+        for route in [
+            "",
+            "/revisions/rrA",
+            "/revisions/rrA/packages",
+            "/revisions/rrA/packages/pidA/revisions/prev1",
+        ] {
+            let (status, _) = send(member.clone(), delete(format!("{recipe}{route}"))).await;
+            refused.push((route, status));
+        }
+        let kept = live_rows(&pool, repo_id).await;
+
+        let mut admin = auth.clone();
+        admin.is_admin = true;
+        let (by_admin, _) = send(
+            router_with_auth(state.clone(), admin),
+            delete(format!("{recipe}/revisions/rrA/packages")),
+        )
+        .await;
+        let after_admin = live_rows(&pool, repo_id).await;
+
+        flag(false).await.expect("clear promotion_only");
+        let (unflagged, _) = send(router_with_auth(state, auth), delete(recipe)).await;
+        cleanup(&pool, repo_id, user_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        for (route, status) in refused {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{route:?}");
+        }
+        assert_eq!(kept, 5, "nothing removed by the member");
+        assert_eq!(by_admin, StatusCode::OK, "control: an admin may retract");
+        assert_eq!(after_admin, 2, "the recipe files stay");
+        assert_eq!(unflagged, StatusCode::OK, "control: no flag, no refusal");
     }
 
     /// Removal needs the `delete:artifacts` scope, and is refused on a remote.
@@ -12681,6 +13618,16 @@ mod repo_scoped_keys_4694 {
         mem.put(&legacy_key, bytes::Bytes::from_static(b"legacy recipe"))
             .await
             .expect("seed legacy object");
+        // The download is verified against the row, so it records these bytes.
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2, size_bytes = $3 WHERE id = $1")
+            .bind(artifact_id)
+            .bind(
+                crate::services::storage_service::StorageService::calculate_hash(b"legacy recipe"),
+            )
+            .bind(b"legacy recipe".len() as i64)
+            .execute(&pool)
+            .await
+            .expect("record legacy object");
 
         let before = download(&state, recipe_uri(&repo_key, "conanfile.py")).await;
         let reupload = upload_recipe_file(
@@ -13382,5 +14329,62 @@ mod streaming_5364 {
         f.teardown().await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(rows, 0);
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream re-dates the revision listings on every upload, so on
+    /// main one young revision held them. The young file stays held
+    #[tokio::test]
+    async fn age_policy_serves_conan_listings_and_holds_the_young_file_7237() {
+        tdh::assert_age_policy_statuses(
+            "conan",
+            super::router,
+            vec![
+                file(
+                    "v2/conans/zlib/1.3/_/_/latest",
+                    br#"{"revision":"abc","time":"2026-12-17T00:00:00Z"}"#,
+                    true,
+                ),
+                file(
+                    "v2/conans/zlib/1.3/_/_/revisions",
+                    br#"{"revisions":[{"revision":"abc","time":"2026-12-17T00:00:00Z"}]}"#,
+                    true,
+                ),
+                file(
+                    "v2/conans/zlib/1.3/_/_/revisions/abc/files",
+                    br#"{"files":{"conanfile.py":{}}}"#,
+                    true,
+                ),
+                file(
+                    "v2/conans/zlib/1.3/_/_/revisions/abc/files/conanfile.py",
+                    b"young recipe",
+                    true,
+                ),
+            ],
+            &[
+                ("v2/conans/zlib/1.3/_/_/latest", StatusCode::OK),
+                ("v2/conans/zlib/1.3/_/_/revisions", StatusCode::OK),
+                ("v2/conans/zlib/1.3/_/_/revisions/abc/files", StatusCode::OK),
+                (
+                    "v2/conans/zlib/1.3/_/_/revisions/abc/files/conanfile.py",
+                    StatusCode::CONFLICT,
+                ),
+            ],
+        )
+        .await;
     }
 }

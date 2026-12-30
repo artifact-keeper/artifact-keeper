@@ -35,10 +35,10 @@ use crate::models::user::User;
 use crate::services::auth_service::AuthService;
 use crate::services::scanner_service::{
     cached_cli_version, capture_cli_version, fail_scan, format_grype_version,
-    is_oci_image_artifact, join_oci_image_ref, parse_grype_db_status, parse_oci_manifest_path,
-    resolve_scan_reference, validate_trivy_purl, CatalogedComponent, ScanOutput,
-    ScanReferenceResolution, ScanTarget, ScanWorkspace, Scanner, VersionCache, WorkspaceGuard,
-    VERSION_CACHE_MISS_TTL,
+    is_oci_image_artifact, is_oci_manifest, join_oci_image_ref, own_scan_digest,
+    parse_grype_db_status, parse_oci_manifest_path, resolve_scan_reference, target_is_oci_manifest,
+    validate_trivy_purl, CatalogedComponent, ScanOutput, ScanReferenceResolution, ScanTarget,
+    ScanWorkspace, Scanner, VersionCache, WorkspaceGuard, VERSION_CACHE_MISS_TTL,
 };
 use crate::storage::keys::OCI_MANIFEST_STORAGE_PREFIX;
 use crate::storage::StorageBackend;
@@ -610,6 +610,13 @@ fn completeness_for(truncated: bool) -> crate::services::scanner_service::ScanCo
     }
 }
 
+fn is_java_archive(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    [".jar", ".war", ".ear"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+}
+
 fn parse_grype_output(
     success: bool,
     status_display: &str,
@@ -716,6 +723,14 @@ pub struct GrypeScanner {
     /// does not pay an extra subprocess; failed probes expire after 60s so
     /// the field starts populating once the binary becomes available.
     cached_version: VersionCache,
+    /// CVE-DB build date from `grype db status`, e.g. `2026-08-10`, cached on
+    /// the same TTLs as [`Self::cached_version`] but apart from it: a failed
+    /// DB probe is retried after 60s instead of pinning a token without the
+    /// date for an hour.
+    cached_db_build: VersionCache,
+    /// The last DB build date a probe returned, so a failed probe does not
+    /// drop the date from the version token (see [`remember_db_build`]).
+    last_db_build: std::sync::Mutex<Option<String>>,
     cached_db_status: GrypeDbStatusCache,
     /// Optional token minter for private-repo registry pulls (#2093). When
     /// wired, a registry-mode scan of a known repository injects a short-lived,
@@ -1124,11 +1139,39 @@ fn resolve_grype_db_cache_dir(
     }
 }
 
+/// The DB build date to put in the version token: the one just probed, which
+/// is also remembered, or the last one remembered when the probe failed.
+///
+/// With `GRYPE_DB_AUTO_UPDATE=false` the database changes only through an
+/// image or an operator import, so the last date is still the right one while
+/// the probe is retried. `None` only when no probe in this process has
+/// returned a date.
+fn remember_db_build(
+    last: &std::sync::Mutex<Option<String>>,
+    probed: Option<String>,
+) -> Option<String> {
+    let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match probed {
+        Some(build) => {
+            *last = Some(build.clone());
+            Some(build)
+        }
+        None => {
+            if let Some(build) = last.as_ref() {
+                debug!(db_build = %build, "grype db status probe failed; keeping the last DB build date");
+            }
+            last.clone()
+        }
+    }
+}
+
 impl GrypeScanner {
     pub fn new(scan_workspace: String) -> Self {
         Self {
             scan_workspace,
             cached_version: VersionCache::new(),
+            cached_db_build: VersionCache::new(),
+            last_db_build: std::sync::Mutex::new(None),
             cached_db_status: GrypeDbStatusCache::default(),
             auth: None,
             scan_identity: None,
@@ -1233,16 +1276,19 @@ impl GrypeScanner {
     /// `body` is the in-hand manifest body for the artifact (the orchestrator
     /// loads it and threads it through `scan`). For a multi-arch image index it
     /// is used to resolve a concrete scannable child-platform digest before the
-    /// host/name qualification and join (#1971); for single-arch / malformed /
-    /// absent bodies the reference is unchanged (passthrough). Applicability
-    /// gates have no body at gate time and pass `None`, which resolves to
-    /// passthrough — gating stays on the PATH only, never on the index body.
+    /// host/name qualification and join (#1971); any other body is addressed by
+    /// the artifact's own digest ([`own_scan_digest`]). Applicability gates have
+    /// no body at gate time and pass `None`, which keeps the path's reference:
+    /// gating stays on the PATH only, and nothing is scanned with that ref.
     pub(crate) fn build_registry_image_ref(
         artifact: &Artifact,
         body: Option<&[u8]>,
     ) -> Option<String> {
         let (name, reference) = parse_oci_manifest_path(&artifact.path)?;
-        let resolved = resolve_scan_reference(body.unwrap_or_default(), reference).into_reference();
+        let resolved = match body {
+            Some(body) => own_scan_digest(body, &artifact.checksum_sha256),
+            None => reference.to_string(),
+        };
         let host = resolve_registry_host();
         let qualified_name = format!("{}/{}", host, name);
         Some(join_oci_image_ref(&qualified_name, &resolved))
@@ -1265,7 +1311,10 @@ impl GrypeScanner {
         body: Option<&[u8]>,
     ) -> Option<String> {
         let (name, reference) = parse_oci_manifest_path(&artifact.path)?;
-        let resolved = resolve_scan_reference(body.unwrap_or_default(), reference).into_reference();
+        let resolved = match body {
+            Some(body) => own_scan_digest(body, &artifact.checksum_sha256),
+            None => reference.to_string(),
+        };
         let host = resolve_registry_host();
         let qualified_name = format!("{}/{}/{}", host, repository_key, name);
         Some(join_oci_image_ref(&qualified_name, &resolved))
@@ -1698,6 +1747,18 @@ impl GrypeScanner {
         for pattern in excludes {
             command.args(["--exclude", pattern]);
         }
+        // #7258: grype's image library (stereoscope) stages image layers under
+        // TMPDIR. Left to the process default that is /tmp, which deployments
+        // size small (the chart's backend emptyDir is 256Mi), so one image scan
+        // could evict the pod. Give each run a private directory inside the
+        // scan workspace, the volume sized for scans. Dropped (and removed)
+        // when this function returns or its future is cancelled, which also
+        // cleans up after a run killed mid-scan. If it cannot be created the
+        // child keeps the inherited TMPDIR, as before.
+        let tmp_dir = self.grype_tmp_dir();
+        if let Some(dir) = &tmp_dir {
+            command.env("TMPDIR", dir.path());
+        }
         // #5942: bounded by SCANNER_PROCESS_TIMEOUT_SECS when set; past it
         // the child is killed (kill_on_drop above).
         let output =
@@ -1741,6 +1802,27 @@ impl GrypeScanner {
             cataloged,
             inventory,
         })
+    }
+
+    /// A private TMPDIR for one grype run under `<scan workspace>/grype-tmp`
+    /// (#7258); see [`Self::run_grype_with_catalog`]. `None` when it cannot be
+    /// created: the scan then runs with the inherited TMPDIR rather than fail.
+    fn grype_tmp_dir(&self) -> Option<tempfile::TempDir> {
+        let parent = PathBuf::from(&self.scan_workspace).join("grype-tmp");
+        let created = std::fs::create_dir_all(&parent)
+            .and_then(|()| tempfile::Builder::new().prefix("run-").tempdir_in(&parent));
+        match created {
+            Ok(dir) => Some(dir),
+            Err(e) => {
+                tracing::warn!(
+                    "Cannot create a Grype temp directory under {}: {}. Grype \
+                     uses the process temp directory for this scan.",
+                    parent.display(),
+                    e
+                );
+                None
+            }
+        }
     }
 
     /// A BOM sidecar path for a target with no scan workspace of its own
@@ -2118,7 +2200,7 @@ impl Scanner for GrypeScanner {
 
     fn is_applicable_for_target(&self, target: &ScanTarget<'_>) -> bool {
         let artifact = target.artifact;
-        if is_oci_image_artifact(artifact) {
+        if target_is_oci_manifest(target) {
             // Production OCI applicability is repository-aware: stored
             // artifact paths omit the routing key, so Grype must validate that
             // a ref can be built with the owning repository key restored.
@@ -2133,7 +2215,9 @@ impl Scanner for GrypeScanner {
             return crate::services::scanner_service::oci_target_is_scannable_image(target)
                 && Self::oci_registry_target(artifact, target, None).is_some();
         }
-        self.is_applicable(artifact)
+        // Any other file. Not `is_applicable`: it has only the path and the
+        // content type, and refuses a file that merely looks like a manifest.
+        true
     }
 
     /// Probe `grype --version` once and cache the parsed version string,
@@ -2142,29 +2226,38 @@ impl Scanner for GrypeScanner {
     /// updates daily while the CLI version changes rarely; folding the DB
     /// build into the token makes `verdict_is_fresh` invalidate a cached proxy
     /// verdict when the DATABASE moves — as its own doc comment has always
-    /// claimed — instead of only when the binary is upgraded. A failed DB
-    /// probe degrades to the bare CLI token (freshness falls back to the TTL),
-    /// and a missing/unparseable CLI probe still returns `None`.
+    /// claimed — instead of only when the binary is upgraded. A missing or
+    /// unparseable CLI probe still returns `None`.
+    ///
+    /// The CLI version and the DB build date are cached separately. A failed
+    /// `grype db status` probe (it times out under load) keeps the last date
+    /// this process saw, and is retried after `VERSION_CACHE_MISS_TTL`. It
+    /// used to degrade the whole token to the bare CLI version for the full
+    /// hour: that token never equals a stored `grype-X+db-DATE`, so every
+    /// cached proxy verdict read as stale and each pull re-scanned (inline,
+    /// on a `fail_closed` repository). Only a process that never got a date
+    /// still reports the bare CLI token, and for at most the miss TTL.
     async fn version(&self) -> Option<String> {
         let binary = self.probe_binary()?;
-        cached_cli_version(&self.cached_version, || async {
+        let cli = cached_cli_version(&self.cached_version, || async {
             let raw = capture_cli_version(&binary, &["--version"]).await?;
-            let cli = format_grype_version(&raw)?;
-            let db_build = match crate::services::scanner_service::capture_cli_output_with_env(
+            format_grype_version(&raw)
+        })
+        .await?;
+        let probed = cached_cli_version(&self.cached_db_build, || async {
+            let status = crate::services::scanner_service::capture_cli_output_with_env(
                 &binary,
                 &["db", "status"],
                 &grype_db_env(),
             )
-            .await
-            {
-                Some(status) => crate::services::scanner_service::format_grype_db_build(&status),
-                None => None,
-            };
-            Some(crate::services::scanner_service::compose_scanner_version(
-                cli, db_build,
-            ))
+            .await?;
+            crate::services::scanner_service::format_grype_db_build(&status)
         })
-        .await
+        .await;
+        let db_build = remember_db_build(&self.last_db_build, probed);
+        Some(crate::services::scanner_service::compose_scanner_version(
+            cli, db_build,
+        ))
     }
 
     /// Vulnerability-database provenance from `grype db status` (#3014):
@@ -2218,7 +2311,7 @@ impl Scanner for GrypeScanner {
         // would see only the manifest JSON and return 0 findings (the #966
         // regression). `is_applicable` already filtered out OCI paths Grype
         // cannot build a ref for.
-        if is_oci_image_artifact(artifact) {
+        if is_oci_manifest(artifact, None, Some(content)) {
             // #1971: pass the in-hand manifest body so a multi-arch image index
             // is resolved to a concrete scannable child digest before grype
             // sees it (otherwise grype's default platform pick can catalog zero
@@ -2276,6 +2369,12 @@ impl GrypeScanner {
         let findings = Self::convert_findings(&run.report);
         let (packages, truncated) =
             merge_inventory(run.inventory, Self::convert_packages(&run.report));
+        // Grype opens a Java archive itself, so the raw file is a real scan.
+        let scan_completeness = if workspace.archive_unread() && !is_java_archive(&artifact.path) {
+            crate::services::scanner_service::ScanCompleteness::ArchiveUnread
+        } else {
+            completeness_for(truncated)
+        };
 
         info!(
             "Grype scan complete for {}: {} vulnerabilities, {} components, {} cataloged",
@@ -2301,7 +2400,7 @@ impl GrypeScanner {
         let mut output = ScanOutput {
             findings,
             packages,
-            scan_completeness: completeness_for(truncated),
+            scan_completeness,
             cataloged,
             vuln_db: None,
         };
@@ -2318,7 +2417,7 @@ impl GrypeScanner {
         content: &Bytes,
     ) -> Result<ScanOutput> {
         let artifact = target.artifact;
-        if is_oci_image_artifact(artifact) {
+        if target_is_oci_manifest(target) {
             if let Some(output) = self.scan_oci_layout_dir(artifact, target, content).await? {
                 return Ok(output);
             }
@@ -3438,36 +3537,80 @@ mod tests {
         );
     }
 
-    /// #1971 regression: a single-arch image body threaded into the builder
-    /// leaves the tag ref unchanged (passthrough) — identical to the no-body
-    /// path the existing tests assert.
-    #[test]
-    fn test_build_registry_image_ref_for_repo_single_arch_body_is_unchanged() {
-        let _env = EnvGuard::new();
-        let single_arch = br#"{"schemaVersion":2,"config":{"digest":"sha256:cfg"},"layers":[]}"#;
-        let a = make_test_artifact(
-            "nginx",
-            "application/vnd.oci.image.manifest.v1+json",
-            "v2/library/nginx/manifests/latest",
+    /// What grype is asked to scan, with no layers in local storage: the
+    /// digest of the stored bytes, whatever the path names, or an index's
+    /// child. A registry without that digest fails the scan.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grype_is_asked_for_the_stored_bytes_and_not_for_the_path() {
+        // Only the path part is compared, so the registry host does not matter.
+        let own = "a".repeat(64);
+        let other = format!("sha256:{}", "b".repeat(64));
+        let child = format!("sha256:{}", "c".repeat(64));
+        let image = r#"{"schemaVersion":2,"config":{
+            "mediaType":"application/vnd.oci.image.config.v1+json","digest":"sha256:cfg","size":7},
+            "layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip",
+                       "digest":"sha256:l1","size":9}]}"#
+            .to_string();
+        let index = format!(
+            r#"{{"schemaVersion":2,"manifests":[{{"digest":"{child}",
+                "platform":{{"os":"linux","architecture":"amd64"}}}}]}}"#
         );
-        let with_body = GrypeScanner::build_registry_image_ref_for_repo(
-            &a,
-            "docker-local",
-            "local",
-            Some(single_arch),
-        )
-        .expect("ref must build");
-        let without_body =
-            GrypeScanner::build_registry_image_ref_for_repo(&a, "docker-local", "local", None)
-                .expect("ref must build");
-        assert_eq!(
-            with_body,
-            "localhost:8080/docker-local/library/nginx:latest"
+        let dir = tempfile::tempdir().expect("tempdir");
+        let asked = dir.path().join("asked");
+        let fake = dir.path().join("grype");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\n\
+                 case \"$1\" in registry:*) echo \"$1\" >> '{}' ;; *) exit 0 ;; esac\n\
+                 echo 'manifest unknown' >&2\n\
+                 exit 1\n",
+                asked.display()
+            ),
         );
-        assert_eq!(
-            with_body, without_body,
-            "single-arch body must be byte-for-byte identical to the no-body path"
-        );
+        let scanner = GrypeScanner::new(dir.path().to_string_lossy().into_owned())
+            .with_binary(Some(fake.clone()));
+
+        for (case, reference, body, wanted) in [
+            (
+                "another digest",
+                other.as_str(),
+                &image,
+                format!("sha256:{own}"),
+            ),
+            ("a tag", "1.0", &image, format!("sha256:{own}")),
+            ("an index", "1.0", &index, child.clone()),
+        ] {
+            let mut artifact = make_test_artifact(
+                "app",
+                "application/vnd.oci.image.manifest.v1+json",
+                &format!("v2/app/manifests/{reference}"),
+            );
+            artifact.checksum_sha256 = own.clone();
+            let body = Bytes::from(body.clone());
+            let target = ScanTarget {
+                artifact: &artifact,
+                repository_key: "docker-local",
+                repository_type: "local",
+                db: None,
+                storage: None,
+                manifest_body: Some(&body),
+                expected_component: None,
+                require_nonempty_catalog: false,
+                repository_format: Some("docker"),
+            };
+            let _ = std::fs::remove_file(&asked);
+            let result = scanner.scan_target(&target, None, &body).await;
+            let asked = std::fs::read_to_string(&asked).expect("grype was asked");
+            assert!(
+                asked
+                    .lines()
+                    .all(|line| line.ends_with(&format!("/docker-local/app@{wanted}"))),
+                "{case}: {asked}"
+            );
+            assert!(result.is_err(), "{case}: an unknown digest fails the scan");
+        }
     }
 
     /// Regression test for issue #1903 ("Cannot run Grype OCI scan on images
@@ -5576,6 +5719,175 @@ mod tests {
             .expect_err("a scan without grype must fail, never come back clean");
         assert!(err.to_string().contains(GRYPE_NOT_INSTALLED), "{err}");
         assert!(!marker.exists(), "no grype process may start without grype");
+    }
+
+    /// #7258: grype stages image layers under TMPDIR, so every run gets a
+    /// private TMPDIR inside the scan workspace, removed when the run ends.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grype_runs_with_a_private_tmpdir_in_the_scan_workspace_7258() {
+        let bin = tempfile::tempdir().expect("tempdir");
+        let seen = bin.path().join("tmpdir");
+        let fake = bin.path().join("grype");
+        // Records its TMPDIR, writes into it as stereoscope would, and answers
+        // an empty report.
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"$TMPDIR\" > '{}'\n\
+                 echo layer > \"$TMPDIR/layer.tar\" || exit 3\n\
+                 echo '{{\"matches\":[]}}'\n",
+                seen.display()
+            ),
+        );
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let scanner = GrypeScanner::new(workspace.path().to_string_lossy().into_owned())
+            .with_binary(Some(fake));
+
+        let run = scanner
+            .run_grype_with_catalog("dir:/nonexistent", None, &[], &[])
+            .await
+            .expect("the fake grype run succeeds");
+        assert!(run.report.matches.is_empty());
+
+        let tmpdir = PathBuf::from(std::fs::read_to_string(&seen).expect("TMPDIR recorded"));
+        assert!(
+            tmpdir.starts_with(workspace.path().join("grype-tmp")),
+            "grype must get a TMPDIR inside the scan workspace, got {}",
+            tmpdir.display()
+        );
+        assert!(
+            !tmpdir.exists(),
+            "the per-run TMPDIR and what grype left in it are removed after the run"
+        );
+    }
+
+    /// An unusable scan workspace does not fail the scan over its temp
+    /// directory: grype then runs with the inherited TMPDIR, as before #7258.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grype_keeps_the_inherited_tmpdir_when_the_workspace_is_unusable_7258() {
+        let bin = tempfile::tempdir().expect("tempdir");
+        let seen = bin.path().join("tmpdir");
+        let fake = bin.path().join("grype");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\nprintf '%s' \"${{TMPDIR:-unset}}\" > '{}'\n\
+                 echo '{{\"matches\":[]}}'\n",
+                seen.display()
+            ),
+        );
+        let scanner =
+            GrypeScanner::new("/dev/null/no-workspace".to_string()).with_binary(Some(fake));
+        assert!(scanner.grype_tmp_dir().is_none());
+
+        scanner
+            .run_grype_with_catalog("dir:/nonexistent", None, &[], &[])
+            .await
+            .expect("the scan still runs without a private TMPDIR");
+        let tmpdir = std::fs::read_to_string(&seen).expect("TMPDIR recorded");
+        assert!(
+            !tmpdir.starts_with("/dev/null"),
+            "no TMPDIR is set when the workspace is unusable, got {tmpdir}"
+        );
+    }
+
+    #[test]
+    fn remember_db_build_keeps_the_last_date_when_a_probe_fails() {
+        let last = std::sync::Mutex::new(None);
+        assert_eq!(remember_db_build(&last, None), None, "no date seen yet");
+        assert_eq!(
+            remember_db_build(&last, Some("2026-12-11".to_string())).as_deref(),
+            Some("2026-12-11")
+        );
+        assert_eq!(
+            remember_db_build(&last, None).as_deref(),
+            Some("2026-12-11"),
+            "a failed probe keeps the last date"
+        );
+        assert_eq!(
+            remember_db_build(&last, Some("2026-12-12".to_string())).as_deref(),
+            Some("2026-12-12"),
+            "a new date replaces it"
+        );
+        assert_eq!(
+            remember_db_build(&last, None).as_deref(),
+            Some("2026-12-12")
+        );
+    }
+
+    /// A `grype db status` probe that fails after one that succeeded must not
+    /// drop the DB date from the version token: a bare `grype-X` never equals a
+    /// stored `grype-X+db-DATE`, so every cached proxy verdict would read as
+    /// stale. A process that never got a date reports the bare token, and
+    /// retries the DB probe after the miss TTL instead of keeping it an hour.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_db_status_probe_keeps_the_db_build_in_the_version() {
+        let bin = tempfile::tempdir().expect("tempdir");
+        let db_down = bin.path().join("db-down");
+        let fake = bin.path().join("grype");
+        executable(
+            &fake,
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = db ]; then\n\
+                 \x20 [ -e '{}' ] && exit 1\n\
+                 \x20 echo 'Built:    2026-12-11 01:31:31 +0000 UTC'\n\
+                 \x20 exit 0\n\
+                 fi\n\
+                 echo 'grype 0.121.3'\n",
+                db_down.display()
+            ),
+        );
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let ws = workspace.path().to_string_lossy().into_owned();
+
+        let scanner = GrypeScanner::new(ws.clone()).with_binary(Some(fake.clone()));
+        assert_eq!(
+            scanner.version().await.as_deref(),
+            Some("grype-0.121.3+db-2026-12-11")
+        );
+
+        // The DB probe now fails, and the cached version has expired.
+        std::fs::write(&db_down, b"").expect("db-down marker");
+        let expired =
+            crate::services::scanner_service::VERSION_CACHE_HIT_TTL + Duration::from_secs(1);
+        scanner
+            .cached_version
+            .set_with_age(Some("grype-0.121.3".to_string()), expired)
+            .await;
+        scanner
+            .cached_db_build
+            .set_with_age(Some("2026-12-11".to_string()), expired)
+            .await;
+        assert_eq!(
+            scanner.version().await.as_deref(),
+            Some("grype-0.121.3+db-2026-12-11"),
+            "a failed DB probe keeps the last date"
+        );
+        assert_eq!(
+            scanner.cached_db_build.peek().await,
+            Some(None),
+            "the failed probe is cached as a miss, so it is retried after the miss TTL"
+        );
+
+        // A process that never got a date reports the bare CLI token.
+        let cold = GrypeScanner::new(ws).with_binary(Some(fake));
+        assert_eq!(cold.version().await.as_deref(), Some("grype-0.121.3"));
+        assert_eq!(cold.cached_db_build.peek().await, Some(None));
+
+        // Once the DB probe works again, the next probe after the miss TTL
+        // restores the date.
+        std::fs::remove_file(&db_down).expect("remove db-down marker");
+        cold.cached_db_build
+            .set_with_age(None, VERSION_CACHE_MISS_TTL + Duration::from_secs(1))
+            .await;
+        assert_eq!(
+            cold.version().await.as_deref(),
+            Some("grype-0.121.3+db-2026-12-11")
+        );
     }
 
     #[test]

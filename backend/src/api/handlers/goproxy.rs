@@ -1109,6 +1109,33 @@ async fn enforce_go_zip_age_gate(
     Ok(())
 }
 
+/// This format's decision for a generic route's path, read by the same [`parse_path`]
+/// this route parses with. The `.zip` is the gated artifact, here as on this route, and
+/// `.info` and `.mod` are served by it ungated. `None` for a listing, which this route
+/// filters, and for anything else that names no version.
+///
+/// A Virtual member with no such version cannot be told from one that is withheld or
+/// unreadable, since the gate has only "no evidence" for all three. All of them end the
+/// request, so a member without the module blocks a sibling on this route.
+pub(crate) async fn generic_route_age_gate(
+    state: &SharedState,
+    repo: &crate::models::repository::Repository,
+    path: &str,
+) -> Option<Result<proxy_helpers::AgeGateOutcome<()>, Response>> {
+    use proxy_helpers::AgeGateOutcome;
+    match parse_path(path).ok()? {
+        GoProxyRequest::Zip { module, version } => Some(
+            enforce_go_zip_age_gate(state, repo.id, &module, &version)
+                .await
+                .map(|()| AgeGateOutcome::Allowed),
+        ),
+        GoProxyRequest::Info { .. } | GoProxyRequest::Mod { .. } => {
+            Some(Ok(AgeGateOutcome::Allowed))
+        }
+        _ => None,
+    }
+}
+
 /// Positive existence evidence for `module@version`: the upstream serves its
 /// `.info` document. Failures are treated as "no evidence" — the gate then
 /// blocks without starting a clock, never the reverse. The body (and hence
@@ -1725,6 +1752,8 @@ async fn get_mod_file(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, repo, artifact.id, ctx.is_head, stream).await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
@@ -1975,8 +2004,10 @@ async fn download_zip(
         &proxy_helpers::StoredRow {
             repo,
             filename: &filename,
+            artifact_id: artifact.id,
             storage_key: &artifact.storage_key,
             size_bytes: artifact.size_bytes,
+            is_head: ctx.is_head,
         },
         GoModuleZip { module, version },
     )
@@ -2376,6 +2407,15 @@ async fn upload_zip(
     hasher.update(&body);
     let checksum = format!("{:x}", hasher.finalize());
 
+    let size_bytes = body.len() as i64;
+    super::publish_quota::preflight_publish_quota(
+        &state.db,
+        repo.id,
+        super::publish_quota::PublishAt::Path(&artifact_path),
+        size_bytes,
+    )
+    .await?;
+
     // A deleted release comes back with the same bytes only (#4812)
     super::cleanup_soft_deleted_artifact_checked(
         &state.db,
@@ -2386,15 +2426,6 @@ async fn upload_zip(
     )
     .await
     .map_err(IntoResponse::into_response)?;
-
-    let size_bytes = body.len() as i64;
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        size_bytes,
-    )
-    .await?;
     let storage_key = go_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
         &repo.storage_backend,
@@ -2459,10 +2490,11 @@ async fn upload_zip(
     .execute(&mut *tx)
     .await
     .map_err(crate::api::handlers::db_err)?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(axum::response::IntoResponse::into_response)?;
     tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -2557,6 +2589,15 @@ async fn upload_mod(
     hasher.update(&body);
     let checksum = format!("{:x}", hasher.finalize());
 
+    let size_bytes = body.len() as i64;
+    super::publish_quota::preflight_publish_quota(
+        &state.db,
+        repo.id,
+        super::publish_quota::PublishAt::Path(&artifact_path),
+        size_bytes,
+    )
+    .await?;
+
     // A deleted release comes back with the same bytes only (#4812)
     super::cleanup_soft_deleted_artifact_checked(
         &state.db,
@@ -2567,15 +2608,6 @@ async fn upload_mod(
     )
     .await
     .map_err(IntoResponse::into_response)?;
-
-    let size_bytes = body.len() as i64;
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        size_bytes,
-    )
-    .await?;
     let storage_key = go_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
         &repo.storage_backend,
@@ -2640,10 +2672,11 @@ async fn upload_mod(
     .execute(&mut *tx)
     .await
     .map_err(crate::api::handlers::db_err)?;
+    crate::services::quarantine_service::apply_upload_hold_hosted(&mut tx, repo.id, artifact_id)
+        .await
+        .map_err(axum::response::IntoResponse::into_response)?;
     tx.commit().await.map_err(crate::api::handlers::db_err)?;
 
-    crate::services::quarantine_service::apply_upload_hold_hosted(&state.db, repo.id, artifact_id)
-        .await;
     crate::services::scanner_service::trigger_scan_on_upload(
         &state.db,
         state.scanner_service.clone(),
@@ -6464,5 +6497,45 @@ mod upstream_failure_6214_tests {
                 "Virtual ({label}): {route} 503 carries Retry-After"
             );
         }
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates `@v/list` and `@latest` at the last release, so
+    /// on main one young version held the listing. The young zip stays held
+    #[tokio::test]
+    async fn age_policy_serves_go_listings_and_holds_the_young_zip_7237() {
+        tdh::assert_age_policy_statuses(
+            "go",
+            super::router,
+            vec![
+                file("example.com/m/@v/list", b"v1.0.0\nv1.1.0\n", true),
+                file(
+                    "example.com/m/@latest",
+                    br#"{"Version":"v1.1.0","Time":"2026-12-17T00:00:00Z"}"#,
+                    true,
+                ),
+                file("example.com/m/@v/v1.1.0.zip", b"young zip", true),
+            ],
+            &[
+                ("example.com/m/@v/list", StatusCode::OK),
+                ("example.com/m/@latest", StatusCode::OK),
+                ("example.com/m/@v/v1.1.0.zip", StatusCode::CONFLICT),
+            ],
+        )
+        .await;
     }
 }

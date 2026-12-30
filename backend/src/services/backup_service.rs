@@ -436,6 +436,24 @@ const REPOSITORIES_SCOPED_EXPORT_SQL: &str =
        CASE WHEN t.curation_target_repo_id = ANY($1) THEN t.curation_target_repo_id END) \
      FROM repositories t";
 
+/// The `api_tokens` export, every parent before the tokens it minted
+/// (`parent_token_id`, GHSA-756c-4f93-5cmr). Restore inserts rows one by one
+/// in export order and the foreign key is checked per row (a non-strict
+/// restore commits each row on its own, so a deferred constraint would not
+/// help), while a plain scan returns rows in heap order, where a parent that
+/// was used or revoked after minting can sit after its child. Ordered by
+/// generation, computed from the links themselves, not by `created_at`, so
+/// the order does not depend on the clock. A LEFT JOIN, so a row the walk
+/// cannot reach from a root (only a hand-made cycle of links could be one)
+/// is still exported, last, instead of silently dropped.
+const API_TOKENS_EXPORT_SQL: &str = "WITH RECURSIVE generation(id, depth) AS ( \
+       SELECT id, 0 FROM api_tokens WHERE parent_token_id IS NULL \
+       UNION ALL \
+       SELECT t.id, g.depth + 1 FROM api_tokens t JOIN generation g ON t.parent_token_id = g.id \
+     ) \
+     SELECT row_to_json(t) FROM api_tokens t LEFT JOIN generation g ON g.id = t.id \
+     ORDER BY g.depth NULLS LAST, t.created_at, t.id";
+
 /// Validate that a table name is in the export allowlist.
 fn validate_export_table(table: &str) -> Result<()> {
     if !ALLOWED_EXPORT_TABLES.contains(&table) {
@@ -1145,11 +1163,9 @@ impl ExtractLimits {
 /// * S3 — `object_store`'s `PathPart` percent-encodes `.` and `..`, so the
 ///   segments stay literal;
 /// * GCS — the key goes through `urlencoding::encode`;
-/// * **Azure — `blob_url` interpolates the raw key into the blob URL with no
-///   encoding at all (`storage/azure.rs`), and URL parsing removes dot
-///   segments, so `../../other-container/x` resolves out of the configured
-///   container.** On that backend a traversal entry is a cross-container write,
-///   not a theoretical one.
+/// * Azure — `validate_blob_key` (`storage/azure.rs`) refuses a key with a dot
+///   segment. The key goes into the blob URL as written, and before that check
+///   `../../other-container/x` resolved out of the configured container.
 ///
 /// Refusing the shape here covers every consumer of the entries at once and
 /// stops the guarantee depending on which backend a deployment happens to run.
@@ -1381,6 +1397,9 @@ struct ArchiveArtifactOwners {
     archived_locations: std::collections::HashMap<Uuid, StorageLocation>,
     /// Repository id -> the key the archive recorded for it.
     archived_keys: std::collections::HashMap<Uuid, String>,
+    /// Storage key -> the `(repository id, checksum_sha256)` of every
+    /// archived `artifacts` row that names it, de-duplicated (#6976).
+    checksums: std::collections::HashMap<String, Vec<(Uuid, String)>>,
 }
 
 /// Read [`ArchiveArtifactOwners`] out of extracted archive entries.
@@ -1431,6 +1450,18 @@ fn archive_artifact_owners(entries: &[(std::path::PathBuf, Vec<u8>)]) -> Archive
                 ) else {
                     continue;
                 };
+                if let Some(checksum) = row
+                    .get("checksum_sha256")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    let checksums = owners.checksums.entry(storage_key.to_string()).or_default();
+                    if !checksums
+                        .iter()
+                        .any(|(repository, c)| *repository == repository_id && c == checksum)
+                    {
+                        checksums.push((repository_id, checksum.to_string()));
+                    }
+                }
                 let repositories = owners.owners.entry(storage_key.to_string()).or_default();
                 if !repositories.contains(&repository_id) {
                     repositories.push(repository_id);
@@ -1548,6 +1579,92 @@ fn capped_list(items: &[String], max: usize) -> String {
         0 => listed,
         more => format!("{listed} and {more} more"),
     }
+}
+
+/// A live `artifacts` row that points at an archived object's storage key,
+/// with where its repository reads that key (#6976).
+#[derive(Debug, Clone, PartialEq)]
+struct LiveObjectRow {
+    repository_id: Uuid,
+    repository_key: String,
+    path: String,
+    checksum: String,
+    location: StorageLocation,
+}
+
+impl LiveObjectRow {
+    /// How a restore names this row's object to an operator.
+    fn describe(&self, storage_key: &str) -> String {
+        format!(
+            "{} in repository {} (storage key {})",
+            self.path, self.repository_key, storage_key
+        )
+    }
+}
+
+/// Whether two repository locations read `storage_key` from the same stored
+/// object (#6976), as [`StorageRegistry::backend_for`] resolves them.
+///
+/// A filesystem location roots its own `FilesystemStorage` at its path, so
+/// two filesystem repositories share the object only when their paths are
+/// the same directory (compared by path components, so a trailing `/` does
+/// not matter), or when the key is in a bucket-root namespace that resolves
+/// at the global root (`bucket_root`: the registry has one, #3368). Every
+/// other backend name resolves to one shared, registered instance that
+/// ignores the path, so the same backend name means the same object.
+fn same_stored_object(
+    a: &StorageLocation,
+    b: &StorageLocation,
+    storage_key: &str,
+    bucket_root: bool,
+) -> bool {
+    if a.backend != b.backend {
+        return false;
+    }
+    if !crate::storage::backend_is_repo_isolated(&a.backend) {
+        return true;
+    }
+    std::path::Path::new(&a.path) == std::path::Path::new(&b.path)
+        || (bucket_root && crate::storage::key_is_bucket_root_anchored(storage_key))
+}
+
+/// The rows of `live` that changed since the backup (#6976). `archived` is
+/// what the archive's own `artifacts` rows record for the object, as
+/// `(repository id, checksum)`. A live row changed when its checksum is none
+/// of those the archive recorded for its own repository. A row of a
+/// repository the archive has no row for (one created since, or one outside
+/// the backup that reads the same object) is compared with every archived
+/// checksum of the object instead.
+///
+/// A restore must not write the object where any changed row reads it: it
+/// does not replace existing rows, so the newer row would describe the older
+/// bytes. Distinct repositories can hold different content under one
+/// coordinate key, each in its own directory, and an archive carries one
+/// object per key, so another repository's archived checksum says nothing
+/// about the bytes this row needs: hence the row's own repository first.
+///
+/// Empty, so the object is written, when no live row reads it, when every
+/// live row matches the archive (rewriting repairs lost or damaged bytes),
+/// or when the archive records no checksum for the key (a legacy archive, an
+/// OCI blob key) and there is nothing to compare with.
+fn rows_changed_since_backup<'a>(
+    archived: &[(Uuid, String)],
+    live: impl IntoIterator<Item = &'a LiveObjectRow>,
+) -> Vec<&'a LiveObjectRow> {
+    if archived.is_empty() {
+        return Vec::new();
+    }
+    live.into_iter()
+        .filter(|row| {
+            let own_repository = archived
+                .iter()
+                .any(|(repository, _)| *repository == row.repository_id);
+            !archived
+                .iter()
+                .filter(|(repository, _)| !own_repository || *repository == row.repository_id)
+                .any(|(_, checksum)| checksum.trim().eq_ignore_ascii_case(row.checksum.trim()))
+        })
+        .collect()
 }
 
 /// Check a repository location taken from an archive (not from the live
@@ -2476,6 +2593,8 @@ impl BackupService {
         // Export table data as JSON array
         let query = if table == "repositories" {
             REPOSITORIES_EXPORT_SQL.to_string()
+        } else if table == "api_tokens" {
+            API_TOKENS_EXPORT_SQL.to_string()
         } else {
             format!("SELECT row_to_json(t) FROM {} t", table)
         };
@@ -3095,7 +3214,10 @@ impl BackupService {
         // their bytes back under their own storage path instead of the global
         // root, and a key shared by several repositories is restored to every
         // one of them (#5053). Legacy archives with no such rows, and services
-        // without a registry, keep the historical global-handle behavior.
+        // without a registry, keep the historical global-handle behavior. An
+        // object whose live row no longer has the checksum the archive
+        // recorded for it changed since the backup, and is kept as it is
+        // (#6976).
         if options.restore_artifacts {
             if let Err(e) = self
                 .restore_objects(
@@ -3193,6 +3315,13 @@ impl BackupService {
     /// [`Self::resolve_restore_locations`] gives it. A per-object write
     /// failure is collected into `result`; an archive that differs from what
     /// pass one verified, or that cannot be read, ends the pass with an error.
+    ///
+    /// An object is not written where a live `artifacts` row reads it with a
+    /// checksum the archive did not record for it ([`rows_changed_since_backup`],
+    /// #6976): the artifact changed since the backup, and the table pass
+    /// keeps that newer row.
+    /// Such objects are kept as they are, are not counted as restored, and
+    /// are reported in one `result.errors` entry.
     async fn restore_objects(
         &self,
         storage_path: &str,
@@ -3202,18 +3331,21 @@ impl BackupService {
         restores_rows: bool,
         result: &mut RestoreResult,
     ) -> Result<()> {
+        let mut owners = archive_artifact_owners(entries);
+        let archived_checksums = std::mem::take(&mut owners.checksums);
         let artifact_locations = match &self.storage_registry {
             Some(registry) => {
-                self.resolve_restore_locations(
-                    registry,
-                    archive_artifact_owners(entries),
-                    restores_rows,
-                    result,
-                )
-                .await?
+                self.resolve_restore_locations(registry, owners, restores_rows, result)
+                    .await?
             }
             None => std::collections::HashMap::new(),
         };
+        let bucket_root = self
+            .storage_registry
+            .as_ref()
+            .is_some_and(|registry| registry.filesystem_bucket_root().is_some());
+        // Objects left as they are because they changed since the backup.
+        let mut kept: Vec<String> = Vec::new();
         // Pass two streams each artifact from the archive to its locations.
         // A restore is exempt from the disk usage threshold (#5191): an
         // operator restoring from a backup needs it to complete. It is logged.
@@ -3233,9 +3365,34 @@ impl BackupService {
                 stream_artifact_entries(compressed, limits, archive_len, &digests, tx)
             });
             while let Some(RestoreEntry { storage_key, body }) = restored.recv().await {
+                // A dropped body is fine: the reader keeps reading and
+                // checking the entry. The live rows are read here, just
+                // before this object's writes, rather than once for the
+                // whole pass; a redeploy landing between this read and the
+                // write is not covered (restore races, #6969).
+                let archived = archived_checksums
+                    .get(&storage_key)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let live = match self.live_object_rows(&storage_key, archived).await {
+                    Ok(live) => live,
+                    Err(e) => {
+                        result.errors.push(format!(
+                            "Failed to restore {storage_key}: could not compare it with the live \
+                             artifact rows: {e}"
+                        ));
+                        continue;
+                    }
+                };
                 let (Some(registry), Some(locations)) =
                     (&self.storage_registry, artifact_locations.get(&storage_key))
                 else {
+                    // Where the global handle writes cannot be matched to a
+                    // repository's location, so every live row counts.
+                    if let Some(row) = rows_changed_since_backup(archived, &live).first() {
+                        kept.push(row.describe(&storage_key));
+                        continue;
+                    }
                     match self.storage.put_stream(&storage_key, body).await {
                         Ok(_) => result.artifacts_restored += 1,
                         Err(e) => result
@@ -3252,6 +3409,16 @@ impl BackupService {
                 let mut copy_from = None;
                 let mut restored_everywhere = true;
                 for location in locations {
+                    let here = live.iter().filter(|row| {
+                        same_stored_object(location, &row.location, &storage_key, bucket_root)
+                    });
+                    // Skipped before the stream is taken, so a later
+                    // location still receives it.
+                    if let Some(row) = rows_changed_since_backup(archived, here).first() {
+                        restored_everywhere = false;
+                        kept.push(row.describe(&storage_key));
+                        continue;
+                    }
                     let write = match registry.backend_for(location) {
                         Ok(backend) => {
                             restore_to(backend, &storage_key, body.take(), copy_from.as_ref()).await
@@ -3279,7 +3446,64 @@ impl BackupService {
                 .await
                 .map_err(|e| AppError::Internal(format!("restore write pass: {e}")))??;
         }
+        if !kept.is_empty() {
+            tracing::warn!(
+                objects = kept.len(),
+                "restore kept stored artifact objects that changed since the backup: {}",
+                capped_list(&kept, 5)
+            );
+            result.errors.push(format!(
+                "kept {} stored artifact object(s) as they are because they changed since this \
+                 backup: {}. Their archived versions were not restored: a restore does not \
+                 replace existing artifact rows, so writing the older bytes under the newer rows \
+                 would make every download of those artifacts fail its integrity check.",
+                kept.len(),
+                capped_list(&kept, 5)
+            ));
+        }
         Ok(())
+    }
+
+    /// The live `artifacts` rows, trashed ones included (one restored from
+    /// the trash must still match its bytes), that point at `storage_key`,
+    /// with where each one's repository reads it (#6976). None are read when
+    /// the archive recorded no checksum for the key (`archived` is empty):
+    /// there is nothing to compare them with.
+    async fn live_object_rows(
+        &self,
+        storage_key: &str,
+        archived: &[(Uuid, String)],
+    ) -> Result<Vec<LiveObjectRow>> {
+        if archived.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(Uuid, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT r.id, r.key, a.path, a.checksum_sha256::text, r.storage_backend, \
+             r.storage_path \
+             FROM artifacts a JOIN repositories r ON r.id = a.repository_id \
+             WHERE a.storage_key = $1",
+        )
+        .bind(storage_key)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(repository_id, repository_key, path, checksum, backend, location_path)| {
+                    LiveObjectRow {
+                        repository_id,
+                        repository_key,
+                        path,
+                        checksum,
+                        location: StorageLocation {
+                            backend,
+                            path: location_path,
+                        },
+                    }
+                },
+            )
+            .collect())
     }
 
     /// Parse `manifest.json` out of already-extracted archive entries.
@@ -3743,11 +3967,19 @@ mod object_pass_tests;
 
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
+mod changed_object_tests;
+
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
 mod rpm_depth_tests;
 
 #[cfg(ak_test_shard = "services-1")]
 #[cfg(test)]
 mod scope_tests;
+
+#[cfg(ak_test_shard = "services-1")]
+#[cfg(test)]
+mod api_token_order_tests;
 
 #[cfg(test)]
 mod test_archives;
@@ -5407,6 +5639,146 @@ mod tests {
     /// The storage keys of the objects the backup read path would capture.
     fn object_keys(objects: Vec<ArtifactObject>) -> Vec<String> {
         objects.into_iter().map(|o| o.storage_key).collect()
+    }
+
+    /// GHSA-g5cx-gp8x-3whr: a restored scan row that names no bytes and is
+    /// older than the artifact's last write is not attributed to the bytes
+    /// the artifact holds now (the rule migration 492 applies to such rows),
+    /// so under `block_unscanned` the artifact still reads as unscanned. A
+    /// restored row written after the artifact's last write is stamped.
+    #[tokio::test]
+    async fn backup_restore_keeps_an_unknown_bytes_scan_unbound() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let _ = std::fs::remove_dir_all(dir);
+        let artifact_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO artifacts (repository_id, path, name, size_bytes, checksum_sha256, \
+                                    content_type, storage_key) \
+             VALUES ($1, $2, 'restored', 10, $3, 'application/octet-stream', $2) RETURNING id",
+        )
+        .bind(repo_id)
+        .bind(format!("restore-scan/{}", Uuid::new_v4()))
+        .bind(format!("{:064x}", Uuid::new_v4().as_u128()))
+        .fetch_one(&pool)
+        .await
+        .expect("insert artifact");
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+                                        block_on_fail, is_enabled) \
+             VALUES ($1, $2, 'critical', true, false, true)",
+        )
+        .bind(format!("restore-scan-{repo_id}"))
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("policy");
+        // A backup's row: shaped by the table itself, then made to name no
+        // bytes. `old` was created a day before the artifact's last write.
+        let backup_row = |created: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let id: Uuid = sqlx::query_scalar(
+                    "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                                               findings_count, completed_at) \
+                     VALUES ($1, $2, 'external', 'completed', 0, NOW()) RETURNING id",
+                )
+                .bind(artifact_id)
+                .bind(repo_id)
+                .fetch_one(&pool)
+                .await
+                .expect("shape a scan row");
+                let row: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "SELECT to_jsonb(sr) || jsonb_build_object('checksum_sha256', NULL, \
+                                                               'created_at', {created}) \
+                     FROM scan_results sr WHERE id = $1"
+                )))
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("row as json");
+                sqlx::query("DELETE FROM scan_results WHERE id = $1")
+                    .bind(id)
+                    .execute(&pool)
+                    .await
+                    .expect("delete the shaped row");
+                (id, row)
+            }
+        };
+        let (old_id, old_row) = backup_row("NOW() - interval '1 day'").await;
+        let service = service_for(pool.clone());
+        let restored = service
+            .restore_table(
+                "scan_results",
+                serde_json::to_vec(&serde_json::json!([old_row]))
+                    .unwrap()
+                    .as_slice(),
+            )
+            .await
+            .expect("restore the old row");
+        let old_stamp: Option<String> =
+            sqlx::query_scalar("SELECT checksum_sha256 FROM scan_results WHERE id = $1")
+                .bind(old_id)
+                .fetch_one(&pool)
+                .await
+                .expect("old row");
+        let allowed_after_old = crate::services::policy_service::PolicyService::new(pool.clone())
+            .evaluate_artifact(artifact_id, repo_id)
+            .await
+            .expect("evaluate")
+            .allowed;
+
+        let (new_id, new_row) = backup_row("NOW() + interval '1 second'").await;
+        service
+            .restore_table(
+                "scan_results",
+                serde_json::to_vec(&serde_json::json!([new_row]))
+                    .unwrap()
+                    .as_slice(),
+            )
+            .await
+            .expect("restore the newer row");
+        let new_stamped: bool = sqlx::query_scalar(
+            "SELECT sr.checksum_sha256 = a.checksum_sha256 FROM scan_results sr \
+             JOIN artifacts a ON a.id = sr.artifact_id WHERE sr.id = $1",
+        )
+        .bind(new_id)
+        .fetch_one(&pool)
+        .await
+        .expect("new row");
+
+        let _ = sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM scan_results WHERE artifact_id = $1")
+            .bind(artifact_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM artifacts WHERE id = $1")
+            .bind(artifact_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await;
+
+        assert_eq!(restored.restored, 1, "control: the old row was restored");
+        assert_eq!(
+            old_stamp, None,
+            "a restored scan of unknown bytes was attributed to the current bytes"
+        );
+        assert!(
+            !allowed_after_old,
+            "block_unscanned served the current bytes on a scan of unknown bytes"
+        );
+        assert!(
+            new_stamped,
+            "control: a restored scan written after the artifact's last write is stamped"
+        );
     }
 
     #[tokio::test]

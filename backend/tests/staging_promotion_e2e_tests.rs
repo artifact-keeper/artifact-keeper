@@ -1044,17 +1044,29 @@ async fn test_admin_without_a_tenant_grant_is_refused() {
         "a tenant refusal must copy nothing"
     );
 
-    // Public repositories carry no tenant boundary, so the same ungranted
-    // principal succeeds once both ends are public. This is why the fixture
-    // must keep its repositories private for the assertion above to mean
-    // anything.
+    // A public source passes: anyone can read it. A public target does not
+    // (GHSA-gj2p-hv3v-g2cr): being public says who may read a repository, not
+    // who may publish to it. This is why the fixture must keep its
+    // repositories private for the assertion above to mean anything.
     f.set_public(&f.staging, true).await;
     f.set_public(&f.release, true).await;
     let (status, body) = f.promote(uploaded.id).await;
     assert_eq!(
         status,
+        StatusCode::FORBIDDEN,
+        "a public target still takes a grant: {}",
+        body
+    );
+    assert!(
+        !f.release.object_path(&uploaded.storage_key).exists(),
+        "a refusal on a public target must copy nothing"
+    );
+    grant_repo(&f.pool, f.user, Some(f.release.id)).await;
+    let (status, body) = f.promote(uploaded.id).await;
+    assert_eq!(
+        status,
         StatusCode::OK,
-        "public repositories carry no tenant boundary: {}",
+        "a public source passes with a grant on the target: {}",
         body
     );
 

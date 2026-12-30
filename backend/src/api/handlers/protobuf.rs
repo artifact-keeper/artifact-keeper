@@ -687,6 +687,21 @@ fn connect_db_error(e: sqlx::Error) -> Response {
     )
 }
 
+/// Why a trashed or reserved commit cannot be published again: `409
+/// already_exists` for other bytes, or the failure of the check itself.
+fn connect_republish_error(e: crate::error::AppError) -> Response {
+    match e {
+        crate::error::AppError::Conflict(_) => {
+            connect_error(StatusCode::CONFLICT, "already_exists", &e.to_string())
+        }
+        e => connect_error(
+            crate::api::handlers::db_status(&e),
+            "internal",
+            crate::api::handlers::db_err_message(&e),
+        ),
+    }
+}
+
 /// #4422: a storage-quota decision as the Connect error an upload answers:
 /// `403 resource_exhausted` naming the repository, project or instance quota
 /// that refuses it, or `internal` when the check itself failed. Connect keeps
@@ -1325,13 +1340,21 @@ async fn save_label_index(
     // scan (#4166).
     // NO-QUOTA-ADMISSION: the generated `_labels` index is a few bytes the
     // registry writes for an already-admitted module commit (#4422).
-    let artifact_id: uuid::Uuid = sqlx::query_scalar(
+    // NO-UPLOAD-HOLD: what this writer stores, a registry-generated index
+    // row, is never held, even on a first write; the module commit it indexes
+    // carries the hold. For other bytes the reset clears a release or a timed
+    // hold that had run out, and lapses a running timed hold in place;
+    // nothing is applied after it, as for a first write of this row
+    // (GHSA-7jgx-44vm-93pr).
+    let artifact_id: uuid::Uuid = sqlx::query_scalar(concat!(
         r#"INSERT INTO artifacts (
             repository_id, path, name, version, size_bytes,
             checksum_sha256, content_type, storage_key, uploaded_by
         )
         VALUES ($1, $2, $3, '_labels', $4, $5, 'application/json', $6, $7)
-        ON CONFLICT (repository_id, path) DO UPDATE SET
+        ON CONFLICT (repository_id, path) DO UPDATE SET "#,
+        crate::services::quarantine_service::upsert_hold_reset_sql!(),
+        r#"
             name = EXCLUDED.name,
             version = EXCLUDED.version,
             size_bytes = EXCLUDED.size_bytes,
@@ -1342,7 +1365,7 @@ async fn save_label_index(
             is_deleted = false,
             updated_at = NOW()
         RETURNING id"#,
-    )
+    ))
     .bind(repo.id)
     .bind(&label_path)
     .bind(module_name)
@@ -1912,6 +1935,15 @@ async fn upload(
 
     for content in &body.contents {
         let module_name = module_name_from_ref(&content.module_ref)?;
+        // The name is part of the bundle's storage key: `/acme/x` would be a
+        // new module that overwrites the bundles of `acme/x`.
+        crate::services::upload_service::validate_artifact_path(&module_name).map_err(|e| {
+            connect_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_argument",
+                &format!("Invalid module name '{module_name}': {e}"),
+            )
+        })?;
 
         // Decode and hash all files to compute the commit digest. The decoded
         // files outlive the digest: they are also what the b5 digest hashes.
@@ -2045,6 +2077,18 @@ async fn upload(
             .await,
         )?;
 
+        // GHSA-2f3m-rx6c-qp6f: clear a trashed row at this commit before the
+        // object is written, refusing a swap of other bytes.
+        super::cleanup_soft_deleted_artifact_checked(
+            &state.db,
+            &crate::models::repository::RepositoryFormat::Protobuf,
+            repo.id,
+            &artifact_path,
+            &bundle_sha256,
+        )
+        .await
+        .map_err(connect_republish_error)?;
+
         // Store via StorageBackend
         // Repo-scoped on a shared cloud namespace (#5662), so two repositories
         // holding the same commit do not collide on one key; reads go through
@@ -2066,8 +2110,6 @@ async fn upload(
                 connect_error(status, "internal", message)
             })
         })?;
-
-        super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
 
         // Insert artifact record, admitted against the storage quotas in the
         // same transaction (#4422).
@@ -2114,14 +2156,22 @@ async fn upload(
         // are what every reference by id and every dependency on this commit
         // resolves through, so a commit stored without them is a broken one.
         upsert_commit_metadata(&mut *tx, artifact_id, &protobuf_metadata).await?;
-        tx.commit().await.map_err(connect_db_error)?;
-
+        // The upload hold commits with the row (GHSA-7jgx-44vm-93pr).
         crate::services::quarantine_service::apply_upload_hold_hosted(
-            &state.db,
+            &mut tx,
             repo.id,
             artifact_id,
         )
-        .await;
+        .await
+        .map_err(|e| {
+            connect_error(
+                crate::api::handlers::db_status(&e),
+                "internal",
+                crate::api::handlers::db_err_message(&e),
+            )
+        })?;
+        tx.commit().await.map_err(connect_db_error)?;
+
         crate::services::scanner_service::trigger_scan_on_upload(
             &state.db,
             state.scanner_service.clone(),
@@ -4288,6 +4338,26 @@ mod tests {
     }
 
     /// #4422: a quota decision maps to the Connect error an upload answers.
+    /// Only a conflict is `409 already_exists`: a database failure in the
+    /// trash check is not a verdict on the commit, and its text stays inside.
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    // streaming-invariant: test exempt — a small JSON error body is not an
+    // artifact path (#1608).
+    async fn connect_republish_error_keeps_a_database_failure() {
+        use crate::error::AppError;
+        let conflict = connect_republish_error(AppError::Conflict("taken".into()));
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let failed = connect_republish_error(AppError::Database("relation x is broken".into()));
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(failed.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("\"internal\""), "{body}");
+        assert!(!body.contains("relation x"), "{body}");
+    }
+
     #[test]
     fn connect_quota_decision_maps_scopes_4422() {
         use crate::services::repository_service::{QuotaDenial, QuotaScope};

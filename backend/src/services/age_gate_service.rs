@@ -20,7 +20,10 @@ use crate::error::{AppError, Result};
 use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::event_bus::EventBus;
 use crate::services::metrics_service;
-use crate::services::upstream_metadata::UpstreamMetadataCache;
+use crate::services::quarantine_service;
+use crate::services::upstream_metadata::{
+    pep440_identity, PypiReleaseTimes, UpstreamMetadataCache,
+};
 use crate::services::version_order::{
     compare_natural_segment, compare_semver_prerelease_identifier,
 };
@@ -460,12 +463,167 @@ pub(crate) fn npm_packument_version_evidence(
     UpstreamVersionEvidence::NotHosted
 }
 
+/// Whether a pending row can be cleared because the file being served is old
+/// enough. Where a version has one time, that answers for the row. On a format
+/// whose files can differ, the row may be waiting on another file of this version,
+/// so its own recorded time, the youngest it has seen, must meet the threshold too,
+/// and a row with no recorded time stays pending, since it may be waiting on a file
+/// nothing dates.
+fn pending_review_may_auto_approve(
+    repo: &AgeGateRepoParams,
+    recorded: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    !has_pep440_versions(&repo.format)
+        || AgeGateService::meets_age_threshold(recorded, repo.age_gate_min_age_days, now)
+}
+
+/// Whether a manual approval does not cover the file being decided on, because the
+/// file was published after `approved_through`, the newest publish time the approval
+/// was based on. A review is keyed by version, but files can be added to a release
+/// later, so an approval does not speak for a file nobody saw. That file
+/// is withheld until it is old enough or the version is approved again, and the
+/// approval keeps covering the files it was made for: see
+/// [`AgeGateService::record_files_newer_than_approval`]. With no known publish
+/// time, or under `first_seen` whose clock is per version, there is nothing to
+/// compare, and the approval stands.
+///
+/// The database keeps microseconds and an upstream may give more, so both sides are
+/// compared as stored. Otherwise a file could stay newer than its own approval.
+fn approval_predates_file(
+    repo: &AgeGateRepoParams,
+    approved_through: Option<DateTime<Utc>>,
+    published_at: Option<DateTime<Utc>>,
+) -> bool {
+    has_pep440_versions(&repo.format)
+        && repo.age_gate_mode == AgeGateMode::UpstreamPublishTime
+        && approved_through
+            .zip(published_at)
+            .is_some_and(|(through, at)| at.timestamp_micros() > through.timestamp_micros())
+}
+
+/// SQL form of "a file newer than this version's manual approval is waiting for a
+/// decision", over `age_gate_reviews r` and its `repositories repo`. The recorded
+/// publish time is the youngest file seen, so a time after `approved_through` is a file
+/// the approval does not cover ([`approval_predates_file`]). It stops waiting once
+/// it is old enough. The formats are those of [`has_pep440_versions`].
+macro_rules! newer_file_waiting_sql {
+    () => {
+        "COALESCE(r.status = 'approved' AND r.reviewed_by IS NOT NULL
+                  AND r.upstream_published_at > COALESCE(r.approved_through, r.reviewed_at)
+                  AND repo.age_gate_enabled
+                  AND repo.age_gate_mode = 'upstream_publish_time'
+                  AND repo.format::text IN ('pypi', 'poetry', 'jupyter')
+                  AND NOW() - r.upstream_published_at
+                      < make_interval(days => repo.age_gate_min_age_days), false)"
+    };
+}
+pub(crate) use newer_file_waiting_sql;
+
+/// Whether a format's versions follow PEP 440, so that several spellings can
+/// name one version.
+fn has_pep440_versions(format: &RepositoryFormat) -> bool {
+    AgeGateService::normalize_format(format.clone()) == RepositoryFormat::Pypi
+}
+
+/// Point review requests at the row each version already has, and ask once per
+/// version, so that a listing cannot add a row under another spelling. Such a row
+/// would outrank an approval of the version, or a client could plant one.
+fn requests_onto_review_rows(
+    reviews: &std::collections::HashMap<String, PackageReviewRow>,
+    versions: Vec<String>,
+    times: Vec<Option<DateTime<Utc>>>,
+) -> (Vec<String>, Vec<Option<DateTime<Utc>>>) {
+    let mut existing: std::collections::BTreeMap<_, (u8, &String)> = Default::default();
+    for (spelling, row) in reviews {
+        let rank = review_restrictiveness(&row.status, row.is_automatic);
+        let entry = existing
+            .entry(pep440_identity(spelling))
+            .or_insert((rank, spelling));
+        if (rank, spelling) < (entry.0, entry.1) {
+            *entry = (rank, spelling);
+        }
+    }
+    let mut requests: std::collections::BTreeMap<_, (String, Option<DateTime<Utc>>)> =
+        Default::default();
+    for (version, time) in versions.into_iter().zip(times) {
+        let identity = pep440_identity(&version);
+        let spelling = existing
+            .get(&identity)
+            .map_or(version, |(_, spelling)| (*spelling).clone());
+        let entry = requests.entry(identity).or_insert((spelling, time));
+        entry.1 = entry.1.max(time);
+    }
+    requests.into_values().unzip()
+}
+
+/// Order review rows of one version, most restrictive first. An automatic
+/// approval is re-derived from the current basis on every decision, so a manual
+/// approval is the only one that can admit a version below the threshold, and it
+/// only decides when nothing else is on record.
+fn review_restrictiveness(status: &str, is_automatic: bool) -> u8 {
+    if status == AgeGateReviewStatus::Approved.as_str() {
+        if is_automatic {
+            2
+        } else {
+            3
+        }
+    } else if status == AgeGateReviewStatus::Pending.as_str() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Key the deciding review of each listed version under that version's own
+/// spelling, so the listing applies [`AgeGateService::get_deciding_review`]'s rule.
+fn spread_reviews_over_pep440_spellings(
+    reviews: &mut std::collections::HashMap<String, PackageReviewRow>,
+    versions: &[(String, Option<DateTime<Utc>>)],
+) {
+    if reviews.is_empty() {
+        return;
+    }
+    let mut by_version: std::collections::BTreeMap<_, Vec<(&String, &PackageReviewRow)>> =
+        Default::default();
+    for (spelling, row) in reviews.iter() {
+        by_version
+            .entry(pep440_identity(spelling))
+            .or_default()
+            .push((spelling, row));
+    }
+    let listed: std::collections::HashSet<&String> =
+        versions.iter().map(|(version, _)| version).collect();
+    let deciding: Vec<(String, PackageReviewRow)> = listed
+        .into_iter()
+        .filter_map(|version| {
+            let rows = by_version.get(&pep440_identity(version))?;
+            let (_, row) = rows.iter().min_by_key(|(spelling, row)| {
+                (
+                    review_restrictiveness(&row.status, row.is_automatic),
+                    *spelling != version,
+                )
+            })?;
+            Some((version.clone(), (*row).clone()))
+        })
+        .collect();
+    reviews.extend(deciding);
+}
+
 /// Per-version classification output for metadata listing (npm packument / PyPI simple index).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MetadataListingClassification {
     pub blocked: std::collections::HashSet<String>,
     pub request_versions: Vec<String>,
     pub request_times: Vec<Option<DateTime<Utc>>>,
+}
+
+/// A version's manual approval, under the spelling it was made for.
+#[derive(sqlx::FromRow)]
+struct ManualApproval {
+    id: Uuid,
+    package_version: String,
+    approved_through: Option<DateTime<Utc>>,
 }
 
 /// One existing review row as loaded for a whole-package batch evaluation.
@@ -589,6 +747,9 @@ pub struct AgeGateReview {
     pub requested_at: DateTime<Utc>,
     pub reviewed_by: Option<Uuid>,
     pub reviewed_at: Option<DateTime<Utc>>,
+    /// The newest publish time an administrator's approval was based on, or when the
+    /// review was requested if it recorded none (migration 506). NULL on one made before that column: see [`Self::covers_through`].
+    pub approved_through: Option<DateTime<Utc>>,
     pub review_reason: Option<String>,
     pub request_count: i32,
     pub last_requested_at: DateTime<Utc>,
@@ -617,6 +778,22 @@ pub struct AgeGateReview {
     /// it. See [`require_may_relax_review`].
     #[sqlx(default)]
     pub instance_locked: bool,
+    /// The version is approved, and a file uploaded after that approval is
+    /// withheld until the version is approved again or the file is old enough.
+    #[sqlx(default)]
+    pub newer_file_waiting: bool,
+}
+
+impl AgeGateReview {
+    /// The publish time up to which an administrator's approval covers the version's
+    /// files, `None` when no administrator approved it. An approval from before
+    /// migration 506 covers what was published before it was made.
+    pub fn covers_through(&self) -> Option<DateTime<Utc>> {
+        if self.status != AgeGateReviewStatus::Approved.as_str() || self.reviewed_by.is_none() {
+            return None;
+        }
+        self.approved_through.or(self.reviewed_at)
+    }
 }
 
 /// Which tier of administrator is acting on the age gate (#4238).
@@ -731,8 +908,7 @@ impl AgeGatePolicy {
 /// cancel any of it. [`DecisionInvalidation::settle`] then waits, bounded,
 /// for that task, so a response normally follows the merge drop.
 pub(crate) fn invalidate_decision_memos(db: &PgPool, repository_id: Uuid) -> DecisionInvalidation {
-    crate::api::handlers::vscode::invalidate_gallery_age_gate_memo(repository_id);
-    crate::services::age_gate_maven::forget_listings_for_repo(repository_id);
+    forget_repository_memos(Some(repository_id));
     crate::api::handlers::maven::begin_virtual_metadata_invalidation();
     let db = db.clone();
     DecisionInvalidation(tokio::spawn(async move {
@@ -774,13 +950,36 @@ impl DecisionInvalidation {
     }
 }
 
-/// Drop this process's memos of `repository_id`'s age-gate decisions, and the
-/// Virtual Maven metadata merges of `virtual_ids` (all of them when `None`).
-/// Runs on the replica that took the write and, from the cache-invalidation
-/// listener, on every other replica.
-pub fn forget_decision_memos(repository_id: Uuid, virtual_ids: Option<&[Uuid]>) {
+/// Counts the invalidations of this process's decision memos.
+static DECISION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The epoch a serve path notes before it reads the gate state, to store its
+/// memo only if no decision was invalidated meanwhile. Without it, an ALLOW
+/// read before a rejection could be stored after the rejection cleared the
+/// memos, and hold for the memo lifetime.
+pub(crate) fn decision_epoch() -> u64 {
+    DECISION_EPOCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Drop the gallery and listing memos of `repository_id`, or of every
+/// repository when `None`. The epoch moves first: a memo stored after this
+/// point sees the new epoch, one stored before it is dropped here.
+fn forget_repository_memos(repository_id: Option<Uuid>) {
+    DECISION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     crate::api::handlers::vscode::invalidate_gallery_age_gate_memo(repository_id);
-    crate::services::age_gate_maven::forget_listings_for_repo(repository_id);
+    match repository_id {
+        Some(id) => crate::services::age_gate_maven::forget_listings_for_repo(id),
+        None => crate::services::age_gate_maven::forget_all_listings(),
+    }
+}
+
+/// Drop this process's memos of `repository_id`'s age-gate decisions (every
+/// repository's when `None`), and the Virtual Maven metadata merges of
+/// `virtual_ids` (all of them when `None`). Runs from the cache-invalidation
+/// listener, on every other replica than the one that took the write, and
+/// for its conservative flush.
+pub fn forget_decision_memos(repository_id: Option<Uuid>, virtual_ids: Option<&[Uuid]>) {
+    forget_repository_memos(repository_id);
     crate::api::handlers::maven::forget_virtual_metadata_merges(virtual_ids);
 }
 
@@ -817,6 +1016,31 @@ pub struct AgeGateService {
     db: PgPool,
     event_bus: Arc<EventBus>,
     metadata_cache: UpstreamMetadataCache,
+}
+
+/// How many stored files the search for a last-known-good substitute checks
+/// against an enabled scan policy before it gives up.
+const LKG_SCAN_POLICY_CHECKS: usize = 20;
+
+/// What a (version, path) candidate is served as. npm builds the substitute from
+/// the version alone, PyPI (`by_file`) from the file name, so rows that agree on
+/// that are one download however their paths differ.
+fn substitute_key((version, path): &(String, String), by_file: bool) -> String {
+    if by_file {
+        path.rsplit('/').next().unwrap_or(path).to_lowercase()
+    } else {
+        version.clone()
+    }
+}
+
+/// The stored row of a last-known-good candidate.
+#[derive(sqlx::FromRow)]
+struct CandidateRow {
+    id: Uuid,
+    path: String,
+    quarantine_status: Option<String>,
+    quarantine_until: Option<DateTime<Utc>>,
+    format: RepositoryFormat,
 }
 
 impl AgeGateService {
@@ -952,10 +1176,13 @@ impl AgeGateService {
 
         let now = Utc::now();
         let current_fingerprint = upstream_fingerprint(repo.upstream_url.as_deref());
-        let existing = self.get_review(repo.id, package_name, version).await?;
+        let existing = self
+            .get_deciding_review(repo, package_name, version)
+            .await?;
         let view = existing.as_ref().map(|r| ReviewPolicyView {
             status: r.status.clone(),
-            is_automatic: r.reviewed_by.is_none(),
+            is_automatic: r.reviewed_by.is_none()
+                || approval_predates_file(repo, r.covers_through(), published_at),
             identity: review_identity_match(
                 r.basis_mode.as_deref(),
                 r.basis_upstream_fingerprint.as_deref(),
@@ -965,6 +1192,13 @@ impl AgeGateService {
         });
         let meets_threshold =
             Self::meets_age_threshold(published_at, repo.age_gate_min_age_days, now);
+        // The approval stands for the files it was made for; only this one waits.
+        let newer_than_approval = existing
+            .as_ref()
+            .is_some_and(|r| approval_predates_file(repo, r.covers_through(), published_at))
+            && view
+                .as_ref()
+                .is_some_and(|v| v.identity != ReviewIdentityMatch::Differs);
 
         let block = |review_id: Uuid, lkg: Option<LastKnownGood>| {
             metrics_service::record_age_gate_blocked_request(&repo.key, format_label(&repo.format));
@@ -979,46 +1213,60 @@ impl AgeGateService {
             AgeGateCheckAction::AllowAlreadyApproved => Ok(AgeGateDecision::Allow),
             AgeGateCheckAction::AllowAndAutoApprovePending => {
                 let review = existing.as_ref().expect("pending implies existing review");
-                self.auto_approve(review.id, repo.id, repo.age_gate_mode, &current_fingerprint)
-                    .await?;
+                // The row may speak for a younger file of this version than the
+                // one being served, and clearing it would hide that file's
+                // review from the queue while the file stays held.
+                if pending_review_may_auto_approve(repo, review.upstream_published_at, now) {
+                    self.auto_approve(review.id, repo.id, repo.age_gate_mode, &current_fingerprint)
+                        .await?;
+                }
                 Ok(AgeGateDecision::Allow)
             }
             AgeGateCheckAction::BlockRejected => {
                 let review = existing.as_ref().expect("rejected implies existing review");
                 let lkg = self
-                    .find_last_known_good(repo.id, package_name, version)
+                    .find_last_known_good_for(repo, package_name, version)
                     .await?;
                 block(review.id, lkg)
             }
             AgeGateCheckAction::BlockAndResetReview => {
                 let review = existing.as_ref().expect("reset implies existing review");
-                let review_id = self
-                    .reset_review_to_pending(
-                        review.id,
-                        repo.id,
-                        published_at,
-                        repo.age_gate_mode,
-                        &current_fingerprint,
-                    )
-                    .await?;
+                let review_id = match published_at.filter(|_| newer_than_approval) {
+                    Some(at) => {
+                        self.record_files_newer_than_approval(repo.id, &[review.id], &[at])
+                            .await?;
+                        review.id
+                    }
+                    None => {
+                        self.reset_review_to_pending(
+                            review.id,
+                            repo.id,
+                            published_at,
+                            repo.age_gate_mode,
+                            &current_fingerprint,
+                        )
+                        .await?
+                    }
+                };
                 let lkg = self
-                    .find_last_known_good(repo.id, package_name, version)
+                    .find_last_known_good_for(repo, package_name, version)
                     .await?;
                 block(review_id, lkg)
             }
             AgeGateCheckAction::BlockAndRequestReview => {
+                // A version has one review: another spelling joins the row it has.
                 let review_id = self
                     .request_review(
                         repo,
                         package_name,
-                        version,
+                        existing.as_ref().map_or(version, |r| &r.package_version),
                         published_at,
                         existing.is_none(),
                         &current_fingerprint,
                     )
                     .await?;
                 let lkg = self
-                    .find_last_known_good(repo.id, package_name, version)
+                    .find_last_known_good_for(repo, package_name, version)
                     .await?;
                 block(review_id, lkg)
             }
@@ -1174,7 +1422,10 @@ impl AgeGateService {
         package_name: &str,
         version: &str,
     ) -> Result<bool> {
-        if let Some(review) = self.get_review(repo.id, package_name, version).await? {
+        if let Some(review) = self
+            .get_deciding_review(repo, package_name, version)
+            .await?
+        {
             if review.status == AgeGateReviewStatus::Rejected.as_str() {
                 return Ok(false);
             }
@@ -1263,7 +1514,7 @@ impl AgeGateService {
         &self,
         repo: &AgeGateRepoParams,
         project: &str,
-        publish_times: &std::collections::HashMap<String, DateTime<Utc>>,
+        publish_times: impl Into<PypiReleaseTimes>,
         html: &str,
     ) -> Result<String> {
         if !Self::gating_requested(repo) {
@@ -1271,12 +1522,25 @@ impl AgeGateService {
         }
         Self::require_enforceable(repo)?;
 
-        let (spans, mut versions) = parse_pypi_simple_index_anchors(html);
-        attach_pypi_publish_times(&mut versions, publish_times);
+        let publish_times = publish_times.into();
+        let (spans, _) = parse_pypi_simple_index_anchors(html);
+        let files: Vec<PypiListedFile> = spans
+            .iter()
+            .filter_map(|span| {
+                let filename = span.filename.as_deref()?;
+                let version = pypi_distribution_version(filename, project)?;
+                Some(PypiListedFile {
+                    filename: filename.to_string(),
+                    version: version.clone(),
+                    // The younger when both date it, and the anchor beats a
+                    // version-level time, which is its release's earliest file.
+                    published_at: pypi_file_time(&publish_times, filename, &version)
+                        .max(span.upload_time),
+                })
+            })
+            .collect();
 
-        let blocked = self
-            .evaluate_versions_batch(repo, project, &versions)
-            .await?;
+        let blocked = self.evaluate_pypi_files(repo, project, &files).await?;
 
         if !blocked.is_empty() {
             metrics_service::record_age_gate_filtered_metadata(
@@ -1314,8 +1578,8 @@ impl AgeGateService {
         }
         Self::require_enforceable(repo)?;
 
-        let mut versions = collect_pypi_simple_json_versions(index);
-        if versions.is_empty() {
+        let mut files = collect_pypi_simple_json_files(index, project);
+        if files.is_empty() {
             return Ok(());
         }
 
@@ -1323,22 +1587,22 @@ impl AgeGateService {
         // document's timestamps in `listing_basis_times`, so the fallback
         // fetch would be both wasted and contrary to the mode's premise.
         if repo.age_gate_mode == AgeGateMode::UpstreamPublishTime
-            && versions.iter().any(|(_, ts)| ts.is_none())
+            && files.iter().any(|file| file.published_at.is_none())
         {
             if let Ok(client) = crate::services::upstream_metadata::metadata_http_client() {
                 if let Ok(times) = self
                     .metadata_cache
-                    .fetch_pypi_publish_times(&client, repo.id, upstream_url, project)
+                    .fetch_pypi_release_times(&client, repo.id, upstream_url, project)
                     .await
                 {
-                    fill_missing_publish_times(&mut versions, &times);
+                    for file in files.iter_mut().filter(|f| f.published_at.is_none()) {
+                        file.published_at = pypi_file_time(&times, &file.filename, &file.version);
+                    }
                 }
             }
         }
 
-        let blocked = self
-            .evaluate_versions_batch(repo, project, &versions)
-            .await?;
+        let blocked = self.evaluate_pypi_files(repo, project, &files).await?;
 
         if !blocked.is_empty() {
             metrics_service::record_age_gate_filtered_metadata(
@@ -1349,6 +1613,164 @@ impl AgeGateService {
 
         apply_pypi_simple_json_blocks(index, &blocked);
         Ok(())
+    }
+
+    /// Age-gate evaluation for the files of a PyPI listing: each file is decided
+    /// on its own time, by the rules of [`classify_versions_for_metadata_listing`]
+    /// and [`approval_predates_file`], so the listing offers what the download
+    /// would serve. Returns the filenames to withhold, plus each version with no
+    /// file left. `first_seen` observes (package, version) names, so there a
+    /// version's files share one decision.
+    async fn evaluate_pypi_files(
+        &self,
+        repo: &AgeGateRepoParams,
+        package_name: &str,
+        files: &[PypiListedFile],
+    ) -> Result<std::collections::HashSet<String>> {
+        use std::collections::{HashMap, HashSet};
+
+        if repo.age_gate_mode != AgeGateMode::UpstreamPublishTime {
+            let mut seen = HashSet::new();
+            let versions: Vec<_> = files
+                .iter()
+                .filter(|file| seen.insert(file.version.clone()))
+                .map(|file| (file.version.clone(), None))
+                .collect();
+            return self
+                .evaluate_versions_batch(repo, package_name, &versions)
+                .await;
+        }
+        if !Self::gating_requested(repo) || files.is_empty() {
+            return Ok(HashSet::new());
+        }
+        Self::require_enforceable(repo)?;
+
+        let now = Utc::now();
+        let current_fingerprint = upstream_fingerprint(repo.upstream_url.as_deref());
+        let mut reviews = self.get_reviews_for_package(repo.id, package_name).await?;
+        let stored_reviews = reviews.clone();
+        let mut seen = HashSet::new();
+        let versions: Vec<_> = files
+            .iter()
+            .filter(|file| seen.insert(file.version.as_str()))
+            .map(|file| (file.version.clone(), None))
+            .collect();
+        spread_reviews_over_pep440_spellings(&mut reviews, &versions);
+        let mut approvals: std::collections::BTreeMap<_, Vec<ManualApproval>> = Default::default();
+        for approval in self.manual_approvals(repo.id, package_name).await? {
+            approvals
+                .entry(pep440_identity(&approval.package_version))
+                .or_default()
+                .push(approval);
+        }
+        // Approval -> its youngest withheld file.
+        let mut newer_files: std::collections::BTreeMap<Uuid, DateTime<Utc>> = Default::default();
+
+        let mut blocked = HashSet::new();
+        // Version -> (any file left to list, youngest withheld file, needs a review).
+        let mut by_version: HashMap<&str, (bool, Option<DateTime<Utc>>, bool)> = HashMap::new();
+        for file in files {
+            let mut review = reviews.get(&file.version).cloned();
+            let outdated: Vec<Uuid> = approvals
+                .get(&pep440_identity(&file.version))
+                .into_iter()
+                .flatten()
+                .filter(|a| approval_predates_file(repo, a.approved_through, file.published_at))
+                .map(|a| a.id)
+                .collect();
+            let mut newer_than_approval = false;
+            if !outdated.is_empty() {
+                if let Some(review) = review.as_mut() {
+                    newer_than_approval = review.status == AgeGateReviewStatus::Approved.as_str()
+                        && !review.is_automatic
+                        && review_identity_match(
+                            review.basis_mode.as_deref(),
+                            review.basis_upstream_fingerprint.as_deref(),
+                            repo.age_gate_mode,
+                            &current_fingerprint,
+                        ) != ReviewIdentityMatch::Differs;
+                    review.is_automatic = true;
+                }
+            }
+            let decided = classify_versions_for_metadata_listing(
+                &[(file.version.clone(), file.published_at)],
+                &review
+                    .map(|review| HashMap::from([(file.version.clone(), review)]))
+                    .unwrap_or_default(),
+                repo.age_gate_min_age_days,
+                repo.age_gate_mode,
+                &current_fingerprint,
+                now,
+            );
+            let entry = by_version
+                .entry(file.version.as_str())
+                .or_insert((false, None, false));
+            if decided.blocked.is_empty() {
+                entry.0 = true;
+                continue;
+            }
+            blocked.insert(file.filename.clone());
+            if let Some(at) = file.published_at.filter(|_| newer_than_approval) {
+                for id in outdated {
+                    let youngest = newer_files.entry(id).or_insert(at);
+                    *youngest = at.max(*youngest);
+                }
+                continue;
+            }
+            entry.1 = entry.1.max(file.published_at);
+            entry.2 |= !decided.request_versions.is_empty();
+        }
+
+        if !newer_files.is_empty() {
+            let (ids, times): (Vec<_>, Vec<_>) = newer_files.into_iter().unzip();
+            self.record_files_newer_than_approval(repo.id, &ids, &times)
+                .await?;
+        }
+
+        let mut request_versions = Vec::new();
+        let mut request_times = Vec::new();
+        for (version, (any_left, youngest, needs_review)) in by_version {
+            if !any_left {
+                blocked.insert(version.to_string());
+            }
+            if needs_review {
+                request_versions.push(version.to_string());
+                request_times.push(youngest);
+            }
+        }
+        if !request_versions.is_empty() {
+            let (request_versions, request_times) =
+                requests_onto_review_rows(&stored_reviews, request_versions, request_times);
+            self.request_reviews_batch(
+                repo,
+                package_name,
+                &request_versions,
+                &request_times,
+                &current_fingerprint,
+            )
+            .await?;
+        }
+        Ok(blocked)
+    }
+
+    /// Manual approvals of a package.
+    async fn manual_approvals(
+        &self,
+        repository_id: Uuid,
+        package_name: &str,
+    ) -> Result<Vec<ManualApproval>> {
+        sqlx::query_as(
+            "SELECT id, package_version, \
+                    COALESCE(approved_through, reviewed_at) AS approved_through \
+             FROM age_gate_reviews \
+             WHERE repository_id = $1 AND package_name = $2 \
+               AND status = 'approved' AND reviewed_by IS NOT NULL",
+        )
+        .bind(repository_id)
+        .bind(package_name)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
     }
 
     /// Batch age-gate evaluation for every version in a package metadata document.
@@ -1400,7 +1822,11 @@ impl AgeGateService {
 
         let now = Utc::now();
         let current_fingerprint = upstream_fingerprint(repo.upstream_url.as_deref());
-        let existing = self.get_reviews_for_package(repo.id, package_name).await?;
+        let stored_reviews = self.get_reviews_for_package(repo.id, package_name).await?;
+        let mut existing = stored_reviews.clone();
+        if has_pep440_versions(&repo.format) {
+            spread_reviews_over_pep440_spellings(&mut existing, versions);
+        }
         let versions = self
             .listing_basis_times(repo, package_name, versions)
             .await?;
@@ -1425,11 +1851,23 @@ impl AgeGateService {
         }
 
         if !classification.request_versions.is_empty() {
+            let (request_versions, request_times) = if has_pep440_versions(&repo.format) {
+                requests_onto_review_rows(
+                    &stored_reviews,
+                    classification.request_versions,
+                    classification.request_times,
+                )
+            } else {
+                (
+                    classification.request_versions,
+                    classification.request_times,
+                )
+            };
             self.request_reviews_batch(
                 repo,
                 package_name,
-                &classification.request_versions,
-                &classification.request_times,
+                &request_versions,
+                &request_times,
                 &current_fingerprint,
             )
             .await?;
@@ -1445,45 +1883,50 @@ impl AgeGateService {
         offset: i64,
         limit: i64,
     ) -> Result<(Vec<AgeGateReview>, i64)> {
-        let total: i64 = sqlx::query_scalar!(
-            r#"
-            SELECT COUNT(*)::bigint
+        // An approved version with a newer file waiting is listed with the pending
+        // ones as well: it needs a decision.
+        let total: i64 = sqlx::query_scalar(concat!(
+            "SELECT COUNT(*)::bigint
             FROM age_gate_reviews r
             INNER JOIN repositories repo ON repo.id = r.repository_id
             WHERE ($1::text IS NULL OR repo.key = $1)
-              AND ($2::text[] IS NULL OR r.status = ANY($2))
-            "#,
-            repository_key,
-            statuses
-        )
+              AND ($2::text[] IS NULL OR r.status = ANY($2)
+                   OR ('pending' = ANY($2) AND ",
+            newer_file_waiting_sql!(),
+            "))"
+        ))
+        .bind(repository_key)
+        .bind(statuses)
         .fetch_one(&self.db)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        .unwrap_or(0);
+        .map_err(|e| AppError::Database(e.to_string()))?;
 
         // Non-macro sqlx (like every query touching the migration-185 columns)
         // so the change needs no `.sqlx` offline-metadata regeneration.
-        let rows = sqlx::query_as::<_, AgeGateReview>(
-            r#"
-            SELECT
+        let rows = sqlx::query_as::<_, AgeGateReview>(concat!(
+            "SELECT
                 r.id, r.repository_id, r.package_name, r.package_version,
                 r.upstream_published_at, r.status, r.requested_at,
-                r.reviewed_by, r.reviewed_at, r.review_reason,
+                r.reviewed_by, r.reviewed_at, r.approved_through, r.review_reason,
                 r.request_count, r.last_requested_at,
                 r.basis_mode, r.basis_upstream_fingerprint,
                 repo.key as repository_key,
                 reviewer.username as reviewed_by_username,
                 reviewer.is_service_account as reviewed_by_is_service_account,
-                r.instance_locked
+                r.instance_locked, ",
+            newer_file_waiting_sql!(),
+            " AS newer_file_waiting
             FROM age_gate_reviews r
             INNER JOIN repositories repo ON repo.id = r.repository_id
             LEFT JOIN users reviewer ON reviewer.id = r.reviewed_by
             WHERE ($1::text IS NULL OR repo.key = $1)
-              AND ($2::text[] IS NULL OR r.status = ANY($2))
+              AND ($2::text[] IS NULL OR r.status = ANY($2)
+                   OR ('pending' = ANY($2) AND ",
+            newer_file_waiting_sql!(),
+            "))
             ORDER BY r.last_requested_at DESC
-            OFFSET $3 LIMIT $4
-            "#,
-        )
+            OFFSET $3 LIMIT $4"
+        ))
         .bind(repository_key)
         .bind(statuses)
         .bind(offset)
@@ -1496,24 +1939,24 @@ impl AgeGateService {
     }
 
     pub async fn get_review_by_id(&self, id: Uuid) -> Result<AgeGateReview> {
-        sqlx::query_as::<_, AgeGateReview>(
-            r#"
-            SELECT
+        sqlx::query_as::<_, AgeGateReview>(concat!(
+            "SELECT
                 r.id, r.repository_id, r.package_name, r.package_version,
                 r.upstream_published_at, r.status, r.requested_at,
-                r.reviewed_by, r.reviewed_at, r.review_reason,
+                r.reviewed_by, r.reviewed_at, r.approved_through, r.review_reason,
                 r.request_count, r.last_requested_at,
                 r.basis_mode, r.basis_upstream_fingerprint,
                 repo.key as repository_key,
                 reviewer.username as reviewed_by_username,
                 reviewer.is_service_account as reviewed_by_is_service_account,
-                r.instance_locked
+                r.instance_locked, ",
+            newer_file_waiting_sql!(),
+            " AS newer_file_waiting
             FROM age_gate_reviews r
             INNER JOIN repositories repo ON repo.id = r.repository_id
             LEFT JOIN users reviewer ON reviewer.id = r.reviewed_by
-            WHERE r.id = $1
-            "#,
-        )
+            WHERE r.id = $1"
+        ))
         .bind(id)
         .fetch_optional(&self.db)
         .await
@@ -1529,7 +1972,7 @@ impl AgeGateService {
         reviewer_id: Uuid,
         reason: Option<&str>,
     ) -> Result<AgeGateReview> {
-        self.approve_as(id, reviewer_id, ActorTier::Instance, reason)
+        self.approve_as(id, reviewer_id, ActorTier::Instance, reason, None)
             .await
     }
 
@@ -1538,16 +1981,36 @@ impl AgeGateService {
     /// compare-and-set below, so an instance admin's decision that lands
     /// between the read and the write turns this into a retryable conflict
     /// instead of being overwritten.
+    ///
+    /// The approval covers the files published up to the time recorded on the row, so
+    /// a file nobody has asked for yet is not covered. `shown` is that time as the
+    /// administrator saw it (`Some(None)` when the row showed none). When the row has
+    /// moved on since, nothing is approved. Without `shown` it is the time read here.
+    /// With no time recorded, the approval covers what was published until the review
+    /// was requested.
     pub async fn approve_as(
         &self,
         id: Uuid,
         reviewer_id: Uuid,
         tier: ActorTier,
         reason: Option<&str>,
+        shown: Option<Option<DateTime<Utc>>>,
     ) -> Result<AgeGateReview> {
         let review = self.get_review_by_id(id).await?;
         require_may_relax_review(tier, review.instance_locked)?;
-        require_distinct_status(&review.status, AgeGateReviewStatus::Approved)?;
+        let micros = |at: Option<DateTime<Utc>>| at.map(|at| at.timestamp_micros());
+        if shown.is_some_and(|shown| micros(shown) != micros(review.upstream_published_at)) {
+            return Err(AppError::CodedConflict {
+                code: "AGE_GATE_REVIEW_MOVED_ON",
+                message: "The newest file recorded for this version has changed since it \
+                          was shown. Load the review again and decide on it as it is now."
+                    .to_string(),
+            });
+        }
+        // Approving again extends the approval to the newer file.
+        if !review.newer_file_waiting {
+            require_distinct_status(&review.status, AgeGateReviewStatus::Approved)?;
+        }
         let expected_status = review.status.clone();
 
         let params = resolve_repo_params(&self.db, review.repository_id).await?;
@@ -1555,10 +2018,12 @@ impl AgeGateService {
         let res = sqlx::query(
             "UPDATE age_gate_reviews
              SET status = 'approved', reviewed_by = $2, reviewed_at = NOW(),
+                 approved_through = COALESCE(upstream_published_at, requested_at),
                  review_reason = $3, basis_mode = $4,
                  basis_upstream_fingerprint = $5,
                  instance_locked = instance_locked OR $7
-             WHERE id = $1 AND status = $6 AND ($7 OR NOT instance_locked)",
+             WHERE id = $1 AND status = $6 AND ($7 OR NOT instance_locked)
+               AND upstream_published_at IS NOT DISTINCT FROM $8",
         )
         .bind(id)
         .bind(reviewer_id)
@@ -1567,6 +2032,7 @@ impl AgeGateService {
         .bind(&fingerprint)
         .bind(&expected_status)
         .bind(tier.is_instance())
+        .bind(review.upstream_published_at)
         .execute(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1621,7 +2087,7 @@ impl AgeGateService {
         let res = sqlx::query(
             "UPDATE age_gate_reviews
              SET status = 'rejected', reviewed_by = $2, reviewed_at = NOW(),
-                 review_reason = $3, basis_mode = $4,
+                 approved_through = NULL, review_reason = $3, basis_mode = $4,
                  basis_upstream_fingerprint = $5,
                  instance_locked = instance_locked OR $7
              WHERE id = $1 AND status = $6",
@@ -1696,7 +2162,7 @@ impl AgeGateService {
         let res = sqlx::query(
             "UPDATE age_gate_reviews
              SET status = 'pending', reviewed_by = $2, reviewed_at = NOW(),
-                 review_reason = $3,
+                 approved_through = NULL, review_reason = $3,
                  instance_locked = instance_locked AND NOT $5
              WHERE id = $1 AND status = $4 AND ($5 OR NOT instance_locked)",
         )
@@ -1859,12 +2325,62 @@ impl AgeGateService {
         })
     }
 
+    /// The newest version a withheld one can be answered with: stored here, not
+    /// refused in review, and free of a hold, a rejection or a scan-policy
+    /// refusal on its own row.
     pub async fn find_last_known_good(
         &self,
         repository_id: Uuid,
         package_name: &str,
         exclude_version: &str,
     ) -> Result<Option<LastKnownGood>> {
+        let candidates = self
+            .last_known_good_candidates(repository_id, package_name, exclude_version)
+            .await?;
+        self.newest_downloadable(repository_id, candidates).await
+    }
+
+    /// [`Self::find_last_known_good`] for a repository whose versions may have
+    /// several spellings: no stored spelling of the excluded version stands in
+    /// for it, and a review of any spelling keeps the same rule as the query's
+    /// own (no review, or an approval).
+    async fn find_last_known_good_for(
+        &self,
+        repo: &AgeGateRepoParams,
+        package_name: &str,
+        exclude_version: &str,
+    ) -> Result<Option<LastKnownGood>> {
+        if !has_pep440_versions(&repo.format) {
+            return self
+                .find_last_known_good(repo.id, package_name, exclude_version)
+                .await;
+        }
+        let mut candidates = self
+            .last_known_good_candidates(repo.id, package_name, exclude_version)
+            .await?;
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let reviews = self.get_reviews_for_package(repo.id, package_name).await?;
+        let excluded = pep440_identity(exclude_version);
+        let refused: std::collections::BTreeSet<_> = reviews
+            .iter()
+            .filter(|(_, review)| review.status != AgeGateReviewStatus::Approved.as_str())
+            .map(|(spelling, _)| pep440_identity(spelling))
+            .collect();
+        candidates.retain(|(version, _)| {
+            let identity = pep440_identity(version);
+            identity != excluded && !refused.contains(&identity)
+        });
+        self.newest_downloadable(repo.id, candidates).await
+    }
+
+    async fn last_known_good_candidates(
+        &self,
+        repository_id: Uuid,
+        package_name: &str,
+        exclude_version: &str,
+    ) -> Result<Vec<(String, String)>> {
         let rows = sqlx::query!(
             r#"
             SELECT a.version, a.path
@@ -1888,12 +2404,131 @@ impl AgeGateService {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        Ok(select_newest_approved_artifact(
-            &rows
-                .into_iter()
-                .filter_map(|row| Some((row.version?, row.path)))
-                .collect::<Vec<_>>(),
-        ))
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| Some((row.version?, row.path)))
+            .collect())
+    }
+
+    /// The review row that decides `version`. For a format with PEP 440 versions
+    /// that is any row for an equal spelling (`1.0` and `1.0.0` are one version;
+    /// `1.0+cpu` and `1.0.post1` are not), and the most restrictive when several
+    /// spellings have a row, so one spelling's approval cannot outvote another's
+    /// rejection or pending review.
+    async fn get_deciding_review(
+        &self,
+        repo: &AgeGateRepoParams,
+        package_name: &str,
+        version: &str,
+    ) -> Result<Option<AgeGateReview>> {
+        if !has_pep440_versions(&repo.format) {
+            return self.get_review(repo.id, package_name, version).await;
+        }
+        let rows = sqlx::query_as::<_, AgeGateReview>(
+            r#"
+            SELECT
+                id, repository_id, package_name, package_version,
+                upstream_published_at, status, requested_at,
+                reviewed_by, reviewed_at, approved_through, review_reason,
+                request_count, last_requested_at,
+                basis_mode, basis_upstream_fingerprint,
+                NULL::text as repository_key
+            FROM age_gate_reviews
+            WHERE repository_id = $1 AND package_name = $2
+            "#,
+        )
+        .bind(repo.id)
+        .bind(package_name)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        let wanted = pep440_identity(version);
+        Ok(rows
+            .into_iter()
+            .filter(|row| pep440_identity(&row.package_version) == wanted)
+            .min_by_key(|row| {
+                (
+                    review_restrictiveness(&row.status, row.reviewed_by.is_none()),
+                    row.package_version != version,
+                )
+            }))
+    }
+
+    /// The newest of `candidates` (version, path) whose stored row may be
+    /// downloaded. A substitute is a download like any other, so its row passes
+    /// the gate the same file asked for by name passes; one that does not is
+    /// skipped for the next older version, with every other row that would
+    /// be served as the same download ([`substitute_key`]).
+    ///
+    /// Any reader can ask for a withheld version, so the work is bounded: one
+    /// query reads the holds of every candidate, and an enabled scan policy is
+    /// evaluated for the newest [`LKG_SCAN_POLICY_CHECKS`] at most. When it
+    /// refuses all of those there is no substitute. `Err` is a gate that could
+    /// not decide, never a refusal.
+    async fn newest_downloadable(
+        &self,
+        repository_id: Uuid,
+        mut candidates: Vec<(String, String)>,
+    ) -> Result<Option<LastKnownGood>> {
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let paths: Vec<String> = candidates.iter().map(|(_, path)| path.clone()).collect();
+        let rows: Vec<CandidateRow> = sqlx::query_as(
+            "SELECT a.id, a.path, a.quarantine_status, a.quarantine_until, r.format \
+             FROM artifacts a INNER JOIN repositories r ON r.id = a.repository_id \
+             WHERE a.repository_id = $1 AND a.path = ANY($2) AND a.is_deleted = false",
+        )
+        .bind(repository_id)
+        .bind(&paths)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        let now = Utc::now();
+        let mut held = std::collections::HashSet::new();
+        let mut ids: std::collections::HashMap<&str, Vec<Uuid>> = Default::default();
+        for row in &rows {
+            let status = row.quarantine_status.as_deref();
+            if quarantine_service::check_download_allowed(status, row.quarantine_until, now)
+                .is_err()
+            {
+                held.insert(row.path.as_str());
+            }
+            ids.entry(row.path.as_str()).or_default().push(row.id);
+        }
+        let by_file = rows.first().is_some_and(|row| {
+            Self::normalize_format(row.format.clone()) == RepositoryFormat::Pypi
+        });
+        let refused: std::collections::HashSet<_> = candidates
+            .iter()
+            .filter(|(_, path)| held.contains(path.as_str()))
+            .map(|candidate| substitute_key(candidate, by_file))
+            .collect();
+        candidates.retain(|candidate| !refused.contains(&substitute_key(candidate, by_file)));
+        if !quarantine_service::scan_policy_applies(&self.db, repository_id).await? {
+            return Ok(select_newest_approved_artifact(&candidates));
+        }
+        for _ in 0..LKG_SCAN_POLICY_CHECKS {
+            let Some(newest) = select_newest_approved_artifact(&candidates) else {
+                break;
+            };
+            let mut allowed = true;
+            for id in ids.get(newest.artifact_path.as_str()).into_iter().flatten() {
+                match quarantine_service::enforce_scan_policy_gate(&self.db, *id, repository_id)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(AppError::Conflict(_) | AppError::Authorization(_)) => allowed = false,
+                    Err(e) => return Err(e),
+                }
+            }
+            if allowed {
+                return Ok(Some(newest));
+            }
+            let refused = substitute_key(&(newest.version, newest.artifact_path), by_file);
+            candidates.retain(|candidate| substitute_key(candidate, by_file) != refused);
+        }
+        Ok(None)
     }
 
     pub(crate) async fn get_review(
@@ -1907,7 +2542,7 @@ impl AgeGateService {
             SELECT
                 id, repository_id, package_name, package_version,
                 upstream_published_at, status, requested_at,
-                reviewed_by, reviewed_at, review_reason,
+                reviewed_by, reviewed_at, approved_through, review_reason,
                 request_count, last_requested_at,
                 basis_mode, basis_upstream_fingerprint,
                 NULL::text as repository_key
@@ -1958,7 +2593,7 @@ impl AgeGateService {
                     WHEN age_gate_reviews.basis_mode IS DISTINCT FROM EXCLUDED.basis_mode
                       OR age_gate_reviews.basis_upstream_fingerprint IS DISTINCT FROM EXCLUDED.basis_upstream_fingerprint
                     THEN EXCLUDED.upstream_published_at
-                    ELSE COALESCE(EXCLUDED.upstream_published_at, age_gate_reviews.upstream_published_at)
+                    ELSE GREATEST(EXCLUDED.upstream_published_at, age_gate_reviews.upstream_published_at)
                 END,
                 status = CASE
                     WHEN age_gate_reviews.status = 'rejected' THEN age_gate_reviews.status
@@ -1975,6 +2610,13 @@ impl AgeGateService {
                       OR (age_gate_reviews.reviewed_by IS NULL AND age_gate_reviews.status = 'approved')
                     THEN NULL
                     ELSE age_gate_reviews.reviewed_by
+                END,
+                -- Only an approval has one, and a new approval sets its own.
+                approved_through = CASE
+                    WHEN age_gate_reviews.basis_mode IS DISTINCT FROM EXCLUDED.basis_mode
+                      OR age_gate_reviews.basis_upstream_fingerprint IS DISTINCT FROM EXCLUDED.basis_upstream_fingerprint
+                    THEN NULL
+                    ELSE age_gate_reviews.approved_through
                 END,
                 basis_mode = EXCLUDED.basis_mode,
                 basis_upstream_fingerprint = EXCLUDED.basis_upstream_fingerprint
@@ -1999,6 +2641,53 @@ impl AgeGateService {
         Ok(id)
     }
 
+    /// Record files uploaded after their version's manual approval. The approval
+    /// is untouched, so the files it covers keep being served; the later publish
+    /// time marks the row as waiting for a decision on the newer file
+    /// (`newer_file_waiting_sql!`). `published` pairs with `approvals` by index.
+    /// Repeated requests are debounced as in [`Self::request_reviews_batch`].
+    async fn record_files_newer_than_approval(
+        &self,
+        repository_id: Uuid,
+        approvals: &[Uuid],
+        published: &[DateTime<Utc>],
+    ) -> Result<()> {
+        let stale_before = Utc::now() - chrono::Duration::seconds(REQUEST_COUNT_DEBOUNCE_SECS);
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(
+            "UPDATE age_gate_reviews r
+             SET upstream_published_at = GREATEST(r.upstream_published_at, f.published_at),
+                 request_count = r.request_count + 1, last_requested_at = NOW()
+             FROM (
+                 SELECT o.id, o.upstream_published_at AS recorded, n.published_at
+                 FROM age_gate_reviews o
+                 INNER JOIN UNNEST($1::uuid[], $2::timestamptz[]) AS n(id, published_at)
+                    ON n.id = o.id
+                 -- One lock order, so two listings cannot wait on each other.
+                 ORDER BY o.id
+                 FOR UPDATE OF o
+             ) f
+             WHERE r.id = f.id AND r.status = 'approved' AND r.reviewed_by IS NOT NULL
+               AND (r.upstream_published_at IS NULL
+                    OR r.upstream_published_at < f.published_at
+                    OR r.last_requested_at < $3)
+             RETURNING r.id, COALESCE(f.recorded < f.published_at, true)",
+        )
+        .bind(approvals)
+        .bind(published)
+        .bind(stale_before)
+        .fetch_all(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        for (id, is_newer_file) in rows {
+            if is_newer_file {
+                self.event_bus
+                    .emit_for_repo("age_gate.queued", id, repository_id, None);
+            }
+        }
+        Ok(())
+    }
+
     /// Void a review decision the current policy must not honor (an automatic
     /// approval whose eligibility no longer holds, or a manual approval bound
     /// to a different identity): back to pending under the current basis and
@@ -2016,7 +2705,13 @@ impl AgeGateService {
             r#"
             UPDATE age_gate_reviews
             SET status = 'pending', reviewed_by = NULL, reviewed_at = NULL,
-                review_reason = NULL, upstream_published_at = $2,
+                approved_through = NULL, review_reason = NULL,
+                upstream_published_at = CASE
+                    WHEN basis_mode IS DISTINCT FROM $3
+                      OR basis_upstream_fingerprint IS DISTINCT FROM $4
+                    THEN $2
+                    ELSE GREATEST($2, upstream_published_at)
+                END,
                 basis_mode = $3, basis_upstream_fingerprint = $4,
                 request_count = request_count + 1, last_requested_at = NOW()
             WHERE id = $1
@@ -2052,7 +2747,7 @@ impl AgeGateService {
             r#"
             UPDATE age_gate_reviews
             SET status = 'approved', reviewed_by = NULL, reviewed_at = NOW(),
-                review_reason = $2, basis_mode = $3,
+                approved_through = NULL, review_reason = $2, basis_mode = $3,
                 basis_upstream_fingerprint = $4
             WHERE id = $1 AND status = 'pending'
             "#,
@@ -2158,7 +2853,7 @@ impl AgeGateService {
                     WHEN age_gate_reviews.basis_mode IS DISTINCT FROM EXCLUDED.basis_mode
                       OR age_gate_reviews.basis_upstream_fingerprint IS DISTINCT FROM EXCLUDED.basis_upstream_fingerprint
                     THEN EXCLUDED.upstream_published_at
-                    ELSE COALESCE(EXCLUDED.upstream_published_at, age_gate_reviews.upstream_published_at)
+                    ELSE GREATEST(EXCLUDED.upstream_published_at, age_gate_reviews.upstream_published_at)
                 END,
                 status = CASE
                     WHEN age_gate_reviews.status = 'rejected' THEN age_gate_reviews.status
@@ -2175,6 +2870,13 @@ impl AgeGateService {
                       OR (age_gate_reviews.reviewed_by IS NULL AND age_gate_reviews.status = 'approved')
                     THEN NULL
                     ELSE age_gate_reviews.reviewed_by
+                END,
+                -- Only an approval has one, and a new approval sets its own.
+                approved_through = CASE
+                    WHEN age_gate_reviews.basis_mode IS DISTINCT FROM EXCLUDED.basis_mode
+                      OR age_gate_reviews.basis_upstream_fingerprint IS DISTINCT FROM EXCLUDED.basis_upstream_fingerprint
+                    THEN NULL
+                    ELSE age_gate_reviews.approved_through
                 END,
                 basis_mode = EXCLUDED.basis_mode,
                 basis_upstream_fingerprint = EXCLUDED.basis_upstream_fingerprint
@@ -2263,7 +2965,7 @@ impl AgeGateService {
                 r#"
                 UPDATE age_gate_reviews
                 SET status = 'approved', reviewed_by = NULL, reviewed_at = NOW(),
-                    review_reason = $2
+                    approved_through = NULL, review_reason = $2
                 WHERE repository_id = $1
                   AND status = 'pending'
                   AND ($3 = 0
@@ -2349,40 +3051,159 @@ pub(crate) struct PypiAnchorSpan {
     pub start: usize,
     pub end: usize,
     pub version: Option<String>,
+    pub filename: Option<String>,
+    pub upload_time: Option<DateTime<Utc>>,
+}
+
+/// One distribution file in a PyPI listing, with its own publish time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PypiListedFile {
+    pub filename: String,
+    pub version: String,
+    pub published_at: Option<DateTime<Utc>>,
 }
 
 type PypiSimpleIndexParseResult = (Vec<PypiAnchorSpan>, Vec<(String, Option<DateTime<Utc>>)>);
 
+/// What a distribution filename says about the project and version it belongs
+/// to, read under the project a client asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PypiDistributionIdentity {
+    /// It names this project, with the version it spells if it has one.
+    ThisProject { version: Option<String> },
+    /// It names another project, or cannot be a single file's name at all.
+    OtherProject,
+    /// Not a distribution shape, so it names no project to compare.
+    Unreadable,
+}
+
+/// Archive suffixes of a source distribution. The name and version split at a
+/// hyphen that the filename itself does not mark, see below.
+const PYPI_SDIST_SUFFIXES: [&str; 6] = [".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".tar"];
+
+/// Suffixes of the other legacy built distributions.
+const PYPI_BUILD_SUFFIXES: [&str; 4] = [".exe", ".msi", ".rpm", ".dmg"];
+
+/// Read a filename under `project` (its PEP 503 form). This is the one reading:
+/// every gate keys on the project in the URL and the version from here, while
+/// storage resolves the filename, so a filename read differently by any of them
+/// would be gated as one package and served as another.
+///
+/// - `/`, `\` or `%` cannot be in a distribution's name. The route has already
+///   decoded once, so these are an encoded path or a double encoding, and the
+///   suffix lookup would read the rest as a path.
+/// - A wheel or egg marks its name with the first hyphen, since both escape any
+///   in the name, and its second field must be a PEP 440 version. Otherwise
+///   `requests-evil-1.0-py3-none-any.whl` would read as `requests` version `evil`.
+///   A signature is read as the file it signs, and suffixes match in any case.
+/// - A Windows, RPM or disk-image build runs to the first hyphen before a digit.
+///   With no such hyphen there is no name to read.
+/// - An sdist does not mark its name, so `foo-1.0-1.tar.gz` could be `foo` version
+///   `1.0-1` or `foo-1.0` version `1`. The last hyphen is the normal split. If that
+///   does not give this project, an earlier split gives it only when the rest is a
+///   PEP 440 version beginning with a dotted release. So `foo-1.0-1` is `foo`
+///   `1.0.post1`, and `foo-1-2` is project `foo-1`. This is stricter than `pip`, which
+///   on `foo`'s page reads both as `foo`, so the listing drops what this refuses.
+pub(crate) fn pypi_distribution_identity(
+    filename: &str,
+    project: &str,
+) -> PypiDistributionIdentity {
+    use crate::formats::pypi::PypiHandler;
+    use PypiDistributionIdentity::{OtherProject, ThisProject, Unreadable};
+
+    if filename.contains(['/', '\\', '%']) {
+        return OtherProject;
+    }
+    let names_project = |name: &str| PypiHandler::normalize_name(name) == project;
+    // ASCII lowercasing keeps byte offsets, so a suffix found here cuts `file` too.
+    let strip = |text: &str, suffix: &str| -> Option<usize> {
+        text.to_ascii_lowercase()
+            .ends_with(suffix)
+            .then(|| text.len() - suffix.len())
+    };
+    let file = strip(filename, ".asc")
+        .or_else(|| strip(filename, ".sig"))
+        .map_or(filename, |end| &filename[..end]);
+    if let Some(end) = strip(file, ".whl").or_else(|| strip(file, ".egg")) {
+        let stem = &file[..end];
+        let mut parts = stem.split('-');
+        let name = parts.next().unwrap_or(stem);
+        let version = parts.next().filter(|v| !v.is_empty());
+        if !names_project(name)
+            || version.is_some_and(|v| PypiHandler::pep440_sort_key(v).is_none())
+        {
+            return OtherProject;
+        }
+        return ThisProject {
+            version: version.map(str::to_string),
+        };
+    }
+    if let Some(end) = PYPI_BUILD_SUFFIXES
+        .iter()
+        .find_map(|suffix| strip(file, suffix))
+    {
+        let stem = &file[..end];
+        let name_end = stem
+            .match_indices('-')
+            .map(|(at, _)| at)
+            .find(|at| stem[at + 1..].starts_with(|c: char| c.is_ascii_digit()));
+        return match name_end {
+            Some(at) if names_project(&stem[..at]) => ThisProject { version: None },
+            Some(_) => OtherProject,
+            None => Unreadable,
+        };
+    }
+    let Some(stem) = PYPI_SDIST_SUFFIXES
+        .iter()
+        .find_map(|suffix| strip(file, suffix))
+        .map(|end| &file[..end])
+    else {
+        return Unreadable;
+    };
+    let Some((name, version)) = stem.rsplit_once('-') else {
+        return if names_project(stem) {
+            ThisProject { version: None }
+        } else {
+            OtherProject
+        };
+    };
+    if names_project(name) {
+        return ThisProject {
+            version: Some(version.to_string()),
+        };
+    }
+    let earlier_split = stem.match_indices('-').find_map(|(at, _)| {
+        let rest = &stem[at + 1..];
+        (names_project(&stem[..at])
+            && rest.split('-').next().is_some_and(|r| r.contains('.'))
+            && PypiHandler::pep440_sort_key(rest).is_some())
+        .then(|| rest.to_string())
+    });
+    match earlier_split {
+        Some(version) => ThisProject {
+            version: Some(version),
+        },
+        None => OtherProject,
+    }
+}
+
+/// Whether a client may ask for `filename` under `project`.
+pub(crate) fn pypi_distribution_belongs_to_project(filename: &str, project: &str) -> bool {
+    pypi_distribution_identity(filename, project) != PypiDistributionIdentity::OtherProject
+}
+
+/// The version `filename` spells under `project`. Another project's file has none
+/// here, and a shape with no readable name falls back to the plain parse.
+pub(crate) fn pypi_distribution_version(filename: &str, project: &str) -> Option<String> {
+    match pypi_distribution_identity(filename, project) {
+        PypiDistributionIdentity::ThisProject { version } => version,
+        PypiDistributionIdentity::OtherProject => None,
+        PypiDistributionIdentity::Unreadable => pypi_filename_version(filename),
+    }
+}
+
 /// First pass over PyPI simple-index HTML: locate anchors and dedupe versions.
 pub(crate) fn parse_pypi_simple_index_anchors(html: &str) -> PypiSimpleIndexParseResult {
-    parse_pypi_index_anchors_where(html, |_| true)
-}
-
-/// The versions in a simple index that come from files named for `project`
-/// (its PEP 503 form). A link to anything else on the page says nothing about
-/// this project's releases.
-pub(crate) fn parse_pypi_project_index_anchors(
-    html: &str,
-    project: &str,
-) -> Vec<(String, Option<DateTime<Utc>>)> {
-    parse_pypi_index_anchors_where(html, |anchor| {
-        extract_href_filename(anchor).is_some_and(|f| pypi_filename_names_project(&f, project))
-    })
-    .1
-}
-
-/// Whether a distribution filename names `project` (its PEP 503 form).
-pub(crate) fn pypi_filename_names_project(filename: &str, project: &str) -> bool {
-    crate::formats::pypi::PypiHandler::parse_filename(filename)
-        .ok()
-        .and_then(|info| info.name)
-        .is_some_and(|name| crate::formats::pypi::PypiHandler::normalize_name(&name) == project)
-}
-
-fn parse_pypi_index_anchors_where(
-    html: &str,
-    keep_version: impl Fn(&str) -> bool,
-) -> PypiSimpleIndexParseResult {
     let mut spans: Vec<PypiAnchorSpan> = Vec::new();
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut versions: Vec<(String, Option<DateTime<Utc>>)> = Vec::new();
@@ -2395,13 +3216,14 @@ fn parse_pypi_index_anchors_where(
         let end = start + end_rel + 4;
         let anchor = &html[start..end];
         let version = pypi_anchor_version(anchor);
-        if let Some(ver) = version.as_ref().filter(|_| keep_version(anchor)) {
+        let upload_time = pypi_anchor_upload_time(anchor);
+        if let Some(ver) = &version {
             // A version is as old as its earliest file, as in the PEP 691 walk.
             let index = *seen.entry(ver.clone()).or_insert_with(|| {
                 versions.push((ver.clone(), None));
                 versions.len() - 1
             });
-            if let Some(uploaded) = pypi_anchor_upload_time(anchor) {
+            if let Some(uploaded) = upload_time {
                 let earliest = &mut versions[index].1;
                 if earliest.is_none_or(|existing| uploaded < existing) {
                     *earliest = Some(uploaded);
@@ -2412,6 +3234,8 @@ fn parse_pypi_index_anchors_where(
             start,
             end,
             version,
+            filename: extract_href_filename(anchor),
+            upload_time,
         });
         cursor = end;
     }
@@ -2421,7 +3245,7 @@ fn parse_pypi_index_anchors_where(
 /// Find a version in a parsed simple index, matching PEP 440-equal spellings.
 /// `Some(time)` when it is listed, where a spelling with no time makes the
 /// answer `Some(None)`: the fallback must never be more permissive than an
-/// exact hit, the same rule as [`pypi_publish_time`].
+/// exact hit, the same rule as [`PypiReleaseTimes::version_time`].
 pub(crate) fn pypi_listed_version(
     versions: &[(String, Option<DateTime<Utc>>)],
     version: &str,
@@ -2465,35 +3289,49 @@ pub(crate) fn pypi_publish_time(
         .max()
 }
 
-/// Attach publish times to the versions of an HTML simple index. In this
-/// listing the upstream's JSON API wins, the same order the download path reads
-/// them in, and an anchor's own time stays where the API has nothing. The PEP
-/// 691 listing is the other way round: [`AgeGateService::filter_pypi_simple_json`]
-/// keeps the document's `upload-time` and only falls back to the API.
-pub(crate) fn attach_pypi_publish_times(
-    versions: &mut [(String, Option<DateTime<Utc>>)],
-    publish_times: &std::collections::HashMap<String, DateTime<Utc>>,
-) {
-    for (ver, ts) in versions {
-        *ts = pypi_publish_time(publish_times, ver).or(*ts);
+/// When the upstream's JSON document says `filename` was published. A file it
+/// names is dated by its own entry. A file it does not name is not dated by its
+/// siblings if the release names its files, because this document is cached and
+/// the file may be newer than it. Only a release whose entries name no files
+/// falls back to the release's time.
+pub(crate) fn pypi_file_time(
+    times: &PypiReleaseTimes,
+    filename: &str,
+    version: &str,
+) -> Option<DateTime<Utc>> {
+    if let Some(uploaded) = times.files.get(filename) {
+        return Some(*uploaded);
     }
+    let wanted = pep440_identity(version);
+    if times.release_names_files(&wanted) {
+        return None;
+    }
+    times.version_time(version, &wanted)
 }
 
-/// Second pass: rebuild HTML, dropping anchors for blocked versions.
+/// Second pass: rebuild HTML, dropping anchors of blocked versions and files.
 pub(crate) fn rebuild_pypi_simple_index_html(
     html: &str,
     spans: &[PypiAnchorSpan],
     blocked: &std::collections::HashSet<String>,
 ) -> String {
+    rebuild_pypi_simple_index_html_where(html, spans, |span| {
+        !span.version.as_ref().is_some_and(|v| blocked.contains(v))
+            && !span.filename.as_ref().is_some_and(|f| blocked.contains(f))
+    })
+}
+
+/// Rebuild HTML keeping only the anchors `keep` accepts.
+pub(crate) fn rebuild_pypi_simple_index_html_where(
+    html: &str,
+    spans: &[PypiAnchorSpan],
+    keep: impl Fn(&PypiAnchorSpan) -> bool,
+) -> String {
     let mut out = String::with_capacity(html.len());
     let mut cursor = 0usize;
     for span in spans {
         out.push_str(&html[cursor..span.start]);
-        let keep = match &span.version {
-            None => true,
-            Some(ver) => !blocked.contains(ver),
-        };
-        if keep {
+        if keep(span) {
             out.push_str(&html[span.start..span.end]);
         }
         cursor = span.end;
@@ -2515,7 +3353,7 @@ pub(crate) fn select_newest_approved_artifact(
         })
 }
 
-fn extract_href_filename(anchor: &str) -> Option<String> {
+pub(crate) fn extract_href_filename(anchor: &str) -> Option<String> {
     let href_start = anchor.find("href=\"")? + 6;
     let rest = &anchor[href_start..];
     let href_end = rest.find('"')?;
@@ -2530,17 +3368,28 @@ fn extract_href_filename(anchor: &str) -> Option<String> {
     if filename.is_empty() {
         None
     } else {
-        // A local version's `+` arrives as `%2B` on some indexes (#5151).
-        Some(
-            urlencoding::decode(filename)
-                .map(|decoded| decoded.into_owned())
-                .unwrap_or_else(|_| filename.to_string()),
-        )
+        Some(decoded_index_filename(filename))
     }
 }
 
+/// A PEP 691 file entry's PEP 700 `upload-time`
+pub(crate) fn pypi_json_file_upload_time(file: &serde_json::Value) -> Option<DateTime<Utc>> {
+    file.get("upload-time")
+        .and_then(|t| t.as_str())
+        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// A filename as an index spells it. A local version's `+` arrives as `%2B` on some
+/// indexes (#5151), in an HTML link or a PEP 691 `filename`.
+fn decoded_index_filename(filename: &str) -> String {
+    urlencoding::decode(filename)
+        .map(|decoded| decoded.into_owned())
+        .unwrap_or_else(|_| filename.to_string())
+}
+
 /// An anchor's `data-upload-time`, the HTML form of PEP 700 `upload-time`.
-fn pypi_anchor_upload_time(anchor: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn pypi_anchor_upload_time(anchor: &str) -> Option<DateTime<Utc>> {
     let start_tag = &anchor[..anchor.find('>').unwrap_or(anchor.len())];
     let rest = &start_tag[start_tag.find("data-upload-time=\"")? + 18..];
     let value = &rest[..rest.find('"')?];
@@ -2557,7 +3406,7 @@ fn pypi_anchor_version(anchor: &str) -> Option<String> {
 /// Extract the package version encoded in a PyPI distribution filename, if
 /// any. Shared by the HTML anchor parser and the PEP 691 JSON `files` walker
 /// so both representations classify a filename identically.
-fn pypi_filename_version(filename: &str) -> Option<String> {
+pub(crate) fn pypi_filename_version(filename: &str) -> Option<String> {
     crate::formats::pypi::PypiHandler::parse_filename(filename)
         .ok()
         .and_then(|info| info.version)
@@ -2589,12 +3438,7 @@ pub(crate) fn collect_pypi_simple_json_versions(
         else {
             continue;
         };
-        if let Some(ts) = file
-            .get("upload-time")
-            .and_then(|t| t.as_str())
-            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        {
-            let ts = ts.with_timezone(&Utc);
+        if let Some(ts) = pypi_json_file_upload_time(file) {
             times
                 .entry(version.clone())
                 .and_modify(|earliest| {
@@ -2618,21 +3462,32 @@ pub(crate) fn collect_pypi_simple_json_versions(
         .collect()
 }
 
-/// Fill publish times that are still `None` from a fallback map, without
-/// overwriting times the document itself carried.
-pub(crate) fn fill_missing_publish_times(
-    versions: &mut [(String, Option<DateTime<Utc>>)],
-    fallback: &std::collections::HashMap<String, DateTime<Utc>>,
-) {
-    for (version, ts) in versions {
-        if ts.is_none() {
-            *ts = pypi_publish_time(fallback, version);
-        }
-    }
+/// Collect the distribution files of a PEP 691 JSON simple index, each with its
+/// own PEP 700 `upload-time`. Files whose names don't parse to a version are
+/// skipped here and kept by [`apply_pypi_simple_json_blocks`], matching the HTML
+/// path's treatment of unparseable anchors.
+pub(crate) fn collect_pypi_simple_json_files(
+    index: &serde_json::Value,
+    project: &str,
+) -> Vec<PypiListedFile> {
+    let files = index.get("files").and_then(|f| f.as_array());
+    files
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            let filename = decoded_index_filename(file.get("filename")?.as_str()?);
+            Some(PypiListedFile {
+                version: pypi_distribution_version(&filename, project)?,
+                filename,
+                published_at: pypi_json_file_upload_time(file),
+            })
+        })
+        .collect()
 }
 
-/// Remove blocked versions from a PEP 691 JSON simple index: their `files`
-/// entries and their PEP 700 `versions` list entries. Files that don't parse
+/// Remove what is blocked from a PEP 691 JSON simple index: the `files` entries
+/// of blocked files and versions, and the PEP 700 `versions` entries of blocked
+/// versions. Files that don't parse
 /// to a version are kept, matching [`rebuild_pypi_simple_index_html`]'s
 /// treatment of unparseable anchors.
 pub(crate) fn apply_pypi_simple_json_blocks(
@@ -2641,11 +3496,12 @@ pub(crate) fn apply_pypi_simple_json_blocks(
 ) {
     if let Some(files) = index.get_mut("files").and_then(|f| f.as_array_mut()) {
         files.retain(|file| {
-            file.get("filename")
-                .and_then(|f| f.as_str())
-                .and_then(pypi_filename_version)
-                .map(|version| !blocked.contains(&version))
-                .unwrap_or(true)
+            let Some(filename) = file.get("filename").and_then(|f| f.as_str()) else {
+                return true;
+            };
+            let filename = decoded_index_filename(filename);
+            !blocked.contains(&filename)
+                && pypi_filename_version(&filename).is_none_or(|v| !blocked.contains(&v))
         });
     }
     if let Some(versions) = index.get_mut("versions").and_then(|v| v.as_array_mut()) {
@@ -3287,22 +4143,120 @@ mod tests {
         );
     }
 
-    /// #5151: a time from the upstream's JSON API wins over an anchor's, and
-    /// an anchor's survives where the API has nothing.
+    /// Eight times the input takes about eight times as long when `run` is linear and
+    /// 64 times when it is quadratic, on any machine. `run` returns the time it measured,
+    /// and the best of three runs each discounts a busy host.
+    fn assert_scales_linearly(size: usize, mut run: impl FnMut(usize) -> std::time::Duration) {
+        let mut best = |n: usize| (0..3).map(|_| run(n)).min().expect("three runs");
+        let small = best(size);
+        let large = best(size * 8);
+        eprintln!("{size} took {small:?}, {} took {large:?}", size * 8);
+        assert!(
+            large <= small * 24 + std::time::Duration::from_millis(50),
+            "{size} took {small:?}, {} took {large:?}",
+            size * 8
+        );
+    }
+
+    /// A listing runs unauthenticated on the async worker, so resolving review
+    /// spellings has to stay linear in a large project.
     #[test]
-    fn attach_publish_times_keeps_an_anchor_time_the_api_lacks_5151() {
-        let anchor = "2022-01-02T03:04:05Z".parse::<DateTime<Utc>>().unwrap();
-        let api = "2020-01-02T03:04:05Z".parse::<DateTime<Utc>>().unwrap();
-        let mut versions = vec![
-            ("1.0.0".to_string(), Some(anchor)),
-            ("2.0.0".to_string(), Some(anchor)),
-            ("3.0.0".to_string(), None),
-        ];
-        let times = std::collections::HashMap::from([("1.0.0".to_string(), api)]);
-        attach_pypi_publish_times(&mut versions, &times);
-        assert_eq!(versions[0].1, Some(api));
-        assert_eq!(versions[1].1, Some(anchor));
-        assert_eq!(versions[2].1, None);
+    fn spreading_reviews_is_linear_in_a_large_project() {
+        // A project's versions, listed at 8 files each.
+        assert_scales_linearly(3_000, |files| {
+            let row = || PackageReviewRow {
+                status: AgeGateReviewStatus::Approved.as_str().to_string(),
+                is_automatic: false,
+                basis_mode: None,
+                basis_upstream_fingerprint: None,
+            };
+            let mut reviews: std::collections::HashMap<String, PackageReviewRow> =
+                (0..files / 8).map(|i| (format!("1.{i}"), row())).collect();
+            let versions: Vec<(String, Option<DateTime<Utc>>)> = (0..files)
+                .map(|i| (format!("1.{}.0", i / 8), None))
+                .collect();
+            let started = std::time::Instant::now();
+            spread_reviews_over_pep440_spellings(&mut reviews, &versions);
+            let elapsed = started.elapsed();
+            assert!(reviews.contains_key(&format!("1.{}.0", files / 8 - 1)));
+            elapsed
+        });
+    }
+
+    /// Dating a listing is linear in its files. An upstream with no times misses
+    /// on every file, so the release lookup must not parse every release each time.
+    #[test]
+    fn dating_files_is_linear_when_the_upstream_has_no_times() {
+        for named in [true, false] {
+            assert_scales_linearly(250, |count| {
+                let releases: serde_json::Map<String, serde_json::Value> = (0..count)
+                    .map(|i| {
+                        let file = if named {
+                            serde_json::json!({ "filename": format!("a-1.{i}.tar.gz") })
+                        } else {
+                            serde_json::json!({ "upload_time_iso_8601": "2020-01-01T00:00:00Z" })
+                        };
+                        (format!("1.{i}"), serde_json::json!([file]))
+                    })
+                    .collect();
+                let times = crate::services::upstream_metadata::parse_pypi_release_times(
+                    &serde_json::json!({ "releases": releases }),
+                );
+                let started = std::time::Instant::now();
+                for i in 0..count * 3 {
+                    let version = format!("1.{}.0", i % count);
+                    let file = format!("a-{version}-py3-none-any.whl");
+                    std::hint::black_box(pypi_file_time(&times, &file, &version));
+                }
+                started.elapsed()
+            });
+        }
+    }
+
+    /// A local version's `+` arrives as `%2B` on some indexes. The link's file still
+    /// finds its own time, which is keyed on the real filename.
+    #[test]
+    fn a_percent_encoded_html_link_keeps_its_own_time() {
+        let old = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+        let new = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let wheel = "torch-2.0+cpu-cp311-cp311-win_amd64.whl";
+        let times = PypiReleaseTimes {
+            versions: std::collections::HashMap::from([("2.0+cpu".to_string(), old)]),
+            files: std::collections::HashMap::from([
+                ("torch-2.0+cpu.tar.gz".to_string(), old),
+                (wheel.to_string(), new),
+            ]),
+            releases_naming_files: std::collections::HashSet::from(["2.0+cpu".to_string()]),
+            ..PypiReleaseTimes::default()
+        }
+        .indexed();
+        let html = r#"<a href="../torch-2.0%2Bcpu-cp311-cp311-win_amd64.whl#sha256=a">x</a>"#;
+        let (spans, _) = parse_pypi_simple_index_anchors(html);
+        let filename = spans[0].filename.as_deref().expect("a filename");
+        assert_eq!(filename, wheel);
+        let version = pypi_distribution_version(filename, "torch").expect("a version");
+        assert_eq!(version, "2.0+cpu");
+        assert_eq!(pypi_file_time(&times, filename, &version), Some(new));
+        let blocked = std::collections::HashSet::from([filename.to_string()]);
+        assert!(!rebuild_pypi_simple_index_html(html, &spans, &blocked).contains("torch"));
+    }
+
+    /// The same spelling in a PEP 691 document is judged as the same file.
+    #[test]
+    fn a_percent_encoded_json_filename_is_judged() {
+        let new = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let index = serde_json::json!({ "files": [{
+            "filename": "torch-2.0%2Bcpu-cp311-cp311-win_amd64.whl",
+            "upload-time": "2026-01-01T00:00:00Z",
+        }]});
+        let files = collect_pypi_simple_json_files(&index, "torch");
+        assert_eq!(files.len(), 1, "the file is judged");
+        assert_eq!(files[0].version, "2.0+cpu");
+        assert_eq!(files[0].published_at, Some(new));
+        let blocked = std::collections::HashSet::from([files[0].filename.clone()]);
+        let mut filtered = index.clone();
+        apply_pypi_simple_json_blocks(&mut filtered, &blocked);
+        assert_eq!(filtered["files"], serde_json::json!([]));
     }
 
     /// #5150: what counts as "not hosted" in a packument, and what does not.
@@ -3437,6 +4391,185 @@ mod tests {
             .await
             .unwrap();
         assert!(packument["versions"].get("1.0.0").is_some());
+    }
+
+    /// The substitute for a withheld version is the newest stored version its own
+    /// row allows: a rejected or held one is passed over for the next older one,
+    /// and a hold that has ended is no hold.
+    #[tokio::test]
+    async fn last_known_good_passes_over_rows_that_may_not_be_downloaded() {
+        let Some(pool) = try_db_pool().await else {
+            return;
+        };
+        let svc = AgeGateService::new(pool.clone(), Arc::new(EventBus::new(4)));
+        let past = Utc::now() - Duration::hours(1);
+        let future = Utc::now() + Duration::hours(1);
+        let mut found = Vec::new();
+        for format in [RepositoryFormat::Npm, RepositoryFormat::Pypi] {
+            let (repo_id, _) = create_age_gate_repo(&pool, format, 7).await;
+            for version in ["1.0.0", "1.1.0"] {
+                // Files of one name are one download on PyPI, so each has its own.
+                let path = format!("pkg/{version}/pkg-{version}.tar.gz");
+                insert_artifact(&pool, repo_id, "pkg", version, &path).await;
+            }
+            for (status, until, expected) in [
+                (None, None, Some("1.1.0")),
+                (Some("released"), None, Some("1.1.0")),
+                (Some("quarantined"), Some(past), Some("1.1.0")),
+                (Some("quarantined"), Some(future), Some("1.0.0")),
+                (Some("quarantined"), None, Some("1.0.0")),
+                (Some("rejected"), None, Some("1.0.0")),
+            ] {
+                sqlx::query(
+                    "UPDATE artifacts SET quarantine_status = $1, quarantine_until = $2 \
+                     WHERE repository_id = $3 AND version = '1.1.0'",
+                )
+                .bind(status)
+                .bind(until)
+                .bind(repo_id)
+                .execute(&pool)
+                .await
+                .expect("set the row's hold");
+                let lkg = svc
+                    .find_last_known_good(repo_id, "pkg", "2.0.0")
+                    .await
+                    .expect("select");
+                found.push((status, until, expected, lkg.map(|l| l.version)));
+            }
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = 'rejected' WHERE repository_id = $1",
+            )
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("reject every row");
+            let none = svc
+                .find_last_known_good(repo_id, "pkg", "2.0.0")
+                .await
+                .expect("select");
+            found.push((
+                Some("every row rejected"),
+                None,
+                None,
+                none.map(|l| l.version),
+            ));
+            for sql in [
+                "DELETE FROM artifacts WHERE repository_id = $1",
+                "DELETE FROM repositories WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(repo_id).execute(&pool).await;
+            }
+        }
+        for (status, until, expected, got) in found {
+            assert_eq!(got.as_deref(), expected, "{status:?} until {until:?}");
+        }
+    }
+
+    /// A refused download stays refused when another row would be served as the same
+    /// one: any row of the version on npm, a row of the same file name on PyPI. The
+    /// other files of a PyPI version stay available.
+    #[tokio::test]
+    async fn last_known_good_passes_over_every_row_of_a_refused_download() {
+        let Some(pool) = try_db_pool().await else {
+            return;
+        };
+        let svc = AgeGateService::new(pool.clone(), Arc::new(EventBus::new(4)));
+        let mut found = Vec::new();
+        for (format, second, expected) in [
+            (RepositoryFormat::Npm, "Pkg/1.1.0/Pkg-1.1.0.tgz", "1.0.0"),
+            (RepositoryFormat::Npm, "pkg/1.1.0/other.tgz", "1.0.0"),
+            (RepositoryFormat::Pypi, "simple/pkg/pkg-1.1.0.tgz", "1.0.0"),
+            (RepositoryFormat::Pypi, "pkg/1.1.0/pkg-1.1.0.whl", "1.1.0"),
+        ] {
+            let (repo_id, _) = create_age_gate_repo(&pool, format, 7).await;
+            for (version, path) in [
+                ("1.0.0", "pkg/1.0.0/pkg-1.0.0.tgz"),
+                ("1.1.0", "pkg/1.1.0/pkg-1.1.0.tgz"),
+                ("1.1.0", second),
+            ] {
+                insert_artifact(&pool, repo_id, "pkg", version, path).await;
+            }
+            for (status, expected) in [(None, "1.1.0"), (Some("rejected"), expected)] {
+                sqlx::query(
+                    "UPDATE artifacts SET quarantine_status = $1 \
+                     WHERE repository_id = $2 AND path = 'pkg/1.1.0/pkg-1.1.0.tgz'",
+                )
+                .bind(status)
+                .bind(repo_id)
+                .execute(&pool)
+                .await
+                .expect("set the row's status");
+                let lkg = svc
+                    .find_last_known_good(repo_id, "pkg", "2.0.0")
+                    .await
+                    .expect("select");
+                found.push((second, status, expected, lkg.map(|l| l.version)));
+            }
+            for sql in [
+                "DELETE FROM artifacts WHERE repository_id = $1",
+                "DELETE FROM repositories WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(repo_id).execute(&pool).await;
+            }
+        }
+        for (second, status, expected, got) in found {
+            assert_eq!(got.as_deref(), Some(expected), "{second} {status:?}");
+        }
+    }
+
+    /// An enabled scan policy decides too, for a bounded number of versions: the
+    /// newest allowed one within the bound is the substitute, and with every
+    /// version inside it refused there is none, though an older one would pass.
+    #[tokio::test]
+    async fn last_known_good_checks_the_scan_policy_within_a_bound() {
+        let Some(pool) = try_db_pool().await else {
+            return;
+        };
+        let svc = AgeGateService::new(pool.clone(), Arc::new(EventBus::new(4)));
+        let (repo_id, _) = create_age_gate_repo(&pool, RepositoryFormat::Npm, 7).await;
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+             block_on_fail, is_enabled) VALUES ($1, $2, 'critical', true, false, true)",
+        )
+        .bind(format!("lkg-bound-{repo_id}"))
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("block unscanned rows");
+        insert_artifact(&pool, repo_id, "pkg", "1.0.0", "pkg/1.0.0/f").await;
+        sqlx::query(
+            "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+             completed_at) SELECT id, repository_id, 'dependency', 'completed', NOW() \
+             FROM artifacts WHERE repository_id = $1",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("scan the oldest row");
+
+        let mut found = Vec::new();
+        let mut unscanned = 0;
+        for wanted in [LKG_SCAN_POLICY_CHECKS - 1, LKG_SCAN_POLICY_CHECKS] {
+            while unscanned < wanted {
+                unscanned += 1;
+                let version = format!("1.{unscanned}.0");
+                insert_artifact(&pool, repo_id, "pkg", &version, &format!("pkg/{version}/f")).await;
+            }
+            let lkg = svc
+                .find_last_known_good(repo_id, "pkg", "2.0.0")
+                .await
+                .expect("select");
+            found.push(lkg.map(|l| l.version));
+        }
+        for sql in [
+            "DELETE FROM scan_results WHERE repository_id = $1",
+            "DELETE FROM scan_policies WHERE repository_id = $1",
+            "DELETE FROM artifacts WHERE repository_id = $1",
+            "DELETE FROM repositories WHERE id = $1",
+        ] {
+            let _ = sqlx::query(sql).bind(repo_id).execute(&pool).await;
+        }
+        assert_eq!(found, [Some("1.0.0".to_string()), None]);
     }
 
     #[tokio::test]
@@ -4175,7 +5308,7 @@ mod tests {
 <a href="/pkg/requests-2.0.0.tar.gz">2.0.0</a>
 <a href="/pkg/readme">readme</a>
 </body></html>"#;
-        let (spans, mut versions) = parse_pypi_simple_index_anchors(html);
+        let (spans, versions) = parse_pypi_simple_index_anchors(html);
         assert_eq!(spans.len(), 3);
         assert_eq!(versions.len(), 2);
         let mut blocked = std::collections::HashSet::new();
@@ -4185,7 +5318,10 @@ mod tests {
         assert!(!out.contains("requests-2.0.0.tar.gz"));
         assert!(out.contains("readme"));
 
-        attach_pypi_publish_times(&mut versions, &std::collections::HashMap::new());
+        let by_file = std::collections::HashSet::from(["requests-1.0.0.tar.gz".to_string()]);
+        let out = rebuild_pypi_simple_index_html(html, &spans, &by_file);
+        assert!(!out.contains("requests-1.0.0.tar.gz"));
+        assert!(out.contains("requests-2.0.0.tar.gz"));
         assert!(versions.iter().all(|(_, ts)| ts.is_none()));
     }
 
@@ -4195,16 +5331,9 @@ mod tests {
 <a href="/pkg/demo-1.0.0-py3-none-any.whl#sha256=abc">wheel</a>
 <a href="">empty</a>
 <a href="/pkg/demo-2.0.0.tar.gz">missing close"#;
-        let (spans, mut versions) = parse_pypi_simple_index_anchors(html);
+        let (spans, versions) = parse_pypi_simple_index_anchors(html);
         assert_eq!(spans.len(), 3);
         assert_eq!(versions, vec![("1.0.0".to_string(), None)]);
-
-        let published = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
-        attach_pypi_publish_times(
-            &mut versions,
-            &std::collections::HashMap::from([("1.0.0".to_string(), published)]),
-        );
-        assert_eq!(versions[0].1, Some(published));
 
         let rebuilt = rebuild_pypi_simple_index_html(
             html,
@@ -4216,55 +5345,73 @@ mod tests {
     }
 
     #[test]
-    fn collect_pypi_simple_json_versions_dedupes_and_takes_earliest_upload_time() {
+    fn collect_pypi_simple_json_files_keeps_each_files_own_time() {
         let early = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
         let late = Utc.with_ymd_and_hms(2024, 6, 1, 0, 0, 0).unwrap();
         let index = serde_json::json!({
-            "meta": { "api-version": "1.1" },
-            "name": "demo",
             "files": [
-                { "filename": "demo-1.0.0.tar.gz",
-                  "upload-time": late.to_rfc3339() },
-                { "filename": "demo-1.0.0-py3-none-any.whl",
-                  "upload-time": early.to_rfc3339() },
+                { "filename": "demo-1.0.0.tar.gz", "upload-time": late.to_rfc3339() },
+                { "filename": "demo-1.0.0-py3-none-any.whl", "upload-time": early.to_rfc3339() },
                 { "filename": "demo-2.0.0.tar.gz" },
                 { "filename": "not-a-parseable-dist" },
             ],
-            "versions": ["1.0.0", "2.0.0"],
         });
-
-        let versions = collect_pypi_simple_json_versions(&index);
+        let file = |filename: &str, version: &str, published_at| PypiListedFile {
+            filename: filename.to_string(),
+            version: version.to_string(),
+            published_at,
+        };
         assert_eq!(
-            versions,
+            collect_pypi_simple_json_files(&index, "demo"),
             vec![
-                ("1.0.0".to_string(), Some(early)),
-                ("2.0.0".to_string(), None),
-            ],
-            "one entry per version, earliest file upload-time wins, \
-             unparseable filenames are skipped"
+                file("demo-1.0.0.tar.gz", "1.0.0", Some(late)),
+                file("demo-1.0.0-py3-none-any.whl", "1.0.0", Some(early)),
+                file("demo-2.0.0.tar.gz", "2.0.0", None),
+            ]
         );
-
-        // Documents with no files array contribute nothing.
-        assert!(collect_pypi_simple_json_versions(&serde_json::json!({})).is_empty());
+        assert!(collect_pypi_simple_json_files(&serde_json::json!({}), "demo").is_empty());
     }
 
+    /// A release that names its files is not dated for a file it does not name,
+    /// whichever way the file spells the version.
     #[test]
-    fn fill_missing_publish_times_never_overwrites_document_times() {
-        let doc_time = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
-        let fallback_time = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
-        let mut versions = vec![
-            ("1.0.0".to_string(), Some(doc_time)),
-            ("2.0.0".to_string(), None),
-            ("3.0.0".to_string(), None),
-        ];
-        let fallback = std::collections::HashMap::from([
-            ("1.0.0".to_string(), fallback_time),
-            ("2.0.0".to_string(), fallback_time),
-        ]);
-        fill_missing_publish_times(&mut versions, &fallback);
-        assert_eq!(versions[0].1, Some(doc_time), "document time kept");
-        assert_eq!(versions[1].1, Some(fallback_time), "gap filled");
-        assert_eq!(versions[2].1, None, "absent from fallback stays None");
+    fn pypi_file_time_never_borrows_a_siblings_time() {
+        let old = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+        let new = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let times = PypiReleaseTimes {
+            versions: std::collections::HashMap::from([
+                ("1.0".to_string(), old),
+                ("2.0".to_string(), old),
+            ]),
+            files: std::collections::HashMap::from([
+                ("a-1.0.tar.gz".to_string(), old),
+                ("a-1.0-py3-none-any.whl".to_string(), new),
+            ]),
+            releases_naming_files: std::collections::HashSet::from(["1.0".to_string()]),
+            ..PypiReleaseTimes::default()
+        }
+        .indexed();
+        assert_eq!(pypi_file_time(&times, "a-1.0.tar.gz", "1.0"), Some(old));
+        assert_eq!(
+            pypi_file_time(&times, "a-1.0-py3-none-any.whl", "1.0"),
+            Some(new)
+        );
+        assert_eq!(pypi_file_time(&times, "a-1.0-cp312-win32.whl", "1.0"), None);
+        assert_eq!(
+            pypi_file_time(&times, "a-1.0.0-cp312-win32.whl", "1.0.0"),
+            None
+        );
+        // This release's entries name no files, so its time is all there is.
+        assert_eq!(pypi_file_time(&times, "a-2.0.tar.gz", "2.0"), Some(old));
+        assert_eq!(pypi_file_time(&times, "a-2.0.0.tar.gz", "2.0.0"), Some(old));
+        assert_eq!(pypi_file_time(&times, "a-3.0.tar.gz", "3.0"), None);
+    }
+
+    fn pypi_publish_time(
+        times: &std::collections::HashMap<String, DateTime<Utc>>,
+        version: &str,
+    ) -> Option<DateTime<Utc>> {
+        PypiReleaseTimes::from(times).version_time(version, &pep440_identity(version))
     }
 
     #[test]
@@ -4308,19 +5455,22 @@ mod tests {
     }
 
     #[test]
-    fn listing_helpers_attach_times_for_pep440_equal_filename_versions() {
+    fn listing_dates_pep440_equal_filename_versions() {
         let published = Utc.with_ymd_and_hms(2026, 4, 14, 0, 50, 8).unwrap();
         let warehouse = std::collections::HashMap::from([("13.0.3".to_string(), published)]);
 
         let html = r#"<a href="/pkg/cuda_toolkit-13.0.3.0-py2.py3-none-any.whl">wheel</a>"#;
-        let (_, mut versions) = parse_pypi_simple_index_anchors(html);
+        let (_, versions) = parse_pypi_simple_index_anchors(html);
         assert_eq!(versions, vec![("13.0.3.0".to_string(), None)]);
-        attach_pypi_publish_times(&mut versions, &warehouse);
-        assert_eq!(versions[0].1, Some(published), "HTML listing path");
-
-        let mut versions = vec![("13.0.3.0".to_string(), None)];
-        fill_missing_publish_times(&mut versions, &warehouse);
-        assert_eq!(versions[0].1, Some(published), "JSON fallback path");
+        let times = PypiReleaseTimes::from(&warehouse);
+        assert_eq!(
+            pypi_file_time(
+                &times,
+                "cuda_toolkit-13.0.3.0-py2.py3-none-any.whl",
+                "13.0.3.0"
+            ),
+            Some(published)
+        );
     }
 
     #[test]
