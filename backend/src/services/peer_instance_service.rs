@@ -230,6 +230,7 @@ macro_rules! queue_retractions_sql {
             r#"
     ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
         status = 'pending',
+        created_at = NOW(),
         retry_count = 0,
         redrive_count = 0,
         redrive_after = NULL,
@@ -387,6 +388,7 @@ const QUEUE_DELETE_OF_TRASHED_PUSH_SQL: &str = r#"
     FOR SHARE OF a
     ON CONFLICT (peer_instance_id, artifact_id, task_type) DO UPDATE SET
         status = 'pending',
+        created_at = NOW(),
         retry_count = 0,
         redrive_count = 0,
         redrive_after = NULL,
