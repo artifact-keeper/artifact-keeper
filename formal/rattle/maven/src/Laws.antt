@@ -1,0 +1,51 @@
+-- What holds of every version, and what holds of dotted numbers only.
+
+from Prim.Native.Nat use ℕ
+from maven.Order use Equal, Greater, Items, Less, Ordering, andthen, cmp, end, lex, ncmp, null, num, qual, reversed, sub
+from std.List use List, [], ◌∷◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub reversed_twice : (o : Ordering) → reversed (reversed o) ≡ o
+reversed_twice Less = refl
+reversed_twice Equal = refl
+reversed_twice Greater = refl
+
+pub reversed-andthen : (a b : Ordering) → reversed (andthen a b) ≡ andthen (reversed a) (reversed b)
+reversed-andthen Less _ = refl
+reversed-andthen Equal _ = refl
+reversed-andthen Greater _ = refl
+
+pub both : {a a' b b' : Ordering} → a ≡ a' → b ≡ b' → andthen a b ≡ andthen a' b'
+both p q = rw (p, q) refl
+
+pub ncmp-swap : (a b : ℕ) → ncmp a b ≡ reversed (ncmp b a)
+ncmp-swap a b = grind
+
+pub lex-swap : (p q : List ℕ) → lex p q ≡ reversed (lex q p)
+lex-swap [] [] = refl
+lex-swap [] (_ ∷ _) = refl
+lex-swap (_ ∷ _) [] = refl
+lex-swap (a ∷ ps) (b ∷ qs) =
+    both (ncmp-swap a b) (lex-swap ps qs) ∙ sym (reversed-andthen (ncmp b a) (lex qs ps))
+
+-- Swapping two versions flips the answer. True of every version, cycles or not.
+pub cmp-swap : (x y : Items) → cmp x y ≡ reversed (cmp y x)
+cmp-swap end end = refl
+cmp-swap end (num _ _) = refl
+cmp-swap end (qual _ _) = refl
+cmp-swap end (sub _ _) = refl
+cmp-swap (num a r) end = sym (reversed_twice (null (num a r)))
+cmp-swap (num a r) (num b s) =
+    both (ncmp-swap a b) (cmp-swap r s) ∙ sym (reversed-andthen (ncmp b a) (cmp s r))
+cmp-swap (num _ _) (qual _ _) = refl
+cmp-swap (num _ _) (sub _ _) = refl
+cmp-swap (qual p r) end = sym (reversed_twice (null (qual p r)))
+cmp-swap (qual _ _) (num _ _) = refl
+cmp-swap (qual p r) (qual q s) =
+    both (lex-swap p q) (cmp-swap r s) ∙ sym (reversed-andthen (lex q p) (cmp s r))
+cmp-swap (qual _ _) (sub _ _) = refl
+cmp-swap (sub x r) end = sym (reversed_twice (null (sub x r)))
+cmp-swap (sub _ _) (num _ _) = refl
+cmp-swap (sub _ _) (qual _ _) = refl
+cmp-swap (sub x r) (sub y s) =
+    both (cmp-swap x y) (cmp-swap r s) ∙ sym (reversed-andthen (cmp y x) (cmp s r))

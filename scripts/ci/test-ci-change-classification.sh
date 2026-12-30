@@ -104,7 +104,7 @@ for name, job in wf['jobs'].items():
     for st in job.get('steps', []):
         if 'Swatinem/rust-cache' in str(st.get('uses', '')):
             cond = str((st.get('with') or {}).get('save-if', ''))
-            if "!= 'pull_request'" not in cond or "!= 'merge_group'" not in cond:
+            if cond != 'False' and "github.ref == 'refs/heads/main'" not in cond:
                 leaky.append(name)
 facts.append('cache_saves_off_main=' + (','.join(sorted(set(leaky))) or 'none'))
 open(f'{work}/facts.txt', 'w').write('\n'.join(facts) + '\n')
@@ -666,7 +666,7 @@ done
 want_fact cc_needs_windows-cross-check true "CI Complete waits for the Windows cross-check (#6022)"
 want_fact windows_if_matches_check_rust true "the Windows cross-check's condition is Check Rust's, verbatim"
 want_fact ubuntu_latest false "no job floats on ubuntu-latest"
-want_fact cache_saves_off_main none "every rust-cache saves only outside pull requests and merge groups"
+want_fact cache_saves_off_main none "every rust-cache saves only on main"
 # ci_test_surface reads every `--test <name>` in the workflow text, comments
 # included, as a target: a dangling one turns the contract tests red, and on
 # a workflow-only PR nothing else would show it before they run.

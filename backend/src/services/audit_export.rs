@@ -646,6 +646,11 @@ pub mod details {
         /// (applied a default or enforced the permitted range) (#3460).
         #[serde(skip_serializing_if = "Option::is_none")]
         pub policy_applied: Option<bool>,
+        /// The token's owner, when the actor may be someone else: on a
+        /// revocation that cascaded from the token's parent
+        /// (GHSA-756c-4f93-5cmr), the actor is whoever revoked the parent.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub owner_id: Option<String>,
     }
 
     /// `LOGIN_FAILED` / `PERMISSION_DENIED` and related authorization events.
@@ -722,7 +727,15 @@ pub mod details {
                 surface: surface.to_owned(),
                 expires_at: None,
                 policy_applied: None,
+                owner_id: None,
             }
+        }
+
+        /// Name the token's owner (GHSA-756c-4f93-5cmr). Omitted from the
+        /// export when absent, so the v1 schema shape stays additive.
+        pub fn with_owner(mut self, owner: Uuid) -> Self {
+            self.owner_id = Some(owner.to_string());
+            self
         }
 
         /// Attach the mint's expiration-policy outcome (#3460): the stamped

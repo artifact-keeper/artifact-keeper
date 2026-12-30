@@ -8,6 +8,7 @@ what failed.
 |---|---|---|
 | The peer answered with an error (5xx, 401, a timeout or reset after the request was sent) | one attempt of `SYNC_TASK_MAX_RETRIES` (default 3); the task is failed after the last and re-driven later (#6457) | backoff, `consecutive_failures`, demotion to `degraded` |
 | The peer refused this one artifact (checksum mismatch, immutable path taken, quota) | failed for good at once | `transfer_failures_total` only |
+| The peer cannot remove a rejected artifact yet (it runs an older release, its API key may not delete, or the artifact is released and the key is not an administrator's) | failed at once and re-driven later; after 30 re-drives a released artifact is given up | `transfer_failures_total` only |
 | No connection was made (refused, connect timeout, name resolution, TLS handshake) | no attempt (#6134), within `SYNC_TASK_UNREACHABLE_MAX_SECS` | backoff, `consecutive_failures`, demotion to `degraded` |
 
 A failed task with attempts left is retried once its peer is `online` (or

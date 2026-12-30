@@ -346,6 +346,24 @@ pub const SCAN_ON_PROXY_ENFORCED_HANDLERS: &[&str] = &[
     "vscode",
 ];
 
+/// Format handlers that act on a Remote's or Virtual's `curation_enabled`
+/// setting. Enabling it for any other handler is refused, because nothing
+/// would apply the rules: add a handler here when its download route starts to
+/// call `proxy_helpers::enforce_curation` or `evaluate_curation_lookup`.
+///
+/// `composer` applies the rules to upstream search results only, not to
+/// downloads. `mcp` is not here: a Remote registry holds servers through its own
+/// approval policy and never reads this setting.
+pub const CURATION_APPLIED_HANDLERS: &[&str] = &[
+    "cargo", "composer", "maven", "npm", "nuget", "oci", "pypi", "vscode",
+];
+
+/// Does a Remote or Virtual of `format` act on `curation_enabled`? Aliases are
+/// resolved through [`RepositoryFormat::handler_key`].
+pub fn format_applies_curation(format: &RepositoryFormat) -> bool {
+    CURATION_APPLIED_HANDLERS.contains(&format.handler_key())
+}
+
 /// Every repository type, in the order the API lists them.
 pub const ALL_REPO_TYPES: &[&str] = &["local", "staging", "remote", "virtual"];
 

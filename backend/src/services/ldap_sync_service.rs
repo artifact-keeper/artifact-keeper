@@ -33,7 +33,8 @@
 //! - a pass that would deactivate more than `LDAP_SYNC_MAX_DEACTIVATE`
 //!   (default 25) users of one provider, or more than
 //!   `LDAP_SYNC_MAX_DEACTIVATE_PERCENT` (default 10) percent of them (when
-//!   more than one), deactivates nobody of that provider and logs ERROR;
+//!   more than [`DEACTIVATION_FLOOR`], or all of them), deactivates nobody of
+//!   that provider, logs ERROR and counts `ak_ldap_reconcile_refused_total`;
 //! - one replica runs a pass at a time (session `pg_try_advisory_lock` on a
 //!   dedicated connection), each
 //!   directory operation is bounded by [`OP_TIMEOUT`] and the pass by
@@ -54,6 +55,10 @@ use crate::services::auth_service::{
     invalidate_user_token_cache_entries, invalidate_user_tokens, AuthService,
 };
 use crate::services::ldap_service::{DnLookup, LdapService, LdapUserInfo};
+use crate::services::metrics_service::{
+    record_ldap_reconcile_refusal, record_ldap_reconcile_users_resynced,
+    register_ldap_reconcile_counters,
+};
 
 /// Environment variable carrying the reconcile interval in seconds.
 pub const LDAP_SYNC_INTERVAL_ENV: &str = "LDAP_SYNC_INTERVAL";
@@ -71,6 +76,10 @@ pub const MIN_LDAP_SYNC_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_MAX_DEACTIVATE_PERCENT: u64 = 10;
 /// Default for [`LDAP_SYNC_MAX_DEACTIVATE_ENV`].
 pub const DEFAULT_MAX_DEACTIVATE: usize = 25;
+/// Users of a provider that may go in one pass whatever the percentage, as
+/// long as some stay. Without it a provider with fewer than 20 users could
+/// never change two at once at the default 10 % (#7505).
+pub const DEACTIVATION_FLOOR: usize = 2;
 /// Bound on any single directory operation (connect+bind, one search).
 pub const OP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Bound on a whole pass.
@@ -159,8 +168,10 @@ pub fn settings_from_env() -> LdapSyncSettings {
 }
 
 /// Whether deactivating `gone` of a provider's `total` checked users in one
-/// pass stays under the caps. A single deactivation is always within the
-/// percentage cap so small directories can still offboard one person.
+/// pass stays under the caps. One user is always within the percentage cap,
+/// and up to [`DEACTIVATION_FLOOR`] are unless that is every user of the
+/// provider or the percentage is 0, so small directories still work at the
+/// default.
 pub fn deactivation_allowed(gone: usize, total: usize, s: &LdapSyncSettings) -> bool {
     if gone == 0 {
         return true;
@@ -168,7 +179,10 @@ pub fn deactivation_allowed(gone: usize, total: usize, s: &LdapSyncSettings) -> 
     if gone > s.max_deactivate {
         return false;
     }
-    !(gone > 1 && (gone as u64) * 100 > s.max_deactivate_percent * total as u64)
+    if (gone as u64) * 100 <= s.max_deactivate_percent * total as u64 {
+        return true;
+    }
+    gone == 1 || (s.max_deactivate_percent > 0 && gone <= DEACTIVATION_FLOOR && gone < total)
 }
 
 /// An active local LDAP user, as the reconcile sees it.
@@ -263,7 +277,8 @@ pub struct LdapSyncReport {
     pub would_deactivate: usize,
     /// Providers whose deactivations the caps refused.
     pub refused_providers: usize,
-    pub groups_resynced: usize,
+    /// Users whose LDAP-managed group memberships were re-synced.
+    pub users_resynced: usize,
     pub promoted: usize,
     pub demoted: usize,
     /// Providers whose admin demotions a cap or the last-admin guard refused.
@@ -340,6 +355,7 @@ async fn apply_group_sync(
     db: &PgPool,
     user_id: Uuid,
     provider_id: Uuid,
+    provider: &str,
     names: &[String],
     report: &mut LdapSyncReport,
 ) {
@@ -352,7 +368,10 @@ async fn apply_group_sync(
     )
     .await
     {
-        Ok(()) => report.groups_resynced += 1,
+        Ok(()) => {
+            report.users_resynced += 1;
+            record_ldap_reconcile_users_resynced(provider);
+        }
         Err(e) => {
             tracing::warn!(user_id = %user_id, error = %e, "LDAP reconcile: group re-sync failed")
         }
@@ -504,7 +523,9 @@ impl ProviderCtx {
                     Ok(current) if current.iter().any(|g| !names.contains(g)) => {
                         return Some(names);
                     }
-                    Ok(_) => apply_group_sync(db, user.id, self.id, &names, report).await,
+                    Ok(_) => {
+                        apply_group_sync(db, user.id, self.id, &self.name, &names, report).await
+                    }
                     Err(e) => tracing::warn!(
                         user_id = %user.id,
                         error = %e,
@@ -593,7 +614,7 @@ pub async fn run_ldap_sync(
             deactivated = r.deactivated,
             would_deactivate = r.would_deactivate,
             refused_providers = r.refused_providers,
-            groups_resynced = r.groups_resynced,
+            users_resynced = r.users_resynced,
             promoted = r.promoted,
             demoted = r.demoted,
             refused_demotions = r.refused_demotions,
@@ -634,6 +655,7 @@ async fn run_pass(
                 None
             }
         };
+        register_ldap_reconcile_counters(&p.name);
         ctxs.push(ProviderCtx {
             id: p.id,
             name: p.name.clone(),
@@ -723,6 +745,7 @@ async fn run_pass(
             .map_or(batch.len(), |t| t.total.max(batch.len()));
         if !deactivation_allowed(batch.len(), total, settings) {
             report.refused_group_removals += 1;
+            record_ldap_reconcile_refusal(&ctxs[idx].name, "group_removal_cap");
             tracing::error!(
                 provider = %ctxs[idx].name,
                 users = batch.len(),
@@ -734,7 +757,8 @@ async fn run_pass(
             continue;
         }
         for (user_id, names) in batch {
-            apply_group_sync(db, user_id, ctxs[idx].id, &names, &mut report).await;
+            let ctx = &ctxs[idx];
+            apply_group_sync(db, user_id, ctx.id, &ctx.name, &names, &mut report).await;
         }
     }
 
@@ -750,6 +774,7 @@ async fn run_pass(
         let provider = &ctxs[*idx].name;
         if !deactivation_allowed(gone.len(), t.total, settings) {
             report.refused_providers += 1;
+            record_ldap_reconcile_refusal(provider, "deactivate_cap");
             tracing::error!(
                 provider = %provider,
                 gone = gone.len(),
@@ -779,6 +804,7 @@ async fn run_pass(
         let gone_admins = gone.iter().filter(|u| u.is_admin).count();
         if gone_admins > 0 && gone_admins >= admins_left {
             report.refused_providers += 1;
+            record_ldap_reconcile_refusal(provider, "deactivate_last_admin");
             tracing::error!(
                 provider = %provider,
                 gone = gone.len(),
@@ -800,8 +826,17 @@ async fn run_pass(
         }
         let provider = &ctxs[*idx].name;
         let n = t.demote.len();
-        if !deactivation_allowed(n, t.total, settings) || n >= admins_left {
+        let capped = !deactivation_allowed(n, t.total, settings);
+        if capped || n >= admins_left {
             report.refused_demotions += 1;
+            record_ldap_reconcile_refusal(
+                provider,
+                if capped {
+                    "demote_cap"
+                } else {
+                    "demote_last_admin"
+                },
+            );
             tracing::error!(
                 provider = %provider,
                 demotions = n,
@@ -862,6 +897,7 @@ mod tests {
     use crate::services::ldap_service::tests::{
         spawn_scripted_directory, MockEntry, ScriptedDirectory, MOCK_SERVICE_DN,
     };
+    use crate::services::metrics_service::capture_counters_async;
 
     const BASE: &str = "dc=example,dc=com";
     const ADMIN_GROUP: &str = "cn=admins,ou=groups,dc=example,dc=com";
@@ -925,7 +961,14 @@ mod tests {
         assert!(deactivation_allowed(1, 1, &s), "one user may always go");
         assert!(deactivation_allowed(1, 2, &s));
         assert!(!deactivation_allowed(2, 2, &s), "everyone gone is refused");
+        assert!(deactivation_allowed(2, 10, &s), "within the floor");
+        assert!(deactivation_allowed(2, 19, &s), "within the floor");
         assert!(!deactivation_allowed(3, 10, &s), "30 % > 10 %");
+        assert!(!deactivation_allowed(3, 29, &s), "over the floor and 10 %");
+        assert!(deactivation_allowed(3, 30, &s), "10 % of 30");
+        let zero = parse_settings(None, Some("0"), None);
+        assert!(deactivation_allowed(1, 10, &zero));
+        assert!(!deactivation_allowed(2, 10, &zero), "no floor at 0 %");
         assert!(deactivation_allowed(10, 100, &s), "10 % is within the cap");
         assert!(!deactivation_allowed(26, 1000, &s), "count cap");
         let tight = parse_settings(Some("true"), Some("100"), Some("2"));
@@ -1195,32 +1238,46 @@ mod tests {
     }
 
     /// Too many users of one provider gone in one pass: deactivate nobody.
-    #[tokio::test]
-    async fn test_mass_disappearance_is_refused() {
-        if !encryption_key_available() {
-            return;
-        }
-        let Some(iso) = crate::testing::try_isolated_pool().await else {
-            return;
-        };
-        let pool = &iso.pool;
-        let port = directory(vec![MockEntry::user(&dn("u0", "people"), "u0", &[])]).await;
-        let corp = provider(pool, "corp", port, "(uid={0})", 0, None).await;
-        let mut ids = Vec::new();
-        for i in 0..4 {
-            let uid = format!("u{i}");
-            ids.push(insert_user(pool, &uid, &dn(&uid, "people"), Some(corp), false, "ldap").await);
-        }
-        let r = run_ldap_sync(pool, &auth(pool), &deactivating())
-            .await
-            .unwrap();
-        assert_eq!(
-            (r.gone, r.refused_providers, r.deactivated),
-            (3, 1, 0),
-            "{r:?}"
-        );
-        for id in ids {
-            assert!(flags(pool, id).await.0);
+    #[test]
+    fn test_mass_disappearance_is_refused() {
+        let (ran, counted) = capture_counters_async(|| async {
+            if !encryption_key_available() {
+                return false;
+            }
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return false;
+            };
+            let pool = &iso.pool;
+            let port = directory(vec![MockEntry::user(&dn("u0", "people"), "u0", &[])]).await;
+            let corp = provider(pool, "corp", port, "(uid={0})", 0, None).await;
+            let mut ids = Vec::new();
+            for i in 0..4 {
+                let uid = format!("u{i}");
+                ids.push(
+                    insert_user(pool, &uid, &dn(&uid, "people"), Some(corp), false, "ldap").await,
+                );
+            }
+            let r = run_ldap_sync(pool, &auth(pool), &deactivating())
+                .await
+                .unwrap();
+            assert_eq!(
+                (r.gone, r.refused_providers, r.deactivated),
+                (3, 1, 0),
+                "{r:?}"
+            );
+            for id in ids {
+                assert!(flags(pool, id).await.0);
+            }
+            true
+        });
+        if ran {
+            assert_eq!(
+                counted.get(
+                    "ak_ldap_reconcile_refused_total",
+                    &[("provider", "corp"), ("reason", "deactivate_cap")]
+                ),
+                1
+            );
         }
     }
 
@@ -1386,7 +1443,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            (r.moved, r.promoted, r.groups_resynced, r.deactivated),
+            (r.moved, r.promoted, r.users_resynced, r.deactivated),
             (1, 0, 0, 0),
             "{r:?}"
         );
@@ -1421,69 +1478,95 @@ mod tests {
 
     /// A broken admin_group_dn (or lost memberOf read access) must not demote
     /// every LDAP admin in one pass: the batch is capped like deactivation.
-    #[tokio::test]
-    async fn test_mass_demotion_is_refused() {
-        if !encryption_key_available() {
-            return;
-        }
-        let Some(iso) = crate::testing::try_isolated_pool().await else {
-            return;
-        };
-        let pool = &iso.pool;
-        let mut entries = Vec::new();
-        for i in 0..3 {
-            let uid = format!("a{i}");
-            entries.push(MockEntry::user(&dn(&uid, "people"), &uid, &[]));
-        }
-        let port = directory(entries).await;
-        let corp = provider(pool, "corp", port, "(uid={0})", 0, Some(ADMIN_GROUP)).await;
-        let mut ids = Vec::new();
-        for i in 0..3 {
-            let uid = format!("a{i}");
-            ids.push(insert_user(pool, &uid, &dn(&uid, "people"), Some(corp), true, "ldap").await);
-        }
-        insert_user(pool, "root", &dn("root", "people"), None, true, "local").await;
-        let r = run_ldap_sync(pool, &auth(pool), &LdapSyncSettings::default())
-            .await
-            .unwrap();
-        assert_eq!((r.demoted, r.refused_demotions), (0, 1), "{r:?}");
-        for id in ids {
-            assert_eq!(flags(pool, id).await, (true, true));
+    #[test]
+    fn test_mass_demotion_is_refused() {
+        let (ran, counted) = capture_counters_async(|| async {
+            if !encryption_key_available() {
+                return false;
+            }
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return false;
+            };
+            let pool = &iso.pool;
+            let mut entries = Vec::new();
+            for i in 0..3 {
+                let uid = format!("a{i}");
+                entries.push(MockEntry::user(&dn(&uid, "people"), &uid, &[]));
+            }
+            let port = directory(entries).await;
+            let corp = provider(pool, "corp", port, "(uid={0})", 0, Some(ADMIN_GROUP)).await;
+            let mut ids = Vec::new();
+            for i in 0..3 {
+                let uid = format!("a{i}");
+                ids.push(
+                    insert_user(pool, &uid, &dn(&uid, "people"), Some(corp), true, "ldap").await,
+                );
+            }
+            insert_user(pool, "root", &dn("root", "people"), None, true, "local").await;
+            let r = run_ldap_sync(pool, &auth(pool), &LdapSyncSettings::default())
+                .await
+                .unwrap();
+            assert_eq!((r.demoted, r.refused_demotions), (0, 1), "{r:?}");
+            for id in ids {
+                assert_eq!(flags(pool, id).await, (true, true));
+            }
+            true
+        });
+        if ran {
+            assert_eq!(
+                counted.get(
+                    "ak_ldap_reconcile_refused_total",
+                    &[("provider", "corp"), ("reason", "demote_cap")]
+                ),
+                1
+            );
         }
     }
 
     /// Never demote the last active admin of the instance.
-    #[tokio::test]
-    async fn test_last_admin_is_never_demoted() {
-        if !encryption_key_available() {
-            return;
+    #[test]
+    fn test_last_admin_is_never_demoted() {
+        let (ran, counted) = capture_counters_async(|| async {
+            if !encryption_key_available() {
+                return false;
+            }
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return false;
+            };
+            let pool = &iso.pool;
+            // Migrations may seed a built-in admin; this test needs the LDAP
+            // user to be the only active admin.
+            sqlx::query("UPDATE users SET is_admin = false WHERE is_admin = true")
+                .execute(pool)
+                .await
+                .unwrap();
+            let port = directory(vec![MockEntry::user(&dn("solo", "people"), "solo", &[])]).await;
+            let corp = provider(pool, "corp", port, "(uid={0})", 0, Some(ADMIN_GROUP)).await;
+            let solo = insert_user(
+                pool,
+                "solo",
+                &dn("solo", "people"),
+                Some(corp),
+                true,
+                "ldap",
+            )
+            .await;
+            let r = run_ldap_sync(pool, &auth(pool), &LdapSyncSettings::default())
+                .await
+                .unwrap();
+            assert_eq!((r.demoted, r.refused_demotions), (0, 1), "{r:?}");
+            assert_eq!(flags(pool, solo).await, (true, true));
+            true
+        });
+        if ran {
+            assert_eq!(
+                counted.get(
+                    "ak_ldap_reconcile_refused_total",
+                    &[("provider", "corp"), ("reason", "demote_last_admin")]
+                ),
+                1
+            );
         }
-        let Some(iso) = crate::testing::try_isolated_pool().await else {
-            return;
-        };
-        let pool = &iso.pool;
-        // Migrations may seed a built-in admin; this test needs the LDAP
-        // user to be the only active admin.
-        sqlx::query("UPDATE users SET is_admin = false WHERE is_admin = true")
-            .execute(pool)
-            .await
-            .unwrap();
-        let port = directory(vec![MockEntry::user(&dn("solo", "people"), "solo", &[])]).await;
-        let corp = provider(pool, "corp", port, "(uid={0})", 0, Some(ADMIN_GROUP)).await;
-        let solo = insert_user(
-            pool,
-            "solo",
-            &dn("solo", "people"),
-            Some(corp),
-            true,
-            "ldap",
-        )
-        .await;
-        let r = run_ldap_sync(pool, &auth(pool), &LdapSyncSettings::default())
-            .await
-            .unwrap();
-        assert_eq!((r.demoted, r.refused_demotions), (0, 1), "{r:?}");
-        assert_eq!(flags(pool, solo).await, (true, true));
     }
 
     /// Round-3 review S1: with only two LDAP admins, one dropped from the
@@ -1532,27 +1615,40 @@ mod tests {
     }
 
     /// The deactivation batch has its own zero-admin guard.
-    #[tokio::test]
-    async fn test_deactivating_the_last_admin_is_refused() {
-        if !encryption_key_available() {
-            return;
+    #[test]
+    fn test_deactivating_the_last_admin_is_refused() {
+        let (ran, counted) = capture_counters_async(|| async {
+            if !encryption_key_available() {
+                return false;
+            }
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return false;
+            };
+            let pool = &iso.pool;
+            sqlx::query("UPDATE users SET is_admin = false WHERE is_admin = true")
+                .execute(pool)
+                .await
+                .unwrap();
+            let port = directory(vec![]).await;
+            let corp = provider(pool, "corp", port, "(uid={0})", 0, None).await;
+            let ben =
+                insert_user(pool, "ben", &dn("ben", "people"), Some(corp), true, "ldap").await;
+            let r = run_ldap_sync(pool, &auth(pool), &deactivating())
+                .await
+                .unwrap();
+            assert_eq!((r.deactivated, r.refused_providers), (0, 1), "{r:?}");
+            assert_eq!(flags(pool, ben).await, (true, true));
+            true
+        });
+        if ran {
+            assert_eq!(
+                counted.get(
+                    "ak_ldap_reconcile_refused_total",
+                    &[("provider", "corp"), ("reason", "deactivate_last_admin")]
+                ),
+                1
+            );
         }
-        let Some(iso) = crate::testing::try_isolated_pool().await else {
-            return;
-        };
-        let pool = &iso.pool;
-        sqlx::query("UPDATE users SET is_admin = false WHERE is_admin = true")
-            .execute(pool)
-            .await
-            .unwrap();
-        let port = directory(vec![]).await;
-        let corp = provider(pool, "corp", port, "(uid={0})", 0, None).await;
-        let ben = insert_user(pool, "ben", &dn("ben", "people"), Some(corp), true, "ldap").await;
-        let r = run_ldap_sync(pool, &auth(pool), &deactivating())
-            .await
-            .unwrap();
-        assert_eq!((r.deactivated, r.refused_providers), (0, 1), "{r:?}");
-        assert_eq!(flags(pool, ben).await, (true, true));
     }
 
     async fn ldap_memberships(pool: &PgPool, user_id: Uuid) -> i64 {
@@ -1566,30 +1662,9 @@ mod tests {
         .unwrap()
     }
 
-    /// Round-3 review N1: entries read back with an empty memberOf must not
-    /// strip every LDAP-managed membership in one pass.
-    #[tokio::test]
-    async fn test_mass_group_removal_is_refused() {
-        if !encryption_key_available() {
-            return;
-        }
-        let Some(iso) = crate::testing::try_isolated_pool().await else {
-            return;
-        };
-        let pool = &iso.pool;
-        let devs = "cn=devs,ou=groups,dc=example,dc=com";
-        let uids = ["g0", "g1", "g2"];
-        let with_group: Vec<MockEntry> = uids
-            .iter()
-            .map(|u| MockEntry::user(&dn(u, "people"), u, &[("memberOf", devs)]))
-            .collect();
-        let without: Vec<MockEntry> = uids
-            .iter()
-            .map(|u| MockEntry::user(&dn(u, "people"), u, &[]))
-            .collect();
-        let port = directory(with_group).await;
-        let corp = provider(pool, "corp", port, "(uid={0})", 0, None).await;
-        let mut update = crate::services::auth_config_service::UpdateLdapConfigRequest {
+    /// Turns on group sync (memberOf under `ou=groups`) for a provider.
+    fn group_sync_update() -> crate::services::auth_config_service::UpdateLdapConfigRequest {
+        crate::services::auth_config_service::UpdateLdapConfigRequest {
             name: None,
             server_url: None,
             bind_dn: None,
@@ -1608,37 +1683,238 @@ mod tests {
             ca_certificate: None,
             is_enabled: None,
             priority: None,
+        }
+    }
+
+    /// Round-3 review N1: entries read back with an empty memberOf must not
+    /// strip every LDAP-managed membership in one pass.
+    #[test]
+    fn test_mass_group_removal_is_refused() {
+        let (ran, counted) = capture_counters_async(|| async {
+            if !encryption_key_available() {
+                return false;
+            }
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return false;
+            };
+            let pool = &iso.pool;
+            let devs = "cn=devs,ou=groups,dc=example,dc=com";
+            let uids = ["g0", "g1", "g2"];
+            let with_group: Vec<MockEntry> = uids
+                .iter()
+                .map(|u| MockEntry::user(&dn(u, "people"), u, &[("memberOf", devs)]))
+                .collect();
+            let without: Vec<MockEntry> = uids
+                .iter()
+                .map(|u| MockEntry::user(&dn(u, "people"), u, &[]))
+                .collect();
+            let port = directory(with_group).await;
+            let corp = provider(pool, "corp", port, "(uid={0})", 0, None).await;
+            let mut update = group_sync_update();
+            AuthConfigService::update_ldap(pool, corp, update.clone())
+                .await
+                .unwrap();
+            let mut ids = Vec::new();
+            for u in uids {
+                ids.push(insert_user(pool, u, &dn(u, "people"), Some(corp), false, "ldap").await);
+            }
+
+            // Pass 1 only adds memberships: applied.
+            let r = run_ldap_sync(pool, &auth(pool), &LdapSyncSettings::default())
+                .await
+                .unwrap();
+            assert_eq!(r.users_resynced, 3, "{r:?}");
+            for id in &ids {
+                assert_eq!(ldap_memberships(pool, *id).await, 1);
+            }
+
+            // Pass 2: every entry now comes back with no memberOf.
+            let port = directory(without).await;
+            update.group_base_dn = None;
+            update.server_url = Some(format!("ldap://127.0.0.1:{port}"));
+            AuthConfigService::update_ldap(pool, corp, update)
+                .await
+                .unwrap();
+            let r = run_ldap_sync(pool, &auth(pool), &LdapSyncSettings::default())
+                .await
+                .unwrap();
+            assert_eq!(r.refused_group_removals, 1, "{r:?}");
+            for id in &ids {
+                assert_eq!(ldap_memberships(pool, *id).await, 1, "membership kept");
+            }
+            true
+        });
+        if ran {
+            assert_eq!(
+                counted.get(
+                    "ak_ldap_reconcile_refused_total",
+                    &[("provider", "corp"), ("reason", "group_removal_cap")]
+                ),
+                1
+            );
+        }
+    }
+
+    /// #7505: two of ten users losing a group is not a mass removal. At the
+    /// default 10 % the cap allowed one user of ten, so the pass refused it
+    /// every hour and only logged the refusal.
+    #[test]
+    fn test_small_provider_applies_two_group_removals() {
+        let (ran, counted) = capture_counters_async(|| async {
+            if !encryption_key_available() {
+                return false;
+            }
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return false;
+            };
+            let pool = &iso.pool;
+            let devs = "cn=devs,ou=groups,dc=example,dc=com";
+            let uids: Vec<String> = (0..10).map(|i| format!("s{i}")).collect();
+            let entries = |leavers: usize| -> Vec<MockEntry> {
+                uids.iter()
+                    .enumerate()
+                    .map(|(i, u)| {
+                        let groups = if i < leavers {
+                            vec![]
+                        } else {
+                            vec![("memberOf", devs)]
+                        };
+                        MockEntry::user(&dn(u, "people"), u, &groups)
+                    })
+                    .collect()
+            };
+            let port = directory(entries(0)).await;
+            let corp = provider(pool, "corp", port, "(uid={0})", 0, None).await;
+            let mut update = group_sync_update();
+            AuthConfigService::update_ldap(pool, corp, update.clone())
+                .await
+                .unwrap();
+            let mut ids = Vec::new();
+            for u in &uids {
+                ids.push(insert_user(pool, u, &dn(u, "people"), Some(corp), false, "ldap").await);
+            }
+            let r = run_ldap_sync(pool, &auth(pool), &LdapSyncSettings::default())
+                .await
+                .unwrap();
+            assert_eq!(r.users_resynced, 10, "{r:?}");
+
+            // s0 and s1 leave the group.
+            let port = directory(entries(2)).await;
+            update.group_base_dn = None;
+            update.server_url = Some(format!("ldap://127.0.0.1:{port}"));
+            AuthConfigService::update_ldap(pool, corp, update)
+                .await
+                .unwrap();
+            let r = run_ldap_sync(pool, &auth(pool), &LdapSyncSettings::default())
+                .await
+                .unwrap();
+            assert_eq!(
+                (r.checked, r.refused_group_removals, r.users_resynced),
+                (10, 0, 10),
+                "{r:?}"
+            );
+            for (i, id) in ids.iter().enumerate() {
+                let want = if i < 2 { 0 } else { 1 };
+                assert_eq!(ldap_memberships(pool, *id).await, want, "user s{i}");
+            }
+            true
+        });
+        if ran {
+            assert_eq!(
+                counted.get("ak_ldap_reconcile_refused_total", &[("provider", "corp")]),
+                0
+            );
+            assert_eq!(
+                counted.get(
+                    "ak_ldap_reconcile_users_resynced_total",
+                    &[("provider", "corp")]
+                ),
+                20
+            );
+        }
+    }
+
+    /// #7505: the floor is shared, two gone users of ten are deactivated.
+    #[test]
+    fn test_small_provider_deactivates_two_gone_users() {
+        let (ran, counted) = capture_counters_async(|| async {
+            if !encryption_key_available() {
+                return false;
+            }
+            let Some(iso) = crate::testing::try_isolated_pool().await else {
+                return false;
+            };
+            let pool = &iso.pool;
+            let uids: Vec<String> = (0..10).map(|i| format!("d{i}")).collect();
+            let port = directory(
+                uids[2..]
+                    .iter()
+                    .map(|u| MockEntry::user(&dn(u, "people"), u, &[]))
+                    .collect(),
+            )
+            .await;
+            let corp = provider(pool, "corp", port, "(uid={0})", 0, None).await;
+            let mut ids = Vec::new();
+            for u in &uids {
+                ids.push(insert_user(pool, u, &dn(u, "people"), Some(corp), false, "ldap").await);
+            }
+            let r = run_ldap_sync(pool, &auth(pool), &deactivating())
+                .await
+                .unwrap();
+            assert_eq!(
+                (r.gone, r.refused_providers, r.deactivated),
+                (2, 0, 2),
+                "{r:?}"
+            );
+            for (i, id) in ids.iter().enumerate() {
+                assert_eq!(flags(pool, *id).await.0, i >= 2, "user d{i}");
+            }
+            true
+        });
+        if ran {
+            assert_eq!(
+                counted.get("ak_ldap_reconcile_refused_total", &[("provider", "corp")]),
+                0
+            );
+        }
+    }
+
+    /// #7505: two of ten admins leaving the admin group are both demoted.
+    #[tokio::test]
+    async fn test_small_provider_demotes_two_admins() {
+        if !encryption_key_available() {
+            return;
+        }
+        let Some(iso) = crate::testing::try_isolated_pool().await else {
+            return;
         };
-        AuthConfigService::update_ldap(pool, corp, update.clone())
-            .await
-            .unwrap();
+        let pool = &iso.pool;
+        let uids: Vec<String> = (0..10).map(|i| format!("a{i}")).collect();
+        let port = directory(
+            uids.iter()
+                .enumerate()
+                .map(|(i, u)| {
+                    let groups = if i < 2 {
+                        vec![]
+                    } else {
+                        vec![("memberOf", ADMIN_GROUP)]
+                    };
+                    MockEntry::user(&dn(u, "people"), u, &groups)
+                })
+                .collect(),
+        )
+        .await;
+        let corp = provider(pool, "corp", port, "(uid={0})", 0, Some(ADMIN_GROUP)).await;
         let mut ids = Vec::new();
-        for u in uids {
-            ids.push(insert_user(pool, u, &dn(u, "people"), Some(corp), false, "ldap").await);
+        for u in &uids {
+            ids.push(insert_user(pool, u, &dn(u, "people"), Some(corp), true, "ldap").await);
         }
-
-        // Pass 1 only adds memberships: applied.
         let r = run_ldap_sync(pool, &auth(pool), &LdapSyncSettings::default())
             .await
             .unwrap();
-        assert_eq!(r.groups_resynced, 3, "{r:?}");
-        for id in &ids {
-            assert_eq!(ldap_memberships(pool, *id).await, 1);
-        }
-
-        // Pass 2: every entry now comes back with no memberOf.
-        let port = directory(without).await;
-        update.group_base_dn = None;
-        update.server_url = Some(format!("ldap://127.0.0.1:{port}"));
-        AuthConfigService::update_ldap(pool, corp, update)
-            .await
-            .unwrap();
-        let r = run_ldap_sync(pool, &auth(pool), &LdapSyncSettings::default())
-            .await
-            .unwrap();
-        assert_eq!(r.refused_group_removals, 1, "{r:?}");
-        for id in &ids {
-            assert_eq!(ldap_memberships(pool, *id).await, 1, "membership kept");
+        assert_eq!((r.demoted, r.refused_demotions), (2, 0), "{r:?}");
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(flags(pool, *id).await, (true, i >= 2), "user a{i}");
         }
     }
 }

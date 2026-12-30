@@ -18,6 +18,17 @@ use crate::models::plugin::PluginResourceLimits;
 /// Default fuel per second of execution time.
 const FUEL_PER_SECOND: u64 = 100_000_000;
 
+/// How often the epoch of a plugin's engine advances ([`tick_epoch`]).
+const EPOCH_TICK: Duration = Duration::from_millis(10);
+
+/// The most random bytes a guest gets from one call. Generating them is
+/// synchronous host work that no deadline can interrupt, so it has to be
+/// short; wasmtime's own limit is 64 MiB.
+const MAX_RANDOM_BYTES: u64 = 64 * 1024;
+
+#[cfg(test)]
+pub(crate) mod test_component;
+
 /// Errors that can occur during WASM execution.
 #[derive(Debug, Error)]
 pub enum WasmError {
@@ -105,7 +116,14 @@ impl PluginContext {
             .build();
 
         // Build minimal WASI context for plugins
-        let wasi_ctx = WasiCtxBuilder::new().inherit_stdio().build();
+        let wasi_ctx = WasiCtxBuilder::new()
+            .inherit_stdio()
+            .max_random_size(MAX_RANDOM_BYTES)
+            // Every address is denied anyway, but creating a socket would
+            // still take a file descriptor of the server.
+            .allow_tcp(false)
+            .allow_udp(false)
+            .build();
 
         Self {
             plugin_id,
@@ -194,6 +212,11 @@ impl WasmRuntime {
         // Enable fuel-based execution metering
         config.consume_fuel(true);
 
+        // Fuel only counts the guest's own instructions. The epoch advances
+        // with time, so a guest that spends its time in host calls reaches a
+        // check as well ([`WasmRuntime::create_yielding_store`]).
+        config.epoch_interruption(true);
+
         // Enable Component Model for WIT interfaces
         config.wasm_component_model(true);
 
@@ -236,6 +259,7 @@ impl WasmRuntime {
         let engine =
             Engine::new(&self.config).map_err(|e| WasmError::EngineError(e.to_string()))?;
         let engine = Arc::new(engine);
+        tick_epoch(&engine)?;
 
         // Compile the component
         let component = Component::new(&engine, wasm_bytes)
@@ -300,6 +324,9 @@ impl WasmRuntime {
             .set_fuel(fuel)
             .map_err(|e| WasmError::EngineError(e.to_string()))?;
 
+        // Without a deadline the first check would trap.
+        store.set_epoch_deadline(u64::MAX / 2);
+
         debug!(
             "Created store for plugin {} with {} fuel, {} MB memory limit",
             plugin_id, fuel, limits.memory_mb
@@ -307,6 +334,41 @@ impl WasmRuntime {
 
         Ok(store)
     }
+
+    /// [`Self::create_store`] for a call that must share its thread and end at
+    /// a deadline: the guest gives way to other tasks every [`EPOCH_TICK`],
+    /// which is where [`execute_with_timeout`] can end it. Such a store takes
+    /// only async calls.
+    pub fn create_yielding_store(
+        &self,
+        compiled: &CompiledPlugin,
+        plugin_id: &str,
+        format_key: &str,
+        limits: &PluginResourceLimits,
+    ) -> WasmResult<Store<PluginContext>> {
+        let mut store = self.create_store(compiled, plugin_id, format_key, limits)?;
+        store.epoch_deadline_async_yield_and_update(1);
+        store.set_epoch_deadline(1);
+        Ok(store)
+    }
+}
+
+/// Advance the epoch of `engine` every [`EPOCH_TICK`] on a thread of its own,
+/// so a guest holding an async worker cannot delay it. The thread ends with
+/// the engine: at the next tick after the last user of the plugin is gone.
+fn tick_epoch(engine: &Engine) -> WasmResult<()> {
+    let engine = engine.weak();
+    std::thread::Builder::new()
+        .name("wasm-epoch".to_string())
+        .spawn(move || {
+            while let Some(engine) = engine.upgrade() {
+                engine.increment_epoch();
+                drop(engine);
+                std::thread::sleep(EPOCH_TICK);
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| WasmError::EngineError(format!("Failed to start the epoch thread: {e}")))
 }
 
 impl Default for WasmRuntime {
@@ -778,6 +840,22 @@ mod tests {
         config.consume_fuel(true);
         let runtime = WasmRuntime::with_config(config);
         let _ = &runtime.config;
+    }
+
+    /// The test plugins are WAT text. A mistake in one fails here, with the
+    /// parser's or validator's message, and not only as a failed call in the
+    /// tests that use it.
+    #[test]
+    fn test_the_wat_test_plugins_are_valid_components() {
+        let runtime = WasmRuntime::new().unwrap();
+        for (plugin, text) in [
+            ("spinning", test_component::spinning()),
+            ("waiting", test_component::waiting(1)),
+            ("drawing_random", test_component::drawing_random(1, 1)),
+        ] {
+            let valid = runtime.validate(text.as_bytes());
+            assert!(valid.is_ok(), "{plugin}: {valid:?}");
+        }
     }
 
     #[test]
@@ -1306,5 +1384,211 @@ mod tests {
         assert_eq!(grow.call(&mut store, 31).unwrap(), 1);
         // One more page is over the 2 MiB cap: refused with -1.
         assert_eq!(grow.call(&mut store, 1).unwrap(), -1);
+    }
+}
+
+/// Test fixtures: minimal hand-written components for the `format-plugin`
+/// and `format-plugin-v2` worlds, in WAT text (wasmtime compiles it), so a
+/// test can register a plugin whose exports do exactly one thing.
+#[cfg(test)]
+#[allow(dead_code)] // used by one shard's tests; compiled into every shard
+pub(crate) mod wasm_test_fixtures {
+    /// Static return area (8-aligned) every export writes its result to.
+    const RET: u32 = 16;
+    /// First address the bump allocator hands out.
+    const HEAP: u32 = 16384;
+
+    /// A plugin's `handle-request` reply.
+    pub struct HttpReply {
+        pub status: u16,
+        pub headers: Vec<(String, String)>,
+        pub body: Vec<u8>,
+        /// Loop in `handle-request` before replying, until the store runs out
+        /// of fuel: a call that stays inside the plugin while a test looks on.
+        pub spin: bool,
+    }
+
+    fn escape(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("\\{b:02x}")).collect()
+    }
+
+    /// A component exporting `artifact-keeper:format/handler@1.0.0` (and
+    /// `request-handler` when `reply` is given).
+    ///
+    /// `validate_body` is the WAT body of the core `validate` function, which
+    /// has params `$pp $pl $dp $dl` (path ptr/len, data ptr/len), locals
+    /// `$n $p` (i32), and must leave the result pointer on the stack.
+    /// `format-key` returns "fixture", `parse-metadata` returns
+    /// `Err("fixture")`, `generate-index` `Ok(None)`. The guest's memory starts
+    /// at one page and its `realloc` grows it, so the plugin's `memory_mb` is
+    /// what bounds an input.
+    pub fn component(validate_body: &str, reply: Option<&HttpReply>) -> String {
+        let mut data: Vec<(u32, Vec<u8>)> = vec![(256, b"fixture".to_vec())];
+        let mut handle_request_core = String::new();
+        let mut handle_request_component = String::new();
+        if let Some(reply) = reply {
+            // Header tuple array at 1024 (16 bytes each), strings from 4096.
+            let mut table = Vec::new();
+            let mut next = 4096u32;
+            let mut place = |bytes: &[u8], data: &mut Vec<(u32, Vec<u8>)>| {
+                let at = next;
+                data.push((at, bytes.to_vec()));
+                next += bytes.len() as u32 + 1;
+                (at, bytes.len() as u32)
+            };
+            for (k, v) in &reply.headers {
+                let (kp, kl) = place(k.as_bytes(), &mut data);
+                let (vp, vl) = place(v.as_bytes(), &mut data);
+                for word in [kp, kl, vp, vl] {
+                    table.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+            let (bp, bl) = place(&reply.body, &mut data);
+            assert!(next < HEAP, "reply too large for the static area");
+            data.push((1024, table));
+            handle_request_core = format!(
+                r#"(func (export "handle-request") (param i32) (result i32)
+                    {spin}
+                    (i32.store8 (i32.const {RET}) (i32.const 0))
+                    (i32.store16 (i32.const {s}) (i32.const {status}))
+                    (i32.store (i32.const {h}) (i32.const 1024))
+                    (i32.store (i32.const {hl}) (i32.const {nh}))
+                    (i32.store (i32.const {b}) (i32.const {bp}))
+                    (i32.store (i32.const {bll}) (i32.const {bl}))
+                    (i32.const {RET}))"#,
+                s = RET + 4,
+                status = reply.status,
+                h = RET + 8,
+                hl = RET + 12,
+                nh = reply.headers.len(),
+                b = RET + 16,
+                bll = RET + 20,
+                spin = if reply.spin {
+                    "(loop $spin (br $spin))"
+                } else {
+                    ""
+                },
+            );
+            handle_request_component = r#"
+  (type $http-request (record (field "method" string) (field "path" string) (field "query" string)
+      (field "headers" (list (tuple string string))) (field "body" (list u8))))
+  (type $repo-context (record (field "repo-key" string) (field "base-url" string) (field "download-base-url" string)))
+  (type $http-response (record (field "status" u16) (field "headers" (list (tuple string string))) (field "body" (list u8))))
+  (alias core export $i "handle-request" (core func $hr-core))
+  (func $handle-request
+      (param "request" $http-request) (param "context" $repo-context) (param "artifacts" (list $metadata))
+      (result (result $http-response (error string)))
+      (canon lift (core func $hr-core) (memory $mem) (realloc $realloc)))
+  (instance $request-handler
+    (export "metadata" (type $metadata))
+    (export "http-request" (type $http-request))
+    (export "repo-context" (type $repo-context))
+    (export "http-response" (type $http-response))
+    (export "handle-request" (func $handle-request)))
+  (export "artifact-keeper:format/request-handler@1.0.0" (instance $request-handler))"#
+                .to_string();
+        }
+        let data_segments: String = data
+            .iter()
+            .map(|(at, bytes)| format!("(data (i32.const {at}) \"{}\")\n", escape(bytes)))
+            .collect();
+        format!(
+            r#"(component $C
+  (core module $m
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const {HEAP}))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $at i32) (local $end i32)
+      (local.set $at (i32.and
+        (i32.add (global.get $bump) (i32.sub (local.get 2) (i32.const 1)))
+        (i32.sub (i32.const 0) (local.get 2))))
+      (local.set $end (i32.add (local.get $at) (local.get 3)))
+      (if (i32.gt_u (local.get $end) (i32.mul (memory.size) (i32.const 65536)))
+        (then
+          (if (i32.eq
+                (memory.grow (i32.sub
+                  (i32.shr_u (i32.add (local.get $end) (i32.const 65535)) (i32.const 16))
+                  (memory.size)))
+                (i32.const -1))
+            (then unreachable))))
+      (global.set $bump (local.get $end))
+      (local.get $at))
+    (func (export "format-key") (result i32)
+      (i32.store (i32.const {RET}) (i32.const 256))
+      (i32.store (i32.const {ret4}) (i32.const 7))
+      (i32.const {RET}))
+    (func (export "parse-metadata") (param i32 i32 i32 i32) (result i32)
+      (i32.store8 (i32.const {RET}) (i32.const 1))
+      (i32.store (i32.const {ret8}) (i32.const 256))
+      (i32.store (i32.const {ret12}) (i32.const 7))
+      (i32.const {RET}))
+    (func (export "validate") (param $pp i32) (param $pl i32) (param $dp i32) (param $dl i32) (result i32)
+      (local $n i32) (local $p i32)
+      {validate_body})
+    (func (export "generate-index") (param i32 i32) (result i32)
+      (i32.store (i32.const {RET}) (i32.const 0))
+      (i32.store (i32.const {ret4}) (i32.const 0))
+      (i32.const {RET}))
+    {handle_request_core}
+    {data_segments}
+  )
+  (core instance $i (instantiate $m))
+  (alias core export $i "memory" (core memory $mem))
+  (alias core export $i "realloc" (core func $realloc))
+  (alias core export $i "format-key" (core func $fk-core))
+  (alias core export $i "parse-metadata" (core func $pm-core))
+  (alias core export $i "validate" (core func $val-core))
+  (alias core export $i "generate-index" (core func $gi-core))
+  (type $metadata (record (field "path" string) (field "version" (option string))
+      (field "content-type" string) (field "size-bytes" u64) (field "checksum-sha256" (option string))))
+  (func $format-key (result string)
+      (canon lift (core func $fk-core) (memory $mem) (realloc $realloc)))
+  (func $parse-metadata (param "path" string) (param "data" (list u8))
+      (result (result $metadata (error string)))
+      (canon lift (core func $pm-core) (memory $mem) (realloc $realloc)))
+  (func $validate (param "path" string) (param "data" (list u8))
+      (result (result (error string)))
+      (canon lift (core func $val-core) (memory $mem) (realloc $realloc)))
+  (func $generate-index (param "artifacts" (list $metadata))
+      (result (result (option (list (tuple string (list u8)))) (error string)))
+      (canon lift (core func $gi-core) (memory $mem) (realloc $realloc)))
+  (instance $handler
+    (export "metadata" (type $metadata))
+    (export "format-key" (func $format-key))
+    (export "parse-metadata" (func $parse-metadata))
+    (export "validate" (func $validate))
+    (export "generate-index" (func $generate-index)))
+  (export "artifact-keeper:format/handler@1.0.0" (instance $handler))
+  {handle_request_component}
+)"#,
+            ret4 = RET + 4,
+            ret8 = RET + 8,
+            ret12 = RET + 12,
+        )
+    }
+
+    /// `validate` that returns `Ok(())`.
+    pub fn validate_ok() -> String {
+        format!("(i32.store8 (i32.const {RET}) (i32.const 0)) (i32.const {RET})")
+    }
+
+    /// `validate` that returns `Err(<decimal length of data>)`: the plugin
+    /// reports how many bytes it received in this one call.
+    pub fn validate_report_len() -> String {
+        format!(
+            r#"(local.set $n (local.get $dl))
+      (local.set $p (i32.const 1024))
+      (loop $l
+        (local.set $p (i32.sub (local.get $p) (i32.const 1)))
+        (i32.store8 (local.get $p) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+        (local.set $n (i32.div_u (local.get $n) (i32.const 10)))
+        (br_if $l (local.get $n)))
+      (i32.store8 (i32.const {RET}) (i32.const 1))
+      (i32.store (i32.const {r4}) (local.get $p))
+      (i32.store (i32.const {r8}) (i32.sub (i32.const 1024) (local.get $p)))
+      (i32.const {RET})"#,
+            r4 = RET + 4,
+            r8 = RET + 8,
+        )
     }
 }

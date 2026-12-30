@@ -64,7 +64,6 @@ use crate::api::middleware::rate_limit::{resolve_client_ip_addr, CidrRange, Rate
 use crate::api::SharedState;
 use crate::config::DeviceAuthConfig;
 use crate::error::{AppError, Result};
-use crate::models::access_scope::AccessScope;
 use crate::models::user::User;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, ResourceType,
@@ -966,6 +965,11 @@ async fn redeem(state: &SharedState, session: DeviceSession, ip: Option<IpAddr>)
     let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
     let tokens = match mint_device_tokens(&auth_service, &user, granted.clone()).await {
         Ok(tokens) => tokens,
+        // The approver's account changed since it was loaded above.
+        Err(AppError::Authentication(_)) => {
+            audit_token_rejected(state, &session, ip, "approver_credential_changed").await;
+            return invalid_grant();
+        }
         Err(error) => return oauth_server_error("mint device tokens", &error),
     };
 
@@ -1003,15 +1007,18 @@ async fn redeem(state: &SharedState, session: DeviceSession, ip: Option<IpAddr>)
 /// Mint the pair through the scoped minter and register the refresh `jti`,
 /// so the family takes part in rotation, replay detection and logout
 /// revocation like any other session (#1819). Never repository-restricted:
-/// only unrestricted approvers can approve (`refusal_reason`).
-async fn mint_device_tokens(
+/// only unrestricted approvers can approve (`refusal_reason`). `pub(crate)`
+/// so the API-token mint tests drive the real grant (GHSA-756c-4f93-5cmr):
+/// the registered `jti` is what makes the session's scoped JWT mint like a
+/// session.
+pub(crate) async fn mint_device_tokens(
     auth_service: &AuthService,
     user: &User,
     scopes: Vec<String>,
 ) -> Result<TokenPair> {
     let tokens = auth_service.generate_tokens_with_scope(user, Some(scopes), None)?;
     auth_service
-        .persist_refresh_jti_from_pair(&tokens, user.id)
+        .persist_session_refresh_jti(&tokens, user)
         .await?;
     Ok(tokens)
 }
@@ -1049,25 +1056,14 @@ async fn audit_token_rejected(
 /// machine credential or a credential whose reach is deliberately narrower
 /// or shorter-lived than a session, and letting it approve would let it mint
 /// a fresh, refreshable session family: the laundering #2430 and #3460
-/// closed for the other credential exchanges.
+/// closed for the other credential exchanges. The session test itself is
+/// [`AuthExtension::interactive_session_refusal`], shared with the TOTP
+/// routes; this adds the download-ticket marker in its original order.
 fn refusal_reason(auth: &AuthExtension, via_download_ticket: bool) -> Option<&'static str> {
-    if auth.is_api_token {
-        Some("api_token")
-    } else if auth.is_service_account {
-        Some("service_account")
-    } else if via_download_ticket {
-        Some("download_ticket")
-    } else if auth.iat_ms.is_none() {
-        // Not a JWT: Basic username/password and similar.
-        Some("not_a_session")
-    } else if auth.scopes.is_some() {
-        // Session JWTs carry no scope ceiling; exchanged ones (#2430) and
-        // device-issued ones do.
-        Some("scoped_credential")
-    } else if !matches!(auth.allowed_repo_ids, AccessScope::Admin) {
-        Some("repository_restricted_credential")
-    } else {
-        None
+    match auth.interactive_session_refusal() {
+        Some(machine @ ("api_token" | "service_account")) => Some(machine),
+        _ if via_download_ticket => Some("download_ticket"),
+        other => other,
     }
 }
 
@@ -1590,6 +1586,7 @@ pub async fn sweep_expired_sessions(db: sqlx::PgPool) {
 mod tests {
     use super::*;
     use crate::api::handlers::test_db_helpers::{self as h, try_pool};
+    use crate::models::access_scope::AccessScope;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
 

@@ -73,10 +73,7 @@ impl Pagination {
     /// Returns `(page, per_page, offset)`; the offset is computed in `i64`, so
     /// it cannot overflow.
     pub fn clamp_offset(page: Option<u32>, per_page: Option<u32>) -> (u32, u32, i64) {
-        let page = page.unwrap_or(1).max(1);
-        let per_page = per_page.unwrap_or(20).clamp(1, 100);
-        let offset = i64::from(page - 1) * i64::from(per_page);
-        (page, per_page, offset)
+        ak_gates::bounds::page_offset(page, per_page)
     }
 
     /// The response block for one page of an OFFSET listing. `total_pages`

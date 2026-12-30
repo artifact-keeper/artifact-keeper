@@ -164,6 +164,9 @@ fn proxy_status_response(status: axum::http::StatusCode, msg: &'static str) -> R
 }
 
 /// Build the router for `/api/v1/instances`.
+///
+/// Every route, the relay and the registry alike, is behind
+/// [`require_full_credential`] (GHSA-5xp5-jrw2-8334).
 pub fn router() -> Router<SharedState> {
     Router::new()
         .route("/", get(list_instances).post(create_instance))
@@ -177,6 +180,49 @@ pub fn router() -> Router<SharedState> {
                 .patch(proxy_patch)
                 .delete(proxy_delete),
         )
+        .route_layer(axum::middleware::from_fn(require_full_credential))
+}
+
+/// Whether `auth` may use the remote-instance surface: a credential with no
+/// action ceiling (an interactive session, or a token whose scopes grant
+/// everything, `*` or `admin`) and no repository restriction.
+///
+/// The relay sends the owner's stored remote API key, and what that key may
+/// do on the remote is not something this server can map onto its own token
+/// scopes: a `GET` through it can read whatever the key reads there, and a
+/// write can change whatever the key changes. So a narrowed credential (a
+/// `read:artifacts` CI token, a repository-restricted token, a JWT exchanged
+/// from either, a download ticket) must not reach the relay at all, nor list,
+/// register or delete the owner's instance rows (GHSA-5xp5-jrw2-8334).
+fn may_use_remote_instances(auth: &AuthExtension) -> bool {
+    // `has_scope` passes `scopes: None` and, for a scoped credential, only a
+    // list carrying the `*` / `admin` wildcard (`scopes_grant_access`).
+    auth.has_scope("*")
+        && matches!(
+            auth.allowed_repo_ids,
+            crate::models::access_scope::AccessScope::Admin
+        )
+}
+
+/// Refuse, with 403 and before the request body is read, any caller that
+/// [`may_use_remote_instances`] rejects. Runs inside `auth_middleware`, so a
+/// request without an [`AuthExtension`] here is refused too (fail closed).
+async fn require_full_credential(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::response::IntoResponse;
+    match request.extensions().get::<AuthExtension>() {
+        Some(auth) if may_use_remote_instances(auth) => next.run(request).await,
+        Some(_) => AppError::Authorization(
+            "Remote instances need a password or SSO sign-in, or a token with the `*` or \
+             `admin` scope and no repository restriction: a token with limited scopes or a \
+             repository restriction cannot use them"
+                .to_string(),
+        )
+        .into_response(),
+        None => AppError::Authentication("Authentication required".to_string()).into_response(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +237,8 @@ pub fn router() -> Router<SharedState> {
     tag = "admin",
     responses(
         (status = 200, description = "List of remote instances", body = Vec<RemoteInstanceResponse>),
+        (status = 401, description = "Not authenticated", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "The credential has limited scopes or a repository restriction: remote instances need a password or SSO sign-in (a session or basic auth), or a token with the `*` or `admin` scope and no repository restriction (GHSA-5xp5-jrw2-8334)", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -218,6 +266,8 @@ struct CreateInstanceRequest {
     request_body = CreateInstanceRequest,
     responses(
         (status = 200, description = "Created remote instance", body = RemoteInstanceResponse),
+        (status = 401, description = "Not authenticated", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "The credential has limited scopes or a repository restriction: remote instances need a password or SSO sign-in (a session or basic auth), or a token with the `*` or `admin` scope and no repository restriction (GHSA-5xp5-jrw2-8334)", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -246,6 +296,8 @@ async fn create_instance(
     ),
     responses(
         (status = 200, description = "Instance deleted"),
+        (status = 401, description = "Not authenticated", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "The credential has limited scopes or a repository restriction: remote instances need a password or SSO sign-in (a session or basic auth), or a token with the `*` or `admin` scope and no repository restriction (GHSA-5xp5-jrw2-8334)", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -270,12 +322,33 @@ fn validate_proxy_path(path: &str) -> Result<()> {
             "Proxy path must not contain a URL scheme or protocol-relative prefix".into(),
         ));
     }
-    // Reject path traversal attempts
-    if path.contains("..") {
+    // The path is joined into the target URL as it is: a `?` or `#` would end
+    // it early, a `\` is read as `/` and a control character is dropped, so
+    // the checks below would see another path than the one requested.
+    if path.contains(['?', '#', '\\']) || path.contains(|c: char| c.is_ascii_control()) {
+        return Err(AppError::Validation(
+            "Proxy path must not contain '?', '#', '\\' or control characters".into(),
+        ));
+    }
+    // Reject path traversal attempts, on the path the remote decodes. URL
+    // parsing folds `.` as well as `..`, in every encoded spelling, and drops
+    // spaces at the end.
+    let decoded = crate::services::proxy_service::fully_decoded_path(path.trim_end());
+    if decoded
+        .split(['/', '\\'])
+        .any(crate::services::proxy_service::is_dot_segment)
+    {
         return Err(AppError::Validation(
             "Proxy path must not contain path traversal sequences".into(),
         ));
     }
+    require_allowed_route(path)
+}
+
+/// The relay's allow-list: `api/` and `health` on the remote, and not the
+/// remote's own instance registry. Applied to the caller's path and again to
+/// the path that is really sent ([`relay_target`]).
+fn require_allowed_route(path: &str) -> Result<()> {
     // Only allow proxying to /api/ paths on the remote instance
     let normalized = path.trim_start_matches('/');
     if !normalized.starts_with("api/") && !normalized.starts_with("health") {
@@ -286,8 +359,10 @@ fn validate_proxy_path(path: &str) -> Result<()> {
     // Refuse relay-of-relay: the remote's own `/api/v1/instances` surface
     // (instance management and its proxy) must not be reachable through this
     // relay, otherwise one relay could chain to another server. Compare on a
-    // lowercased, slash-collapsed form so `api//v1/Instances/` is caught too.
-    let collapsed = normalized
+    // decoded, lowercased, slash-collapsed form so `api//v1/Instances/` and
+    // `api/v1/%69nstances` are caught too.
+    let decoded = crate::services::proxy_service::fully_decoded_path(normalized.trim_end());
+    let collapsed = decoded
         .split('/')
         .filter(|seg| !seg.is_empty())
         .collect::<Vec<_>>()
@@ -306,6 +381,56 @@ fn validate_proxy_path(path: &str) -> Result<()> {
 /// Build the full target URL on the remote instance.
 fn build_target_url(base: &str, path: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), path)
+}
+
+/// The URL one relayed request goes to, checked as the URL parser reads it
+/// (GHSA-34wp-89ww-mq7v).
+///
+/// [`validate_proxy_path`] judges the caller's text, but the parser rewrites
+/// that text: it drops tabs, newlines and trailing spaces, reads `\` as `/`,
+/// ends the path at `?` or `#`, and resolves `.` and `..` segments, also
+/// percent-encoded ones. So the allow-list runs again on the parsed path, which
+/// must also still lie under the path of the registered base URL. It runs on
+/// the fully percent-decoded form, because a proxy in front of the remote may
+/// decode an escape that the parser keeps.
+fn relay_target(base: &str, path: &str, query: Option<&str>) -> Result<String> {
+    let refuse = |reason: &str| AppError::Validation(format!("Proxy path {reason}"));
+    let parse =
+        |url: &str| url::Url::parse(url).map_err(|_| refuse("does not form a valid target URL"));
+    let base_url = parse(base)?;
+    let target = parse(&build_target_url(base, path))?;
+    if target.query().is_some() || target.fragment().is_some() {
+        return Err(refuse("must not contain a query or fragment delimiter"));
+    }
+    let sent = target
+        .path()
+        .strip_prefix(base_url.path().trim_end_matches('/'))
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|_| target.origin() == base_url.origin())
+        .ok_or_else(|| refuse("must stay under the remote instance's URL"))?;
+    let sent = decode_fully(sent)
+        .ok_or_else(|| refuse("is percent-encoded too many times"))?
+        .replace('\\', "/");
+    if sent.split('/').any(|segment| matches!(segment, "." | "..")) {
+        return Err(refuse("must not contain path traversal sequences"));
+    }
+    require_allowed_route(&sent)?;
+    Ok(append_query(target.into(), query))
+}
+
+/// `path` with its percent-escapes decoded until none is left, or `None` when
+/// that takes more than a few rounds. Only for checking, never for sending.
+fn decode_fully(path: &str) -> Option<String> {
+    let mut path = path.to_string();
+    for _ in 0..5 {
+        let decoded =
+            String::from_utf8_lossy(&urlencoding::decode_binary(path.as_bytes())).into_owned();
+        if decoded == path {
+            return Some(path);
+        }
+        path = decoded;
+    }
+    None
 }
 
 /// Append the caller's raw query string (as received, still percent-encoded)
@@ -415,8 +540,9 @@ fn reqwest_to_axum(
 }
 
 /// Shared proxy dispatch for all five verbs. Validates the sub-path, resolves
-/// the decrypted remote URL + API key, forwards the request to the remote
-/// instance and streams the response back. `body` is `Some` only for verbs
+/// the decrypted remote URL + API key, checks the resulting target URL
+/// ([`relay_target`]), forwards the request to the remote instance and streams
+/// the response back. `body` is `Some` only for verbs
 /// that carry a request body (POST/PUT/PATCH); it is attached zero-copy via
 /// [`reqwest::Body::from`] with the caller's content-type (JSON when absent).
 /// The caller's raw query string is appended to the target URL.
@@ -454,7 +580,7 @@ async fn send_proxy_request(
     };
 
     let (url, api_key) = RemoteInstanceService::get_decrypted(&state.db, id, auth.user_id).await?;
-    let target = append_query(build_target_url(&url, path), query);
+    let target = relay_target(&url, path, query)?;
 
     // Absolute deadline for the entire relay (headers + full body transfer).
     let deadline = tokio::time::Instant::now() + proxy_total_timeout();
@@ -529,6 +655,8 @@ async fn relay_with_body(
     ),
     responses(
         (status = 200, description = "Proxied response"),
+        (status = 401, description = "Not authenticated", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "The credential has limited scopes or a repository restriction: remote instances need a password or SSO sign-in (a session or basic auth), or a token with the `*` or `admin` scope and no repository restriction (GHSA-5xp5-jrw2-8334)", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -564,6 +692,8 @@ async fn proxy_get(
     request_body(content = inline(String), content_type = "application/octet-stream"),
     responses(
         (status = 200, description = "Proxied response"),
+        (status = 401, description = "Not authenticated", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "The credential has limited scopes or a repository restriction: remote instances need a password or SSO sign-in (a session or basic auth), or a token with the `*` or `admin` scope and no repository restriction (GHSA-5xp5-jrw2-8334)", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -601,6 +731,8 @@ async fn proxy_post(
     request_body(content = inline(String), content_type = "application/octet-stream"),
     responses(
         (status = 200, description = "Proxied response"),
+        (status = 401, description = "Not authenticated", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "The credential has limited scopes or a repository restriction: remote instances need a password or SSO sign-in (a session or basic auth), or a token with the `*` or `admin` scope and no repository restriction (GHSA-5xp5-jrw2-8334)", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -638,6 +770,8 @@ async fn proxy_put(
     request_body(content = inline(String), content_type = "application/octet-stream"),
     responses(
         (status = 200, description = "Proxied response"),
+        (status = 401, description = "Not authenticated", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "The credential has limited scopes or a repository restriction: remote instances need a password or SSO sign-in (a session or basic auth), or a token with the `*` or `admin` scope and no repository restriction (GHSA-5xp5-jrw2-8334)", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -674,6 +808,8 @@ async fn proxy_patch(
     ),
     responses(
         (status = 200, description = "Proxied response"),
+        (status = 401, description = "Not authenticated", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "The credential has limited scopes or a repository restriction: remote instances need a password or SSO sign-in (a session or basic auth), or a token with the `*` or `admin` scope and no repository restriction (GHSA-5xp5-jrw2-8334)", body = crate::api::openapi::ErrorResponse),
     ),
     security(("bearer_auth" = []))
 )]
@@ -1138,6 +1274,10 @@ mod tests {
             "api/v1/instances/".to_string(),
             format!("api//v1/Instances/{id}"),
             "api/V1/INSTANCES".to_string(),
+            // Decoded once by the router, once more by the remote.
+            format!("api/v1/%69nstances/{id}/proxy/health"),
+            format!("api/v1%2Finstances/{id}"),
+            "api/v1/instances ".to_string(),
         ] {
             let err = validate_proxy_path(&path).expect_err(&path);
             assert!(
@@ -1147,9 +1287,41 @@ mod tests {
         }
     }
 
+    /// Every spelling URL parsing folds is refused, whatever stands around it.
+    /// `api/v1/./instances/x` reached the remote's relay past the check above.
+    #[test]
+    fn test_validate_proxy_path_refuses_every_dot_segment() {
+        for path in [
+            "api/v1/./instances/x",
+            "api/v1/%2e/instances/x",
+            "api/v1/x/../instances/x",
+            "api/v1/x/%2e%2e/instances/x",
+            "api/v1/x/.%2E/instances/x",
+            "api/v1/x/%252e%252e/instances/x",
+            "api/v1/x%2f..%2finstances/x",
+            "api/../admin",
+            "health/..",
+            "api/v1/x/.. ",
+            // Not a dot segment as written, but one, or a cut, to the parser.
+            "api/v1/x\\..\\instances",
+            "api/v1/.\t./instances/x",
+            "api/v1/instances?x",
+            "api/v1/instances#x",
+        ] {
+            assert!(
+                matches!(validate_proxy_path(path), Err(AppError::Validation(_))),
+                "{path:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_validate_proxy_path_still_allows_regular_paths() {
         for path in [
+            // Dots inside a name, and an escape meant for the remote.
+            "api/v1/repositories/my..repo",
+            "api/v1/repositories/r/artifacts/a%2Fb-1.0..tgz",
+            "api/v1/repositories/r/artifacts/.hidden/x%3Fy",
             "api/v1/repositories",
             "/api/v1/repositories/my-repo",
             "api/v1/instances-stats",
@@ -1213,6 +1385,53 @@ mod tests {
         .expect("request builds");
         assert!(req.headers().get("content-type").is_none());
         assert_eq!(req.url().query(), Some("page=2"));
+    }
+
+    /// GHSA-5xp5-jrw2-8334: only a credential with no action ceiling and no
+    /// repository restriction may use the remote-instance surface.
+    #[test]
+    fn remote_instances_need_an_unrestricted_credential() {
+        use crate::models::access_scope::AccessScope;
+        let auth = |scopes: Option<&[&str]>, repos: AccessScope| AuthExtension {
+            scopes: scopes.map(|s| s.iter().map(|s| s.to_string()).collect()),
+            allowed_repo_ids: repos,
+            is_api_token: scopes.is_some(),
+            ..crate::api::handlers::test_db_helpers::make_auth(Uuid::nil(), "u")
+        };
+        let restricted = || AccessScope::Restricted(vec![Uuid::new_v4()]);
+        for (scopes, ok) in [
+            (None, true),
+            (Some(&["*"][..]), true),
+            (Some(&["admin"][..]), true),
+            (Some(&["read:artifacts"][..]), false),
+            (Some(&["write:artifacts"][..]), false),
+            (
+                Some(
+                    &[
+                        "read:artifacts",
+                        "write:artifacts",
+                        "read:repositories",
+                        "write:repositories",
+                    ][..],
+                ),
+                false,
+            ),
+            (Some(&["write"][..]), false),
+        ] {
+            assert_eq!(
+                may_use_remote_instances(&auth(scopes, AccessScope::Admin)),
+                ok,
+                "scopes {scopes:?}, no repository restriction"
+            );
+            assert!(
+                !may_use_remote_instances(&auth(scopes, restricted())),
+                "scopes {scopes:?} with a repository restriction"
+            );
+        }
+        assert!(!may_use_remote_instances(&auth(
+            None,
+            AccessScope::Restricted(Vec::new())
+        )));
     }
 
     // -----------------------------------------------------------------------
@@ -1403,5 +1622,504 @@ mod tests {
         assert_eq!(h.get("link").unwrap(), "</api/v1/x?page=2>; rel=\"next\"");
         assert!(h.get("set-cookie").is_none());
         assert!(h.get("location").is_none());
+    }
+}
+
+/// GHSA-5xp5-jrw2-8334: the remote-instance surface sends the owner's stored
+/// remote API key, so a narrowed credential must not reach it. Router-level:
+/// every request goes through `create_router`, so `auth_middleware` on the
+/// `/instances` nest and the token-mint route are the production ones. The
+/// remote is a wiremock server on the host's non-loopback address
+/// (`validate_outbound_url` refuses loopback when the owner registers it),
+/// allow-listed for the test by `tdh::non_loopback_mock_server`.
+#[cfg(ak_test_shard = "router")]
+#[cfg(test)]
+mod relay_credential_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use uuid::Uuid;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const REMOTE_KEY: &str = "REMOTE-KEY-stored-by-owner";
+
+    struct Rig {
+        pool: sqlx::PgPool,
+        app: axum::Router,
+        user_id: Uuid,
+        username: String,
+        /// `Bearer <JWT>` for the owner's interactive session.
+        jwt: String,
+        instance_id: Uuid,
+        upstream: MockServer,
+        _no_proxy: tdh::NoProxyGuard,
+        _ssrf: tdh::SsrfTestAllowlistGuard,
+        dir: std::path::PathBuf,
+        repos: Vec<Uuid>,
+    }
+
+    async fn call(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        auth: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let mut b = Request::builder().method(method).uri(uri);
+        if !auth.is_empty() {
+            b = b.header("authorization", auth);
+        }
+        let body = match body {
+            Some(v) => {
+                b = b.header("content-type", "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let (status, bytes) = tdh::send(app.clone(), b.body(body).expect("request")).await;
+        (
+            status,
+            String::from_utf8_lossy(&bytes).chars().take(300).collect(),
+        )
+    }
+
+    impl Rig {
+        async fn new() -> Option<Self> {
+            let pool = tdh::try_pool().await?;
+            let (upstream, ssrf) = tdh::non_loopback_mock_server().await;
+            let no_proxy = tdh::pin_no_proxy(&upstream);
+            Mock::given(wiremock::matchers::any())
+                .respond_with(ResponseTemplate::new(200).set_body_string("remote-ok"))
+                .mount(&upstream)
+                .await;
+            let (user_id, username) = tdh::create_user(&pool).await;
+            let dir = std::env::temp_dir().join(format!("relay-cred-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("storage dir");
+            let state = tdh::build_state(pool.clone(), dir.to_str().unwrap());
+            let jwt = tdh::bearer_for(&state, user_id).await;
+            let app = crate::api::routes::create_router(state);
+            // The owner registers the remote through the API, as the UI does.
+            let (status, body) = call(
+                &app,
+                "POST",
+                "/api/v1/instances",
+                &jwt,
+                Some(serde_json::json!({
+                    "name": "relay-remote",
+                    "url": upstream.uri(),
+                    "api_key": REMOTE_KEY,
+                })),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "control: the owner's session registers the remote: {body}"
+            );
+            let instance_id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .expect("instance id");
+            Some(Self {
+                pool,
+                app,
+                user_id,
+                username,
+                jwt,
+                instance_id,
+                upstream,
+                _no_proxy: no_proxy,
+                _ssrf: ssrf,
+                dir,
+                repos: Vec::new(),
+            })
+        }
+
+        /// Mint an API token for the owner through `POST /api/v1/auth/tokens`
+        /// with the owner's session.
+        async fn mint(&self, body: serde_json::Value) -> String {
+            let (status, text) = call(
+                &self.app,
+                "POST",
+                "/api/v1/auth/tokens",
+                &self.jwt,
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "setup: mint {body} -> {text}");
+            let token = serde_json::from_str::<serde_json::Value>(&text).unwrap()["token"]
+                .as_str()
+                .expect("token")
+                .to_string();
+            format!("Bearer {token}")
+        }
+
+        /// Exchange the API token in `bearer` for a JWT through the OCI token
+        /// endpoint (`GET /v2/token`, Basic `<user>:<token>`), as `docker
+        /// login` does. The JWT carries the token's scope ceiling.
+        async fn exchange(&self, bearer: &str) -> String {
+            use base64::Engine;
+            let token = bearer.strip_prefix("Bearer ").expect("bearer");
+            let basic = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{token}", self.username));
+            // Not `call`: it shortens the body, and the JWT is longer.
+            let req = Request::builder()
+                .method("GET")
+                .uri("/v2/token")
+                .header("authorization", format!("Basic {basic}"))
+                .body(Body::empty())
+                .expect("request");
+            let (status, bytes) = tdh::send(self.app.clone(), req).await;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            assert_eq!(status, StatusCode::OK, "setup: /v2/token -> {text}");
+            let jwt = serde_json::from_str::<serde_json::Value>(&text).unwrap()["token"]
+                .as_str()
+                .expect("token in /v2/token response")
+                .to_string();
+            format!("Bearer {jwt}")
+        }
+
+        /// A single-use download ticket minted by the owner's session.
+        async fn ticket(&self) -> String {
+            let (status, text) = call(
+                &self.app,
+                "POST",
+                "/api/v1/auth/ticket",
+                &self.jwt,
+                Some(serde_json::json!({"purpose": "relay-test"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "setup: mint ticket -> {text}");
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["ticket"]
+                .as_str()
+                .expect("ticket")
+                .to_string()
+        }
+
+        /// `(method, path, Authorization)` of every request the remote
+        /// received after the first `skip`.
+        async fn seen_since(&self, skip: usize) -> Vec<(String, String, String)> {
+            self.upstream
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .skip(skip)
+                .map(|r| {
+                    let auth = r
+                        .headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    (r.method.to_string(), r.url.path().to_string(), auth)
+                })
+                .collect()
+        }
+
+        async fn seen_count(&self) -> usize {
+            self.upstream
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .len()
+        }
+
+        async fn instance_rows(&self) -> i64 {
+            sqlx::query_scalar("SELECT COUNT(*) FROM remote_instances WHERE user_id = $1")
+                .bind(self.user_id)
+                .fetch_one(&self.pool)
+                .await
+                .expect("count instances")
+        }
+
+        async fn cleanup(self) {
+            let _ = sqlx::query("DELETE FROM remote_instances WHERE user_id = $1")
+                .bind(self.user_id)
+                .execute(&self.pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM api_tokens WHERE user_id = $1")
+                .bind(self.user_id)
+                .execute(&self.pool)
+                .await;
+            for repo in &self.repos {
+                let _ = sqlx::query("DELETE FROM role_assignments WHERE repository_id = $1")
+                    .bind(repo)
+                    .execute(&self.pool)
+                    .await;
+                let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+                    .bind(repo)
+                    .execute(&self.pool)
+                    .await;
+            }
+            tdh::cleanup_user(&self.pool, self.user_id).await;
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Every route on the nest, as `(method, uri, body)`: the relay with each
+    /// verb it accepts (through `instance_id`) and the registry (list,
+    /// register, and delete of `doomed_id`, so that a delete that goes
+    /// through does not take the relayed instance with it).
+    fn surface(
+        instance_id: Uuid,
+        doomed_id: Uuid,
+    ) -> Vec<(&'static str, String, Option<serde_json::Value>)> {
+        let proxy = format!("/api/v1/instances/{instance_id}/proxy");
+        vec![
+            ("GET", "/api/v1/instances".into(), None),
+            (
+                "POST",
+                "/api/v1/instances".into(),
+                Some(serde_json::json!({
+                    "name": "second", "url": "https://remote.example", "api_key": "k",
+                })),
+            ),
+            ("DELETE", format!("/api/v1/instances/{doomed_id}"), None),
+            ("GET", format!("{proxy}/api/v1/repositories"), None),
+            (
+                "POST",
+                format!("{proxy}/api/v1/repositories"),
+                Some(serde_json::json!({"key": "via-relay", "name": "x",
+                    "format": "generic", "repo_type": "local"})),
+            ),
+            (
+                "PUT",
+                format!("{proxy}/api/v1/repositories/target"),
+                Some(serde_json::json!({"description": "overwritten via relay"})),
+            ),
+            (
+                "PATCH",
+                format!("{proxy}/api/v1/repositories/target"),
+                Some(serde_json::json!({"description": "patched via relay"})),
+            ),
+            (
+                "DELETE",
+                format!("{proxy}/api/v1/repositories/target"),
+                None,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn narrowed_tokens_cannot_use_remote_instances() {
+        let Some(mut rig) = Rig::new().await else {
+            return;
+        };
+        let (repo_id, _repo_key, repo_dir) = tdh::create_repo(&rig.pool, "local", "generic").await;
+        tdh::grant_repo_access(&rig.pool, repo_id, rig.user_id).await;
+        rig.repos.push(repo_id);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+
+        let read_only = rig
+            .mint(serde_json::json!({"name": "ro", "scopes": ["read:artifacts"]}))
+            .await;
+        let exchanged = rig.exchange(&read_only).await;
+        let tokens = [
+            ("read:artifacts", read_only),
+            (
+                "JWT exchanged from the read:artifacts token via /v2/token",
+                exchanged,
+            ),
+            (
+                "write:artifacts restricted to one repository",
+                rig.mint(serde_json::json!({
+                    "name": "restricted",
+                    "scopes": ["write:artifacts"],
+                    "repo_selector": {"match_repos": [repo_id]},
+                }))
+                .await,
+            ),
+            (
+                "read/write artifacts and repositories, unrestricted",
+                rig.mint(serde_json::json!({
+                    "name": "broad",
+                    "scopes": ["read:artifacts", "write:artifacts",
+                               "read:repositories", "write:repositories"],
+                }))
+                .await,
+            ),
+        ];
+        let proxy = format!("/api/v1/instances/{}/proxy", rig.instance_id);
+
+        // Control: the owner's session lists, and relays a GET and a DELETE
+        // with the stored key.
+        let (s, b) = call(&rig.app, "GET", "/api/v1/instances", &rig.jwt, None).await;
+        assert_eq!(s, StatusCode::OK, "control: session lists instances: {b}");
+        let before = rig.seen_count().await;
+        for method in ["GET", "DELETE"] {
+            let uri = format!("{proxy}/api/v1/repositories/control");
+            let (s, b) = call(&rig.app, method, &uri, &rig.jwt, None).await;
+            println!("[session] {method} {uri} -> {s} {b}");
+            assert_eq!(s, StatusCode::OK, "control: session relays {method}: {b}");
+        }
+        let seen = rig.seen_since(before).await;
+        assert_eq!(
+            seen.iter().map(|(m, _, _)| m.as_str()).collect::<Vec<_>>(),
+            ["GET", "DELETE"],
+            "control: the session's relays reach the remote: {seen:?}"
+        );
+        assert!(seen
+            .iter()
+            .all(|(_, _, a)| a == &format!("Bearer {REMOTE_KEY}")));
+
+        // Control: each token authenticates, and the read-only one cannot
+        // mint a write token (its ceiling holds elsewhere).
+        for (label, token) in &tokens {
+            let (s, b) = call(&rig.app, "GET", "/api/v1/repositories", token, None).await;
+            assert_eq!(
+                s,
+                StatusCode::OK,
+                "control: {label} token authenticates: {b}"
+            );
+        }
+        let (s, _) = call(
+            &rig.app,
+            "POST",
+            "/api/v1/auth/tokens",
+            &tokens[0].1,
+            Some(serde_json::json!({"name": "up", "scopes": ["write:artifacts"]})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "control: read-only mint ceiling");
+
+        // The finding: every route on the nest, with each narrowed token.
+        let mut wrong = Vec::new();
+        for (i, (label, token)) in tokens.iter().enumerate() {
+            let doomed = super::RemoteInstanceService::create(
+                &rig.pool,
+                rig.user_id,
+                &format!("doomed-{i}"),
+                "https://remote.example",
+                "k",
+            )
+            .await
+            .expect("second instance")
+            .id;
+            let rows = rig.instance_rows().await;
+            for (method, uri, body) in surface(rig.instance_id, doomed) {
+                let before = rig.seen_count().await;
+                let (s, b) = call(&rig.app, method, &uri, token, body).await;
+                let seen = rig.seen_since(before).await;
+                println!("[{label}] {method} {uri} -> {s} {b}; remote saw {seen:?}");
+                if s != StatusCode::FORBIDDEN || !seen.is_empty() {
+                    wrong.push(format!(
+                        "[{label}] {method} {uri} -> {s}; remote saw {seen:?}"
+                    ));
+                }
+            }
+            let rows_after = rig.instance_rows().await;
+            if rows_after != rows {
+                wrong.push(format!(
+                    "[{label}] the owner's instance rows went from {rows} to {rows_after}"
+                ));
+            }
+        }
+
+        // A download ticket (`?ticket=`, no Authorization header) carries
+        // `read:artifacts`: refused by this surface's gate on GET, and by
+        // `auth_middleware` on every other method (tickets are read-only).
+        let doomed = super::RemoteInstanceService::create(
+            &rig.pool,
+            rig.user_id,
+            "doomed-ticket",
+            "https://remote.example",
+            "k",
+        )
+        .await
+        .expect("second instance")
+        .id;
+        let rows = rig.instance_rows().await;
+        for (method, uri, body) in surface(rig.instance_id, doomed) {
+            let ticket = rig.ticket().await;
+            let uri = format!("{uri}?ticket={ticket}");
+            let before = rig.seen_count().await;
+            let (s, b) = call(&rig.app, method, &uri, "", body).await;
+            let seen = rig.seen_since(before).await;
+            println!("[download ticket] {method} {uri} -> {s} {b}; remote saw {seen:?}");
+            let refused = if method == "GET" {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            if s != refused || !seen.is_empty() {
+                wrong.push(format!(
+                    "[download ticket] {method} {uri} -> {s} (want {refused}); remote saw {seen:?}"
+                ));
+            }
+        }
+        let rows_after = rig.instance_rows().await;
+        if rows_after != rows {
+            wrong.push(format!(
+                "[download ticket] the owner's instance rows went from {rows} to {rows_after}"
+            ));
+        }
+        rig.cleanup().await;
+        assert!(
+            wrong.is_empty(),
+            "a narrowed token must get 403 on every /api/v1/instances route, nothing \
+             may reach the remote and no instance row may change: {wrong:#?}"
+        );
+    }
+
+    /// A token whose scopes grant everything (`*`, which only an admin can
+    /// mint) still uses the relay; the same token restricted to one
+    /// repository does not.
+    #[tokio::test]
+    async fn wildcard_token_uses_the_relay_unless_repository_restricted() {
+        let Some(mut rig) = Rig::new().await else {
+            return;
+        };
+        sqlx::query("UPDATE users SET is_admin = true WHERE id = $1")
+            .bind(rig.user_id)
+            .execute(&rig.pool)
+            .await
+            .expect("make the owner an admin");
+        let (repo_id, _key, repo_dir) = tdh::create_repo(&rig.pool, "local", "generic").await;
+        rig.repos.push(repo_id);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let wildcard = rig
+            .mint(serde_json::json!({"name": "all", "scopes": ["*"]}))
+            .await;
+        let wildcard_restricted = rig
+            .mint(serde_json::json!({
+                "name": "all-one-repo",
+                "scopes": ["*"],
+                "repo_selector": {"match_repos": [repo_id]},
+            }))
+            .await;
+        let uri = format!(
+            "/api/v1/instances/{}/proxy/api/v1/repositories",
+            rig.instance_id
+        );
+
+        let before = rig.seen_count().await;
+        let (s, b) = call(
+            &rig.app,
+            "POST",
+            &uri,
+            &wildcard,
+            Some(serde_json::json!({})),
+        )
+        .await;
+        let seen = rig.seen_since(before).await;
+        println!("[*] POST {uri} -> {s} {b}; remote saw {seen:?}");
+        let (ls, _) = call(&rig.app, "GET", "/api/v1/instances", &wildcard, None).await;
+
+        let before_r = rig.seen_count().await;
+        let (rs, rb) = call(&rig.app, "GET", &uri, &wildcard_restricted, None).await;
+        let seen_r = rig.seen_since(before_r).await;
+        println!("[* restricted] GET {uri} -> {rs} {rb}; remote saw {seen_r:?}");
+        rig.cleanup().await;
+
+        assert_eq!(s, StatusCode::OK, "a `*` token relays: {b}");
+        assert_eq!(seen.len(), 1, "the `*` token's POST reached the remote");
+        assert_eq!(ls, StatusCode::OK, "a `*` token lists instances");
+        assert_eq!(
+            rs,
+            StatusCode::FORBIDDEN,
+            "repository restriction binds: {rb}"
+        );
+        assert!(seen_r.is_empty(), "nothing reached the remote: {seen_r:?}");
     }
 }

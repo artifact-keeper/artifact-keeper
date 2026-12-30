@@ -47,6 +47,9 @@ does not apply, rather than ignoring them: a non-empty
 `curation_default_action` other than `allow`. Set those with `PATCH` after
 creating the repository.
 
+`PATCH` refuses `curation_enabled: true` with `400` on a Remote or Virtual
+repository whose format does not apply curation rules (Go, for example).
+
 ## Where a hold came from
 
 `artifacts.quarantine_source` (migration 299) records the origin of a hosted

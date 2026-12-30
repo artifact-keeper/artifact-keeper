@@ -253,6 +253,27 @@ pub async fn remember_listing(key: ListingMemoKey, filtered: bytes::Bytes) -> by
     LISTINGS.entry(key).or_insert(filtered).await.into_value()
 }
 
+/// [`remember_listing`] for a pass that noted `epoch`
+/// ([`crate::services::age_gate_service::decision_epoch`]) before it read the
+/// gate state. A listing filtered before a decision is served once and not
+/// kept. Checked again after the insert: a decision that lands later still
+/// moves the epoch before it drops the listings, so it covers the entry.
+pub async fn remember_listing_since(
+    epoch: u64,
+    key: ListingMemoKey,
+    filtered: bytes::Bytes,
+) -> bytes::Bytes {
+    use crate::services::age_gate_service::decision_epoch;
+    if decision_epoch() != epoch {
+        return filtered;
+    }
+    let kept = remember_listing(key.clone(), filtered).await;
+    if decision_epoch() != epoch {
+        LISTINGS.invalidate(&key).await;
+    }
+    kept
+}
+
 /// The passes in flight per memo key (#6284). A pass holds its key's lock
 /// from the memo check to the memo store, so a concurrent pass over the same
 /// document waits and then serves what the first one stored, instead of
@@ -571,6 +592,33 @@ mod tests {
         assert!(memo_listing(&key(mine)).await.is_none());
         assert_eq!(memo_listing(&key(other)).await, Some(doc));
         forget_listing(&key(other)).await;
+    }
+
+    /// A listing filtered before a decision is not kept after it; one filtered
+    /// since is.
+    #[tokio::test]
+    async fn listing_filtered_before_a_decision_is_not_kept() {
+        use crate::services::age_gate_service::{decision_epoch, forget_decision_memos};
+        let repo = Uuid::new_v4();
+        let key = ListingMemoKey::new(
+            repo,
+            "http://up/",
+            "g/a/maven-metadata.xml",
+            7,
+            "upstream_publish_time",
+            b"<metadata/>",
+        );
+        let doc = bytes::Bytes::from_static(b"listing");
+
+        let before = decision_epoch();
+        forget_decision_memos(Some(repo), Some(&[]));
+        let served = remember_listing_since(before, key.clone(), doc.clone()).await;
+        assert_eq!(served, doc, "the pass still answers its own request");
+        assert!(memo_listing(&key).await.is_none());
+
+        remember_listing_since(decision_epoch(), key.clone(), doc.clone()).await;
+        assert_eq!(memo_listing(&key).await, Some(doc), "control");
+        forget_listing(&key).await;
     }
 
     #[test]

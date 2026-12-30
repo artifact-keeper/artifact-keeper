@@ -15,8 +15,10 @@ Kubernetes Service, an ingress or any other load balancer, set 5-10 s (see
 | Phase | Starts | `/readyz` | `/livez`, `/health` | Requests | Background workers |
 |---|---|---|---|---|---|
 | Drain | the stop signal | `503`, `failing: ["shutting_down"]` | unchanged | served normally, new and in flight | claim no new work (see below) |
-| Close | `SHUTDOWN_DRAIN_SECS` later | not reachable | not reachable | in-flight requests finish; no new connections | leases released |
-| Exit | the last in-flight request finishes | | | | |
+| Close | `SHUTDOWN_DRAIN_SECS` later | not reachable | not reachable | in-flight requests finish; no new connections; connections with no request in flight are closed | leases released |
+| Exit | the last in-flight request finishes (at most 1 s later for a client that has sent part of a request head) | | | | |
+
+When the listeners close, an HTTP/1 connection with no request in flight and no response left to write is closed at once: an idle keep-alive connection, and one on which the client has sent nothing yet (a reverse proxy that connects ahead of its next request, a browser's spare connection, a port check). A connection that holds part of a request head gets 1 s to send the rest, and the request is served if it does. HTTP/2 connections get a GOAWAY and close once their streams are done. The HTTP and metrics listeners both do this, so `HTTP_HEADER_READ_TIMEOUT_SECS` does not lengthen a stop (#7510).
 
 While draining, `/readyz` answers at once without probing anything: every
 check and dependency reads `not_checked`.
@@ -84,7 +86,7 @@ The drain only helps if the load balancer stops sending traffic within it,
 and the whole shutdown has to finish before the platform kills the process:
 
 ```text
-grace period  >  preStop hook (if any)  +  SHUTDOWN_DRAIN_SECS  +  longest request  +  telemetry flush (up to 5 s with OTLP)
+grace period  >  preStop hook (if any)  +  SHUTDOWN_DRAIN_SECS  +  max(longest request, 1 s)  +  telemetry flush (up to 5 s with OTLP)
 ```
 
 - **Behind a Kubernetes Service or ingress**: endpoint removal reaches
@@ -98,6 +100,7 @@ grace period  >  preStop hook (if any)  +  SHUTDOWN_DRAIN_SECS  +  longest reque
   uploads must finish: for example a 10 s drain plus uploads of up to 2
   minutes needs at least 135 s, say 150. When the grace period runs out the
   kubelet sends SIGKILL, and the requests still in flight are cut.
+- **`HTTP_HEADER_READ_TIMEOUT_SECS`** is not part of the sum: a connection still waiting for a request head is closed on the stop, after at most 1 s for a part-sent head (#7510). Before 1.14.0 the stop waited for that timeout, so a value above the grace period ended in a SIGKILL.
 - **A preStop hook** is no longer needed for this. If one is configured (a
   `sleep 5`, say), the drain starts after it, because SIGTERM is only sent
   when the hook returns; the two add up, so either keep the hook and lower
