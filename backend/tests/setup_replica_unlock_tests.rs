@@ -7,11 +7,11 @@
 //! surfaces as a login failure right after the admin set their new
 //! password.
 //!
-//! The fix makes the DB row (`users.must_change_password` on the admin
-//! account) the authority: while a replica's local flag still says setup
-//! is pending, the setup guard and the status endpoint re-check the DB and
-//! latch the flag to `false` once the DB confirms completion. On DB errors
-//! the lock is kept (fail closed).
+//! The fix makes the DB row (`users.must_change_password`, and since #7430
+//! `users.setup_pending`, on the admin account) the authority: while a
+//! replica's local flag still says setup is pending, the setup guard and the
+//! status endpoint re-check the DB and latch the flag to `false` once the DB
+//! confirms completion. On DB errors the lock is kept (fail closed).
 //!
 //! These tests require PostgreSQL with all migrations applied:
 //!
@@ -118,7 +118,8 @@ fn mint_admin_jwt(auth_service: &AuthService, user_id: Uuid, username: &str) -> 
 }
 
 /// Insert a bootstrap-style local admin named `username`: `is_admin = true`,
-/// `must_change_password = true`, known "initialization" password.
+/// `must_change_password = true`, `setup_pending = true`, known
+/// "initialization" password.
 async fn insert_pending_admin(pool: &PgPool, username: &str) -> (Uuid, String) {
     let id = Uuid::new_v4();
     let pw_hash = AuthService::hash_password(INIT_PASSWORD)
@@ -128,8 +129,8 @@ async fn insert_pending_admin(pool: &PgPool, username: &str) -> (Uuid, String) {
         r#"
         INSERT INTO users (id, username, email, password_hash, auth_provider,
                            is_admin, is_active, must_change_password,
-                           failed_login_attempts, password_changed_at)
-        VALUES ($1, $2, $3, $4, 'local', true, true, true, 0,
+                           setup_pending, failed_login_attempts, password_changed_at)
+        VALUES ($1, $2, $3, $4, 'local', true, true, true, true, 0,
                 NOW() - INTERVAL '60 seconds')
         "#,
     )

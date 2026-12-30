@@ -252,7 +252,8 @@ services:
       # ADMIN_PASSWORD: set this to skip first-boot setup lock.
       # If unset, a random password is generated and written to
       # /data/storage/admin.password, and regenerated on boot while that file
-      # is missing and the password has not been changed.
+      # is missing and initial setup is unfinished, i.e. until the password is
+      # changed for the first time. A later reset is never undone by a boot.
       # Read it with: docker exec artifact-keeper-backend cat /data/storage/admin.password
       # Applied only when the admin account is FIRST created (#4313): editing
       # it afterwards changes nothing (the backend logs that it is ignored).
