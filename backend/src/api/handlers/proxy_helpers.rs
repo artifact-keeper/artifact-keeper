@@ -1573,6 +1573,33 @@ pub(crate) fn apply_stale_markers(
     builder
 }
 
+/// [`apply_stale_markers`] for a response that is already built, such as a
+/// document a handler rendered from a rewritten or merged body (#7399). A
+/// `None` marker leaves `response` untouched.
+pub(crate) fn mark_stale_response(response: &mut Response, stale_since: Option<DateTime<Utc>>) {
+    let Some(since) = stale_since else {
+        return;
+    };
+    let headers = response.headers_mut();
+    headers.append(
+        axum::http::header::WARNING,
+        axum::http::HeaderValue::from_static(STALE_WARNING),
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&since.to_rfc3339()) {
+        headers.insert(STALE_SINCE_HEADER, value);
+    }
+}
+
+/// The `X-AK-Stale-Since` instant a response was marked with, if any (#7399),
+/// for a caller that re-renders or stores a response built by another handler
+/// and must keep its marker.
+pub(crate) fn stale_since_of(response: &Response) -> Option<DateTime<Utc>> {
+    let value = response.headers().get(STALE_SINCE_HEADER)?.to_str().ok()?;
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|since| since.with_timezone(&Utc))
+}
+
 /// Build the 200 response for buffered upstream metadata that is forwarded
 /// VERBATIM (#3260, the shared form of Maven's #3211 `forward_root_verbatim`).
 ///
@@ -2070,10 +2097,12 @@ pub async fn proxy_fetch_capped_family_reserved_in(
     }
 }
 
-/// Budget-reserving sibling of [`proxy_fetch_capped_with_cache_key_and_accept`]
-/// (#2684). See [`proxy_fetch_capped_budgeted`] for the reservation semantics;
-/// used by the PyPI simple-index proxy, which negotiates the PEP 691 JSON
-/// representation under a format-qualified cache key.
+/// Budget-reserving sibling of
+/// [`proxy_fetch_capped_with_cache_key_and_accept_encoded`] (#2684). See
+/// [`proxy_fetch_capped_budgeted`] for the reservation semantics; used by the
+/// npm packument proxy under the decoded `@scope/name` cache key. The body
+/// keeps its `stale_since`, so a handler that rewrites it can still mark a
+/// `stale-if-error` serve with [`mark_stale_response`] (#7399).
 #[allow(clippy::too_many_arguments)]
 pub async fn proxy_fetch_capped_with_cache_key_and_accept_budgeted(
     proxy_service: &ProxyService,
@@ -2084,9 +2113,9 @@ pub async fn proxy_fetch_capped_with_cache_key_and_accept_budgeted(
     cache_path: &str,
     accept: Option<&str>,
     max: usize,
-) -> Result<(Bytes, Option<String>, OwnedSemaphorePermit), Response> {
+) -> Result<(CachedBody, OwnedSemaphorePermit), Response> {
     let permit = proxy_metadata_budget().reserve(max).await;
-    let (content, content_type) = proxy_fetch_capped_with_cache_key_and_accept(
+    let body = proxy_fetch_capped_with_cache_key_and_accept_encoded(
         proxy_service,
         repo_id,
         repo_key,
@@ -2097,7 +2126,7 @@ pub async fn proxy_fetch_capped_with_cache_key_and_accept_budgeted(
         max,
     )
     .await?;
-    Ok((content, content_type, permit))
+    Ok((body, permit))
 }
 
 /// [`proxy_fetch_capped_with_cache_key_and_accept_budgeted`] for a document
@@ -3489,39 +3518,12 @@ pub async fn proxy_fetch_capped_with_cache_key_encoded_format(
 }
 
 /// Byte-ceiling-bounded sibling of [`proxy_fetch_with_cache_key_and_accept`]
-/// (#1608 Phase 4b / #2181). See [`proxy_fetch_capped`] for the `max` semantics.
-#[allow(clippy::too_many_arguments)]
-pub async fn proxy_fetch_capped_with_cache_key_and_accept(
-    proxy_service: &ProxyService,
-    repo_id: Uuid,
-    repo_key: &str,
-    upstream_url: &str,
-    fetch_path: &str,
-    cache_path: &str,
-    accept: Option<&str>,
-    max: usize,
-) -> Result<(Bytes, Option<String>), Response> {
-    let body = proxy_fetch_capped_with_cache_key_and_accept_encoded(
-        proxy_service,
-        repo_id,
-        repo_key,
-        upstream_url,
-        fetch_path,
-        cache_path,
-        accept,
-        max,
-    )
-    .await?;
-    let (content, content_type, _encoding) = body.into_parts();
-    Ok((content, content_type))
-}
-
-/// As [`proxy_fetch_capped_with_cache_key_and_accept`], but also reports the
-/// upstream `Content-Encoding` so a handler that forwards the buffered bytes can
-/// declare the coding. Needed because the shared HTTP client no longer lets
-/// reqwest decode upstream bodies, so a buffered metadata document may arrive
-/// content coded (object stores return a stored coding regardless of
-/// `Accept-Encoding`).
+/// (#1608 Phase 4b / #2181), reporting the upstream `Content-Encoding` so a
+/// handler that forwards the buffered bytes can declare the coding. Needed
+/// because the shared HTTP client no longer lets reqwest decode upstream
+/// bodies, so a buffered metadata document may arrive content coded (object
+/// stores return a stored coding regardless of `Accept-Encoding`). See
+/// [`proxy_fetch_capped`] for the `max` semantics.
 #[allow(clippy::too_many_arguments)]
 pub async fn proxy_fetch_capped_with_cache_key_and_accept_encoded(
     proxy_service: &ProxyService,
