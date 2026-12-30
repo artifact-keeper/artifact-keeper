@@ -831,7 +831,7 @@ pub async fn pin(
         name,
         version,
         STATUS_APPROVED,
-        true,
+        mcp_remote::ANY_STATUS,
         reason.unwrap_or("pinned version approved"),
         &serde_json::json!({"kind": "mcp_version"}),
         None,

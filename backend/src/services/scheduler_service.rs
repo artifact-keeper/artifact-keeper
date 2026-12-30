@@ -582,6 +582,34 @@ impl ScheduledJob for McpIntrospectionJob {
     }
 }
 
+/// Rules whose target row is gone (#7228): artifact rules after a hard
+/// delete, any rule restored from an older backup. DB-only and idempotent
+/// (`IdempotentDbOnly`).
+struct PermissionTargetSweepJob {
+    db: PgPool,
+}
+
+impl ScheduledJob for PermissionTargetSweepJob {
+    async fn tick(&mut self) {
+        match crate::services::permission_service::delete_rules_on_missing_targets(&self.db).await {
+            Ok(removed) => {
+                for rule in &removed {
+                    tracing::info!(
+                        rule_id = %rule.id,
+                        target_type = %rule.target_type,
+                        target_id = %rule.target_id,
+                        "Removed permission rule {} on {} {}: its target is gone",
+                        rule.id,
+                        rule.target_type,
+                        rule.target_id
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("Permission rule target sweep failed: {}", e),
+        }
+    }
+}
+
 /// API-token cache invalidation map prune.
 ///
 /// The invalidation map records when each user's API-token cache entries
@@ -1849,6 +1877,12 @@ pub fn spawn_all(
         secs(3600),
         Burst,
         TokenInvalidationPruneJob,
+    ));
+    tokio::spawn(run_on_interval(
+        secs(150),
+        secs(3600),
+        Skip,
+        PermissionTargetSweepJob { db: db.clone() },
     ));
     tokio::spawn(run_on_interval(
         secs(90),
@@ -3644,13 +3678,19 @@ async fn run_curation_sync_cycle_for(
                     // Typed dispatch (#2947): pattern + publisher_trust +
                     // popularity rules all apply, with the upstream metadata
                     // blob as the evaluation context.
+                    let version = crate::services::version_semantics::evaluated_version(
+                        &entry.format,
+                        &entry.version,
+                        entry.release.as_deref(),
+                        entry.primary_metadata.as_ref(),
+                    );
                     let eval = curation
                         .evaluate_package_typed(
                             *staging_id,
                             default_action,
                             &entry.format,
                             &entry.package_name,
-                            &entry.version,
+                            &version,
                             entry.architecture.as_deref(),
                             &entry.metadata,
                             &popularity_source,
@@ -8986,5 +9026,125 @@ mod tests {
         );
         assert!(pypi.1.is_some(), "the pypi verdict is recorded");
         assert_ne!(pypi.0, "pending", "the pypi row is decided");
+    }
+
+    /// GHSA-483p-hm66-v5qh: a version-bounded rule on a synced RPM or Debian
+    /// catalog is decided by the distribution's own ordering, epoch and
+    /// release included, by the sync and by a bulk re-evaluation alike.
+    #[tokio::test]
+    async fn test_curation_sync_orders_rpm_and_debian_versions_like_the_distribution() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (server, _allowlisted) = tdh::non_loopback_mock_server().await;
+        // (epoch, version, release), and the same versions as Debian writes them.
+        let rpms = [
+            ("1", "4.0.0~rc1", "3"),
+            ("1", "3.9.0", "7"),
+            ("1", "4.0.0", "1"),
+            ("1", "4.1.0", "1"),
+        ];
+        let packages: String = rpms
+            .iter()
+            .map(|(e, v, r)| {
+                format!(
+                    r#"<package type="rpm"><name>tls</name><arch>x86_64</arch><version epoch="{e}" ver="{v}" rel="{r}"/><checksum type="sha256" pkgid="YES">{e}{v}{r}</checksum><location href="Packages/tls-{v}-{r}.x86_64.rpm"/></package>"#
+                )
+            })
+            .collect();
+        mount_rpm_upstream(
+            &server,
+            "/rpm",
+            "repodata/primary.xml.gz",
+            gzip(
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><metadata xmlns="http://linux.duke.edu/metadata/common" packages="4">{packages}</metadata>"#
+                )
+                .as_bytes(),
+            ),
+        )
+        .await;
+        let index: String = ["3.5.4-1~deb13u1", "3.5.4~rc1-1", "3.5.4-1", "3.5.5-1"]
+            .iter()
+            .map(|v| {
+                format!(
+                    "Package: tls\nVersion: {v}\nArchitecture: amd64\nFilename: pool/main/t/tls/tls_{v}_amd64.deb\nSHA256: {v}\n\n"
+                )
+            })
+            .collect();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/deb/Packages.gz"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_bytes(gzip(index.as_bytes())),
+            )
+            .mount(&server)
+            .await;
+
+        let (user, _name) = tdh::create_user(&pool).await;
+        let svc = crate::services::curation_service::CurationService::new(pool.clone());
+        let mut wrong = Vec::new();
+        for (format, constraint, blocked) in [
+            ("rpm", "< 1:4.0.0-1", ["3.9.0", "4.0.0~rc1"]),
+            // The version alone, as the catalog lists it.
+            ("rpm", "< 4.0.0", ["3.9.0", "4.0.0~rc1"]),
+            ("debian", "< 3.5.4-1", ["3.5.4-1~deb13u1", "3.5.4~rc1-1"]),
+        ] {
+            let staging = uuid::Uuid::new_v4();
+            let upstream = format!("{}/{}", server.uri(), &format[..3]);
+            let remote =
+                seed_curation_pair_for(&pool, staging, &upstream, format, format == "rpm").await;
+            svc.create_rule(
+                Some(staging),
+                "tls",
+                constraint,
+                "*",
+                "block",
+                10,
+                "version bound",
+                "pattern",
+                &serde_json::json!({}),
+                user,
+            )
+            .await
+            .expect("create rule");
+
+            let result = run_curation_sync_cycle_for(&pool, Some(&[staging]), None).await;
+            let synced = blocked_versions(&pool, staging).await;
+            sqlx::query(
+                "UPDATE curation_packages SET status = 'pending' WHERE staging_repo_id = $1",
+            )
+            .bind(staging)
+            .execute(&pool)
+            .await
+            .expect("reset the catalog");
+            let updated = svc.re_evaluate_pending(staging, "review").await;
+            let re_evaluated = blocked_versions(&pool, staging).await;
+            delete_curation_repos(&pool, &[staging, remote]).await;
+
+            result.expect("sync");
+            assert_eq!(updated.expect("re-evaluate"), 4, "{format}: catalog size");
+            for (path, got) in [("sync", synced), ("re-evaluation", re_evaluated)] {
+                if got != blocked {
+                    wrong.push(format!(
+                        "{format} {path}: `{constraint}` blocked {got:?}, want {blocked:?}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    async fn blocked_versions(pool: &PgPool, staging_id: uuid::Uuid) -> Vec<String> {
+        let mut versions: Vec<String> = sqlx::query_scalar(
+            "SELECT version FROM curation_packages \
+             WHERE staging_repo_id = $1 AND status = 'blocked'",
+        )
+        .bind(staging_id)
+        .fetch_all(pool)
+        .await
+        .expect("read blocked versions");
+        versions.sort();
+        versions
     }
 }

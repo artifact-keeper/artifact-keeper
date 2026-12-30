@@ -227,6 +227,10 @@ for key in pypi-remote npm-remote ghcr-remote hf-remote; do
 done
 ```
 
+With `mode: explicit` the proxy may live on a private address, but its name must
+not resolve to loopback, link-local or a cloud metadata address. The backend
+checks this on every connection.
+
 **Set upstream mode and egress proxy on create.** `POST /api/v1/repositories`
 takes `upstream_mode` and `egress_proxy` (the same bodies as the two `PUT`
 routes) for a Remote, and stores them before anything else, so the

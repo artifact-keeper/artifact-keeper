@@ -616,12 +616,10 @@ pub async fn claim_flat_key_for_write(
     claim_flat_key_for_write_on(&mut conn, repository_id, storage_backend, storage_key).await
 }
 
-/// [`claim_flat_key_for_write`] on a caller-supplied connection, so the claim
-/// can be (re)asserted inside the caller's transaction. A hosted Maven
-/// publish uses this under its per-key publish lock (#4837): a failed
-/// overlapping publish of the same key may have released the claim this
-/// request relied on, and re-inserting it in the publishing transaction
-/// makes the claim commit or roll back together with the row it attributes.
+/// [`claim_flat_key_for_write`] on a caller-supplied connection. Hosted Maven
+/// publishes claim the key under the per-key lock, before writing the object.
+/// The claim commits or rolls back with the artifact row, and a waiter that
+/// times out acquiring the lock never claims the key (#7445).
 pub async fn claim_flat_key_for_write_on(
     conn: &mut sqlx::PgConnection,
     repository_id: Uuid,

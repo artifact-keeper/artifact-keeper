@@ -846,9 +846,20 @@ pub async fn rows_of(
     Ok(out)
 }
 
+/// Every status a curation row can have.
+pub const ANY_STATUS: &[&str] = &[
+    STATUS_PENDING,
+    STATUS_REVIEW,
+    STATUS_APPROVED,
+    cur::STATUS_BLOCKED,
+];
+
 /// Insert or update one MCP curation row. `metadata` is merged into the
 /// stored document (top-level members replaced); the status is written only
-/// when the row is created or `set_status` is given. Returns the row.
+/// when the row is created or its status at that moment is one of `replaces`.
+/// An administrator's decision does not take the sync lock, so a sync names
+/// the statuses it may replace instead of relying on the one it read. Returns
+/// the row, whose status is the one that holds.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_row(
     db: &PgPool,
@@ -856,7 +867,7 @@ pub async fn upsert_row(
     name: &str,
     version: &str,
     status: &str,
-    set_status: bool,
+    replaces: &[&str],
     reason: &str,
     metadata: &serde_json::Value,
     checksum: Option<&str>,
@@ -876,11 +887,15 @@ pub async fn upsert_row(
          DO UPDATE SET metadata = curation_packages.metadata || EXCLUDED.metadata, \
              checksum_sha256 = COALESCE(EXCLUDED.checksum_sha256, curation_packages.checksum_sha256), \
              upstream_updated_at = now(), \
-             status = CASE WHEN $9 THEN EXCLUDED.status ELSE curation_packages.status END, \
-             evaluation_reason = CASE WHEN $9 THEN EXCLUDED.evaluation_reason \
+             status = CASE WHEN curation_packages.status = ANY($9) THEN EXCLUDED.status \
+                           ELSE curation_packages.status END, \
+             evaluation_reason = CASE WHEN curation_packages.status = ANY($9) \
+                                      THEN EXCLUDED.evaluation_reason \
                                       ELSE curation_packages.evaluation_reason END, \
-             evaluated_by = CASE WHEN $9 THEN NULL ELSE curation_packages.evaluated_by END, \
-             evaluated_at = CASE WHEN $9 THEN now() ELSE curation_packages.evaluated_at END \
+             evaluated_by = CASE WHEN curation_packages.status = ANY($9) THEN NULL \
+                                 ELSE curation_packages.evaluated_by END, \
+             evaluated_at = CASE WHEN curation_packages.status = ANY($9) THEN now() \
+                                 ELSE curation_packages.evaluated_at END \
          RETURNING id, package_name, version, status, metadata",
     )
     .bind(repo_id)
@@ -891,7 +906,7 @@ pub async fn upsert_row(
     .bind(reason)
     .bind(metadata)
     .bind(checksum)
-    .bind(set_status)
+    .bind(replaces)
     .fetch_one(db)
     .await
     .map_err(db_err)
@@ -1259,9 +1274,9 @@ async fn mirror_status(
 }
 
 /// Changed bytes under an ingested `name@version`: keep the stored document,
-/// re-queue the version (`review` with `contentDrift`), audit. Returns
-/// whether this drift is new (a drift to the same upstream bytes is recorded
-/// once).
+/// re-queue the version (`review` with `contentDrift`), audit. A blocked
+/// version stays blocked. Returns whether this drift is new (a drift to the
+/// same upstream bytes is recorded once).
 async fn record_drift(
     run: &RunCtx<'_>,
     name: &str,
@@ -1299,7 +1314,7 @@ async fn record_drift(
         name,
         version,
         STATUS_REVIEW,
-        true,
+        &[STATUS_PENDING, STATUS_REVIEW, STATUS_APPROVED],
         "content drift: the upstream document changed under this version",
         &meta,
         Some(stored_sha),
@@ -1320,7 +1335,7 @@ async fn record_drift(
         None,
         details.clone(),
     );
-    if was_served {
+    if was_served && row.status == STATUS_REVIEW {
         audit(
             db,
             AuditAction::McpServerReopened,
@@ -1600,13 +1615,20 @@ async fn apply_page(
                     }
                 }
                 summary.names_new += 1;
+                // A row that appeared since the read keeps its status, except
+                // that a lookalike still goes to review.
+                let replaces: &[&str] = if lookalike.is_some() {
+                    &[STATUS_PENDING]
+                } else {
+                    &[]
+                };
                 let row = upsert_row(
                     &run.state.db,
                     run.repo.id,
                     name,
                     NAME_ROW_VERSION,
                     status,
-                    true,
+                    replaces,
                     &reason,
                     &meta,
                     None,
@@ -1614,7 +1636,7 @@ async fn apply_page(
                 .await?;
                 // Later names (this page or the next) are compared with it.
                 run.protected.push(name.to_string());
-                if status == STATUS_APPROVED {
+                if status == STATUS_APPROVED && row.status == STATUS_APPROVED {
                     summary.auto_approved += 1;
                     audit(
                         &run.state.db,
@@ -1630,19 +1652,20 @@ async fn apply_page(
             }
             Some(r) => {
                 let promote = r.status == STATUS_PENDING && !denied && auto_approved(&auto, name);
+                let replaces: &[&str] = if promote { &[STATUS_PENDING] } else { &[] };
                 let row = upsert_row(
                     &run.state.db,
                     run.repo.id,
                     name,
                     NAME_ROW_VERSION,
                     STATUS_APPROVED,
-                    promote,
+                    replaces,
                     "auto-approved namespace",
                     &summary_doc,
                     None,
                 )
                 .await?;
-                if promote {
+                if promote && row.status == STATUS_APPROVED {
                     fresh = true;
                     summary.auto_approved += 1;
                     audit(

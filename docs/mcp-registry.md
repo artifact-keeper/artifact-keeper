@@ -744,8 +744,9 @@ server version (in any status, `deleted` included, as long as its artifact is
 not in the trash) pins as its index or gated child digest is refused in a
 Local or Staging repository with `405` and the OCI error body
 `{"errors":[{"code":"UNSUPPORTED","message":"this manifest is pinned by a published MCP server version ..."}]}`
-(the message names no MCP repository or server). Deleting the tag is still
-allowed (the retention row keeps the manifest).
+(the message names no MCP repository or server). Any other digest can be
+deleted by an administrator only (`403 DENIED` for anyone else). Deleting the
+tag is still allowed (the retention row keeps the manifest).
 
 **A pinned digest stays pinned until the version is purged.** There is no
 override flag. The pin holds while the server version's artifact row exists
@@ -784,7 +785,7 @@ One decision function (`decide_mcp_serve`) answers every read:
 | server.json refused by scan policy or rejected | omitted | skipped | `404` plain | `404` + reason | `mcp_rejected` |
 | pinned package quarantined | omitted | skipped | `404` plain | `404` + `package`, `gate: quarantine` | `mcp_backing_artifact_blocked` |
 | pinned package refused by scan policy or rejected, or by its Remote's stored proxy-scan verdict | omitted | skipped | `404` plain | `404` + `package`, `gate: scan_policy` | `mcp_backing_artifact_blocked` |
-| pinned package younger than its Remote's age gate | omitted | skipped | `404` plain | `404` + `package`, `gate: age_gate`, `review_id`, `min_age_days`, `requested_age_days` | `mcp_age_gate_blocked` |
+| pinned package younger than its Remote's age gate, or its review rejected | omitted | skipped | `404` plain | `404` + `package`, `gate: age_gate`, `review_id`, `review_status`, `min_age_days`, `requested_age_days` | `mcp_age_gate_blocked` |
 | pinned package gone, no longer what its Virtual serves (`gate: shadowed`), or the policy changed | omitted | skipped | `404` plain | `404` + `package` | `mcp_unresolvable` |
 | a gate cannot be evaluated (database error) | omitted | `503` | `503` | `503` | `mcp_gate_unavailable` |
 
@@ -1291,7 +1292,7 @@ webhooks and delete sync tasks to push peers follow), and `isLatest` is
 recomputed. The tombstone stays, so a publish or bundle upload of the version
 still answers `409 mcp_version_exists`. A trashed server.json no longer pins
 anything, so an OCI `DELETE /v2/<name>/manifests/sha256:<digest>` of a digest
-only this version pinned is allowed again. `200` with
+only this version pinned is allowed again (for an administrator). `200` with
 `{server, version, purged: true, trashed: [paths], releasedDigests: [{repository_id, image, digest, still_pinned}]}`.
 Audited `MCP_SERVER_PURGED` (`released_digests`, `pins`, `trashed`). Restoring
 the server.json from the trash brings its pins back (the version is
@@ -1562,7 +1563,9 @@ resolving, unresolvable, or soft-deleted) is treated as missing:
   `GET /api/v1/repositories/{key}/security/scans`,
   `GET /api/v1/security/scans?repository_id=`, and, as for a missing
   artifact (an empty page), `GET /api/v1/security/artifacts/{id}/scans` and
-  `GET /api/v1/security/scans?artifact_id=`. `GET /api/v1/security/scans/{id}`
+  `GET /api/v1/security/scans?artifact_id=`. An empty page means that there
+  are no scans the caller may see, not that the artifact is clean.
+  `GET /api/v1/security/scans/{id}`
   and `/findings` answer the missing scan's `404`. The listings compute
   the set of a registry's scans a reader is served on every request (not
   shared like search's), with the same cap of 20,000 artifact rows per
@@ -1817,13 +1820,15 @@ its curation state, evaluated on every read (strongest first):
 | name `approved` | none |
 | name `pending` under `allow_with_gates` | none |
 | name `pending`/`review` (or no row) under `approval_required`; `review` under either | `curation`, `mcp_pending_review` |
-| server version younger than the Remote's age gate | `age_gate`, `mcp_age_gate_blocked` |
+| server version younger than the Remote's age gate, or its review rejected | `age_gate`, `mcp_age_gate_blocked` |
 | any of the above cannot be read (database error) | `503 mcp_gate_unavailable`, audited `MCP_GATE_UNAVAILABLE` |
 
 Then every backing-package gate applies as for a hosted version. The reason
 body (`review_id` is the curation row's id for a curation or drift hold, the
-age-gate review's id for the age gate) goes only to repository holders;
-everyone else gets the unknown-name `404`. Failing closed is a deliberate
+age-gate review's id for the age gate, with `review_status` `pending` or
+`rejected` and a `detail` to match, since the RFC 9457 `status` member is the
+HTTP status) goes only to repository holders,
+and everyone else gets the unknown-name `404`. Failing closed is a deliberate
 divergence from the npm curation seam, which fails open: this document
 decides what an agent executes.
 
@@ -2217,7 +2222,7 @@ rules (deleted versions are not holds and are not listed).
   evaluated), and always `name`, `version` and `instance`, also on a `503`
   entry, whose read body carries none of them. Members by hold: `hold` (`quarantine`, `scan_policy`,
   `backing`, `age_gate`, `unresolvable`, `resolving`, `curation`,
-  `content_drift`), `gate`, `package`, `review_id`, `min_age_days`,
+  `content_drift`), `gate`, `package`, `review_id`, `review_status`, `min_age_days`,
   `requested_age_days`, as in [What a client sees](#what-a-client-sees).
 - At most 1000 rows are gated per request; a scan stopped by that bound
   answers a `nextCursor`.

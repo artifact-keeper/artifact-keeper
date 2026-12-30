@@ -186,6 +186,37 @@ pub(crate) async fn non_loopback_mock_server() -> (wiremock::MockServer, SsrfTes
     )
 }
 
+/// Start a server on another port of `server`'s address, which is another
+/// origin, and make `server` answer `status` on two paths: `moved` redirects to
+/// `target` on the new server and `renamed` to `target` on `server` itself.
+/// The caller mounts `target`.
+pub(crate) async fn mount_redirects(
+    server: &wiremock::MockServer,
+    status: u16,
+    moved: &str,
+    renamed: &str,
+    target: &str,
+) -> wiremock::MockServer {
+    let listener =
+        std::net::TcpListener::bind((server.address().ip(), 0)).expect("bind another origin");
+    let other = wiremock::MockServer::builder()
+        .listener(listener)
+        .start()
+        .await;
+    for (from, to) in [
+        (moved, format!("{}{target}", other.uri())),
+        (renamed, target.to_string()),
+    ] {
+        wiremock::Mock::given(wiremock::matchers::path(from))
+            .respond_with(
+                wiremock::ResponseTemplate::new(status).insert_header("location", to.as_str()),
+            )
+            .mount(server)
+            .await;
+    }
+    other
+}
+
 /// Open a dedicated Postgres session and take `pg_advisory_lock(lock_key)`,
 /// blocking until the lock is free. Returns `None` — which the `*_serial_lock`
 /// guards below surface as an inert guard — when no database is configured or
@@ -717,6 +748,26 @@ pub(crate) async fn sync_claim_recovery_serial_lock() -> SyncClaimRecoverySerial
     }
 }
 
+/// Advisory-lock key for [`placeholder_sweep_serial_lock`] (#6648).
+const PLACEHOLDER_SWEEP_TEST_LOCK_KEY: i64 = 0x5057_6648; // "PW" + issue #6648
+
+/// Cross-process serialization guard for the proxy-cache placeholder sweep
+/// tests (#6648). The sweep deletes the old placeholders of every repository,
+/// so one test's sweep removes the rows another has just aged: the other then
+/// counts none, or finds fewer than it left. Tests take it for their whole
+/// body.
+pub struct PlaceholderSweepSerialGuard {
+    _conn: Option<sqlx::PgConnection>,
+}
+
+/// Acquire the placeholder sweep test lock, blocking until it is free.
+/// Inert when no database is configured, like [`try_pool`].
+pub(crate) async fn placeholder_sweep_serial_lock() -> PlaceholderSweepSerialGuard {
+    PlaceholderSweepSerialGuard {
+        _conn: serial_lock_session(PLACEHOLDER_SWEEP_TEST_LOCK_KEY).await,
+    }
+}
+
 /// Refresh the materialized storage stats for a test, absorbing transient
 /// cross-suite interference.
 ///
@@ -847,6 +898,7 @@ fn cfg(storage_path: &str) -> Config {
         plugins_enabled: true,
         terraform_default_repo: None,
         plugins_require_signed: true,
+        plugins_require_signed_manifest: false,
         plugins_trusted_pubkey: None,
         conda_attestation_require_verified: true,
         conda_attestation_issuers: Vec::new(),
@@ -1988,6 +2040,23 @@ pub(crate) async fn grant_permission(
     .expect("insert permission rule")
 }
 
+/// A new administrator and a login token of theirs, for a step only an
+/// administrator may take. The caller removes the user with [`cleanup_user`].
+pub(crate) async fn admin_bearer(pool: &PgPool, state: &SharedState) -> (Uuid, String) {
+    let (id, _) = create_user(pool).await;
+    sqlx::query(
+        "UPDATE users SET is_admin = true, \
+                password_changed_at = NOW() - INTERVAL '60 seconds', \
+                privileges_changed_at = NOW() - INTERVAL '60 seconds' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .expect("make the user an administrator");
+    let bearer = bearer_for(state, id).await;
+    (id, bearer)
+}
+
 /// Mint a `Bearer <jwt>` authorization header for `user_id` using the same
 /// `AuthService` the handlers validate against (the state's DB + config). Shared
 /// so authz tests that need a SECOND authenticated identity don't copy-paste the
@@ -2012,7 +2081,7 @@ pub(crate) async fn bearer_for(state: &SharedState, user_id: Uuid) -> String {
     format!(
         "Bearer {}",
         auth_service
-            .generate_tokens(&user)
+            .generate_session_tokens(&user)
             .expect("mint bearer token")
             .access_token
     )
@@ -2374,9 +2443,11 @@ pub(crate) async fn cleanup(pool: &PgPool, repo_id: Uuid, user_id: Uuid) {
             .bind(repo_id)
             .execute(pool)
             .await;
+    // Read the ids once: with `IN`, a plan made before the tables have
+    // statistics repeats the read for every metadata row (#6841).
     let _ = sqlx::query(
-        "DELETE FROM artifact_metadata WHERE artifact_id IN \
-         (SELECT id FROM artifacts WHERE repository_id = $1)",
+        "DELETE FROM artifact_metadata WHERE artifact_id = ANY \
+         (ARRAY(SELECT id FROM artifacts WHERE repository_id = $1))",
     )
     .bind(repo_id)
     .execute(pool)
@@ -2424,8 +2495,8 @@ pub(crate) async fn cleanup_member_repo(pool: &PgPool, member_id: Uuid, dir: &st
     for sql in [
         "DELETE FROM virtual_repo_members WHERE member_repo_id = $1",
         "DELETE FROM role_assignments WHERE repository_id = $1",
-        "DELETE FROM artifact_metadata WHERE artifact_id IN \
-         (SELECT id FROM artifacts WHERE repository_id = $1)",
+        "DELETE FROM artifact_metadata WHERE artifact_id = ANY \
+         (ARRAY(SELECT id FROM artifacts WHERE repository_id = $1))",
         "DELETE FROM artifacts WHERE repository_id = $1",
         "DELETE FROM repositories WHERE id = $1",
     ] {
@@ -3219,6 +3290,48 @@ impl Fixture {
             .expect("set promotion_only");
     }
 
+    /// Switch curation on for the fixture repository, serving by default, and
+    /// add one rule to it. A lower `priority` is evaluated first.
+    pub(crate) async fn add_curation_rule(
+        &self,
+        package: &str,
+        constraint: &str,
+        action: &str,
+        priority: i32,
+    ) {
+        sqlx::query(
+            "UPDATE repositories SET curation_enabled = true, \
+             curation_default_action = 'allow' WHERE id = $1",
+        )
+        .bind(self.repo_id)
+        .execute(&self.pool)
+        .await
+        .expect("enable curation");
+        sqlx::query(
+            "INSERT INTO curation_rules (staging_repo_id, package_pattern, version_constraint, \
+             architecture, action, priority, reason, created_by) \
+             VALUES ($1, $2, $3, '*', $4, $5, 'version bound', $6)",
+        )
+        .bind(self.repo_id)
+        .bind(package)
+        .bind(constraint)
+        .bind(action)
+        .bind(priority)
+        .bind(self.user_id)
+        .execute(&self.pool)
+        .await
+        .expect("insert curation rule");
+    }
+
+    /// Remove the fixture repository's curation rules before its teardown.
+    pub(crate) async fn drop_curation_rules(&self) {
+        sqlx::query("DELETE FROM curation_rules WHERE staging_repo_id = $1")
+            .bind(self.repo_id)
+            .execute(&self.pool)
+            .await
+            .expect("delete curation rules");
+    }
+
     /// Build a `RepoInfo` matching this fixture's repository. Mirrors the
     /// shape callers need for direct `proxy_helpers` invocations.
     pub fn repo_info(
@@ -3347,6 +3460,46 @@ impl Fixture {
     pub(crate) async fn teardown(&self) {
         cleanup(&self.pool, self.repo_id, self.user_id).await;
         let _ = std::fs::remove_dir_all(&self.storage_dir);
+    }
+}
+
+/// GHSA-483p-hm66-v5qh, at the download route of one format: a `< release`
+/// block rule refuses a pre-release of `release` and lets `release` itself
+/// through, on a Remote and on a Virtual repository.
+///
+/// `uri` builds the download request for a repository key and a version. The
+/// repositories have no upstream and no members, so a request curation lets
+/// through ends in some other error than its 403.
+pub(crate) async fn assert_block_rule_covers_prerelease(
+    format: &str,
+    router: fn() -> Router<SharedState>,
+    package: &str,
+    uri: fn(&str, &str) -> String,
+    release: &str,
+    prerelease: &str,
+) {
+    for repo_type in ["remote", "virtual"] {
+        let Some(fx) = Fixture::setup(repo_type, format).await else {
+            return;
+        };
+        fx.add_curation_rule(package, &format!("< {release}"), "block", 100)
+            .await;
+
+        let mut got = Vec::new();
+        for version in [prerelease, release] {
+            let (status, body) =
+                send(fx.router_anon(router()), get(uri(&fx.repo_key, version))).await;
+            let refused = status == StatusCode::FORBIDDEN
+                && String::from_utf8_lossy(&body).contains("curation_blocked");
+            got.push((version, refused, status));
+        }
+        fx.drop_curation_rules().await;
+        fx.teardown().await;
+        assert!(
+            got[0].1 && !got[1].1 && got[1].2 != StatusCode::FORBIDDEN,
+            "{format} {repo_type}: `< {release}` must refuse only {prerelease}, \
+             got (version, refused by curation, status) {got:?}"
+        );
     }
 }
 
@@ -3508,6 +3661,12 @@ pub(crate) enum CacheRowSidecar {
     Missing,
     /// Fresh, but recording another size: the entry was refilled.
     OtherSize,
+    /// Fresh, and refilled with other bytes of the same size: the body and
+    /// the sidecar agree, the row still records the earlier digest.
+    OtherBytes,
+    /// Fresh and agreeing with the row, but the stored body is another one of
+    /// the same size.
+    ChangedBody,
 }
 
 /// A Remote whose proxy cache is a presign-capable in-memory backend, holding
@@ -3540,7 +3699,7 @@ impl CacheRowRig {
 
     /// Seed `artifact_path` as a proxy-cache row of the Remote: its body in
     /// the cache and the repository's storage, its sidecar per `sidecar`, and
-    /// the row (`name`, `version`) keyed on the entry. Returns the body.
+    /// the row (`name`, `version`) keyed on the entry. Returns the stored body.
     pub(crate) async fn row(
         &self,
         artifact_path: &str,
@@ -3548,9 +3707,40 @@ impl CacheRowRig {
         version: &str,
         sidecar: CacheRowSidecar,
     ) -> Bytes {
+        let stored = Bytes::from(format!("cached-row-{}", Uuid::new_v4()));
+        let recorded = match sidecar {
+            CacheRowSidecar::OtherBytes | CacheRowSidecar::ChangedBody => {
+                Bytes::from(format!("cached-row-{}", Uuid::new_v4()))
+            }
+            _ => stored.clone(),
+        };
+        self.row_with(artifact_path, name, version, sidecar, &recorded, &stored)
+            .await;
+        stored
+    }
+
+    /// [`Self::row`] with the body given: the row records the digest of
+    /// `recorded`, and `stored` is what the cache and the storage hold. The
+    /// sidecar describes `stored`, except for
+    /// [`CacheRowSidecar::ChangedBody`], where it describes `recorded`.
+    pub(crate) async fn row_with(
+        &self,
+        artifact_path: &str,
+        name: &str,
+        version: &str,
+        sidecar: CacheRowSidecar,
+        recorded: &Bytes,
+        stored: &Bytes,
+    ) {
+        use sha2::Digest as _;
+        let sha256 = |bytes: &Bytes| hex::encode(sha2::Sha256::digest(bytes));
         let prefix = format!("proxy-cache/{}/{artifact_path}", self.fx.repo_key);
         let storage_key = format!("{prefix}/__content__");
-        let body = Bytes::from(format!("cached-row-{}", Uuid::new_v4()));
+        let described = if sidecar == CacheRowSidecar::ChangedBody {
+            recorded
+        } else {
+            stored
+        };
         let now = chrono::Utc::now();
         let hour = chrono::Duration::hours(1);
         let meta = crate::services::proxy_service::CacheMetadata {
@@ -3568,12 +3758,12 @@ impl CacheRowRig {
             content_type: Some("application/octet-stream".to_string()),
             content_encoding: None,
             upstream_commit_sha: None,
-            size_bytes: body.len() as i64 + i64::from(sidecar == CacheRowSidecar::OtherSize),
-            checksum_sha256: String::new(),
+            size_bytes: described.len() as i64 + i64::from(sidecar == CacheRowSidecar::OtherSize),
+            checksum_sha256: sha256(described),
         };
         {
             let mut objects = self.backend.objects.lock().unwrap();
-            objects.insert(storage_key.clone(), body.clone());
+            objects.insert(storage_key.clone(), stored.clone());
             if sidecar != CacheRowSidecar::Missing {
                 objects.insert(
                     format!("{prefix}/__cache_meta__.json"),
@@ -3581,7 +3771,7 @@ impl CacheRowRig {
                 );
             }
         }
-        seed_artifact(
+        seed_artifact_with_checksum(
             &self.state,
             &self.fx.pool,
             &self.repo,
@@ -3590,11 +3780,11 @@ impl CacheRowRig {
             name,
             version,
             "application/octet-stream",
-            body.clone(),
+            stored.clone(),
             self.fx.user_id,
+            &sha256(recorded),
         )
         .await;
-        body
     }
 
     pub(crate) async fn teardown(self) {
@@ -4045,6 +4235,34 @@ pub fn build_scan_state_with_leaf_scanners(
             .into_owned(),
     );
     build_state_with_proxy_and_scanner(fx.pool.clone(), storage_path, proxy, Arc::new(svc))
+}
+
+/// [`build_state`] with a scanner service holding exactly `scanners`, for
+/// tests that span several repositories and so have no [`Fixture`] (#7403)
+pub fn build_state_with_scanners(
+    pool: PgPool,
+    storage_path: &str,
+    scanners: Vec<Arc<dyn crate::services::scanner_service::Scanner>>,
+) -> SharedState {
+    let mut state = app_state_with(cfg(storage_path), pool.clone(), storage_path);
+    let svc = crate::services::scanner_service::ScannerService::new_for_test_with_scanners(
+        pool,
+        scanners,
+        state.storage.clone(),
+        state.storage_registry.clone(),
+        storage_path.to_string(),
+        std::path::Path::new(storage_path)
+            .join("scan-workspace")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    state.set_scanner_service(Arc::new(svc));
+    Arc::new(state)
+}
+
+/// The clean [`UploadProbeScanner`], for [`build_state_with_scanners`]
+pub fn upload_probe_scanner() -> Arc<dyn crate::services::scanner_service::Scanner> {
+    Arc::new(UploadProbeScanner)
 }
 
 /// Leaf scanner for the #4166 scan-on-upload handler tests: applies to
@@ -5781,4 +5999,199 @@ impl WriteFault {
     pub(crate) async fn remove(self) {
         drop_test_trigger(&self.pool, self.table, &self.name, &self.name).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// GHSA-2f3m-rx6c-qp6f: republishing a trashed hosted release.
+// ---------------------------------------------------------------------------
+
+/// Every file under `dir` whose bytes equal `needle`.
+pub fn stored_copies(dir: &std::path::Path, needle: &[u8]) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| {
+            let path = e.path();
+            if path.is_dir() {
+                stored_copies(&path, needle)
+            } else {
+                usize::from(std::fs::read(&path).is_ok_and(|b| b == needle))
+            }
+        })
+        .sum()
+}
+
+/// What a republish over a trashed release left behind.
+#[derive(Debug)]
+pub struct TrashedRepublish {
+    /// The status of the swapped republish.
+    pub status: StatusCode,
+    /// Soft-deleted rows left in the repository.
+    pub tombstones: i64,
+    /// Stored files holding the original bytes.
+    pub original_copies: usize,
+    /// Stored files holding the swapped bytes.
+    pub swapped_copies: usize,
+}
+
+impl TrashedRepublish {
+    /// The swap was refused before anything was touched: 409, the tombstone
+    /// is still restorable, and the stored object still holds its own bytes.
+    pub fn assert_refused_untouched(&self) {
+        assert_eq!(self.status, StatusCode::CONFLICT, "{self:?}");
+        assert_eq!(
+            self.tombstones, 1,
+            "the tombstone stays restorable: {self:?}"
+        );
+        assert_eq!(
+            self.original_copies, 1,
+            "the trashed bytes are kept: {self:?}"
+        );
+        assert_eq!(
+            self.swapped_copies, 0,
+            "the swapped bytes are never stored: {self:?}"
+        );
+    }
+}
+
+/// Publish `original` through `router`, trash every artifact in the fixture
+/// repository (a soft delete, as the trash does), then publish `swapped` to
+/// the same coordinate and report what is left. `request` builds the publish
+/// request for a body; `original` and `swapped` are the bytes the format
+/// stores (the bytes compared on disk).
+pub(crate) async fn republish_over_trashed_release(
+    fx: &Fixture,
+    router: fn() -> Router<SharedState>,
+    request: &dyn Fn(&[u8]) -> Request<Body>,
+    original: &[u8],
+    swapped: &[u8],
+) -> TrashedRepublish {
+    republish_after_trash(fx, router, request, (original, swapped), false).await
+}
+
+/// [`republish_over_trashed_release`], with a storage GC pass between the
+/// trash and the republish when `reclaim` is set, so the trash rows are gone
+/// when `swapped` is published (GHSA-2f3m-rx6c-qp6f).
+pub(crate) async fn republish_after_trash(
+    fx: &Fixture,
+    router: fn() -> Router<SharedState>,
+    request: &dyn Fn(&[u8]) -> Request<Body>,
+    (original, swapped): (&[u8], &[u8]),
+    reclaim: bool,
+) -> TrashedRepublish {
+    let (status, body) = send(fx.router_with_auth(router()), request(original)).await;
+    assert!(status.is_success(), "first publish: {status} {body:?}");
+    sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .expect("trash");
+    if reclaim {
+        reclaim_trash(fx).await;
+    }
+
+    let (status, _) = send(fx.router_with_auth(router()), request(swapped)).await;
+    let tombstones: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND is_deleted",
+    )
+    .bind(fx.repo_id)
+    .fetch_one(&fx.pool)
+    .await
+    .expect("count tombstones");
+    TrashedRepublish {
+        status,
+        tombstones,
+        original_copies: stored_copies(&fx.storage_dir, original),
+        swapped_copies: stored_copies(&fx.storage_dir, swapped),
+    }
+}
+
+/// Run storage GC for the fixture repository with no trash retention (the
+/// default), which hard-deletes its trash rows, and check that it did.
+pub(crate) async fn reclaim_trash(fx: &Fixture) {
+    crate::services::storage_gc_service::StorageGcService::new(
+        fx.pool.clone(),
+        fx.state.storage_registry.clone(),
+    )
+    .run_gc_for_repository(fx.repo_id, false)
+    .await
+    .expect("storage gc");
+    let left: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND is_deleted",
+    )
+    .bind(fx.repo_id)
+    .fetch_one(&fx.pool)
+    .await
+    .expect("count trash rows");
+    assert_eq!(left, 0, "storage GC reclaimed every trash row");
+}
+
+/// Insert a live `artifacts` row `(name, version, path)` in `repo` whose
+/// storage key is its path, with the given digest and size (the caller
+/// stores the bytes). Returns its id.
+pub(crate) async fn seed_live_row(
+    pool: &PgPool,
+    repo: Uuid,
+    (name, version, path): (&str, &str, &str),
+    checksum_sha256: &str,
+    size_bytes: i64,
+    content_type: &str,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO artifacts (repository_id, name, path, version, size_bytes, \
+                                checksum_sha256, content_type, storage_key, is_deleted) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $3, false) RETURNING id",
+    )
+    .bind(repo)
+    .bind(name)
+    .bind(path)
+    .bind(version)
+    .bind(size_bytes)
+    .bind(checksum_sha256)
+    .bind(content_type)
+    .fetch_one(pool)
+    .await
+    .expect("seed live row")
+}
+
+/// Seed a trashed release in `target_repo` at the source artifact's path,
+/// under the SAME storage key a promotion copy writes (on a per-repository
+/// filesystem backend the hosted key is identical in staging and release),
+/// holding `trashed_bytes` in the target's storage. Returns that key.
+pub(crate) async fn seed_trashed_twin(
+    pool: &PgPool,
+    target_repo: Uuid,
+    target_storage: &Arc<dyn crate::storage::StorageBackend>,
+    source_artifact: Uuid,
+    trashed_bytes: &'static [u8],
+) -> String {
+    use sha2::{Digest, Sha256};
+    let key: String = sqlx::query_scalar(
+        "INSERT INTO artifacts (repository_id, name, path, version, size_bytes, \
+             checksum_sha256, content_type, storage_key, is_deleted) \
+         SELECT $1, name, path, version, $3, $4, content_type, storage_key, true \
+         FROM artifacts WHERE id = $2 RETURNING storage_key",
+    )
+    .bind(target_repo)
+    .bind(source_artifact)
+    .bind(trashed_bytes.len() as i64)
+    .bind(hex::encode(Sha256::digest(trashed_bytes)))
+    .fetch_one(pool)
+    .await
+    .expect("seed trashed twin");
+    target_storage
+        .put(&key, Bytes::from_static(trashed_bytes))
+        .await
+        .expect("store trashed bytes");
+    key
+}
+
+/// The bytes `storage` holds at `key`.
+pub(crate) async fn stored_bytes(
+    storage: &Arc<dyn crate::storage::StorageBackend>,
+    key: &str,
+) -> Bytes {
+    storage.get(key).await.expect("read stored object")
 }

@@ -266,9 +266,13 @@ When `PLUGINS_REQUIRE_SIGNED` is set, a plugin is rejected unless a trusted
 Ed25519 public key is configured, a detached `<plugin>.wasm.sig` signature
 accompanies the WASM, and that signature verifies against the trusted key.
 Missing key, missing signature, or a verification failure all reject the install
-or reload. The signature policy gates the install and reload ingress paths;
-plugins already recorded as trusted in the database are loaded at startup without
-re-gating.
+or reload. A plugin can also ship `plugin.release.sig`, a signature over
+`plugin.toml` and the module together. When it is present it decides alone, and
+a plugin that had a verified one before (`plugin_release_signed`) is refused
+without. `PLUGINS_REQUIRE_SIGNED_MANIFEST=true` makes it mandatory; without it only the
+module is verified, not the manifest's format key, capabilities or limits. The
+signature policy gates the install and reload ingress paths; plugins already
+recorded as trusted in the database are loaded at startup without re-gating.
 
 ## Invariants a maintainer must not break
 
