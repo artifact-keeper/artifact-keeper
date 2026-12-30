@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["backend", "backend/crates/ak-build-info"]
+members = ["backend", "backend/crates/ak-build-info", "backend/crates/ak-gates"]
 
 [workspace.package]
 version = "1.13.0"
@@ -89,6 +89,15 @@ debug = "line-tables-only"
 debug = false
 
 [profile.dev.package.sqlx-macros]
+opt-level = 3
+
+# RSA key generation is prime search on big integers. Unoptimised, single
+# signing tests took up to nine minutes on a CI runner and starved the tests
+# beside them into the nextest timeout.
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.num-bigint-dig]
 opt-level = 3
 
 # The lib test harness is one crate with ~17.5k inline tests, and its rustc

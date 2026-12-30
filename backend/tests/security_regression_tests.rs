@@ -981,8 +981,10 @@ mod age_gate_config_2264 {
 //         `POST /sbom {artifact_id:<X>}` let any authed caller write an SBOM
 //         attestation on another tenant's artifact; `POST /sbom/cve/status/:id`
 //         let any authed caller mutate CVE triage state.
-// Asserts: a non-member (tenant B) gets an existence-hiding 404 on the reads
-//         and the SBOM generate (with NO sbom_documents row written), a 403 on
+// Asserts: a non-member (tenant B) gets an existence-hiding answer on the
+//         reads (an empty list from the two scan listings of an artifact, as
+//         for a missing id, and a 404 from the others) and a 404 on the SBOM
+//         generate (with NO sbom_documents row written), a 403 on
 //         the CVE-status write, while the repo member (tenant A / owner) still
 //         gets 200 on reads + generate.
 //
@@ -1212,15 +1214,16 @@ mod scan_sbom_leak_2439 {
         let sec = || security::router().with_state(state.clone());
         let sb = || sbom::router().with_state(state.clone());
 
-        // --- Non-member (tenant B) reads: existence-hiding 404, no leak. ----
+        // --- Non-member (tenant B) reads: like a missing id, no leak. -------
+        let empty_list = r#"{"items":[],"total":0}"#;
         let (status, body) = send(
             sec(),
             get(&format!("/scans?artifact_id={artifact_id}")),
             auth_for(user_b),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "list_scans artifact filter");
-        assert_no_leak(&body);
+        assert_eq!(status, StatusCode::OK, "list_scans artifact filter");
+        assert_eq!(body, empty_list, "list_scans artifact filter");
 
         let (status, body) = send(sec(), get(&format!("/scans/{scan_id}")), auth_for(user_b)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "get_scan");
@@ -1241,8 +1244,8 @@ mod scan_sbom_leak_2439 {
             auth_for(user_b),
         )
         .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "list_artifact_scans");
-        assert_no_leak(&body);
+        assert_eq!(status, StatusCode::OK, "list_artifact_scans");
+        assert_eq!(body, empty_list, "list_artifact_scans");
 
         // --- Non-member SBOM generate (WRITE): 404 and NO row written. ------
         let (status, body) = send(
@@ -1283,13 +1286,17 @@ mod scan_sbom_leak_2439 {
             send(sec(), get(&format!("/scans/{scan_id}")), auth_for(user_a)).await;
         assert_eq!(status, StatusCode::OK, "member get_scan must still 200");
 
-        let (status, _body) = send(
+        let (status, body) = send(
             sec(),
             get(&format!("/artifacts/{artifact_id}/scans")),
             auth_for(user_a),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "member list_artifact_scans 200");
+        assert!(
+            body.contains(&scan_id.to_string()),
+            "member must see the scan: {body}"
+        );
 
         let (status, _body) = send(
             sb(),

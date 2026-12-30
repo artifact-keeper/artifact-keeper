@@ -72,6 +72,12 @@ pub const NPM_PACKUMENT_FRESH_TTL_DEFAULT_SECS: u64 =
 /// when the background refresh keeps failing.
 pub const NPM_PACKUMENT_STALE_MAX_DEFAULT_SECS: u64 = 86_400;
 
+/// Fresh window of an entry computed from a body served under the
+/// `stale-if-error` grace (#7399), when the configured one is longer. A
+/// cache-only Remote serves every expired body that way, so the window also
+/// bounds its refreshes to one per entry per window.
+pub const STALE_BUILT_FRESH_TTL: Duration = Duration::from_secs(30);
+
 /// Soft cap on in-process cache entries, mirroring
 /// [`crate::api::SIGNED_RELEASE_CACHE_MAX_ENTRIES`]. A large install
 /// re-resolve touches ~1k packuments; four variants each (full/corgi x
@@ -81,7 +87,7 @@ pub const NPM_PACKUMENT_CACHE_MAX_ENTRIES: usize = 8_192;
 /// Versioned namespace for encoded entries and their invalidation indexes.
 /// Keep this in sync with [`REDIS_ENTRY_VERSION`] so mixed-version replicas
 /// never reject and overwrite each other's values during rolling deploys.
-const REDIS_ENTRY_NAMESPACE: &str = "ak:npm-packument:v3:";
+const REDIS_ENTRY_NAMESPACE: &str = "ak:npm-packument:v4:";
 
 /// Stable namespace for cross-replica coordination keys.
 const REDIS_COORDINATION_NAMESPACE: &str = "ak:npm-packument:";
@@ -155,6 +161,11 @@ pub struct CachedPackument {
     pub content_type: String,
     pub content_encoding: Option<String>,
     pub etag: String,
+    /// When the packument was computed from a body served under the
+    /// `stale-if-error` grace (#4581), the instant that body stopped being
+    /// fresh. Every hit on the entry carries `Warning: 110` and
+    /// `X-AK-Stale-Since` until a fresh compute replaces it (#7399).
+    pub stale_since: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A successful cache read: the entry plus its age, so freshness is always
@@ -237,6 +248,60 @@ pub fn member_list_digest(member_ids: &[uuid::Uuid]) -> String {
         hasher.update(id.as_bytes());
     }
     format!("m{}", &hex::encode(hasher.finalize())[..16])
+}
+
+/// Digest of the age-gate policies a packument is filtered under (#7400), one
+/// line per gated Remote, in a stable order. The leading `g` makes the key
+/// segment self-describing.
+pub fn gate_policy_digest(policies: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    for policy in policies {
+        hasher.update(policy.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("g{}", &hex::encode(hasher.finalize())[..16])
+}
+
+/// Whether `key` holds a document the age gate filtered (its last segment is a
+/// [`gate_policy_digest`]), of `package` or of any package when `None`.
+fn is_gated_key(key: &str, package: Option<&str>) -> bool {
+    let gated = key.rsplit(':').next().is_some_and(|last| {
+        last.len() == 17
+            && last.starts_with('g')
+            && last[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    });
+    gated && package.is_none_or(|package| key.split(':').nth(1) == Some(package))
+}
+
+tokio::task_local! {
+    static GATE_RELEASE: std::cell::Cell<Option<chrono::DateTime<chrono::Utc>>>;
+}
+
+/// Run a packument compute and return its output with the first instant the
+/// age gate releases a version it withheld from the document, as each filter
+/// that ran inside it reported through [`note_gate_release`] (#7400). The
+/// filters run in this task (the member fan-out is `join_all`), so the report
+/// needs no plumbing through the merge.
+pub async fn with_gate_release<F: Future>(
+    compute: F,
+) -> (F::Output, Option<chrono::DateTime<chrono::Utc>>) {
+    GATE_RELEASE
+        .scope(std::cell::Cell::new(None), async {
+            let output = compute.await;
+            (output, GATE_RELEASE.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+/// Report the instant a filter will release a version it withheld. Outside
+/// [`with_gate_release`] (an uncached request) this does nothing.
+pub fn note_gate_release(release: Option<chrono::DateTime<chrono::Utc>>) {
+    let Some(release) = release else {
+        return;
+    };
+    let _ = GATE_RELEASE.try_with(|first| {
+        first.set(Some(first.get().map_or(release, |at| at.min(release))));
+    });
 }
 
 /// The `{repo_id}:{package}:` head of every key, followed by the member-list
@@ -426,6 +491,9 @@ pub enum RefreshLease {
     Shared { flight_key: String, token: String },
 }
 
+/// Selects cache keys for [`PackumentCacheBackend::invalidate_local_where`].
+pub type KeyMatch<'a> = dyn Fn(&str) -> bool + Send + Sync + 'a;
+
 /// Storage backend for computed packument responses.
 ///
 /// Implementations must degrade gracefully: a backend problem surfaces as a
@@ -437,10 +505,20 @@ pub trait PackumentCacheBackend: Send + Sync {
     async fn get(&self, key: &str) -> Option<CacheHit>;
     /// Store an entry, timestamped now. `prefix` is the key's
     /// [`invalidation_prefix`]; shared backends index the key under it so
-    /// invalidation never has to scan the keyspace.
-    async fn set(&self, key: &str, prefix: &str, entry: CachedPackument);
+    /// invalidation never has to scan the keyspace. `expires_in`, when
+    /// shorter than the stale window, ends the entry's life sooner.
+    async fn set(
+        &self,
+        key: &str,
+        prefix: &str,
+        entry: CachedPackument,
+        expires_in: Option<Duration>,
+    );
     /// Drop every entry whose key starts with `prefix`.
     async fn invalidate_prefix(&self, prefix: &str);
+    /// Drop every process-local entry whose key `matches` selects. A shared
+    /// backend is not scanned: its entries are only reachable by prefix.
+    async fn invalidate_local_where(&self, _matches: &KeyMatch<'_>) {}
     /// Try to acquire the cross-replica background-refresh lease for
     /// `flight_key` (#2248). `None` means another replica is already
     /// refreshing this packument and the caller must skip. Backends without
@@ -479,6 +557,7 @@ trait SharedCacheBackend: Send + Sync {
         key: &str,
         prefix: &str,
         entry: CachedPackument,
+        expires_in: Option<Duration>,
     ) -> Result<(), SharedCacheUnavailable>;
     async fn try_invalidate_prefix(&self, prefix: &str) -> Result<(), SharedCacheUnavailable>;
     /// Acquire the cross-replica refresh lease (#2248). `Ok(Some(token))` —
@@ -505,7 +584,9 @@ trait SharedCacheBackend: Send + Sync {
 /// Default backend: a process-local map in the same style as the cargo
 /// `IndexCache`, with expiry sweeps on write and a soft entry cap.
 pub struct InProcessPackumentCache {
-    entries: RwLock<HashMap<String, (CachedPackument, Instant)>>,
+    /// Entry, write time and lifetime (the stale window or a shorter
+    /// `expires_in`).
+    entries: RwLock<HashMap<String, (CachedPackument, Instant, Duration)>>,
     stale_max: Duration,
     max_entries: usize,
 }
@@ -530,7 +611,11 @@ impl InProcessPackumentCache {
         self.entries
             .write()
             .await
-            .insert(key.to_string(), (entry, stored_at));
+            .insert(key.to_string(), (entry, stored_at, self.stale_max));
+    }
+
+    fn lifetime(&self, expires_in: Option<Duration>) -> Duration {
+        expires_in.map_or(self.stale_max, |cap| cap.min(self.stale_max))
     }
 }
 
@@ -538,9 +623,9 @@ impl InProcessPackumentCache {
 impl PackumentCacheBackend for InProcessPackumentCache {
     async fn get(&self, key: &str) -> Option<CacheHit> {
         let entries = self.entries.read().await;
-        let (entry, stored_at) = entries.get(key)?;
+        let (entry, stored_at, lifetime) = entries.get(key)?;
         let age = stored_at.elapsed();
-        if is_expired(age, self.stale_max) {
+        if is_expired(age, *lifetime) {
             return None;
         }
         Some(CacheHit {
@@ -549,21 +634,28 @@ impl PackumentCacheBackend for InProcessPackumentCache {
         })
     }
 
-    async fn set(&self, key: &str, _prefix: &str, entry: CachedPackument) {
+    async fn set(
+        &self,
+        key: &str,
+        _prefix: &str,
+        entry: CachedPackument,
+        expires_in: Option<Duration>,
+    ) {
         let mut entries = self.entries.write().await;
-        entries.retain(|_, (_, at)| !is_expired(at.elapsed(), self.stale_max));
+        entries.retain(|_, (_, at, lifetime)| !is_expired(at.elapsed(), *lifetime));
         if entries.len() >= self.max_entries && !entries.contains_key(key) {
             // At cap with only live entries left: evict the oldest so the
             // map never exceeds the cap.
             if let Some(oldest) = entries
                 .iter()
-                .max_by_key(|(_, (_, at))| at.elapsed())
+                .max_by_key(|(_, (_, at, _))| at.elapsed())
                 .map(|(k, _)| k.clone())
             {
                 entries.remove(&oldest);
             }
         }
-        entries.insert(key.to_string(), (entry, Instant::now()));
+        let lifetime = self.lifetime(expires_in);
+        entries.insert(key.to_string(), (entry, Instant::now(), lifetime));
     }
 
     async fn invalidate_prefix(&self, prefix: &str) {
@@ -571,6 +663,10 @@ impl PackumentCacheBackend for InProcessPackumentCache {
             .write()
             .await
             .retain(|k, _| !k.starts_with(prefix));
+    }
+
+    async fn invalidate_local_where(&self, matches: &KeyMatch<'_>) {
+        self.entries.write().await.retain(|k, _| !matches(k));
     }
 }
 
@@ -592,7 +688,11 @@ impl PackumentCacheBackend for InProcessPackumentCache {
 /// A repository key may itself look like a UUID, so a key-scoped v2 entry
 /// left in Redis by an earlier release must never be readable as an id-scoped
 /// one: in the new namespace it is simply absent, and it expires by its TTL.
-const REDIS_ENTRY_VERSION: u8 = 3;
+///
+/// v4 carries [`CachedPackument::stale_since`] (#7399). A v3 value cannot say
+/// whether it was computed from a stale body, so it is a miss that recomputes
+/// rather than an entry served without its markers.
+const REDIS_ENTRY_VERSION: u8 = 4;
 
 /// Milliseconds since the Unix epoch. Redis entries store their write time so
 /// freshness is computed client-side; wall-clock time (not `Instant`) because
@@ -606,7 +706,8 @@ fn now_unix_ms() -> u64 {
 
 /// Serialize an entry for Redis:
 /// `version(1) | stored_at_ms(8 BE) | ct_len(2 BE) | content_type |
-///  enc_len(1) | content_encoding | etag_len(1) | etag | body`.
+///  enc_len(1) | content_encoding | etag_len(1) | etag |
+///  stale_flag(1) | [stale_since_ms(8 BE)] | body`.
 ///
 /// `etag` precedes the body for the same reason the other headers do: every
 /// field but the body is length-prefixed, so the body is whatever remains.
@@ -627,6 +728,13 @@ fn encode_redis_entry(entry: &CachedPackument, stored_at_ms: u64) -> Vec<u8> {
     out.extend_from_slice(&enc[..enc.len().min(u8::MAX as usize)]);
     out.push(etag.len().min(u8::MAX as usize) as u8);
     out.extend_from_slice(&etag[..etag.len().min(u8::MAX as usize)]);
+    match entry.stale_since {
+        Some(since) => {
+            out.push(1);
+            out.extend_from_slice(&since.timestamp_millis().to_be_bytes());
+        }
+        None => out.push(0),
+    }
     out.extend_from_slice(&entry.bytes);
     out
 }
@@ -657,13 +765,23 @@ fn decode_redis_entry(raw: &[u8]) -> Option<(CachedPackument, u64)> {
     if etag.is_empty() {
         return None;
     }
-    let body = raw.get(etag_end..)?;
+    let (stale_since, body_start) = match *raw.get(etag_end)? {
+        0 => (None, etag_end + 1),
+        1 => {
+            let end = etag_end.checked_add(9)?;
+            let ms = i64::from_be_bytes(raw.get(etag_end + 1..end)?.try_into().ok()?);
+            (Some(chrono::DateTime::from_timestamp_millis(ms)?), end)
+        }
+        _ => return None,
+    };
+    let body = raw.get(body_start..)?;
     Some((
         CachedPackument {
             bytes: Bytes::copy_from_slice(body),
             content_type,
             content_encoding,
             etag,
+            stale_since,
         },
         stored_at_ms,
     ))
@@ -680,9 +798,9 @@ fn burst_reset(flag: &AtomicBool) {
 }
 
 /// Shared backend for multi-replica deployments. Entries are written with
-/// `EX stale_max`, so Redis expires what this process would classify as
-/// expired anyway; freshness is still computed client-side from the stored
-/// timestamp.
+/// `PX` of the stale window (or the entry's shorter `expires_in`), so Redis
+/// expires what this process would classify as expired anyway. Freshness is
+/// still computed client-side from the stored timestamp.
 ///
 /// Every write also indexes its key in a per-package `SET` (same TTL), so
 /// invalidation is `SMEMBERS` + `UNLINK` of exactly the affected keys —
@@ -855,12 +973,20 @@ impl SharedCacheBackend for RedisPackumentCache {
         key: &str,
         prefix: &str,
         entry: CachedPackument,
+        expires_in: Option<Duration>,
     ) -> Result<(), SharedCacheUnavailable> {
         let mut conn = self.connection().await?;
         let value = encode_redis_entry(&entry, now_unix_ms());
         let namespaced_key = Self::namespaced(key);
         let index_key = Self::index_key(prefix);
         let ttl = self.stale_max.as_secs().max(1);
+        let entry_ttl_ms = u64::try_from(
+            expires_in
+                .map_or(self.stale_max, |cap| cap.min(self.stale_max))
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX)
+        .max(1);
         // Entry + index maintained together: the index makes invalidation a
         // member lookup instead of a keyspace scan. The index carries the
         // same TTL (refreshed on every write), so it can hold at most a few
@@ -869,8 +995,8 @@ impl SharedCacheBackend for RedisPackumentCache {
             .cmd("SET")
             .arg(&namespaced_key)
             .arg(value)
-            .arg("EX")
-            .arg(ttl)
+            .arg("PX")
+            .arg(entry_ttl_ms)
             .ignore()
             .cmd("SADD")
             .arg(&index_key)
@@ -1013,14 +1139,24 @@ impl PackumentCacheBackend for LayeredPackumentCache {
         }
     }
 
-    async fn set(&self, key: &str, prefix: &str, entry: CachedPackument) {
-        self.local.set(key, prefix, entry.clone()).await;
-        let _ = self.shared.try_set(key, prefix, entry).await;
+    async fn set(
+        &self,
+        key: &str,
+        prefix: &str,
+        entry: CachedPackument,
+        expires_in: Option<Duration>,
+    ) {
+        self.local.set(key, prefix, entry.clone(), expires_in).await;
+        let _ = self.shared.try_set(key, prefix, entry, expires_in).await;
     }
 
     async fn invalidate_prefix(&self, prefix: &str) {
         self.local.invalidate_prefix(prefix).await;
         let _ = self.shared.try_invalidate_prefix(prefix).await;
+    }
+
+    async fn invalidate_local_where(&self, matches: &KeyMatch<'_>) {
+        self.local.invalidate_local_where(matches).await;
     }
 
     async fn try_acquire_refresh_lease(
@@ -1192,10 +1328,18 @@ impl NpmPackumentCache {
         Some(Arc::new(Self::new(backend, fresh_ttl)))
     }
 
-    /// Look up an entry and classify its freshness.
+    /// Look up an entry and classify its freshness. An entry computed from a
+    /// body served under the `stale-if-error` grace is fresh for at most
+    /// [`STALE_BUILT_FRESH_TTL`], so its marker clears soon after the upstream
+    /// answers again without a refresh on every hit.
     pub async fn lookup(&self, key: &str) -> Option<(CachedPackument, Freshness)> {
         let hit = self.backend.get(key).await?;
-        Some((hit.entry, classify_freshness(hit.age, self.fresh_ttl)))
+        let fresh_ttl = if hit.entry.stale_since.is_some() {
+            self.fresh_ttl.min(STALE_BUILT_FRESH_TTL)
+        } else {
+            self.fresh_ttl
+        };
+        Some((hit.entry, classify_freshness(hit.age, fresh_ttl)))
     }
 
     /// Store a computed entry without an invalidation-race guard. Only for
@@ -1203,7 +1347,7 @@ impl NpmPackumentCache {
     /// path uses [`Self::begin_store`] + [`Self::store_guarded`].
     pub async fn store(&self, key: &str, entry: CachedPackument) {
         self.backend
-            .set(key, &key_invalidation_prefix(key), entry)
+            .set(key, &key_invalidation_prefix(key), entry, None)
             .await;
     }
 
@@ -1225,10 +1369,26 @@ impl NpmPackumentCache {
     /// guard is process-local — see the module docs for the bounded
     /// cross-replica window on the shared backend.)
     pub async fn store_guarded(&self, guard: &StoreGuard, key: &str, entry: CachedPackument) {
+        self.store_guarded_until(guard, key, entry, None).await;
+    }
+
+    /// [`Self::store_guarded`] for an entry that must not be served at all
+    /// past `expires_in`, even as a stale answer: a packument the age gate
+    /// filtered, up to the moment it would release a version it withheld
+    /// (#7400).
+    pub async fn store_guarded_until(
+        &self,
+        guard: &StoreGuard,
+        key: &str,
+        entry: CachedPackument,
+        expires_in: Option<Duration>,
+    ) {
         if self.generation_of(&guard.prefix) != (guard.epoch, guard.generation) {
             return;
         }
-        self.backend.set(key, &guard.prefix, entry).await;
+        self.backend
+            .set(key, &guard.prefix, entry, expires_in)
+            .await;
         if self.generation_of(&guard.prefix) != (guard.epoch, guard.generation) {
             self.backend.invalidate_prefix(&guard.prefix).await;
         }
@@ -1257,6 +1417,20 @@ impl NpmPackumentCache {
             *state.generations.entry(prefix.clone()).or_insert(0) += 1;
         }
         self.backend.invalidate_prefix(&prefix).await;
+    }
+
+    /// Drop this process's entries the age gate filtered, of `package` or of
+    /// every package when `None`, and fail every store guard taken before
+    /// (#7400). For when a review decision may have been missed or its
+    /// Virtuals are unknown. Entries in the shared tier are not reached.
+    pub async fn invalidate_gated(&self, package: Option<&str>) {
+        self.invalidation_generations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .epoch += 1;
+        self.backend
+            .invalidate_local_where(&|key| is_gated_key(key, package))
+            .await;
     }
 
     /// Drop every cached variant of `package` computed from ONE authorized
@@ -1420,11 +1594,41 @@ pub async fn invalidate_package_and_virtuals(
     repo_id: uuid::Uuid,
     package: &str,
 ) {
-    // Entries are keyed by repository id ([`key_head`]), so the scopes named
-    // here, locally and to the other replicas, are ids too.
     let mut repo_ids = vec![repo_id];
     repo_ids.extend(virtual_repo_ids(db, repo_id).await);
-    for id in &repo_ids {
+    invalidate_package_in(db, cache, &repo_ids, package).await;
+}
+
+/// [`invalidate_package_and_virtuals`] for an age-gate review decision on
+/// `package` in `repo_id` (#7400), with the Virtuals reaching it already
+/// listed. When that lookup failed (`None`), this replica drops the gated
+/// entries of `package` in every repository, and the other replicas drop all
+/// of theirs on the decision's own notification (`AgeGateDecisionChanged`
+/// without Virtuals).
+pub async fn invalidate_gate_decision(
+    db: &sqlx::PgPool,
+    cache: &NpmPackumentCache,
+    repo_id: uuid::Uuid,
+    virtual_ids: Option<&[uuid::Uuid]>,
+    package: &str,
+) {
+    let mut repo_ids = vec![repo_id];
+    match virtual_ids {
+        Some(ids) => repo_ids.extend_from_slice(ids),
+        None => cache.invalidate_gated(Some(package)).await,
+    }
+    invalidate_package_in(db, cache, &repo_ids, package).await;
+}
+
+async fn invalidate_package_in(
+    db: &sqlx::PgPool,
+    cache: &NpmPackumentCache,
+    repo_ids: &[uuid::Uuid],
+    package: &str,
+) {
+    // Entries are keyed by repository id ([`key_head`]), so the scopes named
+    // here, locally and to the other replicas, are ids too.
+    for id in repo_ids {
         cache.invalidate_package(*id, package).await;
     }
     // After the local invalidation, so the emitting replica's own delivery is
@@ -1467,6 +1671,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: "\"test-etag\"".to_string(),
+            stale_since: None,
         }
     }
 
@@ -1476,6 +1681,7 @@ mod tests {
             content_type: "application/vnd.npm.install-v1+json".to_string(),
             content_encoding: Some("gzip".to_string()),
             etag: "\"test-etag-gz\"".to_string(),
+            stale_since: None,
         }
     }
 
@@ -1721,7 +1927,7 @@ mod tests {
     async fn in_process_round_trip_reports_age() {
         let backend = InProcessPackumentCache::new(Duration::from_secs(60));
         assert!(backend.get("k").await.is_none());
-        backend.set("k", "", entry(b"{}")).await;
+        backend.set("k", "", entry(b"{}"), None).await;
         let hit = backend.get("k").await.expect("hit");
         assert_eq!(hit.entry, entry(b"{}"));
         assert!(hit.age < Duration::from_secs(5));
@@ -1737,7 +1943,7 @@ mod tests {
         assert!(backend.get("old").await.is_none());
 
         // A write sweeps the expired entry out of the map entirely.
-        backend.set("new", "", entry(b"{}")).await;
+        backend.set("new", "", entry(b"{}"), None).await;
         assert!(!backend.entries.read().await.contains_key("old"));
         assert!(backend.get("new").await.is_some());
     }
@@ -1759,7 +1965,7 @@ mod tests {
                 Instant::now() - Duration::from_secs(10),
             )
             .await;
-        backend.set("newest", "", entry(b"3")).await;
+        backend.set("newest", "", entry(b"3"), None).await;
 
         assert!(
             backend.get("oldest").await.is_none(),
@@ -1773,10 +1979,10 @@ mod tests {
     #[tokio::test]
     async fn in_process_overwrite_at_cap_keeps_other_entries() {
         let backend = InProcessPackumentCache::with_max_entries(Duration::from_secs(3600), 2);
-        backend.set("a", "", entry(b"1")).await;
-        backend.set("b", "", entry(b"2")).await;
+        backend.set("a", "", entry(b"1"), None).await;
+        backend.set("b", "", entry(b"2"), None).await;
         // Overwriting an existing key at cap must not evict anything.
-        backend.set("a", "", entry(b"3")).await;
+        backend.set("a", "", entry(b"3"), None).await;
         assert_eq!(backend.get("a").await.unwrap().entry, entry(b"3"));
         assert!(backend.get("b").await.is_some());
     }
@@ -1792,12 +1998,13 @@ mod tests {
                         &cache_key(REPO, "pkg", abbreviated, gzip, base),
                         "",
                         entry(b"{}"),
+                        None,
                     )
                     .await;
             }
         }
         let survivor = cache_key(REPO, "other", false, false, base);
-        backend.set(&survivor, "", entry(b"{}")).await;
+        backend.set(&survivor, "", entry(b"{}"), None).await;
 
         backend
             .invalidate_prefix(&invalidation_prefix(REPO, "pkg"))
@@ -1827,6 +2034,18 @@ mod tests {
     }
 
     #[test]
+    fn redis_entry_round_trips_stale_since_7399() {
+        let since = chrono::DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
+        let e = CachedPackument {
+            stale_since: Some(since),
+            ..entry(b"{\"name\":\"x\"}")
+        };
+        let (decoded, _) = decode_redis_entry(&encode_redis_entry(&e, 7)).expect("decode");
+        assert_eq!(decoded.stale_since, Some(since));
+        assert_eq!(decoded, e);
+    }
+
+    #[test]
     fn redis_entry_decode_rejects_corrupt_input() {
         let good = encode_redis_entry(&entry(b"{}"), 42);
         // Empty / too short.
@@ -1842,9 +2061,19 @@ mod tests {
         oversize_ct[10] = 0xFF;
         assert!(decode_redis_entry(&oversize_ct).is_none());
         // Non-UTF-8 content type.
-        let mut bad_utf8 = good;
+        let mut bad_utf8 = good.clone();
         bad_utf8[11] = 0xFF;
         assert!(decode_redis_entry(&bad_utf8).is_none());
+        // The stale flag: cut off, an unknown value, a timestamp cut short.
+        // The body is `{}`, so the flag is the third byte from the end.
+        let flag_at = good.len() - 3;
+        assert!(decode_redis_entry(&good[..flag_at]).is_none());
+        let mut bad_flag = good.clone();
+        bad_flag[flag_at] = 2;
+        assert!(decode_redis_entry(&bad_flag).is_none());
+        let mut short_since = good[..flag_at].to_vec();
+        short_since.extend_from_slice(&[1, 0, 0, 0]);
+        assert!(decode_redis_entry(&short_since).is_none());
     }
 
     #[test]
@@ -1854,6 +2083,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: "\"empty\"".to_string(),
+            stale_since: None,
         };
         let (decoded, _) = decode_redis_entry(&encode_redis_entry(&e, 7)).expect("decode");
         assert_eq!(decoded, e);
@@ -1868,6 +2098,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: String::new(),
+            stale_since: None,
         };
         assert!(decode_redis_entry(&encode_redis_entry(&e, 7)).is_none());
     }
@@ -1890,10 +2121,10 @@ mod tests {
     #[test]
     fn redis_index_key_is_namespaced_per_prefix() {
         let index = RedisPackumentCache::index_key(&invalidation_prefix(REPO, "pkg"));
-        assert_eq!(index, format!("ak:npm-packument:v3:idx:{REPO}:pkg:"));
+        assert_eq!(index, format!("ak:npm-packument:v4:idx:{REPO}:pkg:"));
         assert_eq!(
             RedisPackumentCache::namespaced("entry"),
-            "ak:npm-packument:v3:entry"
+            "ak:npm-packument:v4:entry"
         );
         assert_eq!(
             RedisPackumentCache::lease_key("flight"),
@@ -1946,7 +2177,7 @@ mod tests {
         );
         // Within the cooldown, operations fail fast without touching Redis.
         assert_eq!(
-            backend.try_set("k", "", entry(b"{}")).await,
+            backend.try_set("k", "", entry(b"{}"), None).await,
             Err(SharedCacheUnavailable)
         );
         assert_eq!(
@@ -2014,7 +2245,7 @@ mod tests {
         ] {
             let key = cache_key(repo, "pkg", false, gzip, base);
             backend
-                .try_set(&key, &prefix, e.clone())
+                .try_set(&key, &prefix, e.clone(), None)
                 .await
                 .expect("set against live Redis");
             let hit = backend
@@ -2031,6 +2262,7 @@ mod tests {
                 &survivor_key,
                 &invalidation_prefix(repo, "other"),
                 entry(b"{}"),
+                None,
             )
             .await
             .expect("set survivor");
@@ -2066,7 +2298,7 @@ mod tests {
         for list in [&list_a, &list_b] {
             let key = member_scoped_cache_key(repo, "pkg", Some(list), false, false, base);
             backend
-                .try_set(&key, &prefix, entry(b"{}"))
+                .try_set(&key, &prefix, entry(b"{}"), None)
                 .await
                 .expect("set member-list entry");
         }
@@ -2098,6 +2330,56 @@ mod tests {
         let _ = backend
             .try_invalidate_prefix(&invalidation_prefix(repo, "other"))
             .await;
+    }
+
+    /// #7400: a gated entry's `expires_in` is its Redis lifetime, never the
+    /// longer stale window.
+    #[tokio::test]
+    async fn redis_integration_entry_lives_no_longer_than_expires_in_7400() {
+        let Some(backend) = redis_integration_backend() else {
+            return;
+        };
+        let repo = uuid::Uuid::new_v4();
+        let prefix = invalidation_prefix(repo, "pkg");
+        let short = cache_key(repo, "pkg", false, false, "http://a");
+        let long = cache_key(repo, "pkg", false, true, "http://a");
+        backend
+            .try_set(
+                &short,
+                &prefix,
+                entry(b"{}"),
+                Some(Duration::from_millis(1500)),
+            )
+            .await
+            .expect("set against live Redis");
+        backend
+            .try_set(
+                &long,
+                &prefix,
+                entry(b"{}"),
+                Some(Duration::from_secs(7200)),
+            )
+            .await
+            .expect("set against live Redis");
+        let mut conn = backend.connection().await.expect("connection");
+        let mut ttls = Vec::new();
+        for key in [&short, &long] {
+            let ttl: i64 = redis::cmd("PTTL")
+                .arg(RedisPackumentCache::namespaced(key))
+                .query_async(&mut conn)
+                .await
+                .expect("PTTL");
+            ttls.push(ttl);
+        }
+        let (short_ttl, long_ttl) = (ttls[0], ttls[1]);
+        assert!((1..=1500).contains(&short_ttl), "{short_ttl}");
+        assert!(
+            (1..=60_000).contains(&long_ttl),
+            "capped at the stale window: {long_ttl}"
+        );
+        tokio::time::sleep(Duration::from_millis(1700)).await;
+        assert_eq!(backend.try_get(&short).await.expect("get"), None);
+        let _ = backend.try_invalidate_prefix(&prefix).await;
     }
 
     #[tokio::test]
@@ -2243,9 +2525,10 @@ mod tests {
             key: &str,
             prefix: &str,
             entry: CachedPackument,
+            expires_in: Option<Duration>,
         ) -> Result<(), SharedCacheUnavailable> {
             self.check()?;
-            self.store.set(key, prefix, entry).await;
+            self.store.set(key, prefix, entry, expires_in).await;
             Ok(())
         }
         async fn try_invalidate_prefix(&self, prefix: &str) -> Result<(), SharedCacheUnavailable> {
@@ -2308,7 +2591,7 @@ mod tests {
     #[tokio::test]
     async fn layered_healthy_shared_cache_is_authoritative() {
         let (shared, backend) = layered(true);
-        backend.set("k", "", entry(b"{}")).await;
+        backend.set("k", "", entry(b"{}"), None).await;
         assert!(backend.get("k").await.is_some());
 
         // A cross-replica invalidation (visible only in the shared layer)
@@ -2324,7 +2607,7 @@ mod tests {
     async fn layered_outage_serves_from_warm_local_layer() {
         let (shared, backend) = layered(true);
         // Written while healthy: both layers hold the entry.
-        backend.set("k", "", entry(b"{}")).await;
+        backend.set("k", "", entry(b"{}"), None).await;
 
         shared.set_healthy(false);
         let hit = backend.get("k").await;
@@ -2339,7 +2622,7 @@ mod tests {
     async fn layered_outage_writes_and_invalidations_apply_locally() {
         let (shared, backend) = layered(false);
         // Written during the outage: the local layer still caches it.
-        backend.set("k", "", entry(b"{}")).await;
+        backend.set("k", "", entry(b"{}"), None).await;
         assert!(backend.get("k").await.is_some());
 
         // Invalidation during the outage clears the local layer.
@@ -2351,11 +2634,13 @@ mod tests {
     #[tokio::test]
     async fn layered_recovers_without_restart() {
         let (shared, backend) = layered(false);
-        backend.set("outage-key", "", entry(b"local")).await;
+        backend.set("outage-key", "", entry(b"local"), None).await;
 
         shared.set_healthy(true);
         // Next operations use the shared cache again, no restart or reset.
-        backend.set("recovered-key", "", entry(b"shared")).await;
+        backend
+            .set("recovered-key", "", entry(b"shared"), None)
+            .await;
         assert!(
             shared.store.get("recovered-key").await.is_some(),
             "after recovery, writes must reach the shared cache again"
@@ -2628,7 +2913,13 @@ mod tests {
         async fn get(&self, _key: &str) -> Option<CacheHit> {
             self.hit.lock().unwrap().clone()
         }
-        async fn set(&self, _key: &str, _prefix: &str, entry: CachedPackument) {
+        async fn set(
+            &self,
+            _key: &str,
+            _prefix: &str,
+            entry: CachedPackument,
+            _expires_in: Option<Duration>,
+        ) {
             self.sets.fetch_add(1, Ordering::SeqCst);
             *self.hit.lock().unwrap() = Some(CacheHit {
                 entry,
@@ -2665,6 +2956,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lookup_gives_a_stale_computed_entry_a_short_fresh_window_7399() {
+        let classify = |stale: bool, age: Duration| async move {
+            let hit = CacheHit {
+                entry: CachedPackument {
+                    stale_since: stale
+                        .then(|| chrono::DateTime::from_timestamp_millis(1_700_000_000_000))
+                        .flatten(),
+                    ..entry(b"cached")
+                },
+                age,
+            };
+            NpmPackumentCache::new(
+                Arc::new(FixedAgeBackend::new(Some(hit))),
+                Duration::from_secs(300),
+            )
+            .lookup("k")
+            .await
+            .unwrap()
+            .1
+        };
+        let past_window = STALE_BUILT_FRESH_TTL + Duration::from_secs(1);
+        assert_eq!(classify(true, Duration::ZERO).await, Freshness::Fresh);
+        assert_eq!(classify(true, past_window).await, Freshness::Stale);
+        assert_eq!(classify(false, past_window).await, Freshness::Fresh);
+    }
+
+    #[tokio::test]
     async fn refresh_claim_dedupes_and_releases_on_drop() {
         let cache = facade_with_age(None);
         let claim = cache.try_claim_refresh("flight").expect("first claim wins");
@@ -2695,6 +3013,96 @@ mod tests {
             cache.lookup(&key).await.is_some(),
             "an unraced guarded store must land"
         );
+    }
+
+    #[tokio::test]
+    async fn store_guarded_until_is_not_served_past_its_end_7400() {
+        let backend = Arc::new(InProcessPackumentCache::new(Duration::from_secs(3600)));
+        let cache = NpmPackumentCache::new(backend, Duration::from_secs(300));
+        let short = cache_key(REPO, "pkg", false, false, "http://localhost");
+        let long = cache_key(REPO, "pkg", false, true, "http://localhost");
+
+        let guard = cache.begin_store(REPO, "pkg");
+        cache
+            .store_guarded_until(
+                &guard,
+                &short,
+                entry(b"{}"),
+                Some(Duration::from_millis(50)),
+            )
+            .await;
+        cache
+            .store_guarded_until(&guard, &long, entry(b"{}"), Some(Duration::from_secs(7200)))
+            .await;
+        assert!(matches!(
+            cache.lookup(&short).await,
+            Some((_, Freshness::Fresh))
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            cache.lookup(&short).await.is_none(),
+            "not even a stale answer past its end"
+        );
+        assert!(
+            cache.lookup(&long).await.is_some(),
+            "a later end than the stale window keeps the stale window"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalidate_gated_drops_only_gated_entries_and_fails_guards_7400() {
+        let backend = Arc::new(InProcessPackumentCache::new(Duration::from_secs(3600)));
+        let cache = NpmPackumentCache::new(backend, Duration::from_secs(300));
+        let gate = gate_policy_digest(&["policy".to_string()]);
+        let gated = |repo, package| {
+            format!(
+                "{}:{gate}",
+                cache_key(repo, package, false, true, "http://a")
+            )
+        };
+        let plain = cache_key(REPO, "pkg", false, true, "http://a");
+        let (pkg_here, pkg_there, other) =
+            (gated(REPO, "pkg"), gated(R, "pkg"), gated(REPO, "other"));
+        for key in [&plain, &pkg_here, &pkg_there, &other] {
+            cache.store(key, entry(b"{}")).await;
+        }
+        assert!(!is_gated_key(&plain, None), "gzip is not a gate segment");
+
+        let guard = cache.begin_store(REPO, "unrelated");
+        cache.invalidate_gated(Some("pkg")).await;
+        assert!(cache.lookup(&pkg_here).await.is_none());
+        assert!(
+            cache.lookup(&pkg_there).await.is_none(),
+            "in every repository"
+        );
+        assert!(cache.lookup(&other).await.is_some(), "another package");
+        assert!(cache.lookup(&plain).await.is_some(), "an ungated entry");
+        let late = cache_key(REPO, "unrelated", false, false, "http://a");
+        cache.store_guarded(&guard, &late, entry(b"{}")).await;
+        assert!(
+            cache.lookup(&late).await.is_none(),
+            "a compute started before may have missed the decision"
+        );
+
+        cache.invalidate_gated(None).await;
+        assert!(cache.lookup(&other).await.is_none());
+        assert!(cache.lookup(&plain).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn gate_release_reports_the_earliest_instant_inside_the_compute_7400() {
+        let at = |secs| chrono::DateTime::from_timestamp(secs, 0);
+        note_gate_release(at(1));
+        let ((), first) = with_gate_release(async {
+            note_gate_release(None);
+            note_gate_release(at(300));
+            futures::future::join_all([async { note_gate_release(at(200)) }]).await;
+            note_gate_release(at(400));
+        })
+        .await;
+        assert_eq!(first, at(200), "outside a compute a report goes nowhere");
+        let ((), none) = with_gate_release(async {}).await;
+        assert_eq!(none, None);
     }
 
     #[tokio::test]

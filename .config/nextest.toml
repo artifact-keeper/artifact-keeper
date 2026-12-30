@@ -54,8 +54,8 @@
 #     `storage_gc_tick_follow_on` tests, and `repositories.rs`
 #     `storage_tree_*_db` (#4004) — these run
 #     `StorageStatsService::recompute_all` / `recompute_path_stats`, which
-#     rewrite the WHOLE `repository_path_storage_stats` table, take a lock on
-#     every `repositories` row, and stamp the CLUSTER-WIDE
+#     rewrite the `repository_path_storage_stats` rows of every repository,
+#     one repository per transaction, and stamp the CLUSTER-WIDE
 #     `instance_storage_stats` singleton and `scheduler_leases` rows they then
 #     assert on. `tdh::path_stats_serial_lock()` is a Postgres *session*
 #     advisory lock and so does serialize these tests against each OTHER
@@ -144,10 +144,20 @@
 
 [test-groups]
 db-serial = { max-threads = 1 }
+retraction-sweep = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'test(scan_queue::tests) | test(scan_rescan::tests) | test(/_queued$/) | test(cleanup_stuck_scans) | test(storage_gc_service::tests) | test(api::handlers::storage_gc::tests) | test(completion_digest_mismatch_delete_failure_is_recoverable_by_storage_gc) | test(sync_worker::tests::expired_sync_task_claims_recover_and_fence_stale_owner) | test(sync_worker::tests::legacy_in_progress_sync_task_without_claim_metadata_recovers) | test(oci_migration_reindex::tests::test_run_repair) | test(rest_delete_index_unwind_rolls_back_when_soft_delete_fails_db) | test(middleware::setup::tests) | test(provision_admin_user_does_not_arm_gate_for_inactive_admin) | test(storage_stats_service::db_tests) | test(scheduler_service::tests::storage_gc_tick_follow_on) | test(scheduler_service::tests::test_storage_gc_tick_follow_on) | test(/^api::handlers::repositories::tests::storage_tree_.*_db$/) | test(/::ci_rekey_/) | test(services::upload_service::tests) | test(storage_scrub_service::db_tests) | test(services::artifact_service::gc_commit_guard_tests) | test(complete_waits_out_a_gc_delete_lease_then_refuses_retryably_4980) | test(services::trash_service::tests) | test(=services::sync_worker::tests::restore_after_purge_leaves_the_peer_with_the_restored_bytes_5699)'
+filter = 'test(scan_queue::tests) | test(scan_rescan::tests) | test(/_queued$/) | test(cleanup_stuck_scans) | test(storage_gc_service::tests) | test(api::handlers::storage_gc::tests) | test(completion_digest_mismatch_delete_failure_is_recoverable_by_storage_gc) | test(sync_worker::tests::expired_sync_task_claims_recover_and_fence_stale_owner) | test(sync_worker::tests::legacy_in_progress_sync_task_without_claim_metadata_recovers) | test(oci_migration_reindex::tests::test_run_repair) | test(rest_delete_index_unwind_rolls_back_when_soft_delete_fails_db) | test(middleware::setup::tests) | test(provision_admin_user_does_not_arm_gate_for_inactive_admin) | test(storage_stats_service::db_tests) | test(scheduler_service::tests::storage_gc_tick_follow_on) | test(scheduler_service::tests::test_storage_gc_tick_follow_on) | test(/^api::handlers::repositories::tests::storage_tree_.*_db$/) | test(/::ci_rekey_/) | test(services::upload_service::tests) | test(storage_scrub_service::db_tests) | test(services::artifact_service::gc_commit_guard_tests) | test(complete_waits_out_a_gc_delete_lease_then_refuses_retryably_4980) | test(restore_rewrites_an_object_deleted_by_gc_between_passes_6969) | test(restore_refuses_to_commit_a_row_for_a_leased_key_6969) | test(reindex_skips_a_key_with_a_fresh_gc_delete_lease_6969) | test(services::trash_service::tests) | test(=services::sync_worker::tests::restore_after_purge_leaves_the_peer_with_the_restored_bytes_5699)'
 test-group = 'db-serial'
+
+# The sync worker tests that call `queue_missed_retractions`. The sweep covers
+# every peer in the shared database, so it locks or re-arms the retractions of
+# another test. A dispatch at that moment skips the locked row (`FOR UPDATE SKIP
+# LOCKED`) and sends nothing. The worker takes it on its next pass; a test has
+# only the one. Add new tests that call the sweep here.
+[[profile.default.overrides]]
+filter = 'test(/^services::sync_worker::tests::(a_child_delivered_by_its_index_is_retracted|a_child_with_only_a_tag_is_retracted_by_digest_too|a_fresh_retraction_goes_first_and_the_backlog_last|a_new_upload_to_the_path_does_not_change_what_is_retracted|a_push_that_lands_after_the_rejection_is_swept|a_push_without_a_recorded_checksum_counts_unless_rewritten|a_refused_released_artifact_is_retried_a_limited_number_of_times|a_retraction_without_rejected_bytes_is_not_sent|deleting_the_rejected_tag_does_not_stop_the_retraction_of_the_others|rejecting_a_delivered_artifact_retracts_it_from_the_peer|two_rejected_images_of_one_tag_do_not_take_turns)$/)'
+test-group = 'retraction-sweep'
 
 # MCP introspection jobs (#5253) are claimed from one instance-wide queue
 # (`POST /api/v1/mcp/introspection/jobs/claim` hands out the oldest due job of

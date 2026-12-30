@@ -287,16 +287,6 @@ fn principal(user_id: Uuid, is_admin: bool) -> AuthExtension {
     }
 }
 
-/// A principal whose promote capability comes from an API token scope rather
-/// than the admin flag.
-fn scoped_token_principal(user_id: Uuid, scopes: &[&str]) -> AuthExtension {
-    AuthExtension {
-        is_api_token: true,
-        scopes: Some(scopes.iter().map(|s| s.to_string()).collect()),
-        ..principal(user_id, false)
-    }
-}
-
 /// Dispatch one request at the promotion router with `auth` injected exactly
 /// where the auth middleware would place it. Returns the status and the parsed
 /// body (`Value::Null` when the body is empty or not JSON).
@@ -326,6 +316,36 @@ async fn send(
         .expect("read response body");
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, json)
+}
+
+async fn assert_catalog_version(
+    state: &SharedState,
+    user: Uuid,
+    target: &Repo,
+    name: &str,
+    version: &str,
+) {
+    let app = artifact_keeper_backend::api::handlers::packages::router()
+        .with_state(state.clone())
+        .layer(Extension(Some(principal(user, true))));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/?repository_key={}", target.key))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let items = body["items"].as_array().expect("catalog items");
+    assert_eq!(items.len(), 1, "catalog: {body}");
+    assert_eq!(items[0]["name"], name);
+    assert_eq!(items[0]["version"], version);
 }
 
 /// URI for a single-artifact promotion.
@@ -958,54 +978,44 @@ async fn test_non_privileged_session_principal_is_refused() {
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
-async fn test_promote_scope_is_honoured_only_for_api_tokens() {
+async fn test_promote_scope_is_honoured_for_api_tokens_and_device_sessions() {
     let f = Fixture::new("cap-scope", true, false).await;
-
-    // An API token bearing the scope may promote without the admin flag.
-    let by_token = f
-        .upload("by-token.txt", b"promoted by a scoped token")
-        .await;
-    let (status, body) = send(
-        &f.state,
-        "POST",
-        &promote_uri(&f.staging.key, by_token.id),
-        scoped_token_principal(f.user, &["promote:artifacts"]),
-        Some(serde_json::json!({ "target_repository": f.release.key })),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "an API token with promote:artifacts must pass the capability check: {}",
-        body
-    );
-    assert_eq!(body["promoted"], true, "body: {}", body);
-
-    // The same scope presented by a SESSION principal must not grant it.
-    let by_session = f.upload("by-session.txt", b"must not be promoted").await;
-    let session_with_scope = AuthExtension {
-        is_api_token: false,
+    let session = AuthExtension {
         scopes: Some(vec!["promote:artifacts".to_string()]),
         ..principal(f.user, false)
     };
+    let token = AuthExtension {
+        is_api_token: true,
+        ..session.clone()
+    };
+
+    for (name, auth) in [("by-token.txt", token), ("by-session.txt", session.clone())] {
+        let uploaded = f.upload(name, name.as_bytes()).await;
+        let (status, body) = send(
+            &f.state,
+            "POST",
+            &promote_uri(&f.staging.key, uploaded.id),
+            auth,
+            Some(serde_json::json!({ "target_repository": f.release.key })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert_eq!(body["promoted"], true, "{name}: {body}");
+        assert!(f.release.object_path(&uploaded.storage_key).exists());
+    }
+
+    let bulk = f.upload("bulk.txt", b"bulk promotion by device").await;
     let (status, body) = send(
         &f.state,
         "POST",
-        &promote_uri(&f.staging.key, by_session.id),
-        session_with_scope,
-        Some(serde_json::json!({ "target_repository": f.release.key })),
+        &format!("/repositories/{}/promote", f.staging.key),
+        session,
+        Some(serde_json::json!({ "artifact_ids": [bulk.id], "target_repository": f.release.key })),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "a session principal must not acquire promote capability through the scope: {}",
-        body
-    );
-    assert!(
-        !f.release.object_path(&by_session.storage_key).exists(),
-        "a capability refusal must copy nothing"
-    );
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["promoted"], 1, "{body}");
+    assert!(f.release.object_path(&bulk.storage_key).exists());
 
     f.cleanup().await;
 }
@@ -2095,7 +2105,43 @@ async fn test_promoting_an_oci_index_makes_it_pullable_from_the_target() {
         );
     }
 
+    assert_catalog_version(&state, user, &target, "probe", "1").await;
     cleanup(&pool, &[&source, &target], &[user]).await;
+}
+
+/// #7002: the hosted catalog uses the copied version and artifact checksum.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointed at a Postgres with migrations applied"]
+async fn test_pypi_and_cargo_bulk_promotions_register_target_catalog() {
+    let pool = require_db_pool().await;
+    for format in ["pypi", "cargo"] {
+        let source = create_repo(&pool, "local", format, "catalog-src").await;
+        let target = create_repo(&pool, "local", format, "catalog-dst").await;
+        let user = create_user(&pool, "catalog", true).await;
+        grant_repo(&pool, user, None).await;
+        let uploaded = upload_artifact(&pool, &source, "probe", b"catalog payload").await;
+        sqlx::query("UPDATE artifacts SET version = '1.2.3' WHERE id = $1")
+            .bind(uploaded.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = build_state(&pool, &source.storage_path.to_string_lossy(), false);
+        let (status, body) = send(
+            &state,
+            "POST",
+            &format!("/repositories/{}/promote", source.key),
+            principal(user, true),
+            Some(serde_json::json!({
+                "target_repository": target.key,
+                "artifact_ids": [uploaded.id],
+                "skip_policy_check": true,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "promotion failed: {body}");
+        assert_catalog_version(&state, user, &target, "probe", "1.2.3").await;
+        cleanup(&pool, &[&source, &target], &[user]).await;
+    }
 }
 
 /// #4578: a source image with a missing blob must not be promoted as if it

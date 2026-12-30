@@ -28,6 +28,44 @@ the format and registry routes it also works as the Basic password
 (`user:<api_token>`), for example in `.netrc`, `pip.conf`, `.npmrc` or
 `docker login -p`.
 
+## The built-in `admin`: initial setup and later password changes
+
+Until the built-in `admin` replaces the password it was created with, the
+instance is locked: almost every request gets `403 SETUP_REQUIRED`, also after
+a restart. This applies to a generated password, to `INITIAL_ADMIN_PASSWORD`
+and, outside demo mode, to an `ADMIN_PASSWORD` that is a well-known default such
+as `admin1234`. If `$STORAGE_PATH/admin.password` gets lost in the meantime, a
+restart generates a new password and writes it there, unless
+`INITIAL_ADMIN_PASSWORD` is set: that password stays valid, and it is never
+written to the file.
+
+Any later password change that `admin` has to make, because another
+administrator reset the password or forced a change, or because it expired, is
+enforced at that account's own sign-in, as for every other user: its session
+gets `428` until the password is changed. Nobody else is affected, and a
+restart neither locks the instance nor touches the password ([#7430]).
+
+### When the password of `admin` is lost
+
+Another administrator can reset it. If there is none, start the initial setup
+again. This locks the instance until the password is changed.
+
+1. In the database:
+
+   ```sql
+   UPDATE users SET must_change_password = true, setup_pending = true WHERE username = 'admin';
+   ```
+
+2. Delete `$STORAGE_PATH/admin.password` if it exists, and unset
+   `INITIAL_ADMIN_PASSWORD`, `INITIAL_ADMIN_PASSWORD_FILE` and
+   `SKIP_ADMIN_PROVISIONING` for the next start. With any of these in place no
+   password is generated.
+3. Restart the backend, sign in as `admin` with the password it wrote to
+   `$STORAGE_PATH/admin.password`, and change it.
+
+This needs an active account; add `is_active = true` to the statement if
+`admin` was deactivated.
+
 ## The TOTP challenge
 
 The challenge has the same shape everywhere:
@@ -50,3 +88,4 @@ user who enrolled Artifact Keeper TOTP. See
 [session-sign-out.md](session-sign-out.md#signing-out-of-the-oidc-provider).
 
 [#5484]: https://github.com/artifact-keeper/artifact-keeper/issues/5484
+[#7430]: https://github.com/artifact-keeper/artifact-keeper/issues/7430

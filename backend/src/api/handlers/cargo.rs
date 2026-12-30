@@ -270,6 +270,191 @@ fn cksum_for_version(index_ndjson: &[u8], version: &str) -> Option<String> {
     None
 }
 
+/// Byte ceiling for one buffered upstream sparse-index file (#6621). Most
+/// files are far below the 8 MiB default metadata ceiling, but a crate with a
+/// long release history is not (`swc_core` is over 16 MB), so files are read
+/// at the large-metadata ceiling the npm packument and PyPI simple index use.
+const CARGO_INDEX_MAX_BYTES: usize = proxy_helpers::LARGE_METADATA_MAX_BYTES;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// A budget a test runs a request under in place of the process-wide one.
+    static TEST_INDEX_BUDGET: &'static proxy_helpers::ProxyMetadataBudget;
+}
+
+/// The buffered-metadata budget sparse-index files reserve on.
+fn index_budget() -> &'static proxy_helpers::ProxyMetadataBudget {
+    #[cfg(test)]
+    if let Ok(budget) = TEST_INDEX_BUDGET.try_with(|budget| *budget) {
+        return budget;
+    }
+    proxy_helpers::proxy_metadata_budget()
+}
+
+/// The hold a buffered sparse-index file (or a Virtual merge of several) has
+/// on the shared buffered-metadata budget. `over_default_cap` stays set when
+/// the reservation could not be topped up, so such a body still keeps out of
+/// the in-process index cache, which sits outside the budget.
+#[derive(Default)]
+struct IndexBudget {
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    over_default_cap: bool,
+}
+
+impl IndexBudget {
+    /// Add a member file's hold to the one the Virtual merge keeps until the
+    /// merged body has been written.
+    fn absorb(&mut self, other: IndexBudget) {
+        self.over_default_cap |= other.over_default_cap;
+        match (&mut self.permit, other.permit) {
+            (Some(held), Some(permit)) => held.merge(permit),
+            (held @ None, permit) => *held = permit,
+            (Some(_), None) => {}
+        }
+    }
+}
+
+/// A buffered upstream sparse-index file and its hold on the budget.
+struct CargoIndexFile {
+    body: proxy_helpers::CachedBody,
+    budget: IndexBudget,
+}
+
+impl CargoIndexFile {
+    /// The decoded document and the hold that covers it. The read cut its
+    /// reservation to the coded length, so a body stored coded that decodes
+    /// past the default ceiling tops it up. The bytes are resident already,
+    /// so the top-up never waits.
+    #[allow(clippy::result_large_err)]
+    fn decode(self) -> Result<(Bytes, IndexBudget), Response> {
+        let Self { body, mut budget } = self;
+        let decoded = decode_cargo_index_body(&body.content, body.content_encoding.as_deref())?;
+        let held = if budget.permit.is_some() {
+            body.content.len()
+        } else {
+            0
+        };
+        if decoded.len() > proxy_helpers::DEFAULT_METADATA_MAX_BYTES && decoded.len() > held {
+            budget.absorb(IndexBudget {
+                permit: index_budget().try_reserve(decoded.len() - held),
+                over_default_cap: true,
+            });
+        }
+        Ok((decoded, budget))
+    }
+}
+
+/// Fetch the sparse-index file at `index_path` through the proxy cache, for
+/// every arm that buffers one: the Remote and Virtual index, the age gate and
+/// the download checksum lookup (#6621).
+///
+/// A file is read at [`proxy_helpers::DEFAULT_METADATA_MAX_BYTES`] first,
+/// outside the shared budget as before, so the many small files a resolve
+/// fetches in parallel never queue on it. Only a file past that ceiling (or
+/// one already cached that large) is read at [`CARGO_INDEX_MAX_BYTES`] under
+/// a reservation on [`proxy_helpers::proxy_metadata_budget`], which bounds how
+/// many large files are resident at once. The reservation is the cached size
+/// when one is known, else the ceiling, and is cut to the body once read.
+///
+/// `may_wait` is false for a caller that already holds a reservation (a
+/// Virtual merge past its first large member): waiting while holding one can
+/// wait on itself, so such a fetch only takes a reservation that is free now
+/// and otherwise answers as an unavailable member.
+async fn fetch_cargo_index_file(
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo_id: uuid::Uuid,
+    repo_key: &str,
+    base_url: &str,
+    index_path: &str,
+    may_wait: bool,
+) -> Result<CargoIndexFile, Response> {
+    let budget = index_budget();
+    let default_max = proxy_helpers::DEFAULT_METADATA_MAX_BYTES;
+    let cached_size = proxy
+        .fresh_cached_size(repo_key, index_path)
+        .await
+        .filter(|size| *size > default_max as u64);
+    if cached_size.is_none() {
+        if let proxy_helpers::CappedMetadataGet::Buffered {
+            content,
+            content_type,
+            content_encoding,
+            upstream_etag,
+            stale_since,
+            ..
+        } = proxy_helpers::proxy_fetch_capped_with_encoding_reserved(
+            proxy,
+            repo_id,
+            repo_key,
+            base_url,
+            index_path,
+            default_max,
+            (),
+        )
+        .await?
+        {
+            // A revalidated cache entry is served whole, whatever its size.
+            // Its bytes are already resident, so the reservation never waits
+            // and the body is served even when it does not fit.
+            let over_default_cap = content.len() > default_max;
+            let permit = if over_default_cap {
+                budget.try_reserve(content.len())
+            } else {
+                None
+            };
+            return Ok(CargoIndexFile {
+                body: proxy_helpers::CachedBody {
+                    content,
+                    content_type,
+                    content_encoding,
+                    upstream_etag,
+                    stale_since,
+                },
+                budget: IndexBudget {
+                    permit,
+                    over_default_cap,
+                },
+            });
+        }
+    }
+    let reserved =
+        proxy_helpers::family_fetch_reservation_bytes(cached_size, CARGO_INDEX_MAX_BYTES);
+    let mut permit = if may_wait {
+        budget.reserve(reserved).await
+    } else {
+        budget
+            .try_reserve(reserved)
+            .ok_or_else(proxy_helpers::member_unavailable_response)?
+    };
+    let body = proxy_helpers::proxy_fetch_capped_with_cache_key_and_accept_encoded(
+        proxy,
+        repo_id,
+        repo_key,
+        base_url,
+        index_path,
+        index_path,
+        None,
+        CARGO_INDEX_MAX_BYTES,
+    )
+    .await?;
+    let len = body.content.len();
+    if len > reserved {
+        // The cached entry grew between the size lookup and the read.
+        if let Some(top_up) = budget.try_reserve(len - reserved) {
+            permit.merge(top_up);
+        }
+    } else {
+        budget.shrink_to(&mut permit, len);
+    }
+    Ok(CargoIndexFile {
+        body,
+        budget: IndexBudget {
+            permit: Some(permit),
+            over_default_cap: len > default_max,
+        },
+    })
+}
+
 /// Resolve the sparse-index `cksum` for `{name}/{version}` from the upstream
 /// registry so the streamed `.crate` download can be digest-gated (#2929).
 ///
@@ -314,17 +499,10 @@ async fn index_cksum_at(
     }
     let proxy = state.proxy_service.as_ref()?;
     let index_path = cargo_sparse_index_path_upstream(name_lower);
-    let (content, _content_type) = proxy_helpers::proxy_fetch_capped(
-        proxy,
-        repo_id,
-        repo_key,
-        base_url,
-        &index_path,
-        proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
-    )
-    .await
-    .ok()?;
-    cksum_for_version(&content, version)
+    let file = fetch_cargo_index_file(proxy, repo_id, repo_key, base_url, &index_path, true)
+        .await
+        .ok()?;
+    cksum_for_version(&file.body.content, version)
 }
 
 /// Build the full download URL for a crate, using the upstream `dl` template
@@ -400,13 +578,18 @@ fn cargo_dl_prefix(name: &str) -> String {
 /// Given `https://crates.io/api/v1/crates/serde/1.0.0/download`, returns
 /// `("https://crates.io", "api/v1/crates/serde/1.0.0/download")`.
 ///
+/// The URL is parsed, so a `/../` in a registry's `dl` is folded here, as it is
+/// when a Virtual fetches the whole URL, and is not refused as a dot segment of
+/// the upstream path. The caller has refused one in the client's name or version.
+///
 /// Returns `None` when the URL has no scheme or no path component after the host.
 fn split_url(url: &str) -> Option<(String, String)> {
-    let scheme_end = url.find("://")?;
-    let after_scheme = &url[scheme_end + 3..];
-    let slash = after_scheme.find('/')?;
-    let origin = &url[..scheme_end + 3 + slash];
-    let path = &url[scheme_end + 3 + slash + 1..];
+    let parsed = url::Url::parse(url).ok()?;
+    let origin = &parsed[..url::Position::BeforePath];
+    let path = parsed[url::Position::BeforePath..].strip_prefix('/')?;
+    if path.is_empty() {
+        return None;
+    }
     Some((origin.to_string(), path.to_string()))
 }
 
@@ -763,8 +946,10 @@ fn decode_cargo_index_body(
     content: &Bytes,
     content_encoding: Option<&str>,
 ) -> Result<Bytes, Response> {
-    use crate::util::content_coding::{strip_content_coding, Decoded};
-    match strip_content_coding(content, content_encoding) {
+    use crate::util::content_coding::{strip_content_coding_to, Decoded};
+    let max = crate::util::bounded_archive::max_ingest_decompressed_bytes()
+        .min(CARGO_INDEX_MAX_BYTES as u64);
+    match strip_content_coding_to(content, content_encoding, max) {
         Ok(Decoded::Bytes(std::borrow::Cow::Borrowed(_))) => Ok(content.clone()),
         Ok(Decoded::Bytes(std::borrow::Cow::Owned(decoded))) => Ok(Bytes::from(decoded)),
         Ok(Decoded::Unsupported) => Err((
@@ -828,13 +1013,17 @@ async fn gated_remote_index_response(
     state: &SharedState,
     params: &crate::services::age_gate_service::AgeGateRepoParams,
     name_lower: &str,
-    content: &Bytes,
-    content_encoding: Option<&str>,
-    content_type: Option<String>,
+    file: CargoIndexFile,
 ) -> Result<Response, Response> {
-    let decoded = decode_cargo_index_body(content, content_encoding)?;
+    let content_type = file.body.content_type.clone();
+    let (decoded, budget) = file.decode()?;
     let filtered = filter_cargo_index_for_age_gate(state, params, name_lower, &decoded).await?;
-    Ok(index_response(filtered, content_type))
+    Ok(index_response_budgeted(
+        filtered,
+        content_type,
+        None,
+        budget.permit,
+    ))
 }
 
 /// The facts one sparse-index entry contributes to the direct-download gate.
@@ -956,31 +1145,19 @@ async fn resolve_gated_index_entry(
         return Err(unavailable());
     };
     let index_path = cargo_sparse_index_path_upstream(name_lower);
-    let proxy_helpers::CachedBody {
-        content,
-        content_type: _,
-        content_encoding,
-        ..
-    } = proxy_helpers::proxy_fetch_capped_encoded(
-        proxy,
-        repo_id,
-        repo_key,
-        base_url,
-        &index_path,
-        proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
-    )
-    .await
-    .map_err(|e| {
-        // An upstream 404 is a definitive negative and is forwarded as such.
-        // Anything else (5xx, timeout, over-cap body) means the gate could not
-        // be evaluated, which must not surface as an ungated serve.
-        if e.status() == StatusCode::NOT_FOUND {
-            e
-        } else {
-            unavailable()
-        }
-    })?;
-    let decoded = decode_cargo_index_body(&content, content_encoding.as_deref())?;
+    let file = fetch_cargo_index_file(proxy, repo_id, repo_key, base_url, &index_path, true)
+        .await
+        .map_err(|e| {
+            // An upstream 404 is a definitive negative and is forwarded as such.
+            // Anything else (5xx, timeout, over-cap body) means the gate could not
+            // be evaluated, which must not surface as an ungated serve.
+            if e.status() == StatusCode::NOT_FOUND {
+                e
+            } else {
+                unavailable()
+            }
+        })?;
+    let (decoded, _budget) = file.decode()?;
     index_entry_facts_for_version(&decoded, version).ok_or_else(|| {
         AppError::NotFound(format!(
             "Crate version {}@{} is not present in the upstream sparse index",
@@ -1016,8 +1193,6 @@ async fn decide_cargo_download_gate(
     version: &str,
     pubtime: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(), Response> {
-    use crate::services::age_gate_service::AgeGateService;
-
     let basis = service
         .download_basis(params, name_lower, version, pubtime, true)
         .await
@@ -1025,13 +1200,7 @@ async fn decide_cargo_download_gate(
     if let Some(blocked) =
         proxy_helpers::enforce_age_gate(Some(service), params, name_lower, version, basis).await?
     {
-        return Err(proxy_helpers::age_gate_blocked_response(
-            blocked.review_id,
-            name_lower,
-            version,
-            params.age_gate_min_age_days,
-            basis.map(|t| AgeGateService::package_age_days(t, chrono::Utc::now())),
-        ));
+        return Err(blocked.blocked_response(name_lower, version, params.age_gate_min_age_days));
     }
     Ok(())
 }
@@ -1165,7 +1334,8 @@ async fn fetch_index_upstream_overrides(
 /// propagates as `Err`: it means the policy could not be applied at all, which
 /// the shared 503 reports for the whole response (npm and
 /// `goproxy::filter_go_version_list` both propagate it the same way).
-#[allow(clippy::result_large_err)]
+/// `may_wait` is as for [`fetch_cargo_index_file`].
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 async fn gated_member_index_contribution(
     state: &SharedState,
     params: &crate::services::age_gate_service::AgeGateRepoParams,
@@ -1174,32 +1344,28 @@ async fn gated_member_index_contribution(
     index_path: &str,
     name_lower: &str,
     unavailable: &mut bool,
-) -> Result<Option<Bytes>, Response> {
+    may_wait: bool,
+) -> Result<Option<(Bytes, IndexBudget)>, Response> {
     let Some(proxy) = state.proxy_service.as_ref() else {
         return Ok(None);
     };
-    let proxy_helpers::CachedBody {
-        content,
-        content_type: _,
-        content_encoding,
-        ..
-    } = match proxy_helpers::proxy_fetch_capped_encoded(
+    let file = match fetch_cargo_index_file(
         proxy,
         member.id,
         &member.key,
         base_url,
         index_path,
-        proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
+        may_wait,
     )
     .await
     {
-        Ok(body) => body,
+        Ok(file) => file,
         Err(e) => {
             *unavailable |= proxy_helpers::is_member_unavailable_response(&e);
             return Ok(None);
         }
     };
-    let Ok(decoded) = decode_cargo_index_body(&content, content_encoding.as_deref()) else {
+    let Ok((decoded, budget)) = file.decode() else {
         tracing::warn!(
             member_key = %member.key,
             crate_name = %name_lower,
@@ -1210,7 +1376,31 @@ async fn gated_member_index_contribution(
     };
     filter_cargo_index_for_age_gate(state, params, name_lower, &decoded)
         .await
-        .map(Some)
+        .map(|filtered| Some((filtered, budget)))
+}
+
+/// A Remote `member`'s decoded sparse index without the versions its own
+/// curation rules block, so the merged index does not offer a version the
+/// download walk refuses. A member that is not curated contributes its index
+/// unchanged.
+#[allow(clippy::result_large_err)]
+async fn curated_member_index(
+    state: &SharedState,
+    member: &crate::models::repository::Repository,
+    name_lower: &str,
+    decoded: Bytes,
+) -> Result<Bytes, Response> {
+    if !member.curation_enabled {
+        return Ok(decoded);
+    }
+    let versions = collect_cargo_index_versions(&decoded)
+        .into_iter()
+        .map(|(version, _)| version)
+        .collect();
+    let blocked =
+        proxy_helpers::member_curation_blocked_versions(&state.db, member, name_lower, versions)
+            .await?;
+    Ok(filter_cargo_index_lines(&decoded, &blocked))
 }
 
 /// Whether a gated Remote member may serve `{name_lower}/{version}` on the
@@ -1351,7 +1541,7 @@ pub fn router() -> Router<SharedState> {
         // Download
         .route(
             "/:repo_key/api/v1/crates/:name/:version/download",
-            get(download),
+            get(download_to_client),
         )
         // Sparse index — index/ prefixed paths (legacy / internal)
         .route("/:repo_key/index/1/:name", get(sparse_index_1))
@@ -1435,6 +1625,7 @@ async fn resolve_cargo_repo(
     // a DB lookup and populate the cache for next time.  Uses sqlx::query()
     // (not the macro) so no offline-cache update is needed.
     use sqlx::Row;
+    let epoch = crate::api::repo_cache_epoch();
     let repo = sqlx::query(
         "SELECT id, storage_backend, storage_path, format::text as format, repo_type::text as repo_type, \
          upstream_url, visibility, \
@@ -1472,35 +1663,26 @@ async fn resolve_cargo_repo(
     let index_upstream_url: Option<String> = repo.get("index_upstream_url");
 
     // Populate cache so subsequent requests from this handler path are fast.
-    {
-        let mut cache = repo_cache.write().await;
-        cache.retain(|_, (_, at)| at.elapsed().as_secs() < REPO_CACHE_TTL_SECS);
-        cache.insert(
-            repo_key.to_string(),
-            (
-                CachedRepo {
-                    id,
-                    format: fmt.clone(),
-                    repo_type: repo_type.clone(),
-                    upstream_url: upstream_url.clone(),
-                    storage_path: storage_path.clone(),
-                    storage_backend: storage_backend.clone(),
-                    visibility,
-                    index_upstream_url: index_upstream_url.clone(),
-                    // Populated faithfully (not defaulted) so any resolver
-                    // reusing this entry sees the same row the middleware
-                    // would have cached (#3778).
-                    promotion_only: repo.get("promotion_only"),
-                    age_gate_enabled: repo.get("age_gate_enabled"),
-                    age_gate_min_age_days: repo.get("age_gate_min_age_days"),
-                    age_gate_mode: repo.get("age_gate_mode"),
-                    curation_enabled: repo.get("curation_enabled"),
-                    curation_default_action: repo.get("curation_default_action"),
-                },
-                Instant::now(),
-            ),
-        );
-    }
+    let entry = CachedRepo {
+        id,
+        format: fmt.clone(),
+        repo_type: repo_type.clone(),
+        upstream_url: upstream_url.clone(),
+        storage_path: storage_path.clone(),
+        storage_backend: storage_backend.clone(),
+        visibility,
+        index_upstream_url: index_upstream_url.clone(),
+        // Populated faithfully (not defaulted) so any resolver
+        // reusing this entry sees the same row the middleware
+        // would have cached (#3778).
+        promotion_only: repo.get("promotion_only"),
+        age_gate_enabled: repo.get("age_gate_enabled"),
+        age_gate_min_age_days: repo.get("age_gate_min_age_days"),
+        age_gate_mode: repo.get("age_gate_mode"),
+        curation_enabled: repo.get("curation_enabled"),
+        curation_default_action: repo.get("curation_default_action"),
+    };
+    crate::api::store_repo(repo_cache, repo_key, entry, epoch).await;
 
     Ok(RepoInfo {
         id,
@@ -1582,54 +1764,61 @@ async fn search_crates(
         .unwrap_or(10)
         .min(100);
 
+    let refused =
+        crate::services::quarantine_service::held_listing_ids(&state.db, &[repo.id], None)
+            .await
+            .map_err(IntoResponse::into_response)?;
+
     // Total number of distinct crates matching the query. This must be counted
     // independently of the paginated (LIMIT-truncated) result set, otherwise
     // `meta.total` reports the page size rather than the real match count and
     // cargo's search pagination breaks.
-    let total_matches: i64 = sqlx::query_scalar!(
+    let total_matches: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(DISTINCT a.name)
         FROM artifacts a
         WHERE a.repository_id = $1
           AND a.is_deleted = false
+          AND a.id <> ALL($3)
           AND ($2 = '' OR a.name ILIKE '%' || $2 || '%' ESCAPE '\')
         "#,
-        repo.id,
-        escaped_query,
     )
+    .bind(repo.id)
+    .bind(&escaped_query)
+    .bind(&refused)
     .fetch_one(&state.db)
     .await
-    .map_err(map_db_err)?
-    .unwrap_or(0);
+    .map_err(map_db_err)?;
 
     // Search for crates matching the query
-    let crates = sqlx::query!(
+    let crates: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
         r#"
         SELECT DISTINCT a.name,
-               MAX(a.version) as "max_version?",
-               MAX(am.metadata::text) as "metadata_text?"
+               MAX(a.version),
+               MAX(am.metadata::text)
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
           AND a.is_deleted = false
+          AND a.id <> ALL($4)
           AND ($2 = '' OR a.name ILIKE '%' || $2 || '%' ESCAPE '\')
         GROUP BY a.name
         ORDER BY a.name
         LIMIT $3
         "#,
-        repo.id,
-        escaped_query,
-        per_page,
     )
+    .bind(repo.id)
+    .bind(&escaped_query)
+    .bind(per_page)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(map_db_err)?;
 
     let crate_list: Vec<serde_json::Value> = crates
         .iter()
-        .map(|c| {
-            let description = c
-                .metadata_text
+        .map(|(name, max_version, metadata_text)| {
+            let description = metadata_text
                 .as_ref()
                 .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
                 .and_then(|m| {
@@ -1640,8 +1829,8 @@ async fn search_crates(
                 .unwrap_or_default();
 
             serde_json::json!({
-                "name": c.name,
-                "max_version": c.max_version,
+                "name": name,
+                "max_version": max_version,
                 "description": description,
             })
         })
@@ -1794,11 +1983,41 @@ async fn check_duplicate_crate(
     .await
     .map_err(map_db_err)?;
 
+    let conflict = |detail: String| {
+        Response::builder()
+            .status(StatusCode::CONFLICT)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({"errors": [{"detail": detail}]}).to_string(),
+            ))
+            .unwrap()
+    };
     if existing.is_some() {
         return Err(crate_version_exists(name, version));
     }
 
-    Ok(())
+    // GHSA-2f3m-rx6c-qp6f: build metadata does not count when Cargo matches
+    // a version (`1.0.0+x` is `1.0.0`), so such a publish is the same
+    // release at another path, live or trashed.
+    let artifact_path = format!("{name}/{version}/{name}-{version}.crate");
+    match super::version_taken_at_other_path(
+        db,
+        repo_id,
+        (name, version, &artifact_path),
+        super::VersionIdentity::SemverIgnoringBuild,
+    )
+    .await
+    .map_err(map_db_err)?
+    {
+        Some(super::VersionTaken::Live) => Err(crate_version_exists(name, version)),
+        Some(super::VersionTaken::Trashed) => {
+            Err(conflict(super::TRASHED_VERSION_MESSAGE.to_string()))
+        }
+        Some(super::VersionTaken::Reserved(path)) => Err(conflict(
+            crate::services::release_ledger::reserved_release_message(&path),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// The 409 a publish of an already-published crate version answers.
@@ -1820,7 +2039,8 @@ fn crate_version_exists(name: &str, version: &str) -> Response {
 /// transaction under the publish lock (GHSA-2mmv-j8j3-cg5p). A trashed row
 /// whose checksum differs is refused with the 409 the release-immutability
 /// guard answers; one with the same bytes is deleted here. Every crate file
-/// is a release, so this does not ask the cache classifier.
+/// is a release, so this does not ask the cache classifier. With no row at
+/// all, the release storage GC recorded there refuses other bytes.
 async fn purge_trashed_crate_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     repository_id: uuid::Uuid,
@@ -1837,7 +2057,16 @@ async fn purge_trashed_crate_in_tx(
     .await
     .map_err(map_db_err)?;
     let Some(prior) = prior else {
-        return Ok(());
+        // No row: a release storage GC removed from the trash stays reserved
+        // for its own bytes (GHSA-2f3m-rx6c-qp6f).
+        return crate::services::release_ledger::refuse_other_bytes(
+            &mut **tx,
+            repository_id,
+            artifact_path,
+            checksum,
+        )
+        .await
+        .map_err(IntoResponse::into_response);
     };
     if !prior.eq_ignore_ascii_case(checksum) {
         return Err(AppError::Conflict(
@@ -2198,6 +2427,31 @@ async fn publish(
 // GET /cargo/{repo_key}/api/v1/crates/{name}/{version}/download — Download
 // ---------------------------------------------------------------------------
 
+/// [`download`] as the route answers it (#7261).
+///
+/// Cargo fails a build on a `423` and retries a `503` (`net.retry`). Under
+/// `fail_closed`, a crate whose scan is still queued or running when the
+/// request stops waiting is refused `423 scan_pending`. That includes a pull
+/// turned away because the repository already has its maximum number of pulls
+/// waiting on scans, which a `cargo fetch` reaches easily. A retry joins that
+/// scan or finds its verdict, so the refusal goes to the client as `503` with
+/// `Retry-After`, as the npm tarball routes do (#5273). A `423` no retry
+/// resolves is left as it is, and so is everything else. The conversion is
+/// done here, on the result of [`download`], because the Virtual walk runs
+/// inside [`download`] and ends on the `423` that `serve_scanned_crate`
+/// answers: converting any earlier would let the walk fall through to the
+/// next member. A Virtual pull therefore gets the same `503`.
+async fn download_to_client(
+    state: State<SharedState>,
+    auth: Extension<Option<AuthExtension>>,
+    path: Path<(String, String, String)>,
+    ctx: crate::api::middleware::download_telemetry::DownloadContext,
+) -> Result<Response, Response> {
+    download(state, auth, path, ctx)
+        .await
+        .map_err(proxy_helpers::scan_pending_as_retryable_503)
+}
+
 async fn download(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
@@ -2207,10 +2461,33 @@ async fn download(
     let repo = resolve_cargo_repo(&state.db, &repo_key, &state.repo_cache).await?;
     let name_lower = name.to_lowercase();
     // #4365 item 3: the name and version are joined into the upstream path.
-    proxy_helpers::reject_ambiguous_client_segments(
-        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual,
-        &[&name, &version],
-    )?;
+    let proxied =
+        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual;
+    proxy_helpers::reject_ambiguous_client_segments(proxied, &[&name, &version])?;
+    // The `dl` URL they are expanded into is parsed, which folds dot segments
+    // before the upstream path check could see them ([`split_url`]). A prefix
+    // cut from the name can be one too: `..se` gives `../se`. Lowercasing can
+    // change a name's byte length, so both prefixes are checked.
+    let prefix = cargo_dl_prefix(&name);
+    let lowerprefix = cargo_dl_prefix(&name_lower);
+    if proxied
+        && [
+            name.as_str(),
+            version.as_str(),
+            prefix.as_str(),
+            lowerprefix.as_str(),
+        ]
+        .iter()
+        .any(|part| {
+            part.split('/')
+                .any(crate::services::proxy_service::is_dot_segment)
+        })
+    {
+        return Err(AppError::Validation(
+            "Crate name and version must not have a '.' or '..' segment".to_string(),
+        )
+        .into_response());
+    }
 
     // Curation enforcement (#2930): block a curated crate before it is resolved
     // locally or proxied from upstream. One `repositories` read carries both the
@@ -2339,8 +2616,8 @@ async fn download(
                     // canonical `api/v1/crates/{name}/{version}/download` cache
                     // key is preserved and already-warm entries are not orphaned.
                     // The *metadata* fetches on this handler (config.json, sparse
-                    // index) stay capped and buffered — an 8 MiB ceiling is
-                    // correct for those.
+                    // index) stay capped and buffered, the sparse index at
+                    // `CARGO_INDEX_MAX_BYTES` (#6621).
                     // #2929: gate the proxy-cache commit on the sparse index's
                     // recorded `cksum` for this exact `{name}/{version}`. The
                     // index entry this same handler serves already carries the
@@ -2520,7 +2797,7 @@ async fn download(
                 // it.
                 let members = proxy_helpers::fetch_virtual_members(&state.db, repo.id).await?;
                 let had_members = !members.is_empty();
-                let members = proxy_helpers::try_authorize_virtual_members(
+                let members = proxy_helpers::try_authorize_virtual_members_or_challenge(
                     &state.db,
                     auth.as_ref(),
                     repo.id,
@@ -2547,6 +2824,19 @@ async fn download(
                 } else {
                     members
                 };
+                // GHSA-hm87-38mh-69vr: the gate at the top read the Virtual's
+                // own curation only; each Remote member's rules decide
+                // whether it serves. After the age gate, so that adding a rule
+                // to a gated member never takes away its veto over a version
+                // that is too young.
+                let members = proxy_helpers::curation_allowed_members(
+                    &state.db,
+                    members,
+                    &name_lower,
+                    Some(&version),
+                )
+                .await
+                .map_err(|block| block.into_rest_response())?;
 
                 // #3952: resolve each Remote member's own `dl` download
                 // template (from that member's `config.json`) so the upstream
@@ -2625,6 +2915,35 @@ async fn download(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(map_storage_err)?;
+    // A row a scanning Remote holds goes through the scan gate, as a crate it
+    // proxies does. `full` is loaded for every Remote; a hosted repository has
+    // none and gates no row.
+    let proxy_helpers::StoredRowBody { body: stream, scan } = match &full {
+        Some(full) => {
+            proxy_helpers::gate_opened_stored_row(
+                &state,
+                storage.as_ref(),
+                &proxy_helpers::StoredRow {
+                    repo: full,
+                    filename: &filename,
+                    artifact_id: artifact.id,
+                    storage_key: &artifact.storage_key,
+                    size_bytes: artifact.size_bytes,
+                    is_head: ctx.is_head,
+                },
+                StoredCrate {
+                    name: &name_lower,
+                    version: &version,
+                },
+                stream,
+            )
+            .await?
+        }
+        None => proxy_helpers::StoredRowBody {
+            body: stream,
+            scan: None,
+        },
+    };
     // #4989: verify the stored bytes against the row (#4323). The row's path
     // is not selected here; the crate file name names it in the log.
     let stream = crate::storage::verify::verify_row_serve(
@@ -2640,19 +2959,23 @@ async fn download(
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "application/x-tar")
-        .header(
-            "Content-Disposition",
-            format!("attachment; filename=\"{}\"", filename),
-        )
-        .header(CONTENT_LENGTH, artifact.size_bytes.to_string())
-        // .crate files are content-addressed and immutable: same name+version
-        // always has the same bytes.  Cargo can cache them indefinitely.
-        .header("cache-control", "public, max-age=31536000, immutable")
-        .body(Body::from_stream(stream))
-        .unwrap())
+    // .crate files are content-addressed and immutable: same name+version
+    // always has the same bytes.  Cargo can cache them indefinitely. `stamp`
+    // makes one served before its verdict `no-store`, as on the proxied path.
+    Ok(proxy_helpers::StoredRowBody::stamp(
+        scan,
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/x-tar")
+            .header(
+                "Content-Disposition",
+                format!("attachment; filename=\"{}\"", filename),
+            )
+            .header(CONTENT_LENGTH, artifact.size_bytes.to_string())
+            .header("cache-control", CRATE_CACHE_CONTROL)
+            .body(Body::from_stream(stream))
+            .unwrap(),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2771,6 +3094,41 @@ struct CargoScannedCrate<'a> {
     /// out of the cache; the buffered fetch here caches first, so the
     /// disagreeing entry is evicted and the pull refused.
     expected_cksum: Option<&'a str>,
+}
+
+/// The Cargo rule for a stored `.crate` row of a scanning Remote: the
+/// requested `{name}/{version}`, when the crate's own `Cargo.toml` declares it,
+/// as [`CargoScannedCrate`] grades a proxied one.
+struct StoredCrate<'a> {
+    name: &'a str,
+    version: &'a str,
+}
+
+impl crate::api::handlers::proxy_scan_archive::ArchiveKind for StoredCrate<'_> {
+    const LABEL: &'static str = "cargo crate";
+    const CONTENT_TYPE: &'static str = "application/x-tar";
+
+    fn requested(&self) -> String {
+        format!("{}@{}", self.name, self.version)
+    }
+
+    fn identity(
+        &self,
+        filename: &str,
+        bytes: &Bytes,
+    ) -> crate::api::handlers::proxy_scan_archive::ArchiveIdentity {
+        use crate::api::handlers::proxy_scan_archive::ArchiveIdentity;
+        use crate::services::scanner_service::{hosted_upload_pin, pin_agrees_with_content};
+        match hosted_upload_pin("cargo", filename, self.name, Some(self.version)) {
+            Some(pin) if pin_agrees_with_content(bytes, &pin, filename) => {
+                ArchiveIdentity::Pinned(pin)
+            }
+            _ => ArchiveIdentity::Disagrees(
+                "the crate's Cargo.toml does not declare the requested name and version"
+                    .to_string(),
+            ),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -3149,12 +3507,34 @@ async fn sparse_index_4plus(
     serve_index(&state, auth.as_ref(), &repo_key, &name).await
 }
 
+/// [`build_index_entry`] of a version whose download is held: listed as
+/// yanked. Cargo then does not choose it for a new build, while a build whose
+/// lock file names it still finds it and is told why at the download.
+fn build_held_index_entry(
+    crate_name: &str,
+    version: &str,
+    checksum: &str,
+    metadata: Option<&serde_json::Value>,
+) -> String {
+    index_entry(crate_name, version, checksum, metadata, true)
+}
+
 /// Build a single sparse-index JSON entry from crate metadata.
 fn build_index_entry(
     crate_name: &str,
     version: &str,
     checksum: &str,
     metadata: Option<&serde_json::Value>,
+) -> String {
+    index_entry(crate_name, version, checksum, metadata, false)
+}
+
+fn index_entry(
+    crate_name: &str,
+    version: &str,
+    checksum: &str,
+    metadata: Option<&serde_json::Value>,
+    yanked: bool,
 ) -> String {
     let (deps, features, links, rust_version) = extract_index_fields(metadata);
 
@@ -3164,7 +3544,7 @@ fn build_index_entry(
         "deps": deps,
         "cksum": checksum,
         "features": features,
-        "yanked": false,
+        "yanked": yanked,
     });
 
     if !links.is_null() {
@@ -3278,6 +3658,28 @@ fn index_response_coded(
     builder.body(content.into()).unwrap()
 }
 
+/// [`index_response_coded`] for a body that may hold a buffered-metadata
+/// budget reservation (#6621): the reservation rides on the body until it has
+/// been written, so the bound covers the bytes queued for the socket too.
+fn index_response_budgeted(
+    content: Bytes,
+    content_type: Option<String>,
+    content_encoding: Option<String>,
+    budget_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Response {
+    let Some(permit) = budget_permit else {
+        return index_response_coded(content, content_type, content_encoding);
+    };
+    let len = content.len();
+    let mut response = index_response_coded(
+        proxy_helpers::budgeted_body(content, permit),
+        content_type,
+        content_encoding,
+    );
+    response.headers_mut().insert(CONTENT_LENGTH, len.into());
+    response
+}
+
 /// Try to resolve a crate index from a remote upstream proxy.
 ///
 /// `age_gate` is `Some` only for a repository whose gate is enabled and
@@ -3304,58 +3706,45 @@ async fn try_remote_index(
 
     let base_url = repo.index_upstream_url.as_deref().unwrap_or(upstream_url);
     let index_path = cargo_sparse_index_path_upstream(name_lower);
-    // #3149: the encoding-preserving 3-tuple variant. `proxy_fetch_capped`
+    // #3149: the encoding-preserving variant. `proxy_fetch_capped`
     // structurally discards the upstream `Content-Encoding`, so the coded
     // bytes were re-served (and cached) advertised as plain JSON.
-    let result = proxy_helpers::proxy_fetch_capped_with_cache_key_and_accept_encoded(
-        proxy,
-        repo.id,
-        repo_key,
-        base_url,
-        &index_path,
-        &index_path,
-        None,
-        proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
-    )
-    .await;
-
-    let proxy_helpers::CachedBody {
-        content,
-        content_type,
-        content_encoding,
-        ..
-    } = match result {
-        Ok(fetched) => fetched,
-        Err(e) => return Some(Err(e)),
-    };
+    let file =
+        match fetch_cargo_index_file(proxy, repo.id, repo_key, base_url, &index_path, true).await {
+            Ok(fetched) => fetched,
+            Err(e) => return Some(Err(e)),
+        };
 
     if let Some(params) = age_gate {
-        return Some(
-            gated_remote_index_response(
-                state,
-                params,
-                name_lower,
-                &content,
-                content_encoding.as_deref(),
-                content_type,
-            )
-            .await,
-        );
+        return Some(gated_remote_index_response(state, params, name_lower, file).await);
     }
+    let CargoIndexFile {
+        body:
+            proxy_helpers::CachedBody {
+                content,
+                content_type,
+                content_encoding,
+                ..
+            },
+        budget,
+    } = file;
 
     // Only memoize UNCODED bytes. The in-process `index_cache` stores bare
     // bytes with no room for a coding, and its fast path serves them as
     // `application/json`, so pinning a coded body here would hand every later
     // hit an undeclared coded index. Coded responses simply skip this cache;
     // the ProxyService's own cache (whose sidecar does carry the coding) still
-    // serves them warm through this same arm, which re-declares it.
-    if content_encoding.is_none() {
+    // serves them warm through this same arm, which re-declares it. A file
+    // that needed a budget reservation is not memoized either, since the
+    // in-process cache sits outside the budget (#6621).
+    if content_encoding.is_none() && !budget.over_default_cap {
         index_cache_set(index_cache, cache_key.to_string(), content.clone()).await;
     }
-    Some(Ok(index_response_coded(
+    Some(Ok(index_response_budgeted(
         content,
         content_type,
         content_encoding,
+        budget.permit,
     )))
 }
 
@@ -3460,6 +3849,9 @@ async fn try_virtual_index(
     let mut aggregated: Vec<String> = Vec::new();
     let mut seen_versions: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut member_unavailable = false;
+    // Reservations of member files over the default ceiling (#6621), held
+    // until the merged body has been written.
+    let mut merged_budget = IndexBudget::default();
 
     // Visit non-Remote (Local/Staging) members before Remote members so a
     // locally-published crate version cannot be shadowed by an upstream
@@ -3500,10 +3892,19 @@ async fn try_virtual_index(
                         &index_path,
                         name_lower,
                         &mut member_unavailable,
+                        merged_budget.permit.is_none(),
                     )
                     .await
                     {
-                        Ok(Some(filtered)) => {
+                        Ok(Some((filtered, budget))) => {
+                            let filtered =
+                                match curated_member_index(state, member, name_lower, filtered)
+                                    .await
+                                {
+                                    Ok(filtered) => filtered,
+                                    Err(resp) => return Some(Err(resp)),
+                                };
+                            merged_budget.absorb(budget);
                             merge_index_lines(&filtered, &mut aggregated, &mut seen_versions);
                         }
                         // Member-scoped fail-closed: the member withheld its
@@ -3533,13 +3934,13 @@ async fn try_virtual_index(
                 // (matching `gated_member_index_contribution` and npm's
                 // `remote_member_packument_value`) rather than failing the
                 // whole aggregate.
-                let fetched = proxy_helpers::proxy_fetch_capped_encoded(
+                let fetched = fetch_cargo_index_file(
                     proxy,
                     member.id,
                     &member.key,
                     &base_url,
                     &index_path,
-                    proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
+                    merged_budget.permit.is_none(),
                 )
                 .await;
                 // #5620: a member that could not answer (as opposed to one
@@ -3548,15 +3949,18 @@ async fn try_virtual_index(
                 if let Err(ref e) = fetched {
                     member_unavailable |= proxy_helpers::is_member_unavailable_response(e);
                 }
-                if let Ok(proxy_helpers::CachedBody {
-                    content,
-                    content_type: _,
-                    content_encoding,
-                    ..
-                }) = fetched
-                {
-                    match decode_cargo_index_body(&content, content_encoding.as_deref()) {
-                        Ok(decoded) => {
+                if let Ok(file) = fetched {
+                    match file.decode() {
+                        Ok((decoded, budget)) => {
+                            let decoded = match curated_member_index(
+                                state, member, name_lower, decoded,
+                            )
+                            .await
+                            {
+                                Ok(decoded) => decoded,
+                                Err(resp) => return Some(Err(resp)),
+                            };
+                            merged_budget.absorb(budget);
                             merge_index_lines(&decoded, &mut aggregated, &mut seen_versions);
                         }
                         Err(_) => {
@@ -3601,6 +4005,8 @@ async fn try_virtual_index(
                     }
                     let cksum: String = row.get("checksum_sha256");
                     let meta: Option<serde_json::Value> = row.get("metadata");
+                    // A held version is not marked here (see `HeldRows`): Cargo
+                    // would choose another member's version in its place.
                     aggregated.push(build_index_entry(name_lower, &vers, &cksum, meta.as_ref()));
                 }
             }
@@ -3622,12 +4028,17 @@ async fn try_virtual_index(
             // including an anonymous one — and storing an aggregation any
             // member's gate filtered would outlive the policy that produced
             // it. `serve_index` computes both halves; see the flag there.
-            if index_cache_usable {
+            // A merge that included a member file over the default ceiling
+            // stays out of the in-process cache, which sits outside the
+            // budget (#6621).
+            if index_cache_usable && !merged_budget.over_default_cap {
                 index_cache_set(index_cache, cache_key.to_string(), body.clone()).await;
             }
-            Some(Ok(index_response(
+            Some(Ok(index_response_budgeted(
                 body,
                 Some("application/json".to_string()),
+                None,
+                merged_budget.permit,
             )))
         }
         Some(Err(resp)) => Some(Err(resp)),
@@ -3787,7 +4198,14 @@ async fn serve_index(
     let age_gate = cargo_age_gate_params(state, &repo).await?;
     let virtual_member_gated = repo.repo_type == RepositoryType::Virtual
         && proxy_helpers::virtual_has_age_gated_member(&state.db, repo.id).await;
-    let index_cache_usable = cache_shareable && age_gate.is_none() && !virtual_member_gated;
+    // A member's own curation rules filter the aggregation the same way, and a
+    // rule change must show at once.
+    let virtual_member_curated = repo.repo_type == RepositoryType::Virtual
+        && crate::services::curation_service::CurationService::new(state.db.clone())
+            .virtual_has_curated_member(repo.id)
+            .await;
+    let index_cache_usable =
+        cache_shareable && age_gate.is_none() && !virtual_member_gated && !virtual_member_curated;
 
     // Fast path: serve from in-process index cache (no storage I/O, no SHA-256).
     if index_cache_usable {
@@ -3832,11 +4250,24 @@ async fn serve_index(
         };
     }
 
-    // Fetch all versions of this crate with their metadata
-    let versions = sqlx::query!(
+    // Fetch all versions of this crate with their metadata, and which of them
+    // are held.
+    let held = crate::services::quarantine_service::held_listing_ids(
+        &state.db,
+        &[repo.id],
+        Some(&name_lower),
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
+    type VersionRow = (
+        uuid::Uuid,
+        Option<String>,
+        String,
+        Option<serde_json::Value>,
+    );
+    let versions: Vec<VersionRow> = sqlx::query_as(
         r#"
-        SELECT a.name, a.version as "version?", a.checksum_sha256,
-               am.metadata as "metadata?"
+        SELECT a.id, a.version, a.checksum_sha256, am.metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = $1
@@ -3844,9 +4275,9 @@ async fn serve_index(
           AND a.is_deleted = false
         ORDER BY a.created_at ASC
         "#,
-        repo.id,
-        name_lower,
     )
+    .bind(repo.id)
+    .bind(&name_lower)
     .fetch_all(&state.db)
     .await
     .map_err(map_db_err)?;
@@ -3884,9 +4315,14 @@ async fn serve_index(
     // Build index file: one JSON object per line
     let lines: Vec<String> = versions
         .iter()
-        .map(|v| {
-            let vers = v.version.as_deref().unwrap_or("0.0.0");
-            build_index_entry(&name_lower, vers, &v.checksum_sha256, v.metadata.as_ref())
+        .map(|(id, version, cksum, metadata)| {
+            let vers = version.as_deref().unwrap_or("0.0.0");
+            let entry = if held.contains(id) {
+                build_held_index_entry
+            } else {
+                build_index_entry
+            };
+            entry(&name_lower, vers, cksum, metadata.as_ref())
         })
         .collect();
 
@@ -4462,6 +4898,7 @@ mod tests {
         body: Vec<u8>,
         index_cksum: &str,
         expected_download_hits: u64,
+        pad_past_default_cap: bool,
     ) -> Option<(Vec<u8>, Vec<u8>, tempfile::TempDir)> {
         use crate::api::handlers::test_db_helpers as tdh;
         use wiremock::matchers::{method as wm_method, path as wm_path};
@@ -4473,9 +4910,22 @@ mod tests {
 
         // The sparse index this same handler proxies. `cksum` is the digest the
         // download is gated on.
-        let index_doc = format!(
+        let entry = format!(
             "{{\"name\":\"{name}\",\"vers\":\"{version}\",\"cksum\":\"{index_cksum}\",\"deps\":[],\"features\":{{}},\"yanked\":false}}\n"
         );
+        // Older releases ahead of the entry, past the default metadata cap (#6621).
+        let mut index_doc = String::new();
+        let mut minor = 0;
+        while pad_past_default_cap
+            && index_doc.len() <= crate::api::handlers::proxy_helpers::DEFAULT_METADATA_MAX_BYTES
+        {
+            index_doc.push_str(&format!(
+                "{{\"name\":\"{name}\",\"vers\":\"0.{minor}.0\",\"cksum\":\"{}\",\"deps\":[],\"features\":{{}},\"yanked\":false}}\n",
+                "0".repeat(64)
+            ));
+            minor += 1;
+        }
+        index_doc.push_str(&entry);
         Mock::given(wm_method("GET"))
             .and(wm_path(format!(
                 "/{}",
@@ -4515,8 +4965,10 @@ mod tests {
         // mismatching case must still not have committed when the budget
         // expires, which is what makes the negative assertion meaningful rather
         // than a race the test happens to win.
+        // Exact length, so the cached index file (over 8 MiB when padded)
+        // cannot end the wait before the `.crate` entry commits.
         for _ in 0..400 {
-            if tdh::committed_cache_entry_exists(dir.path(), body.len() as u64) {
+            if tdh::committed_cache_entry_of_len(dir.path(), body.len() as u64) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -4550,7 +5002,7 @@ mod tests {
 
         // One upstream download: the second request is served from the cache.
         let Some((cold, warm, dir)) =
-            run_cargo_download_with_index_cksum(name, version, body.clone(), &good, 1).await
+            run_cargo_download_with_index_cksum(name, version, body.clone(), &good, 1, false).await
         else {
             return;
         };
@@ -4598,7 +5050,8 @@ mod tests {
         // Two upstream downloads: nothing was cached, so the second request is
         // another cold miss.
         let Some((cold, warm, dir)) =
-            run_cargo_download_with_index_cksum(name, version, body.clone(), &wrong, 2).await
+            run_cargo_download_with_index_cksum(name, version, body.clone(), &wrong, 2, false)
+                .await
         else {
             return;
         };
@@ -4616,6 +5069,29 @@ mod tests {
             ),
             "a body failing the index cksum must NOT be committed to the proxy cache (#2929)"
         );
+    }
+
+    /// #6621: the `cksum` lookup reads an index file past the default 8 MiB
+    /// metadata cap too. On main that read failed and the download went out
+    /// unverified, so a body disagreeing with the recorded `cksum` was cached.
+    #[tokio::test]
+    async fn test_remote_crate_download_checks_cksum_from_an_index_over_the_default_cap_6621() {
+        let name = "long-history-crate";
+        let version = "9.0.0";
+        let body = b"bytes that do not match the recorded cksum".repeat(32);
+        let wrong = "9".repeat(64);
+
+        // Two upstream downloads: the mismatching body is never cached. The
+        // cached index file itself is over 8 MiB, so the download mock's hit
+        // count is the assertion, not the size of what the cache holds.
+        let Some((cold, warm, _dir)) =
+            run_cargo_download_with_index_cksum(name, version, body.clone(), &wrong, 2, true).await
+        else {
+            return;
+        };
+
+        assert_eq!(&cold[..], &body[..]);
+        assert_eq!(&warm[..], &body[..]);
     }
 
     /// #3446: a PROXIED crate download must increment the Downloads counter.
@@ -5829,6 +6305,17 @@ mod tests {
     }
 
     #[test]
+    fn held_index_entry_differs_only_in_yanked() {
+        let parse = |entry: String| serde_json::from_str::<serde_json::Value>(&entry).unwrap();
+        let mut open = parse(build_index_entry("held", "1.0.0", "cksum", None));
+        let held = parse(build_held_index_entry("held", "1.0.0", "cksum", None));
+        assert_eq!(open["yanked"], false);
+        assert_eq!(held["yanked"], true);
+        open["yanked"] = serde_json::json!(true);
+        assert_eq!(open, held);
+    }
+
+    #[test]
     fn test_build_index_entry_is_valid_json() {
         let entry_str = build_index_entry("test", "0.0.1", "checksum", None);
         let parsed: Result<serde_json::Value, _> = serde_json::from_str(&entry_str);
@@ -6899,6 +7386,30 @@ mod tests {
         let (origin, path) = split_url("https://cdn.example.com/a/b/c/d/e").unwrap();
         assert_eq!(origin, "https://cdn.example.com");
         assert_eq!(path, "a/b/c/d/e");
+    }
+
+    /// Dot segments of a registry's `dl` are folded, so the result passes the
+    /// upstream path check; a query stays.
+    #[test]
+    fn test_split_url_folds_dot_segments() {
+        for (url, expected) in [
+            (
+                "https://cdn.example.com/index/../crates/./serde/1.0.0/download",
+                "crates/serde/1.0.0/download",
+            ),
+            (
+                "https://cdn.example.com/a/../crates/serde-1.0.0.crate?v=1",
+                "crates/serde-1.0.0.crate?v=1",
+            ),
+        ] {
+            let (origin, path) = split_url(url).unwrap();
+            assert_eq!(origin, "https://cdn.example.com");
+            assert_eq!(path, expected);
+            assert!(
+                crate::services::proxy_service::check_upstream_fetch_path(&path).is_ok(),
+                "{path}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -8012,6 +8523,25 @@ mod age_gate_tests {
             .fetch_one(&self.fx.pool)
             .await
             .expect("a blocked version must have left a review row")
+        }
+
+        /// Write every cache entry already a minute past its expiry, inside
+        /// an hour of stale-if-error grace (#6621).
+        async fn cache_entries_expired_within_grace(&self) {
+            for (key, value) in [
+                ("cache_ttl_secs", "-60"),
+                ("stale_if_error_grace_secs", "3600"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO repository_config (repository_id, key, value) VALUES ($1, $2, $3)",
+                )
+                .bind(self.fx.repo_id)
+                .bind(key)
+                .bind(value)
+                .execute(&self.fx.pool)
+                .await
+                .expect("set cache config");
+            }
         }
 
         /// Drops the `MockServer` too, which is what verifies every `.expect(n)`.
@@ -9223,62 +9753,79 @@ mod age_gate_tests {
     /// collapse, and reproduce it EXACTLY: a bespoke `(NOT_FOUND, "Artifact not
     /// found in any member repository")` tuple would differ from the empty-list
     /// arm both in body text and in content type (`text/plain` against the JSON
-    /// error envelope), so an anonymous caller could distinguish "this virtual
-    /// is empty" from "this virtual has members you may not see" — which is the
-    /// oracle #3452 closed. Both arms must answer
-    /// [`proxy_helpers::NO_ACCESSIBLE_MEMBERS_MSG`] through
-    /// `no_accessible_members_response`.
+    /// error envelope), so a signed-in caller could distinguish "this virtual
+    /// is empty" from "this virtual has members you may not see", which is the
+    /// oracle #3452 closed. An anonymous caller of a virtual whose members it
+    /// may not read gets the 401 challenge instead (#6494)
     #[tokio::test]
-    async fn test_virtual_download_hides_unreadable_members_behind_the_shared_404_3480() {
-        let expected_body = format!(
-            "{{\"code\":\"NOT_FOUND\",\"message\":\"{}\"}}",
-            proxy_helpers::NO_ACCESSIBLE_MEMBERS_MSG
-        );
-
-        // A virtual whose only member is private and gated. The anonymous
-        // caller may read none of it.
+    async fn test_virtual_download_filtered_and_empty_share_the_404_3480() {
+        // A virtual whose only member is private and gated
         let Some(mut private_rig) = VirtualRig::new(true).await else {
             return;
         };
         let _private = private_rig.add_remote(1, true, false).await;
-        let (private_status, private_bytes, private_headers) = private_rig
+        let (outsider_id, outsider_name) = tdh::create_user(&private_rig.virt.pool).await;
+        let outsider = tdh::make_auth(outsider_id, &outsider_name);
+        let get_as_outsider = |rig: &VirtualRig| {
+            tdh::send_with_headers(
+                tdh::router_with_auth(mounted_router(), rig.state.clone(), outsider.clone()),
+                tdh::get(rig.download_uri("hidden-crate", "1.0.0")),
+            )
+        };
+        let (anon_status, _, anon_headers) = private_rig
             .get(private_rig.download_uri("hidden-crate", "1.0.0"))
             .await;
+        let filtered = get_as_outsider(&private_rig).await;
 
         // A virtual with no members at all, which lands in the empty-list arm
-        // of `resolve_virtual_download_from_members`.
+        // of `resolve_virtual_download_from_members`
         let Some(empty_rig) = VirtualRig::new(true).await else {
+            tdh::cleanup_user(&private_rig.virt.pool, outsider_id).await;
             private_rig.teardown().await;
             return;
         };
-        let (empty_status, empty_bytes, empty_headers) = empty_rig
-            .get(empty_rig.download_uri("hidden-crate", "1.0.0"))
-            .await;
+        let empty = get_as_outsider(&empty_rig).await;
 
+        tdh::cleanup_user(&private_rig.virt.pool, outsider_id).await;
         private_rig.teardown().await;
         empty_rig.teardown().await;
 
-        let content_type = |headers: &HeaderMap| {
-            headers
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.to_string())
+        let shape = |(status, body, headers): &(StatusCode, Bytes, HeaderMap)| {
+            (
+                *status,
+                String::from_utf8_lossy(body).to_string(),
+                headers
+                    .get(CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string),
+            )
         };
-        assert_eq!(empty_status, StatusCode::NOT_FOUND);
-        assert_eq!(String::from_utf8_lossy(&empty_bytes), expected_body);
+        assert_eq!(empty.0, StatusCode::NOT_FOUND);
         assert_eq!(
-            (
-                private_status,
-                String::from_utf8_lossy(&private_bytes).to_string(),
-                content_type(&private_headers)
-            ),
-            (
-                empty_status,
-                String::from_utf8_lossy(&empty_bytes).to_string(),
-                content_type(&empty_headers)
-            ),
-            "a caller who may read no member must not be able to tell that \
-             the virtual has members at all"
+            String::from_utf8_lossy(&empty.1),
+            format!(
+                "{{\"code\":\"NOT_FOUND\",\"message\":\"{}\"}}",
+                proxy_helpers::NO_ACCESSIBLE_MEMBERS_MSG
+            )
+        );
+        assert_eq!(
+            shape(&filtered),
+            shape(&empty),
+            "a signed-in caller who may read no member must not be able to \
+             tell that the virtual has members at all"
+        );
+        assert_eq!(
+            anon_status,
+            StatusCode::UNAUTHORIZED,
+            "#6494: an anonymous caller of a virtual whose members are all \
+             private is challenged"
+        );
+        assert!(
+            anon_headers
+                .get_all("www-authenticate")
+                .iter()
+                .any(|v| v == "Basic realm=\"artifact-keeper\""),
+            "the challenge carries Basic: {anon_headers:?}"
         );
     }
 
@@ -9533,6 +10080,508 @@ mod age_gate_tests {
         );
 
         rig.teardown().await;
+    }
+
+    /// A sparse-index file past the default 8 MiB metadata cap (#6621):
+    /// releases `{major}.{n}.0` published 400 days ago, until it is
+    /// 64 KiB over the cap.
+    fn index_over_default_cap(name: &str, major: u32, cksum: &str) -> String {
+        let pubtime = pubtime_days_ago(400);
+        let mut doc = String::new();
+        let mut minor = 0;
+        while doc.len() <= proxy_helpers::DEFAULT_METADATA_MAX_BYTES + 64 * 1024 {
+            doc.push_str(&index_line(
+                name,
+                &format!("{major}.{minor}.0"),
+                cksum,
+                Some(&pubtime),
+            ));
+            doc.push('\n');
+            minor += 1;
+        }
+        doc
+    }
+
+    /// #6621: a Remote sparse-index file over the default 8 MiB metadata cap
+    /// (`swc_core` is over 16 MB) is served whole, on the cold fetch and from
+    /// the proxy cache. Main answered 502. The response holds a reservation
+    /// for the file until its body is read, and the file stays out of the
+    /// in-process index cache.
+    // streaming-invariant: test exempt, the body is read only after checking the reservation it holds (#6621)
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn test_remote_index_over_the_default_metadata_cap_is_served_6621() {
+        use tower::ServiceExt;
+        let name = "long-history-crate";
+        let doc = index_over_default_cap(name, 0, &"7".repeat(64));
+        let Some(remote) = setup(
+            name,
+            ResponseTemplate::new(200).set_body_string(doc.clone()),
+            false,
+            true,
+        )
+        .await
+        else {
+            return;
+        };
+
+        let budget: &'static proxy_helpers::ProxyMetadataBudget = Box::leak(Box::new(
+            proxy_helpers::ProxyMetadataBudget::new(2 * CARGO_INDEX_MAX_BYTES),
+        ));
+        for request in ["cold", "cached"] {
+            let response = TEST_INDEX_BUDGET
+                .scope(
+                    budget,
+                    tdh::router_anon(mounted_router(), remote.state.clone())
+                        .oneshot(tdh::get(remote.index_uri(name))),
+                )
+                .await
+                .expect("oneshot");
+            assert!(
+                budget.total_bytes() - budget.available_bytes() >= doc.len(),
+                "{request} request: the unread body holds a reservation for the file"
+            );
+            let status = response.status();
+            let headers = response.headers().clone();
+            let served = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+                .await
+                .expect("body");
+            assert_eq!(
+                budget.available_bytes(),
+                budget.total_bytes(),
+                "{request} request: the reservation is given back once the body is read"
+            );
+            assert!(
+                index_cache_get(
+                    &remote.state.index_cache,
+                    &index_cache_key(remote.fx.repo_id, name)
+                )
+                .await
+                .is_none(),
+                "{request} request: a file over the default cap is not memoized"
+            );
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{request} request: got {}",
+                String::from_utf8_lossy(&served[..served.len().min(200)])
+            );
+            assert_eq!(served.len(), doc.len(), "{request} request: whole file");
+            assert!(
+                served == doc.as_bytes(),
+                "{request} request: bytes unchanged"
+            );
+            assert_eq!(
+                tdh::header_str(&headers, CONTENT_LENGTH),
+                Some(doc.len().to_string()),
+                "{request} request"
+            );
+        }
+
+        remote.teardown().await;
+    }
+
+    /// #6621: an expired index entry is reread at the large ceiling when
+    /// upstream now answers with a different file over the default cap. The
+    /// refill at 8 MiB used to fall back to the stale copy, which hid new
+    /// releases and yanks for the whole stale-if-error grace. Covers a file
+    /// that was over the cap already and one that grew past it.
+    #[tokio::test]
+    async fn test_remote_index_rereads_an_expired_entry_over_the_default_cap_6621() {
+        let cksum = "7".repeat(64);
+        for case in ["large", "grown"] {
+            let name = format!("expired-{case}");
+            let before = if case == "large" {
+                index_over_default_cap(&name, 0, &cksum)
+            } else {
+                format!("{}\n", index_line(&name, "0.1.0", &cksum, None))
+            };
+            let Some(remote) = setup(
+                &name,
+                ResponseTemplate::new(200).set_body_string(before.clone()),
+                false,
+                true,
+            )
+            .await
+            else {
+                return;
+            };
+            remote.cache_entries_expired_within_grace().await;
+            let (status, served, _) = remote.get(remote.index_uri(&name)).await;
+            assert_eq!(status, StatusCode::OK, "{case}: first read");
+            assert!(served == before.as_bytes(), "{case}: first read");
+
+            let after = index_over_default_cap(&name, 1, &cksum);
+            // The small file sits in the in-process index cache too, whose
+            // own TTL is not under test here.
+            remote.state.index_cache.write().await.clear();
+            remote.server.reset().await;
+            Mock::given(wm_method("GET"))
+                .and(wm_path(format!(
+                    "/{}",
+                    cargo_sparse_index_path_upstream(&name)
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_string(after.clone()))
+                .mount(&remote.server)
+                .await;
+
+            let (status, served, _) = remote.get(remote.index_uri(&name)).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{case}: got {}",
+                String::from_utf8_lossy(&served[..served.len().min(200)])
+            );
+            assert_eq!(
+                served.len(),
+                after.len(),
+                "{case}: the changed file is served"
+            );
+            assert!(
+                served == after.as_bytes(),
+                "{case}: the changed file is served"
+            );
+
+            remote.teardown().await;
+        }
+    }
+
+    /// #6621: the age gate reads an index file over the default cap too, for
+    /// the filtered index and for the download decision. Main failed both
+    /// closed (502 and 503).
+    #[tokio::test]
+    async fn test_gated_remote_index_over_the_default_metadata_cap_is_filtered_6621() {
+        let name = "long-history-gated";
+        let body = b"a long-history crate payload".repeat(4);
+        let mut doc = index_over_default_cap(name, 0, &cksum_of(&body));
+        doc.push_str(&index_line(
+            name,
+            "9.9.9",
+            &cksum_of(&body),
+            Some(&pubtime_days_ago(0)),
+        ));
+        doc.push('\n');
+        let Some(gated) = setup(
+            name,
+            ResponseTemplate::new(200).set_body_string(doc),
+            true,
+            true,
+        )
+        .await
+        else {
+            return;
+        };
+        gated.mount_download(name, "0.1.0", &body, 1).await;
+
+        let (status, served, _) = gated.get(gated.index_uri(name)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "got {}",
+            String::from_utf8_lossy(&served[..served.len().min(200)])
+        );
+        let text = String::from_utf8_lossy(&served);
+        assert!(text.contains("\"vers\":\"0.1.0\""), "old releases are kept");
+        assert!(
+            !text.contains("\"vers\":\"9.9.9\""),
+            "the young release is withheld"
+        );
+
+        let (status, downloaded, _) = gated.get(gated.download_uri(name, "0.1.0")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "got {}",
+            String::from_utf8_lossy(&downloaded)
+        );
+        assert_eq!(&downloaded[..], &body[..]);
+
+        gated.teardown().await;
+    }
+
+    /// #6621: a Virtual merges member index files over the default cap, from
+    /// an ungated member and from a gated one. Main dropped both members'
+    /// contributions and answered 503.
+    #[tokio::test]
+    async fn test_virtual_index_merges_member_files_over_the_default_metadata_cap_6621() {
+        let name = "long-history-virtual";
+        let cksum = "7".repeat(64);
+        let Some(mut rig) = VirtualRig::new(true).await else {
+            return;
+        };
+        let ungated = rig.add_remote(1, false, true).await;
+        let gated = rig.add_remote(2, true, true).await;
+        rig.mount_index(
+            ungated,
+            name,
+            ResponseTemplate::new(200).set_body_string(index_over_default_cap(name, 0, &cksum)),
+        )
+        .await;
+        // Mostly young releases the gate withholds, so the merged body stays
+        // within the test client's read limit.
+        let mut gated_doc = format!(
+            "{}\n",
+            index_line(name, "1.1.0", &cksum, Some(&pubtime_days_ago(400)))
+        );
+        let young = pubtime_days_ago(0);
+        let mut patch = 0;
+        while gated_doc.len() <= proxy_helpers::DEFAULT_METADATA_MAX_BYTES + 64 * 1024 {
+            gated_doc.push_str(&index_line(
+                name,
+                &format!("9.9.{patch}"),
+                &cksum,
+                Some(&young),
+            ));
+            gated_doc.push('\n');
+            patch += 1;
+        }
+        rig.mount_index(
+            gated,
+            name,
+            ResponseTemplate::new(200).set_body_string(gated_doc),
+        )
+        .await;
+
+        let (status, served, headers) = rig.get(rig.index_uri(name)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "got {}",
+            String::from_utf8_lossy(&served[..served.len().min(200)])
+        );
+        let text = String::from_utf8_lossy(&served);
+        assert!(text.contains("\"vers\":\"0.1.0\""), "ungated member merged");
+        assert!(text.contains("\"vers\":\"1.1.0\""), "gated member merged");
+        assert!(
+            !text.contains("\"vers\":\"9.9.0\""),
+            "the gated member's young releases are withheld"
+        );
+        assert_eq!(
+            tdh::header_str(&headers, CONTENT_LENGTH),
+            Some(served.len().to_string())
+        );
+
+        rig.teardown().await;
+    }
+
+    /// A member's own curation rules filter its lines before the merge, on the
+    /// gated arm and on the ungated one, so the merged index does not offer a
+    /// version the download walk refuses.
+    #[tokio::test]
+    async fn test_virtual_index_applies_member_curation_on_both_arms_6621() {
+        let name = "curated-members";
+        let cksum = "7".repeat(64);
+        let old = pubtime_days_ago(400);
+        let Some(mut rig) = VirtualRig::new(true).await else {
+            return;
+        };
+        for (gated, major) in [(true, 1), (false, 2)] {
+            let member = rig.add_remote(major, gated, true).await;
+            sqlx::query(
+                "WITH curated AS (UPDATE repositories SET curation_enabled = true, \
+                 curation_default_action = 'allow' WHERE id = $1) \
+                 INSERT INTO curation_rules (staging_repo_id, package_pattern, \
+                 version_constraint, architecture, action, priority, reason, created_by) \
+                 VALUES ($1, $2, $3, '*', 'block', 100, 'version bound', $4)",
+            )
+            .bind(rig.remotes[member].id)
+            .bind(name)
+            .bind(format!("< {major}.5.0"))
+            .bind(rig.virt.user_id)
+            .execute(&rig.virt.pool)
+            .await
+            .expect("curate member");
+            let doc = format!(
+                "{}\n{}\n",
+                index_line(name, &format!("{major}.0.0"), &cksum, Some(&old)),
+                index_line(name, &format!("{major}.5.0"), &cksum, Some(&old)),
+            );
+            rig.mount_index(
+                member,
+                name,
+                ResponseTemplate::new(200).set_body_string(doc),
+            )
+            .await;
+        }
+
+        let (status, served, _) = rig.get(rig.index_uri(name)).await;
+        rig.teardown().await;
+        let text = String::from_utf8_lossy(&served);
+        assert_eq!(status, StatusCode::OK, "got {text}");
+        for (version, listed) in [
+            ("1.0.0", false),
+            ("1.5.0", true),
+            ("2.0.0", false),
+            ("2.5.0", true),
+        ] {
+            assert_eq!(
+                text.contains(&format!("\"vers\":\"{version}\"")),
+                listed,
+                "{version}: {text}"
+            );
+        }
+    }
+
+    /// #6621: a Virtual never waits on the metadata budget while it holds an
+    /// earlier member's reservation. With a budget of one large-file
+    /// reservation and two Remote members serving files over the default
+    /// cap, the second member used to wait on the first for good.
+    #[tokio::test]
+    async fn test_virtual_index_over_the_default_cap_never_waits_on_its_own_reservation_6621() {
+        let name = "long-history-small-budget";
+        let cksum = "7".repeat(64);
+        let Some(mut rig) = VirtualRig::new(true).await else {
+            return;
+        };
+        for (member, major) in [(1, 0), (2, 1)] {
+            let remote = rig.add_remote(member, false, true).await;
+            rig.mount_index(
+                remote,
+                name,
+                ResponseTemplate::new(200)
+                    .set_body_string(index_over_default_cap(name, major, &cksum)),
+            )
+            .await;
+        }
+
+        let budget: &'static proxy_helpers::ProxyMetadataBudget = Box::leak(Box::new(
+            proxy_helpers::ProxyMetadataBudget::new(CARGO_INDEX_MAX_BYTES),
+        ));
+        let (status, served, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            TEST_INDEX_BUDGET.scope(budget, rig.get(rig.index_uri(name))),
+        )
+        .await
+        .expect("the merge finishes instead of waiting on its own reservation");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "got {}",
+            String::from_utf8_lossy(&served[..served.len().min(200)])
+        );
+        let text = String::from_utf8_lossy(&served);
+        assert!(
+            text.contains("\"vers\":\"0.1.0\""),
+            "the first member is merged"
+        );
+        assert!(
+            !text.contains("\"vers\":\"1.0.0\""),
+            "the second member did not fit the budget and contributes nothing"
+        );
+        assert_eq!(
+            budget.available_bytes(),
+            budget.total_bytes(),
+            "every reservation is given back"
+        );
+
+        rig.teardown().await;
+    }
+
+    /// #6621: when the first large member contributes no lines (its gate
+    /// withholds every release) and the second does not fit the budget, the
+    /// Virtual answers the retryable 503, not a 404 or an empty index.
+    #[tokio::test]
+    async fn test_virtual_index_answers_503_when_no_large_member_fits_6621() {
+        let name = "long-history-all-held";
+        let cksum = "7".repeat(64);
+        let Some(mut rig) = VirtualRig::new(true).await else {
+            return;
+        };
+        let gated = rig.add_remote(1, true, true).await;
+        let young = pubtime_days_ago(0);
+        let mut held = String::new();
+        let mut patch = 0;
+        while held.len() <= proxy_helpers::DEFAULT_METADATA_MAX_BYTES + 64 * 1024 {
+            held.push_str(&index_line(
+                name,
+                &format!("9.9.{patch}"),
+                &cksum,
+                Some(&young),
+            ));
+            held.push('\n');
+            patch += 1;
+        }
+        rig.mount_index(
+            gated,
+            name,
+            ResponseTemplate::new(200).set_body_string(held),
+        )
+        .await;
+        let ungated = rig.add_remote(2, false, true).await;
+        rig.mount_index(
+            ungated,
+            name,
+            ResponseTemplate::new(200).set_body_string(index_over_default_cap(name, 1, &cksum)),
+        )
+        .await;
+
+        let budget: &'static proxy_helpers::ProxyMetadataBudget = Box::leak(Box::new(
+            proxy_helpers::ProxyMetadataBudget::new(CARGO_INDEX_MAX_BYTES),
+        ));
+        let (status, _, headers) = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            TEST_INDEX_BUDGET.scope(budget, rig.get(rig.index_uri(name))),
+        )
+        .await
+        .expect("the merge finishes instead of waiting on its own reservation");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            headers.get("retry-after").is_some(),
+            "503 without Retry-After"
+        );
+        assert_eq!(budget.available_bytes(), budget.total_bytes());
+
+        rig.teardown().await;
+    }
+
+    /// #6621: a gated index stored gzip-coded under the default cap that
+    /// decodes past it holds a reservation for the decoded document, not only
+    /// for the coded bytes the read buffered.
+    // streaming-invariant: test exempt, the body is read only after checking the reservation it holds (#6621)
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn test_gated_remote_index_reserves_for_the_decoded_document_6621() {
+        use tower::ServiceExt;
+        let name = "long-history-coded";
+        let doc = index_over_default_cap(name, 0, &"7".repeat(64));
+        let coded = tdh::code_bytes("gzip", doc.as_bytes());
+        assert!(coded.len() < proxy_helpers::DEFAULT_METADATA_MAX_BYTES);
+        let Some(gated) = setup(
+            name,
+            ResponseTemplate::new(200)
+                .set_body_bytes(coded)
+                .append_header("content-encoding", "gzip"),
+            true,
+            true,
+        )
+        .await
+        else {
+            return;
+        };
+
+        let budget: &'static proxy_helpers::ProxyMetadataBudget = Box::leak(Box::new(
+            proxy_helpers::ProxyMetadataBudget::new(2 * CARGO_INDEX_MAX_BYTES),
+        ));
+        let response = TEST_INDEX_BUDGET
+            .scope(
+                budget,
+                tdh::router_anon(mounted_router(), gated.state.clone())
+                    .oneshot(tdh::get(gated.index_uri(name))),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            budget.total_bytes() - budget.available_bytes() >= doc.len(),
+            "the unread body holds a reservation for the decoded document"
+        );
+        let served = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+            .await
+            .expect("body");
+        assert!(String::from_utf8_lossy(&served).contains("\"vers\":\"0.1.0\""));
+        assert_eq!(budget.available_bytes(), budget.total_bytes());
+
+        gated.teardown().await;
     }
 
     /// #3937: an UNGATED member whose index body arrives (or is stored)
@@ -10250,6 +11299,93 @@ mod age_gate_tests {
             rig.teardown().await;
         }
 
+        /// #7261: a crate whose scan is still running when the request stops
+        /// waiting is refused with a status cargo retries. The download route
+        /// answers `503` with `Retry-After` and the `scan_pending` body where it
+        /// answered a `423` that fails the build; `download` underneath still
+        /// answers the `423` a Virtual walk ends on. The no-scanner `423` below
+        /// (`remote_fail_closed_inconclusive_is_locked`) stays a `423`: no retry
+        /// resolves it. The scan outlasts both requests in real time.
+        #[tokio::test]
+        async fn download_route_answers_a_pending_scan_503_with_retry_after_7261() {
+            use crate::api::handlers::proxy_scan_inflight::REQUEST_ANSWER_BY;
+            use crate::services::scanner_service::test_helpers::{
+                MockCveRescan, VersionedCveScanner,
+            };
+
+            let (name, version) = ("slowscan-crate", "1.0.0");
+            let Some(fx) = tdh::Fixture::setup("remote", "cargo").await else {
+                return;
+            };
+            let server = MockServer::start().await;
+            let (_unscanned_state, _cache_dir) = tdh::rewire_remote_proxy(&fx, &server.uri()).await;
+            tdh::enable_proxy_scan(&fx.pool, fx.repo_id, "fail_closed").await;
+            Mock::given(wm_method("GET"))
+                .and(wm_path(format!("/api/v1/crates/{name}/{version}/download")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(crate_bytes(name, version)))
+                .mount(&server)
+                .await;
+            let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+            let state = tdh::build_scan_state_with_leaf_scanners(
+                &fx,
+                &storage_path,
+                vec![std::sync::Arc::new(VersionedCveScanner::new(
+                    Some("grype-0.84.0-test"),
+                    MockCveRescan::Hang(std::time::Duration::from_secs(120)),
+                ))],
+            );
+            let answer_in = std::time::Duration::from_secs(1);
+            let uri = format!(
+                "/cargo/{}/api/v1/crates/{name}/{version}/download",
+                fx.repo_key
+            );
+
+            // What cargo is sent, through the mounted route.
+            let (status, body, headers) = REQUEST_ANSWER_BY
+                .scope(
+                    tokio::time::Instant::now() + answer_in,
+                    tdh::send_with_headers(
+                        tdh::router_anon(mounted_router(), state.clone()),
+                        tdh::get(uri),
+                    ),
+                )
+                .await;
+            // What the handler underneath answers, on a retry that joins the scan.
+            let inner = REQUEST_ANSWER_BY
+                .scope(
+                    tokio::time::Instant::now() + answer_in,
+                    crate::api::handlers::cargo::download(
+                        State(state.clone()),
+                        Extension(None),
+                        Path((fx.repo_key.clone(), name.to_string(), version.to_string())),
+                        crate::api::middleware::download_telemetry::DownloadContext::default(),
+                    ),
+                )
+                .await;
+            fx.teardown().await;
+
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cargo retries a 503 and fails the build on a 423"
+            );
+            assert_eq!(
+                headers[axum::http::header::RETRY_AFTER],
+                proxy_helpers::SCAN_PENDING_RETRY_AFTER_SECS
+                    .to_string()
+                    .as_str()
+            );
+            let json: serde_json::Value = serde_json::from_slice(&body).expect("scan_pending JSON");
+            assert_eq!(json["error"], "scan_pending");
+
+            let inner = match inner {
+                Ok(r) => panic!("the retry must wait on the scan too, got {}", r.status()),
+                Err(resp) => resp,
+            };
+            assert_eq!(inner.status(), StatusCode::LOCKED);
+            assert!(inner.headers().get("Retry-After").is_none());
+        }
+
         /// Fail-closed with no verdict and no scanner: 423, never the bytes.
         #[tokio::test]
         async fn remote_fail_closed_inconclusive_is_locked() {
@@ -10778,6 +11914,66 @@ mod age_gate_tests {
             rig.teardown().await;
         }
 
+        /// #7261 through a Virtual: the first member is `fail_closed` and its
+        /// scan is still running when the request stops waiting. The pull gets
+        /// the `503` with `Retry-After` the Remote route answers, and the walk
+        /// does not fall through to the lower-priority member that could serve
+        /// the crate (its download is expected zero times).
+        #[tokio::test]
+        async fn virtual_pending_scan_answers_503_without_fallthrough_7261() {
+            use crate::api::handlers::proxy_scan_inflight::REQUEST_ANSWER_BY;
+            use crate::services::scanner_service::test_helpers::{
+                MockCveRescan, VersionedCveScanner,
+            };
+
+            let (name, version) = ("vscan-pending", "1.0.0");
+            let Some(mut rig) = VirtualRig::new(false).await else {
+                return;
+            };
+            let first = rig.add_remote(1, false, true).await;
+            let second = rig.add_remote(2, false, true).await;
+            let body = crate_bytes(name, version);
+            Mock::given(wm_method("GET"))
+                .and(wm_path(format!("/api/v1/crates/{name}/{version}/download")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+                .mount(&rig.remotes[first].server)
+                .await;
+            rig.mount_download(second, name, version, &body, 0).await;
+            enable_member_scan(&rig, first, "fail_closed").await;
+            let storage_path = rig.virt.storage_dir.to_str().unwrap().to_string();
+            rig.state = tdh::build_scan_state_with_leaf_scanners(
+                &rig.virt,
+                &storage_path,
+                vec![std::sync::Arc::new(VersionedCveScanner::new(
+                    Some("grype-0.84.0-test"),
+                    MockCveRescan::Hang(std::time::Duration::from_secs(120)),
+                ))],
+            );
+
+            let (status, served, headers) = REQUEST_ANSWER_BY
+                .scope(
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                    rig.get(rig.download_uri(name, version)),
+                )
+                .await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{}",
+                String::from_utf8_lossy(&served)
+            );
+            assert_eq!(
+                headers[axum::http::header::RETRY_AFTER],
+                proxy_helpers::SCAN_PENDING_RETRY_AFTER_SECS
+                    .to_string()
+                    .as_str()
+            );
+            let json: serde_json::Value =
+                serde_json::from_slice(&served).expect("scan_pending JSON");
+            assert_eq!(json["error"], "scan_pending");
+            rig.teardown().await;
+        }
+
         /// Members ahead of the first scanning one keep the untouched
         /// resolver: an unscanned higher-priority member still wins, and the
         /// scanning member behind it is never fetched.
@@ -11297,5 +12493,205 @@ mod hosted_serve_verification_4989_tests {
         fx.teardown().await;
         tdh::assert_integrity_refusal(get_0, &body_0, b"stored bytes 498X");
         assert_eq!(head_0, StatusCode::OK, "a HEAD reads and verifies nothing");
+    }
+}
+
+/// A `.crate` row the scanning Remote holds itself passes the scan gate.
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod stored_row_scan_tests {
+    use crate::api::handlers::proxy_scan_archive::test_support::{
+        stored_row_is_gated, ArchiveCase, StoredRowSeed,
+    };
+
+    const NAME: &str = "storedrow";
+    const VERSION: &str = "1.0.0";
+    const FILE: &str = "storedrow-1.0.0.crate";
+    const PATH: &str = "api/v1/crates/storedrow/1.0.0/download";
+
+    /// A `.crate` whose manifest declares `NAME` and `VERSION`. The random
+    /// description keeps every fixture's digest unique.
+    fn crate_file() -> Vec<u8> {
+        let manifest = format!(
+            "[package]\nname = \"{NAME}\"\nversion = \"{VERSION}\"\ndescription = \"{}\"\n",
+            uuid::Uuid::new_v4()
+        );
+        let entry = format!("{NAME}-{VERSION}/Cargo.toml");
+        crate::services::archive_entry_paths::test_support::tar_gz_with(&[(
+            entry.as_str(),
+            manifest.as_bytes(),
+        )])
+    }
+
+    fn case(_mock: &str) -> ArchiveCase {
+        ArchiveCase {
+            format: "cargo",
+            router: super::router,
+            uri: Box::new(|key| format!("/{key}/{PATH}")),
+            package_path: format!("/{PATH}"),
+            extra: Vec::new(),
+            body: crate_file(),
+            recorded_path: PATH.to_string(),
+            file: FILE.to_string(),
+            pin: crate::services::scanner_service::hosted_upload_pin(
+                "cargo",
+                FILE,
+                NAME,
+                Some(VERSION),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_row_of_a_scanning_remote_is_gated() {
+        stored_row_is_gated(
+            case,
+            StoredRowSeed {
+                path: format!("crates/{NAME}/{VERSION}/{FILE}"),
+                name: NAME.to_string(),
+                version: VERSION.to_string(),
+            },
+        )
+        .await;
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod curation_version_order_tests {
+    use crate::api::handlers::test_db_helpers::assert_block_rule_covers_prerelease;
+
+    #[tokio::test]
+    async fn a_block_rule_below_a_release_covers_its_prereleases() {
+        assert_block_rule_covers_prerelease(
+            "cargo",
+            super::router,
+            "widget",
+            |key, version| format!("/{key}/api/v1/crates/widget/{version}/download"),
+            "2.0.0",
+            "2.0.0-rc.1",
+        )
+        .await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GHSA-2f3m-rx6c-qp6f: a trashed hosted crate version is a released
+// coordinate. Republishing it with different bytes is refused before the
+// stored object is touched; the identical bytes may come back.
+// ---------------------------------------------------------------------------
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod trashed_release_immutability_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::http::StatusCode;
+
+    fn publish_body(name: &str, version: &str, crate_data: &[u8]) -> bytes::Bytes {
+        let json =
+            serde_json::to_vec(&serde_json::json!({ "name": name, "vers": version })).unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&json);
+        payload.extend_from_slice(&(crate_data.len() as u32).to_le_bytes());
+        payload.extend_from_slice(crate_data);
+        bytes::Bytes::from(payload)
+    }
+
+    async fn publish(fx: &tdh::Fixture, data: &[u8]) -> (StatusCode, bytes::Bytes) {
+        tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::put(
+                format!("/{}/api/v1/crates/new", fx.repo_key),
+                publish_body("trashed-crate", "1.0.0", data),
+            ),
+        )
+        .await
+    }
+
+    async fn trash(fx: &tdh::Fixture) {
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn republish_of_trashed_crate_with_different_bytes_is_refused() {
+        let Some(fx) = tdh::Fixture::setup("local", "cargo").await else {
+            return;
+        };
+        let original: &[u8] = b"original-crate-tarball-bytes";
+        let swapped: &[u8] = b"swapped-crate-tarball-bytes!";
+        let (status, body) = publish(&fx, original).await;
+        assert!(status.is_success(), "{status} {body:?}");
+        trash(&fx).await;
+
+        let (status, _) = publish(&fx, swapped).await;
+        let tombstones: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND is_deleted",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        let original_copies = tdh::stored_copies(&fx.storage_dir, original);
+        let swapped_copies = tdh::stored_copies(&fx.storage_dir, swapped);
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(tombstones, 1, "the tombstone stays restorable");
+        assert_eq!(original_copies, 1, "the trashed bytes are kept");
+        assert_eq!(swapped_copies, 0, "a refused publish writes nothing");
+    }
+
+    /// Storage GC removes the trash row, the only one the publish check under
+    /// the lock reads: the recorded release still refuses other bytes at its
+    /// own path, before anything is written, and takes its own back.
+    #[tokio::test]
+    async fn a_crate_storage_gc_reclaimed_stays_reserved_for_its_own_bytes() {
+        let Some(fx) = tdh::Fixture::setup("local", "cargo").await else {
+            return;
+        };
+        let original: &[u8] = b"original-crate-tarball-bytes";
+        let swapped: &[u8] = b"swapped-crate-tarball-bytes!";
+        let (status, body) = publish(&fx, original).await;
+        assert!(status.is_success(), "{status} {body:?}");
+        trash(&fx).await;
+        tdh::reclaim_trash(&fx).await;
+
+        let (refused, refused_body) = publish(&fx, swapped).await;
+        let swapped_copies = tdh::stored_copies(&fx.storage_dir, swapped);
+        let (returned, returned_body) = publish(&fx, original).await;
+        fx.teardown().await;
+
+        assert_eq!(refused, StatusCode::CONFLICT, "{refused_body:?}");
+        assert_eq!(swapped_copies, 0, "a refused publish writes nothing");
+        assert!(returned.is_success(), "{returned} {returned_body:?}");
+    }
+
+    #[tokio::test]
+    async fn republish_of_trashed_crate_with_identical_bytes_is_allowed() {
+        let Some(fx) = tdh::Fixture::setup("local", "cargo").await else {
+            return;
+        };
+        let original: &[u8] = b"original-crate-tarball-bytes";
+        let (status, _) = publish(&fx, original).await;
+        assert!(status.is_success());
+        trash(&fx).await;
+
+        let (status, body) = publish(&fx, original).await;
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND NOT is_deleted",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        fx.teardown().await;
+
+        assert!(status.is_success(), "{status} {body:?}");
+        assert_eq!(live, 1);
     }
 }

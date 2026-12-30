@@ -72,10 +72,14 @@ Each pass, under a cluster-wide advisory lock (one replica at a time):
 1. **Adds** a row for every manifest that is tagged, is a locally stored child
    of an index, or is proven by its own edge rows (an image manifest's
    `manifest_blob_refs` or an index's `oci_manifest_refs` parent rows, written
-   at push time and kept across a tag overwrite), and has no row. Not for a
-   manifest whose manifest-shaped `artifacts` rows are all in the trash. The
-   body is read from storage and its digest verified first, exactly as the
-   startup backfill does.
+   at push time and kept across a tag overwrite), and has no row. For a
+   sha256 digest, the edge-only arm also requires a live `artifacts` row in
+   the same repository with the matching checksum, regardless of its path.
+   This check excludes stale edges with no matching live row, including
+   edges left by a purge whose body is gone from storage. It applies both
+   when selecting candidates and when re-checking before insertion. The body
+   is read from storage and its digest verified first, exactly as the startup
+   backfill does.
 2. **Removes** a row when the manifest is no longer addressable:
    - no tag points at it;
    - no index edge names it as a child while that index is tagged, has a live
@@ -98,6 +102,13 @@ Removing a row deletes no storage object itself: storage GC reclaims the bytes
 on its next run once nothing records the manifest.
 
 ## Rolling upgrade from 1.11
+
+**Upgrade note:** Migration 268 (`oci_manifests`) shipped in 1.11.0. If a
+tag was overwritten before migration 268, its old digest may still have edge
+rows and a stored manifest body but no live artifact row with that checksum.
+Such an edge-only digest is no longer a backfill candidate. Direct upgrades
+from 1.10 or earlier to this release are not supported; upgrade through 1.12
+first so that its backfill can record those manifests.
 
 A 1.11 replica still derives existence from tags: it serves a digest that a
 tag of the image points at, or that the repository's edge rows prove it
@@ -243,7 +254,15 @@ pass that finds another replica holding the lock is skipped, not queued.
 The removal scan walks `oci_manifests` in primary-key order and answers each
 row with index lookups on `oci_tags`, `oci_manifest_refs`,
 `manifest_blob_refs`, `oci_manifests` and `artifacts`, so its cost grows with
-the table, not with `artifacts`.
+the table, not with `artifacts`. One statement examines at most 1000 rows.
+
+`OCI_MANIFESTS_RECONCILE_STATEMENT_TIMEOUT_SECS` (default 30, `0` disables)
+limits each scan statement and each statement that removes a stale row, also
+when the storage GC removes it. A window of rows that times out is tried again
+with 100 rows and then skipped until the next pass; after five skipped windows
+in a row the sweep stops. If the warning `stale-row scan timed out` repeats
+for the same rows, run `ANALYZE` on the five tables above, then raise the
+limit.
 
 ## Metrics
 
@@ -251,7 +270,7 @@ the table, not with `artifacts`.
 |---|---|---|
 | `ak_oci_manifests_reconcile_rows_added_total` | counter | Rows added for manifests that had none. |
 | `ak_oci_manifests_reconcile_rows_removed_total` | counter | Rows removed for manifests that are no longer addressable, by the reconcile or by the GC's blob-ref prune. |
-| `ak_oci_manifests_reconcile_failures_total` | counter | Candidates that could not be added (unreadable or mismatching body) or rows that could not be removed. Retried next pass. |
+| `ak_oci_manifests_reconcile_failures_total` | counter | Candidates that could not be added (unreadable or mismatching body), rows that could not be removed, and scan windows skipped after a timeout. Retried next pass. |
 | `ak_oci_manifest_reads_without_row_total` | counter | Digest reads on a hosted repository served from a tag because the manifest has no row yet. |
 
 A healthy instance settles at zero additions per pass once the upgrade is

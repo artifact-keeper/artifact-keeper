@@ -848,6 +848,10 @@ fn meta_to_stub_artifact(meta: &RpmPackageMetadata) -> RpmArtifact {
 }
 
 /// Compress the three payloads and index them in a signed-ready repomd.xml.
+/// Each is named by its checksum (#6975): the serve path maps the name to the
+/// stored `repodata/<kind>` of the publication whose repomd.xml names it, so
+/// a switch of the active publication never hands a client a document its
+/// repomd.xml does not describe.
 fn build_repodata(
     primary_xml: &str,
     filelists_xml: &str,
@@ -862,21 +866,21 @@ fn build_repodata(
     let data = vec![
         repomd_data(
             "primary",
-            "repodata/primary.xml.gz",
+            &format!("repodata/{}-primary.xml.gz", sha256_hex(&primary_gz)),
             &primary_gz,
             primary_xml.as_bytes(),
             timestamp,
         ),
         repomd_data(
             "filelists",
-            "repodata/filelists.xml.gz",
+            &format!("repodata/{}-filelists.xml.gz", sha256_hex(&filelists_gz)),
             &filelists_gz,
             filelists_xml.as_bytes(),
             timestamp,
         ),
         repomd_data(
             "other",
-            "repodata/other.xml.gz",
+            &format!("repodata/{}-other.xml.gz", sha256_hex(&other_gz)),
             &other_gz,
             other_xml.as_bytes(),
             timestamp,
@@ -1080,6 +1084,23 @@ mod tests {
         assert_eq!(&rd.primary_gz[..2], &[0x1f, 0x8b]);
         assert_eq!(&rd.filelists_gz[..2], &[0x1f, 0x8b]);
         assert_eq!(&rd.other_gz[..2], &[0x1f, 0x8b]);
+    }
+
+    #[test]
+    fn build_repodata_names_each_document_by_its_checksum_6975() {
+        let primary = "<?xml version=\"1.0\"?><metadata packages=\"0\"></metadata>";
+        let filelists = "<?xml version=\"1.0\"?><filelists packages=\"0\"></filelists>";
+        let other = "<?xml version=\"1.0\"?><otherdata packages=\"0\"></otherdata>";
+        let rd = build_repodata(primary, filelists, other).expect("repodata builds");
+        for (kind, gz) in [
+            ("primary", &rd.primary_gz),
+            ("filelists", &rd.filelists_gz),
+            ("other", &rd.other_gz),
+        ] {
+            let href = format!("href=\"repodata/{}-{kind}.xml.gz\"", sha256_hex(gz));
+            assert!(rd.repomd_xml.contains(&href), "{href} in {}", rd.repomd_xml);
+        }
+        assert!(!rd.repomd_xml.contains("href=\"repodata/primary.xml.gz\""));
     }
 
     // -- create_version DB paths (skip silently when DATABASE_URL is unset) ----

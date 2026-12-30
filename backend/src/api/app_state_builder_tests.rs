@@ -37,6 +37,7 @@ async fn clones_share_every_component() {
     let b = a.clone();
     assert!(Arc::ptr_eq(&a.storage, &b.storage));
     assert!(Arc::ptr_eq(&a.storage_registry, &b.storage_registry));
+    assert!(Arc::ptr_eq(&a.auth_service, &b.auth_service));
     assert!(Arc::ptr_eq(&a.permission_service, &b.permission_service));
     assert!(Arc::ptr_eq(&a.setup_required, &b.setup_required));
     assert!(Arc::ptr_eq(&a.event_bus, &b.event_bus));
@@ -88,6 +89,7 @@ async fn each_build_owns_its_components_but_the_auth_cap_is_process_wide() {
     let b = build(config);
     assert!(!Arc::ptr_eq(&a.event_bus, &b.event_bus));
     assert!(!Arc::ptr_eq(&a.repo_cache, &b.repo_cache));
+    assert!(!Arc::ptr_eq(&a.auth_service, &b.auth_service));
     assert!(!Arc::ptr_eq(&a.permission_service, &b.permission_service));
     let still =
         crate::services::auth_service::installed_global_auth_semaphore().expect("still installed");

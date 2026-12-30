@@ -102,6 +102,8 @@ const UPSERT_FILL_SQL: &str = r#"
             upstream_url     = EXCLUDED.upstream_url,
             cached_at        = now(),
             last_accessed_at = now(),
+            revalidated_at    = NULL,
+            revalidated_until = NULL,
             -- A new cache write is a new upstream evaluation: any earlier
             -- manual release applied to the previous bytes, not these. The
             -- exception (#5223) is a release made during THIS fill ($10).
@@ -176,6 +178,159 @@ pub async fn upsert_fill(
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
     Ok(released)
+}
+
+/// Record that upstream confirmed the bytes of the entry at `storage_key` as
+/// of `revalidated_at`, fresh until `revalidated_until` (#7443), instead of
+/// rewriting its sidecar. Only a row holding `checksum_sha256` is touched, so
+/// the record never applies to other bytes. `refilled` is a refill that got
+/// the bytes the cache holds: it also counts as a cache write for retention,
+/// as the [`upsert`] it replaces did. Returns the rows updated, 0 when the
+/// entry has no catalog row for these bytes and the caller must write the
+/// sidecar.
+pub async fn record_revalidation(
+    db: &PgPool,
+    storage_key: &str,
+    metadata_key: &str,
+    checksum_sha256: &str,
+    revalidated_at: chrono::DateTime<chrono::Utc>,
+    revalidated_until: chrono::DateTime<chrono::Utc>,
+    refilled: bool,
+) -> Result<u64> {
+    let res = sqlx::query(
+        r#"
+        UPDATE proxy_cache_artifacts
+           SET revalidated_at = $4,
+               revalidated_until = $5,
+               cached_at = CASE WHEN $6 THEN now() ELSE cached_at END,
+               last_accessed_at = CASE WHEN $6 THEN now() ELSE last_accessed_at END
+         WHERE storage_key = $1
+           AND metadata_key = $2
+           AND checksum_sha256 = $3
+        "#,
+    )
+    .bind(storage_key)
+    .bind(metadata_key)
+    .bind(checksum_sha256)
+    .bind(revalidated_at)
+    .bind(revalidated_until)
+    .bind(refilled)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(res.rows_affected())
+}
+
+/// The `(revalidated_at, revalidated_until)` [`record_revalidation`] stored
+/// for the entry at `storage_key` holding `checksum_sha256`, if any.
+pub async fn find_revalidation(
+    db: &PgPool,
+    storage_key: &str,
+    metadata_key: &str,
+    checksum_sha256: &str,
+) -> Result<Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>> {
+    sqlx::query_as(
+        r#"
+        SELECT revalidated_at, revalidated_until
+          FROM proxy_cache_artifacts
+         WHERE storage_key = $1
+           AND metadata_key = $2
+           AND checksum_sha256 = $3
+           AND revalidated_at IS NOT NULL
+           AND revalidated_until IS NOT NULL
+         ORDER BY revalidated_at DESC
+         LIMIT 1
+        "#,
+    )
+    .bind(storage_key)
+    .bind(metadata_key)
+    .bind(checksum_sha256)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
+/// The checksum the catalog row of the entry at `storage_key` records, the
+/// cheap first test of whether a refill brought the bytes already cached.
+pub async fn committed_checksum(
+    db: &PgPool,
+    storage_key: &str,
+    metadata_key: &str,
+) -> Result<Option<String>> {
+    sqlx::query_scalar(
+        "SELECT checksum_sha256 FROM proxy_cache_artifacts \
+         WHERE storage_key = $1 AND metadata_key = $2 AND checksum_sha256 IS NOT NULL LIMIT 1",
+    )
+    .bind(storage_key)
+    .bind(metadata_key)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
+/// Record that upstream answered another 404 for the negative-cache marker at
+/// `metadata_key` as of `renewed_at`, negative until `negative_until`
+/// (#7443), instead of rewriting the marker. Markers have no catalog row,
+/// hence the separate table.
+pub async fn record_negative_renewal(
+    db: &PgPool,
+    metadata_key: &str,
+    repository_id: Uuid,
+    renewed_at: chrono::DateTime<chrono::Utc>,
+    negative_until: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO proxy_cache_negative_renewals
+            (metadata_key, repository_id, renewed_at, negative_until)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (metadata_key) DO UPDATE SET
+            repository_id = EXCLUDED.repository_id,
+            renewed_at = EXCLUDED.renewed_at,
+            negative_until = EXCLUDED.negative_until
+        "#,
+    )
+    .bind(metadata_key)
+    .bind(repository_id)
+    .bind(renewed_at)
+    .bind(negative_until)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// The `(renewed_at, negative_until)` [`record_negative_renewal`] stored for
+/// the marker at `metadata_key`, if any.
+pub async fn find_negative_renewal(
+    db: &PgPool,
+    metadata_key: &str,
+) -> Result<Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>> {
+    sqlx::query_as(
+        "SELECT renewed_at, negative_until FROM proxy_cache_negative_renewals \
+         WHERE metadata_key = $1",
+    )
+    .bind(metadata_key)
+    .fetch_optional(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
+/// Delete up to `batch_size` negative renewals whose window has passed. Such a
+/// row changes nothing a read decides: the marker it extended is expired
+/// either way. Returns the rows deleted.
+pub async fn sweep_expired_negative_renewals(db: &PgPool, batch_size: i64) -> Result<u64> {
+    let res = sqlx::query(
+        "DELETE FROM proxy_cache_negative_renewals WHERE metadata_key = ANY (ARRAY( \
+           SELECT metadata_key FROM proxy_cache_negative_renewals \
+            WHERE negative_until < now() ORDER BY negative_until LIMIT $1)) \
+           AND negative_until < now()",
+    )
+    .bind(batch_size)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    Ok(res.rows_affected())
 }
 
 /// The default of `PROXY_CACHE_CATALOG_SYNC_COMMIT` when it is unset or not
@@ -309,8 +464,13 @@ pub(crate) use not_placeholder_sql;
 ///
 /// Inserts the row when absent. When a row already exists the conflict arm
 /// **repairs it if it is still a placeholder** (#3305) and otherwise leaves the
-/// authoritative body fields untouched, always bumping `last_accessed_at`
-/// (which doubles as the PF-002 lifecycle seam). Fire-and-forget from the serve
+/// authoritative body fields untouched, bumping `last_accessed_at` (which
+/// doubles as the PF-002 lifecycle seam). Nothing is written when the row is
+/// already complete and was accessed within the last hour (#7571): a GET's
+/// [`record_proxy_download`] has bumped that row itself, and the second write
+/// only made the two wait on each other's row lock. The bump stays for hits
+/// that record no download (a HEAD), whose `last_accessed_at` is therefore
+/// accurate to the hour. Fire-and-forget from the serve
 /// path — never blocks the response, and safely skippable (the bounded limiter
 /// added in #3289 drops these under saturation; the next hit retries).
 ///
@@ -343,6 +503,23 @@ pub async fn backfill_from_sidecar(
     content_type: Option<&str>,
     quarantine_until: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<()> {
+    // A plain read: a conditional `ON CONFLICT DO UPDATE ... WHERE` would still
+    // lock the row, which is a write of its own.
+    let up_to_date: bool = sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM proxy_cache_artifacts \
+          WHERE repository_id = $1 AND path = $2 \
+            AND last_accessed_at > now() - INTERVAL '1 hour' AND ",
+        not_placeholder_sql!(),
+        ")"
+    ))
+    .bind(repository_id)
+    .bind(path)
+    .fetch_one(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if up_to_date {
+        return Ok(());
+    }
     backfill_from_sidecar_returning(
         db,
         repository_id,
@@ -767,6 +944,23 @@ pub async fn paths_under_prefixes(
     path_prefixes: &[String],
     limit: i64,
 ) -> Result<Vec<String>> {
+    Ok(
+        files_under_prefixes(db, repository_id, path_prefixes, limit)
+            .await?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
+    )
+}
+
+/// [`paths_under_prefixes`] with each object's `size_bytes`, so the remote
+/// Maven grouped listing can total a component from its files (artifact-keeper-web#1327).
+pub async fn files_under_prefixes(
+    db: &PgPool,
+    repository_id: Uuid,
+    path_prefixes: &[String],
+    limit: i64,
+) -> Result<Vec<(String, i64)>> {
     if path_prefixes.is_empty() || limit <= 0 {
         return Ok(Vec::new());
     }
@@ -777,8 +971,8 @@ pub async fn paths_under_prefixes(
 
     // Runtime-checked (not `query!`): keeps the offline `.sqlx` cache
     // untouched, matching `list_by_path_prefixes`'s untyped `LIKE ANY` query.
-    let paths: Vec<String> = sqlx::query_scalar(concat!(
-        "SELECT path FROM proxy_cache_artifacts \
+    let files: Vec<(String, i64)> = sqlx::query_as(concat!(
+        "SELECT path, size_bytes FROM proxy_cache_artifacts \
          WHERE repository_id = $1 AND path LIKE ANY($2) AND ",
         not_placeholder_sql!(),
         " ORDER BY path LIMIT $3",
@@ -790,7 +984,7 @@ pub async fn paths_under_prefixes(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    Ok(paths)
+    Ok(files)
 }
 
 /// Keyset-paged catalog listing for one repository, ordered by `path`
@@ -1415,6 +1609,41 @@ mod tests {
 
     /// Remove the repo (and, via `ON DELETE CASCADE`, its catalog +
     /// proxy-download rows) so the shared test DB stays clean.
+    /// #7443: the sweep drops negative-cache renewals whose window has passed
+    /// and keeps the live ones.
+    #[tokio::test]
+    async fn sweep_drops_only_expired_negative_renewals_7443() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let now = chrono::Utc::now();
+        let (expired, live) = (format!("neg-expired-{repo}"), format!("neg-live-{repo}"));
+        record_negative_renewal(
+            &pool,
+            &expired,
+            repo,
+            now - chrono::Duration::seconds(90),
+            now - chrono::Duration::seconds(45),
+        )
+        .await
+        .expect("record the expired renewal");
+        record_negative_renewal(&pool, &live, repo, now, now + chrono::Duration::seconds(45))
+            .await
+            .expect("record the live renewal");
+        let swept = sweep_expired_negative_renewals(&pool, 1000).await;
+        let expired_left = find_negative_renewal(&pool, &expired).await;
+        let live_left = find_negative_renewal(&pool, &live).await;
+        cleanup_repo(&pool, repo).await;
+
+        assert!(swept.expect("sweep") >= 1);
+        assert!(
+            expired_left.expect("read").is_none(),
+            "an expired renewal is swept"
+        );
+        assert!(live_left.expect("read").is_some(), "a live renewal is kept");
+    }
+
     async fn cleanup_repo(pool: &PgPool, id: Uuid) {
         let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
             .bind(id)
@@ -1779,7 +2008,7 @@ mod tests {
         assert_eq!(rows[0].size_bytes, 500);
 
         // Present -> a second backfill must NOT clobber the authoritative body
-        // (ON CONFLICT DO NOTHING on size/checksum; only last_accessed bumps).
+        // (size and checksum are kept).
         backfill_from_sidecar(&pool, repo, path, &key, "m", 999, Some("other"), None, None)
             .await
             .unwrap();
@@ -1787,6 +2016,65 @@ mod tests {
         assert_eq!(rows.len(), 1, "still one row");
         assert_eq!(rows[0].size_bytes, 500, "backfill never overwrites size");
         assert_eq!(rows[0].checksum_sha256.as_deref(), Some("sha"));
+        cleanup_repo(&pool, repo).await;
+    }
+
+    /// #7571: a cache hit's backfill writes nothing over a complete row
+    /// accessed within the hour (`xmin` changes with every write or row
+    /// version), and still bumps one last accessed before that, which is what
+    /// keeps an entry that only gets HEAD hits from looking unused.
+    #[tokio::test]
+    async fn test_backfill_writes_a_complete_row_at_most_hourly_7571() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let repo = insert_repo(&pool).await;
+        let path = "simple/y/y-1.0.whl";
+        let key = format!("proxy-cache/{}/y/__content__", repo.simple());
+        upsert(
+            &pool,
+            repo,
+            path,
+            &key,
+            "m",
+            42,
+            Some("c"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        for (age_minutes, writes) in [(30, false), (90, true)] {
+            sqlx::query(
+                "UPDATE proxy_cache_artifacts \
+                 SET last_accessed_at = now() - make_interval(mins => $2) \
+                 WHERE repository_id = $1",
+            )
+            .bind(repo)
+            .bind(age_minutes)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let row_state = || async {
+                sqlx::query_as::<_, (String, bool)>(
+                    "SELECT xmin::text, last_accessed_at > now() - INTERVAL '5 minutes' \
+                     FROM proxy_cache_artifacts WHERE repository_id = $1",
+                )
+                .bind(repo)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            };
+            let (before, _) = row_state().await;
+            backfill_from_sidecar(&pool, repo, path, &key, "m", 42, Some("c"), None, None)
+                .await
+                .unwrap();
+            let (after, bumped) = row_state().await;
+            assert_eq!(before != after, writes, "accessed {age_minutes} min ago");
+            assert_eq!(bumped, writes, "accessed {age_minutes} min ago");
+        }
         cleanup_repo(&pool, repo).await;
     }
 
@@ -2949,6 +3237,7 @@ mod tests {
     /// recorded against the removed rows still count.
     #[tokio::test]
     async fn sweep_removes_only_placeholders_older_than_the_fill_timeout_6648() {
+        let _serial = tdh::placeholder_sweep_serial_lock().await;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
@@ -2998,7 +3287,7 @@ mod tests {
         .await
         .expect("age the rows");
 
-        let swept = sweep_placeholders_in(
+        sweep_placeholders_in(
             &pool,
             std::time::Duration::from_secs(3600),
             PLACEHOLDER_SWEEP_BATCH_SIZE,
@@ -3008,7 +3297,6 @@ mod tests {
         .await
         .expect("sweep");
 
-        assert!(swept >= 1, "the old placeholder is removed");
         assert_eq!(
             catalog_paths(&pool, repo).await,
             vec![
@@ -3025,6 +3313,7 @@ mod tests {
     /// left, and a lost lease stops the sweep before its next batch.
     #[tokio::test]
     async fn sweep_runs_in_batches_and_stops_on_a_lost_lease_6648() {
+        let _serial = tdh::placeholder_sweep_serial_lock().await;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
@@ -3127,6 +3416,7 @@ mod tests {
     /// while its fill still runs.
     #[tokio::test]
     async fn sweep_keeps_an_old_placeholder_a_new_fill_reused_6648() {
+        let _serial = tdh::placeholder_sweep_serial_lock().await;
         let Some(pool) = tdh::try_pool().await else {
             return;
         };

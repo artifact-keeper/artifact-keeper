@@ -30,7 +30,10 @@
 //! listening, so this is a best-effort latency optimisation layered on top of
 //! the existing TTLs, not a consistency proof: on listener startup and on
 //! every reconnect the affected caches are conservatively flushed because
-//! notifications may have been missed while not listening. If a replica stays
+//! notifications may have been missed while not listening. Every invalidation
+//! and flush also moves a counter that a cache fill notes before it reads the
+//! database, so a value read before a change is not stored after the
+//! invalidation of that change (GHSA-q435-hgxc-x6x3). If a replica stays
 //! disconnected, the TTL remains the final safety bound.
 
 use std::sync::Arc;
@@ -44,7 +47,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::api::{invalidate_repo_key, RepoCache, RepoMissCache};
+use crate::api::{flush_repo_caches, invalidate_repo_key, RepoCache, RepoMissCache};
 use crate::services::auth_service;
 use crate::services::npm_packument_cache::NpmPackumentCache;
 use crate::services::permission_service::PermissionService;
@@ -92,6 +95,12 @@ pub const AGE_GATE_INVALIDATION_CHANNEL: &str = "ak_age_gate_invalidation_v1";
 /// [`conservative_flush_all`], which flushes its authorization caches and
 /// re-runs bcrypt for every cached API token, on each event.
 pub const FORMAT_INDEX_INVALIDATION_CHANNEL: &str = "ak_format_index_invalidation_v1";
+
+/// Channel of [`InvalidationEvent::QuarantineConfigChanged`], same envelope,
+/// same listener. A channel of its own for the reason given on
+/// [`FORMAT_INDEX_INVALIDATION_CHANNEL`]. Older replicas do not listen here
+/// and keep converging by the settings cache TTL (30 s).
+pub const QUARANTINE_CONFIG_INVALIDATION_CHANNEL: &str = "ak_quarantine_config_invalidation_v1";
 
 /// Payload schema version expected inside each notification envelope.
 pub const CACHE_INVALIDATION_VERSION: u8 = 1;
@@ -156,7 +165,8 @@ pub enum InvalidationEvent {
     /// for `repo_id` (#6345). Each replica drops its memos of that
     /// repository's gate decisions and the Virtual Maven metadata merges of
     /// `virtual_ids`, the Virtuals that reach `repo_id`; `None` means every
-    /// Virtual (the list could not be read, or would not fit in a payload).
+    /// Virtual (the list could not be read, or would not fit in a payload),
+    /// and then also drops every npm packument the gate filtered (#7400).
     ///
     /// Emitted by `age_gate_service` on [`AGE_GATE_INVALIDATION_CHANNEL`].
     AgeGateDecisionChanged {
@@ -192,6 +202,13 @@ pub enum InvalidationEvent {
         gas: Vec<(String, String)>,
         virtual_ids: Option<Vec<Uuid>>,
     },
+    /// The quarantine settings of `repo_id` in `repository_config` were
+    /// written or removed. Each replica drops its cached copy, so an upload
+    /// is held or let through by the new settings at once.
+    ///
+    /// Emitted by the migration 504 triggers on
+    /// [`QUARANTINE_CONFIG_INVALIDATION_CHANNEL`].
+    QuarantineConfigChanged { repo_id: Uuid },
 }
 
 /// Versioned wrapper matching the exact JSON the triggers emit.
@@ -291,9 +308,14 @@ pub async fn apply_invalidation_event(
             virtual_ids,
         } => {
             crate::services::age_gate_service::forget_decision_memos(
-                *repo_id,
+                Some(*repo_id),
                 virtual_ids.as_deref(),
             );
+            // Unknown Virtuals: the sender's npm event names only the ones it
+            // found, so every gated packument goes (#7400).
+            if let (None, Some(cache)) = (virtual_ids, handles.npm_packument_cache.as_ref()) {
+                cache.invalidate_gated(None).await;
+            }
         }
         InvalidationEvent::CargoIndexInvalidated { repo_keys, crates } => {
             if let Some(cache) = handles.cargo_index_cache.as_ref() {
@@ -313,6 +335,9 @@ pub async fn apply_invalidation_event(
             )
             .await;
         }
+        InvalidationEvent::QuarantineConfigChanged { repo_id } => {
+            crate::services::quarantine_service::invalidate_config_cache(*repo_id);
+        }
     }
 }
 
@@ -324,18 +349,24 @@ pub async fn apply_invalidation_event(
 /// non-authorization staleness (the entry ages out of its fresh window and
 /// stale-while-revalidate converges it — the pre-#2490 behavior), whereas
 /// flushing every cached packument on each listener reconnect would trade a
-/// database blip for a cold-cache burst of upstream registry refetches.
+/// database blip for a cold-cache burst of upstream registry refetches. Only
+/// the packuments the age gate filtered are dropped (#7400), since a missed
+/// review decision would keep a rejected version listed.
 pub async fn conservative_flush_all(handles: &CacheInvalidationHandles) {
     let flushed_token_entries = auth_service::flush_all_api_token_cache_entries();
-    handles.repo_cache.write().await.clear();
-    handles.repo_miss_cache.write().await.clear();
+    flush_repo_caches(&handles.repo_cache, &handles.repo_miss_cache).await;
     handles.permission_service.invalidate_cache();
+    // Quarantine settings changes may have been missed: an upload accepted on
+    // the old ones is never held.
+    crate::services::quarantine_service::flush_config_cache();
     // Repository renames, creates and deletes may have been missed too.
     crate::services::proxy_service::forget_all_repository_keys().await;
     // Age-gate decisions (#6345) may have been missed too: a rejected
     // version must not stay listed for the memo windows.
-    crate::services::age_gate_maven::forget_all_listings();
-    crate::api::handlers::maven::forget_virtual_metadata_merges(None);
+    crate::services::age_gate_service::forget_decision_memos(None, None);
+    if let Some(cache) = handles.npm_packument_cache.as_ref() {
+        cache.invalidate_gated(None).await;
+    }
     counter!("ak_cache_invalidation_conservative_flushes_total").increment(1);
     tracing::info!(
         flushed_token_entries,
@@ -842,6 +873,7 @@ async fn connect_and_flush(
             CONDA_REPODATA_INVALIDATION_CHANNEL,
             AGE_GATE_INVALIDATION_CHANNEL,
             FORMAT_INDEX_INVALIDATION_CHANNEL,
+            QUARANTINE_CONFIG_INVALIDATION_CHANNEL,
         ])
         .await
     {
@@ -906,6 +938,7 @@ mod tests {
             content_type: "application/json".to_string(),
             content_encoding: None,
             etag: "\"test-etag\"".to_string(),
+            stale_since: None,
         }
     }
 
@@ -970,6 +1003,9 @@ mod tests {
                 package: "@acme/webapp".to_string(),
             },
             InvalidationEvent::UpstreamFilterChanged {
+                repo_id: Uuid::new_v4(),
+            },
+            InvalidationEvent::QuarantineConfigChanged {
                 repo_id: Uuid::new_v4(),
             },
         ];
@@ -1373,6 +1409,54 @@ mod tests {
         );
     }
 
+    /// #7400: a missed review decision must not keep a gated packument, so a
+    /// reconnect, a bad payload and a decision with unknown Virtuals drop the
+    /// entries the gate filtered and keep the rest warm.
+    #[tokio::test]
+    async fn missed_decisions_drop_only_gated_packuments_7400() {
+        let cache = in_process_packument_cache();
+        let mut handles = test_handles();
+        handles.npm_packument_cache = Some(cache.clone());
+        let repo = Uuid::new_v4();
+        let plain = npm_packument_cache::cache_key(repo, "pkg", false, false, "http://a");
+        let gated = format!(
+            "{plain}:{}",
+            npm_packument_cache::gate_policy_digest(&["policy".to_string()])
+        );
+        let fill = || async {
+            cache.store(&plain, cached_packument_entry()).await;
+            cache.store(&gated, cached_packument_entry()).await;
+        };
+
+        for (what, payload) in [
+            ("reconnect", None),
+            ("bad payload", Some("{not json".to_string())),
+            (
+                "unknown Virtuals",
+                Some(age_gate_decision_changed_payload(Uuid::new_v4(), None)),
+            ),
+        ] {
+            fill().await;
+            match payload {
+                None => conservative_flush_all(&handles).await,
+                Some(payload) => handle_notification_payload(&handles, &payload).await,
+            }
+            assert!(cache.lookup(&gated).await.is_none(), "{what}");
+            assert!(cache.lookup(&plain).await.is_some(), "{what}");
+        }
+
+        fill().await;
+        handle_notification_payload(
+            &handles,
+            &age_gate_decision_changed_payload(Uuid::new_v4(), Some(vec![])),
+        )
+        .await;
+        assert!(
+            cache.lookup(&gated).await.is_some(),
+            "known Virtuals come with their own npm event"
+        );
+    }
+
     #[tokio::test]
     async fn conservative_flush_empties_the_repo_cache() {
         let handles = test_handles();
@@ -1580,5 +1664,138 @@ mod tests {
         pairs.sort();
         assert_eq!(pairs, want, "every pair exactly once");
         assert!(payloads.len() > 1);
+    }
+
+    // -- changes made on another replica ------------------------------------
+
+    /// Whether `check` answers `want` within 10 s.
+    async fn becomes<F, Fut>(want: bool, check: F) -> bool
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        for _ in 0..100 {
+            if check().await == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// Moving a repository out of a project, and deleting the project, reach
+    /// a replica that did not handle the change: grants inherited from the
+    /// project stop at once instead of after the 30 s cache TTL. The change is
+    /// written directly to the database, so only the trigger can announce it.
+    #[tokio::test]
+    async fn project_change_reaches_another_replica_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let handles = CacheInvalidationHandles {
+            permission_service: Arc::new(PermissionService::new(pool.clone())),
+            ..test_handles()
+        };
+        let shutdown = CancellationToken::new();
+        let listener =
+            start_cache_invalidation_listener(pool.clone(), handles.clone(), shutdown.clone())
+                .await;
+
+        let mut outcomes = Vec::new();
+        for change in [
+            "UPDATE repositories SET project_id = NULL WHERE project_id = $1",
+            "DELETE FROM projects WHERE id = $1",
+        ] {
+            let project_id: Uuid =
+                sqlx::query_scalar("INSERT INTO projects (key, name) VALUES ($1, $1) RETURNING id")
+                    .bind(format!("inval-{}", Uuid::new_v4().simple()))
+                    .fetch_one(&pool)
+                    .await
+                    .expect("create project");
+            tdh::grant_permission(&pool, "user", user_id, "project", project_id, &["read"]).await;
+            sqlx::query("UPDATE repositories SET project_id = $2 WHERE id = $1")
+                .bind(repo_id)
+                .bind(project_id)
+                .execute(&pool)
+                .await
+                .expect("put the repository in the project");
+            let may_read = || async {
+                handles
+                    .permission_service
+                    .check_permission(user_id, "repository", repo_id, "read", false)
+                    .await
+                    .expect("permission check")
+            };
+            let granted = becomes(true, may_read).await;
+            sqlx::query(change)
+                .bind(project_id)
+                .execute(&pool)
+                .await
+                .expect("take the repository out of the project");
+            let withdrawn = becomes(false, may_read).await;
+            outcomes.push((change, granted, withdrawn));
+            let _ = sqlx::query("DELETE FROM permissions WHERE target_id = $1")
+                .bind(project_id)
+                .execute(&pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM projects WHERE id = $1")
+                .bind(project_id)
+                .execute(&pool)
+                .await;
+        }
+        shutdown.cancel();
+        let _ = listener.await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+
+        for (change, granted, withdrawn) in outcomes {
+            assert!(granted, "control: the project grant applies ({change})");
+            assert!(withdrawn, "the inherited grant must stop ({change})");
+        }
+    }
+
+    /// Quarantine settings written on another replica are used here at once,
+    /// for a write and for a removal of the setting.
+    #[tokio::test]
+    async fn quarantine_settings_change_reaches_another_replica_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::services::quarantine_service::resolve_config;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (user_id, _) = tdh::create_user(&pool).await;
+        let (repo_id, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let shutdown = CancellationToken::new();
+        let listener =
+            start_cache_invalidation_listener(pool.clone(), test_handles(), shutdown.clone()).await;
+
+        // The setting is the opposite of the instance default, so both steps
+        // are visible whatever the environment sets.
+        let default = resolve_config(&pool, repo_id).await.enabled;
+        let enabled = || async { resolve_config(&pool, repo_id).await.enabled };
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'quarantine_enabled', $2)",
+        )
+        .bind(repo_id)
+        .bind((!default).to_string())
+        .execute(&pool)
+        .await
+        .expect("write the setting");
+        let written = becomes(!default, enabled).await;
+        sqlx::query("DELETE FROM repository_config WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .expect("remove the setting");
+        let removed = becomes(default, enabled).await;
+
+        shutdown.cancel();
+        let _ = listener.await;
+        tdh::cleanup(&pool, repo_id, user_id).await;
+        assert!(written, "a setting written elsewhere must apply here");
+        assert!(removed, "a setting removed elsewhere must stop here");
     }
 }

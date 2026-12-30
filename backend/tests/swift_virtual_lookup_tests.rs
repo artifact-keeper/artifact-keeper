@@ -21,7 +21,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use artifact_keeper_backend::api::handlers::swift::{
-    query_release_metadata_virtual, query_release_versions_virtual,
+    query_identifiers_for_url, query_release_metadata_virtual, query_release_versions_virtual,
 };
 
 async fn pool() -> PgPool {
@@ -293,4 +293,63 @@ async fn swift_virtual_missing_package_returns_empty() {
     assert!(row.is_none(), "unknown release must yield None");
 
     cleanup(&pool, virtual_id, &[local_id]).await;
+}
+
+/// #7317: `GET /swift/:repo/identifiers?url=` must find a hosted package by a URL its
+/// publish declared in the SE-0292 `metadata` part. That part is stored under
+/// `swift_metadata`, while the lookup used to read a top-level
+/// `repository_url` no publish writes, so it always answered `[]` and
+/// SwiftPM's `--replace-scm-with-registry` fell back to git.
+#[tokio::test]
+#[ignore]
+async fn swift_identifiers_lookup_finds_published_repository_urls() {
+    let pool = pool().await;
+    let suffix = Uuid::new_v4();
+    let local_id = insert_repo(&pool, &format!("sw-ident-{}", suffix), "local").await;
+    let other_id = insert_repo(&pool, &format!("sw-ident-other-{}", suffix), "local").await;
+
+    for (repo_id, version) in [
+        (local_id, "5.12.1"),
+        (local_id, "5.12.2"),
+        (other_id, "5.12.2"),
+    ] {
+        let artifact_id =
+            insert_swift_artifact(&pool, repo_id, "alamofire.alamofire", version, None).await;
+        sqlx::query("UPDATE artifact_metadata SET metadata = $2 WHERE artifact_id = $1")
+            .bind(artifact_id)
+            .bind(serde_json::json!({
+                "package_id": "alamofire.alamofire",
+                "swift_metadata": {
+                    "repositoryURLs": ["https://github.com/Alamofire/Alamofire.git"]
+                },
+            }))
+            .execute(&pool)
+            .await
+            .expect("failed to set release metadata");
+    }
+    insert_swift_artifact(&pool, local_id, "plain.nourls", "1.0.0", None).await;
+
+    let found =
+        query_identifiers_for_url(&pool, local_id, "https://github.com/alamofire/alamofire")
+            .await
+            .expect("lookup must succeed");
+    assert_eq!(found, vec!["alamofire.alamofire".to_string()]);
+
+    let none = query_identifiers_for_url(&pool, local_id, "https://github.com/other/pkg.git")
+        .await
+        .expect("lookup must succeed");
+    assert!(none.is_empty(), "an undeclared URL must match nothing");
+
+    for repo_id in [local_id, other_id] {
+        sqlx::query("DELETE FROM artifacts WHERE repository_id = $1")
+            .bind(repo_id)
+            .execute(&pool)
+            .await
+            .ok();
+    }
+    sqlx::query("DELETE FROM repositories WHERE id = ANY($1)")
+        .bind(vec![local_id, other_id])
+        .execute(&pool)
+        .await
+        .ok();
 }

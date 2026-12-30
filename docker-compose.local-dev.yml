@@ -20,7 +20,7 @@
 #   OpenSearch:     9200
 #   Trivy:          8090
 #   OpenSCAP:       8091
-#   Dependency-Track: 8092
+#   Dependency-Track: 8092 (127.0.0.1 only)
 #   Jaeger UI:        16686
 #   OTLP gRPC:        4317
 
@@ -105,8 +105,9 @@ services:
       ALPINE_DATABASE_PASSWORD: registry
       ALPINE_DATA_DIRECTORY: /data
       ALPINE_ENFORCE_AUTHENTICATION: "true"
-      ALPINE_CORS_ENABLED: "true"
-      ALPINE_CORS_ALLOW_ORIGIN: "*"
+      # No frontend in this stack, so no browser needs cross-origin access
+      # (Dependency-Track itself defaults to allowing every origin).
+      ALPINE_CORS_ENABLED: "false"
       # Proxy configuration (required for NVD mirroring behind corporate proxies)
       ALPINE_HTTP_PROXY_ADDRESS: ${DTRACK_HTTP_PROXY_ADDRESS:-}
       ALPINE_HTTP_PROXY_PORT: ${DTRACK_HTTP_PROXY_PORT:-}
@@ -116,7 +117,7 @@ services:
     volumes:
       - dev_dtrack_data:/data
     ports:
-      - "8092:8080"
+      - "127.0.0.1:8092:8080"
     restart: unless-stopped
 
   jaeger:
@@ -147,7 +148,9 @@ services:
       - dev_shared_config:/shared
     environment:
       DTRACK_INIT_FORCE_ROTATE: ${DTRACK_INIT_FORCE_ROTATE:-false}
-      DEPENDENCY_TRACK_ADMIN_PASSWORD: ${DEPENDENCY_TRACK_ADMIN_PASSWORD:-ArtifactKeeper2026!}
+      # Fixed dev-only default, like the other credentials in this file; the
+      # port above is host-local. docker-compose.yml has no default.
+      DEPENDENCY_TRACK_ADMIN_PASSWORD: ${DEPENDENCY_TRACK_ADMIN_PASSWORD:-local-dev-only}
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |

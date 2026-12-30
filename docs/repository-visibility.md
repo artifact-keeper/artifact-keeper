@@ -261,7 +261,10 @@ members, `GET /api/v1/repositories/{key}/members` and
 header saying so (#4690). The header is decided only by "no member is readable
 by this caller", so a virtual with no members at all answers the same and the
 header does not reveal whether private members exist. The format endpoints
-(`/maven/<virtual>/...` and the like) still answer a plain 404.
+(`/maven/<virtual>/...` and the like) still answer a plain 404 to a signed-in
+caller. An anonymous caller who can read none of the members of a public
+virtual gets a 401 challenge instead, so Maven, Gradle and other clients that
+send credentials only after a challenge retry with them (#6494).
 
 ## Tokens scoped to a virtual repository
 

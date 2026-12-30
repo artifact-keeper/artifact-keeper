@@ -31,6 +31,7 @@ use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::models::repository::{RepositoryFormat, RepositoryType};
 use crate::services::curation_service::version_compare;
+use crate::services::quarantine_service::HeldRows;
 use crate::storage::StorageLocation;
 
 // ---------------------------------------------------------------------------
@@ -130,6 +131,11 @@ async fn effective_local_repo_ids(
     Ok((local_ids, members))
 }
 
+/// What the indexes of `repo` do with the rows on hold.
+fn held_rows(repo: &RepoInfo) -> HeldRows {
+    HeldRows::in_index_of(repo.repo_type == RepositoryType::Virtual)
+}
+
 /// Caller-authorized form of [`effective_local_repo_ids`] for BYTE-serving
 /// paths (#3324). The route middleware authorizes only the URL repository —
 /// for a public Virtual parent an anonymous caller passes — so a member must
@@ -154,7 +160,9 @@ async fn effective_local_repo_locations_for_caller(
         return Ok(vec![(repo.id, repo.storage_location())]);
     }
     let members = proxy_helpers::fetch_virtual_members(db, repo.id).await?;
-    let members = proxy_helpers::try_authorize_virtual_members(db, auth, repo.id, members).await?;
+    let members =
+        proxy_helpers::try_authorize_virtual_members_or_challenge(db, auth, repo.id, members)
+            .await?;
     Ok(members
         .iter()
         .filter(|m| m.repo_type != RepositoryType::Remote)
@@ -228,6 +236,10 @@ fn select_latest_version(versions: &[String], include_prerelease: bool) -> &str 
 #[derive(Debug, Clone, Default)]
 struct NugetUpstreamResources {
     registration_base: Option<String>,
+    /// Every registration base the index advertises, at most
+    /// [`MAX_REGISTRATION_BASES`]. Registrations are fetched from
+    /// `registration_base` only, but a search result may link to any of them.
+    registration_aliases: Vec<String>,
     package_base: Option<String>,
     search_base: Option<String>,
     autocomplete_base: Option<String>,
@@ -295,6 +307,31 @@ fn nuget_service_index_url(upstream_url: &str) -> String {
     }
 }
 
+/// Registration bases kept from one service index (nuget.org advertises three);
+/// bounds the work an upstream can cause per rewritten document.
+const MAX_REGISTRATION_BASES: usize = 8;
+
+/// The distinct registration bases of a service index, in index order.
+fn registration_bases(resources: &[serde_json::Value]) -> Vec<String> {
+    let mut bases: Vec<String> = Vec::new();
+    for resource in resources {
+        let is_registration = resource["@type"]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("RegistrationsBaseUrl"));
+        let Some(base) = resource["@id"].as_str().filter(|_| is_registration) else {
+            continue;
+        };
+        let base = base.trim_end_matches('/');
+        if !base.is_empty() && !bases.iter().any(|known| known == base) {
+            bases.push(base.to_string());
+        }
+        if bases.len() == MAX_REGISTRATION_BASES {
+            break;
+        }
+    }
+    bases
+}
+
 /// Pick the `@id` of the first resource whose `@type` equals `exact`, falling
 /// back to the first whose `@type` starts with `prefix` (NuGet advertises the
 /// same base under versioned `@type`s, e.g. `RegistrationsBaseUrl/3.6.0`).
@@ -326,8 +363,15 @@ fn parse_upstream_resources(index: &serde_json::Value) -> NugetUpstreamResources
         .and_then(|r| r.as_array())
         .unwrap_or(&empty);
     NugetUpstreamResources {
-        registration_base: pick_resource(resources, "RegistrationsBaseUrl", "RegistrationsBaseUrl")
+        // NuGet.org lists the legacy resource first. Only 3.6.0 includes
+        // SemVer 2 versions, including dotted prereleases such as 1.0.0-dev.1.
+        registration_base: resources
+            .iter()
+            .find(|r| r["@type"] == "RegistrationsBaseUrl/3.6.0")
+            .and_then(|r| r["@id"].as_str())
+            .or_else(|| pick_resource(resources, "RegistrationsBaseUrl", "RegistrationsBaseUrl"))
             .map(|s| s.trim_end_matches('/').to_string()),
+        registration_aliases: registration_bases(resources),
         package_base: pick_resource(resources, "PackageBaseAddress/3.0.0", "PackageBaseAddress")
             .map(|s| s.trim_end_matches('/').to_string()),
         // Feeds advertise search under bare `SearchQueryService` and versioned
@@ -518,12 +562,13 @@ fn ak_v3_bases(ak_base: &str, repo_key: &str) -> (String, String) {
     )
 }
 
-/// Rewrite every upstream base URL embedded in a proxied registration document
+/// Rewrite every upstream URL embedded in a proxied registration document
 /// back to this proxy's routes so the client's follow-up requests
 /// (`packageContent` downloads, registration page fetches) come through us
-/// rather than hitting the upstream host directly. Pure + string-based so it
-/// works regardless of the document's shape (inline or paged items) and is
-/// unit-testable.
+/// rather than hitting the upstream host directly. The advertised bases are
+/// replaced by string, which works regardless of the document's shape (inline
+/// or paged items); a feed that advertises no package base gets each leaf's
+/// `packageContent` rebuilt onto our flat container. Pure and unit-testable.
 fn rewrite_v3_registration(
     body: &str,
     resources: &NugetUpstreamResources,
@@ -531,14 +576,145 @@ fn rewrite_v3_registration(
     repo_key: &str,
 ) -> String {
     let (ak_reg, ak_flat) = ak_v3_bases(ak_base, repo_key);
-    let mut out = body.to_string();
-    if let Some(pkg) = &resources.package_base {
-        out = out.replace(pkg, &ak_flat);
-    }
-    if let Some(reg) = &resources.registration_base {
-        out = out.replace(reg, &ak_reg);
+    let package = resources.package_base.iter().map(|base| (base, &ak_flat));
+    let registrations = resources
+        .registration_base
+        .iter()
+        .chain(&resources.registration_aliases)
+        .map(|base| (base, &ak_reg));
+    let mut bases: Vec<(&str, &str)> = package
+        .chain(registrations)
+        .map(|(base, proxy)| (base.as_str(), proxy.as_str()))
+        .collect();
+    // Some feeds nest one base under another. The most specific base goes
+    // first so a shorter one cannot consume the prefix of its links.
+    bases.sort_by_key(|(base, _)| std::cmp::Reverse(base.len()));
+    let mut out = replace_bases(body, &bases);
+    // A registration-only upstream has no package base to substitute, so its
+    // leaves' `packageContent` URL is the only download link the client gets.
+    // Point it at this proxy so the download still goes through the proxy
+    // cache, the scan gate and the configured credentials (#6645).
+    if lacks_flat_container(resources) {
+        if let Ok(mut document) = serde_json::from_str::<serde_json::Value>(&out) {
+            if rewrite_registration_package_content(&mut document, &ak_flat) {
+                out = document.to_string();
+            }
+        }
     }
     out
+}
+
+/// Replace each base in `text` by its proxy URL, trying `bases` in order. Only
+/// the original text is searched, never a proxy URL that was just inserted.
+fn replace_bases(text: &str, bases: &[(&str, &str)]) -> String {
+    let Some((&(base, proxy), rest)) = bases.split_first() else {
+        return text.to_string();
+    };
+    text.split(base)
+        .map(|part| replace_bases(part, rest))
+        .collect::<Vec<_>>()
+        .join(proxy)
+}
+
+/// Point every registration leaf's `packageContent` at this proxy's flat
+/// container. The leaf's `catalogEntry` carries the id and version the
+/// flat-container route expects; a leaf that names neither is left as it is.
+/// Returns whether any URL was rewritten.
+fn rewrite_registration_package_content(document: &mut serde_json::Value, ak_flat: &str) -> bool {
+    match document {
+        serde_json::Value::Object(object) => {
+            let mut changed = match registration_package_content_url(object, ak_flat) {
+                Some(url) => {
+                    object.insert("packageContent".to_string(), serde_json::Value::String(url));
+                    true
+                }
+                None => false,
+            };
+            for value in object.values_mut() {
+                changed |= rewrite_registration_package_content(value, ak_flat);
+            }
+            changed
+        }
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= rewrite_registration_package_content(item, ak_flat);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// The AK flat-container URL for a leaf's `packageContent`, built from the
+/// leaf's `catalogEntry` id and version (or the leaf's own), in the spelling
+/// the flat-container route expects. `None` when the leaf is not a
+/// package-content link, does not name both, or carries a value that would
+/// inject path characters into the rewritten URL.
+fn registration_package_content_url(
+    object: &serde_json::Map<String, serde_json::Value>,
+    ak_flat: &str,
+) -> Option<String> {
+    object.get("packageContent")?.as_str()?;
+    let entry = object.get("catalogEntry");
+    let field = |name: &str| {
+        entry
+            .and_then(|entry| entry.get(name))
+            .or_else(|| object.get(name))
+            .and_then(serde_json::Value::as_str)
+    };
+    flatcontainer_nupkg_url(ak_flat, field("id")?, field("version")?)
+}
+
+/// The `.nupkg` URL of a coordinate on this proxy's flat container, or `None`
+/// when the id or version would inject path characters into it.
+fn flatcontainer_nupkg_url(ak_flat: &str, id: &str, version: &str) -> Option<String> {
+    let id = normalize_registration_package_id(id).ok()?;
+    let version = flatcontainer_version(version);
+    if version.is_empty()
+        || version == "."
+        || version == ".."
+        || !version.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
+        })
+    {
+        return None;
+    }
+    Some(format!(
+        "{ak_flat}/{id}/{version}/{}",
+        build_nupkg_filename(&id, &version)
+    ))
+}
+
+/// A standalone leaf document (`{id}/{version}.json`) usually names its
+/// `catalogEntry` by URL only, so a `packageContent` that
+/// [`rewrite_v3_registration`] could not rebuild takes its id and version from
+/// the request path. Any other document is returned unchanged.
+fn rewrite_standalone_leaf_package_content(
+    body: String,
+    ak_flat: &str,
+    package_id_lower: &str,
+    subpath_segments: &[&str],
+) -> String {
+    let [file] = subpath_segments else {
+        return body;
+    };
+    let Some(url) = file
+        .strip_suffix(".json")
+        .and_then(|version| flatcontainer_nupkg_url(ak_flat, package_id_lower, version))
+    else {
+        return body;
+    };
+    let Ok(mut document) = serde_json::from_str::<serde_json::Value>(&body) else {
+        return body;
+    };
+    match document.get_mut("packageContent") {
+        Some(content) if !content.as_str().is_some_and(|c| c.starts_with(ak_flat)) => {
+            *content = serde_json::Value::String(url);
+            document.to_string()
+        }
+        _ => body,
+    }
 }
 
 /// True when `resource_url`'s origin (host + effective port) matches the
@@ -753,14 +929,16 @@ async fn fetch_v3_registration(
     ))?;
     let fetch_url = registration_fetch_url(&reg_base, package_id_lower, &["index.json"])?;
     let cache_path = format!("v3/registration/{}/index.json", package_id_lower);
-    let (content, content_type) = proxy_helpers::proxy_fetch_capped_with_cache_key(
+    let (content, content_type, _permit) = proxy_helpers::proxy_fetch_parsed_budgeted(
         proxy,
         fetch_repo_id,
         fetch_repo_key,
         upstream_url,
         &fetch_url,
         &cache_path,
+        None,
         proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
+        RepositoryFormat::Nuget,
     )
     .await
     .inspect_err(upstream_failure(
@@ -810,6 +988,8 @@ fn registration_fetch_url(
 fn normalize_registration_package_id(package_id: &str) -> Result<String, Response> {
     let package_id = package_id.to_ascii_lowercase();
     if package_id.is_empty()
+        || package_id == "."
+        || package_id == ".."
         || !package_id.chars().all(|character| {
             character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_')
         })
@@ -889,14 +1069,16 @@ async fn proxy_v3_registration_subresource(
         package_id_lower,
         subpath_segments.join("/")
     );
-    let (content, content_type) = proxy_helpers::proxy_fetch_capped_with_cache_key(
+    let (content, content_type, _permit) = proxy_helpers::proxy_fetch_parsed_budgeted(
         proxy,
         fetch_repo_id,
         fetch_repo_key,
         upstream_url,
         &fetch_url,
         &cache_path,
+        None,
         proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
+        RepositoryFormat::Nuget,
     )
     .await
     .inspect_err(upstream_failure(
@@ -929,7 +1111,16 @@ async fn proxy_v3_registration_subresource(
                 .into_response()
         })
         .inspect_err(log_decode)?;
-    let rewritten = rewrite_v3_registration(body, &resources, ak_base, client_repo_key);
+    let mut rewritten = rewrite_v3_registration(body, &resources, ak_base, client_repo_key);
+    if lacks_flat_container(&resources) {
+        let (_, ak_flat) = ak_v3_bases(ak_base, client_repo_key);
+        rewritten = rewrite_standalone_leaf_package_content(
+            rewritten,
+            &ak_flat,
+            package_id_lower,
+            subpath_segments,
+        );
+    }
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(
@@ -1184,6 +1375,12 @@ async fn v3_upstream_versions(
     upstream_url: &str,
     package_id_lower: &str,
 ) -> Option<Vec<String>> {
+    match registration_only_versions(proxy, repo_id, repo_key, upstream_url, package_id_lower).await
+    {
+        Ok(Some(versions)) => return Some(versions),
+        Ok(None) => {}
+        Err(_) => return None,
+    }
     let sub_path = format!("{}/index.json", package_id_lower);
     let (fetch_url, cache_path) =
         flatcontainer_fetch_target(proxy, repo_id, repo_key, upstream_url, &sub_path)
@@ -1272,7 +1469,12 @@ async fn local_autocomplete_data(
     db: &PgPool,
     repo_ids: &[uuid::Uuid],
     params: &AutocompleteQuery,
+    held: HeldRows,
 ) -> Result<(Vec<String>, i64), Response> {
+    let refused = held
+        .left_out(db, repo_ids, params.id.as_deref())
+        .await
+        .map_err(IntoResponse::into_response)?;
     if let Some(package_id) = params.id.as_deref() {
         let mut versions: Vec<String> = sqlx::query_scalar(
             r#"
@@ -1280,12 +1482,14 @@ async fn local_autocomplete_data(
             FROM artifacts
             WHERE repository_id = ANY($1::uuid[])
               AND is_deleted = false
+              AND id <> ALL($3)
               AND LOWER(name) = LOWER($2)
               AND version IS NOT NULL
             "#,
         )
         .bind(repo_ids)
         .bind(package_id)
+        .bind(&refused)
         .fetch_all(db)
         .await
         .map_err(crate::api::handlers::db_err)?;
@@ -1305,6 +1509,7 @@ async fn local_autocomplete_data(
         FROM artifacts
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
+          AND id <> ALL($5)
           AND LOWER(name) LIKE $2 ESCAPE '\'
         GROUP BY LOWER(name)
         ORDER BY LOWER(name)
@@ -1315,6 +1520,7 @@ async fn local_autocomplete_data(
     .bind(&pattern)
     .bind(take)
     .bind(skip)
+    .bind(&refused)
     .fetch_all(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -1324,11 +1530,13 @@ async fn local_autocomplete_data(
         FROM artifacts
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
+          AND id <> ALL($3)
           AND LOWER(name) LIKE $2 ESCAPE '\'
         "#,
     )
     .bind(repo_ids)
     .bind(&pattern)
+    .bind(&refused)
     .fetch_one(db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -2262,6 +2470,19 @@ async fn flatcontainer_fetch_target(
     sub_path: &str,
 ) -> Result<(String, String), Response> {
     match discover_upstream_protocol(proxy, fetch_repo_id, fetch_repo_key, upstream_url).await? {
+        // No `PackageBaseAddress`, but registrations: the package is where its
+        // leaf's `packageContent` says (#6645).
+        UpstreamProtocol::V3(resources) if lacks_flat_container(&resources) => {
+            registration_flatcontainer_target(
+                proxy,
+                fetch_repo_id,
+                fetch_repo_key,
+                upstream_url,
+                &resources,
+                sub_path,
+            )
+            .await
+        }
         UpstreamProtocol::V3(resources) => {
             v3_flatcontainer_target(&resources, upstream_url, sub_path).inspect_err(
                 upstream_failure("flatcontainer_base", fetch_repo_key, upstream_url, sub_path),
@@ -2310,6 +2531,317 @@ fn v3_flatcontainer_target(
         format!("{}/{}", pkg_base, sub_path),
         flatcontainer_cache_path(sub_path),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// A V3 upstream with registrations but no flat container (#6645)
+// ---------------------------------------------------------------------------
+//
+// GitLab's group-level NuGet endpoint advertises `SearchQueryService` and
+// `RegistrationsBaseUrl` but no `PackageBaseAddress`. A NuGet client copes: it
+// reads the registrations and follows each leaf's `packageContent`. Artifact
+// Keeper's own index always advertises a flat container, so a client uses it,
+// and the proxy refused it ("advertises no PackageBaseAddress"). The flat
+// container of such a repository is therefore served from the registrations,
+// as a V2 upstream's is synthesized from its OData feed (#4122).
+
+/// Registration pages followed for one package (nuget.org splits a package into
+/// pages of 64 versions); a document naming more is read up to this many.
+const MAX_REGISTRATION_PAGES: usize = 256;
+
+/// Whether the flat container of this upstream has to be built from its
+/// registrations: the index names registrations but no `PackageBaseAddress`.
+fn lacks_flat_container(resources: &NugetUpstreamResources) -> bool {
+    resources.package_base.is_none() && resources.registration_base.is_some()
+}
+
+/// One version of a package as a registration document lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RegistrationLeaf {
+    /// Lower case, without build metadata: the form a client asks for.
+    version: String,
+    package_content: Option<String>,
+}
+
+/// What a registration index holds: the leaves of the pages that carry their
+/// items inline, and the URLs of the pages that do not.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RegistrationIndex {
+    leaves: Vec<RegistrationLeaf>,
+    linked_pages: Vec<String>,
+}
+
+/// The version a flat container names: lower case, build metadata dropped,
+/// normalized to NuGet's canonical form when possible. NuGet clients normalize
+/// a version before building the download URL (`1.0` becomes `1.0.0`), so the
+/// version list and the leaf rewrite must use the same spelling the client
+/// will request.
+fn flatcontainer_version(version: &str) -> String {
+    let trimmed = version
+        .split('+')
+        .next()
+        .unwrap_or(version)
+        .trim()
+        .to_ascii_lowercase();
+    crate::formats::nuget::NugetHandler::normalized_version(&trimmed).unwrap_or(trimmed)
+}
+
+/// A registration leaf (`catalogEntry.version`, `packageContent`), or `None`
+/// for an object that names no version.
+fn parse_registration_leaf(leaf: &serde_json::Value) -> Option<RegistrationLeaf> {
+    let entry = leaf.get("catalogEntry");
+    let version = entry
+        .and_then(|entry| entry.get("version"))
+        .or_else(|| leaf.get("version"))
+        .and_then(serde_json::Value::as_str)?;
+    let package_content = leaf
+        .get("packageContent")
+        .or_else(|| entry.and_then(|entry| entry.get("packageContent")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    Some(RegistrationLeaf {
+        version: flatcontainer_version(version),
+        package_content,
+    })
+}
+
+/// The leaves of a registration page document (the `items` of a page).
+fn parse_registration_page(page: &serde_json::Value) -> Vec<RegistrationLeaf> {
+    page.get("items")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(parse_registration_leaf).collect())
+        .unwrap_or_default()
+}
+
+/// A registration index: each page either carries its leaves inline or only
+/// names its URL.
+fn parse_registration_index(index: &serde_json::Value) -> RegistrationIndex {
+    let mut parsed = RegistrationIndex::default();
+    let pages = index
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for page in pages {
+        if page.get("items").is_some() {
+            parsed.leaves.extend(parse_registration_page(page));
+        } else if let Some(url) = page.get("@id").and_then(serde_json::Value::as_str) {
+            parsed.linked_pages.push(url.to_string());
+        }
+    }
+    parsed
+}
+
+/// The proxy-cache key of a linked registration page. A page under the
+/// package's registration takes the key the registration route gives it
+/// (`proxy_v3_registration_subresource`), so a client's page request and this
+/// read share one entry. Any other URL is hashed, so a page that moves to
+/// another range never answers from another page's entry, under a prefix the
+/// registration route cannot produce.
+fn registration_page_cache_path(reg_base: &str, package_id_lower: &str, page_url: &str) -> String {
+    let prefix = format!("{}/{}/", reg_base.trim_end_matches('/'), package_id_lower);
+    if let Some(subpath) = page_url
+        .strip_prefix(&prefix)
+        .filter(|subpath| parse_registration_subpath(subpath).is_ok())
+    {
+        return format!("v3/registration/{}/{}", package_id_lower, subpath);
+    }
+    let digest = hex::encode(Sha256::digest(page_url.as_bytes()));
+    format!(
+        "v3/registration-page/{}/{}.json",
+        package_id_lower,
+        &digest[..16]
+    )
+}
+
+/// The leaves of a package in an upstream's registrations: the inline ones,
+/// then linked page by linked page until `has_enough`. The registration index is cached under the key the registration
+/// route uses, so a client's registration request and this read share it.
+async fn registration_leaves(
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo_id: uuid::Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    resources: &NugetUpstreamResources,
+    package_id_lower: &str,
+    has_enough: impl Fn(&[RegistrationLeaf]) -> bool,
+) -> Result<Vec<RegistrationLeaf>, Response> {
+    let reg_base = guard_upstream_base(
+        resources.registration_base.as_ref(),
+        upstream_url,
+        "RegistrationsBaseUrl",
+    )
+    .inspect_err(upstream_failure(
+        "registration_base",
+        repo_key,
+        upstream_url,
+        upstream_url,
+    ))?;
+    let index_url = registration_fetch_url(&reg_base, package_id_lower, &["index.json"])?;
+    let (content, _content_type, permit) = proxy_helpers::proxy_fetch_parsed_budgeted(
+        proxy,
+        repo_id,
+        repo_key,
+        upstream_url,
+        &index_url,
+        &format!("v3/registration/{}/index.json", package_id_lower),
+        None,
+        proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
+        RepositoryFormat::Nuget,
+    )
+    .await
+    .inspect_err(upstream_failure(
+        "registration_index",
+        repo_key,
+        upstream_url,
+        &index_url,
+    ))?;
+    let invalid_json = |step: &'static str, target: &str| {
+        let response = (
+            StatusCode::BAD_GATEWAY,
+            "Upstream NuGet registration was not valid JSON",
+        )
+            .into_response();
+        log_upstream_failure(step, repo_key, upstream_url, target, &response);
+        response
+    };
+    let document: serde_json::Value = serde_json::from_slice(&content)
+        .map_err(|_| invalid_json("registration_index_decode", &index_url))?;
+    let RegistrationIndex {
+        mut leaves,
+        linked_pages,
+    } = parse_registration_index(&document);
+    // Each page reserves its own share of the metadata budget; waiting for one
+    // while holding the index's could deadlock concurrent requests.
+    drop((content, document, permit));
+    for page_url in linked_pages.iter().take(MAX_REGISTRATION_PAGES) {
+        if has_enough(&leaves) {
+            break;
+        }
+        // A page URL names the host the request goes to, so it is held to the
+        // configured upstream's origin like every other discovered base.
+        guard_upstream_base(Some(page_url), upstream_url, "registration page").inspect_err(
+            upstream_failure("registration_page_base", repo_key, upstream_url, page_url),
+        )?;
+        let (page, _content_type, _permit) = proxy_helpers::proxy_fetch_parsed_budgeted(
+            proxy,
+            repo_id,
+            repo_key,
+            upstream_url,
+            page_url,
+            &registration_page_cache_path(&reg_base, package_id_lower, page_url),
+            None,
+            proxy_helpers::DEFAULT_METADATA_MAX_BYTES,
+            RepositoryFormat::Nuget,
+        )
+        .await
+        .inspect_err(upstream_failure(
+            "registration_page",
+            repo_key,
+            upstream_url,
+            page_url,
+        ))?;
+        let page: serde_json::Value = serde_json::from_slice(&page)
+            .map_err(|_| invalid_json("registration_page_decode", page_url))?;
+        leaves.extend(parse_registration_page(&page));
+    }
+    if linked_pages.len() > MAX_REGISTRATION_PAGES && !has_enough(&leaves) {
+        warn!(
+            repo_key = %repo_key,
+            package = %package_id_lower,
+            pages = linked_pages.len(),
+            "NuGet registration has more than {MAX_REGISTRATION_PAGES} pages; \
+             versions on the remaining ones are not served"
+        );
+    }
+    Ok(leaves)
+}
+
+/// The versions of `package_id_lower` for an upstream whose flat container is
+/// built from its registrations, oldest first. `None` when the upstream
+/// serves a flat container (or is V2), so the caller takes its usual path; a
+/// package the registrations do not list is a 404.
+async fn registration_only_versions(
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo_id: uuid::Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    package_id_lower: &str,
+) -> Result<Option<Vec<String>>, Response> {
+    let UpstreamProtocol::V3(resources) =
+        discover_upstream_protocol(proxy, repo_id, repo_key, upstream_url).await?
+    else {
+        return Ok(None);
+    };
+    if !lacks_flat_container(&resources) {
+        return Ok(None);
+    }
+    let leaves = registration_leaves(
+        proxy,
+        repo_id,
+        repo_key,
+        upstream_url,
+        &resources,
+        package_id_lower,
+        |_| false,
+    )
+    .await?;
+    let mut versions: Vec<String> = leaves.into_iter().map(|leaf| leaf.version).collect();
+    versions.sort_by(|a, b| version_compare(a, b).cmp(&0));
+    versions.dedup();
+    if versions.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "Package not found").into_response());
+    }
+    Ok(Some(versions))
+}
+
+/// The fetch URL and cache key of a `.nupkg` for an upstream whose flat
+/// container is built from its registrations: the `packageContent` of the
+/// version's leaf, which must lie on the configured upstream's origin (#2925:
+/// the repository's credentials go to no other host). Any other file of the
+/// coordinate has no equivalent in a registration.
+///
+/// Unlike a feed with a `PackageBaseAddress`, the URL is only known from the
+/// registration, so it is looked up before the package cache: a cached
+/// `.nupkg` is a 404 once the upstream registration drops its version.
+async fn registration_flatcontainer_target(
+    proxy: &crate::services::proxy_service::ProxyService,
+    repo_id: uuid::Uuid,
+    repo_key: &str,
+    upstream_url: &str,
+    resources: &NugetUpstreamResources,
+    sub_path: &str,
+) -> Result<(String, String), Response> {
+    let not_found = || (StatusCode::NOT_FOUND, "Package not found").into_response();
+    let (id, version, file) = split_flatcontainer_sub_path(sub_path).ok_or_else(not_found)?;
+    if !file.eq_ignore_ascii_case(&build_nupkg_filename(id, version)) {
+        return Err(not_found());
+    }
+    let wanted = flatcontainer_version(version);
+    let is_wanted = |leaf: &RegistrationLeaf| leaf.version == wanted;
+    let leaves = registration_leaves(
+        proxy,
+        repo_id,
+        repo_key,
+        upstream_url,
+        resources,
+        id,
+        |leaves| leaves.iter().any(is_wanted),
+    )
+    .await?;
+    let content = leaves
+        .into_iter()
+        .find(is_wanted)
+        .and_then(|leaf| leaf.package_content)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Package version not found").into_response())?;
+    let fetch_url = guard_upstream_base(Some(&content), upstream_url, "packageContent")
+        .inspect_err(upstream_failure(
+            "registration_package_content",
+            repo_key,
+            upstream_url,
+            &content,
+        ))?;
+    Ok((fetch_url, flatcontainer_cache_path(sub_path)))
 }
 
 /// Split `{id}/{version}/{file}` out of a flat-container sub-path. `None` for
@@ -2571,7 +3103,8 @@ impl crate::api::handlers::proxy_scan_archive::ArchiveKind for StoredNupkg<'_> {
         match nupkg_identity(filename, self.id_lower, self.version, bytes) {
             proxy_helpers::ProxyScanIdentity::Established(pin) => ArchiveIdentity::Pinned(pin),
             proxy_helpers::ProxyScanIdentity::NotApplicable => ArchiveIdentity::ContentGraded,
-            proxy_helpers::ProxyScanIdentity::Unestablished => ArchiveIdentity::Disagrees(
+            proxy_helpers::ProxyScanIdentity::Unestablished
+            | proxy_helpers::ProxyScanIdentity::Misnamed => ArchiveIdentity::Disagrees(
                 "the package's .nuspec does not declare the requested id and version".to_string(),
             ),
         }
@@ -2756,6 +3289,20 @@ async fn proxy_v2_download(
         match discover_upstream_protocol(proxy, repo_id, repo_key, upstream_url).await {
             // An upstream that did not answer in time is not asked again.
             Err(resp) if !fallback.allows(started.elapsed()) => return Err(resp),
+            // No `PackageBaseAddress`: the leaf's `packageContent` names the
+            // package, as for a V3 client (#6645).
+            Ok(UpstreamProtocol::V3(resources)) if lacks_flat_container(&resources) => {
+                let sub_path = flatcontainer_package_sub_path(&id_lower, version, &filename);
+                registration_flatcontainer_target(
+                    proxy,
+                    repo_id,
+                    repo_key,
+                    upstream_url,
+                    &resources,
+                    &sub_path,
+                )
+                .await?
+            }
             // `id` and `version` arrive DECODED from the route, so a `?`, `#`
             // or `/` in them would change the upstream request if pasted into
             // the URL as is. Each is encoded as one path segment, the way
@@ -2846,6 +3393,16 @@ async fn proxy_v3_flatcontainer(
     ctx: Option<&crate::api::middleware::download_telemetry::DownloadContext>,
     scan: Option<proxy_helpers::MemberScanPolicy>,
 ) -> Result<Response, Response> {
+    // A version list of an upstream with registrations but no flat container is
+    // built from the registrations (#6645).
+    if let Some(id_lower) = sub_path.strip_suffix("/index.json").filter(|_| !streaming) {
+        if let Some(versions) =
+            registration_only_versions(proxy, fetch_repo_id, fetch_repo_key, upstream_url, id_lower)
+                .await?
+        {
+            return Ok(json_versions_response(&versions));
+        }
+    }
     let (fetch_url, cache_path) =
         flatcontainer_fetch_target(proxy, fetch_repo_id, fetch_repo_key, upstream_url, sub_path)
             .await?;
@@ -3136,6 +3693,11 @@ async fn search_packages(
     // otherwise query the repo itself.
     let (repo_ids, members) = effective_local_repo_ids(&state.db, auth.as_ref(), &repo).await?;
 
+    let refused = held_rows(&repo)
+        .left_out(&state.db, &repo_ids, None)
+        .await
+        .map_err(IntoResponse::into_response)?;
+
     // Pull the latest-by-created_at description per package via a LATERAL
     // join so the search payload carries the package summary instead of a
     // hardcoded empty string.
@@ -3149,6 +3711,7 @@ async fn search_packages(
                    LEFT JOIN artifact_metadata am ON am.artifact_id = a2.id
                    WHERE a2.repository_id = ANY($1::uuid[])
                      AND a2.is_deleted = false
+                     AND a2.id <> ALL($5)
                      AND LOWER(a2.name) = LOWER(a.name)
                    ORDER BY a2.created_at DESC
                    LIMIT 1
@@ -3157,6 +3720,7 @@ async fn search_packages(
         WHERE a.repository_id = ANY($1::uuid[])
           AND a.is_deleted = false
           AND a.version IS NOT NULL
+          AND a.id <> ALL($5)
           AND LOWER(a.name) LIKE $2 ESCAPE '\'
         GROUP BY LOWER(a.name), a.name
         ORDER BY LOWER(a.name)
@@ -3167,6 +3731,7 @@ async fn search_packages(
     .bind(&search_pattern)
     .bind(take)
     .bind(skip)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -3179,11 +3744,13 @@ async fn search_packages(
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
           AND version IS NOT NULL
+          AND id <> ALL($3)
           AND LOWER(name) LIKE $2 ESCAPE '\'
         "#,
     )
     .bind(&repo_ids)
     .bind(&search_pattern)
+    .bind(&refused)
     .fetch_one(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -3380,7 +3947,7 @@ async fn autocomplete_packages(
     }
 
     let (mut data, mut total_hits) =
-        local_autocomplete_data(&state.db, &local_repo_ids, &params).await?;
+        local_autocomplete_data(&state.db, &local_repo_ids, &params, held_rows(&repo)).await?;
 
     // A virtual repository merges each remote member's answer into the local
     // one, deduped case-insensitively with local entries winning. As in
@@ -3654,6 +4221,15 @@ async fn registration_index(
         }
     }
 
+    let refused = held_rows(&repo)
+        .left_out(&state.db, &repo_ids, Some(&package_id_lower))
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let artifacts: Vec<_> = artifacts
+        .into_iter()
+        .filter(|a| !refused.contains(&a.id))
+        .collect();
+
     // A virtual repository merges its remote members' registrations with its
     // hosted members' rows, rather than serving whichever half answered first:
     // a package id published by one hosted member used to hide every upstream
@@ -3917,18 +4493,24 @@ async fn flatcontainer_versions(
     // local/staging members for a virtual repo.
     let (repo_ids, members) = effective_local_repo_ids(&state.db, auth.as_ref(), &repo).await?;
 
+    let refused = held_rows(&repo)
+        .left_out(&state.db, &repo_ids, Some(&package_id_lower))
+        .await
+        .map_err(IntoResponse::into_response)?;
     let mut versions: Vec<String> = sqlx::query_scalar(
         r#"
         SELECT DISTINCT version
         FROM artifacts
         WHERE repository_id = ANY($1::uuid[])
           AND is_deleted = false
+          AND id <> ALL($3)
           AND LOWER(name) = $2
           AND version IS NOT NULL
         "#,
     )
     .bind(&repo_ids)
     .bind(&package_id_lower)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -4112,6 +4694,16 @@ async fn virtual_member_download(
     if members.is_empty() {
         return Err(proxy_helpers::no_accessible_members_response());
     }
+    // GHSA-hm87-38mh-69vr: both routes read the Virtual's own curation only;
+    // each Remote member's rules decide whether it serves.
+    let members = proxy_helpers::curation_allowed_members(
+        &state.db,
+        members,
+        package_id_lower,
+        Some(version),
+    )
+    .await
+    .map_err(|block| block.into_rest_response())?;
     let db = state.db.clone();
     let sub_path = flatcontainer_package_sub_path(package_id_lower, version, filename);
     let upstream_path = flatcontainer_cache_path(&sub_path);
@@ -4524,18 +5116,9 @@ async fn flatcontainer_download(
     let body: futures::stream::BoxStream<'static, crate::error::Result<bytes::Bytes>> =
         match storage.get_stream(&artifact.storage_key).await {
             Ok(stream) => {
-                // #4989: the stored object is verified against the row (#4323).
-                let stream = crate::storage::verify::verify_row_serve(
-                    stream,
-                    &artifact.checksum_sha256,
-                    &filename,
-                    artifact.size_bytes,
-                    ctx.is_head,
-                    || format!("{repo_key}/{package_id_lower}/{version}/{filename}"),
-                )
-                .await?;
                 // #5076: a row a scanning Remote holds goes through the scan
-                // gate, graded as the proxied package would be. The repair
+                // gate, graded as the proxied package would be. The bytes are
+                // verified against the row there (#4989, #4323). The repair
                 // arms below gate (or digest-pin) their own bytes.
                 let gate_name = stored_nupkg_gate_name(&filename, &package_id_lower, &version);
                 let gated = proxy_helpers::gate_opened_stored_row(
@@ -4544,8 +5127,10 @@ async fn flatcontainer_download(
                     &proxy_helpers::StoredRow {
                         repo: &repo,
                         filename: &gate_name,
+                        artifact_id: artifact.id,
                         storage_key: &artifact.storage_key,
                         size_bytes: artifact.size_bytes,
+                        is_head: ctx.is_head,
                     },
                     StoredNupkg {
                         id_lower: &package_id_lower,
@@ -4609,17 +5194,26 @@ async fn flatcontainer_download(
                         // exactly that digest is known before any fetch. A
                         // scanning repository refuses it rather than serve
                         // known-bad bytes (they are not otherwise scanned).
-                        if let Some((_, severity_gate)) = repair_scan {
-                            if proxy_helpers::stored_vulnerable_verdict_blocks(
+                        if let Some((action, severity_gate)) = repair_scan {
+                            use crate::services::proxy_scan_service::SeverityDecision;
+                            match proxy_helpers::stored_vulnerable_verdict_decision(
                                 &state.db,
                                 &expected,
                                 severity_gate,
                             )
                             .await
                             {
-                                return Err(proxy_helpers::audited_scan_blocked_response(
-                                    &state.db, repo.id, &filename, &expected,
-                                ));
+                                Some(SeverityDecision::Blocks) => {
+                                    return Err(proxy_helpers::audited_scan_blocked_response(
+                                        &state.db, repo.id, &filename, &expected,
+                                    ));
+                                }
+                                Some(SeverityDecision::Inconclusive) if action.is_fail_closed() => {
+                                    return Err(proxy_helpers::scan_pending_locked_response(
+                                        &filename,
+                                    ));
+                                }
+                                _ => {}
                             }
                         }
 
@@ -5181,6 +5775,16 @@ fn bounded_cache_segment(raw: &str) -> String {
     )
 }
 
+/// One hosted row of a V2 feed ([`load_hosted_v2_entries`]).
+#[derive(sqlx::FromRow)]
+struct HostedV2Row {
+    name: String,
+    version: Option<String>,
+    size_bytes: i64,
+    checksum_sha256: Option<String>,
+    metadata: Option<serde_json::Value>,
+}
+
 /// Load hosted V2 feed entries for a repo, optionally filtered by package
 /// id/version. Federates over virtual local members like the V3 handlers.
 async fn load_hosted_v2_entries(
@@ -5192,11 +5796,13 @@ async fn load_hosted_v2_entries(
 ) -> Result<Vec<V2Entry>, Response> {
     let (repo_ids, _members) = effective_local_repo_ids(&state.db, auth, repo).await?;
     let id_lower = id_filter.map(|s| s.to_lowercase());
-    let rows = sqlx::query!(
+    let refused = held_rows(repo)
+        .left_out(&state.db, &repo_ids, id_filter)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let rows: Vec<HostedV2Row> = sqlx::query_as(
         r#"
-        SELECT a.name AS name, a.version AS "version?", a.size_bytes AS size_bytes,
-               a.checksum_sha256 AS "checksum_sha256?",
-               am.metadata AS "metadata?"
+        SELECT a.name, a.version, a.size_bytes, a.checksum_sha256, am.metadata
         FROM artifacts a
         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
         WHERE a.repository_id = ANY($1::uuid[])
@@ -5204,13 +5810,15 @@ async fn load_hosted_v2_entries(
           AND a.version IS NOT NULL
           AND ($2::text IS NULL OR LOWER(a.name) = $2)
           AND ($3::text IS NULL OR a.version = $3)
+          AND a.id <> ALL($4)
         ORDER BY a.name ASC, a.created_at ASC
         LIMIT 500
         "#,
-        &repo_ids,
-        id_lower.as_deref(),
-        version_filter,
     )
+    .bind(&repo_ids)
+    .bind(id_lower.as_deref())
+    .bind(version_filter)
+    .bind(&refused)
     .fetch_all(&state.db)
     .await
     .map_err(crate::api::handlers::db_err)?;
@@ -5369,19 +5977,10 @@ async fn v2_download(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
-    // #4989: the stored object is verified against the row (#4323).
-    let stream = crate::storage::verify::verify_row_serve(
-        stream,
-        &artifact.checksum_sha256,
-        &filename,
-        artifact.size_bytes,
-        ctx.is_head,
-        || format!("{}/{filename}", artifact.repository_id),
-    )
-    .await?;
     // #5076: a row of a scanning Remote (one with no upstream to proxy, the
     // only Remote that reaches this lookup) goes through the scan gate. A
-    // Virtual's ids are its hosted members, which are never gated.
+    // Virtual's ids are its hosted members, which are never gated. The bytes
+    // are verified against the row there (#4989, #4323).
     let proxy_helpers::StoredRowBody { body: stream, scan } =
         proxy_helpers::gate_opened_stored_row(
             state,
@@ -5389,8 +5988,10 @@ async fn v2_download(
             &proxy_helpers::StoredRow {
                 repo,
                 filename: &filename,
+                artifact_id: artifact.id,
                 storage_key: &artifact.storage_key,
                 size_bytes: artifact.size_bytes,
+                is_head: ctx.is_head,
             },
             StoredNupkg {
                 id_lower: &id_lower,
@@ -6484,7 +7085,7 @@ mod tests {
             registration_base: Some("https://feed.example.com/v3/registration".to_string()),
             package_base: Some("https://feed.example.com/v3-flatcontainer".to_string()),
             search_base: Some("https://feed.example.com/query".to_string()),
-            autocomplete_base: None,
+            ..Default::default()
         };
         let body = r#"{"totalHits":1,"data":[{
             "@id":"https://feed.example.com/v3/registration/newtonsoft.json/index.json",
@@ -8505,6 +9106,69 @@ mod read_db_tests {
     }
 
     #[test]
+    fn test_parse_upstream_resources_prefers_semver2_and_keeps_legacy_fallback() {
+        let mut index = serde_json::json!({
+            "resources": [
+                {"@id": "https://feed.example/legacy/", "@type": "RegistrationsBaseUrl"},
+                {"@id": "https://feed.example/gzip/", "@type": "RegistrationsBaseUrl/3.4.0"},
+                {"@id": "https://feed.example/semver2/", "@type": "RegistrationsBaseUrl/3.6.0"}
+            ]
+        });
+        assert_eq!(
+            parse_upstream_resources(&index)
+                .registration_base
+                .as_deref(),
+            Some("https://feed.example/semver2")
+        );
+
+        index["resources"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            parse_upstream_resources(&index)
+                .registration_base
+                .as_deref(),
+            Some("https://feed.example/legacy")
+        );
+    }
+
+    /// Search results may link to a registration base other than the preferred
+    /// one, and one base can be a prefix of another (#7483).
+    #[test]
+    fn test_rewrite_v3_registration_rewrites_every_advertised_registration_base() {
+        let resources = parse_upstream_resources(&serde_json::json!({
+            "resources": [
+                {"@id": "https://feed.example/reg/", "@type": "RegistrationsBaseUrl"},
+                {"@id": "https://feed.example/reg-gz/", "@type": "RegistrationsBaseUrl/3.4.0"},
+                {"@id": "https://feed.example/reg-gz-semver2/", "@type": "RegistrationsBaseUrl/3.6.0"},
+                {"@id": "https://feed.example/flat/", "@type": "PackageBaseAddress/3.0.0"}
+            ]
+        }));
+        for base in ["reg", "reg-gz", "reg-gz-semver2"] {
+            let link = format!("https://feed.example/{base}/probe/index.json");
+            assert_eq!(
+                rewrite_v3_registration(&link, &resources, "https://ak.example", "myfeed"),
+                "https://ak.example/nuget/myfeed/v3/registration/probe/index.json",
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_registration_bases_are_distinct_and_bounded() {
+        let resource = |n: usize| {
+            serde_json::json!({
+                "@id": format!("https://feed.example/{n}/"),
+                "@type": "RegistrationsBaseUrl"
+            })
+        };
+        assert_eq!(
+            registration_bases(&[resource(1), resource(1), resource(2)]),
+            ["https://feed.example/1", "https://feed.example/2"]
+        );
+        let many: Vec<_> = (0..100).map(resource).collect();
+        assert_eq!(registration_bases(&many).len(), MAX_REGISTRATION_BASES);
+    }
+
+    #[test]
     fn test_parse_upstream_resources_picks_registration_and_package_bases() {
         // Real nuget.org advertises the bases at non-trivial paths under
         // versioned @types — a hard-coded `v3/flatcontainer` path never resolves.
@@ -8597,8 +9261,7 @@ mod read_db_tests {
                 "https://api.nuget.org/v3/registration5-gz-semver2".to_string(),
             ),
             package_base: Some("https://api.nuget.org/v3-flatcontainer".to_string()),
-            search_base: None,
-            autocomplete_base: None,
+            ..Default::default()
         };
         let upstream_doc = r#"{
             "@id":"https://api.nuget.org/v3/registration5-gz-semver2/newtonsoft.json/index.json",
@@ -8616,6 +9279,97 @@ mod read_db_tests {
         ));
         assert!(
             !out.contains("api.nuget.org"),
+            "no upstream host may remain in the rewritten document: {out}"
+        );
+    }
+
+    #[test]
+    fn test_rewrite_v3_registration_keeps_links_distinct_with_overlapping_bases_7041() {
+        for (reg, pkg) in [
+            (
+                "https://feed.example/v3/registration",
+                "https://feed.example/v3",
+            ),
+            (
+                "https://feed.example/v3",
+                "https://feed.example/v3/flatcontainer",
+            ),
+            // A second replacement would rewrite the proxy URL itself.
+            (
+                "https://ak.example/nuget/registration",
+                "https://ak.example/nuget",
+            ),
+        ] {
+            let resources = NugetUpstreamResources {
+                registration_base: Some(reg.into()),
+                package_base: Some(pkg.into()),
+                ..Default::default()
+            };
+            let doc = serde_json::json!({
+                "items": [{"@id": format!("{reg}/probe/page/1.0/2.0.json")}],
+                "packageContent": format!("{pkg}/probe/1.0/probe.1.0.nupkg")
+            });
+            let out: serde_json::Value = serde_json::from_str(&rewrite_v3_registration(
+                &doc.to_string(),
+                &resources,
+                "https://ak.example",
+                "myfeed",
+            ))
+            .unwrap();
+            assert_eq!(
+                out["items"][0]["@id"],
+                "https://ak.example/nuget/myfeed/v3/registration/probe/page/1.0/2.0.json",
+            );
+            assert_eq!(
+                out["packageContent"],
+                "https://ak.example/nuget/myfeed/v3/flatcontainer/probe/1.0/probe.1.0.nupkg",
+            );
+        }
+    }
+
+    #[test]
+    fn test_rewrite_v3_registration_points_a_registration_only_feeds_package_content_at_proxy() {
+        // A feed with registrations but no `PackageBaseAddress` names each
+        // package on its own download host. The registration AK serves must
+        // send the client back through AK's flat container (#6645).
+        let resources = NugetUpstreamResources {
+            registration_base: Some(
+                "https://gitlab.example/api/v4/projects/7/packages/nuget/metadata".to_string(),
+            ),
+            ..Default::default()
+        };
+        let download = "https://gitlab.example/api/v4/projects/7/packages/nuget/download";
+        let upstream_doc = serde_json::json!({
+            "@id": "https://gitlab.example/api/v4/projects/7/packages/nuget/metadata/demo.pkg/index.json",
+            "items": [{
+                "@id": "https://gitlab.example/api/v4/projects/7/packages/nuget/metadata/demo.pkg/page/1.json",
+                "items": [{
+                    "@id": "https://gitlab.example/api/v4/projects/7/packages/nuget/metadata/demo.pkg/2.0.0-Beta.json",
+                    "catalogEntry": {
+                        "id": "Demo.Pkg",
+                        "version": "2.0.0-Beta+Build5",
+                        "packageContent": format!("{download}/Demo.Pkg/2.0.0-Beta/demo.pkg.2.0.0-Beta.nupkg"),
+                    },
+                    "packageContent": format!("{download}/Demo.Pkg/2.0.0-Beta/demo.pkg.2.0.0-Beta.nupkg"),
+                }]
+            }]
+        })
+        .to_string();
+        let out =
+            rewrite_v3_registration(&upstream_doc, &resources, "https://ak.example", "myfeed");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let leaf = &parsed["items"][0]["items"][0];
+        let expected = "https://ak.example/nuget/myfeed/v3/flatcontainer/demo.pkg/2.0.0-beta/demo.pkg.2.0.0-beta.nupkg";
+        assert_eq!(leaf["packageContent"], expected);
+        assert_eq!(leaf["catalogEntry"]["packageContent"], expected);
+        assert!(
+            leaf["@id"].as_str().is_some_and(
+                |url| url.starts_with("https://ak.example/nuget/myfeed/v3/registration/")
+            ),
+            "the leaf @id must stay on AK: {out}"
+        );
+        assert!(
+            !out.contains("gitlab.example"),
             "no upstream host may remain in the rewritten document: {out}"
         );
     }
@@ -13490,6 +14244,75 @@ mod remote_discovery_tests {
         assert_eq!(versions["totalHits"], 3);
     }
 
+    pub(super) async fn mount_gzip_registration(
+        upstream: &MockServer,
+        at: &str,
+        body: serde_json::Value,
+    ) {
+        use flate2::{write::GzEncoder, Compression};
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        serde_json::to_writer(&mut encoder, &body).unwrap();
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(encoder.finish().unwrap()),
+            )
+            .mount(upstream)
+            .await;
+    }
+
+    /// nuget.org answers a search without `semVerLevel` with links to its
+    /// legacy registration base; they must stay on the proxy too (#7483).
+    #[tokio::test]
+    async fn remote_search_rewrites_links_to_the_legacy_registration_base() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = v3_upstream(&[
+            ("RegistrationsBaseUrl", "/legacy/"),
+            ("RegistrationsBaseUrl/3.6.0", "/semver2/"),
+            ("PackageBaseAddress/3.0.0", "/flat/"),
+            ("SearchQueryService", "/query"),
+        ])
+        .await;
+        let uri = upstream.uri();
+        mount_json(
+            &upstream,
+            "/query",
+            serde_json::json!({"totalHits": 1, "data": [{
+                "id": "Serilog",
+                "version": "1.0.0",
+                "registration": format!("{uri}/legacy/serilog/index.json"),
+                "versions": [{
+                    "version": "1.0.0",
+                    "@id": format!("{uri}/legacy/serilog/1.0.0.json")
+                }]
+            }]}),
+        )
+        .await;
+        set_upstream(&fx.pool, fx.repo_id, &upstream).await;
+
+        let (status, body) =
+            get_json(&app(&fx), format!("/{}/v3/search?q=serilog", fx.repo_key)).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let base = format!("/nuget/{}/v3/registration/serilog", fx.repo_key);
+        let hit = &body["data"][0];
+        for (link, file) in [
+            (&hit["registration"], "index.json"),
+            (&hit["versions"][0]["@id"], "1.0.0.json"),
+        ] {
+            let link = link.as_str().unwrap_or_default();
+            assert!(link.ends_with(&format!("{base}/{file}")), "{body}");
+        }
+        assert!(!body.to_string().contains(&uri), "{body}");
+    }
+
     /// The paginated registration page a remote index links to (Serilog's
     /// `page/0.1.6/1.2.47.json`) must resolve through AK, rewritten onto AK.
     #[tokio::test]
@@ -13498,19 +14321,20 @@ mod remote_discovery_tests {
             return;
         };
         let upstream = v3_upstream(&[
+            ("RegistrationsBaseUrl", "/legacy/"),
             ("RegistrationsBaseUrl/3.6.0", "/v3-registration/"),
             ("PackageBaseAddress/3.0.0", "/v3-flatcontainer/"),
         ])
         .await;
         let uri = upstream.uri();
         let page = format!("{uri}/v3-registration/serilog/page/0.1.6/1.2.47.json");
-        mount_json(
+        mount_gzip_registration(
             &upstream,
             "/v3-registration/serilog/index.json",
             serde_json::json!({"count": 1, "items": [{"@id": page}]}),
         )
         .await;
-        mount_json(
+        mount_gzip_registration(
             &upstream,
             "/v3-registration/serilog/page/0.1.6/1.2.47.json",
             serde_json::json!({
@@ -15459,5 +16283,703 @@ mod age_policy_listing_7232_tests {
         teardown(fx).await;
 
         assert_eq!(statuses, vec![StatusCode::BAD_REQUEST; 3]);
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod curation_version_order_tests {
+    use crate::api::handlers::test_db_helpers::assert_block_rule_covers_prerelease;
+
+    #[tokio::test]
+    async fn a_block_rule_below_a_release_covers_its_prereleases_v3() {
+        assert_block_rule_covers_prerelease(
+            "nuget",
+            super::router,
+            "acme.widget",
+            |key, version| {
+                format!("/{key}/v3/flatcontainer/acme.widget/{version}/acme.widget.{version}.nupkg")
+            },
+            "2.0.0",
+            "2.0.0-beta1",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_block_rule_below_a_release_covers_its_prereleases_v2() {
+        for format in ["nuget", "chocolatey", "powershell"] {
+            assert_block_rule_covers_prerelease(
+                format,
+                super::router,
+                "acme.widget",
+                |key, version| format!("/{key}/v2/package/Acme.Widget/{version}"),
+                "2.0.0",
+                "2.0.0-beta1",
+            )
+            .await;
+        }
+    }
+}
+
+/// #6645: an upstream whose service index names registrations but no
+/// `PackageBaseAddress` (GitLab's group-level NuGet endpoint) is served through
+/// the flat container from its registrations.
+#[allow(clippy::disallowed_methods)]
+// streaming-invariant: test module exempt — buffering response bodies in test assertions is not an artifact path (#1608)
+#[cfg(ak_test_shard = "handlers-3")]
+#[cfg(test)]
+mod registration_only_upstream_6645_tests {
+    use super::*;
+    use crate::api::handlers::test_db_helpers as tdh;
+    use axum::body::to_bytes;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn gitlab_group_index(base: &str) -> serde_json::Value {
+        serde_json::json!({"version": "3.0.0", "resources": [
+            {"@id": format!("{base}/query"), "@type": "SearchQueryService"},
+            {"@id": format!("{base}/metadata/"), "@type": "RegistrationsBaseUrl"},
+        ]})
+    }
+
+    fn leaf(base: &str, version: &str) -> serde_json::Value {
+        serde_json::json!({
+            "@id": format!("{base}/metadata/demo.pkg/{version}.json"),
+            "catalogEntry": {"id": "Demo.Pkg", "version": version},
+            "packageContent": format!("{base}/projects/7/download/Demo.Pkg/{version}/demo.pkg.{version}.nupkg"),
+        })
+    }
+
+    #[test]
+    fn registrations_without_a_flat_container_are_detected() {
+        let resources = parse_upstream_resources(&gitlab_group_index("https://feed.example"));
+        assert!(lacks_flat_container(&resources));
+        let with_flat = parse_upstream_resources(&serde_json::json!({"resources": [
+            {"@id": "https://f.example/reg/", "@type": "RegistrationsBaseUrl/3.6.0"},
+            {"@id": "https://f.example/flat/", "@type": "PackageBaseAddress/3.0.0"},
+        ]}));
+        assert!(!lacks_flat_container(&with_flat));
+        let neither = parse_upstream_resources(&serde_json::json!({"resources": []}));
+        assert!(!lacks_flat_container(&neither), "nothing to build it from");
+    }
+
+    #[test]
+    fn inline_pages_give_every_leaf_and_the_leaf_without_a_catalog_entry_too() {
+        let index = serde_json::json!({"items": [
+            {"@id": "p1", "items": [leaf("https://f.example", "1.0.0"), leaf("https://f.example", "2.0.0-Beta+Build5")]},
+            {"@id": "p2", "items": [{"version": "3.0.0"}, {"nothing": true}]},
+        ]});
+        let parsed = parse_registration_index(&index);
+        let versions: Vec<&str> = parsed.leaves.iter().map(|l| l.version.as_str()).collect();
+        assert_eq!(versions, ["1.0.0", "2.0.0-beta", "3.0.0"]);
+        assert!(parsed.linked_pages.is_empty());
+        assert_eq!(
+            parsed.leaves[0].package_content.as_deref(),
+            Some("https://f.example/projects/7/download/Demo.Pkg/1.0.0/demo.pkg.1.0.0.nupkg")
+        );
+        assert_eq!(parsed.leaves[2].package_content, None);
+    }
+
+    #[test]
+    fn a_page_without_items_is_linked_and_its_document_holds_the_leaves() {
+        let index = serde_json::json!({"items": [
+            {"@id": "https://f.example/metadata/demo.pkg/page/1.0.0/1.9.0.json", "lower": "1.0.0"},
+            {"@id": "https://f.example/metadata/demo.pkg/page/2.0.0/2.0.0.json", "items": [leaf("https://f.example", "2.0.0")]},
+        ]});
+        let parsed = parse_registration_index(&index);
+        assert_eq!(
+            parsed.linked_pages,
+            ["https://f.example/metadata/demo.pkg/page/1.0.0/1.9.0.json"]
+        );
+        assert_eq!(parsed.leaves.len(), 1);
+        let page = serde_json::json!({"items": [leaf("https://f.example", "1.0.0"), leaf("https://f.example", "1.5.0")]});
+        assert_eq!(parse_registration_page(&page).len(), 2);
+        assert!(parse_registration_page(&serde_json::json!({})).is_empty());
+        assert_eq!(
+            parse_registration_index(&serde_json::json!({})),
+            RegistrationIndex::default()
+        );
+    }
+
+    #[test]
+    fn a_leaf_with_a_hostile_catalog_entry_is_not_rewritten() {
+        let ak_flat = "https://ak.example/nuget/r/v3/flatcontainer";
+        let mut leaf = serde_json::json!({
+            "packageContent": "https://up.example/download/pkg/1.0.0/pkg.1.0.0.nupkg",
+            "catalogEntry": {"id": "../../evil", "version": "1.0.0"}
+        });
+        assert!(
+            registration_package_content_url(leaf.as_object().unwrap(), ak_flat).is_none(),
+            "a path-traversing id must not be rewritten into an AK URL"
+        );
+        rewrite_registration_package_content(&mut leaf, ak_flat);
+        assert_eq!(
+            leaf["packageContent"], "https://up.example/download/pkg/1.0.0/pkg.1.0.0.nupkg",
+            "an invalid leaf stays untouched"
+        );
+
+        let bad_version = serde_json::json!({
+            "packageContent": "https://up.example/download/pkg/1.0.0/pkg.1.0.0.nupkg",
+            "catalogEntry": {"id": "Demo.Pkg", "version": "1.0.0/../../x"}
+        });
+        assert!(
+            registration_package_content_url(bad_version.as_object().unwrap(), ak_flat).is_none(),
+            "a version with path characters must not be rewritten"
+        );
+
+        let dot_version = serde_json::json!({
+            "packageContent": "https://up.example/download/pkg/./pkg...nupkg",
+            "catalogEntry": {"id": "Demo.Pkg", "version": ".."}
+        });
+        assert!(
+            registration_package_content_url(dot_version.as_object().unwrap(), ak_flat).is_none(),
+            "dot-segment versions must not be rewritten"
+        );
+    }
+
+    #[test]
+    fn a_linked_page_is_cached_under_a_key_of_its_own_url() {
+        let reg = "https://f.example/metadata/";
+        let first = registration_page_cache_path(reg, "demo.pkg", "https://f.example/a/1.json");
+        let again = registration_page_cache_path(reg, "demo.pkg", "https://f.example/a/1.json");
+        let other = registration_page_cache_path(reg, "demo.pkg", "https://f.example/a/2.json");
+        assert_eq!(first, again);
+        assert_ne!(first, other);
+        assert!(first.starts_with("v3/registration-page/demo.pkg/") && first.ends_with(".json"));
+        assert!(
+            !first.contains(".."),
+            "the URL never reaches the key: {first}"
+        );
+        let dotted = registration_page_cache_path(
+            reg,
+            "demo.pkg",
+            "https://f.example/metadata/demo.pkg/../other/1.json",
+        );
+        assert!(
+            dotted.starts_with("v3/registration-page/demo.pkg/"),
+            "{dotted}"
+        );
+    }
+
+    #[test]
+    fn a_page_under_the_registration_shares_the_registration_route_key() {
+        let page = "https://f.example/metadata/demo.pkg/page/1.0.0/1.9.0.json";
+        let key = "v3/registration/demo.pkg/page/1.0.0/1.9.0.json";
+        assert_eq!(
+            registration_page_cache_path("https://f.example/metadata/", "demo.pkg", page),
+            key
+        );
+        assert_eq!(
+            registration_page_cache_path("https://f.example/metadata", "demo.pkg", page),
+            key
+        );
+    }
+
+    /// Mount the index and the registration of `Demo.Pkg` of a GitLab-like
+    /// feed, with the packages under `/projects/7/download/`.
+    async fn mount_feed(upstream: &MockServer, registration: serde_json::Value, nupkg: &[u8]) {
+        let base = upstream.uri();
+        let json = |body: serde_json::Value| {
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_string(body.to_string())
+        };
+        Mock::given(method("GET"))
+            .and(path("/v3/index.json"))
+            .respond_with(json(gitlab_group_index(&base)))
+            .mount(upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/metadata/demo.pkg/index.json"))
+            .respond_with(json(registration))
+            .mount(upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/projects/7/download/Demo.Pkg/1.0.0/demo.pkg.1.0.0.nupkg",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/octet-stream")
+                    .set_body_bytes(nupkg.to_vec()),
+            )
+            .mount(upstream)
+            .await;
+    }
+
+    async fn remote_state(fx: &tdh::Fixture, upstream: &MockServer) -> SharedState {
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(format!("{}/v3/index.json", upstream.uri()))
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        let storage_path = fx.storage_dir.to_str().unwrap().to_string();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &storage_path);
+        tdh::build_state_with_proxy(fx.pool.clone(), &storage_path, proxy)
+    }
+
+    async fn versions_of(fx: &tdh::Fixture, state: &SharedState, id: &str) -> (StatusCode, String) {
+        let resp = super::flatcontainer_versions(
+            axum::extract::State(state.clone()),
+            axum::Extension(tdh::admin_auth_ext()),
+            axum::extract::Path((fx.repo_key.clone(), id.to_string())),
+        )
+        .await;
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    async fn download_of(
+        fx: &tdh::Fixture,
+        state: &SharedState,
+        version: &str,
+    ) -> (StatusCode, Vec<u8>) {
+        let resp = super::flatcontainer_download(
+            axum::extract::State(state.clone()),
+            axum::Extension(tdh::admin_auth_ext()),
+            axum::extract::Path((
+                fx.repo_key.clone(),
+                "Demo.Pkg".to_string(),
+                version.to_string(),
+                format!("demo.pkg.{version}.nupkg"),
+            )),
+            Default::default(),
+        )
+        .await;
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        (
+            status,
+            to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_version_list_is_built_from_the_registrations_and_the_package_from_its_leaf() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let nupkg = b"PK\x03\x04-registration-only-nupkg";
+        let registration = serde_json::json!({"items": [{"@id": "p", "items": [leaf(&base, "2.0.0"), leaf(&base, "1.0.0")]}]});
+        mount_feed(&upstream, registration, nupkg).await;
+        let state = remote_state(&fx, &upstream).await;
+
+        let (versions_status, versions) = versions_of(&fx, &state, "demo.pkg").await;
+        let (download_status, download) = download_of(&fx, &state, "1.0.0").await;
+        let (missing_status, _) = download_of(&fx, &state, "9.9.9").await;
+        let requested: Vec<String> = upstream
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        fx.teardown().await;
+
+        assert_eq!(versions_status, StatusCode::OK, "{versions}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&versions).unwrap(),
+            serde_json::json!({"versions": ["1.0.0", "2.0.0"]}),
+            "oldest first, whatever order the registration lists them in"
+        );
+        assert_eq!(download_status, StatusCode::OK);
+        assert_eq!(
+            download, nupkg,
+            "the package comes from the leaf's packageContent"
+        );
+        assert_eq!(
+            missing_status,
+            StatusCode::NOT_FOUND,
+            "a version the leaves do not list"
+        );
+        assert!(
+            requested
+                .iter()
+                .all(|p| !p.contains("/flat/") && !p.contains("flatcontainer")),
+            "no flat container is asked for; upstream saw {requested:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_registration_ak_serves_points_package_content_at_its_flat_container() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let registration = serde_json::json!({
+            "items": [{"@id": "p", "items": [leaf(&base, "1.0.0")]}]
+        });
+        mount_feed(&upstream, registration, b"x").await;
+        let state = remote_state(&fx, &upstream).await;
+        let repo_key = fx.repo_key.clone();
+
+        let resp = super::registration_index(
+            axum::extract::State(state),
+            axum::Extension(tdh::admin_auth_ext()),
+            axum::extract::Path((repo_key.clone(), "Demo.Pkg".to_string())),
+            crate::api::extractors::RequestBaseUrl("https://ak.example".to_string()),
+        )
+        .await;
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let up_uri = upstream.uri();
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        let expected = format!(
+            "https://ak.example/nuget/{repo_key}/v3/flatcontainer/demo.pkg/1.0.0/demo.pkg.1.0.0.nupkg"
+        );
+        assert_eq!(
+            document["items"][0]["items"][0]["packageContent"], expected,
+            "the served registration must send the download through AK: {document}"
+        );
+        assert!(
+            !body
+                .windows(up_uri.len())
+                .any(|window| window == up_uri.as_bytes()),
+            "no upstream host may leak to the client: {document}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_standalone_leaf_points_package_content_at_the_flat_container() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        mount_feed(&upstream, serde_json::json!({"items": []}), b"x").await;
+        let mut document = leaf(&base, "1.0.0");
+        document["catalogEntry"] = serde_json::json!(format!("{base}/catalog/demo.pkg.1.0.0.json"));
+        Mock::given(method("GET"))
+            .and(path("/metadata/demo.pkg/1.0.0.json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(document.to_string()),
+            )
+            .mount(&upstream)
+            .await;
+        let state = remote_state(&fx, &upstream).await;
+        let repo_key = fx.repo_key.clone();
+
+        let resp = super::registration_subresource(
+            axum::extract::State(state),
+            axum::Extension(tdh::admin_auth_ext()),
+            axum::extract::Path((
+                repo_key.clone(),
+                "Demo.Pkg".to_string(),
+                "1.0.0.json".to_string(),
+            )),
+            crate::api::extractors::RequestBaseUrl("https://ak.example".to_string()),
+        )
+        .await;
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        let served: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            served["packageContent"],
+            format!(
+                "https://ak.example/nuget/{repo_key}/v3/flatcontainer/demo.pkg/1.0.0/demo.pkg.1.0.0.nupkg"
+            ),
+            "{served}"
+        );
+    }
+
+    #[tokio::test]
+    async fn linked_registration_pages_are_followed_on_the_upstream_origin_only() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let registration = serde_json::json!({"items": [
+            {"@id": format!("{base}/metadata/demo.pkg/page/1.json")},
+        ]});
+        mount_feed(&upstream, registration, b"x").await;
+        Mock::given(method("GET"))
+            .and(path("/metadata/demo.pkg/page/1.json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(
+                        serde_json::json!({"items": [leaf(&base, "1.0.0"), leaf(&base, "1.1.0")]})
+                            .to_string(),
+                    ),
+            )
+            .mount(&upstream)
+            .await;
+        let state = remote_state(&fx, &upstream).await;
+        let (status, versions) = versions_of(&fx, &state, "demo.pkg").await;
+        fx.teardown().await;
+        assert_eq!(status, StatusCode::OK, "{versions}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&versions).unwrap(),
+            serde_json::json!({"versions": ["1.0.0", "1.1.0"]})
+        );
+
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let registration =
+            serde_json::json!({"items": [{"@id": "http://other.invalid/page/1.json"}]});
+        mount_feed(&upstream, registration, b"x").await;
+        let state = remote_state(&fx, &upstream).await;
+        let (off_origin, body) = versions_of(&fx, &state, "demo.pkg").await;
+        fx.teardown().await;
+        assert_eq!(off_origin, StatusCode::BAD_GATEWAY);
+        // An unreachable host answers 502 too, so only the message proves the
+        // page was refused rather than requested.
+        assert!(body.contains("off the configured upstream host"), "{body}");
+    }
+
+    /// The registration route caches these documents decoded under the same
+    /// keys, so this reader has to decode a compressed one as well (#7485).
+    #[tokio::test]
+    async fn compressed_registrations_and_pages_are_decoded() {
+        use super::remote_discovery_tests::mount_gzip_registration;
+
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        // Mounted first, so it answers instead of the plain index below.
+        mount_gzip_registration(
+            &upstream,
+            "/metadata/demo.pkg/index.json",
+            serde_json::json!({"items": [
+                {"@id": format!("{base}/metadata/demo.pkg/page/1.json")},
+            ]}),
+        )
+        .await;
+        mount_gzip_registration(
+            &upstream,
+            "/metadata/demo.pkg/page/1.json",
+            serde_json::json!({"items": [leaf(&base, "1.0.0")]}),
+        )
+        .await;
+        mount_feed(&upstream, serde_json::json!({"items": []}), b"nupkg").await;
+        let state = remote_state(&fx, &upstream).await;
+
+        let (status, versions) = versions_of(&fx, &state, "demo.pkg").await;
+        let (download_status, _) = download_of(&fx, &state, "1.0.0").await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK, "{versions}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&versions).unwrap(),
+            serde_json::json!({"versions": ["1.0.0"]})
+        );
+        assert_eq!(download_status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_download_reads_no_linked_page_beyond_the_one_with_the_version() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let registration = serde_json::json!({"items": [
+            {"@id": format!("{base}/metadata/demo.pkg/page/1.json")},
+            {"@id": format!("{base}/metadata/demo.pkg/page/2.json")},
+        ]});
+        mount_feed(&upstream, registration, b"nupkg").await;
+        Mock::given(method("GET"))
+            .and(path("/metadata/demo.pkg/page/1.json"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(
+                        serde_json::json!({"items": [leaf(&base, "1.0.0")]}).to_string(),
+                    ),
+            )
+            .mount(&upstream)
+            .await;
+        let state = remote_state(&fx, &upstream).await;
+
+        let (status, _) = download_of(&fx, &state, "1.0.0").await;
+        let requested: Vec<String> = upstream
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r.url.path().to_string())
+            .collect();
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !requested.iter().any(|p| p.ends_with("/page/2.json")),
+            "upstream saw {requested:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_package_content_url_on_another_host_is_refused() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let foreign = serde_json::json!({
+            "catalogEntry": {"version": "1.0.0"},
+            "packageContent": "http://other.invalid/demo.pkg.1.0.0.nupkg",
+        });
+        let registration = serde_json::json!({"items": [{"@id": "p", "items": [foreign]}]});
+        mount_feed(&upstream, registration, b"x").await;
+        let state = remote_state(&fx, &upstream).await;
+        let (status, body) = download_of(&fx, &state, "1.0.0").await;
+        fx.teardown().await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            String::from_utf8_lossy(&body).contains("off the configured upstream host"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    async fn v2_get(
+        fx: &tdh::Fixture,
+        state: &SharedState,
+        odata: &str,
+        query: Option<&str>,
+    ) -> (StatusCode, Vec<u8>) {
+        let resp = super::v2_odata(
+            axum::extract::State(state.clone()),
+            axum::Extension(tdh::admin_auth_ext()),
+            axum::extract::Path((fx.repo_key.clone(), odata.to_string())),
+            axum::extract::RawQuery(query.map(str::to_string)),
+            crate::api::extractors::RequestBaseUrl("https://ak.example".to_string()),
+            Default::default(),
+        )
+        .await;
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        (
+            status,
+            to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_v2_client_downloads_the_versions_it_is_offered() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let nupkg = b"PK\x03\x04-v2-client-nupkg";
+        let registration =
+            serde_json::json!({"items": [{"@id": "p", "items": [leaf(&base, "1.0.0")]}]});
+        mount_feed(&upstream, registration, nupkg).await;
+        let state = remote_state(&fx, &upstream).await;
+
+        let (list_status, feed) =
+            v2_get(&fx, &state, "FindPackagesById()", Some("id='Demo.Pkg'")).await;
+        let (download_status, download) = v2_get(&fx, &state, "package/Demo.Pkg/1.0.0", None).await;
+        let repo_key = fx.repo_key.clone();
+        fx.teardown().await;
+
+        let feed = String::from_utf8_lossy(&feed);
+        assert_eq!(list_status, StatusCode::OK, "{feed}");
+        assert!(
+            feed.contains(&format!("/nuget/{repo_key}/v2/package/Demo.Pkg/1.0.0")),
+            "{feed}"
+        );
+        assert_eq!(
+            download_status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&download)
+        );
+        assert_eq!(download, nupkg);
+    }
+
+    #[tokio::test]
+    async fn a_short_upstream_version_is_listed_and_downloaded_in_its_normalized_form() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let mut short = leaf(&base, "1.0");
+        short["packageContent"] = leaf(&base, "1.0.0")["packageContent"].clone();
+        let registration = serde_json::json!({"items": [{"@id": "p", "items": [short]}]});
+        mount_feed(&upstream, registration, b"nupkg").await;
+        let state = remote_state(&fx, &upstream).await;
+
+        let (_, versions) = versions_of(&fx, &state, "demo.pkg").await;
+        let (download_status, _) = download_of(&fx, &state, "1.0.0").await;
+        fx.teardown().await;
+
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&versions).unwrap(),
+            serde_json::json!({"versions": ["1.0.0"]})
+        );
+        assert_eq!(download_status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_virtual_repository_lists_the_versions_of_a_registration_only_member() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        let base = upstream.uri();
+        let registration =
+            serde_json::json!({"items": [{"@id": "p", "items": [leaf(&base, "1.0.0")]}]});
+        mount_feed(&upstream, registration, b"x").await;
+        let state = remote_state(&fx, &upstream).await;
+        let (virtual_id, virtual_key, virtual_dir) =
+            tdh::create_repo(&fx.pool, "virtual", "nuget").await;
+        tdh::link_virtual_member(&fx.pool, virtual_id, fx.repo_id, 1).await;
+
+        let resp = super::flatcontainer_versions(
+            axum::extract::State(state),
+            axum::Extension(tdh::admin_auth_ext()),
+            axum::extract::Path((virtual_key, "demo.pkg".to_string())),
+        )
+        .await;
+        let resp = resp.unwrap_or_else(|r| r);
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        tdh::cleanup_member_repo(&fx.pool, virtual_id, &virtual_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"versions": ["1.0.0"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_package_the_registrations_do_not_have_is_not_found() {
+        let Some(fx) = tdh::Fixture::setup("remote", "nuget").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        mount_feed(&upstream, serde_json::json!({"items": []}), b"x").await;
+        let state = remote_state(&fx, &upstream).await;
+        let (empty, _) = versions_of(&fx, &state, "demo.pkg").await;
+        let (unknown, _) = versions_of(&fx, &state, "no.such.pkg").await;
+        fx.teardown().await;
+        assert_eq!(empty, StatusCode::NOT_FOUND);
+        assert_eq!(unknown, StatusCode::NOT_FOUND);
     }
 }

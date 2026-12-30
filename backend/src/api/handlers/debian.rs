@@ -435,6 +435,29 @@ fn normalized_debian_relpath(
     Ok(rel.to_string())
 }
 
+/// [`proxy_helpers::reject_ambiguous_client_segments`] for a Debian path, with
+/// the escapes Debian may really carry left out of the check: some mirrors
+/// store a version's epoch as a literal `%3a` in the file name, and an encoded
+/// separator (`%2f`, `%5c`) is decided by [`normalized_debian_relpath`] and the
+/// repository's `allow_encoded_separators`.
+///
+/// `%2b` is not left out, although very old deb-s3 versions wrote it: a `+` is
+/// part of real package names (`libstdc++6`), so the name rules would not
+/// recognise the package the upstream sends.
+#[allow(clippy::result_large_err)]
+fn reject_ambiguous_debian_segments(repo: &RepoInfo, segments: &[&str]) -> Result<(), Response> {
+    static DEBIAN_ESCAPES: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new("(?i)%(3a|2f|5c)").expect("static regex"));
+    let proxied =
+        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual;
+    for segment in segments {
+        // `_` and not nothing: removing an escape could join two halves.
+        let rest = DEBIAN_ESCAPES.replace_all(segment, "_");
+        proxy_helpers::reject_ambiguous_client_segments(proxied, &[&rest])?;
+    }
+    Ok(())
+}
+
 /// Normalise a `dists/{distribution}/{raw_suffix}` request to the path reqwest
 /// will fetch, returning `(distribution, suffix)` where `suffix` is everything
 /// after `dists/{distribution}/`. Errors (404) on a control byte, over-encoding,
@@ -2787,6 +2810,11 @@ fn map_proxy_err(e: crate::error::AppError) -> Response {
 fn proxy_err_status_and_message(e: &crate::error::AppError) -> (StatusCode, String) {
     match e {
         crate::error::AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
+        // A Package Age Policy hold (409) or a download the scan policy blocks
+        // (403) is a policy answer, not an upstream failure, so it keeps its
+        // status as on the pool path (#7252)
+        crate::error::AppError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
+        crate::error::AppError::Authorization(msg) => (StatusCode::FORBIDDEN, msg.clone()),
         other => (
             StatusCode::BAD_GATEWAY,
             format!("Upstream fetch failed: {}", other),
@@ -3262,10 +3290,7 @@ async fn dists_proxy_catchall(
 ) -> Result<Response, Response> {
     let repo = resolve_debian_repo(&state.db, &repo_key).await?;
     // #4365 item 3, as on the pool route.
-    proxy_helpers::reject_ambiguous_client_segments(
-        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual,
-        &[&distribution, &dists_path],
-    )?;
+    reject_ambiguous_debian_segments(&repo, &[&distribution, &dists_path])?;
 
     // #2460 P2: pre-fetch allowlist gate for catch-all dists metadata
     // (i18n/Translation, Sources, dep11, Contents, ...), gating on the exact
@@ -3442,10 +3467,13 @@ async fn dists_proxy_catchall(
 /// (Ubuntu debug symbols). Source artifacts (`.dsc`, `.orig.tar.*`) are only
 /// ever published under `pool/`, which has its own streaming route.
 ///
+/// The ending counts in any case and in any segment: an upstream may answer
+/// `x.DEB` or `x.deb/Release` with the package, and as an index either would
+/// be served past the scan gate.
+///
 /// Pure so the decision is unit-testable without an upstream or a database.
 fn dists_path_is_package_content(dists_path: &str) -> bool {
-    let leaf = dists_path.rsplit('/').next().unwrap_or(dists_path);
-    leaf.ends_with(".deb") || leaf.ends_with(".udeb") || leaf.ends_with(".ddeb")
+    crate::services::proxy_service::path_names_package(dists_path, &[".deb", ".udeb", ".ddeb"])
 }
 
 /// Infer a reasonable content-type from the file extension when the upstream
@@ -3862,10 +3890,7 @@ async fn flat_dispatch(
     let repo = resolve_debian_repo(&state.db, repo_key).await?;
     // #4365 item 3: the flat path is the upstream path and the proxy-cache
     // key of a proxying repository (hosted ones answer 404 below anyway).
-    proxy_helpers::reject_ambiguous_client_segments(
-        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual,
-        &[raw_path],
-    )?;
+    reject_ambiguous_debian_segments(&repo, &[raw_path])?;
     if repo.repo_type == RepositoryType::Remote {
         flat_remote(state, &repo, repo_key, raw_path, ctx).await
     } else if repo.repo_type == RepositoryType::Virtual {
@@ -4110,10 +4135,7 @@ async fn pool_download(
     // #4365 item 3: on a proxying repository the component and path are the
     // upstream path and the proxy-cache key, so an ambiguous one is a 400
     // before anything is fetched, scanned or not.
-    proxy_helpers::reject_ambiguous_client_segments(
-        repo.repo_type == RepositoryType::Remote || repo.repo_type == RepositoryType::Virtual,
-        &[&component, &path],
-    )?;
+    reject_ambiguous_debian_segments(&repo, &[&component, &path])?;
 
     // #2460 P2: pre-fetch allowlist gate for pool downloads, gating on the
     // reqwest-normalised path. Gates the component and the architecture (derived
@@ -4243,7 +4265,7 @@ async fn pool_download(
                 // #3178: authorize the member set against the CALLER before any
                 // format-specific filtering, so a member this caller could not
                 // read directly can never reach the byte resolver.
-                let members = proxy_helpers::try_authorize_virtual_members(
+                let members = proxy_helpers::try_authorize_virtual_members_or_challenge(
                     &state.db,
                     auth.as_ref(),
                     repo.id,
@@ -4331,8 +4353,10 @@ async fn pool_download(
                 &proxy_helpers::StoredRow {
                     repo: &repo,
                     filename,
+                    artifact_id: artifact.id,
                     storage_key: &artifact.storage_key,
                     size_bytes: artifact.size_bytes,
+                    is_head: ctx.is_head,
                 },
                 DebPackage {
                     release,
@@ -4341,11 +4365,19 @@ async fn pool_download(
             )
             .await?
         } else {
+            let body = storage
+                .get_stream(&artifact.storage_key)
+                .await
+                .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
             proxy_helpers::StoredRowBody {
-                body: storage
-                    .get_stream(&artifact.storage_key)
-                    .await
-                    .map_err(|e| crate::api::handlers::storage_err_plain(&e))?,
+                body: proxy_helpers::verify_opened_row(
+                    &state.db,
+                    &repo,
+                    artifact.id,
+                    ctx.is_head,
+                    body,
+                )
+                .await?,
                 scan: None,
             }
         };
@@ -4411,15 +4443,13 @@ const DEB_POOL_METADATA_SUFFIXES: &[&str] = &[".dsc", ".buildinfo", ".changes"];
 
 /// The `(cache_key, scannable)` decision for a Debian package path (#4365
 /// item 1): `pool/` files except [`DEB_POOL_METADATA_SUFFIXES`], and the
-/// binary packages a `dists/` or flat layout serves.
+/// binary packages a `dists/` or flat layout serves. A path that names a
+/// binary package is one even with such a suffix after it (`x.deb/y.dsc`).
 fn deb_serve_key(upstream_path: &str) -> crate::services::proxy_service::ProxyServeKey {
     let in_pool = upstream_path.trim_start_matches('/').starts_with("pool/");
     crate::services::proxy_service::proxy_serve_key(upstream_path, |file| {
-        if in_pool {
-            !DEB_POOL_METADATA_SUFFIXES.iter().any(|s| file.ends_with(s))
-        } else {
-            dists_path_is_package_content(file)
-        }
+        dists_path_is_package_content(upstream_path)
+            || (in_pool && !DEB_POOL_METADATA_SUFFIXES.iter().any(|s| file.ends_with(s)))
     })
 }
 
@@ -4945,7 +4975,17 @@ async fn persist_debian_upload(
         return Err((StatusCode::CONFLICT, "Package already exists").into_response());
     }
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &upload.artifact_path).await;
+    // GHSA-2f3m-rx6c-qp6f: a trashed package comes back with its own bytes
+    // only. An unchecked purge dropped the tombstone before the service's
+    // release-immutability check could read it.
+    super::purge_tombstone_for_republish(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Debian,
+        repo.id,
+        &upload.artifact_path,
+        &ArtifactService::calculate_sha256(&body),
+    )
+    .await?;
 
     let storage = state
         .storage_for_repo(&repo.storage_location())
@@ -6241,6 +6281,20 @@ mod tests {
     }
 
     #[test]
+    fn test_proxy_err_status_policy_hold_keeps_409_and_403() {
+        let err = crate::error::AppError::Conflict("held".to_string());
+        assert_eq!(
+            proxy_err_status_and_message(&err),
+            (StatusCode::CONFLICT, "held".to_string())
+        );
+        let err = crate::error::AppError::Authorization("rejected".to_string());
+        assert_eq!(
+            proxy_err_status_and_message(&err),
+            (StatusCode::FORBIDDEN, "rejected".to_string())
+        );
+    }
+
+    #[test]
     fn test_proxy_err_status_storage_maps_to_502() {
         let err = crate::error::AppError::Storage("io error".to_string());
         let (status, msg) = proxy_err_status_and_message(&err);
@@ -7533,6 +7587,32 @@ mod upload_db_tests {
                  then warm cache hit); a 0 here is the original bug"
             );
         }
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: a trashed package is not uploaded again with
+    /// other bytes. The pre-insert purge used to drop the tombstone before the
+    /// service's release-immutability check could read it.
+    #[tokio::test]
+    async fn upload_of_trashed_package_with_different_bytes_is_refused() {
+        let Some(f) = tdh::Fixture::setup("local", "debian").await else {
+            return;
+        };
+        let original = minimal_deb("ak-trashed", "1.0-1", "amd64", "original");
+        let swapped = minimal_deb("ak-trashed", "1.0-1", "amd64", "swapped!");
+        let uri = format!(
+            "/{}/pool/main/a/ak-trashed/ak-trashed_1.0-1_amd64.deb",
+            f.repo_key
+        );
+        let outcome = tdh::republish_over_trashed_release(
+            &f,
+            super::router,
+            &|body| tdh::put(uri.clone(), Bytes::copy_from_slice(body)),
+            &original,
+            &swapped,
+        )
+        .await;
+        f.teardown().await;
+        outcome.assert_refused_untouched();
     }
 
     #[tokio::test]
@@ -9803,6 +9883,9 @@ mod dists_package_content_tests {
             "pve-no-subscription/binary-amd64/pve-firmware_3.18-6_all.deb",
             "main/binary-amd64/foo_1.0_amd64.udeb",
             "main/binary-amd64/foo-dbgsym_1.0_amd64.ddeb",
+            "main/binary-amd64/foo_1.0_amd64.DEB",
+            "main/binary-amd64/foo_1%3a1.0_amd64.Deb",
+            "main/binary-amd64/foo_1.0_amd64.deb/Release",
         ] {
             assert!(
                 dists_path_is_package_content(p),
@@ -9819,6 +9902,8 @@ mod dists_package_content_tests {
             "main/i18n/Translation-en.xz",
             "main/Contents-amd64.gz",
             "main/dep11/Components-amd64.yml.gz",
+            "main/binary-amd64/Packages.zst",
+            "main/debian-installer/binary-amd64/Packages.gz",
             "by-hash/SHA256/deadbeef",
             "Release",
         ] {
@@ -10794,6 +10879,41 @@ mod scan_on_proxy_4111 {
         ts::without_scan_on_proxy_streams_unscanned(dists_case).await;
     }
 
+    /// `x.DEB` under `dists/` is held by a `fail_closed` Remote, and by a
+    /// Virtual over one, like `x.deb`. Without the rule it was served as an
+    /// index: 200. The control, an index, still streams.
+    #[tokio::test]
+    async fn a_package_ending_in_another_case_under_dists_is_gated() {
+        let Some(rig) = Rig::new(dists_case, Some("fail_closed")).await else {
+            return;
+        };
+        let dir = "dists/bookworm/main/binary-amd64";
+        let upper = FILE.replace(".deb", ".DEB");
+        let index = "dists/bookworm/main/dep11/Components-amd64.yml.gz";
+        for rel in [format!("{dir}/{upper}"), index.to_string()] {
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!("/{rel}")))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(deb()))
+                .mount(&rig.server)
+                .await;
+        }
+        for key in [rig.fx.repo_key.clone(), rig.virtual_key.clone()] {
+            for (rel, expected) in [
+                (format!("{dir}/{FILE}"), StatusCode::LOCKED),
+                (format!("{dir}/{upper}"), StatusCode::LOCKED),
+                (index.to_string(), StatusCode::OK),
+            ] {
+                let (status, _, _) = tdh::send_with_headers(
+                    tdh::router_anon(super::router(), rig.state.clone()),
+                    tdh::get(format!("/{key}/{rel}")),
+                )
+                .await;
+                assert_eq!(status, expected, "{key}: {rel}");
+            }
+        }
+        rig.teardown().await;
+    }
+
     #[tokio::test]
     async fn a_flat_repository_package_is_gated() {
         ts::vulnerable_is_blocked(flat_case).await;
@@ -10815,6 +10935,11 @@ mod scan_on_proxy_4111 {
                 format!("/{key}/{POOL}/{FILE}%23x"),
                 format!("/{key}/dists/bookworm/main/binary-amd64/{FILE}%3Fx"),
                 format!("/{key}/{FILE}%3B"),
+                // Encoded twice: the upstream would decode what is left.
+                format!("/{key}/{POOL}/{}", FILE.replace(".deb", "%252edeb")),
+                format!("/{key}/dists/bookworm/main/binary-%2561md64/{FILE}"),
+                format!("/{key}/{}", FILE.replace(".deb", "%252edeb")),
+                format!("/{key}/{POOL}/{}", FILE.replace(".deb", "%25252edeb")),
             ] {
                 let (status, _, _) = tdh::send_with_headers(
                     tdh::router_anon(super::router(), rig.state.clone()),
@@ -10830,6 +10955,51 @@ mod scan_on_proxy_4111 {
             "nothing reached the upstream"
         );
         rig.teardown().await;
+    }
+
+    /// The escapes a Debian path may really carry are left to the other
+    /// checks; every other one is refused, on a proxying repository only.
+    #[test]
+    fn only_an_epoch_or_separator_escape_is_left_in_a_debian_path() {
+        let repo = |repo_type| {
+            tdh::make_repo_info(
+                uuid::Uuid::nil(),
+                "deb",
+                std::path::Path::new("/tmp"),
+                repo_type,
+                None,
+            )
+        };
+        for ok in [
+            "d/dtf/dtf_1%3a2.0-1_amd64.deb",
+            "d/dtf/dtf_1%3A2.0-1_amd64.deb",
+            "d/dtf/dtf_1:2.0~rc1+b1-1_amd64.deb",
+            "d%2fdtf/dtf_1.0_amd64.deb",
+            "d%5Cdtf/dtf_1.0_amd64.deb",
+        ] {
+            assert!(
+                reject_ambiguous_debian_segments(&repo("remote"), &[ok]).is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "d/dtf/dtf_1.0_amd64%2edeb",
+            "d/dtf/%64tf_1.0_amd64.deb",
+            "d/dtf/dtf_1%3a2.0_amd64%2Edeb",
+            "d/dtf/dtf_1%%3a2e0_amd64.deb",
+            "d/dtf/dtf_1%253a2.0_amd64.deb",
+            "d/dtf/dtf_1.0_amd64.deb?x",
+        ] {
+            for repo_type in ["remote", "virtual"] {
+                let refused = reject_ambiguous_debian_segments(&repo(repo_type), &["main", bad])
+                    .expect_err("an escape is refused");
+                assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{bad}");
+            }
+            assert!(
+                reject_ambiguous_debian_segments(&repo("local"), &[bad]).is_ok(),
+                "{bad}"
+            );
+        }
     }
 
     /// A pool package whose version names no release (`1.0-1`).
@@ -12031,6 +12201,17 @@ mod serve_key_4365_tests {
             ("sub/x_1_amd64.deb", true),
             ("Packages.gz", false),
             ("pool/main/o/openssl/openssl_3.0.11-1.dsc?x", true),
+            ("dists/bookworm/main/binary-amd64/x_1_amd64.DEB", true),
+            (
+                "dists/bookworm/main/binary-amd64/x_1_amd64.deb/Release",
+                true,
+            ),
+            ("pool/main/o/openssl/libssl3_3.0.11-1_amd64.deb/x.dsc", true),
+            (
+                "dists/bookworm/main/debian-installer/binary-amd64/Packages.gz",
+                false,
+            ),
+            ("dists/bookworm/main/binary-amd64/Packages.zst", false),
         ] {
             let key = deb_serve_key(path);
             assert_eq!(key.scannable, scannable, "{path}");
@@ -12376,5 +12557,85 @@ mod age_policy_index_7237_tests {
             ],
         )
         .await;
+    }
+
+    /// #7252: a held file under `dists/` that is not an index answered 502,
+    /// so apt and the operator saw an upstream outage instead of the hold
+    #[tokio::test]
+    async fn age_policy_hold_under_dists_answers_409_7252() {
+        const MANIFEST: &str = "dists/stable/main/installer-amd64/current/images/MANIFEST";
+        tdh::assert_age_policy_statuses(
+            "debian",
+            super::router,
+            vec![file(MANIFEST, b"netboot/mini.iso", true)],
+            &[(MANIFEST, HELD)],
+        )
+        .await;
+    }
+
+    /// #7252: a Virtual walks on past a member that holds a `dists/` file. It
+    /// answers 409 when no member serves the file (502 on main) and 200 when
+    /// a later member does
+    #[tokio::test]
+    async fn virtual_dists_hold_answers_409_unless_a_later_member_serves_it_7252() {
+        use wiremock::matchers::{method, path};
+        const MANIFEST: &str = "dists/stable/main/installer-amd64/current/images/MANIFEST";
+        let Some(fx) = tdh::Fixture::setup("virtual", "debian").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let upstream = wiremock::MockServer::start().await;
+        let now = chrono::Utc::now()
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/{MANIFEST}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("last-modified", now.as_str())
+                    .set_body_bytes(b"netboot/mini.iso".to_vec()),
+            )
+            .mount(&upstream)
+            .await;
+        let (holding, _, holding_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "debian", &upstream.uri(), 1).await;
+        tdh::enable_proxy_quarantine(&fx.pool, holding, 1440).await;
+        let cache = tempfile::tempdir().expect("tempdir");
+        let cache_path = cache.path().to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), cache_path);
+        let state = tdh::build_state_with_proxy(fx.pool.clone(), cache_path, proxy);
+        let request = format!("/{}/{MANIFEST}", fx.repo_key);
+
+        let app = tdh::router_anon(super::router(), state.clone());
+        let (only_holding, _) = tdh::send(app, tdh::get(request.clone())).await;
+
+        let (serving, _, serving_dir) =
+            tdh::attach_remote_member(&fx.pool, fx.repo_id, "debian", &upstream.uri(), 2).await;
+        let app = tdh::router_anon(super::router(), state);
+        let (later_serves, body) = tdh::send(app, tdh::get(request)).await;
+
+        for member in [holding, serving] {
+            for sql in [
+                "DELETE FROM repository_config WHERE repository_id = $1",
+                "DELETE FROM virtual_repo_members WHERE member_repo_id = $1",
+                "DELETE FROM repositories WHERE id = $1",
+            ] {
+                let _ = sqlx::query(sqlx::AssertSqlSafe(sql))
+                    .bind(member)
+                    .execute(&fx.pool)
+                    .await;
+            }
+            crate::services::quarantine_service::invalidate_config_cache(member);
+        }
+        let _ = std::fs::remove_dir_all(&holding_dir);
+        let _ = std::fs::remove_dir_all(&serving_dir);
+        fx.teardown().await;
+
+        assert_eq!(only_holding, HELD, "only member holds the file");
+        assert_eq!(
+            (later_serves, &body[..]),
+            (OK, &b"netboot/mini.iso"[..]),
+            "a later member serves the file"
+        );
     }
 }

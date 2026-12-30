@@ -19,6 +19,7 @@ mod route_inventory;
 
 use crate::config::Config;
 use crate::services::artifact_service::ArtifactService;
+use crate::services::auth_service::AuthService;
 use crate::services::dependency_track_service::DependencyTrackService;
 use crate::services::event_bus::EventBus;
 use crate::services::npm_attestation_cache::NpmAttestationCache;
@@ -41,7 +42,7 @@ use bytes::Bytes;
 use metrics_exporter_prometheus::PrometheusHandle;
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{RwLock, Semaphore};
@@ -130,8 +131,39 @@ pub async fn invalidate_repo_key(
     repo_miss_cache: &RepoMissCache,
     key: &str,
 ) {
+    REPO_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
     repo_cache.write().await.remove(key);
     repo_miss_cache.write().await.remove(key);
+}
+
+/// Drop every entry of both repository caches: the cache-invalidation
+/// listener may have missed a change.
+pub async fn flush_repo_caches(repo_cache: &RepoCache, repo_miss_cache: &RepoMissCache) {
+    REPO_CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    repo_cache.write().await.clear();
+    repo_miss_cache.write().await.clear();
+}
+
+/// Counts the invalidations of the repository caches. Moved before the entries
+/// are removed, so a lookup that stores under a cache's lock either still sees
+/// the old count and is removed after, or sees the new one and does not store.
+static REPO_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The epoch to note before reading a repository row for [`store_repo`] or
+/// the negative cache.
+pub fn repo_cache_epoch() -> u64 {
+    REPO_CACHE_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Cache `entry` under `key` and evict expired entries. A repository cache
+/// invalidated since `epoch` was noted keeps nothing: the row may have been
+/// read before the change, for example while the repository was still public.
+pub async fn store_repo(repo_cache: &RepoCache, key: &str, entry: CachedRepo, epoch: u64) {
+    let mut cache = repo_cache.write().await;
+    cache.retain(|_, (_, at)| at.elapsed().as_secs() < REPO_CACHE_TTL_SECS);
+    if repo_cache_epoch() == epoch {
+        cache.insert(key.to_string(), (entry, Instant::now()));
+    }
 }
 
 /// Thread-safe in-process cache for rendered cargo sparse-index entries.
@@ -194,6 +226,10 @@ pub const BUILTIN_ADMIN_USERNAME: &str = "admin";
 pub struct AppState {
     pub config: Config,
     pub db: PgPool,
+    /// Shared auth service for request authentication/validation. Long-lived so
+    /// API-token verification reuses the in-process token cache and singleflight
+    /// coalescing (see #7248 / #6215). Registered for global token-cache flush.
+    pub auth_service: Arc<AuthService>,
     /// The separate pool `/health` and `/readyz` read the database through
     /// (#4182), so a request pool saturated by a burst does not fail the
     /// probes of a replica that is busy, not broken. `None` (tests, or
@@ -334,6 +370,11 @@ impl AppState {
                  the API (#991, #1088). Production deployments should leave this unset."
             );
         }
+        let auth_service = Arc::new(AuthService::new(db.clone(), Arc::new(config.clone())));
+        // Register for global token-cache flush on user deactivation/admin
+        // invalidation (#931, #7248): every long-lived auth consumer must share
+        // this cache so raw API token verification is cached and coalesced.
+        auth_service.register_for_global_flush();
         let npm_packument_cache = NpmPackumentCache::from_config(&config);
         let npm_attestation_cache = NpmAttestationCache::from_config(&config);
         let guest_access_policy = build_guest_access_policy(&db, &config);
@@ -341,6 +382,7 @@ impl AppState {
         Self {
             config,
             db,
+            auth_service,
             probe_pool: None,
             storage,
             storage_registry,
@@ -406,23 +448,11 @@ impl AppState {
     /// the replica that served that request. In a multi-replica deployment
     /// every OTHER replica kept blocking the API (and reporting setup mode)
     /// until it was restarted (#2492). This method makes the DB row the
-    /// authority: while the local flag is still `true`, consult
-    /// `users.must_change_password` for the admin account and latch the flag
-    /// to `false` once the DB confirms setup completed. The flag never flips
-    /// back to `true` at runtime, so after the first confirmation no further
-    /// queries are issued.
-    ///
-    /// Only the built-in `admin` account counts (#4634), the same account
-    /// `provision_admin_user` arms the gate for at boot. Any other admin with a
-    /// pending change would keep every replica locked after `admin` had
-    /// already rotated its password, and it is still forced to rotate at its
-    /// own login by the per-user 428 in the auth middleware.
-    ///
-    /// Only an **active** admin counts (#3723): local login filters on
-    /// `is_active`, so a deactivated built-in admin can never complete the
-    /// change-password flow, and gating on it would lock the instance with
-    /// no in-band way out. This matches the boot-time check in
-    /// `provision_admin_user`.
+    /// authority: while the local flag is still `true`, ask it
+    /// ([`Self::setup_pending_in_db`]) and latch the flag to `false` once it
+    /// confirms setup completed, so after that no further queries are issued.
+    /// At runtime the flag flips back to `true` only when an admin that never
+    /// finished setup is reactivated (#3723).
     ///
     /// Fails closed: if the DB cannot be reached the setup lock is kept.
     pub async fn setup_still_required(&self) -> bool {
@@ -432,14 +462,7 @@ impl AppState {
         {
             return false;
         }
-        match sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM users \
-             WHERE username = 'admin' AND is_admin = true AND external_id IS NULL \
-               AND must_change_password = true AND is_active = true)",
-        )
-        .fetch_one(&self.db)
-        .await
-        {
+        match self.setup_pending_in_db().await {
             Ok(true) => true,
             Ok(false) => {
                 self.setup_required
@@ -458,6 +481,30 @@ impl AppState {
                 true
             }
         }
+    }
+
+    /// Whether initial setup is pending according to the database: the
+    /// built-in `admin` still has to replace the password it was provisioned
+    /// with. `provision_admin_user` arms the gate at boot on the same terms.
+    ///
+    /// `must_change_password` alone is an ordinary pending change (an admin
+    /// reset, a forced change, an expired password), and so is one on any other
+    /// admin (#4634): it is enforced at that account's own login, by the
+    /// per-user 428 in the auth middleware, and must not lock anyone else out
+    /// (#7430).
+    ///
+    /// Only an **active** admin counts (#3723): local login filters on
+    /// `is_active`, so a deactivated built-in admin can never complete the
+    /// change-password flow, and gating on it would lock the instance with
+    /// no in-band way out.
+    pub(crate) async fn setup_pending_in_db(&self) -> sqlx::Result<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users \
+             WHERE username = 'admin' AND is_admin = true AND external_id IS NULL \
+               AND must_change_password = true AND setup_pending = true AND is_active = true)",
+        )
+        .fetch_one(&self.db)
+        .await
     }
 
     /// Get the storage backend for a given repository.
@@ -521,11 +568,15 @@ impl AppState {
         self.proxy_service = Some(proxy_service);
     }
 
-    /// Set the age-gate service for proxy registry quality gates.
+    /// Set the age-gate service for proxy registry quality gates. Its review
+    /// decisions invalidate this state's computed npm packuments (#7400).
     pub fn set_age_gate_service(
         &mut self,
         age_gate_service: Arc<crate::services::age_gate_service::AgeGateService>,
     ) {
+        if let Some(cache) = &self.npm_packument_cache {
+            age_gate_service.attach_npm_packument_cache(cache.clone());
+        }
         self.age_gate_service = Some(age_gate_service);
     }
 

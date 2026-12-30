@@ -320,7 +320,7 @@ impl TrashService {
     ) -> Result<TrashPage> {
         let paging = clamp_trash_paging(page, per_page);
         let limit = i64::from(paging.per_page());
-        let offset = i64::from(paging.page() - 1) * limit;
+        let offset = ak_gates::bounds::offset_for(paging.page(), paging.per_page());
         let allowed: Option<&[Uuid]> = match scope {
             AccessScope::Admin => None,
             AccessScope::Restricted(ids) => Some(ids),
@@ -537,6 +537,14 @@ impl TrashService {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        // An admin's purge frees the path, a release storage GC recorded
+        // there before included (GHSA-2f3m-rx6c-qp6f).
+        crate::services::release_ledger::free(
+            &mut *tx,
+            candidate.row.repository_id,
+            &candidate.row.path,
+        )
+        .await?;
         if let Err(e) = crate::services::package_service::prune_catalog_for_purged_artifact(
             &mut tx,
             candidate.row.repository_id,

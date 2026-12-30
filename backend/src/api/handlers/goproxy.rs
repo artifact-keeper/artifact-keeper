@@ -10,6 +10,9 @@
 //!   GET  /go/{repo_key}/*module/@latest              - Latest version info
 //!   PUT  /go/{repo_key}/*module/@v/{version}.zip     - Upload module zip
 //!   PUT  /go/{repo_key}/*module/@v/{version}.mod     - Upload go.mod
+//!
+//! A hosted version's `.info` and `@latest` `Time` is when it was uploaded,
+//! there is no `.info` upload.
 
 use crate::api::handlers::upload_body::UploadBody;
 use axum::body::Body;
@@ -473,8 +476,10 @@ fn sumdb_cache_check(
 /// any fetch off the configured upstream (#4399). The Remote's upstream
 /// credentials are never sent: they follow only its configured upstream.
 ///
-/// A Hosted repository, or a Virtual without a Remote member, has no proxy
-/// cache to use and keeps the uncached pass-through ([`proxy_sumdb`]).
+/// A Hosted repository, or a Virtual without a Remote member the caller may
+/// read, has no proxy cache to use and keeps the uncached pass-through
+/// ([`proxy_sumdb`]). An anonymous caller of a public Virtual over private
+/// members gets that pass-through too, not the #6494 challenge
 async fn serve_sumdb(
     state: &SharedState,
     auth: Option<&AuthExtension>,
@@ -494,7 +499,10 @@ async fn serve_sumdb(
             .map(|upstream| (repo.id, repo.key.clone(), upstream.clone()))
             .collect()
     } else if repo.repo_type == RepositoryType::Virtual {
-        proxy_helpers::authorized_virtual_members(&state.db, auth, repo.id)
+        // Plain form, not the #6494 challenge: no readable member only means
+        // no cache to go through, the checksum database is public
+        let members = proxy_helpers::fetch_virtual_members(&state.db, repo.id).await?;
+        proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo.id, members)
             .await?
             .into_iter()
             .filter(|member| member.repo_type == RepositoryType::Remote)
@@ -762,14 +770,24 @@ async fn try_proxy_go_metadata(
 /// not have the module" and moves on to the next `GOPROXY` entry, so an
 /// outage must not look like one.
 ///
-/// The surfaced status is always a 5xx: `proxy_helpers::map_proxy_error`
-/// renders an unavailable failure as 502 or 503 today, and anything else
-/// marked unavailable is answered with
-/// [`proxy_helpers::member_unavailable_response`] rather than passed through.
+/// A Package Age hold is the exception among 4xx: it is a 409 from this
+/// server, not an upstream miss. Folding it into the route's 404 makes `go`
+/// treat a held module as one this proxy does not have, so a Remote returns
+/// the 409 as-is. A Virtual metadata walk still treats that held member as
+/// unavailable and answers 503 when no other member serves. Other surfaced
+/// statuses are 5xx:
+/// `proxy_helpers::map_proxy_error` renders an unavailable failure as 502 or
+/// 503, and anything else marked unavailable is answered with
+/// [`proxy_helpers::member_unavailable_response`].
 ///
 /// A credentialed refusal is not decided here (it needs the repository's
 /// upstream-auth configuration); see [`go_fetch_failure`].
 fn upstream_failure(resp: Response) -> Option<Response> {
+    // A Package Age hold is 409. Folding it into the route's 404 makes `go`
+    // treat a held module as one this proxy does not have.
+    if resp.status() == StatusCode::CONFLICT {
+        return Some(resp);
+    }
     if !proxy_helpers::is_member_unavailable_response(&resp) {
         return None;
     }
@@ -814,6 +832,80 @@ fn parse_version_list(body: &str) -> Vec<String> {
         .filter(|line| !line.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// A Go module version as Go's `semver` package reads one: a `v` and then
+/// SemVer 2.0.0. `None` for anything else.
+fn go_semver(version: &str) -> Option<semver::Version> {
+    semver::Version::parse(version.strip_prefix('v')?).ok()
+}
+
+/// The order `@v/list` is served in (#7409), Go's `semver.Sort`: by semver
+/// precedence, with a prerelease below its release and anything that is not
+/// a version first. Build metadata such as `+incompatible` only breaks ties.
+fn go_version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    go_semver(a).cmp(&go_semver(b)).then_with(|| a.cmp(b))
+}
+
+/// Whether `version` is a pseudo-version, as Go's `module.IsPseudoVersion`
+/// tells: `vX.0.0-yyyymmddhhmmss-rev`, `vX.Y.Z-pre.0.yyyymmddhhmmss-rev` or
+/// `vX.Y.Z-0.yyyymmddhhmmss-rev`.
+fn is_go_pseudo_version(version: &semver::Version) -> bool {
+    let Some((head, rev)) = version.pre.as_str().rsplit_once('-') else {
+        return false;
+    };
+    let Some(split) = head.len().checked_sub(14) else {
+        return false;
+    };
+    let (base, stamp) = head.split_at(split);
+    !rev.is_empty()
+        && rev.bytes().all(|b| b.is_ascii_alphanumeric())
+        && stamp.bytes().all(|b| b.is_ascii_digit())
+        && (base == "0."
+            || base.ends_with(".0.")
+            || (base.is_empty() && version.minor == 0 && version.patch == 0))
+}
+
+/// The version the `go` command's `latest` query picks among `versions`
+/// (#7409): the highest release, else the highest prerelease, else the
+/// highest pseudo-version. A string that is not a version is never picked.
+fn go_latest<'a>(versions: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    versions
+        .into_iter()
+        .filter_map(|v| Some((go_latest_rank(v)?, v)))
+        .max()
+        .map(|(_, v)| v)
+}
+
+/// The rank [`go_latest`] maximises.
+fn go_latest_rank(version: &str) -> Option<(u8, semver::Version)> {
+    let parsed = go_semver(version)?;
+    let class = if parsed.pre.is_empty() {
+        2
+    } else if is_go_pseudo_version(&parsed) {
+        0
+    } else {
+        1
+    };
+    Some((class, parsed))
+}
+
+/// Render `@v/list` lines as the served document: each version once, in
+/// [`go_version_cmp`] order, newline-separated with no trailing newline.
+fn render_version_list(versions: impl IntoIterator<Item = String>) -> String {
+    let mut versions: Vec<String> = versions.into_iter().filter(|v| !v.is_empty()).collect();
+    versions.sort_by(|a, b| go_version_cmp(a, b));
+    versions.dedup();
+    versions.join("\n")
+}
+
+/// A Remote's `@v/list` in semver order, keeping the upstream's trailing newline.
+fn remote_version_list(upstream_body: &str, filtered: &str) -> String {
+    let mut out = render_version_list(parse_version_list(filtered));
+    if !out.is_empty() && upstream_body.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 /// Rebuild a goproxy `@v/list` document without the blocked versions,
@@ -1098,15 +1190,36 @@ async fn enforce_go_zip_age_gate(
     )
     .await?;
     if let Some(blocked) = lkg_opt {
-        return Err(proxy_helpers::age_gate_blocked_response(
-            blocked.review_id,
-            module,
-            version,
-            params.age_gate_min_age_days,
-            None,
-        ));
+        return Err(blocked.blocked_response(module, version, params.age_gate_min_age_days));
     }
     Ok(())
+}
+
+/// This format's decision for a generic route's path, read by the same [`parse_path`]
+/// this route parses with. The `.zip` is the gated artifact, here as on this route, and
+/// `.info` and `.mod` are served by it ungated. `None` for a listing, which this route
+/// filters, and for anything else that names no version.
+///
+/// A Virtual member with no such version cannot be told from one that is withheld or
+/// unreadable, since the gate has only "no evidence" for all three. All of them end the
+/// request, so a member without the module blocks a sibling on this route.
+pub(crate) async fn generic_route_age_gate(
+    state: &SharedState,
+    repo: &crate::models::repository::Repository,
+    path: &str,
+) -> Option<Result<proxy_helpers::AgeGateOutcome<()>, Response>> {
+    use proxy_helpers::AgeGateOutcome;
+    match parse_path(path).ok()? {
+        GoProxyRequest::Zip { module, version } => Some(
+            enforce_go_zip_age_gate(state, repo.id, &module, &version)
+                .await
+                .map(|()| AgeGateOutcome::Allowed),
+        ),
+        GoProxyRequest::Info { .. } | GoProxyRequest::Mod { .. } => {
+            Some(Ok(AgeGateOutcome::Allowed))
+        }
+        _ => None,
+    }
 }
 
 /// Positive existence evidence for `module@version`: the upstream serves its
@@ -1205,7 +1318,7 @@ async fn list_versions(
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                .body(Body::from(filtered))
+                .body(Body::from(remote_version_list(&upstream_body, &filtered)))
                 .unwrap());
         }
 
@@ -1249,10 +1362,9 @@ async fn list_versions(
 /// `get_mod_file` / `download_zip` consult the member artifact rows before
 /// falling through to a Remote member, so a version carried by both a hosted
 /// member and the upstream resolves to the hosted member's bytes. The listing
-/// is built in the same order it resolves — the virtual's own rows, then the
-/// non-Remote members, then the Remote members in `virtual_repo_members`
-/// priority order — and deduplicated keeping the first occurrence, so the
-/// document and the resolver agree.
+/// collects the virtual's own rows, then the non-Remote members, then the
+/// Remote members in `virtual_repo_members` priority order, and serves each
+/// version once in semver order (#7409).
 ///
 /// Security. The member set comes from
 /// [`proxy_helpers::authorized_virtual_members`], resolved ONCE and reused for
@@ -1358,7 +1470,7 @@ async fn collate_virtual_version_list(
     }
 
     let module_exists = any_remote_answered || !merged.is_empty();
-    Ok((dedup_version_list(merged), module_exists))
+    Ok((render_version_list(merged), module_exists))
 }
 
 /// One Remote member's contribution to a collated `@v/list`, or `None` when it
@@ -1444,20 +1556,6 @@ async fn fetch_member_version_list(
 /// and at least one could not answer (see [`upstream_failure`]).
 fn virtual_list_is_outage(merged: &[String], any_answered: bool, any_unavailable: bool) -> bool {
     merged.is_empty() && !any_answered && any_unavailable
-}
-
-/// Render collected `@v/list` lines as the served document, keeping the FIRST
-/// occurrence of each version so the earlier (higher-priority) member wins.
-///
-/// The join matches [`build_version_list`]: newline-separated with no trailing
-/// newline, which is what the non-virtual arms already serve.
-fn dedup_version_list(versions: Vec<String>) -> String {
-    let mut seen = std::collections::HashSet::new();
-    versions
-        .into_iter()
-        .filter(|v| !v.is_empty() && seen.insert(v.clone()))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Whether a virtual repository's `@v/list` collation is a genuine 404.
@@ -1725,6 +1823,8 @@ async fn get_mod_file(
         .get_stream(&artifact.storage_key)
         .await
         .map_err(|e| crate::api::handlers::storage_err_plain(&e))?;
+    let stream =
+        proxy_helpers::verify_opened_row(&state.db, repo, artifact.id, ctx.is_head, stream).await?;
 
     // Record download
     crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
@@ -1863,9 +1963,10 @@ async fn download_zip(
                 // #3178: authorize the member set against the CALLER before any
                 // format-specific filtering, so a member this caller could not
                 // read directly can never reach the byte resolver.
-                let members =
-                    proxy_helpers::try_authorize_virtual_members(&state.db, auth, repo.id, members)
-                        .await?;
+                let members = proxy_helpers::try_authorize_virtual_members_or_challenge(
+                    &state.db, auth, repo.id, members,
+                )
+                .await?;
                 let mut allowed = Vec::with_capacity(members.len());
                 let mut blocked_response = None;
                 for member in members {
@@ -1975,8 +2076,10 @@ async fn download_zip(
         &proxy_helpers::StoredRow {
             repo,
             filename: &filename,
+            artifact_id: artifact.id,
             storage_key: &artifact.storage_key,
             size_bytes: artifact.size_bytes,
+            is_head: ctx.is_head,
         },
         GoModuleZip { module, version },
     )
@@ -2064,52 +2167,238 @@ fn go_zip_identity(
     version: &str,
     bytes: &Bytes,
 ) -> crate::api::handlers::proxy_scan_archive::ArchiveIdentity {
-    use crate::api::handlers::proxy_scan_archive::{
-        read_zip_entry, zip_entry_names, ArchiveIdentity,
-    };
-    let Some(names) = zip_entry_names(bytes) else {
-        return ArchiveIdentity::Unreadable("not a readable module zip".to_string());
-    };
-    let prefix = format!("{module}@{version}/");
-    if names.is_empty() {
-        return ArchiveIdentity::Unreadable("empty module zip".to_string());
-    }
-    if let Some(stray) = names.iter().find(|n| !n.starts_with(&prefix)) {
-        return ArchiveIdentity::Disagrees(format!("entry {stray:?} is not under {prefix}"));
-    }
-    let pinned = || {
-        ArchiveIdentity::coordinate_pinned(
+    use crate::api::handlers::proxy_scan_archive::ArchiveIdentity;
+    match go_zip_mismatch(module, version, &mut std::io::Cursor::new(&bytes[..])) {
+        Some(refusal) => refusal,
+        None => ArchiveIdentity::coordinate_pinned(
             crate::services::scanner_service::ComponentEcosystem::Go,
             module,
             version,
-        )
+        ),
+    }
+}
+
+/// The pin an on-demand rescan of a file cached in a Go repository grades as
+/// (#7574): the `module@version` its cache path names, when the bytes are that
+/// module zip by the checks a pull runs, so the scan prepares and grades it
+/// exactly as a pull does. `Ok(None)` for a cached file that is not a zip.
+///
+/// `Err` when the coordinate cannot be established, or the stored verdict was
+/// graded as another one. The rescan is then inconclusive: an unpinned scan
+/// would grade the module's `go.mod` requirements as installed packages.
+pub(crate) fn rescan_go_zip_pin(
+    path: &str,
+    bytes: &Bytes,
+    stored_pin: Option<&str>,
+) -> Result<Option<crate::services::scanner_service::ExpectedComponent>, String> {
+    use crate::api::handlers::proxy_scan_archive::ArchiveIdentity;
+    if !path.to_ascii_lowercase().ends_with(".zip") {
+        return Ok(None);
+    }
+    let Ok(GoProxyRequest::Zip { module, version }) = parse_path(path) else {
+        return Err("the cached path names no module version".to_string());
     };
-    match read_zip_entry(bytes, &format!("{prefix}go.mod")) {
-        Err(e) => ArchiveIdentity::Unreadable(e),
-        Ok(None) => pinned(),
-        Ok(Some(body)) => match go_mod_module_path(&body) {
-            Some(declared) if declared == module => pinned(),
-            Some(declared) => {
-                ArchiveIdentity::Disagrees(format!("go.mod declares module {declared}"))
+    if let Some(entry) = crate::services::archive_entry_paths::duplicated_entry_path(path, bytes) {
+        return Err(format!("more than one entry at {entry}"));
+    }
+    match go_zip_identity(&module, &version, bytes) {
+        ArchiveIdentity::Pinned(pin) => match stored_pin {
+            Some(stored) if stored != pin.pin_identity() => {
+                Err(format!("the stored verdict was graded as {stored}"))
             }
-            None => ArchiveIdentity::Unreadable("go.mod declares no module path".to_string()),
+            _ => Ok(Some(pin)),
+        },
+        ArchiveIdentity::Disagrees(why) | ArchiveIdentity::Unreadable(why) => Err(why),
+        ArchiveIdentity::ContentGraded => Err("the module zip has no pin".to_string()),
+    }
+}
+
+/// How `zip` fails to be the module zip of `module@version`, or `None` when
+/// it is one: a readable zip whose every entry is under `module@version/` and
+/// whose `go.mod`, if it has one, declares `module`.
+fn go_zip_mismatch<R: std::io::Read + std::io::Seek>(
+    module: &str,
+    version: &str,
+    zip: &mut R,
+) -> Option<crate::api::handlers::proxy_scan_archive::ArchiveIdentity> {
+    use crate::api::handlers::proxy_scan_archive::{
+        read_zip_entry_from, zip_entry_names_from, ArchiveIdentity,
+    };
+    let Some(names) = zip_entry_names_from(&mut *zip) else {
+        return Some(ArchiveIdentity::Unreadable(
+            "not a readable module zip".to_string(),
+        ));
+    };
+    let prefix = format!("{module}@{version}/");
+    if names.is_empty() {
+        return Some(ArchiveIdentity::Unreadable("empty module zip".to_string()));
+    }
+    if let Some(stray) = names.iter().find(|n| !n.starts_with(&prefix)) {
+        return Some(ArchiveIdentity::Disagrees(format!(
+            "entry {stray:?} is not under {prefix}"
+        )));
+    }
+    match read_zip_entry_from(zip, &format!("{prefix}go.mod")) {
+        Err(e) => Some(ArchiveIdentity::Unreadable(e)),
+        Ok(None) => None,
+        Ok(Some(body)) => match go_mod_module_path(&body) {
+            Some(declared) if declared == module => None,
+            Some(declared) => Some(ArchiveIdentity::Disagrees(format!(
+                "go.mod declares module {declared}"
+            ))),
+            None => Some(ArchiveIdentity::Unreadable(
+                "go.mod declares no module path".to_string(),
+            )),
         },
     }
 }
 
-/// The module path a `go.mod` declares: the first `module` directive, with a
-/// trailing `//` comment and surrounding quotes removed.
+/// Why a published `.zip` is not the module zip of `module@version` (#7409),
+/// or `None` when it is. On top of [`go_zip_mismatch`] it holds the zip to
+/// the path rules of Go's own `zip.CheckZip`: no entry path twice, also when
+/// only the case differs, and no empty, `.` or `..` element or backslash
+/// after the `module@version/` prefix. Only the central directory and the
+/// `go.mod` are read, never the whole zip.
+fn go_upload_zip_refusal<R: std::io::Read + std::io::Seek>(
+    module: &str,
+    version: &str,
+    mut zip: R,
+) -> Option<String> {
+    use crate::api::handlers::proxy_scan_archive::{zip_entry_names_from, ArchiveIdentity};
+    let refuse = |why: String| Some(format!("not a module zip for {module}@{version}: {why}"));
+    if let Some(why) = crate::services::archive_entry_paths::zip_module_duplicate(&mut zip) {
+        return refuse(why);
+    }
+    match go_zip_mismatch(module, version, &mut zip) {
+        Some(ArchiveIdentity::Disagrees(why) | ArchiveIdentity::Unreadable(why)) => {
+            return refuse(why)
+        }
+        Some(ArchiveIdentity::Pinned(_) | ArchiveIdentity::ContentGraded) | None => {}
+    }
+    let prefix = format!("{module}@{version}/");
+    let mut folded = std::collections::HashMap::new();
+    for name in zip_entry_names_from(&mut zip).unwrap_or_default() {
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        if rest.is_empty() {
+            continue;
+        }
+        if rest.contains('\\')
+            || rest
+                .split('/')
+                .any(|e| e.is_empty() || e == "." || e == "..")
+        {
+            return refuse(format!(
+                "entry {name:?} has an empty, . or .. path element or a backslash"
+            ));
+        }
+        if let Some(other) = folded.insert(rest.to_lowercase(), name.clone()) {
+            return refuse(format!(
+                "entries {other:?} and {name:?} differ only in case"
+            ));
+        }
+    }
+    None
+}
+
+/// Why a published `.mod` is not the go.mod of `module` (#7409), or `None`
+/// when it declares that module path.
+fn go_upload_mod_refusal(module: &str, version: &str, body: &[u8]) -> Option<String> {
+    let why = match go_mod_module_path(body) {
+        Some(declared) if declared == module => return None,
+        Some(declared) => format!("it declares module {declared}"),
+        None => "it declares no module path".to_string(),
+    };
+    Some(format!("not a go.mod for {module}@{version}: {why}"))
+}
+
+/// Why the file an upload outside the goproxy routes stores at
+/// `artifact_path` is not the module file the goproxy routes would serve it
+/// as (#7409): a row named `module` at `version` ending in `.zip` is the
+/// module zip, one ending in `.mod` its go.mod. `None` for every other row.
+/// A body over Go's own limits (500 MiB for a zip, 16 MiB for a go.mod) is
+/// refused before it is read, and a zip is read in place, not into memory.
+pub(crate) async fn go_stored_file_refusal(
+    artifact_path: &str,
+    module: &str,
+    version: Option<&str>,
+    file: &std::path::Path,
+) -> Option<String> {
+    let version = version?;
+    let zip = artifact_path.ends_with(".zip");
+    if !zip && !artifact_path.ends_with(".mod") {
+        return None;
+    }
+    let (module, version) = (module.to_string(), version.to_string());
+    let file = file.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        std::fs::File::open(file)
+            .map(std::io::BufReader::new)
+            .and_then(|file| go_module_file_refusal(zip, &module, &version, file))
+            .unwrap_or_else(|e| Some(format!("not a module file for {module}@{version}: {e}")))
+    })
+    .await
+    .unwrap_or_else(|_| Some("module file check failed".to_string()))
+}
+
+/// [`go_stored_file_refusal`] for the opened `file`, a module zip when `zip`
+/// and a go.mod otherwise.
+fn go_module_file_refusal<R: std::io::Read + std::io::Seek>(
+    zip: bool,
+    module: &str,
+    version: &str,
+    mut file: R,
+) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    const MAX_ZIP: u64 = 500 << 20;
+    const MAX_MOD: u64 = 16 << 20;
+    let max = if zip { MAX_ZIP } else { MAX_MOD };
+    let size = file.seek(std::io::SeekFrom::End(0))?;
+    if size > max {
+        return Ok(Some(format!(
+            "not a module file for {module}@{version}: {size} bytes is over Go's {max} byte limit"
+        )));
+    }
+    file.rewind()?;
+    if zip {
+        return Ok(go_upload_zip_refusal(module, version, file));
+    }
+    let mut body = Vec::new();
+    file.take(MAX_MOD).read_to_end(&mut body)?;
+    Ok(go_upload_mod_refusal(module, version, &body))
+}
+
+/// The module path a `go.mod` declares: the first `module` directive, in
+/// line or block form (`module (` on its own line, the path on the next),
+/// with a trailing `//` comment and surrounding quotes removed.
 fn go_mod_module_path(body: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(body).ok()?;
-    text.lines().find_map(|line| {
-        let rest = line.trim().strip_prefix("module")?;
-        if !rest.starts_with([' ', '\t', '"']) {
-            return None;
+    let clean = |line: &str| {
+        let value = line.split("//").next().unwrap_or(line).trim();
+        value.trim_matches(|c| c == '"' || c == '`').to_string()
+    };
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.trim().strip_prefix("module") else {
+            continue;
+        };
+        if !rest.starts_with([' ', '\t', '"', '`', '(']) {
+            continue;
         }
-        let value = rest.split("//").next().unwrap_or(rest).trim();
-        let value = value.trim_matches('"');
-        (!value.is_empty()).then(|| value.to_string())
-    })
+        let value = clean(rest);
+        if value == "(" {
+            return lines
+                .map(clean)
+                .find(|l| !l.is_empty())
+                .filter(|l| l != ")");
+        }
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
 }
 
 /// Inline scan-and-block for one module zip from one Remote repository
@@ -2239,100 +2528,139 @@ async fn latest_version(
     repo: &RepoInfo,
     module: &str,
 ) -> Result<Response, Response> {
-    let artifact = sqlx::query!(
+    // The versions this repository holds, and for a virtual the ones its
+    // non-Remote members hold, the rows `@v/list` collates. Each carries the
+    // repository that holds it and the time `.info` reports for it.
+    let mut holders = vec![repo.id];
+    if repo.repo_type == RepositoryType::Virtual {
+        holders.extend(
+            proxy_helpers::authorized_virtual_members(&state.db, auth, repo.id)
+                .await?
+                .into_iter()
+                .filter(|m| m.repo_type != RepositoryType::Remote)
+                .map(|m| m.id),
+        );
+    }
+    let rows: Vec<(uuid::Uuid, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
         r#"
-        SELECT version, created_at
-        FROM artifacts
-        WHERE repository_id = $1
-          AND name = $2
-          AND is_deleted = false
-          AND version IS NOT NULL
-        ORDER BY created_at DESC
-        LIMIT 1
+        SELECT a.repository_id, a.version, MIN(a.created_at)
+        FROM artifacts a
+        WHERE a.repository_id = ANY($1)
+          AND a.name = $2
+          AND a.is_deleted = false
+          AND a.version IS NOT NULL
+        GROUP BY a.repository_id, a.version
         "#,
-        repo.id,
-        module
     )
-    .fetch_optional(&state.db)
+    .bind(&holders)
+    .bind(module)
+    .fetch_all(&state.db)
     .await
-    .map_err(crate::api::handlers::db_err)?
-    .ok_or_else(|| {
-        (
-            StatusCode::NOT_FOUND,
-            format!("No versions found for module {}", module),
-        )
-            .into_response()
+    .map_err(crate::api::handlers::db_err)?;
+    // Picked by semver (#7409), not by upload time.
+    let local = go_latest(rows.iter().map(|(_, version, _)| version.as_str())).and_then(|best| {
+        rows.iter()
+            .filter(|(_, version, _)| version == best)
+            .min_by_key(|(_, _, created_at)| *created_at)
     });
 
-    let artifact = match artifact {
-        Ok(a) => a,
-        Err(not_found) => {
-            let upstream_path = build_go_upstream_latest_path(module);
-            if let Some((source_repo_id, content, content_encoding, stale_since)) =
-                fetch_go_metadata_with_source(state, auth, repo, &upstream_path).await?
-            {
-                // Parse a DECODED copy for the age gate (#3280): a coded
-                // upstream body used to fail `from_slice` here and 404 the
-                // endpoint for exactly the coded-upstream population.
-                let decoded = decode_go_metadata_body(&content, content_encoding.as_deref())?;
-                // Gate the advertised version: a blocked (or unparseable)
-                // "latest" is withheld as 404 so the client re-resolves from
-                // the filtered version list instead of learning about — and
-                // then failing on — a version this repository will not serve.
-                let json: Option<serde_json::Value> = serde_json::from_slice(&decoded).ok();
-                let version = json
-                    .as_ref()
-                    .and_then(|j| j.get("Version"))
-                    .and_then(|v| v.as_str());
-                let Some(version) = version else {
-                    return Err(
-                        (StatusCode::NOT_FOUND, "no latest version available").into_response()
-                    );
+    // Only a virtual asks upstream when it holds a version itself: its Remote
+    // members' latest may be higher, as their versions are in its `@v/list`.
+    if local.is_none() || repo.repo_type == RepositoryType::Virtual {
+        let upstream_path = build_go_upstream_latest_path(module);
+        match fetch_go_metadata_with_source(state, auth, repo, &upstream_path).await {
+            Ok(Some(source)) => {
+                let outranks = |version: &str| match local {
+                    Some((_, held, _)) => go_latest_rank(version) > go_latest_rank(held),
+                    None => true,
                 };
-                let time = json
-                    .as_ref()
-                    .and_then(|j| j.get("Time"))
-                    .and_then(|t| t.as_str())
-                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                    .map(|t| t.with_timezone(&chrono::Utc));
-                if go_latest_version_is_blocked(state, source_repo_id, module, version, time)
-                    .await?
-                {
+                match upstream_latest(state, module, source, outranks).await {
+                    Ok(Some(response)) => return Ok(response),
+                    Ok(None) => {}
+                    Err(failure) if local.is_none() => return Err(failure),
+                    // An upstream document this server cannot read does
+                    // not hide what the virtual holds itself.
+                    Err(_) => {}
+                }
+                if local.is_none() {
                     return Err(
                         (StatusCode::NOT_FOUND, "no latest version available").into_response()
                     );
                 }
-                // The response body is the upstream's bytes VERBATIM (the
-                // decoded copy above was for gating only), so the upstream
-                // coding is re-declared when present (RFC 9110 §8.4, #3280).
-                return Ok(proxy_helpers::forward_verbatim_metadata(
-                    content,
-                    None,
-                    "application/json",
-                    content_encoding,
-                    stale_since,
-                ));
             }
-            return Err(not_found);
+            Ok(None) => {}
+            // A member outage does not hide what the virtual holds itself.
+            Err(failure) if local.is_none() => return Err(failure),
+            Err(_) => {}
         }
-    };
+    }
 
-    let version = artifact.version.unwrap_or_default();
-    let time_str = format_go_timestamp(&artifact.created_at);
+    let Some((holder, version, created_at)) = local else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("No versions found for module {}", module),
+        )
+            .into_response());
+    };
 
     // Same policy for the local-rows arm: a remote repository's hydrated
     // artifact must not advertise a version its download gate withholds.
-    if go_latest_version_is_blocked(state, repo.id, module, &version, None).await? {
+    if go_latest_version_is_blocked(state, *holder, module, version, None).await? {
         return Err((StatusCode::NOT_FOUND, "no latest version available").into_response());
     }
 
-    let info = build_version_info_json(&version, &time_str);
+    let info = build_version_info_json(version, &format_go_timestamp(created_at));
 
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(info))
         .unwrap())
+}
+
+/// The upstream's `@latest` document as the response, or `None` when it names
+/// no version, a version the age gate withholds, or one `outranks` turns down.
+async fn upstream_latest(
+    state: &SharedState,
+    module: &str,
+    (source_repo_id, content, content_encoding, stale_since): GoMetadataSource,
+    outranks: impl Fn(&str) -> bool,
+) -> Result<Option<Response>, Response> {
+    // Parse a DECODED copy for the age gate (#3280): a coded upstream body
+    // used to fail `from_slice` here and 404 the endpoint for exactly the
+    // coded-upstream population.
+    let decoded = decode_go_metadata_body(&content, content_encoding.as_deref())?;
+    // Gate the advertised version: a blocked (or unparseable) "latest" is
+    // withheld as 404 so the client re-resolves from the filtered version
+    // list instead of learning about — and then failing on — a version this
+    // repository will not serve.
+    let json: Option<serde_json::Value> = serde_json::from_slice(&decoded).ok();
+    let version = json
+        .as_ref()
+        .and_then(|j| j.get("Version"))
+        .and_then(|v| v.as_str());
+    let Some(version) = version.filter(|v| outranks(v)) else {
+        return Ok(None);
+    };
+    let time = json
+        .as_ref()
+        .and_then(|j| j.get("Time"))
+        .and_then(|t| t.as_str())
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&chrono::Utc));
+    if go_latest_version_is_blocked(state, source_repo_id, module, version, time).await? {
+        return Ok(None);
+    }
+    // The response body is the upstream's bytes VERBATIM (the decoded copy
+    // above was for gating only), so the upstream coding is re-declared when
+    // present (RFC 9110 §8.4, #3280).
+    Ok(Some(proxy_helpers::forward_verbatim_metadata(
+        content,
+        None,
+        "application/json",
+        content_encoding,
+        stale_since,
+    )))
 }
 
 // ---------------------------------------------------------------------------
@@ -2371,10 +2699,23 @@ async fn upload_zip(
             .into_response());
     }
 
+    if let Some(refusal) = go_upload_zip_refusal(module, version, std::io::Cursor::new(&body[..])) {
+        return Err((StatusCode::BAD_REQUEST, refusal).into_response());
+    }
+
     // Compute SHA256
     let mut hasher = Sha256::new();
     hasher.update(&body);
     let checksum = format!("{:x}", hasher.finalize());
+
+    let size_bytes = body.len() as i64;
+    super::publish_quota::preflight_publish_quota(
+        &state.db,
+        repo.id,
+        super::publish_quota::PublishAt::Path(&artifact_path),
+        size_bytes,
+    )
+    .await?;
 
     // A deleted release comes back with the same bytes only (#4812)
     super::cleanup_soft_deleted_artifact_checked(
@@ -2386,15 +2727,6 @@ async fn upload_zip(
     )
     .await
     .map_err(IntoResponse::into_response)?;
-
-    let size_bytes = body.len() as i64;
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        size_bytes,
-    )
-    .await?;
     let storage_key = go_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
         &repo.storage_backend,
@@ -2553,10 +2885,23 @@ async fn upload_mod(
             .into_response());
     }
 
+    if let Some(refusal) = go_upload_mod_refusal(module, version, &body) {
+        return Err((StatusCode::BAD_REQUEST, refusal).into_response());
+    }
+
     // Compute SHA256
     let mut hasher = Sha256::new();
     hasher.update(&body);
     let checksum = format!("{:x}", hasher.finalize());
+
+    let size_bytes = body.len() as i64;
+    super::publish_quota::preflight_publish_quota(
+        &state.db,
+        repo.id,
+        super::publish_quota::PublishAt::Path(&artifact_path),
+        size_bytes,
+    )
+    .await?;
 
     // A deleted release comes back with the same bytes only (#4812)
     super::cleanup_soft_deleted_artifact_checked(
@@ -2568,15 +2913,6 @@ async fn upload_mod(
     )
     .await
     .map_err(IntoResponse::into_response)?;
-
-    let size_bytes = body.len() as i64;
-    super::publish_quota::preflight_publish_quota(
-        &state.db,
-        repo.id,
-        super::publish_quota::PublishAt::Path(&artifact_path),
-        size_bytes,
-    )
-    .await?;
     let storage_key = go_storage_key(
         crate::storage::StorageKeyScheme::from_env(),
         &repo.storage_backend,
@@ -2705,14 +3041,9 @@ fn format_go_timestamp(dt: &chrono::DateTime<chrono::Utc>) -> String {
     dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-/// Build a newline-separated version list from a vec of optional version strings.
+/// Build a `@v/list` document from a vec of optional version strings.
 fn build_version_list(versions: &[Option<String>]) -> String {
-    versions
-        .iter()
-        .flatten()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n")
+    render_version_list(versions.iter().flatten().cloned())
 }
 
 /// Build the artifact path for a Go module zip.
@@ -2781,6 +3112,29 @@ fn build_go_upstream_list_path(module: &str) -> String {
 fn build_go_upstream_latest_path(module: &str) -> String {
     let encoded = encode_module_path(module);
     format!("{}/@latest", encoded)
+}
+
+/// A module zip for `module@version`: a go.mod and one source file carrying
+/// `text`, so a different `text` gives different bytes.
+#[cfg(test)]
+mod test_zip {
+    use super::*;
+
+    pub(super) fn test_module_zip(module: &str, version: &str, text: &str) -> Bytes {
+        let prefix = format!("{module}@{version}");
+        Bytes::from(
+            crate::services::archive_entry_paths::test_support::zip_with(&[
+                (
+                    &format!("{prefix}/go.mod"),
+                    format!("module {module}\n").as_bytes(),
+                ),
+                (
+                    &format!("{prefix}/x.go"),
+                    format!("package x // {text}\n").as_bytes(),
+                ),
+            ]),
+        )
+    }
 }
 
 #[cfg(ak_test_shard = "handlers-1")]
@@ -2945,6 +3299,14 @@ mod tests {
             .and_then(|value| uuid::Uuid::parse_str(value).ok())
             .expect("real review id");
         assert_ne!(review_id, uuid::Uuid::nil());
+        // #7393: the substitution-less 451 names the review state and the age
+        // the gate decided on, like a block with no last-known-good.
+        assert_eq!(blocked["status"], "pending", "{blocked}");
+        assert_eq!(blocked["requested_age_days"], 0, "{blocked}");
+        assert_eq!(
+            blocked["message"],
+            "Package version is younger than the configured age threshold and is pending review"
+        );
         sqlx::query("DELETE FROM artifacts WHERE id = $1")
             .bind(lkg_id)
             .execute(&fx.pool)
@@ -2990,6 +3352,176 @@ mod tests {
 
         tdh::cleanup(&fx.pool, fx.repo_id, fx.user_id).await;
         let _ = std::fs::remove_dir_all(&fx.storage_dir);
+    }
+
+    #[test]
+    fn quarantine_conflict_is_not_reported_as_a_missing_module() {
+        let resp = (
+            StatusCode::CONFLICT,
+            "Artifact is quarantined and pending security review",
+        )
+            .into_response();
+        let surfaced = upstream_failure(resp).expect("a hold must stay a hold");
+        assert_eq!(surfaced.status(), StatusCode::CONFLICT);
+    }
+
+    /// A Go Remote under the Package Age Policy (#7052): newly fetched
+    /// `.info`, `@v/list` and `@latest` are cached with no hold, the `.mod`
+    /// and `.zip` of a young version answer 409, and the same version is
+    /// served once those holds are released.
+    #[allow(clippy::disallowed_methods)]
+    // streaming-invariant: buffering response bodies in test assertions is not an artifact path (#1608)
+    #[tokio::test]
+    async fn go_remote_quarantine_serves_metadata_and_holds_young_mod_and_zip_db() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let Some(fx) = tdh::Fixture::setup("remote", "go").await else {
+            return;
+        };
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+
+        let module = "example.com/held";
+        let version = "v1.2.3";
+        let zip_body = b"PK\x03\x04 young module zip".to_vec();
+        let young = chrono::Utc::now()
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let info_json = serde_json::json!({
+            "Version": version,
+            "Time": chrono::Utc::now().to_rfc3339(),
+        });
+
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{module}/@v/list")))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!("{version}\n")))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{module}/@latest")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(info_json.clone()))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{module}/@v/{version}.info")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(info_json))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{module}/@v/{version}.mod")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", young.as_str())
+                    .set_body_string("module example.com/held\n"),
+            )
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{module}/@v/{version}.zip")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("last-modified", young.as_str())
+                    .set_body_bytes(zip_body.clone()),
+            )
+            .mount(&upstream)
+            .await;
+
+        let (state, cache_dir) = tdh::rewire_remote_proxy(&fx, &upstream.uri()).await;
+        tdh::enable_proxy_quarantine(&fx.pool, fx.repo_id, 60).await;
+
+        let get = |suffix: String| {
+            let state = state.clone();
+            let repo_key = fx.repo_key.clone();
+            async move {
+                tdh::send(
+                    tdh::router_anon(super::router(), state),
+                    tdh::get(format!("/{repo_key}/{suffix}")),
+                )
+                .await
+            }
+        };
+
+        let metadata = [
+            format!("{module}/@v/list"),
+            format!("{module}/@latest"),
+            format!("{module}/@v/{version}.info"),
+        ];
+        for cache_path in &metadata {
+            let (status, body) = get(cache_path.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{cache_path} must be served under the Package Age Policy"
+            );
+            if cache_path.ends_with("/@latest") {
+                let latest = String::from_utf8_lossy(&body);
+                assert!(
+                    latest.contains(version),
+                    "@latest must still name the young version, got {latest}"
+                );
+            }
+            let hold: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+                "SELECT quarantine_until FROM proxy_cache_artifacts \
+                 WHERE repository_id = $1 AND path = $2",
+            )
+            .bind(fx.repo_id)
+            .bind(cache_path)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap_or_else(|e| panic!("{cache_path} must be cached: {e}"));
+            assert!(
+                hold.is_none(),
+                "{cache_path} is a Go protocol listing and must be cached with no hold, got {hold:?}"
+            );
+        }
+
+        let held = [
+            format!("{module}/@v/{version}.mod"),
+            format!("{module}/@v/{version}.zip"),
+        ];
+        for cache_path in &held {
+            let (status, _) = get(cache_path.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "{cache_path} of a young version must stay under the hold"
+            );
+        }
+
+        let proxy = state
+            .proxy_service
+            .as_ref()
+            .expect("rewire_remote_proxy installs a proxy service");
+        for cache_path in &held {
+            let sidecar = tdh::proxy_sidecar_path(cache_dir.path(), &fx.repo_key, cache_path);
+            tdh::await_proxy_sidecar(&sidecar).await;
+            proxy
+                .release_quarantined_cache_entry(fx.repo_id, cache_path)
+                .await
+                .unwrap_or_else(|e| panic!("release {cache_path}: {e}"));
+        }
+
+        let (status, served_mod) = get(format!("{module}/@v/{version}.mod")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "released .mod of the young version must serve"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&served_mod),
+            "module example.com/held\n"
+        );
+        let (status, served_zip) = get(format!("{module}/@v/{version}.zip")).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "released .zip of the young version must serve"
+        );
+        assert_eq!(&served_zip[..], &zip_body[..]);
+
+        crate::services::quarantine_service::invalidate_config_cache(fx.repo_id);
+        fx.teardown().await;
     }
 
     #[test]
@@ -4353,7 +4885,11 @@ mod tests {
                     "PUT .zip",
                     tdh::put(
                         format!("/{}/example.com/outage5685/@v/v2.0.0.zip", fx.repo_key),
-                        bytes::Bytes::from_static(b"not-really-a-zip-5685"),
+                        super::test_zip::test_module_zip(
+                            "example.com/outage5685",
+                            "v2.0.0",
+                            "5685",
+                        ),
                     ),
                 ),
                 (
@@ -4641,10 +5177,10 @@ mod virtual_collation_tests {
             1,
             "a version both members carry must be listed once, not twice: {lines:?}"
         );
-        assert!(
-            lines.iter().position(|l| l == HOTFIX) < lines.iter().position(|l| l == UPSTREAM_ONLY),
-            "the listing must be ordered the way it resolves — hosted member \
-             first, then Remote members by priority: {lines:?}"
+        assert_eq!(
+            lines,
+            [UPSTREAM_ONLY, HOTFIX, SHARED],
+            "the collated listing is in semver order (#7409)"
         );
 
         assert_eq!(shared_status, axum::http::StatusCode::OK);
@@ -4731,6 +5267,121 @@ mod virtual_collation_tests {
         }
     }
 
+    /// The `@latest` a virtual answers to `rig`'s anonymous caller.
+    async fn virtual_latest(rig: &Rig) -> String {
+        let (status, body) = rig
+            .get(format!("/{}/{MODULE}/@latest", rig.virtual_key), true)
+            .await;
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        format!("{status} {}", json["Version"].as_str().unwrap_or("-"))
+    }
+
+    async fn mount_upstream_latest(rig: &Rig, version: &str) {
+        Mock::given(method("GET"))
+            .and(path(format!("/{MODULE}/@latest")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "Version": version, "Time": "2020-01-01T00:00:00Z" }),
+            ))
+            .mount(&rig._mock)
+            .await;
+    }
+
+    /// #7409: a virtual's `@latest` is the highest of what its hosted members
+    /// hold and what its Remote member calls latest, as both are in its
+    /// `@v/list`. On main the hosted versions were never looked at.
+    #[tokio::test]
+    async fn virtual_latest_ranks_hosted_versions_with_the_upstream_7409() {
+        let mut got = Vec::new();
+        for (upstream, hosted_only) in [
+            (Some(UPSTREAM_ONLY), false),
+            (Some("v9.0.0"), false),
+            (None, true),
+        ] {
+            let Some(rig) = setup(true, false).await else {
+                return;
+            };
+            if let Some(version) = upstream {
+                mount_upstream_latest(&rig, version).await;
+            }
+            if hosted_only {
+                let _ = sqlx::query("DELETE FROM virtual_repo_members WHERE member_repo_id = $1")
+                    .bind(rig.remote_ids[0])
+                    .execute(&rig.fx.pool)
+                    .await;
+            }
+            got.push(virtual_latest(&rig).await);
+            rig.teardown().await;
+        }
+        assert_eq!(
+            got,
+            [
+                format!("200 OK {SHARED}"),
+                "200 OK v9.0.0".to_string(),
+                format!("200 OK {SHARED}"),
+            ],
+            "upstream lower, upstream higher, hosted member only"
+        );
+    }
+
+    /// #7409: an upstream `@latest` this server cannot read does not hide
+    /// what the hosted members hold.
+    #[tokio::test]
+    async fn virtual_latest_survives_an_unreadable_upstream_latest_7409() {
+        let Some(rig) = setup(true, false).await else {
+            return;
+        };
+        Mock::given(method("GET"))
+            .and(path(format!("/{MODULE}/@latest")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_bytes(b"not gzip at all".to_vec()),
+            )
+            .mount(&rig._mock)
+            .await;
+        let got = virtual_latest(&rig).await;
+        rig.teardown().await;
+        assert_eq!(got, format!("200 OK {SHARED}"));
+    }
+
+    /// #7409: a Remote's `@v/list` is served in semver order too.
+    #[tokio::test]
+    async fn remote_list_is_in_semver_order_7409() {
+        let Some(fx) = tdh::Fixture::setup("remote", "go").await else {
+            return;
+        };
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{MODULE}/@v/list")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain; charset=utf-8")
+                    .set_body_string("v1.10.0\nv1.2.0\nv1.9.0\n"),
+            )
+            .mount(&upstream)
+            .await;
+        sqlx::query("UPDATE repositories SET upstream_url = $1 WHERE id = $2")
+            .bind(upstream.uri())
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("point the remote at its upstream");
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), cache_dir.path().to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), &fx.storage_dir.to_string_lossy(), proxy);
+        let (status, body) = tdh::send(
+            tdh::router_anon(super::router(), state),
+            tdh::get(format!("/{}/{MODULE}/@v/list", fx.repo_key)),
+        )
+        .await;
+        fx.teardown().await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(&body[..], b"v1.2.0\nv1.9.0\nv1.10.0\n");
+    }
+
     /// Collation must not change a virtual that has one member: the document is
     /// exactly that member's, as it was before #833.
     #[tokio::test]
@@ -4758,9 +5409,9 @@ mod virtual_collation_tests {
         assert_eq!(hosted_status, axum::http::StatusCode::OK);
         assert_eq!(
             hosted_lines,
-            vec![SHARED.to_string(), HOTFIX.to_string()],
-            "a hosted-only virtual must list exactly the member's versions, in \
-             the member query's order, as it did before #833"
+            vec![HOTFIX.to_string(), SHARED.to_string()],
+            "a hosted-only virtual must list exactly the member's versions, \
+             in semver order (#7409)"
         );
         assert_eq!(remote_status, axum::http::StatusCode::OK);
         assert_eq!(
@@ -4770,22 +5421,19 @@ mod virtual_collation_tests {
         );
     }
 
-    /// The dedup keeps the FIRST occurrence, which is what makes the earlier
-    /// (higher-priority) member the winner in the collated document.
+    /// The collated document lists each version once, in semver order,
+    /// whatever order the members contributed them in (#7409).
     #[test]
-    fn test_dedup_version_list_keeps_first_occurrence() {
-        let merged = super::dedup_version_list(vec![
+    fn test_render_version_list_dedups_in_semver_order_7409() {
+        let merged = super::render_version_list(vec![
             "v1.2.3".to_string(),
-            "v1.0.0".to_string(),
+            "v1.10.0".to_string(),
             "v1.2.3".to_string(),
             String::new(),
-            "v2.0.0".to_string(),
+            "v1.9.0".to_string(),
+            "v1.10.0-rc.1".to_string(),
         ]);
-        assert_eq!(
-            merged, "v1.2.3\nv1.0.0\nv2.0.0",
-            "duplicates collapse to their first occurrence, empty lines are \
-             dropped, and the order the members were walked in survives"
-        );
+        assert_eq!(merged, "v1.2.3\nv1.9.0\nv1.10.0-rc.1\nv1.10.0");
     }
 
     /// Only an empty collation that no member could resolve is a 404.
@@ -4945,7 +5593,7 @@ mod catalog_registration_tests {
     /// shared cloud namespace (on main the second answered 409).
     #[tokio::test]
     async fn same_module_uploads_to_two_cloud_repositories_5662() {
-        const ZIP: &[u8] = b"one module zip two proxies carry (#5662)";
+        let zip = super::test_zip::test_module_zip("example.com/shared", "v1.0.0", "5662");
         tdh::assert_cloud_publish_is_repo_scoped(tdh::CloudPublishCase {
             format: "go",
             key_prefix: "go",
@@ -4958,12 +5606,12 @@ mod catalog_registration_tests {
                     ),
                     tdh::put(
                         format!("/{key}/example.com/shared/@v/v1.0.0.zip"),
-                        bytes::Bytes::from_static(ZIP),
+                        zip.clone(),
                     ),
                 ]
             },
             download: &|key| tdh::get(format!("/{key}/example.com/shared/@v/v1.0.0.zip")),
-            expected: ZIP,
+            expected: &zip,
         })
         .await;
     }
@@ -4979,7 +5627,7 @@ mod catalog_registration_tests {
             fx.router_with_auth(super::router()),
             tdh::put(
                 format!("/{}/example.com/mod/@v/v1.2.3.zip", fx.repo_key),
-                bytes::Bytes::from_static(b"not-really-a-zip-but-stored-verbatim"),
+                super::test_zip::test_module_zip("example.com/mod", "v1.2.3", "catalog"),
             ),
         )
         .await;
@@ -5037,10 +5685,13 @@ mod catalog_registration_tests {
             ("v1.1.0.mod", true),
             ("v1.1.0.zip", true),
         ] {
-            let mut req = tdh::put(
-                format!("/{}/example.com/repl/@v/{file}", fx.repo_key),
-                bytes::Bytes::from_static(b"module example.com/repl\n"),
-            );
+            let body = match file.strip_suffix(".zip") {
+                Some(version) => {
+                    super::test_zip::test_module_zip("example.com/repl", version, "repl")
+                }
+                None => bytes::Bytes::from_static(b"module example.com/repl\n"),
+            };
+            let mut req = tdh::put(format!("/{}/example.com/repl/@v/{file}", fx.repo_key), body);
             if replicated {
                 req.headers_mut().insert(
                     "x-artifact-keeper-replication",
@@ -5134,26 +5785,23 @@ mod republish_4812_tests {
         let Some(fx) = tdh::Fixture::setup("local", "go").await else {
             return;
         };
-        let put = |leaf: &str, body: &'static str| {
+        let put = |leaf: &str, body: bytes::Bytes| {
             let app = fx.router_with_auth(super::router());
             let uri = format!("/{}/example.com/again/@v/{leaf}", fx.repo_key);
-            async move {
-                tdh::send(app, tdh::put(uri, bytes::Bytes::from(body)))
-                    .await
-                    .0
-            }
+            async move { tdh::send(app, tdh::put(uri, body)).await.0 }
         };
+        let zip = |text| super::test_zip::test_module_zip("example.com/again", "v1.0.0", text);
         let mut got = Vec::new();
         for (leaf, stored, same, other) in [
-            ("v1.0.0.zip", "v1.0.0.zip", "zip A", "zip B"),
+            ("v1.0.0.zip", "v1.0.0.zip", zip("A"), zip("B")),
             (
                 "v1.0.0.mod",
                 "go.mod",
-                "module example.com/again\n",
-                "module example.com/again\n\n// changed\n",
+                bytes::Bytes::from_static(b"module example.com/again\n"),
+                bytes::Bytes::from_static(b"module example.com/again\n\n// changed\n"),
             ),
         ] {
-            let first = put(leaf, same).await;
+            let first = put(leaf, same.clone()).await;
             let deleted = crate::api::handlers::repositories::delete_artifact(
                 axum::extract::State(fx.state.clone()),
                 axum::Extension(Some(tdh::admin_auth(fx.user_id, &fx.username))),
@@ -5179,6 +5827,437 @@ mod republish_4812_tests {
     }
 }
 
+/// #7409: a hosted publish is checked as a module zip or go.mod, and
+/// `@latest` and `@v/list` follow Go's semver rules.
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod hosted_semver_7409_tests {
+    use crate::api::handlers::test_db_helpers as tdh;
+    use crate::services::archive_entry_paths::test_support::zip_with;
+    use axum::http::StatusCode;
+    use bytes::Bytes;
+
+    async fn put(fx: &tdh::Fixture, module: &str, leaf: &str, body: Bytes) -> (StatusCode, String) {
+        let uri = format!("/{}/{module}/@v/{leaf}", fx.repo_key);
+        let (status, out) =
+            tdh::send(fx.router_with_auth(super::router()), tdh::put(uri, body)).await;
+        (status, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    async fn get(fx: &tdh::Fixture, tail: &str) -> (StatusCode, Bytes) {
+        let uri = format!("/{}/{tail}", fx.repo_key);
+        tdh::send(fx.router_with_auth(super::router()), tdh::get(uri)).await
+    }
+
+    /// Publish the `.mod` and the `.zip` of `module@version`.
+    async fn publish(fx: &tdh::Fixture, module: &str, version: &str) {
+        let go_mod = Bytes::from(format!("module {module}\n"));
+        let zip = super::test_zip::test_module_zip(module, version, version);
+        for (leaf, body) in [
+            (format!("{version}.mod"), go_mod),
+            (format!("{version}.zip"), zip),
+        ] {
+            let (status, out) = put(fx, module, &leaf, body).await;
+            assert_eq!(status, StatusCode::CREATED, "{module} {leaf}: {out}");
+        }
+    }
+
+    async fn latest(fx: &tdh::Fixture, module: &str) -> String {
+        let (status, body) = get(fx, &format!("{module}/@latest")).await;
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        format!("{status} {}", json["Version"].as_str().unwrap_or("-"))
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_not_the_module_zip_is_refused_7409() {
+        let Some(fx) = tdh::Fixture::setup("local", "go").await else {
+            return;
+        };
+        const MODULE: &str = "example.com/demo";
+        let own: &[u8] = b"module example.com/demo\n";
+        let zip = |entries: &[(&str, &[u8])]| Bytes::from(zip_with(entries));
+        let refused = [
+            ("not a zip", Bytes::from_static(b"this is not a zip")),
+            ("an empty zip", zip(&[])),
+            (
+                "an entry outside module@version/",
+                zip(&[
+                    ("example.com/demo@v1.9.9/go.mod", own),
+                    ("x.go", b"package x\n"),
+                ]),
+            ),
+            (
+                "another version's prefix",
+                zip(&[("example.com/demo@v1.0.0/go.mod", own)]),
+            ),
+            (
+                "a go.mod naming another module",
+                zip(&[(
+                    "example.com/demo@v1.9.9/go.mod",
+                    b"module example.com/other\n",
+                )]),
+            ),
+            (
+                "one entry twice",
+                zip(&[
+                    ("example.com/demo@v1.9.9/go.mod", own),
+                    (
+                        "example.com/demo@v1.9.9/./go.mod",
+                        b"module example.com/other\n",
+                    ),
+                ]),
+            ),
+            (
+                "a .. element",
+                zip(&[
+                    ("example.com/demo@v1.9.9/go.mod", own),
+                    ("example.com/demo@v1.9.9/a/../b.go", b"package b\n"),
+                ]),
+            ),
+            (
+                "an empty element",
+                zip(&[
+                    ("example.com/demo@v1.9.9/go.mod", own),
+                    ("example.com/demo@v1.9.9/a//b.go", b"package b\n"),
+                ]),
+            ),
+            (
+                "a backslash",
+                zip(&[
+                    ("example.com/demo@v1.9.9/go.mod", own),
+                    ("example.com/demo@v1.9.9/a\\b.go", b"package b\n"),
+                ]),
+            ),
+            (
+                "two entries that differ only in case",
+                zip(&[
+                    ("example.com/demo@v1.9.9/go.mod", own),
+                    ("example.com/demo@v1.9.9/A.go", b"package a\n"),
+                    ("example.com/demo@v1.9.9/a.go", b"package a\n"),
+                ]),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (case, body) in refused {
+            let (status, out) = put(&fx, MODULE, "v1.9.9.zip", body).await;
+            let (stored, _) = get(&fx, &format!("{MODULE}/@v/v1.9.9.zip")).await;
+            if status != StatusCode::BAD_REQUEST || stored != StatusCode::NOT_FOUND {
+                wrong.push(format!("zip {case}: PUT {status} {out}, GET {stored}"));
+            }
+        }
+        for (case, body) in [
+            ("naming another module", &b"module example.com/other\n"[..]),
+            ("naming no module", &b"go 1.21\n"[..]),
+        ] {
+            let (status, out) = put(&fx, MODULE, "v1.9.9.mod", Bytes::from(body)).await;
+            if status != StatusCode::BAD_REQUEST {
+                wrong.push(format!("go.mod {case}: PUT {status} {out}"));
+            }
+        }
+        // Controls: a module zip with no go.mod (a module from before
+        // modules) and a full publish are taken and served as sent.
+        let legacy = zip(&[("example.com/demo@v1.9.8/demo.go", b"package demo\n")]);
+        let (status, out) = put(&fx, MODULE, "v1.9.8.zip", legacy.clone()).await;
+        let (_, served) = get(&fx, &format!("{MODULE}/@v/v1.9.8.zip")).await;
+        if status != StatusCode::CREATED || served != legacy {
+            wrong.push(format!("legacy zip: PUT {status} {out}"));
+        }
+        publish(&fx, MODULE, "v1.9.9").await;
+        fx.teardown().await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The chunked `/api/v1/uploads` flow and the single REST PUT also write
+    /// rows the goproxy routes serve: a client-named module and version on
+    /// the chunked one, the first two path segments on the REST one (a
+    /// one-element module path such as `example.com`).
+    #[tokio::test]
+    async fn uploads_outside_the_goproxy_routes_are_checked_too_7409() {
+        let Some(fx) = tdh::Fixture::setup("local", "go").await else {
+            return;
+        };
+        let garbage = Bytes::from_static(b"this is not a zip");
+        let mut wrong = Vec::new();
+        for (version, ok) in [("v9.9.9", false), ("v1.0.0", true)] {
+            let module = "example.com/demo";
+            let body = if ok {
+                super::test_zip::test_module_zip(module, version, "chunked")
+            } else {
+                garbage.clone()
+            };
+            let (status, out) = fx
+                .chunked_upload(
+                    &format!("{module}/{version}/{version}.zip"),
+                    &body,
+                    serde_json::json!({ "artifact_name": module, "artifact_version": version }),
+                    false,
+                )
+                .await;
+            let (served, _) = get(&fx, &format!("{module}/@v/{version}.zip")).await;
+            let want = if ok {
+                (true, StatusCode::OK)
+            } else {
+                (false, StatusCode::NOT_FOUND)
+            };
+            if (status.is_success(), served) != want {
+                wrong.push(format!(
+                    "chunked {version}: {status} {}, GET {served}",
+                    String::from_utf8_lossy(&out)
+                ));
+            }
+        }
+        for (version, ok) in [("v9.9.9", false), ("v1.0.0", true)] {
+            let body = if ok {
+                super::test_zip::test_module_zip("example.com", version, "rest")
+            } else {
+                garbage.clone()
+            };
+            let put = crate::api::handlers::repositories::upload_artifact(
+                axum::extract::State(fx.state.clone()),
+                axum::Extension(Some(tdh::admin_auth(fx.user_id, &fx.username))),
+                axum::extract::Path((
+                    fx.repo_key.clone(),
+                    format!("example.com/{version}/{version}.zip"),
+                )),
+                axum::http::HeaderMap::new(),
+                axum::body::Body::from(body),
+            )
+            .await;
+            let (served, _) = get(&fx, &format!("example.com/@v/{version}.zip")).await;
+            let want = if ok {
+                (true, StatusCode::OK)
+            } else {
+                (false, StatusCode::NOT_FOUND)
+            };
+            if (put.is_ok(), served) != want {
+                wrong.push(format!("REST {version}: ok={}, GET {served}", put.is_ok()));
+            }
+        }
+        let latest = latest(&fx, "example.com/demo").await;
+        fx.teardown().await;
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(
+            latest, "200 OK v1.0.0",
+            "the refused v9.9.9 must not rank first"
+        );
+    }
+
+    /// Counts the bytes read of a file, seeks aside.
+    struct CountedReads<R> {
+        inner: R,
+        read: u64,
+    }
+
+    impl<R: std::io::Read> std::io::Read for CountedReads<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.read += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl<R: std::io::Seek> std::io::Seek for CountedReads<R> {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// The chunked and REST paths check a module zip of up to 500 MiB: the
+    /// check reads its directory and go.mod, not the files in it, and still
+    /// refuses what the goproxy PUT refuses.
+    #[tokio::test]
+    async fn a_stored_module_zip_is_not_read_whole_7409() {
+        const MODULE: &str = "example.com/demo";
+        const VERSION: &str = "v1.0.0";
+        let big = vec![b'x'; 8 << 20];
+        let zip = |go_mod: &[u8]| {
+            zip_with(&[
+                ("example.com/demo@v1.0.0/go.mod", go_mod),
+                ("example.com/demo@v1.0.0/big.txt", &big[..]),
+            ])
+        };
+        let good = zip(b"module example.com/demo\n");
+        let other = zip(b"module example.com/other\n");
+
+        let mut counted = CountedReads {
+            inner: std::io::Cursor::new(&good[..]),
+            read: 0,
+        };
+        let refusal = super::go_module_file_refusal(true, MODULE, VERSION, &mut counted)
+            .expect("an in-memory file reads");
+        assert_eq!(refusal, None);
+        assert!(
+            counted.read < 1 << 20,
+            "read {} of {} bytes",
+            counted.read,
+            good.len()
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("module.zip");
+        let mut verdicts = Vec::new();
+        for body in [&good, &other] {
+            std::fs::write(&file, body).expect("write zip");
+            verdicts.push(
+                super::go_stored_file_refusal("v1.0.0.zip", MODULE, Some(VERSION), &file).await,
+            );
+        }
+        assert_eq!(
+            verdicts,
+            [
+                None,
+                Some(
+                    "not a module zip for example.com/demo@v1.0.0: \
+                     go.mod declares module example.com/other"
+                        .to_string()
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn go_mod_module_path_reads_line_and_block_form_7409() {
+        for (body, want) in [
+            ("module example.com/a\n", Some("example.com/a")),
+            (
+                "// c\nmodule \"example.com/a\" // c\n",
+                Some("example.com/a"),
+            ),
+            ("module (\n\texample.com/a\n)\n", Some("example.com/a")),
+            ("module (\n)\n", None),
+            ("go 1.21\n", None),
+        ] {
+            assert_eq!(
+                super::go_mod_module_path(body.as_bytes()).as_deref(),
+                want,
+                "{body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_is_the_highest_release_and_the_list_is_in_semver_order_7409() {
+        let Some(fx) = tdh::Fixture::setup("local", "go").await else {
+            return;
+        };
+        let mut got = Vec::new();
+        publish(&fx, "example.com/demo", "v1.20.0").await;
+        publish(&fx, "example.com/demo", "v1.3.0").await;
+        got.push(latest(&fx, "example.com/demo").await);
+        publish(&fx, "example.com/demo", "v1.40.0-beta.1").await;
+        got.push(latest(&fx, "example.com/demo").await);
+        // A prerelease ranks above a pseudo-version, whatever their precedence.
+        publish(&fx, "example.com/pre", "v1.0.0-beta.1").await;
+        publish(
+            &fx,
+            "example.com/pre",
+            "v1.1.0-0.20990101000000-abcdefabcdef",
+        )
+        .await;
+        got.push(latest(&fx, "example.com/pre").await);
+        for version in ["v1.2.0", "v1.10.0", "v1.9.0", "v1.10.0-rc.1"] {
+            publish(&fx, "example.com/demo2", version).await;
+        }
+        let (status, list) = get(&fx, "example.com/demo2/@v/list").await;
+        got.push(format!(
+            "{status} {}",
+            String::from_utf8_lossy(&list).replace('\n', " ")
+        ));
+        fx.teardown().await;
+        assert_eq!(
+            got,
+            [
+                "200 OK v1.20.0",
+                "200 OK v1.20.0",
+                "200 OK v1.0.0-beta.1",
+                "200 OK v1.2.0 v1.9.0 v1.10.0-rc.1 v1.10.0",
+            ]
+        );
+    }
+
+    #[test]
+    fn go_versions_order_by_semver_precedence_7409() {
+        let mut versions: Vec<String> = [
+            "v1.10.0",
+            "v2.0.0+incompatible",
+            "v1.2.0",
+            "not-a-version",
+            "v1.10.0-rc.1",
+            "v1.10.0-alpha",
+            "v1.9.0",
+        ]
+        .map(String::from)
+        .to_vec();
+        versions.sort_by(|a, b| super::go_version_cmp(a, b));
+        assert_eq!(
+            versions,
+            [
+                "not-a-version",
+                "v1.2.0",
+                "v1.9.0",
+                "v1.10.0-alpha",
+                "v1.10.0-rc.1",
+                "v1.10.0",
+                "v2.0.0+incompatible",
+            ]
+        );
+    }
+
+    #[test]
+    fn go_latest_follows_the_go_command_7409() {
+        for (versions, want) in [
+            (
+                &["v1.20.0", "v1.3.0", "v1.40.0-beta.1"][..],
+                Some("v1.20.0"),
+            ),
+            (
+                &["v1.0.0-beta.1", "v1.1.0-0.20990101000000-abcdefabcdef"][..],
+                Some("v1.0.0-beta.1"),
+            ),
+            (
+                &[
+                    "v0.0.0-20200101000000-aaaaaaaaaaaa",
+                    "v0.0.0-20210101000000-bbbbbbbbbbbb",
+                ][..],
+                Some("v0.0.0-20210101000000-bbbbbbbbbbbb"),
+            ),
+            (
+                &["v2.0.0+incompatible", "v1.9.0"][..],
+                Some("v2.0.0+incompatible"),
+            ),
+            (&["latest", "1.0.0"][..], None),
+        ] {
+            assert_eq!(
+                super::go_latest(versions.iter().copied()),
+                want,
+                "{versions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pseudo_versions_are_told_apart_7409() {
+        let pseudo = |v: &str| super::is_go_pseudo_version(&super::go_semver(v).unwrap());
+        for v in [
+            "v0.0.0-20210101000000-abcdef123456",
+            "v1.2.4-0.20210101000000-abcdef123456",
+            "v1.2.3-pre.0.20210101000000-abcdef123456",
+            "v2.0.1-0.20210101000000-abcdef123456+incompatible",
+        ] {
+            assert!(pseudo(v), "{v}");
+        }
+        for v in [
+            "v1.0.0",
+            "v1.0.0-beta.1",
+            "v1.2.3-20210101000000-abcdef123456",
+            "v0.0.0-2021010100000-abcdef123456",
+            "v1.2.4-0.20210101000000-",
+        ] {
+            assert!(!pseudo(v), "{v}");
+        }
+    }
+}
+
 #[cfg(ak_test_shard = "handlers-1")]
 #[cfg(test)]
 mod release_delete_5626_tests {
@@ -5193,15 +6272,18 @@ mod release_delete_5626_tests {
         };
         tdh::grant_repo_role(&fx.pool, fx.repo_id, fx.user_id, "repository-owner").await;
         for (leaf, body) in [
-            ("v1.2.3.zip", "zip bytes"),
-            ("v1.2.3.mod", "module example.com/kept\n"),
+            (
+                "v1.2.3.zip",
+                super::test_zip::test_module_zip("example.com/kept", "v1.2.3", "5626"),
+            ),
+            (
+                "v1.2.3.mod",
+                bytes::Bytes::from_static(b"module example.com/kept\n"),
+            ),
         ] {
             let (status, out) = tdh::send(
                 fx.router_with_auth(super::router()),
-                tdh::put(
-                    format!("/{}/example.com/kept/@v/{leaf}", fx.repo_key),
-                    bytes::Bytes::from(body),
-                ),
+                tdh::put(format!("/{}/example.com/kept/@v/{leaf}", fx.repo_key), body),
             )
             .await;
             assert!(
@@ -5875,6 +6957,44 @@ mod sumdb_cache_5344_tests {
         );
     }
 
+    /// #6494 review: an anonymous checksum lookup on a public Go virtual whose
+    /// members are all private keeps the pass-through to the checksum
+    /// database. The `go` command uses the first `GOPROXY` entry that answers
+    /// `supported`, so a 401 here failed verification of public modules
+    #[tokio::test]
+    async fn sumdb_on_a_public_virtual_over_private_members_passes_through_for_anonymous_6494() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (virtual_id, virtual_key, virtual_dir) = tdh::create_repo(&pool, "virtual", "go").await;
+        let (member_id, _member_key, member_dir) = tdh::create_repo(&pool, "remote", "go").await;
+        tdh::link_virtual_member(&pool, virtual_id, member_id, 1).await;
+        tdh::publish_repo(&pool, virtual_id).await;
+        let cache = tempfile::tempdir().expect("tempdir");
+        let cache_path = cache.path().to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), cache_path);
+        let state = tdh::build_state_with_proxy(pool.clone(), cache_path, proxy);
+        let app = tdh::router_anon(super::router(), state);
+        let server = MockServer::start().await;
+        mount_sumdb(&server, 100).await;
+        let sumdb = server.uri();
+
+        let mut answers = Vec::new();
+        for path in [LOOKUP, LATEST, TILE] {
+            let (status, body, _) = get_sumdb(&app, &sumdb, &virtual_key, path).await;
+            answers.push((path, status, body));
+        }
+        let lookup_hits = hits(&server, LOOKUP).await;
+
+        tdh::cleanup_member_repo(&pool, member_id, &member_dir).await;
+        tdh::cleanup_member_repo(&pool, virtual_id, &virtual_dir).await;
+        for (path, status, _) in &answers {
+            assert_eq!(*status, StatusCode::OK, "{path}: not the 401 challenge");
+        }
+        assert_eq!(&answers[0].2[..], LOOKUP_BODY.as_bytes());
+        assert_eq!(lookup_hits, 1, "answered by the checksum database");
+    }
+
     #[test]
     fn sumdb_body_check_accepts_only_real_shapes() {
         assert!(sumdb_body_is_plausible(TILE, &hash_tile(256), None));
@@ -6466,5 +7586,45 @@ mod upstream_failure_6214_tests {
                 "Virtual ({label}): {route} 503 carries Retry-After"
             );
         }
+    }
+}
+
+#[cfg(ak_test_shard = "handlers-1")]
+#[cfg(test)]
+mod age_policy_listing_7237_tests {
+    use crate::api::handlers::test_db_helpers::{self as tdh, DatedFile};
+    use axum::http::StatusCode;
+
+    fn file(path: &'static str, body: &[u8], young: bool) -> DatedFile {
+        DatedFile {
+            path,
+            body: body.to_vec(),
+            young,
+        }
+    }
+
+    /// #7237: upstream dates `@v/list` and `@latest` at the last release, so
+    /// on main one young version held the listing. The young zip stays held
+    #[tokio::test]
+    async fn age_policy_serves_go_listings_and_holds_the_young_zip_7237() {
+        tdh::assert_age_policy_statuses(
+            "go",
+            super::router,
+            vec![
+                file("example.com/m/@v/list", b"v1.0.0\nv1.1.0\n", true),
+                file(
+                    "example.com/m/@latest",
+                    br#"{"Version":"v1.1.0","Time":"2026-12-17T00:00:00Z"}"#,
+                    true,
+                ),
+                file("example.com/m/@v/v1.1.0.zip", b"young zip", true),
+            ],
+            &[
+                ("example.com/m/@v/list", StatusCode::OK),
+                ("example.com/m/@latest", StatusCode::OK),
+                ("example.com/m/@v/v1.1.0.zip", StatusCode::CONFLICT),
+            ],
+        )
+        .await;
     }
 }

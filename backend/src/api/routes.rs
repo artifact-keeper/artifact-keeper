@@ -703,9 +703,18 @@ pub(crate) fn is_byte_transfer_request(method: &axum::http::Method, path: &str) 
         return true;
     }
 
-    // Peer OCI PUTs are streamed, like native registry uploads. Use the same
-    // progress deadline and per-principal admission limit (#7034).
     if *method == Method::PUT {
+        // Maven stages the upload with a size limit. Keep reads on the same
+        // route subject to the global timeout (#7438). Like parse_coordinates,
+        // allow extra slashes between the repository and the artifact path.
+        if let Some(rest) = path.strip_prefix("/maven/") {
+            return rest.split_once('/').is_some_and(|(repo, file)| {
+                !repo.is_empty() && !file.is_empty() && !file.ends_with('/')
+            });
+        }
+
+        // Peer OCI PUTs are streamed, like native registry uploads. Use the same
+        // progress deadline and per-principal admission limit (#7034).
         if let Some(rest) = path.strip_prefix("/api/v1/repositories/") {
             if let Some((repo, tail)) = rest.split_once('/') {
                 let digest = tail
@@ -2982,6 +2991,133 @@ mod tests {
                 "{path} must be exempt from the global request timeout"
             );
         }
+    }
+
+    #[test]
+    fn only_native_maven_puts_are_byte_transfers_7438() {
+        let jar = "/maven/releases/org/example/lib/1.0/lib-1.0.jar";
+        for path in [
+            jar,
+            "/maven/releases//lib.jar",
+            "/maven/releases//org/example/lib/1.0/lib-1.0.jar",
+        ] {
+            assert!(
+                super::is_byte_transfer_request(&Method::PUT, path),
+                "{path}"
+            );
+        }
+        for method in [Method::GET, Method::HEAD, Method::POST, Method::DELETE] {
+            assert!(!super::is_byte_transfer_request(&method, jar), "{method}");
+        }
+        for path in [
+            "/maven/releases",
+            "/maven/releases/",
+            "/maven//lib.jar",
+            "/maven/releases//",
+            "/maven/releases/org/example/",
+            "/maven-other/releases/lib.jar",
+            "/api/v1/maven/releases/lib.jar",
+        ] {
+            assert!(
+                !super::is_byte_transfer_request(&Method::PUT, path),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maven_puts_use_the_progress_deadline_7438() {
+        use axum::body::Bytes;
+        use axum::routing::put;
+        use futures::{stream, StreamExt};
+        use std::time::Duration;
+
+        let router = Router::new().nest(
+            "/maven",
+            Router::new().route(
+                "/:repo/*path",
+                put(|body: Bytes| async move {
+                    assert_eq!(body.as_ref(), b"abc");
+                    StatusCode::CREATED
+                }),
+            ),
+        );
+        let policy = super::ProgressPolicy {
+            window: Duration::from_secs(2),
+            min_progress_bytes: 1,
+        };
+        let app = super::apply_global_backstop(
+            super::apply_upload_progress_deadline(router, Some(policy)),
+            0,
+            1,
+        );
+        let upload = |body| {
+            Request::put("/maven/releases/org/example/lib/1.0/lib-1.0.jar")
+                .body(body)
+                .unwrap()
+        };
+
+        // Each chunk arrives within the progress window, but the body takes
+        // three seconds to finish under a one-second global timeout.
+        let paced = stream::iter(b"abc").then(|&byte| async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok::<_, std::io::Error>(Bytes::from(vec![byte]))
+        });
+        let response = app
+            .clone()
+            .oneshot(upload(Body::from_stream(paced)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let stalled = stream::pending::<Result<Bytes, std::io::Error>>();
+        let response = app
+            .oneshot(upload(Body::from_stream(stalled)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn maven_puts_share_the_per_principal_upload_limit_7438() {
+        use axum::body::Bytes;
+        use axum::http::header::RETRY_AFTER;
+        use axum::middleware::from_fn_with_state;
+        use axum::routing::put;
+
+        let maven = Router::new()
+            .route(
+                "/:repo/*path",
+                put(|_: Bytes| async { StatusCode::CREATED }),
+            )
+            .layer(from_fn_with_state(
+                UploadAdmission::new(1),
+                super::per_principal_upload_admission,
+            ));
+        let app = Router::new().nest("/maven", maven);
+        let upload = |body| {
+            Request::put("/maven/releases/org/example/lib/1.0/lib-1.0.jar")
+                .body(body)
+                .unwrap()
+        };
+
+        // Both requests share the anonymous principal. Poll the first until
+        // the handler is waiting for its body, keeping the only slot in use.
+        let pending = futures::stream::pending::<Result<Bytes, std::io::Error>>();
+        let mut first = Box::pin(app.clone().oneshot(upload(Body::from_stream(pending))));
+        assert!(futures::poll!(&mut first).is_pending());
+
+        let second = app
+            .clone()
+            .oneshot(upload(Body::from("second")))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(second.headers().contains_key(RETRY_AFTER));
+
+        drop(first);
+        let retry = app.oneshot(upload(Body::from("retry"))).await.unwrap();
+        assert_eq!(retry.status(), StatusCode::CREATED);
     }
 
     #[test]

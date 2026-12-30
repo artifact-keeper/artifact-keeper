@@ -388,6 +388,7 @@ async fn version_path_handler(
 
 /// Minimal release row used to build the metadata response.
 pub struct ReleaseRow {
+    pub artifact_id: uuid::Uuid,
     pub checksum_sha256: String,
     pub metadata: Option<serde_json::Value>,
 }
@@ -400,8 +401,8 @@ async fn query_release_metadata(
     version: &str,
 ) -> Result<Option<ReleaseRow>, Response> {
     // NOTE: the SELECT list is kept byte-identical to the pre-#1554 query so
-    // the committed `.sqlx` offline cache entry still matches; only
-    // `checksum_sha256` and `metadata` are consumed here.
+    // the committed `.sqlx` offline cache entry still matches; `version` and
+    // `size_bytes` are not consumed here.
     let row = sqlx::query!(
         r#"
         SELECT a.id, a.version, a.size_bytes, a.checksum_sha256,
@@ -428,6 +429,7 @@ async fn query_release_metadata(
     })?;
 
     Ok(row.map(|r| ReleaseRow {
+        artifact_id: r.id,
         checksum_sha256: r.checksum_sha256,
         metadata: r.metadata,
     }))
@@ -513,6 +515,13 @@ async fn get_release_metadata(
         query_release_metadata(&state.db, repo.id, &package_id, version).await?
     }
     .ok_or_else(|| swift_error_response(StatusCode::NOT_FOUND, "Release not found"))?;
+
+    // The document carries the archive's checksum and the package metadata,
+    // so it is refused whenever the archive route refuses the release. In a
+    // Virtual the first member that holds the release decides.
+    crate::services::quarantine_service::check_artifact_download(&state.db, row.artifact_id)
+        .await
+        .map_err(|e| e.into_response())?;
 
     let archive_url = format!("/swift/{}/{}/{}/{}.zip", repo_key, scope, name, version);
     let body = build_release_metadata_body(scope, name, version, &row);
@@ -839,8 +848,10 @@ async fn download_archive(
         &proxy_helpers::StoredRow {
             repo: &repo,
             filename: &gate_filename,
+            artifact_id: artifact.id,
             storage_key: &artifact.storage_key,
             size_bytes: artifact.size_bytes,
+            is_head: ctx.is_head,
         },
         SwiftSourceArchive,
     )
@@ -872,30 +883,33 @@ async fn download_archive(
 // GET /swift/:repo_key/:scope/:name/:version/Package.swift -- Fetch manifest
 // ---------------------------------------------------------------------------
 
-/// Look up the cached manifest text (if any) for a release in one repo.
-/// Returns `Ok(None)` when the release does not exist in this repo, and
-/// `Ok(Some(None))` when the release exists but has no cached manifest.
+/// A release row as the manifest route reads it: the artifact the manifest
+/// belongs to, its archive, and the manifest text cached at publish (if any).
+struct ManifestRelease {
+    artifact_id: uuid::Uuid,
+    storage_key: String,
+    cached: Option<String>,
+}
+
+/// Look up a release and its cached manifest text (if any) in one repo.
+/// Returns `Ok(None)` when the release does not exist in this repo.
 async fn query_manifest(
     db: &PgPool,
     repo_id: uuid::Uuid,
     package_id: &str,
     version: &str,
-) -> Result<Option<Option<String>>, Response> {
-    let row = sqlx::query!(
-        r#"
-        SELECT am.metadata as "metadata?"
-        FROM artifacts a
-        LEFT JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
-          AND LOWER(a.name) = LOWER($2)
-          AND a.version = $3
-        LIMIT 1
-        "#,
-        repo_id,
-        package_id,
-        version
+) -> Result<Option<ManifestRelease>, Response> {
+    let row: Option<(uuid::Uuid, String, Option<serde_json::Value>)> = sqlx::query_as(
+        "SELECT a.id, a.storage_key, am.metadata \
+         FROM artifacts a \
+         LEFT JOIN artifact_metadata am ON am.artifact_id = a.id \
+         WHERE a.repository_id = $1 AND a.is_deleted = false \
+           AND LOWER(a.name) = LOWER($2) AND a.version = $3 \
+         LIMIT 1",
     )
+    .bind(repo_id)
+    .bind(package_id)
+    .bind(version)
     .fetch_optional(db)
     .await
     .map_err(|e| {
@@ -905,20 +919,24 @@ async fn query_manifest(
         )
     })?;
 
-    Ok(row.map(|r| {
-        r.metadata
-            .as_ref()
-            .and_then(|m| m.get("manifest"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-    }))
+    Ok(
+        row.map(|(artifact_id, storage_key, metadata)| ManifestRelease {
+            artifact_id,
+            storage_key,
+            cached: metadata
+                .as_ref()
+                .and_then(|m| m.get("manifest"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+        }),
+    )
 }
 
 /// Resolve which repo owns a Swift release for manifest fetching. For a
 /// virtual repo this fans out across Local/Staging members in priority order
 /// and returns the first that owns the release (issue #1554); for any other
 /// repo type it returns the repo itself. The returned tuple carries the
-/// owning repo's id, its storage location, and the cached manifest (if any).
+/// owning repo's id, its storage location, and the release row.
 ///
 /// `auth` is the CALLER (#3324). The route middleware authorizes only the URL
 /// repository — for a public Virtual parent an anonymous caller passes — so
@@ -935,19 +953,20 @@ async fn resolve_manifest_owner(
     repo: &RepoInfo,
     package_id: &str,
     version: &str,
-) -> Result<(uuid::Uuid, crate::storage::StorageLocation, Option<String>), Response> {
+) -> Result<(uuid::Uuid, crate::storage::StorageLocation, ManifestRelease), Response> {
     if repo.repo_type == RepositoryType::Virtual {
         let members = proxy_helpers::fetch_virtual_members(db, repo.id).await?;
         let members =
-            proxy_helpers::try_authorize_virtual_members(db, auth, repo.id, members).await?;
+            proxy_helpers::try_authorize_virtual_members_or_challenge(db, auth, repo.id, members)
+                .await?;
         for member in &members {
             if member.repo_type != RepositoryType::Local
                 && member.repo_type != RepositoryType::Staging
             {
                 continue;
             }
-            if let Some(cached) = query_manifest(db, member.id, package_id, version).await? {
-                return Ok((member.id, member.storage_location(), cached));
+            if let Some(release) = query_manifest(db, member.id, package_id, version).await? {
+                return Ok((member.id, member.storage_location(), release));
             }
         }
         return Err(swift_error_response(
@@ -956,10 +975,10 @@ async fn resolve_manifest_owner(
         ));
     }
 
-    let cached = query_manifest(db, repo.id, package_id, version)
+    let release = query_manifest(db, repo.id, package_id, version)
         .await?
         .ok_or_else(|| swift_error_response(StatusCode::NOT_FOUND, "Release not found"))?;
-    Ok((repo.id, repo.storage_location(), cached))
+    Ok((repo.id, repo.storage_location(), release))
 }
 
 async fn fetch_manifest(
@@ -976,38 +995,26 @@ async fn fetch_manifest(
     // Resolve the owning repo (handles virtual fan-out), preferring the cached
     // manifest from artifact_metadata. The member walk is caller-authorized
     // (#3324).
-    let (owner_id, owner_location, cached_manifest) =
+    let (owner_id, owner_location, release) =
         resolve_manifest_owner(&state.db, auth, &repo, &package_id, version).await?;
+
+    // The manifest is part of the source archive, so it is refused whenever
+    // the archive route refuses the release.
+    crate::services::quarantine_service::check_artifact_download(&state.db, release.artifact_id)
+        .await
+        .map_err(|e| e.into_response())?;
 
     // When the cache is missing (legacy uploads predating issue #1100, or
     // publishes that bypassed the header path), parse the source archive on
     // demand so SwiftPM dependency resolution still succeeds.
-    let manifest = match cached_manifest {
+    let manifest = match release.cached {
         Some(m) => m,
         None => {
-            // Look up the storage key separately so the primary query above can
-            // keep its existing .sqlx offline cache entry (no schema change).
-            let storage_key: String = sqlx::query_scalar(
-                "SELECT storage_key FROM artifacts \
-                 WHERE repository_id = $1 AND is_deleted = false \
-                 AND LOWER(name) = LOWER($2) AND version = $3 LIMIT 1",
-            )
-            .bind(owner_id)
-            .bind(&package_id)
-            .bind(version)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| {
-                swift_error_response(
-                    crate::api::handlers::db_status(&e),
-                    crate::api::handlers::db_err_message(&e),
-                )
-            })?;
             // #6433: the archive of a proxy-cache row is read only after its
             // cache sidecar is checked.
-            let storage_key =
-                proxy_helpers::vouched_row(&state, owner_id, Some(storage_key), |k| {
-                    proxy_helpers::ServedRowRef::new(k, None)
+            let (storage_key, cached) =
+                proxy_helpers::vouched_row_object(&state, owner_id, release.storage_key, |k| {
+                    k.as_str()
                 })
                 .await?
                 .ok_or_else(|| swift_error_response(StatusCode::NOT_FOUND, "Package not found"))?;
@@ -1017,6 +1024,14 @@ async fn fetch_manifest(
             let zip_bytes = storage.get(&storage_key).await.map_err(|e| {
                 crate::api::handlers::storage_err_response(&e, swift_error_response)
             })?;
+            proxy_helpers::verify_extracted_object(
+                &state.db,
+                &repo,
+                release.artifact_id,
+                cached.as_ref(),
+                &zip_bytes,
+            )
+            .await?;
             // #2561: permit-scoped decode; on saturation it waits briefly
             // for a slot, then sheds 503 (#6230).
             crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
@@ -1241,7 +1256,12 @@ async fn publish_release(
     repo.reject_if_promotion_only(false)?;
 
     // Validate path
-    let _info = SwiftHandler::parse_path(&format!("{}/{}/{}", scope, name, version))
+    let release_path = format!("{}/{}/{}", scope, name, version);
+    // `parse_path` skips empty segments and so does storage: `1.0.0/` would be
+    // a new version that overwrites the archive of `1.0.0`.
+    crate::services::upload_service::validate_artifact_path(&release_path)
+        .map_err(|e| swift_error_response(StatusCode::BAD_REQUEST, &e.to_string()))?;
+    let _info = SwiftHandler::parse_path(&release_path)
         .map_err(|e| swift_error_response(StatusCode::BAD_REQUEST, &e.to_string()))?;
 
     // SE-0292 publishes are `multipart/form-data`; only the `source-archive`
@@ -1303,7 +1323,34 @@ async fn publish_release(
         ));
     }
 
-    super::cleanup_soft_deleted_artifact(&state.db, repo.id, &artifact_path).await;
+    // GHSA-2f3m-rx6c-qp6f: a trashed release under a case variant of the
+    // name has another path, out of the path-keyed check's reach.
+    if let Err(e) = super::refuse_trashed_version_at_other_path(
+        &state.db,
+        repo.id,
+        (&package_id, &version, &artifact_path),
+        super::VersionIdentity::Exact,
+    )
+    .await
+    {
+        // The refusal says whether the version is in the trash or reserved.
+        let message = match &e {
+            crate::error::AppError::Conflict(message) => message.clone(),
+            _ => "Database operation failed".to_string(),
+        };
+        let status = e.into_response().status();
+        return Err(swift_error_response(status, &message));
+    }
+
+    // GHSA-2f3m-rx6c-qp6f: a trashed release comes back with its own bytes only.
+    super::purge_tombstone_for_republish(
+        &state.db,
+        crate::models::repository::RepositoryFormat::Swift,
+        repo.id,
+        &artifact_path,
+        &parts.digests.sha256,
+    )
+    .await?;
 
     // Prefer the explicit X-Swift-Package-Manifest header (lets clients override
     // what's inside the archive), and fall back to parsing Package.swift from
@@ -1539,29 +1586,14 @@ async fn lookup_identifiers(
         ));
     }
 
-    // Look up packages that have a matching repository URL in their metadata
-    let artifacts = sqlx::query!(
-        r#"
-        SELECT DISTINCT a.name
-        FROM artifacts a
-        JOIN artifact_metadata am ON am.artifact_id = a.id
-        WHERE a.repository_id = $1
-          AND a.is_deleted = false
-          AND am.metadata->>'repository_url' = $2
-        "#,
-        repo.id,
-        package_url
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| {
-        swift_error_response(
-            crate::api::handlers::db_status(&e),
-            crate::api::handlers::db_err_message(&e),
-        )
-    })?;
-
-    let identifiers: Vec<&str> = artifacts.iter().map(|a| a.name.as_str()).collect();
+    let identifiers = query_identifiers_for_url(&state.db, repo.id, package_url)
+        .await
+        .map_err(|e| {
+            swift_error_response(
+                crate::api::handlers::db_status(&e),
+                crate::api::handlers::db_err_message(&e),
+            )
+        })?;
 
     let body = serde_json::json!({
         "identifiers": identifiers,
@@ -1570,10 +1602,231 @@ async fn lookup_identifiers(
     Ok(swift_json_response(StatusCode::OK, body))
 }
 
+/// Find the package identifiers (`scope.name`) in one repository whose
+/// release metadata names `package_url` as a source repository.
+///
+/// A publish stores the SE-0292 `metadata` part under the `swift_metadata`
+/// key, so its `repositoryURLs` sit at `swift_metadata.repositoryURLs`. The
+/// lookup used to read a top-level `repository_url` that no publish path
+/// writes, so it never found anything and SwiftPM's
+/// `--replace-scm-with-registry` could not map a URL dependency onto a
+/// hosted package. The top-level key is still honoured for rows written by
+/// other tools.
+pub async fn query_identifiers_for_url(
+    db: &sqlx::PgPool,
+    repository_id: uuid::Uuid,
+    package_url: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    // Only the two URL fields leave the database: the metadata row also
+    // carries the full manifest, and SwiftPM calls this once per dependency.
+    let rows: Vec<IdentifierUrlRow> = sqlx::query_as(
+        r#"
+        SELECT a.name,
+               am.metadata->'swift_metadata'->'repositoryURLs' AS repository_urls,
+               am.metadata->>'repository_url' AS repository_url
+        FROM artifacts a
+        JOIN artifact_metadata am ON am.artifact_id = a.id
+        WHERE a.repository_id = $1
+          AND a.is_deleted = false
+          AND (am.metadata ? 'repository_url'
+               OR am.metadata->'swift_metadata' ? 'repositoryURLs')
+        "#,
+    )
+    .bind(repository_id)
+    .fetch_all(db)
+    .await?;
+
+    Ok(identifiers_matching_url(rows, package_url))
+}
+
+/// The URL fields of one release's metadata, as `query_identifiers_for_url`
+/// selects them.
+#[derive(Debug, Default, sqlx::FromRow)]
+struct IdentifierUrlRow {
+    name: String,
+    /// `swift_metadata.repositoryURLs`: the SE-0292 `metadata` part's list.
+    repository_urls: Option<serde_json::Value>,
+    /// Top-level `repository_url`, written by other tools.
+    repository_url: Option<String>,
+}
+
+impl IdentifierUrlRow {
+    /// The source repository URLs this release declares.
+    fn urls(&self) -> impl Iterator<Item = &str> {
+        self.repository_urls
+            .as_ref()
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .chain(self.repository_url.as_deref())
+    }
+}
+
+/// Names whose metadata lists `package_url`, sorted and without duplicates
+/// (one row exists per released version).
+fn identifiers_matching_url(rows: Vec<IdentifierUrlRow>, package_url: &str) -> Vec<String> {
+    let Some(wanted) = normalize_package_url(package_url) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = rows
+        .into_iter()
+        .filter(|row| {
+            row.urls()
+                .any(|u| normalize_package_url(u).as_deref() == Some(wanted.as_str()))
+        })
+        .map(|row| row.name)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Reduce a source-control URL to `host/path` so the spellings SwiftPM and
+/// package authors use for one repository compare equal: scheme, user info,
+/// letter case, a trailing slash and a `.git` suffix are ignored, and the
+/// scp-like `git@host:owner/repo` form matches its `https://` form.
+fn normalize_package_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = match url.split_once("://") {
+        Some((_, rest)) => rest.to_string(),
+        // scp-like syntax: `[user@]host:path`
+        None => match url.split_once(':') {
+            Some((host, path)) if !host.contains('/') => format!("{host}/{path}"),
+            _ => url.to_string(),
+        },
+    };
+    let rest = match rest.split_once('/') {
+        Some((authority, path)) => {
+            let host = authority.rsplit('@').next().unwrap_or(authority);
+            format!("{host}/{path}")
+        }
+        None => rest.rsplit('@').next().unwrap_or(&rest).to_string(),
+    };
+    let mut normalized = rest.to_lowercase();
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if let Some(stripped) = normalized.strip_suffix(".git") {
+        normalized = stripped.to_string();
+    }
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 #[cfg(ak_test_shard = "handlers-2")]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // identifiers lookup: URL matching against stored release metadata
+    // -----------------------------------------------------------------------
+
+    /// A row as the lookup query selects it from a release `publish_release`
+    /// wrote with an SE-0292 `metadata` part: `repositoryURLs` comes from
+    /// `swift_metadata`, and there is no top-level `repository_url`.
+    fn published_row(name: &str, urls: &[&str]) -> IdentifierUrlRow {
+        IdentifierUrlRow {
+            name: name.to_string(),
+            repository_urls: Some(serde_json::json!(urls)),
+            repository_url: None,
+        }
+    }
+
+    #[test]
+    fn test_identifiers_match_repository_urls_stored_by_publish() {
+        // Regression (#7317): the lookup read a top-level `repository_url` that no
+        // publish writes, so a published package was never found by URL.
+        let rows = vec![published_row(
+            "alamofire.alamofire",
+            &[
+                "https://github.com/Alamofire/Alamofire.git",
+                "git@github.com:Alamofire/Alamofire.git",
+            ],
+        )];
+        assert_eq!(
+            identifiers_matching_url(rows, "https://github.com/Alamofire/Alamofire.git"),
+            vec!["alamofire.alamofire".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_identifiers_match_legacy_top_level_repository_url() {
+        let rows = vec![IdentifierUrlRow {
+            name: "foo.bar".to_string(),
+            repository_url: Some("https://github.com/foo/bar".to_string()),
+            ..Default::default()
+        }];
+        assert_eq!(
+            identifiers_matching_url(rows, "https://github.com/foo/bar"),
+            vec!["foo.bar".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_identifiers_dedup_versions_and_skip_non_matching_rows() {
+        let rows = vec![
+            published_row("b.pkg", &["https://github.com/a/pkg"]),
+            published_row("b.pkg", &["https://github.com/a/pkg.git"]),
+            published_row("a.pkg", &["https://github.com/a/pkg/"]),
+            published_row("c.other", &["https://github.com/a/other"]),
+            IdentifierUrlRow {
+                name: "d.none".to_string(),
+                ..Default::default()
+            },
+            IdentifierUrlRow {
+                name: "e.notarray".to_string(),
+                repository_urls: Some(serde_json::json!("https://github.com/a/pkg")),
+                repository_url: None,
+            },
+        ];
+        assert_eq!(
+            identifiers_matching_url(rows, "https://github.com/a/pkg.git"),
+            vec!["a.pkg".to_string(), "b.pkg".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_identifiers_unparseable_query_url_matches_nothing() {
+        let rows = vec![published_row("a.pkg", &["/"])];
+        assert!(identifiers_matching_url(rows, "/").is_empty());
+    }
+
+    #[test]
+    fn test_normalize_package_url_equates_common_spellings() {
+        let canonical = Some("github.com/apple/swift-nio".to_string());
+        for url in [
+            "https://github.com/apple/swift-nio",
+            "https://github.com/apple/swift-nio.git",
+            "https://github.com/apple/swift-nio/",
+            "HTTPS://GitHub.com/Apple/Swift-NIO.git",
+            "http://github.com/apple/swift-nio",
+            "ssh://git@github.com/apple/swift-nio.git",
+            "git@github.com:apple/swift-nio.git",
+            "https://user@github.com/apple/swift-nio",
+            "  https://github.com/apple/swift-nio  ",
+        ] {
+            assert_eq!(normalize_package_url(url), canonical, "{url}");
+        }
+    }
+
+    #[test]
+    fn test_normalize_package_url_keeps_distinct_repositories_distinct() {
+        assert_ne!(
+            normalize_package_url("https://github.com/apple/swift-nio"),
+            normalize_package_url("https://gitlab.com/apple/swift-nio")
+        );
+        assert_ne!(
+            normalize_package_url("https://github.com/apple/swift-nio"),
+            normalize_package_url("https://github.com/apple/swift-nio-ssl")
+        );
+        assert_eq!(normalize_package_url(""), None);
+        assert_eq!(normalize_package_url("/"), None);
+        assert_eq!(
+            normalize_package_url("example.test"),
+            Some("example.test".to_string())
+        );
+    }
 
     // -----------------------------------------------------------------------
     // extract_credentials
@@ -1847,7 +2100,7 @@ mod tests {
     // Regression: issue #1100 -- extract Package.swift from uploaded zip
     // -----------------------------------------------------------------------
 
-    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(super) fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         use std::io::Write;
         let mut buf = Vec::new();
         {
@@ -1906,6 +2159,7 @@ mod tests {
     #[test]
     fn build_release_metadata_body_without_manifest_has_only_archive() {
         let row = ReleaseRow {
+            artifact_id: uuid::Uuid::nil(),
             checksum_sha256: "abc123".to_string(),
             metadata: None,
         };
@@ -1923,6 +2177,7 @@ mod tests {
     #[test]
     fn build_release_metadata_body_with_manifest_adds_package_swift_resource() {
         let row = ReleaseRow {
+            artifact_id: uuid::Uuid::nil(),
             checksum_sha256: "deadbeef".to_string(),
             metadata: Some(serde_json::json!({
                 "manifest": "// swift-tools-version:5.9",
@@ -2358,6 +2613,244 @@ mod virtual_member_authz_tests {
         .expect("seed member cached manifest");
     }
 
+    /// A source archive whose `Package.swift` is `manifest`.
+    fn archive(manifest: &str) -> bytes::Bytes {
+        super::tests::make_zip(&[("Package.swift", manifest.as_bytes())]).into()
+    }
+
+    /// The stored archive is a valid zip with another `Package.swift` than the
+    /// one the row recorded: extraction would succeed, so only the check
+    /// against the row keeps the changed manifest from being served, directly
+    /// and through a Virtual.
+    #[tokio::test]
+    async fn manifest_of_a_replaced_archive_is_refused() {
+        use sha2::Digest as _;
+        const RECORDED: &str = "// swift-tools-version:5.9 recorded manifest";
+        const REPLACED: &str = "// swift-tools-version:5.9 replaced manifest";
+        let Some(fx) = tdh::Fixture::setup("virtual", "swift").await else {
+            return;
+        };
+        let (member_id, member_key, member_dir) =
+            tdh::create_repo(&fx.pool, "local", "swift").await;
+        tdh::publish_repo(&fx.pool, fx.repo_id).await;
+        tdh::publish_repo(&fx.pool, member_id).await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, member_id, 1).await;
+        let member = tdh::make_repo_info(member_id, &member_key, &member_dir, "local", None);
+        // Built once: a zip carries its build time.
+        let (recorded, replaced) = (archive(RECORDED), archive(REPLACED));
+        for (version, stored) in [("1.0.0", &replaced), ("2.0.0", &recorded)] {
+            let path = format!("scope.pkg/{version}.zip");
+            tdh::seed_artifact_with_checksum(
+                &fx.state,
+                &fx.pool,
+                &member,
+                &path,
+                &path,
+                "scope.pkg",
+                version,
+                "application/zip",
+                stored.clone(),
+                fx.user_id,
+                &hex::encode(sha2::Sha256::digest(&recorded)),
+            )
+            .await;
+        }
+        let mut answers = Vec::new();
+        for key in [&member_key, &fx.repo_key] {
+            for version in ["1.0.0", "2.0.0"] {
+                let uri = format!("/{key}/scope/pkg/{version}/Package.swift");
+                answers.push(tdh::send(fx.router_anon(super::router()), tdh::get(uri)).await);
+            }
+        }
+        tdh::cleanup_member_repo(&fx.pool, member_id, &member_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(recorded.len(), replaced.len(), "only the digest differs");
+        for pair in answers.chunks(2) {
+            tdh::assert_integrity_refusal(pair[0].0, &pair[0].1, REPLACED.as_bytes());
+            assert_eq!(pair[1].0, StatusCode::OK, "control: an intact archive");
+            assert_eq!(&pair[1].1[..], RECORDED.as_bytes());
+        }
+    }
+
+    /// A Remote's proxy-cache row is checked against its cache sidecar: an
+    /// entry refilled with another archive of the same size answers its own
+    /// manifest, and a body that differs from its sidecar is refused.
+    #[tokio::test]
+    async fn manifest_of_a_refilled_cache_row_is_served_and_a_changed_one_refused() {
+        use tdh::{CacheRowRig, CacheRowSidecar as S};
+        const EARLIER: &str = "// swift-tools-version:5.9 earlier manifest";
+        const CURRENT: &str = "// swift-tools-version:5.9 current manifest";
+        let Some(rig) = CacheRowRig::setup("swift").await else {
+            return;
+        };
+        tdh::publish_repo(&rig.fx.pool, rig.fx.repo_id).await;
+        let mut answers = Vec::new();
+        for (version, case) in [("1.0.0", S::OtherBytes), ("2.0.0", S::ChangedBody)] {
+            rig.row_with(
+                &format!("scope/pkg/{version}.zip"),
+                "scope.pkg",
+                version,
+                case,
+                &archive(EARLIER),
+                &archive(CURRENT),
+            )
+            .await;
+            let uri = format!("/{}/scope/pkg/{version}/Package.swift", rig.fx.repo_key);
+            answers.push(
+                tdh::send(
+                    tdh::router_anon(super::router(), rig.state.clone()),
+                    tdh::get(uri),
+                )
+                .await,
+            );
+        }
+        rig.teardown().await;
+
+        assert_eq!(answers[0].0, StatusCode::OK, "a refilled entry is served");
+        assert_eq!(&answers[0].1[..], CURRENT.as_bytes());
+        tdh::assert_integrity_refusal(answers[1].0, &answers[1].1, CURRENT.as_bytes());
+    }
+
+    /// `Package.swift` is part of the source archive, so it is refused
+    /// whenever the archive is, directly and through a Virtual, whether the
+    /// manifest is cached or read from the archive.
+    #[tokio::test]
+    async fn manifest_of_a_held_release_is_refused() {
+        const MANIFEST: &str = "// swift-tools-version:5.9 held manifest source";
+        let Some(fx) = tdh::Fixture::setup("virtual", "swift").await else {
+            return;
+        };
+        let (member_id, member_key, member_dir) =
+            tdh::create_repo(&fx.pool, "local", "swift").await;
+        tdh::publish_repo(&fx.pool, member_id).await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, member_id, 1).await;
+        for version in ["1.0.0", "2.0.0"] {
+            seed_member_release(
+                &fx.pool,
+                member_id,
+                "scope.pkg",
+                version,
+                MANIFEST,
+                fx.user_id,
+            )
+            .await;
+        }
+        let get = |key: &str, version: &str| {
+            tdh::send(
+                fx.router_anon(super::router()),
+                tdh::get(format!("/{key}/scope/pkg/{version}/Package.swift")),
+            )
+        };
+        let before = get(&member_key, "1.0.0").await;
+        let mut refused = Vec::new();
+        for (status, want) in [
+            ("quarantined", StatusCode::CONFLICT),
+            ("rejected", StatusCode::FORBIDDEN),
+        ] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2 \
+                 WHERE repository_id = $1 AND version = '1.0.0'",
+            )
+            .bind(member_id)
+            .bind(status)
+            .execute(&fx.pool)
+            .await
+            .expect("hold 1.0.0");
+            refused.push((get(&member_key, "1.0.0").await, want));
+            refused.push((get(&fx.repo_key, "1.0.0").await, want));
+        }
+        // No cached manifest: the refusal comes before the archive is read.
+        sqlx::query(
+            "DELETE FROM artifact_metadata am USING artifacts a \
+             WHERE am.artifact_id = a.id AND a.repository_id = $1 AND a.version = '1.0.0'",
+        )
+        .bind(member_id)
+        .execute(&fx.pool)
+        .await
+        .expect("drop the cached manifest");
+        refused.push((get(&member_key, "1.0.0").await, StatusCode::FORBIDDEN));
+        let other = get(&member_key, "2.0.0").await;
+        tdh::cleanup_member_repo(&fx.pool, member_id, &member_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(before.0, StatusCode::OK, "control: served before the hold");
+        assert_eq!(before.1.as_ref(), MANIFEST.as_bytes());
+        for ((status, body), want) in &refused {
+            let body = String::from_utf8_lossy(body);
+            assert_eq!(status, want, "{body}");
+            assert!(!body.contains("held manifest source"), "{body}");
+        }
+        assert_eq!(
+            other.0,
+            StatusCode::OK,
+            "control: another version is served"
+        );
+    }
+
+    /// The release document names the archive's checksum, so it is refused
+    /// whenever the archive is. In a Virtual the refusal of the member that
+    /// holds the release is final: a lower member's copy does not answer.
+    #[tokio::test]
+    async fn metadata_of_a_held_release_is_refused() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "swift").await else {
+            return;
+        };
+        let mut members = Vec::new();
+        for priority in [1, 2] {
+            let member = tdh::create_repo(&fx.pool, "local", "swift").await;
+            tdh::publish_repo(&fx.pool, member.0).await;
+            tdh::link_virtual_member(&fx.pool, fx.repo_id, member.0, priority).await;
+            for version in ["1.0.0", "2.0.0"] {
+                seed_member_release(&fx.pool, member.0, "scope.pkg", version, "m", fx.user_id)
+                    .await;
+            }
+            members.push(member);
+        }
+        let (first_id, first_key) = (members[0].0, members[0].1.clone());
+        let get = |key: &str, version: &str| {
+            tdh::send(
+                fx.router_anon(super::router()),
+                tdh::get(format!("/{key}/scope/pkg/{version}")),
+            )
+        };
+        let before = get(&first_key, "1.0.0").await;
+        let mut refused = Vec::new();
+        for (status, want) in [
+            ("quarantined", StatusCode::CONFLICT),
+            ("rejected", StatusCode::FORBIDDEN),
+        ] {
+            sqlx::query(
+                "UPDATE artifacts SET quarantine_status = $2 \
+                 WHERE repository_id = $1 AND version = '1.0.0'",
+            )
+            .bind(first_id)
+            .bind(status)
+            .execute(&fx.pool)
+            .await
+            .expect("hold 1.0.0");
+            refused.push((get(&first_key, "1.0.0").await, want));
+            refused.push((get(&fx.repo_key, "1.0.0").await, want));
+        }
+        let other = get(&first_key, "2.0.0").await;
+        let other_virtual = get(&fx.repo_key, "2.0.0").await;
+        for (id, _, dir) in &members {
+            tdh::cleanup_member_repo(&fx.pool, *id, dir).await;
+        }
+        fx.teardown().await;
+
+        let checksum = "seed-scope.pkg";
+        assert_eq!(before.0, StatusCode::OK, "control: served before the hold");
+        assert!(String::from_utf8_lossy(&before.1).contains(checksum));
+        for ((status, body), want) in &refused {
+            let body = String::from_utf8_lossy(body);
+            assert_eq!(status, want, "{body}");
+            assert!(!body.contains(checksum), "{body}");
+        }
+        assert_eq!(other.0, StatusCode::OK, "control: another version");
+        assert_eq!(other_virtual.0, StatusCode::OK, "control: another version");
+    }
+
     #[tokio::test]
     async fn virtual_manifest_does_not_leak_a_private_members_source_to_anon() {
         const PRIVATE_MANIFEST: &str = "// swift-tools-version:5.9 PRIVATE manifest source";
@@ -2441,6 +2934,36 @@ mod virtual_member_authz_tests {
             "the private member's granted principal must still read its \
              manifest through the virtual"
         );
+    }
+
+    /// #6494: a public virtual whose only member is private challenges an
+    /// anonymous manifest request, as the archive download does
+    #[tokio::test]
+    async fn virtual_manifest_challenges_anon_when_no_member_is_readable_6494() {
+        let Some(fx) = tdh::Fixture::setup("virtual", "swift").await else {
+            return;
+        };
+        let (private_id, _private_key, private_dir) =
+            tdh::create_repo(&fx.pool, "local", "swift").await;
+        tdh::link_virtual_member(&fx.pool, fx.repo_id, private_id, 1).await;
+        seed_member_release(
+            &fx.pool,
+            private_id,
+            "privscope.privpkg",
+            "1.0.0",
+            "// swift-tools-version:5.9",
+            fx.user_id,
+        )
+        .await;
+        let uri = format!("/{}/privscope/privpkg/1.0.0/Package.swift", fx.repo_key);
+        let (status, _, headers) =
+            tdh::send_with_headers(fx.router_anon(super::router()), tdh::get(uri)).await;
+
+        tdh::cleanup_member_repo(&fx.pool, private_id, &private_dir).await;
+        fx.teardown().await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(headers.contains_key("www-authenticate"));
     }
 }
 
@@ -2781,6 +3304,116 @@ mod catalog_registration_tests {
         buf
     }
 
+    fn release_zip(marker: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts: zip::write::FileOptions<'_, '_, ()> = zip::write::FileOptions::default();
+            writer.start_file("Package.swift", opts).unwrap();
+            writer
+                .write_all(format!("// swift-tools-version:5.9\n// {marker}\n").as_bytes())
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        buf
+    }
+
+    fn raw_put(uri: String, body: Vec<u8>) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("content-type", "application/zip")
+            .body(axum::body::Body::from(body))
+            .expect("build publish request")
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f: a case variant of the package name does not
+    /// publish a trashed release again with other bytes. Swift identities
+    /// are case-insensitive; before, the variant's other path slipped past
+    /// the trash guard and `acme/Foo` then served the new bytes.
+    #[tokio::test]
+    async fn trashed_release_case_variant_republish_is_refused() {
+        let fx = tdh::Fixture::setup("local", "swift")
+            .await
+            .expect("database required");
+        let a = release_zip("original bytes A");
+        let b = release_zip("swapped bytes B!");
+        let key = fx.repo_key.clone();
+        let (s1, r1) = tdh::send(
+            fx.router_with_auth(super::router()),
+            raw_put(format!("/{key}/acme/Foo/1.0.0"), a.clone()),
+        )
+        .await;
+        assert!(
+            s1.is_success(),
+            "first publish: {s1} {}",
+            String::from_utf8_lossy(&r1)
+        );
+        sqlx::query("UPDATE artifacts SET is_deleted = true WHERE repository_id = $1")
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
+            .await
+            .expect("trash");
+        let (s2, r2) = tdh::send(
+            fx.router_with_auth(super::router()),
+            raw_put(format!("/{key}/acme/foo/1.0.0"), b.clone()),
+        )
+        .await;
+        let tombstones: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM artifacts WHERE repository_id = $1 AND is_deleted",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        let (dl_status, dl_body) = tdh::send(
+            fx.router_with_auth(super::router()),
+            tdh::get(format!("/{key}/acme/Foo/1.0.0.zip")),
+        )
+        .await;
+        fx.teardown().await;
+        assert_eq!(
+            s2,
+            axum::http::StatusCode::CONFLICT,
+            "case-variant republish must be refused: {}",
+            String::from_utf8_lossy(&r2)
+        );
+        assert_eq!(tombstones, 1, "the trashed release stays restorable");
+        assert_ne!(
+            dl_status,
+            axum::http::StatusCode::OK,
+            "nothing live is served"
+        );
+        assert_ne!(
+            dl_body.as_ref(),
+            b.as_slice(),
+            "the swapped bytes must never be served"
+        );
+    }
+
+    /// GHSA-2f3m-rx6c-qp6f round 2: a trashed release published again with
+    /// its own bytes under its own name comes back (the restore-by-republish
+    /// path the other-path check leaves open).
+    #[tokio::test]
+    async fn trashed_release_with_own_bytes_republishes() {
+        let fx = tdh::Fixture::setup("local", "swift")
+            .await
+            .expect("database required");
+        let a = release_zip("original bytes A");
+        let key = fx.repo_key.clone();
+        let outcome = tdh::republish_over_trashed_release(
+            &fx,
+            super::router,
+            &|body| raw_put(format!("/{key}/acme/Foo/1.0.0"), body.to_vec()),
+            &a,
+            &a,
+        )
+        .await;
+        fx.teardown().await;
+        assert!(outcome.status.is_success(), "{outcome:?}");
+    }
+
     /// A SE-0292 publish must register the catalog row under the package
     /// identifier `scope.name` and the release version, with the release
     /// metadata's description.
@@ -2974,6 +3607,8 @@ mod scan_on_proxy_4110 {
             for uri in [
                 format!("/{key}/dtf/scanned/1.0.0%3Fx.zip"),
                 format!("/{key}/dtf/scanned%3B/1.0.0.zip"),
+                // Encoded twice: the upstream would decode what is left.
+                format!("/{key}/dtf/scanned/1%252e0.0.zip"),
             ] {
                 let (status, _, _) = crate::api::handlers::test_db_helpers::send_with_headers(
                     crate::api::handlers::test_db_helpers::router_anon(
