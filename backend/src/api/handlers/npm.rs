@@ -30153,6 +30153,7 @@ mod npm_signing_6603_tests {
         };
         let (hosted_id, hosted_key, hosted_dir) = tdh::create_repo(&fx.pool, "local", "npm").await;
         tdh::link_virtual_member(&fx.pool, fx.repo_id, hosted_id, 1).await;
+        tdh::grant_repo_access(&fx.pool, hosted_id, fx.user_id).await;
         let root = fx.storage_dir.to_str().unwrap().to_string();
         let proxy = tdh::build_proxy_service_with_fs(fx.pool.clone(), &root);
         let state = tdh::build_state_with_proxy(fx.pool.clone(), &root, proxy);
@@ -30227,7 +30228,7 @@ mod npm_signing_6603_tests {
         let hosted = &packument["versions"]["1.0.0"];
         let hosted_signatures = hosted["dist"]["signatures"]
             .as_array()
-            .expect("hosted version signatures");
+            .unwrap_or_else(|| panic!("hosted version signatures, packument: {packument}"));
         assert_eq!(hosted_signatures.len(), 1);
         assert_eq!(hosted_signatures[0]["keyid"], signing.key_entry()["keyid"]);
         let message = format!(
