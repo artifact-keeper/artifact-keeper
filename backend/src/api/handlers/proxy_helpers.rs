@@ -11897,8 +11897,10 @@ async fn gate_stored_bytes<K: crate::api::handlers::proxy_scan_archive::ArchiveK
         severity_gate: policy.severity_gate,
         ctx: None,
     };
-    let identity = match crate::services::archive_entry_paths::duplicated_entry_path(
-        filename, bytes,
+    let identity = match crate::services::archive_entry_paths::repeated_entry_path(
+        &req.format,
+        filename,
+        bytes,
     ) {
         Some(entry) => {
             tracing::warn!(
@@ -16036,7 +16038,7 @@ pub(crate) fn gate_identity<F: ScannedProxyFile>(
     digest: &str,
 ) -> ProxyScanIdentity {
     if let Some(entry) =
-        crate::services::archive_entry_paths::duplicated_entry_path(req.filename, bytes)
+        crate::services::archive_entry_paths::repeated_entry_path(&req.format, req.filename, bytes)
     {
         tracing::warn!(
             repo_id = %req.repo_id, file = %req.filename, digest = %digest,
