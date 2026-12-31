@@ -704,7 +704,10 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(saved, vec![Some("a".repeat(64)), Some("b".repeat(64)), None]);
+        assert_eq!(
+            saved,
+            vec![Some("a".repeat(64)), Some("b".repeat(64)), None]
+        );
     }
 
     /// A 601-char User-Agent among co-batched rows must NOT fail the batch:

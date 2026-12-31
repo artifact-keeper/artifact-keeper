@@ -864,6 +864,7 @@ pub(crate) mod tests {
             Box::pin(async {
                 let _ = try_enqueue(DownloadEvent::Stats(DownloadStatsEvent {
                     artifact_id: uuid::Uuid::new_v4(),
+                    content_sha256: None,
                     user_id: None,
                     ip_address: None,
                     user_agent: None,
