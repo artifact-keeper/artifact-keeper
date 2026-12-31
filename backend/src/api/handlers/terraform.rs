@@ -182,7 +182,8 @@ pub fn router() -> Router<SharedState> {
 // ---------------------------------------------------------------------------
 
 async fn resolve_terraform_repo(db: &PgPool, repo_key: &str) -> Result<RepoInfo, Response> {
-    proxy_helpers::resolve_repo_by_key(db, repo_key, &["terraform"], "a Terraform").await
+    let formats = &["terraform", "opentofu"];
+    proxy_helpers::resolve_repo_by_key(db, repo_key, formats, "a Terraform").await
 }
 
 // ---------------------------------------------------------------------------
@@ -6903,6 +6904,38 @@ mod tests {
             tarball,
             "archive must serve the published bytes"
         );
+    }
+
+    /// #7631: an `opentofu` repository takes and serves a module like a `terraform`
+    /// one, on its own and as the member of a Virtual.
+    #[tokio::test]
+    async fn an_opentofu_repository_is_served_7631() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use axum::http::StatusCode;
+
+        let Some(fx) = tdh::Fixture::setup("local", "opentofu").await else {
+            return;
+        };
+        let (published, _) =
+            publish_module(&fx, "acme/net/aws/1.0.0", b"\x1f\x8b module".to_vec()).await;
+        let (virtual_id, virtual_key, _) = tdh::create_repo(&fx.pool, "virtual", "opentofu").await;
+        tdh::link_virtual_member(&fx.pool, virtual_id, fx.repo_id, 1).await;
+        let mut listed = Vec::new();
+        for key in [&fx.repo_key, &virtual_key] {
+            let uri = format!("{MOUNT_PREFIX}/{key}/v1/modules/acme/net/aws/versions");
+            listed.push(tdh::send(fx.router_with_auth(mounted_router()), tdh::get(uri)).await);
+        }
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(virtual_id)
+            .execute(&fx.pool)
+            .await;
+        fx.teardown().await;
+
+        assert_eq!(published, StatusCode::CREATED);
+        for (status, body) in listed {
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            assert!(String::from_utf8_lossy(&body).contains("1.0.0"), "{body:?}");
+        }
     }
 
     /// Terraform and OpenTofu send the registry credentials to the module
