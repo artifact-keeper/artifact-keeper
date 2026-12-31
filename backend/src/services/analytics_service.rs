@@ -191,7 +191,7 @@ impl AnalyticsService {
                 -- snapshot trend does not diverge from the dashboard total
                 -- by OCI blob and proxy-cached bytes.
                 (SELECT COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)
-                 FROM repository_usage_ledger),
+                 FROM effective_repository_usage_ledger),
                 (SELECT COUNT(*) FROM download_statistics),
                 -- People only, as on the Users page (#7603).
                 (SELECT COUNT(*) FROM users WHERE is_service_account = false),
@@ -242,7 +242,7 @@ impl AnalyticsService {
                  JOIN artifacts a2 ON a2.id = ds.artifact_id
                  WHERE a2.repository_id = r.id)
             FROM repositories r
-            LEFT JOIN repository_usage_ledger l ON l.repository_id = r.id
+            LEFT JOIN effective_repository_usage_ledger l ON l.repository_id = r.id
             LEFT JOIN artifacts a ON a.repository_id = r.id AND a.is_deleted = false
             GROUP BY r.id, l.hosted_bytes, l.oci_bytes
             ON CONFLICT (repository_id, snapshot_date) DO UPDATE SET
@@ -366,7 +366,7 @@ impl AnalyticsService {
             -- read. `artifacts.size_bytes` is no basis for them: the row of a
             -- container manifest carries the whole image size, once per tag,
             -- and the layers are in `oci_blobs` (#4483, #7602).
-            LEFT JOIN repository_usage_ledger l ON l.repository_id = r.id
+            LEFT JOIN effective_repository_usage_ledger l ON l.repository_id = r.id
             -- Legacy backfilled `proxy-cache/%` rows describe objects the
             -- proxy catalog above already counts (#1280).
             LEFT JOIN artifacts a ON a.repository_id = r.id AND a.is_deleted = false

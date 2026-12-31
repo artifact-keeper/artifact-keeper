@@ -67,7 +67,7 @@ to distinguish an unset cap from one the caller may not read.
   shows usage after that eviction.
 
 Usage is the byte count the repository usage ledger keeps for the proxy cache
-(`repository_usage_ledger.proxy_bytes`, kept exact by database triggers on the
+(`effective_repository_usage_ledger.proxy_bytes`, kept exact by database triggers on the
 cache catalogue).
 
 ## Metrics

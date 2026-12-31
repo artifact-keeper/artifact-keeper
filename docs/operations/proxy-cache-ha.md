@@ -72,7 +72,7 @@ are described, with a proposed design, in
 
 ## Catalog durability on a database failover
 
-Since 1.13.0, a fill's catalog row commits without waiting for the WAL flush (`PROXY_CACHE_CATALOG_SYNC_COMMIT`, #5635). A database failover can therefore lose the last few hundred milliseconds of catalog rows. The cached files stay, and nothing is served ungated. See `docs/security/proxy-cache-commit-after-gate.md` for what is lost, what it costs and how to turn it off.
+Catalog writes use the database's commit policy. Each fill appends a durable usage delta in the same transaction. See [catalog durability](../security/proxy-cache-commit-after-gate.md#catalog-durability) for upgrade and recovery guidance.
 
 ### The re-catalog sweep
 

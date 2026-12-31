@@ -1215,6 +1215,14 @@ struct RowCountsJob {
 
 impl ScheduledJob for RowCountsJob {
     async fn tick(&mut self) {
+        // Only one replica folds. Readers include all outstanding deltas
+        // even when a tick is skipped or the statement rolls back.
+        if let Err(e) = sqlx::query("SELECT ak_fold_proxy_usage()")
+            .execute(&self.db)
+            .await
+        {
+            tracing::warn!("Proxy usage fold failed: {}", e);
+        }
         match crate::services::row_counts::seed_missing(&self.db).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(tables = n, "Seeded trigger-kept row counts"),
@@ -3023,7 +3031,7 @@ async fn gauge_stats(db: &PgPool) -> crate::error::Result<GaugeStats> {
             (SELECT COUNT(*) FROM repositories) as repos,
             (SELECT COUNT(*) FROM artifacts WHERE is_deleted = false) as artifacts,
             (SELECT COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT
-                FROM repository_usage_ledger) as storage,
+                FROM effective_repository_usage_ledger) as storage,
             (SELECT COUNT(*) FROM users WHERE is_service_account = false) as users
         "#,
     )

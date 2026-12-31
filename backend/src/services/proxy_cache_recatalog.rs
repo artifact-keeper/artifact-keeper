@@ -3,8 +3,7 @@
 //! A proxy-cache fill writes its content object, then its sidecar
 //! (`__cache_meta__.json`), then its `proxy_cache_artifacts` row. The row can
 //! be missing while both objects are present: the catalog write is
-//! best-effort, and since #5635 it commits asynchronously by default, so a
-//! database crash or failover can lose the rows of the last few fills. Such an
+//! best-effort and may fail after object storage succeeds. Such an
 //! entry is still served, but its bytes are missing from the Remote's
 //! `proxy_bytes` (quota and cache cap), eviction does not see it, and neither
 //! does the periodic re-scan. Before this sweep only a later read restored the

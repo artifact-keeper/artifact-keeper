@@ -248,7 +248,7 @@ impl Rig {
 
     async fn ledger_and_live(&self) -> (i64, i64) {
         sqlx::query_as(
-            "SELECT (SELECT proxy_bytes FROM repository_usage_ledger WHERE repository_id = $1), \
+            "SELECT (SELECT proxy_bytes FROM effective_repository_usage_ledger WHERE repository_id = $1), \
                     (SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM proxy_cache_artifacts \
                      WHERE repository_id = $1)",
         )

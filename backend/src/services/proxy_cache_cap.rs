@@ -20,7 +20,7 @@
 //!   streamed to the client with no cache write, exactly like an object over
 //!   `quota_bytes`.
 //! * **Eviction (the default).** After every cache commit the repository's
-//!   usage (the `repository_usage_ledger.proxy_bytes` counter the catalogue
+//!   usage (the `effective_repository_usage_ledger.proxy_bytes` counter the catalogue
 //!   triggers keep exact) is compared with the cap, and the least recently
 //!   used entries (the later of the last serve and the last write) are evicted
 //!   until usage is back at or under it. Eviction deletes the entry's objects
@@ -133,11 +133,11 @@ pub async fn save_cap(db: &PgPool, repository_id: Uuid, cap_bytes: Option<i64>) 
 
 /// Bytes and entries a Remote repository's proxy cache holds now. Bytes come
 /// from the usage ledger (exact through the catalogue triggers, migration
-/// 182), falling back to the live sum for a repository with no ledger row.
+/// 517), falling back to the live sum for a repository with no ledger row.
 pub async fn usage(db: &PgPool, repository_id: Uuid) -> Result<CacheUsage> {
     let (bytes, entries): (i64, i64) = sqlx::query_as(
         "SELECT COALESCE( \
-             (SELECT proxy_bytes FROM repository_usage_ledger WHERE repository_id = $1), \
+             (SELECT proxy_bytes FROM effective_repository_usage_ledger WHERE repository_id = $1), \
              (SELECT SUM(size_bytes) FROM proxy_cache_artifacts WHERE repository_id = $1), \
              0)::BIGINT, \
          (SELECT COUNT(*) FROM proxy_cache_artifacts \
@@ -156,7 +156,7 @@ pub async fn usage(db: &PgPool, repository_id: Uuid) -> Result<CacheUsage> {
 async fn usage_bytes(db: &PgPool, repository_id: Uuid) -> Result<i64> {
     sqlx::query_scalar(
         "SELECT COALESCE( \
-             (SELECT proxy_bytes FROM repository_usage_ledger WHERE repository_id = $1), \
+             (SELECT proxy_bytes FROM effective_repository_usage_ledger WHERE repository_id = $1), \
              (SELECT SUM(size_bytes) FROM proxy_cache_artifacts WHERE repository_id = $1), \
              0)::BIGINT",
     )

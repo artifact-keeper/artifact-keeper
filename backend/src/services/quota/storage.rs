@@ -82,7 +82,7 @@ pub fn help_url() -> Option<String> {
 pub async fn instance_used_bytes(db: &PgPool) -> Result<u64> {
     let total: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT \
-           FROM repository_usage_ledger",
+           FROM effective_repository_usage_ledger",
     )
     .fetch_one(db)
     .await?;

@@ -5020,7 +5020,7 @@ pub async fn list_repositories(
             // rows lost to manual surgery.
             r#"
             SELECT repository_id, (hosted_bytes + proxy_bytes + oci_bytes)::BIGINT
-              FROM repository_usage_ledger
+              FROM effective_repository_usage_ledger
              WHERE repository_id = ANY($1)
             "#,
         )
