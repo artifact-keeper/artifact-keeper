@@ -11,7 +11,7 @@
 //!   POST /puppet/{repo_key}/v3/releases                                - Publish module
 
 use axum::body::Body;
-use axum::extract::{Multipart, Path, Query, RawQuery, State};
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -24,6 +24,7 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::upload_body::UploadMultipart;
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::puppet::PuppetHandler;
@@ -656,7 +657,7 @@ async fn publish_module(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(repo_key): Path<String>,
     headers: HeaderMap,
-    multipart: Multipart,
+    UploadMultipart(multipart): UploadMultipart,
 ) -> Result<Response, Response> {
     let user_id = require_auth_basic_scope(auth, "puppet", "write:artifacts")?.user_id;
     let repo = resolve_puppet_repo(&state.db, &repo_key).await?;

@@ -39,9 +39,9 @@ repository rewrites it exactly as it rewrites that download.
 | `max_total_bytes` | unbounded | once the job has fetched this many bytes, the remaining items are `refused` |
 
 A request lists at most 10,000 paths (after duplicates are dropped), each at
-most 4096 bytes long. The caller needs the `write:repositories` scope and
-`admin` on the repository (or the administrator role), like
-`cache/invalidate` and `cache-ttl`.
+most 4096 bytes long, in a body of at most 4 MiB. The caller needs the
+`write:repositories` scope and `admin` on the repository (or the
+administrator role), like `cache/invalidate` and `cache-ttl`.
 
 The answer is `202` with the job id:
 

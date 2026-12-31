@@ -25,6 +25,7 @@ use tracing::info;
 
 use crate::api::handlers::maven;
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::upload_body::UploadBody;
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::sbt::SbtHandler;
@@ -511,7 +512,7 @@ async fn upload_artifact(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((repo_key, artifact_path)): Path<(String, String)>,
     headers: HeaderMap,
-    body: Bytes,
+    UploadBody(body): UploadBody,
 ) -> Result<Response, Response> {
     let user_id = require_auth_basic_scope(auth, "ivy", "write:artifacts")?.user_id;
     let repo = resolve_sbt_repo(&state.db, &repo_key).await?;

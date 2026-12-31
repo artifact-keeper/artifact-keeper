@@ -10516,30 +10516,34 @@ pub async fn parse_multipart_file_with_json(
     let mut tarball: Option<Bytes> = None;
     let mut json_value: Option<serde_json::Value> = None;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Multipart error: {}", e)).into_response())?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        super::upload_body::form_read_error(e, |e| {
+            (StatusCode::BAD_REQUEST, format!("Multipart error: {}", e)).into_response()
+        })
+    })? {
         let field_name = field.name().unwrap_or("").to_string();
         if field_name == "file" {
             tarball = Some(field.bytes().await.map_err(|e| {
                 // STREAMING-EXEMPT: upload handler buffers one bounded multipart field (capped by DefaultBodyLimit); tracked for incremental-hash put_stream conversion in a later #1608 phase
-                (
-                    StatusCode::BAD_REQUEST,
-                    format!("Failed to read file: {}", e),
-                )
-                    .into_response()
+                super::upload_body::form_read_error(e, |e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("Failed to read file: {}", e),
+                    )
+                        .into_response()
+                })
             })?);
         } else if json_field_names.iter().any(|n| *n == field_name) {
             #[allow(clippy::disallowed_methods)]
             // STREAMING-EXEMPT: upload handler buffers one bounded multipart field (capped by DefaultBodyLimit); tracked for incremental-hash put_stream conversion in a later #1608 phase
             let data = field.bytes().await.map_err(|e| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    format!("Failed to read metadata JSON: {}", e),
-                )
-                    .into_response()
+                super::upload_body::form_read_error(e, |e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("Failed to read metadata JSON: {}", e),
+                    )
+                        .into_response()
+                })
             })?;
             json_value = Some(serde_json::from_slice(&data).map_err(|e| {
                 (
