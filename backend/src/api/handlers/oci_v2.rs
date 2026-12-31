@@ -9496,17 +9496,19 @@ async fn handle_get_blob(
     // the cache (#6870), any other stream is sliced here.
     let range_header = headers.get(RANGE).and_then(|v| v.to_str().ok());
 
-    // #6631: a direct image link proves scope in the same snapshot as
+    // #6631: check the scope marker and direct link alongside
     // the blob row. On a miss keep the full #5793 gate (derived links,
     // legacy manifests and report mode). Never hold a pool connection
     // while resolving a manifest, checking a verdict or reading storage.
-    let linked = if stores_own_manifests(&repo.repo_type) {
+    let scoped_blob = if stores_own_manifests(&repo.repo_type) {
         let row = sqlx::query_as::<_, (Uuid, i64, String)>(
             r#"SELECT b.id, b.size_bytes, b.storage_key
                  FROM oci_blobs b
-                 JOIN oci_image_blobs l
-                   ON l.repository_id = b.repository_id AND l.digest = b.digest
-                WHERE b.repository_id = $1 AND b.digest = $2 AND l.image = $3"#,
+                WHERE b.repository_id = $1 AND b.digest = $2
+                  AND (NOT EXISTS (SELECT 1 FROM oci_image_scope_backfill
+                                    WHERE repository_id = $1)
+                       OR EXISTS (SELECT 1 FROM oci_image_blobs
+                                   WHERE repository_id = $1 AND digest = $2 AND image = $3))"#,
         )
         .bind(repo.id)
         .bind(&lookup_digest)
@@ -9520,7 +9522,7 @@ async fn handle_get_blob(
     } else {
         None
     };
-    if linked.is_none() {
+    if scoped_blob.is_none() {
         if let Err(resp) = enforce_hosted_blob_scope(state, &repo, &lookup_digest).await {
             return resp;
         }
@@ -9538,7 +9540,7 @@ async fn handle_get_blob(
         return resp;
     }
 
-    let blob = match linked {
+    let blob = match scoped_blob {
         Some(row) => Ok(Some(row)),
         None => sqlx::query!(
             "SELECT id, size_bytes, storage_key FROM oci_blobs WHERE repository_id = $1 AND digest = $2",
@@ -24437,6 +24439,15 @@ mod blob_pull_streaming_tests {
     /// whole (potentially multi-GiB) layer in heap. (#1528)
     #[tokio::test]
     async fn get_blob_streams_from_backend_with_size_bytes_content_length() {
+        check_streamed_blob(false).await;
+    }
+
+    #[tokio::test]
+    async fn get_blob_with_enforced_image_scope_counts_checkouts_6631() {
+        check_streamed_blob(true).await;
+    }
+
+    async fn check_streamed_blob(enforce_scope: bool) {
         let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
             return;
         };
@@ -24477,18 +24488,20 @@ mod blob_pull_streaming_tests {
         .await
         .expect("insert oci_blobs row");
 
-        // #6631: exercise a scope-enforced, directly linked hosted blob.
-        sqlx::query(
-            "INSERT INTO oci_image_scope_backfill (repository_id, last_scanned_at) \
-             VALUES ($1, NOW()) ON CONFLICT DO NOTHING",
-        )
-        .bind(fx.repo_id)
-        .execute(&fx.pool)
-        .await
-        .unwrap();
-        crate::services::oci_image_scope::link_blob(&fx.pool, fx.repo_id, "myimage", &digest)
+        if enforce_scope {
+            sqlx::query(
+                "INSERT INTO oci_image_scope_backfill (repository_id, last_scanned_at) \
+                 VALUES ($1, NOW()) ON CONFLICT DO NOTHING",
+            )
+            .bind(fx.repo_id)
+            .execute(&fx.pool)
             .await
             .unwrap();
+            crate::services::oci_image_scope::link_blob(&fx.pool, fx.repo_id, "myimage", &digest)
+                .await
+                .unwrap();
+        }
+
         use std::sync::atomic::{AtomicUsize, Ordering};
         let count = std::sync::Arc::new(AtomicUsize::new(0));
         let observed = count.clone();
