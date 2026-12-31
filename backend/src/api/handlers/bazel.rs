@@ -579,7 +579,8 @@ fn validate_upload(file: &str, body: &[u8]) -> Result<(), Response> {
     if body.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "Empty file").into_response());
     }
-    if file == "source.json" && serde_json::from_slice::<serde_json::Value>(body).is_err() {
+    // Only the syntax is checked, so the document is not built in memory.
+    if file == "source.json" && serde_json::from_slice::<serde::de::IgnoredAny>(body).is_err() {
         return Err((StatusCode::BAD_REQUEST, "source.json is not valid JSON").into_response());
     }
     Ok(())
@@ -933,6 +934,10 @@ mod tests {
         assert!(validate_upload("source.json", b"{not json").is_err());
         assert!(validate_upload("source.json", br#"{"url":"u"}"#).is_ok());
         assert!(validate_upload("patches/a.patch", b"--- a").is_ok());
+        // Syntax only: no value is built, so one no number type can hold
+        // passes, while trailing text does not.
+        assert!(validate_upload("source.json", br#"{"a":1e999}"#).is_ok());
+        assert!(validate_upload("source.json", b"{} x").is_err());
     }
 
     // -----------------------------------------------------------------------
