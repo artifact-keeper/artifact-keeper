@@ -4150,6 +4150,77 @@ mod tests {
         (conn_id, job_id)
     }
 
+    #[tokio::test]
+    async fn resume_checks_the_grants_of_the_provisioned_destination_7615() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (connection, job) =
+            seed_job_with_figures(&pool, "resume-7615", (0, 0, 0, 0, 0, 0)).await;
+        let cfg = RepositoryMigrationConfig {
+            source_key: "source".into(),
+            target_key: format!("target-{}", Uuid::new_v4()),
+            repo_type: RepositoryType::Local,
+            package_type: "generic".into(),
+            description: None,
+            format_compatibility: FormatCompatibility::Full,
+            upstream_url: None,
+            members: vec![],
+        };
+        // A stale worker cannot leave a new repository behind.
+        let stale = MigrationService::new(pool.clone()).with_claim_token(Some(Uuid::new_v4()));
+        assert!(stale
+            .provision_destination(&cfg, "/staging", "filesystem", Some(job))
+            .await
+            .is_err());
+        let (id, fingerprint) = MigrationService::new(pool.clone())
+            .provision_destination(&cfg, "/staging", "filesystem", Some(job))
+            .await
+            .unwrap();
+        let saved: serde_json::Value =
+            sqlx::query_scalar("SELECT config FROM migration_jobs WHERE id = $1")
+                .bind(job)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let config: crate::models::migration::MigrationConfig =
+            serde_json::from_value(saved).unwrap();
+        let approval = config.approved_destinations.get("source");
+        assert_eq!(approval, Some(&fingerprint));
+        check_destination(&pool, "source", &cfg.target_key, approval, false)
+            .await
+            .unwrap();
+
+        let (user, _) = tdh::create_user(&pool).await;
+        let grant: Uuid = sqlx::query_scalar(
+            "INSERT INTO permissions (principal_type, principal_id, target_type, target_id, actions) \
+             VALUES ('user', $1, 'repository', $2, ARRAY['read']) RETURNING id",
+        )
+        .bind(user)
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(check_destination(&pool, "source", &cfg.target_key, approval, false)
+            .await
+            .is_err());
+        let preserved = sqlx::query("DELETE FROM permissions WHERE id = $1")
+            .bind(grant)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(preserved.rows_affected(), 1);
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tdh::cleanup_user(&pool, user).await;
+        drop_job(&pool, job, connection).await;
+    }
+
     async fn read_figures(pool: &sqlx::PgPool, job_id: Uuid) -> Figures {
         sqlx::query_as(
             "SELECT total_items, total_bytes, completed_items, failed_items, skipped_items, \
