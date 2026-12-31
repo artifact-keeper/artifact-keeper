@@ -8033,11 +8033,37 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(selected.artifact().id, id);
-        sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1")
-            .bind(id)
-            .execute(&pool)
-            .await
-            .unwrap();
+
+        // Replace the same path between admission and opening the stream.
+        // The authorized request must never switch to the replacement bytes.
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn StorageBackend> = Arc::new(
+            crate::storage::filesystem::FilesystemStorage::new(dir.path()),
+        );
+        let original_key = selected.artifact().storage_key.clone();
+        storage.put(&original_key, Bytes::from_static(b"A")).await.unwrap();
+        storage.put("replacement", Bytes::from_static(b"B")).await.unwrap();
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_status = 'rejected', storage_key = 'replacement', \
+             checksum_sha256 = repeat('1', 64) WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let ctx = DownloadContext {
+            client_ip: None,
+            user_id: None,
+            user_agent: None,
+            is_head: false,
+        };
+        let service = ArtifactService::new(pool.clone(), storage);
+        let (opened, mut body) = service.download_stream_prepared(selected, &ctx).await.unwrap();
+        assert_eq!(opened.storage_key, original_key);
+        use futures::StreamExt;
+        assert_eq!(body.next().await.unwrap().unwrap(), Bytes::from_static(b"A"));
+        assert!(body.next().await.is_none());
         assert!(matches!(
             ArtifactService::prepare_path_download(&pool, repo, "data.bin").await,
             Err(AppError::Authorization(_))
