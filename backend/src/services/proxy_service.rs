@@ -8819,8 +8819,8 @@ impl ProxyService {
     /// Returns a [`CachedBody`] — `(body, content_type, content_encoding)` —
     /// rather than the `(body, content_type)` pair it used to (#3211, the
     /// uncapped sibling of the #3184 widening). The coding was previously
-    /// dropped right here, which is how Maven `download_root` served a coded
-    /// upstream root with no `Content-Encoding` declared. Widened IN PLACE
+    /// dropped right here, which is how a coded upstream document was served
+    /// with no `Content-Encoding` declared. Widened IN PLACE
     /// rather than via a `_with_encoding` sibling — deliberately, so every
     /// caller breaks at compile time and must state whether it forwards the
     /// bytes verbatim (must declare the coding, RFC 9110 §8.4) or
