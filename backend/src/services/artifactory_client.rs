@@ -190,6 +190,9 @@ const MAX_ORIGIN_CHANGES: usize = 5;
 pub struct ArtifactoryClient {
     client: Client,
     config: ArtifactoryClientConfig,
+    /// Set once the source refused a sorted listing (Artifactory OSS), so the
+    /// refusal costs one request per client instead of one per page (#7622).
+    unsorted_listing: std::sync::atomic::AtomicBool,
 }
 
 // ============ API Response Types ============
@@ -284,7 +287,8 @@ pub struct AqlResult {
     /// The source could not rule out having listed this row already in the
     /// same walk (#6360: a Nexus asset walk past its dedupe cap). When the
     /// row turns out to be completed in this job, the worker drops it
-    /// without counting it a second time. Never set by Artifactory.
+    /// without counting it a second time. Never set by Artifactory; the worker
+    /// sets it for the rows it lists after a short page (#7622).
     #[serde(default)]
     pub possible_duplicate: bool,
 }
@@ -436,7 +440,10 @@ fn download_uri_is_safe_to_follow(download_uri: &str) -> bool {
 /// order guarantee between requests, so rows pushed or deleted while a
 /// migration walks the listing can shift across a page boundary and be
 /// skipped without trace. JFrog requires `.sort()` before `.offset()`.
+/// Artifactory OSS has no `.sort()`; `sorted: false` leaves it out for that
+/// edition only.
 pub(crate) fn build_list_artifacts_aql(
+    sorted: bool,
     repo_key: &str,
     offset: i64,
     limit: i64,
@@ -453,12 +460,26 @@ pub(crate) fn build_list_artifacts_aql(
         conditions.push(format!(r#""modified": {{"$lt": "{}"}}"#, before));
     }
 
+    let sort = if sorted {
+        r#".sort({"$asc": ["repo", "path", "name"]})"#
+    } else {
+        ""
+    };
+
     format!(
-        r#"items.find({{{},"type":"file"}}).include("repo", "path", "name", "size", "created", "modified", "sha256", "actual_sha1").sort({{"$asc": ["repo", "path", "name"]}}).offset({}).limit({})"#,
+        r#"items.find({{{},"type":"file"}}).include("repo", "path", "name", "size", "created", "modified", "sha256", "actual_sha1"){}.offset({}).limit({})"#,
         conditions.join(", "),
+        sort,
         offset,
         limit
     )
+}
+
+/// Whether the source refused a query because its edition cannot sort:
+/// "Sorting is not supported by AQL in the open source version" (#7622).
+fn is_sort_unsupported(error: &ArtifactoryError) -> bool {
+    matches!(error, ArtifactoryError::ApiError { message, .. }
+        if message.to_ascii_lowercase().contains("sorting is not supported"))
 }
 
 impl ArtifactoryClient {
@@ -475,7 +496,25 @@ impl ArtifactoryClient {
         }
 
         let client = Self::build_http_client(&config, allow_http)?;
-        Ok(Self { client, config })
+        Ok(Self {
+            client,
+            config,
+            unsorted_listing: Default::default(),
+        })
+    }
+
+    /// A client over a plain reqwest client (no `https_only`), so wiremock's
+    /// HTTP listener is reachable without env toggles.
+    #[cfg(test)]
+    pub fn for_tests(base_url: String) -> Self {
+        Self {
+            client: Client::new(),
+            config: ArtifactoryClientConfig {
+                base_url,
+                ..Default::default()
+            },
+            unsorted_listing: Default::default(),
+        }
     }
 
     /// Build the reqwest client. A `.timeout()` here would be a *total*
@@ -819,9 +858,32 @@ impl ArtifactoryClient {
         modified_after: Option<&str>,
         modified_before: Option<&str>,
     ) -> Result<AqlResponse, ArtifactoryError> {
-        let query =
-            build_list_artifacts_aql(repo_key, offset, limit, modified_after, modified_before);
-        self.search_aql(&query).await
+        use std::sync::atomic::Ordering;
+
+        let query = |sorted| {
+            build_list_artifacts_aql(
+                sorted,
+                repo_key,
+                offset,
+                limit,
+                modified_after,
+                modified_before,
+            )
+        };
+        if !self.unsorted_listing.load(Ordering::Relaxed) {
+            match self.search_aql(&query(true)).await {
+                Err(e) if is_sort_unsupported(&e) => {
+                    tracing::warn!(
+                        "The source Artifactory does not support sorted AQL queries (open source \
+                         edition). Files added or deleted there while a migration lists a \
+                         repository can make it miss others; run the migration again afterwards"
+                    );
+                    self.unsorted_listing.store(true, Ordering::Relaxed);
+                }
+                other => return other,
+            }
+        }
+        self.search_aql(&query(false)).await
     }
 
     /// List artifacts modified since a specific date (for incremental migration)
@@ -1233,7 +1295,11 @@ mod tests {
             ..Default::default()
         };
         let client = ArtifactoryClient::build_http_client(&config, true).unwrap();
-        ArtifactoryClient { client, config }
+        ArtifactoryClient {
+            client,
+            config,
+            unsorted_listing: Default::default(),
+        }
     }
 
     /// Serve one HTTP response whose body arrives in `chunks` pieces spaced
@@ -1371,16 +1437,8 @@ mod tests {
         );
     }
 
-    /// Build a client over a plain reqwest client (no `https_only`) so
-    /// wiremock's HTTP listener is reachable without env toggles.
     fn test_client(base_url: String) -> ArtifactoryClient {
-        ArtifactoryClient {
-            client: reqwest::Client::new(),
-            config: ArtifactoryClientConfig {
-                base_url,
-                ..Default::default()
-            },
-        }
+        ArtifactoryClient::for_tests(base_url)
     }
 
     /// A JFrog Platform deployment 404s the classic `/api/system/ping` and
@@ -1943,16 +2001,66 @@ mod tests {
 
     #[test]
     fn test_list_artifacts_aql_is_sorted_before_paging() {
-        let query = build_list_artifacts_aql("docker-local", 2000, 1000, None, None);
+        let query = build_list_artifacts_aql(true, "docker-local", 2000, 1000, None, None);
         assert_eq!(
             query,
             r#"items.find({"repo": "docker-local","type":"file"}).include("repo", "path", "name", "size", "created", "modified", "sha256", "actual_sha1").sort({"$asc": ["repo", "path", "name"]}).offset(2000).limit(1000)"#
         );
     }
 
+    /// #7622: Artifactory OSS refuses `.sort()`. The listing falls back to an
+    /// unsorted query, and only the first page pays for the refusal. Any other
+    /// refusal stays an error.
+    #[tokio::test]
+    async fn test_list_artifacts_falls_back_to_unsorted_on_oss_7622() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let refuse = |needle: &str, message: &str| {
+            Mock::given(method("POST"))
+                .and(path("/api/search/aql"))
+                .and(body_string_contains(needle))
+                .respond_with(ResponseTemplate::new(400).set_body_string(message))
+                .with_priority(1)
+        };
+        refuse(
+            ".sort(",
+            "Failed to parse query: Sorting is not supported by AQL in the open source version\n",
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+        refuse("broken-repo", "Failed to parse query")
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/search/aql"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [{"repo": "libs", "path": "a", "name": "b.jar"}],
+                "range": {"start_pos": 0, "end_pos": 1, "total": 1}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = test_client(server.uri());
+        for offset in [0, 1] {
+            let page = client.list_artifacts("libs", offset, 1000).await.unwrap();
+            assert_eq!(page.results.len(), 1);
+        }
+        let other = client.list_artifacts("broken-repo", 0, 1000).await;
+        assert!(
+            matches!(other, Err(ArtifactoryError::ApiError { status: 400, .. })),
+            "{other:?}"
+        );
+    }
+
     #[test]
     fn test_list_artifacts_aql_with_date_window() {
         let query = build_list_artifacts_aql(
+            true,
             "docker-local",
             0,
             500,
@@ -2032,6 +2140,7 @@ mod tests {
             let client = ArtifactoryClient {
                 client: ArtifactoryClient::build_http_client(&config, true).expect("client"),
                 config,
+                unsorted_listing: Default::default(),
             };
 
             let body = client

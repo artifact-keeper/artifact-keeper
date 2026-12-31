@@ -108,8 +108,9 @@ pub fn validate_oci_content_ref(image: &str, digest: &str) -> Result<(), Artifac
 pub const COUNT_PAGE_SIZE: i64 = 1000;
 
 /// Most pages [`SourceRegistry::count_artifacts`] walks before it gives up on
-/// an exact figure. At [`COUNT_PAGE_SIZE`] a repository of up to 10,000
-/// artifacts is counted exactly; a larger one reports a lower bound. The
+/// an exact figure. At [`COUNT_PAGE_SIZE`] a repository of up to 9,000
+/// artifacts is counted exactly, since the last page has to be an empty one
+/// (#7622); a larger one reports a lower bound. The
 /// budget keeps an assessment of a multi-million-artifact source from turning
 /// into a full enumeration — the migration job enumerates anyway, and
 /// publishes the real total as it goes.
@@ -136,8 +137,11 @@ pub struct ArtifactCount {
 /// `range.total` and the Nexus client's `range.total` both describe the page
 /// just returned. Reading `range.total` from a one-row page — what the
 /// assessment used to do — therefore reported every repository as holding at
-/// most one artifact (#3928). Counting rows until a short page is the only
-/// figure either source can back.
+/// most one artifact (#3928). Counting rows until an empty page is the only
+/// figure either source can back. A short page proves nothing: Artifactory
+/// applies the limit first and then drops the rows the account cannot read
+/// (#7622). The next offset can then list some rows a second time, so files
+/// are counted, not rows.
 pub async fn count_by_listing<S: SourceRegistry + ?Sized>(
     source: &S,
     repo_key: &str,
@@ -145,23 +149,23 @@ pub async fn count_by_listing<S: SourceRegistry + ?Sized>(
     page_budget: usize,
 ) -> Result<ArtifactCount, ArtifactoryError> {
     let page_size = page_size.max(1);
-    let mut counted: i64 = 0;
+    let mut offset: i64 = 0;
+    let mut files = std::collections::HashSet::new();
+    let mut exact = false;
     for _ in 0..page_budget {
-        let page = source.list_artifacts(repo_key, counted, page_size).await?;
-        let page_len = page.results.len() as i64;
-        counted = counted.saturating_add(page_len);
+        let page = source.list_artifacts(repo_key, offset, page_size).await?;
         // A page the source cut short on its fetch budget is not the end of
         // the listing (#6260); it still spends one call of the budget.
-        if page_len < page_size && !page.incomplete {
-            return Ok(ArtifactCount {
-                counted,
-                exact: true,
-            });
+        if page.results.is_empty() && !page.incomplete {
+            exact = true;
+            break;
         }
+        offset = offset.saturating_add(page.results.len() as i64);
+        files.extend(page.results.into_iter().map(|r| (r.path, r.name)));
     }
     Ok(ArtifactCount {
-        counted,
-        exact: false,
+        counted: files.len() as i64,
+        exact,
     })
 }
 
@@ -399,6 +403,9 @@ mod tests {
         /// Rows one call returns at most, flagged `incomplete`, the way a
         /// source that stops on a fetch budget answers (#6260).
         chunk: Option<i64>,
+        /// Every n-th row is one the account cannot read, dropped after the
+        /// limit was applied, the way Artifactory answers (#7622).
+        hide_every: Option<i64>,
     }
 
     impl ListingSource {
@@ -407,6 +414,7 @@ mod tests {
                 total,
                 calls: std::sync::atomic::AtomicUsize::new(0),
                 chunk: None,
+                hide_every: None,
             }
         }
     }
@@ -432,6 +440,7 @@ mod tests {
             let limit = self.chunk.map_or(limit, |c| c.min(limit));
             let end = (offset + limit).min(self.total).max(offset);
             let results: Vec<_> = (offset..end)
+                .filter(|i| self.hide_every.is_none_or(|n| i % n != n - 1))
                 .map(|i| crate::services::artifactory_client::AqlResult {
                     possible_duplicate: false,
                     repo: repo_key.to_string(),
@@ -525,6 +534,24 @@ mod tests {
                 exact: false
             },
             "two cut-short calls are a lower bound"
+        );
+    }
+
+    /// #7622: a page is short when the account cannot read some of its rows.
+    /// That is not the end of the listing, and the rows the next offset lists
+    /// again count once.
+    #[tokio::test]
+    async fn test_count_goes_on_after_a_short_page_7622() {
+        let source = ListingSource {
+            hide_every: Some(1000),
+            ..ListingSource::new(2_500)
+        };
+        assert_eq!(
+            source.count_artifacts("repo").await.unwrap(),
+            ArtifactCount {
+                counted: 2_498,
+                exact: true
+            }
         );
     }
 
