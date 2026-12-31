@@ -187,6 +187,37 @@ pub struct RegistryRateLimitState {
     pub trusted_proxies: Arc<Vec<CidrRange>>,
 }
 
+impl RegistryRateLimitState {
+    // Limit the registry only. Exemptions still match the original full address.
+    fn client_key(&self, request: &Request) -> String {
+        match extract_client_ip_addr(request, &self.trusted_proxies).map(|ip| ip.to_canonical()) {
+            Some(IpAddr::V6(ip)) => {
+                let prefix = std::net::Ipv6Addr::from(u128::from(ip) & (u128::MAX << 64));
+                format!("ip:{prefix}/64")
+            }
+            Some(IpAddr::V4(ip)) => format!("ip:{ip}"),
+            None => "ip:unknown".to_string(),
+        }
+    }
+
+    /// Avoid credential verification only if no possible principal can pass.
+    /// The normal post-auth check remains authoritative and charges the request.
+    pub(crate) fn precheck_oci_ip(&self, request: &Request) -> Option<Response> {
+        if !self.enabled
+            || self.trusted_proxies.is_empty()
+            || self.exemptions.exempt_service_accounts
+            || !self.exemptions.usernames.is_empty()
+            || check_rate_limit_exemptions(&self.exemptions, None, request, &self.trusted_proxies)
+                .is_some()
+        {
+            return None;
+        }
+        let key = self.client_key(request);
+        let retry = self.ip.peek_budget(&key).err()?;
+        Some(registry_too_many_requests(retry, &self.ip, true))
+    }
+}
+
 /// Whether a request should be limited at all, given the master switch.
 ///
 /// Extracted as a pure function so the enable/disable decision is unit-
@@ -371,6 +402,10 @@ impl RateLimiter {
     /// [`Self::check_rate_limit`]'s check-and-consume shape does not fit.
     /// Nothing is refused on either side — see [`LoginPadBudget`].
     pub async fn peek_rate_limit(&self, key: &str) -> Result<u32, u64> {
+        self.peek_budget(key)
+    }
+
+    fn peek_budget(&self, key: &str) -> Result<u32, u64> {
         let now = Instant::now();
         let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -595,7 +630,7 @@ pub(crate) async fn enforce_registry_rate_limit(
         return tag_exempt(next.run(request).await, tag);
     }
 
-    let ip_key = extract_client_ip(&request, &state.trusted_proxies);
+    let ip_key = state.client_key(&request);
     let oci = is_oci_v2_path(&full_request_path(&request));
 
     let Some(principal_key) = auth.map(|auth| format!("user:{}", auth.user_id)) else {
@@ -2623,6 +2658,68 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn registry_ipv6_budget_is_shared_only_within_the_prefix() {
+        let app = registry_app(registry_state(
+            10,
+            1,
+            RateLimitExemptions::new(vec![], false),
+            true,
+        ));
+        for (ip, expected) in [
+            ("2001:db8:0:1::1", StatusCode::OK),
+            ("2001:db8:0:1::2", StatusCode::TOO_MANY_REQUESTS),
+            ("2001:db8:0:2::1", StatusCode::OK),
+            ("192.0.2.1", StatusCode::OK),
+            ("::ffff:192.0.2.1", StatusCode::TOO_MANY_REQUESTS),
+            ("192.0.2.2", StatusCode::OK),
+        ] {
+            let response = registry_request(&app, "anon", ip, "/pypi/simple/").await;
+            assert_eq!(response.status(), expected, "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_oci_precheck_never_charges_or_rules_out_an_exemption() {
+        let mut state = registry_state_with_proxies(
+            5,
+            1,
+            RateLimitExemptions::new(vec![], false),
+            true,
+            loopback_trusted_proxies(),
+        );
+        let request = Request::builder()
+            .uri("/v2/test/blobs/example")
+            .header("x-forwarded-for", "192.0.2.1")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert!(state.precheck_oci_ip(&request).is_none());
+        let key = state.client_key(&request);
+        assert_eq!(state.ip.check_rate_limit(&key).await, Ok(0));
+        let denial = state.precheck_oci_ip(&request).unwrap();
+        assert_eq!(denial.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(denial.headers().contains_key("retry-after"));
+
+        for exemptions in [
+            RateLimitExemptions::new(vec!["builder".into()], false),
+            RateLimitExemptions::new(vec![], true),
+            RateLimitExemptions::with_cidrs(
+                vec![],
+                false,
+                vec![CidrRange::parse("192.0.2.0/24").unwrap()],
+            ),
+        ] {
+            state.exemptions = Arc::new(exemptions);
+            assert!(state.precheck_oci_ip(&request).is_none());
+        }
+        state.exemptions = Arc::new(RateLimitExemptions::new(vec![], false));
+        state.enabled = false;
+        assert!(state.precheck_oci_ip(&request).is_none());
+        state.enabled = true;
+        state.trusted_proxies = Arc::new(vec![]);
+        assert!(state.precheck_oci_ip(&request).is_none());
     }
 
     #[tokio::test]
