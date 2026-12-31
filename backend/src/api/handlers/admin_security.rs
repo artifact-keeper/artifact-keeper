@@ -1495,17 +1495,16 @@ async fn advisory_page(
         }
     }
     let (offset, limit, _, _) = blast_page_bounds(query.page, query.per_page);
-    let mut items = sqlx::query_as::<_, AdvisoryObservation>(include_str!(
-        "advisory_observations.sql"
-    ))
-    .bind(advisory)
-    .bind(query.repository_id)
-    .bind(query.state)
-    .bind(limit + 1)
-    .bind(offset)
-    .fetch_all(db)
-    .await
-    .map_err(db_err)?;
+    let mut items =
+        sqlx::query_as::<_, AdvisoryObservation>(include_str!("advisory_observations.sql"))
+            .bind(advisory)
+            .bind(query.repository_id)
+            .bind(query.state)
+            .bind(limit + 1)
+            .bind(offset)
+            .fetch_all(db)
+            .await
+            .map_err(db_err)?;
     let has_more = items.len() > limit as usize;
     items.truncate(limit as usize);
     Ok(AdvisoryPage {
@@ -1980,7 +1979,9 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let all = advisory_page(&pool, &cve, Default::default()).await.unwrap();
+        let all = advisory_page(&pool, &cve, Default::default())
+            .await
+            .unwrap();
         assert_eq!(all.items.len(), 4);
         assert!(all.items.iter().all(|r| r.artifact_id.is_none()));
         sqlx::query("DELETE FROM proxy_cache_artifacts WHERE checksum_sha256 = $1")
@@ -1988,7 +1989,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        let evicted = advisory_page(&pool, &cve, Default::default()).await.unwrap();
+        let evicted = advisory_page(&pool, &cve, Default::default())
+            .await
+            .unwrap();
         assert_eq!(evicted.items.len(), 2);
         assert!(evicted.items.iter().all(|r| r.state == "uncached"));
         let scoped = ObservationQuery {
