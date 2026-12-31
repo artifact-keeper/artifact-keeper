@@ -49,15 +49,38 @@ const VERSION_UPSERT_CTE: &str = r#"
 // row also records). That pair is therefore the join the read paths use to
 // decide whether a catalog row still has bytes behind it.
 //
+// It names one file, and a version can have several (a PyPI wheel and sdist).
+// The other files are found by the package's name and the version, where the
+// `artifacts` rows carry the catalog's own coordinates (#7678). Maven, Gradle
+// and SBT catalogue a name their rows do not carry, and an OCI manifest row
+// is named `image:tag`, so for those the checksum stays the only link.
+//
 // Remote repositories are exempt. Proxy-cached artifacts are deliberately NOT
 // written to the `artifacts` table (#1278 / #1280) while their catalog rows
 // ARE written (#1999), so a liveness join would hide every proxy-cached
 // package. For a remote repo "the artifact is gone" is a cache-expiry
 // question, not a delete, and the catalog row is the only record there is.
 
-/// `EXISTS` test for a live `artifacts` row backing one `package_versions`
-/// row. Expects `p` (packages), `pv` (package_versions) and `r`
-/// (repositories) in scope.
+/// Leaves out the sidecar rows that never register a version of their own (a
+/// Go `.mod` / `.info`, a Helm `.prov`; see [`backfill_catalog_coordinates`]),
+/// so one left behind does not keep its deleted package listed.
+macro_rules! not_a_sidecar {
+    ($alias:literal) => {
+        concat!(
+            "NOT (r.format = 'go' AND (",
+            $alias,
+            "path LIKE '%.mod' OR ",
+            $alias,
+            "path LIKE '%.info'))\n              AND NOT (r.format = 'helm' AND ",
+            $alias,
+            "path LIKE '%.prov')"
+        )
+    };
+}
+
+/// `EXISTS` test for a live `artifacts` row `a_live` linked to one
+/// `package_versions` row by `$link`. Expects `p` (packages), `pv`
+/// (package_versions) and `r` (repositories) in scope.
 ///
 /// In an OCI repository a manifest row must be one of the package's own
 /// image (`v2/<image>/manifests/<reference>`, #6845): every name holding the
@@ -74,11 +97,16 @@ const VERSION_UPSERT_CTE: &str = r#"
 /// quarantine re-lists the package with no catalog write. Before this arm
 /// existed the filter looked at `is_deleted` alone, which listed held
 /// uploads immediately and never delisted them on rejection.
-const LIVE_ARTIFACT_EXISTS: &str = r#"EXISTS (
+macro_rules! live_artifact_exists {
+    ($($link:tt)+) => {
+        concat!(
+            r#"EXISTS (
             SELECT 1
             FROM artifacts a_live
             WHERE a_live.repository_id = p.repository_id
-              AND a_live.checksum_sha256 = pv.checksum_sha256
+              AND "#,
+            $($link)+,
+            r#"
               AND a_live.is_deleted = false
               AND (
                     r.format NOT IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci')
@@ -97,7 +125,30 @@ const LIVE_ARTIFACT_EXISTS: &str = r#"EXISTS (
                       AND a_live.quarantine_until <= NOW()
                     )
               )
-        )"#;
+        )"#
+        )
+    };
+}
+
+/// Whether one `package_versions` row still has a live file: the one whose
+/// checksum the row records, or any other artifact recorded under the
+/// package's name and the version (#7678), as [`version_download_count_sql`]
+/// counts them.
+///
+/// Two `EXISTS` rather than an `OR` inside one, so that each is a plain index
+/// lookup per version: `idx_artifacts_checksum` for the first and, only when
+/// that finds nothing, `idx_artifacts_repo_name_version`
+/// `(repository_id, name, version)` for the second.
+const LIVE_ARTIFACT_EXISTS: &str = concat!(
+    "(",
+    live_artifact_exists!("a_live.checksum_sha256 = pv.checksum_sha256"),
+    " OR ",
+    live_artifact_exists!(concat!(
+        "a_live.name = p.name\n              AND a_live.version = pv.version\n              AND ",
+        not_a_sidecar!("a_live.")
+    )),
+    ")"
+);
 
 /// SQL predicate that is true when a `packages` row still has at least one
 /// version whose backing artifact is live (#3660).
@@ -465,9 +516,11 @@ pub async fn refresh_package_latest_for_artifact(
 ///
 /// The version row is kept while ANY `artifacts` row (live or soft-deleted)
 /// still carries the checksum, so purging one of several peers leaves the
-/// catalog intact. A `packages` row is removed only once its last version has
-/// gone. Runs on the caller's connection so it can join the purge's
-/// transaction.
+/// catalog intact. When the version has another file, the row is pointed at
+/// that one instead of removed (#7678), a live file before one in the trash,
+/// so a purge of the last file still finds it by checksum. A `packages` row is
+/// removed only once its last version has gone. Runs on the caller's
+/// connection so it can join the purge's transaction.
 pub async fn prune_catalog_for_purged_artifact(
     conn: &mut sqlx::PgConnection,
     repository_id: Uuid,
@@ -478,6 +531,40 @@ pub async fn prune_catalog_for_purged_artifact(
     if checksum_sha256.trim().len() != 64 {
         return Ok(CatalogPrune::default());
     }
+
+    sqlx::query(concat!(
+        r#"
+        UPDATE package_versions pv
+        SET checksum_sha256 = other.checksum_sha256,
+            size_bytes = other.size_bytes
+        FROM (
+            SELECT DISTINCT ON (gone.id) gone.id, a.checksum_sha256, a.size_bytes
+            FROM packages p
+            JOIN repositories r ON r.id = p.repository_id
+            JOIN package_versions gone ON gone.package_id = p.id
+            JOIN artifacts a ON a.repository_id = p.repository_id
+                            AND a.name = p.name
+                            AND a.version = gone.version
+            WHERE p.repository_id = $1
+              AND gone.checksum_sha256 = $2
+              AND "#,
+        not_a_sidecar!("a."),
+        r#"
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM artifacts same
+                  WHERE same.repository_id = p.repository_id
+                    AND same.checksum_sha256 = gone.checksum_sha256
+              )
+            ORDER BY gone.id, a.is_deleted, a.checksum_sha256, a.size_bytes
+        ) other
+        WHERE pv.id = other.id
+        "#
+    ))
+    .bind(repository_id)
+    .bind(checksum_sha256.trim())
+    .execute(&mut *conn)
+    .await?;
 
     let package_ids: Vec<Uuid> = sqlx::query_scalar(
         r#"
@@ -2231,6 +2318,127 @@ mod catalog_maintenance_tests {
             }
         );
         assert_eq!(counts, (1, 1));
+    }
+
+    // -- versions with several files (#7678) --------------------------------
+
+    /// Two files of `name` 1.0.0, without a catalog row. Returns their
+    /// checksums; the first sorts lower, so it is the one a catalog row keeps.
+    async fn seed_two_files_7678(fx: &tdh::Fixture, name: &str, files: [&str; 2]) -> [String; 2] {
+        let checksums = ["a".repeat(64), "b".repeat(64)];
+        for (file, checksum) in files.into_iter().zip(&checksums) {
+            sqlx::query(
+                "INSERT INTO artifacts (repository_id, path, name, version, size_bytes, \
+                 checksum_sha256, content_type, storage_key) \
+                 VALUES ($1, $2, $3, '1.0.0', 1, $4, 'application/octet-stream', $2)",
+            )
+            .bind(fx.repo_id)
+            .bind(format!("{name}/1.0.0/{file}"))
+            .bind(name)
+            .bind(checksum)
+            .execute(&fx.pool)
+            .await
+            .expect("seed file");
+        }
+        checksums
+    }
+
+    async fn set_file_deleted_7678(fx: &tdh::Fixture, checksum: &str, deleted: bool) {
+        sqlx::query(
+            "UPDATE artifacts SET is_deleted = $3 \
+             WHERE repository_id = $1 AND checksum_sha256 = $2",
+        )
+        .bind(fx.repo_id)
+        .bind(checksum)
+        .bind(deleted)
+        .execute(&fx.pool)
+        .await
+        .expect("set is_deleted");
+    }
+
+    /// A version stays listed while one of its files is live, whichever file
+    /// the catalog row records, and a purge keeps the row for the file that is
+    /// left.
+    #[tokio::test]
+    async fn version_stays_listed_while_one_file_is_live_7678() {
+        let Some(fx) = tdh::Fixture::setup("local", "pypi").await else {
+            return;
+        };
+        let [recorded, other] = seed_two_files_7678(
+            &fx,
+            "demo",
+            ["demo-1.0.0-py3-none-any.whl", "demo-1.0.0.tar.gz"],
+        )
+        .await;
+        let service = PackageService::new(fx.pool.clone());
+        for checksum in [&other, &recorded] {
+            service
+                .create_or_update_from_artifact(
+                    fx.repo_id,
+                    "demo",
+                    "1.0.0",
+                    1,
+                    checksum,
+                    None,
+                    None,
+                )
+                .await
+                .expect("register file");
+        }
+        let listed = vec!["1.0.0".to_string()];
+
+        set_file_deleted_7678(&fx, &recorded, true).await;
+        let recorded_deleted = listed_versions(&fx, "demo").await;
+        let package_listed = package_is_listed(&fx, "demo").await;
+        // The file that is left is held: nothing of the version is servable.
+        set_quarantine(&fx, Some("quarantined"), "NULL").await;
+        let rest_held = listed_versions(&fx, "demo").await;
+        set_quarantine(&fx, None, "NULL").await;
+        set_file_deleted_7678(&fx, &other, true).await;
+        let both_deleted = listed_versions(&fx, "demo").await;
+        set_file_deleted_7678(&fx, &other, false).await;
+
+        let mut purges = Vec::new();
+        for checksum in [&recorded, &other] {
+            sqlx::query("DELETE FROM artifacts WHERE repository_id = $1 AND checksum_sha256 = $2")
+                .bind(fx.repo_id)
+                .bind(checksum)
+                .execute(&fx.pool)
+                .await
+                .expect("purge file");
+            let pruned = prune(&fx, checksum).await;
+            purges.push((pruned.versions_removed, listed_versions(&fx, "demo").await));
+        }
+        let counts = catalog_counts(&fx).await;
+        fx.teardown().await;
+
+        assert_eq!(recorded_deleted, listed, "the other file is still live");
+        assert!(package_listed);
+        assert!(rest_held.is_empty(), "a held file does not list a version");
+        assert!(both_deleted.is_empty(), "no file is live");
+        assert_eq!(purges, vec![(0, listed), (1, vec![])]);
+        assert_eq!(counts, (0, 0), "the last purge removes the catalog rows");
+    }
+
+    /// A Helm `.prov` left behind is not a file that keeps a version listed.
+    #[tokio::test]
+    async fn sidecar_does_not_keep_a_version_listed_7678() {
+        let Some(fx) = tdh::Fixture::setup("local", "helm").await else {
+            return;
+        };
+        let [chart, _prov] =
+            seed_two_files_7678(&fx, "app", ["app-1.0.0.tgz", "app-1.0.0.tgz.prov"]).await;
+        PackageService::new(fx.pool.clone())
+            .create_or_update_from_artifact(fx.repo_id, "app", "1.0.0", 1, &chart, None, None)
+            .await
+            .expect("register chart");
+        let before = listed_versions(&fx, "app").await;
+        set_file_deleted_7678(&fx, &chart, true).await;
+        let after = listed_versions(&fx, "app").await;
+        fx.teardown().await;
+
+        assert_eq!(before, vec!["1.0.0".to_string()]);
+        assert!(after.is_empty(), "only the provenance file is left");
     }
 
     // -- backfill_catalog (DB) ---------------------------------------------
