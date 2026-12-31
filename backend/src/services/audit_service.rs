@@ -1516,6 +1516,18 @@ pub fn totp_audit_entry(action: AuditAction, subject: Uuid) -> AuditEntry {
         .resource(subject)
 }
 
+/// Build the `TOTP_DISABLED` audit entry for an administrator resetting another
+/// user's 2FA (#7669). Same columns as [`totp_audit_entry`], plus the acting
+/// administrator, recorded as in [`password_change_audit_entry`].
+pub fn totp_reset_audit_entry(subject: Uuid, actor: Uuid) -> AuditEntry {
+    totp_audit_entry(AuditAction::TotpDisabled, subject)
+        .actor_id(actor)
+        .details(serde_json::json!({
+            "actor_id": actor.to_string(),
+            "by_admin": true,
+        }))
+}
+
 /// Build an audit entry for a mass session / refresh-token invalidation (#386).
 ///
 /// `subject` is the user whose sessions were invalidated (recorded as
@@ -1525,7 +1537,8 @@ pub fn totp_audit_entry(action: AuditAction, subject: Uuid) -> AuditEntry {
 /// `details.actor_id` and exported as the envelope's `actor.id` via the
 /// envelope-only [`AuditEntry::actor_id`] override. `trigger` is a stable
 /// static label (`"totp_enable"` | `"totp_disable"` | `"password_change"` |
-/// `"password_reset"` | `"force_password_change"`). Pure builder.
+/// `"password_reset"` | `"force_password_change"` | `"totp_reset"`). Pure
+/// builder.
 pub fn sessions_invalidated_audit_entry(subject: Uuid, actor: Uuid, trigger: &str) -> AuditEntry {
     AuditEntry::new(AuditAction::SessionsInvalidated, ResourceType::User)
         .user(subject)
@@ -3396,6 +3409,20 @@ mod tests {
         assert_eq!(entry.action().as_str(), "TOTP_DISABLED");
         assert_eq!(entry.user_id(), Some(subject));
         assert_eq!(entry.resource_id(), Some(subject));
+    }
+
+    #[test]
+    fn test_totp_reset_audit_entry_names_the_admin_7669() {
+        let subject = Uuid::new_v4();
+        let actor = Uuid::new_v4();
+        let entry = totp_reset_audit_entry(subject, actor);
+        assert_eq!(entry.action().as_str(), "TOTP_DISABLED");
+        assert_eq!(entry.user_id(), Some(subject));
+        assert_eq!(entry.resource_id(), Some(subject));
+        assert_eq!(entry.actor_id_override(), Some(actor));
+        let details = entry.details_ref().expect("details present");
+        assert_eq!(details["actor_id"], actor.to_string());
+        assert_eq!(details["by_admin"], true);
     }
 
     #[test]

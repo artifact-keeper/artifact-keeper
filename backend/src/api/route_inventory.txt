@@ -744,6 +744,7 @@ route DELETE /api/v1/users/:id/roles/:role_id admin
 route GET /api/v1/users/:id/tokens metadata-only
 route POST /api/v1/users/:id/tokens write
 route DELETE /api/v1/users/:id/tokens/:token_id write
+route POST /api/v1/users/:id/totp/reset admin
 route GET /api/v1/users/me metadata-only
 route POST /api/v1/users/me/password write
 route GET /api/v1/users/me/tokens metadata-only
