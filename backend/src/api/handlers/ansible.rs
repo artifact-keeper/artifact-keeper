@@ -79,7 +79,7 @@
 //! any non-2xx.
 
 use axum::body::Body;
-use axum::extract::{Multipart, OriginalUri, Path, State};
+use axum::extract::{OriginalUri, Path, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -94,6 +94,7 @@ use sqlx::PgPool;
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::upload_body::{form_read_error, UploadMultipart};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::ansible::AnsibleHandler;
@@ -1650,7 +1651,7 @@ async fn upload_collection(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(repo_key): Path<String>,
     headers: HeaderMap,
-    mut multipart: Multipart,
+    UploadMultipart(mut multipart): UploadMultipart,
 ) -> Result<Response, Response> {
     let user_id = require_auth_basic_scope(auth, "ansible", "write:artifacts")?.user_id;
     let repo = resolve_ansible_repo(&state.db, &repo_key).await?;
@@ -1677,11 +1678,11 @@ async fn upload_collection(
     let mut declared_sha256: Option<String> = None;
     let mut collection_json: Option<serde_json::Value> = None;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Multipart error: {}", e)).into_response())?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        form_read_error(e, |e| {
+            (StatusCode::BAD_REQUEST, format!("Multipart error: {}", e)).into_response()
+        })
+    })? {
         let field_name = field.name().unwrap_or("").to_string();
         if field_name == "file" {
             file_name = field.file_name().map(|s| s.to_string());

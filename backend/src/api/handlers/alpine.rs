@@ -1951,7 +1951,7 @@ async fn upload_package_put(
         String,
     )>,
     headers: HeaderMap,
-    body: Bytes,
+    UploadBody(body): UploadBody,
 ) -> Result<Response, Response> {
     // GHSA-vvc3-h39c-mrq5: enforce token scope before processing.
     let user_id = require_auth_basic_scope(auth, "alpine", "write:artifacts")?.user_id;
