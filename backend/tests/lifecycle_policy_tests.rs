@@ -1773,9 +1773,9 @@ async fn test_tag_pattern_keep_cascades_oci_tags() {
             name: "Keep semver".to_string(),
             description: None,
             policy_type: "tag_pattern_keep".to_string(),
-            // `tag_pattern_keep` matches on `artifacts.name`, which the OCI
-            // handler writes as "{image}:{tag}". Anchor on the colon so the
-            // pattern keys on the tag portion only.
+            // The pattern is matched against the tag and against
+            // `artifacts.name`, which the OCI handler writes as
+            // "{image}:{tag}"; the colon limits it to the start of the tag.
             config: serde_json::json!({"pattern": ":v"}),
             priority: None,
             cron_schedule: None,

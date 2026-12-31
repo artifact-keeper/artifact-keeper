@@ -568,3 +568,144 @@ async fn match_format_limits_execution_to_matching_repositories_2024() {
         .await
         .expect("delete repositories");
 }
+
+// ── tag patterns on container images (#7651) ──────────────────────────────
+
+#[test]
+fn delete_pattern_classification_7651() {
+    for (pattern, expected) in [
+        ("^snapshot-", DeleteTagMatch::Either),
+        ("^(?:dev|snapshot)-", DeleteTagMatch::Either),
+        ("^[[:digit:]]+$", DeleteTagMatch::Either),
+        (":snapshot-", DeleteTagMatch::NameOnly),
+        ("^team/app", DeleteTagMatch::NameOnly),
+        ("^web:(?!release-)", DeleteTagMatch::NameOnly),
+        ("^(?!.*:release-)", DeleteTagMatch::NameOnly),
+        ("^(?!release-)", DeleteTagMatch::Both),
+        ("(?<!-rc)$", DeleteTagMatch::Both),
+        ("^[^p]", DeleteTagMatch::Both),
+        (r"^\D+$", DeleteTagMatch::Both),
+    ] {
+        assert_eq!(DeleteTagMatch::of(pattern), expected, "{pattern}");
+    }
+}
+
+/// #7651: in a container repository the tag pattern types match the tag as
+/// well as `image:tag`. "keep" never deletes more than matching the name
+/// alone, and a "delete" pattern written against the name (with a `:`, a `/`
+/// or a negation) selects nothing it did not select before.
+#[tokio::test]
+async fn tag_patterns_match_the_tag_of_a_container_image_7651() {
+    let Some(pool) = crate::testing::try_pool_with(1).await else {
+        return;
+    };
+    let mut tx = pool.begin().await.expect("begin test transaction");
+    let repo = insert_max_age_test_repository(&mut tx).await;
+    let digest = format!("sha256:{}", "d".repeat(64));
+    let by_digest = format!("web:{digest}");
+    for (image, reference) in [
+        ("web", "release-2.0"),
+        ("web", "snapshot-9"),
+        ("web", "main"),
+        ("release-tool", "1.0"),
+        ("prod/app", "1.0"),
+        ("web", digest.as_str()),
+    ] {
+        artifact_named(
+            &mut tx,
+            repo,
+            &format!("{image}:{reference}"),
+            &format!("v2/{image}/manifests/{reference}"),
+            reference,
+            30,
+        )
+        .await;
+    }
+    let (release, snapshot, main) = ("web:release-2.0", "web:snapshot-9", "web:main");
+    let (tool, prod, by_digest) = ("release-tool:1.0", "prod/app:1.0", by_digest.as_str());
+
+    let mut wrong = Vec::new();
+    for (policy_type, pattern, deleted) in [
+        (
+            "tag_pattern_keep",
+            "^release-",
+            vec![snapshot, main, prod, by_digest],
+        ),
+        (
+            "tag_pattern_keep",
+            ":release-",
+            vec![snapshot, main, tool, prod, by_digest],
+        ),
+        // The names all match, so nothing went before and nothing goes now.
+        ("tag_pattern_keep", "^(?!snapshot-)", vec![]),
+        ("tag_pattern_delete", "^snapshot-", vec![snapshot]),
+        ("tag_pattern_delete", ":snapshot-", vec![snapshot]),
+        (
+            "tag_pattern_delete",
+            "^(?!release-)",
+            vec![snapshot, main, prod, by_digest],
+        ),
+        (
+            "tag_pattern_delete",
+            "^(?!.*prod)",
+            vec![release, snapshot, main, tool, by_digest],
+        ),
+        (
+            "tag_pattern_delete",
+            "^(?!.*:release-).+",
+            vec![snapshot, main, tool, prod, by_digest],
+        ),
+        (
+            "tag_pattern_delete",
+            "^web:(?!release-)",
+            vec![snapshot, main, by_digest],
+        ),
+        (
+            "tag_pattern_delete",
+            "^[^/]+$",
+            vec![release, snapshot, main, tool, by_digest],
+        ),
+        // A digest is not a tag.
+        ("tag_pattern_delete", "^sha256", vec![]),
+    ] {
+        let policy = policy(policy_type, Some(repo), json!({"pattern": pattern}));
+        preview_then_run(&mut tx, &policy).await;
+        let got: std::collections::BTreeSet<String> = sqlx::query_scalar(
+            "SELECT name FROM artifacts WHERE repository_id = $1 AND is_deleted",
+        )
+        .bind(repo)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("deleted names")
+        .into_iter()
+        .collect();
+        let want: std::collections::BTreeSet<String> =
+            deleted.into_iter().map(str::to_string).collect();
+        if got != want {
+            wrong.push(format!("{policy_type} {pattern}: {got:?}"));
+        }
+        sqlx::query("UPDATE artifacts SET is_deleted = false WHERE repository_id = $1")
+            .bind(repo)
+            .execute(&mut *tx)
+            .await
+            .expect("restore fixture");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // Every other format keeps matching the name only.
+    sqlx::query("UPDATE repositories SET format = 'generic' WHERE id = $1")
+        .bind(repo)
+        .execute(&mut *tx)
+        .await
+        .expect("change fixture format");
+    let delete = policy(
+        "tag_pattern_delete",
+        Some(repo),
+        json!({"pattern": "^snapshot-"}),
+    );
+    assert_eq!(
+        preview_then_run(&mut tx, &delete).await.artifacts_matched,
+        0
+    );
+    tx.rollback().await.expect("rollback test transaction");
+}
