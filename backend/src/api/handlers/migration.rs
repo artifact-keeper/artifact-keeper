@@ -1964,11 +1964,12 @@ async fn preview_destinations(
         .map(|r| config.repo_mappings.get(&r.key).unwrap_or(&r.key).clone())
         .collect();
     let sources: Vec<_> = repos.iter().map(|r| r.key.clone()).collect();
-    let existing: HashMap<_, _> = crate::services::migration_service::destination_states(db, &sources, &keys)
-        .await?
-        .into_iter()
-        .map(|row| (row.source_key.clone(), row))
-        .collect();
+    let existing: HashMap<_, _> =
+        crate::services::migration_service::destination_states(db, &sources, &keys)
+            .await?
+            .into_iter()
+            .map(|row| (row.source_key.clone(), row))
+            .collect();
     for (repo, key) in repos.iter_mut().zip(keys) {
         let target_type = RepositoryType::from_artifactory(&repo.repo_type);
         let (decision, visibility) = match existing.get(&repo.key) {
@@ -1990,7 +1991,10 @@ async fn preview_destinations(
             decision: decision.into(),
             visibility,
             permissions_verified: false,
-            reuse_fingerprint: existing.get(&repo.key).filter(|_| decision == "reuse").map(|r| r.fingerprint.clone()),
+            reuse_fingerprint: existing
+                .get(&repo.key)
+                .filter(|_| decision == "reuse")
+                .map(|r| r.fingerprint.clone()),
         });
     }
     Ok(())
@@ -2602,22 +2606,40 @@ mod tests {
             assert_eq!(reused.decision, "reuse");
             assert_eq!(reused.visibility, visibility);
             assert!(!reused.permissions_verified);
-            assert!(check_destination(&pool, "old", &key, previous.as_ref(), true).await.is_err());
+            assert!(
+                check_destination(&pool, "old", &key, previous.as_ref(), true)
+                    .await
+                    .is_err()
+            );
             let approval = reused.reuse_fingerprint.as_ref();
-            check_destination(&pool, "old", &key, approval, false).await.unwrap();
-            assert!(check_destination(&pool, &key, &key, approval, false).await.is_err());
+            check_destination(&pool, "old", &key, approval, false)
+                .await
+                .unwrap();
+            assert!(check_destination(&pool, &key, &key, approval, false)
+                .await
+                .is_err());
             previous = approval.cloned();
             let new = repos[1].destination.as_ref().unwrap();
             assert_eq!(new.decision, "create");
             assert_eq!(new.visibility, "private");
-            check_destination(&pool, &repos[1].key, &new.key, None, true).await.unwrap();
-            assert!(check_destination(&pool, &repos[1].key, &new.key, approval, true).await.is_err());
+            check_destination(&pool, &repos[1].key, &new.key, None, true)
+                .await
+                .unwrap();
+            assert!(
+                check_destination(&pool, &repos[1].key, &new.key, approval, true)
+                    .await
+                    .is_err()
+            );
         }
         config.repo_mappings.clear();
         repos[0].key = key.clone();
-        preview_destinations(&pool, &auth, &config, &mut repos).await.unwrap();
+        preview_destinations(&pool, &auth, &config, &mut repos)
+            .await
+            .unwrap();
         let same = repos[0].destination.as_ref().unwrap();
-        check_destination(&pool, &key, &key, same.reuse_fingerprint.as_ref(), false).await.unwrap();
+        check_destination(&pool, &key, &key, same.reuse_fingerprint.as_ref(), false)
+            .await
+            .unwrap();
         repos[0].repo_type = "proxy".into();
         preview_destinations(&pool, &auth, &config, &mut repos)
             .await

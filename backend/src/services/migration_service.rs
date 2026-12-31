@@ -792,7 +792,9 @@ impl MigrationService {
             .execute(&mut *tx)
             .await?;
             if saved.rows_affected() != 1 {
-                return Err(MigrationError::ConfigError("Migration no longer owns this job".into()));
+                return Err(MigrationError::ConfigError(
+                    "Migration no longer owns this job".into(),
+                ));
             }
         }
         tx.commit().await?;
