@@ -688,6 +688,103 @@ fn canonical_operand(term: &str) -> String {
     sanitize_license_term(term).unwrap_or_else(|| "LicenseRef-NOASSERTION".to_string())
 }
 
+// The line breaks mark a conjunction assembled from separate observations.
+// The expression still uses ordinary SPDX syntax when its operands do.
+const JOINED_LICENSE_START: &str = "(\n";
+const JOINED_LICENSE_END: &str = "\n)";
+const NON_SPDX_LICENSE_LIST: &str = "License declarations: ";
+
+/// Recover the individual declarations in merged inventory, or the original
+/// license field when it carries one declaration.
+pub(crate) fn license_declarations(license: &str) -> Vec<std::borrow::Cow<'_, str>> {
+    let license = license.trim();
+    if let Some(terms) = license
+        .strip_prefix(JOINED_LICENSE_START)
+        .and_then(|body| body.strip_suffix(JOINED_LICENSE_END))
+        .and_then(parenthesized_declarations)
+    {
+        return terms.into_iter().map(std::borrow::Cow::Borrowed).collect();
+    }
+    if let Some(terms) = license
+        .strip_prefix(NON_SPDX_LICENSE_LIST)
+        .and_then(|list| serde_json::from_str::<Vec<String>>(list).ok())
+        .filter(|terms| !terms.is_empty())
+    {
+        return terms.into_iter().map(std::borrow::Cow::Owned).collect();
+    }
+    vec![std::borrow::Cow::Borrowed(license)]
+}
+
+/// Join independent observations as a conjunction, keeping the boundaries
+/// of each observation for exact policy rules and SPDX choices. Unbalanced
+/// source text uses a lossless array so it cannot change the grouping of a
+/// neighboring declaration.
+pub(crate) fn join_license_declarations<'a>(
+    terms: impl IntoIterator<Item = std::borrow::Cow<'a, str>>,
+) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let terms: Vec<_> = terms
+        .into_iter()
+        .filter(|term| !term.is_empty() && seen.insert(term.clone()))
+        .collect();
+    if terms.is_empty() {
+        return None;
+    }
+    if terms.len() == 1
+        && !terms[0].starts_with(JOINED_LICENSE_START)
+        && !terms[0].starts_with(NON_SPDX_LICENSE_LIST)
+    {
+        return terms.into_iter().next().map(std::borrow::Cow::into_owned);
+    }
+    if terms.iter().any(|term| !balanced_license_parentheses(term)) {
+        let list = serde_json::to_string(&terms).expect("serializing license text");
+        return Some(format!("{NON_SPDX_LICENSE_LIST}{list}"));
+    }
+    Some(format!(
+        "{JOINED_LICENSE_START}({}){JOINED_LICENSE_END}",
+        terms.join(") AND (")
+    ))
+}
+
+fn balanced_license_parentheses(license: &str) -> bool {
+    let mut depth = 0usize;
+    for byte in license.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return false,
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+fn parenthesized_declarations(mut license: &str) -> Option<Vec<&str>> {
+    let mut terms = Vec::new();
+    loop {
+        let body = license.strip_prefix('(')?;
+        let mut depth = 0usize;
+        let end = body.bytes().position(|byte| match byte {
+            b'(' => {
+                depth += 1;
+                false
+            }
+            b')' if depth == 0 => true,
+            b')' => {
+                depth -= 1;
+                false
+            }
+            _ => false,
+        })?;
+        terms.push(&body[..end]);
+        let rest = &body[end + 1..];
+        if rest.is_empty() {
+            return Some(terms);
+        }
+        license = rest.strip_prefix(" AND ")?;
+    }
+}
+
 /// Where a package's declared license stands against a policy's lists.
 /// Ordered worst first, so `AND` is a minimum and `OR`, short of a denial, a
 /// maximum.
@@ -745,6 +842,25 @@ fn term_standing(term: &str, denied: &[String], allowed: &[String]) -> LicenseSt
 /// denylist does not depend on the declaration being tidy; otherwise it is
 /// compared whole, as before.
 pub fn license_standing(license: &str, denied: &[String], allowed: &[String]) -> LicenseStanding {
+    let license = license.trim();
+    if listed(denied, license) {
+        return LicenseStanding::Denied;
+    }
+    if listed(allowed, license) {
+        return LicenseStanding::Accepted;
+    }
+    license_declarations(license)
+        .iter()
+        .map(|term| single_license_standing(term, denied, allowed))
+        .min()
+        .unwrap_or(LicenseStanding::Unlisted)
+}
+
+fn single_license_standing(
+    license: &str,
+    denied: &[String],
+    allowed: &[String],
+) -> LicenseStanding {
     let license = license.trim();
     if listed(denied, license) {
         return LicenseStanding::Denied;
@@ -868,6 +984,27 @@ impl<'t> StandingEvaluator<'_, 't> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merged_license_declarations_preserve_opaque_text_and_exact_rules() {
+        use std::borrow::Cow;
+
+        let opaque = "Commercial License (unbalanced";
+        let joined = join_license_declarations([Cow::Borrowed("MIT"), Cow::Borrowed(opaque)])
+            .expect("two license declarations");
+        assert_eq!(license_declarations(&joined), ["MIT", opaque]);
+        assert_eq!(
+            license_standing(&joined, &[opaque.into()], &[]),
+            LicenseStanding::Denied
+        );
+
+        let source = join_license_declarations([Cow::Borrowed(joined.as_str())]).unwrap();
+        assert_eq!(license_declarations(&source), [joined.as_str()]);
+        assert_eq!(
+            license_standing(&source, &[joined], &[]),
+            LicenseStanding::Denied
+        );
+    }
 
     /// #6379: only a compound expression without `OR`, within the input
     /// cap, is kept; whitespace is normalised.
