@@ -475,6 +475,11 @@ complete() {
   local label="$1" want="$2" event="$3" code="$4" backend="$5" rust="$6"; shift 6
   local -a envs=()
   while IFS= read -r k; do [ -n "$k" ] && envs+=("$k=success"); done < "$WORK/results.txt"
+  if [[ "$event" == merge_group ]]; then
+    envs+=(RESULT_DETECT_CHANGES=skipped EDGE_TLS_CHANGED= RESULT_EDGE_TLS=skipped)
+  else
+    envs+=(EDGE_TLS_CHANGED=false RESULT_EDGE_TLS=skipped)
+  fi
   envs+=("$@")
   local rc=0
   # From the repository root, as the job runs it: the step calls
@@ -588,6 +593,13 @@ complete "Rust jobs ran: contract tests skipped -> passes"           0 pull_requ
 complete "Rust jobs ran, contract tests somehow red -> fails"        1 pull_request true true true WORKFLOW_CONTRACTS=true RESULT_WORKFLOW_CONTRACTS=failure
 complete "proven push: contract tests skipped -> passes"             0 push true true false "${SKIP_RUST[@]}" RESULT_VERSION_PIN=skipped WORKFLOW_CONTRACTS=false RESULT_WORKFLOW_CONTRACTS=skipped
 complete "docs-only PR: contract tests skipped -> passes"            0 pull_request false false false "${SKIP_RUST[@]}" RESULT_SHELL=skipped RESULT_SECURITY=skipped WORKFLOW_CONTRACTS=false RESULT_WORKFLOW_CONTRACTS=skipped
+
+echo "ci.yml CI Complete: edge TLS smoke"
+complete "edge TLS changed: green smoke passes" 0 pull_request true false true EDGE_TLS_CHANGED=true RESULT_EDGE_TLS=success
+complete "edge TLS changed: failed smoke blocks" 1 pull_request true false true EDGE_TLS_CHANGED=true RESULT_EDGE_TLS=failure
+complete "edge TLS changed: skipped smoke blocks" 1 pull_request true false true EDGE_TLS_CHANGED=true RESULT_EDGE_TLS=skipped
+complete "edge TLS filter failed: skip blocks" 1 pull_request true false true RESULT_DETECT_CHANGES=failure EDGE_TLS_CHANGED=
+complete "edge TLS filter skipped outside merge group: blocks" 1 pull_request true false true RESULT_DETECT_CHANGES=skipped EDGE_TLS_CHANGED=
 
 echo "ci.yml CI Complete: the Security Audit rule"
 NOPIN=(RESULT_VERSION_PIN=skipped RESULT_COVERAGE=skipped)
