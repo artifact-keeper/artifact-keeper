@@ -610,6 +610,18 @@ impl MigrationWorker {
             tracing::error!(job_id = %job_id, error = %why, "Invalid repo_mappings; aborting job");
             return Err(MigrationError::ConfigError(why));
         }
+        use crate::services::migration_service::check_destination;
+        let mut approvals = config.approved_destinations.clone();
+        if !self.config.dry_run {
+            // Validate the entire plan before provisioning even its first new
+            // destination. Resuming a job runs this preflight again.
+            for repo in &plan.resolved {
+                check_destination(
+                    &self.db, &repo.source_key, &repo.target_key,
+                    approvals.get(&repo.source_key), true,
+                ).await?;
+            }
+        }
         for missing_key in &plan.missing {
             tracing::error!(
                 job_id = %job_id, repo = %missing_key,
@@ -634,7 +646,7 @@ impl MigrationWorker {
         // correlated to the migrated AK members. Collected here and wired up
         // *after* the whole provisioning loop so every possible member repo
         // already exists, regardless of source ordering (issue #2783).
-        let mut virtual_members_to_wire: Vec<(String, Vec<String>)> = Vec::new();
+        let mut virtual_members_to_wire: Vec<(String, String, Vec<String>)> = Vec::new();
         // Count repos that were successfully provisioned (reused or created),
         // including virtual repos that are provisioned but never transferred.
         // A group-only job therefore does not trip the "nothing to process"
@@ -664,7 +676,7 @@ impl MigrationWorker {
                             .unwrap_or_else(|| m.clone())
                     })
                     .collect();
-                virtual_members_to_wire.push((migration_config.target_key.clone(), mapped_members));
+                virtual_members_to_wire.push((migration_config.source_key.clone(), migration_config.target_key.clone(), mapped_members));
             }
             // Skip if a repo with the same key already exists with a
             // compatible type+format; recreate would be ambiguous and
@@ -681,6 +693,12 @@ impl MigrationWorker {
             if conflict.has_conflict {
                 match conflict.conflict_type {
                     Some(ConflictType::SameKey) => {
+                        if !self.config.dry_run {
+                            check_destination(
+                                &self.db, &migration_config.source_key, &migration_config.target_key,
+                                approvals.get(&migration_config.source_key), false,
+                            ).await?;
+                        }
                         // A rename lands in a repo the operator didn't name, so
                         // say whose artifacts are about to join it.
                         if migration_config.target_key != migration_config.source_key {
@@ -739,12 +757,16 @@ impl MigrationWorker {
                 // backend; without this they fall back to the column default
                 // `filesystem`, stranding cloud deployments' artifacts (#2336).
                 let backend = self.storage_registry.default_backend();
+                if approvals.contains_key(&migration_config.source_key) {
+                    return Err(MigrationError::ConfigError("Approved destination disappeared".into()));
+                }
                 match self
                     .migration_service
-                    .create_repository(&migration_config, &self.config.staging_path, backend)
+                    .provision_destination(&migration_config, &self.config.staging_path, backend, Some(job_id))
                     .await
                 {
-                    Ok(_) => {
+                    Ok((_, fingerprint)) => {
+                        approvals.insert(migration_config.source_key.clone(), fingerprint);
                         provisioned_repos += 1;
                         tracing::info!(
                             job_id = %job_id, repo = %migration_config.target_key,
@@ -787,7 +809,7 @@ impl MigrationWorker {
         // in source order; members that never migrated are skipped (not written as
         // dangling references). Without this the migrated virtual repo has zero
         // members and both the API and the UI error out over it (issue #2783).
-        for (virtual_key, member_names) in &virtual_members_to_wire {
+        for (source_key, virtual_key, member_names) in &virtual_members_to_wire {
             if self.config.dry_run {
                 tracing::info!(
                     job_id = %job_id, repo = %virtual_key, members = ?member_names,
@@ -795,6 +817,7 @@ impl MigrationWorker {
                 );
                 continue;
             }
+            check_destination(&self.db, source_key, virtual_key, approvals.get(source_key), false).await?;
             match self
                 .migration_service
                 .correlate_virtual_repo_members(virtual_key, member_names)
@@ -862,6 +885,11 @@ impl MigrationWorker {
             }
 
             if include_artifacts {
+                if !self.config.dry_run {
+                    check_destination(
+                        &self.db, &keys.source, &keys.target, approvals.get(&keys.source), false,
+                    ).await?;
+                }
                 // Storage is resolved for the destination (target) repo.
                 let repo_storage = match self.storage_for_repo(keys.target.as_str()).await {
                     // A dry run doesn't create the destination, so there is no

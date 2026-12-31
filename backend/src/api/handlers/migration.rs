@@ -1290,6 +1290,9 @@ async fn create_migration(
         )));
     }
 
+    if !req.config.approved_destinations.is_empty() {
+        auth.require_unscoped_admin("migration destination approvals")?;
+    }
     let config_json = serde_json::to_value(&req.config)?;
 
     // A job may only be created against a connection the caller owns (admins:
@@ -1938,6 +1941,8 @@ pub struct DestinationPreview {
     pub visibility: String,
     /// Matching type and format say nothing about effective ACLs.
     pub permissions_verified: bool,
+    /// Set only for a compatible existing repository.
+    pub reuse_fingerprint: Option<String>,
 }
 
 /// Resolve all destinations in one read. Keep installation metadata out of
@@ -1958,27 +1963,22 @@ async fn preview_destinations(
         .iter()
         .map(|r| config.repo_mappings.get(&r.key).unwrap_or(&r.key).clone())
         .collect();
-    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT key, repo_type::text, format::text, visibility::text \
-         FROM repositories WHERE key = ANY($1::text[])",
-    )
-    .bind(&keys)
-    .fetch_all(db)
-    .await?;
-    let existing: HashMap<_, _> = rows
+    let sources: Vec<_> = repos.iter().map(|r| r.key.clone()).collect();
+    let existing: HashMap<_, _> = crate::services::migration_service::destination_states(db, &sources, &keys)
+        .await?
         .into_iter()
-        .map(|(key, kind, format, visibility)| (key, (kind, format, visibility)))
+        .map(|row| (row.source_key.clone(), row))
         .collect();
     for (repo, key) in repos.iter_mut().zip(keys) {
         let target_type = RepositoryType::from_artifactory(&repo.repo_type);
-        let (decision, visibility) = match existing.get(&key) {
-            Some((kind, format, visibility)) => {
+        let (decision, visibility) = match existing.get(&repo.key) {
+            Some(row) => {
                 let compatible = target_type
-                    .is_some_and(|t| t.to_artifact_keeper() == kind.as_str())
+                    .is_some_and(|t| t.to_artifact_keeper() == row.kind.as_str())
                     && MigrationService::target_repository_format(&repo.package_type)
-                        == format.to_lowercase();
+                        == row.format.to_lowercase();
                 let decision = if compatible { "reuse" } else { "conflict" };
-                (decision, visibility.clone())
+                (decision, row.visibility.clone())
             }
             None if target_type.is_none() || repo.compatibility == "unsupported" => {
                 ("conflict", "unknown".to_string())
@@ -1990,6 +1990,7 @@ async fn preview_destinations(
             decision: decision.into(),
             visibility,
             permissions_verified: false,
+            reuse_fingerprint: existing.get(&repo.key).filter(|_| decision == "reuse").map(|r| r.fingerprint.clone()),
         });
     }
     Ok(())
@@ -2584,6 +2585,8 @@ mod tests {
             .unwrap();
         assert!(repos.iter().all(|r| r.destination.is_none()));
         auth.is_admin = true;
+        use crate::services::migration_service::check_destination;
+        let mut previous = None;
         for visibility in ["private", "public"] {
             sqlx::query("UPDATE repositories SET visibility = $1::text::repository_visibility WHERE id = $2")
                 .bind(visibility)
@@ -2599,11 +2602,22 @@ mod tests {
             assert_eq!(reused.decision, "reuse");
             assert_eq!(reused.visibility, visibility);
             assert!(!reused.permissions_verified);
+            assert!(check_destination(&pool, "old", &key, previous.as_ref(), true).await.is_err());
+            let approval = reused.reuse_fingerprint.as_ref();
+            check_destination(&pool, "old", &key, approval, false).await.unwrap();
+            assert!(check_destination(&pool, &key, &key, approval, false).await.is_err());
+            previous = approval.cloned();
             let new = repos[1].destination.as_ref().unwrap();
             assert_eq!(new.decision, "create");
             assert_eq!(new.visibility, "private");
+            check_destination(&pool, &repos[1].key, &new.key, None, true).await.unwrap();
+            assert!(check_destination(&pool, &repos[1].key, &new.key, approval, true).await.is_err());
         }
-        repos[0].key = key;
+        config.repo_mappings.clear();
+        repos[0].key = key.clone();
+        preview_destinations(&pool, &auth, &config, &mut repos).await.unwrap();
+        let same = repos[0].destination.as_ref().unwrap();
+        check_destination(&pool, &key, &key, same.reuse_fingerprint.as_ref(), false).await.unwrap();
         repos[0].repo_type = "proxy".into();
         preview_destinations(&pool, &auth, &config, &mut repos)
             .await
@@ -4246,6 +4260,7 @@ mod tests {
         MigrationReportResponse,
         AssessmentResult,
         RepositoryAssessment,
+        DestinationPreview,
     ))
 )]
 pub struct MigrationApiDoc;

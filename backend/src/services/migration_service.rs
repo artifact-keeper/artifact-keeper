@@ -222,6 +222,45 @@ pub async fn pause_jobs_on_shutdown(db: PgPool, owner: &str) {
     }
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct DestinationState {
+    pub source_key: String,
+    pub id: Uuid,
+    pub kind: String,
+    pub format: String,
+    pub visibility: String,
+    pub fingerprint: String,
+}
+
+pub(crate) async fn destination_states(
+    db: &PgPool,
+    sources: &[String],
+    targets: &[String],
+) -> Result<Vec<DestinationState>, sqlx::Error> {
+    sqlx::query_as(include_str!("migration_destinations.sql"))
+        .bind(sources)
+        .bind(targets)
+        .fetch_all(db)
+        .await
+}
+
+pub(crate) async fn check_destination(
+    db: &PgPool,
+    source: &str,
+    target: &str,
+    approved: Option<&String>,
+    allow_create: bool,
+) -> Result<(), MigrationError> {
+    let current = destination_states(db, &[source.to_owned()], &[target.to_owned()]).await?;
+    match (current.first(), approved) {
+        (None, None) if allow_create => Ok(()),
+        (Some(state), Some(expected)) if state.fingerprint == *expected => Ok(()),
+        _ => Err(MigrationError::ConfigError(format!(
+            "Destination for '{source}' requires a new assessment and explicit reuse approval"
+        ))),
+    }
+}
+
 /// Migration service for orchestrating the migration process
 pub struct MigrationService {
     db: PgPool,
@@ -646,6 +685,19 @@ impl MigrationService {
         storage_base: &str,
         storage_backend: &str,
     ) -> Result<Uuid, MigrationError> {
+        self.provision_destination(config, storage_base, storage_backend, None)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    /// Keep a private repository and the job's resume fingerprint atomic.
+    pub(crate) async fn provision_destination(
+        &self,
+        config: &RepositoryMigrationConfig,
+        storage_base: &str,
+        storage_backend: &str,
+        job: Option<Uuid>,
+    ) -> Result<(Uuid, String), MigrationError> {
         // Check compatibility
         if config.format_compatibility == FormatCompatibility::Unsupported {
             return Err(MigrationError::ConfigError(format!(
@@ -700,10 +752,11 @@ impl MigrationService {
         // otherwise it falls back to the column default `filesystem` (#2336).
         let storage_path =
             Self::build_storage_path(storage_backend, storage_base, &config.target_key);
+        let mut tx = self.db.begin().await?;
         let repo_id: (Uuid,) = sqlx::query_as(
             r#"
-            INSERT INTO repositories (key, name, description, format, repo_type, storage_path, storage_backend, upstream_url)
-            VALUES ($1, $2, $3, $4::repository_format, $5::repository_type, $6, $7, $8)
+            INSERT INTO repositories (key, name, description, format, repo_type, storage_path, storage_backend, upstream_url, visibility)
+            VALUES ($1, $2, $3, $4::repository_format, $5::repository_type, $6, $7, $8, 'private')
             RETURNING id
             "#,
         )
@@ -715,10 +768,35 @@ impl MigrationService {
         .bind(&storage_path)
         .bind(storage_backend)
         .bind(&config.upstream_url)
-        .fetch_one(&self.db)
+        .fetch_one(&mut *tx)
         .await?;
 
-        Ok(repo_id.0)
+        let row: DestinationState = sqlx::query_as(include_str!("migration_destinations.sql"))
+            .bind(std::slice::from_ref(&config.source_key))
+            .bind(std::slice::from_ref(&config.target_key))
+            .fetch_one(&mut *tx)
+            .await?;
+        if row.id != repo_id.0 || row.visibility != "private" {
+            return Err(MigrationError::ConfigError("Unexpected destination".into()));
+        }
+        if let Some(job) = job {
+            let saved = sqlx::query(
+                "UPDATE migration_jobs SET config = jsonb_set(config, '{approved_destinations}', \
+                 COALESCE(config->'approved_destinations', '{}'::jsonb) || jsonb_build_object($2::text, $3::text)) \
+                 WHERE id = $1 AND status = 'running' AND ($4::uuid IS NULL OR claim_token = $4)",
+            )
+            .bind(job)
+            .bind(&config.source_key)
+            .bind(&row.fingerprint)
+            .bind(self.claim_token)
+            .execute(&mut *tx)
+            .await?;
+            if saved.rows_affected() != 1 {
+                return Err(MigrationError::ConfigError("Migration no longer owns this job".into()));
+            }
+        }
+        tx.commit().await?;
+        Ok((repo_id.0, row.fingerprint))
     }
 
     /// Resolve virtual repository references (ensure members exist)

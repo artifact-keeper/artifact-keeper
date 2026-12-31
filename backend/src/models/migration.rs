@@ -131,6 +131,10 @@ pub struct MigrationConfig {
     /// sources may not map onto one target.
     #[serde(default)]
     pub repo_mappings: std::collections::HashMap<String, String>,
+    /// Source key to destination fingerprint returned by the assessment.
+    /// Existing destinations always need explicit administrator approval.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub approved_destinations: std::collections::HashMap<String, String>,
     #[serde(default = "default_true")]
     pub include_users: bool,
     #[serde(default = "default_true")]
