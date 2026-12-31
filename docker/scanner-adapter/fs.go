@@ -41,8 +41,12 @@ type FsScanResult struct {
 // The backend already hardens the workspace before tarring, but the adapter
 // stays defensive about the archive it executes trivy over:
 //   - entries whose cleaned path escapes dst (absolute or `..`) are rejected;
-//   - symlinks, hardlinks, and device nodes are skipped (trivy only needs the
-//     regular files carrying package DBs / lockfiles);
+//   - regular and GNU sparse files are written whole, holes as zeros;
+//   - symlinks, device nodes and FIFOs are skipped: they carry no content, and
+//     `trivy filesystem` reads only regular files (a link's target is scanned
+//     at its own path);
+//   - any other entry type is an error. Skipping it would leave a file out of
+//     the scan, and the scan would look clean;
 //   - the stream is size-bounded upstream by http.MaxBytesReader, and since
 //     the tar is uncompressed the extracted tree cannot exceed the body cap.
 //
@@ -87,7 +91,9 @@ func untarWorkspaceOpts(r io.Reader, dst string, dropRootGit bool) error {
 			if err := os.MkdirAll(target, 0o700); err != nil {
 				return fmt.Errorf("create dir %q: %w", name, err)
 			}
-		case tar.TypeReg:
+		// Backends before the whole-file upload send a file with holes as a GNU
+		// sparse entry; the reader fills the holes with zeros.
+		case tar.TypeReg, tar.TypeGNUSparse:
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return fmt.Errorf("create parent of %q: %w", name, err)
 			}
@@ -104,9 +110,12 @@ func untarWorkspaceOpts(r io.Reader, dst string, dropRootGit bool) error {
 			if err := f.Close(); err != nil {
 				return fmt.Errorf("close file %q: %w", name, err)
 			}
-		default:
-			// Symlinks / hardlinks / devices: skipped, never materialized.
+		case tar.TypeSymlink, tar.TypeChar, tar.TypeBlock, tar.TypeFifo, tar.TypeXGlobalHeader:
+			// No file content to scan; never materialized.
 			continue
+		default:
+			// Hard links included: the name stands for a file's content.
+			return fmt.Errorf("tar entry %q has unsupported type %q", hdr.Name, hdr.Typeflag)
 		}
 	}
 }

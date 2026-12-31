@@ -1155,6 +1155,9 @@ pub(crate) fn tar_workspace_capped(
     })?;
     let mut builder = tar::Builder::new(spool);
     builder.follow_symlinks(false);
+    // Send files with holes whole: older adapters do not store GNU sparse
+    // entries.
+    builder.sparse(false);
     let mut total_bytes: u64 = 0;
 
     for entry in walkdir::WalkDir::new(dir).follow_links(false) {
@@ -2229,6 +2232,34 @@ mod tests {
             .collect();
         assert!(names.iter().any(|n| n == "nested/go.sum"), "{names:?}");
         assert!(names.iter().any(|n| n == "Cargo.lock"), "{names:?}");
+    }
+
+    /// A file with holes is archived whole, as a regular entry.
+    #[test]
+    fn test_tar_workspace_sends_sparse_files_as_regular_entries() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        const HOLE: u64 = 4 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = std::fs::File::create(dir.path().join("Packages.db")).unwrap();
+        file.write_all(b"head").unwrap();
+        file.seek(SeekFrom::Start(HOLE)).unwrap();
+        file.write_all(b"tail").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let spool =
+            tar_workspace_capped(dir.path(), &std::env::temp_dir(), 16 * 1024 * 1024).unwrap();
+
+        let mut archive = tar::Archive::new(spool.reopen().unwrap());
+        let mut entries = archive.entries().unwrap();
+        let mut entry = entries.next().expect("the file is archived").unwrap();
+        assert_eq!(entry.header().entry_type(), tar::EntryType::Regular);
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content).unwrap();
+        assert_eq!(content.len() as u64, HOLE + 4);
+        assert!(content.starts_with(b"head"));
+        assert!(content.ends_with(b"tail"));
     }
 
     /// Over-cap workspaces degrade to `not_applicable` (availability guard):
