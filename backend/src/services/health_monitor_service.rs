@@ -743,14 +743,36 @@ impl HealthMonitorService {
     }
 
     /// Suppress alerts for a service until a given time.
-    pub async fn suppress_alerts(&self, service_name: &str, until: DateTime<Utc>) -> Result<()> {
-        sqlx::query("UPDATE alert_state SET suppressed_until = $2 WHERE service_name = $1")
+    pub async fn suppress_alerts_as(
+        &self,
+        service_name: &str,
+        until: DateTime<Utc>,
+        actor: uuid::Uuid,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        use super::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
+        let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+        if reason.is_some_and(|r| r.chars().count() > 512) {
+            return Err(AppError::Validation("Suppression reason exceeds 512 characters".into()));
+        }
+        let mut tx = self.db.begin().await?;
+        let changed = sqlx::query("UPDATE alert_state SET suppressed_until = $2 WHERE service_name = $1")
             .bind(service_name)
             .bind(until)
-            .execute(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
+            .execute(&mut *tx)
+            .await?;
+        if changed.rows_affected() == 0 {
+            return Ok(());
+        }
+        let entry = AuditEntry::new(AuditAction::AlertSuppressed, ResourceType::Monitoring)
+            .user(actor)
+            .details(serde_json::json!({
+                "service": service_name, "until": until, "reason": reason,
+                "duration_seconds": (until - Utc::now()).num_seconds().max(0),
+            }));
+        AuditService::insert_batch_rows_on(&mut *tx, std::slice::from_ref(&entry)).await?;
+        tx.commit().await?;
+        super::audit_export::emit_entry(&entry);
         Ok(())
     }
 

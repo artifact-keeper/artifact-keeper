@@ -278,6 +278,7 @@ pub(crate) async fn run_storage_gc_tick_follow_on(
     }
     match service.run_blob_gc_mark(blob_gc_dry_run_this_tick).await {
         Ok(result) => {
+            service.audit_run(&result, None, None, "blob_mark").await;
             if result.dry_run && result.storage_keys_deleted > 0 {
                 tracing::info!(
                     "Blob GC (dry-run): would mark {} orphan blobs pending deletion \
@@ -311,6 +312,7 @@ pub(crate) async fn run_storage_gc_tick_follow_on(
         .await
     {
         Ok(result) => {
+            service.audit_run(&result, None, None, "blob_sweep").await;
             if result.dry_run && result.storage_keys_deleted > 0 {
                 tracing::info!(
                     "Blob GC (dry-run): would sweep {} marked blob objects, {} bytes \
@@ -1644,20 +1646,18 @@ impl ScheduledJob for UploadCleanupJob {
     async fn tick(&mut self) {
         tracing::debug!("Cleaning up expired upload sessions");
 
-        match crate::services::upload_service::UploadService::cleanup_expired(
+        let sessions = match crate::services::upload_service::UploadService::cleanup_expired(
             &self.db,
             &self.registry,
         )
         .await
         {
-            Ok(count) if count > 0 => {
-                tracing::info!("Cleaned up {} expired upload sessions", count);
-            }
+            Ok(count) => Some(count),
             Err(e) => {
                 tracing::warn!("Upload session cleanup failed: {}", e);
+                None
             }
-            _ => {}
-        }
+        };
 
         let scratch = std::path::Path::new(&self.storage_path).join(".uploads");
         let stale_scratch =
@@ -1689,6 +1689,16 @@ impl ScheduledJob for UploadCleanupJob {
             crate::api::handlers::incus::sweep_orphan_staging_files(&self.storage_path, 24).await;
         if swept > 0 {
             tracing::info!("Swept {} orphaned incus staging file(s)", swept);
+        }
+        use crate::services::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
+        let entry = AuditEntry::new(AuditAction::CleanupRun, ResourceType::Maintenance)
+            .details(serde_json::json!({
+                "expired_sessions": sessions, "assembly_scratch": stale_scratch,
+                "generic_staging": stale_staging, "incus_staging": swept,
+            }))
+            .system_actor("system:upload_cleanup");
+        if let Err(e) = AuditService::new(self.db.clone()).log(entry).await {
+            tracing::warn!(error = %e, "Failed to audit scheduled upload cleanup");
         }
     }
 }

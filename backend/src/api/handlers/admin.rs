@@ -2582,6 +2582,15 @@ pub async fn run_cleanup(
             sweep_orphan_staging_files(&state.config.storage_path, 24).await;
     }
 
+    use crate::services::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
+    let entry = AuditEntry::new(AuditAction::CleanupRun, ResourceType::Maintenance)
+        .user(auth.user_id)
+        .details(serde_json::json!({
+            "audit_requested": request.cleanup_audit_logs.unwrap_or(false),
+            "retention_days": settings.audit_retention_days,
+            "counts": &result,
+        }));
+    AuditService::new(state.db.clone()).log(entry).await?;
     Ok(Json(result))
 }
 

@@ -45,6 +45,10 @@ pub enum AuditAction {
     ArtifactPurged,
 
     // System operations
+    AlertSuppressed,
+    HealthCheckRun,
+    StorageGcRun,
+    CleanupRun,
     AuditLogsDeleted,
     BackupStarted,
     BackupCompleted,
@@ -394,6 +398,10 @@ impl AuditAction {
             AuditAction::PeerUnregistered => "PEER_UNREGISTERED",
             AuditAction::PeerSyncStarted => "PEER_SYNC_STARTED",
             AuditAction::PeerSyncCompleted => "PEER_SYNC_COMPLETED",
+            AuditAction::AlertSuppressed => "ALERT_SUPPRESSED",
+            AuditAction::HealthCheckRun => "HEALTH_CHECK_RUN",
+            AuditAction::StorageGcRun => "STORAGE_GC_RUN",
+            AuditAction::CleanupRun => "CLEANUP_RUN",
             AuditAction::AuditLogsDeleted => "AUDIT_LOGS_DELETED",
             AuditAction::SettingChanged => "SETTING_CHANGED",
             AuditAction::PluginInstalled => "PLUGIN_INSTALLED",
@@ -509,6 +517,9 @@ impl AuditAction {
 /// Resource types for audit logging
 #[derive(Debug, Clone, Copy)]
 pub enum ResourceType {
+    Monitoring,
+    Storage,
+    Maintenance,
     AuditLog,
     User,
     Repository,
@@ -545,6 +556,9 @@ impl ResourceType {
             ResourceType::ApiToken => "api_token",
             ResourceType::PeerInstance => "peer_instance",
             ResourceType::Backup => "backup",
+            ResourceType::Monitoring => "monitoring",
+            ResourceType::Maintenance => "maintenance",
+            ResourceType::Storage => "storage",
             ResourceType::AuditLog => "audit_log",
             ResourceType::Setting => "setting",
             ResourceType::Plugin => "plugin",
@@ -1291,15 +1305,15 @@ impl AuditService {
         self.cleanup_as(retention_days, None).await
     }
 
-    pub(crate) async fn cleanup_as(&self, retention_days: i32, actor: Option<Uuid>) -> Result<u64> {
+    pub(crate) async fn cleanup_as(
+        &self,
+        retention_days: i32,
+        actor: Option<Uuid>,
+    ) -> Result<u64> {
         if retention_days <= 0 {
             return Ok(0);
         }
-        let mut tx = self
-            .db
-            .begin()
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let mut tx = self.db.begin().await.map_err(|e| AppError::Database(e.to_string()))?;
         let result = sqlx::query!(
             "DELETE FROM audit_log WHERE created_at < NOW() - make_interval(days => $1)",
             retention_days

@@ -123,10 +123,7 @@ pub async fn apply_retention(
             report.interrupted = true;
             break;
         }
-        let mut tx = db
-            .begin()
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
+        let mut tx = db.begin().await.map_err(|e| AppError::Database(e.to_string()))?;
         let deleted = sqlx::query(
             "DELETE FROM audit_log WHERE id IN ( \
                  SELECT id FROM audit_log \
