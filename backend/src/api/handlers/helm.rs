@@ -22,7 +22,7 @@
 //! suffix lookup the chart itself uses.
 
 use axum::body::Body;
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Path, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -33,6 +33,7 @@ use sqlx::{PgPool, Row};
 use tracing::info;
 
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::upload_body::{form_read_error, UploadMultipart};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::formats::helm::{generate_index_yaml, ChartYaml, HelmHandler, HelmIndex};
@@ -994,7 +995,7 @@ async fn upload_chart(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(repo_key): Path<String>,
     headers: HeaderMap,
-    mut multipart: Multipart,
+    UploadMultipart(mut multipart): UploadMultipart,
 ) -> Result<Response, Response> {
     // Authenticate
     // GHSA-vvc3-h39c-mrq5: enforce token scope before processing.
@@ -1022,7 +1023,9 @@ async fn upload_chart(
         crate::services::artifact_service::ContentDigests,
     )> = None;
     while let Some(field) = multipart.next_field().await.map_err(|e| {
-        (StatusCode::BAD_REQUEST, format!("Invalid multipart: {}", e)).into_response()
+        form_read_error(e, |e| {
+            (StatusCode::BAD_REQUEST, format!("Invalid multipart: {}", e)).into_response()
+        })
     })? {
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {

@@ -2,7 +2,7 @@
 
 use axum::{
     body::{Body, Bytes},
-    extract::{Extension, Multipart, Path, Query, State},
+    extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
@@ -28,6 +28,7 @@ use crate::api::handlers::last_promotion::{
 };
 use crate::api::handlers::projects;
 use crate::api::handlers::proxy_helpers;
+use crate::api::handlers::upload_body::{form_read_error, UploadMultipart};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
@@ -1117,6 +1118,12 @@ pub fn download_router() -> Router<SharedState> {
     Router::new().route("/:key/download/*path", get(download_artifact))
 }
 
+/// Body limit of the two routes that take a list of up to 10,000 entries (the
+/// cache-seed manifest and the conda allowlist): about 400 bytes per entry,
+/// several times a long path or a package name with a version spec. Every
+/// other JSON route here keeps the control-route default.
+pub(crate) const LIST_BODY_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+
 /// Create repository routes (excluding the download route, which has
 /// stricter per-IP rate limiting; see [`download_router`] and #1053).
 pub fn router() -> Router<SharedState> {
@@ -1168,7 +1175,10 @@ pub fn router() -> Router<SharedState> {
         // an already-evicted path still returns 200.
         .route("/:key/cache/invalidate", post(invalidate_cache))
         // Seed a Remote's proxy cache from a manifest, as a resumable job (#5284)
-        .route("/:key/cache/seed", post(cache_seed::start_cache_seed))
+        .route(
+            "/:key/cache/seed",
+            post(cache_seed::start_cache_seed).layer(DefaultBodyLimit::max(LIST_BODY_LIMIT_BYTES)),
+        )
         .route("/:key/cache/seed/:job_id", get(cache_seed::get_cache_seed))
         // PEP 708 tracks declarations for PyPI dependency-confusion control (#1600)
         .route("/:key/pypi-tracks", get(list_pypi_tracks))
@@ -1193,8 +1203,9 @@ pub fn router() -> Router<SharedState> {
         // Package allowlist on a virtual conda channel (#4576)
         .route(
             "/:key/allowlist",
-            get(get_conda_allowlist)
-                .put(set_conda_allowlist)
+            put(set_conda_allowlist)
+                .route_layer(DefaultBodyLimit::max(LIST_BODY_LIMIT_BYTES))
+                .get(get_conda_allowlist)
                 .delete(delete_conda_allowlist),
         )
         // Upstream auth management for remote repositories
@@ -13904,7 +13915,7 @@ async fn upload_artifact_multipart_with_path(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((key, path)): Path<(String, String)>,
     headers: HeaderMap,
-    multipart: Multipart,
+    UploadMultipart(multipart): UploadMultipart,
 ) -> std::result::Result<Response, Response> {
     let auth = require_auth(auth).map_err(|e| e.into_response())?;
     auth.require_scope("write:artifacts")
@@ -13954,7 +13965,7 @@ async fn upload_artifact_multipart(
     Extension(auth): Extension<Option<AuthExtension>>,
     Path(key): Path<String>,
     headers: HeaderMap,
-    multipart: Multipart,
+    UploadMultipart(multipart): UploadMultipart,
 ) -> std::result::Result<Response, Response> {
     let auth = require_auth(auth).map_err(|e| e.into_response())?;
     auth.require_scope("write:artifacts")
@@ -14027,11 +14038,11 @@ async fn stage_multipart_file<'a>(
     ),
     Response,
 > {
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| AppError::Validation(format!("Invalid multipart data: {e}")).into_response())?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        form_read_error(e, |e| {
+            AppError::Validation(format!("Invalid multipart data: {e}")).into_response()
+        })
+    })? {
         // Accept any field that has a filename (i.e. a file upload)
         if let Some(filename) = field.file_name().map(|s| s.to_string()) {
             let (staged, digests) =
@@ -14065,11 +14076,11 @@ async fn stage_multipart_file_and_path(
     let mut file = None;
     let mut custom_path: Option<String> = None;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| AppError::Validation(format!("Invalid multipart data: {e}")).into_response())?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        form_read_error(e, |e| {
+            AppError::Validation(format!("Invalid multipart data: {e}")).into_response()
+        })
+    })? {
         let filename = field.file_name().map(|s| s.to_string());
         let name = field.name().map(|s| s.to_string());
         if let Some(filename) = filename {
@@ -27517,7 +27528,7 @@ mod tests {
                 Extension(Some(admin.clone())),
                 Path(key.clone()),
                 HeaderMap::new(),
-                multipart_from_body("XB", form).await,
+                UploadMultipart(multipart_from_body("XB", form).await),
             )
             .await;
             let with_path = upload_artifact_multipart_with_path(
@@ -27525,7 +27536,7 @@ mod tests {
                 Extension(Some(admin.clone())),
                 Path((key.clone(), "pkg/1.0.0/mp.bin".to_string())),
                 HeaderMap::new(),
-                multipart_from_body("XB", form).await,
+                UploadMultipart(multipart_from_body("XB", form).await),
             )
             .await;
             let stored: i64 =
@@ -36642,7 +36653,7 @@ mod tests {
             Extension(auth.clone()),
             Path("generic-repo".to_string()),
             HeaderMap::new(),
-            mp,
+            UploadMultipart(mp),
         )
         .await
         .expect_err("multipart upload must be rejected");
@@ -36654,7 +36665,7 @@ mod tests {
             Extension(auth),
             Path(("generic-repo".to_string(), "a/b.bin".to_string())),
             HeaderMap::new(),
-            mp,
+            UploadMultipart(mp),
         )
         .await
         .expect_err("multipart upload with path must be rejected");
@@ -48550,7 +48561,7 @@ mod replication_peer_identity_5455_tests {
             Extension(Some(rig.service_account.clone())),
             Path((rig.key.clone(), squat)),
             replication_headers(),
-            multipart().await,
+            UploadMultipart(multipart().await),
         )
         .await;
         let without_path = upload_artifact_multipart(
@@ -48558,7 +48569,7 @@ mod replication_peer_identity_5455_tests {
             Extension(Some(rig.service_account.clone())),
             Path(rig.key.clone()),
             replication_headers(),
-            multipart().await,
+            UploadMultipart(multipart().await),
         )
         .await;
         let rows: i64 =

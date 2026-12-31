@@ -12,7 +12,7 @@
 //!   GET  /pub/{repo_key}/api/packages/versions/newUploadFinish     - Finalize upload
 
 use axum::body::Body;
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Path, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -24,6 +24,7 @@ use tracing::info;
 
 use crate::api::extractors::RequestBaseUrl;
 use crate::api::handlers::proxy_helpers::{self, RepoInfo};
+use crate::api::handlers::upload_body::{form_read_error, UploadMultipart};
 use crate::api::middleware::auth::{require_auth_basic_scope, AuthExtension};
 use crate::api::SharedState;
 use crate::models::repository::RepositoryType;
@@ -680,7 +681,7 @@ async fn upload_package(
     Path(repo_key): Path<String>,
     base_url: RequestBaseUrl,
     headers: HeaderMap,
-    mut multipart: Multipart,
+    UploadMultipart(mut multipart): UploadMultipart,
 ) -> Result<Response, Response> {
     let user_id = require_auth_basic_scope(auth, "pub", "write:artifacts")?.user_id;
     let repo = resolve_pub_repo(&state.db, &repo_key).await?;
@@ -695,7 +696,9 @@ async fn upload_package(
         crate::services::artifact_service::ContentDigests,
     )> = None;
     while let Some(field) = multipart.next_field().await.map_err(|e| {
-        (StatusCode::BAD_REQUEST, format!("Invalid multipart: {}", e)).into_response()
+        form_read_error(e, |e| {
+            (StatusCode::BAD_REQUEST, format!("Invalid multipart: {}", e)).into_response()
+        })
     })? {
         let field_name = field.name().unwrap_or("").to_string();
         if field_name == "file" {

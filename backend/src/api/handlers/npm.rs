@@ -14,7 +14,7 @@
 
 use crate::api::handlers::upload_body::UploadBody;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::header::{
     ACCEPT, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
     VARY,
@@ -68,11 +68,12 @@ pub fn router() -> Router<SharedState> {
         // below so axum matches them first. See issue #1400.
         .route(
             "/:repo_key/-/npm/v1/security/advisories/bulk",
-            post(security_advisories_bulk),
+            post(security_advisories_bulk)
+                .layer(DefaultBodyLimit::max(MAX_AUDIT_REQUEST_BODY_BYTES)),
         )
         .route(
             "/:repo_key/-/npm/v1/security/audits/quick",
-            post(security_audits_quick),
+            post(security_audits_quick).layer(DefaultBodyLimit::max(MAX_AUDIT_REQUEST_BODY_BYTES)),
         )
         // dist-tags (npm dist-tag ls/add/rm + `npm install pkg@<tag>` resolution).
         // npm percent-encodes scoped names here (`@scope%2Fname`), so a single
@@ -1999,8 +2000,8 @@ async fn resolve_npm_write_target(
 // npm security advisories (npm audit) -- issue #1400
 // ---------------------------------------------------------------------------
 
-/// Maximum number of bytes accepted from a *decompressed* npm audit request
-/// body.
+/// Maximum number of bytes accepted for an npm audit request body: as sent
+/// (the limit of both routes) and again after decompression.
 ///
 /// A gzip body small enough to pass the router's request-size limit can still
 /// expand to far more, so the decoded size needs its own ceiling: without one a
@@ -8451,6 +8452,11 @@ fn check_npm_unpublish_rev(
     .into_response())
 }
 
+/// Largest packument accepted by `PUT /{pkg}/-rev/{rev}`. The client sends the
+/// whole packument back with one version removed, so this has to hold every
+/// version's metadata: at 10 KiB each, more than 6,000 versions.
+const MAX_UNPUBLISH_PACKUMENT_BYTES: u64 = 64 * 1024 * 1024;
+
 /// The versions a `PUT /{pkg}/-rev/{rev}` packument keeps.
 #[allow(clippy::result_large_err)]
 fn parse_unpublish_packument(
@@ -8605,10 +8611,14 @@ async fn unpublish_versions_for(
     repo_key: &str,
     package: &str,
     rev: &str,
-    body: &[u8],
+    req: Request,
 ) -> Result<Response, Response> {
     let repo = resolve_npm_unpublish_target(state, auth, repo_key).await?;
-    let kept = parse_unpublish_packument(body, package)?;
+    // Received only once the caller is authorized, and charged to the upload
+    // memory budget like a publish.
+    let body = UploadBody::receive(req, MAX_UNPUBLISH_PACKUMENT_BYTES).await?;
+    let kept = parse_unpublish_packument(&body, package)?;
+    drop(body);
     let rows = fetch_npm_package_rows(&state.db, repo.id, package).await?;
     if rows.is_empty() {
         return Err(npm_package_not_found(package));
@@ -8765,30 +8775,30 @@ async fn unpublish_versions(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((repo_key, package, rev)): Path<(String, String, String)>,
-    body: Bytes,
+    req: Request,
 ) -> Result<Response, Response> {
     let package = unscoped_unpublish_name(&package)?;
-    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, &body).await
+    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, req).await
 }
 
 async fn unpublish_scoped_versions(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((repo_key, scope, package, rev)): Path<(String, String, String, String)>,
-    body: Bytes,
+    req: Request,
 ) -> Result<Response, Response> {
     let package = scoped_unpublish_name(&scope, &package)?;
-    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, &body).await
+    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, req).await
 }
 
 async fn unpublish_encoded_scoped_versions(
     State(state): State<SharedState>,
     Extension(auth): Extension<Option<AuthExtension>>,
     Path((repo_key, scope, rev_segment, rev)): Path<(String, String, String, String)>,
-    body: Bytes,
+    req: Request,
 ) -> Result<Response, Response> {
     let package = encoded_scoped_unpublish_name(&scope, &rev_segment)?;
-    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, &body).await
+    unpublish_versions_for(&state, auth.as_ref(), &repo_key, &package, &rev, req).await
 }
 
 async fn unpublish_package(
