@@ -29352,9 +29352,8 @@ mod tests {
             ..make_repo_with_id(member_id, &member_key)
         };
         let perms = crate::services::permission_service::PermissionService::new(pool.clone());
-        let ok =
-            authorize_virtual_member_mutation(&pool, &owner(), &v, &m, "update", true, &perms)
-                .await;
+        let ok = authorize_virtual_member_mutation(&pool, &owner(), &v, &m, "update", true, &perms)
+            .await;
         assert!(
             ok.is_ok(),
             "virtual-member mutation must admit a repository-owner: {ok:?}"
@@ -45588,11 +45587,8 @@ mod virtual_member_visibility_tests {
         tdh::grant_repo_role(&pool, fx.virt_id, fx.viewer.0, "repository-owner").await;
 
         let send = |request: axum::http::Request<axum::body::Body>| {
-            let router = tdh::router_with_auth(
-                super::router(),
-                fx.state.clone(),
-                fx.session(&fx.viewer),
-            );
+            let router =
+                tdh::router_with_auth(super::router(), fx.state.clone(), fx.session(&fx.viewer));
             async move {
                 let (status, body) = tdh::send(router, request).await;
                 (status, String::from_utf8_lossy(&body).into_owned())
