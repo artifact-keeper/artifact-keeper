@@ -15165,8 +15165,7 @@ pub async fn download_artifact(
         // through the format route. Before the presigned redirect and the
         // storage read, so neither serves it.
         if repo.repo_type == RepositoryType::Remote {
-            if let Some(refusal) = generic_route_remote_refusal(&state.db, &repo, &path).await?
-            {
+            if let Some(refusal) = generic_route_remote_refusal(&state.db, &repo, &path).await? {
                 return Ok(refusal);
             }
         }

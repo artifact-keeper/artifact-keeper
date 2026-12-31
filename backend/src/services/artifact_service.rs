@@ -3129,7 +3129,7 @@ impl ArtifactService {
             user_agent,
             count_download,
         )
-            .await
+        .await
     }
 
     pub(crate) async fn download_stream_prepared(
