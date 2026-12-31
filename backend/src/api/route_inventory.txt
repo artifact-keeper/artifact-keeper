@@ -109,6 +109,8 @@
 route FALLBACK / public-by-design
 route FALLBACK /*__fallback public-by-design
 route GET /.well-known/terraform.json public-by-design
+route GET /agentplugins/:repo_key/ metadata-only
+route GET /agentplugins/:repo_key metadata-only
 route GET /agentplugins/:repo_key/:document metadata-leading-to-bytes
 route GET /agentplugins/:repo_key/:name/:version/:file serves-bytes probe=/agentplugins/{repo}/demo/1.0.0/demo-1.0.0.zip
 route PUT /agentplugins/:repo_key/:name/:version/:file write
@@ -116,11 +118,15 @@ route GET /agentplugins/:repo_key/:name/index.json metadata-leading-to-bytes
 route GET /agentplugins/t/:token/:repo_key/:document metadata-leading-to-bytes
 route GET /agentplugins/t/:token/:repo_key/:name/:version/:file serves-bytes probe=/agentplugins/t/TOKEN/{repo}/demo/1.0.0/demo-1.0.0.zip
 route GET /agentplugins/t/:token/:repo_key/:name/index.json metadata-leading-to-bytes
+route GET /alpine/:repo_key/ metadata-only
+route GET /alpine/:repo_key metadata-only
 route GET /alpine/:repo_key/:branch/:repository/:arch/:filename serves-bytes probe=/alpine/{repo}/v3.20/main/x86_64/demo-1.0.0-r0.apk
 route PUT /alpine/:repo_key/:branch/:repository/:arch/:filename write
 route GET /alpine/:repo_key/:branch/:repository/:arch/APKINDEX.tar.gz metadata-leading-to-bytes
 route GET /alpine/:repo_key/:branch/keys/artifact-keeper.rsa.pub metadata-only
 route POST /alpine/:repo_key/upload write
+route GET /ansible/:repo_key/ metadata-only
+route GET /ansible/:repo_key metadata-only
 route GET /ansible/:repo_key/api metadata-leading-to-bytes
 route GET /ansible/:repo_key/api/ metadata-leading-to-bytes
 route GET /ansible/:repo_key/api/v3/ metadata-leading-to-bytes
@@ -132,6 +138,8 @@ route GET /ansible/:repo_key/api/v3/collections/:namespace/:name/versions/:versi
 route GET /ansible/:repo_key/api/v3/imports/collections/:task_id metadata-only
 route GET /ansible/:repo_key/api/v3/imports/collections/:task_id/ metadata-only
 route GET /ansible/:repo_key/download/*file_path serves-bytes probe=/ansible/{repo}/download/acme-demo-1.0.0.tar.gz
+route GET /api/cargo/:repo_key/ metadata-only
+route GET /api/cargo/:repo_key metadata-only
 route GET /api/cargo/:repo_key/1/:name metadata-leading-to-bytes
 route GET /api/cargo/:repo_key/2/:name metadata-leading-to-bytes
 route GET /api/cargo/:repo_key/3/:prefix/:name metadata-leading-to-bytes
@@ -144,6 +152,8 @@ route GET /api/cargo/:repo_key/index/1/:name metadata-leading-to-bytes
 route GET /api/cargo/:repo_key/index/2/:name metadata-leading-to-bytes
 route GET /api/cargo/:repo_key/index/3/:prefix/:name metadata-leading-to-bytes
 route GET /api/cargo/:repo_key/index/:prefix1/:prefix2/:name metadata-leading-to-bytes
+route GET /api/helm/:repo_key/ metadata-only
+route GET /api/helm/:repo_key metadata-only
 route POST /api/helm/:repo_key/charts write
 route DELETE /api/helm/:repo_key/charts/:name/:version write
 route FALLBACK /api/v1 public-by-design
@@ -750,8 +760,12 @@ route POST /api/v1/webhooks/:id/enable admin
 route POST /api/v1/webhooks/:id/rotate-secret admin
 route POST /api/v1/webhooks/:id/test admin
 route GET /api/v1/webhooks/jwks public-by-design
+route GET /bazel/:repo_key/ metadata-only
+route GET /bazel/:repo_key metadata-only
 route GET /bazel/:repo_key/*path serves-bytes probe=/bazel/{repo}/modules/demo/1.0.0/MODULE.bazel
 route PUT /bazel/:repo_key/*path write
+route GET /cargo/:repo_key/ metadata-only
+route GET /cargo/:repo_key metadata-only
 route GET /cargo/:repo_key/1/:name metadata-leading-to-bytes
 route GET /cargo/:repo_key/2/:name metadata-leading-to-bytes
 route GET /cargo/:repo_key/3/:prefix/:name metadata-leading-to-bytes
@@ -764,11 +778,15 @@ route GET /cargo/:repo_key/index/1/:name metadata-leading-to-bytes
 route GET /cargo/:repo_key/index/2/:name metadata-leading-to-bytes
 route GET /cargo/:repo_key/index/3/:prefix/:name metadata-leading-to-bytes
 route GET /cargo/:repo_key/index/:prefix1/:prefix2/:name metadata-leading-to-bytes
+route GET /chef/:repo_key/ metadata-only
+route GET /chef/:repo_key metadata-only
 route GET /chef/:repo_key/api/v1/cookbooks metadata-leading-to-bytes
 route POST /chef/:repo_key/api/v1/cookbooks write
 route GET /chef/:repo_key/api/v1/cookbooks/:name metadata-leading-to-bytes
 route GET /chef/:repo_key/api/v1/cookbooks/:name/versions/:version metadata-leading-to-bytes
 route GET /chef/:repo_key/api/v1/cookbooks/:name/versions/:version/download serves-bytes probe=/chef/{repo}/api/v1/cookbooks/demo/versions/1.0.0/download
+route GET /cocoapods/:repo_key/ metadata-only
+route GET /cocoapods/:repo_key metadata-only
 route GET /cocoapods/:repo_key/:index_file metadata-leading-to-bytes
 route GET /cocoapods/:repo_key/CocoaPods-version.yml metadata-only
 route GET /cocoapods/:repo_key/Specs/*spec_path metadata-leading-to-bytes
@@ -776,6 +794,8 @@ route GET /cocoapods/:repo_key/all_specs metadata-leading-to-bytes
 route GET /cocoapods/:repo_key/deprecated_podspecs.txt metadata-only
 route POST /cocoapods/:repo_key/pods write
 route GET /cocoapods/:repo_key/pods/*pod_file serves-bytes probe=/cocoapods/{repo}/pods/Demo/1.0.0/Demo-1.0.0.tar.gz
+route GET /composer/:repo_key/ metadata-only
+route GET /composer/:repo_key metadata-only
 route POST /composer/:repo_key/api/packages write
 route PUT /composer/:repo_key/api/packages write
 route GET /composer/:repo_key/dist/:vendor/:package/:version/:reference serves-bytes probe=/composer/{repo}/dist/acme/demo/1.0.0/ref
@@ -783,6 +803,8 @@ route GET /composer/:repo_key/p/:vendor/:package_hash metadata-leading-to-bytes
 route GET /composer/:repo_key/p2/:vendor/:package metadata-leading-to-bytes
 route GET /composer/:repo_key/packages.json metadata-leading-to-bytes
 route GET /composer/:repo_key/search.json metadata-only
+route GET /conan/:repo_key/ metadata-only
+route GET /conan/:repo_key metadata-only
 route GET /conan/:repo_key/v1/ping public-by-design
 route DELETE /conan/:repo_key/v2/conans/:name/:version/:user/:channel write
 route GET /conan/:repo_key/v2/conans/:name/:version/:user/:channel/latest metadata-leading-to-bytes
@@ -804,6 +826,8 @@ route GET /conan/:repo_key/v2/ping public-by-design
 route GET /conan/:repo_key/v2/users/authenticate public-by-design
 route POST /conan/:repo_key/v2/users/authenticate public-by-design
 route GET /conan/:repo_key/v2/users/check_credentials public-by-design
+route GET /conda/:repo_key/ metadata-only
+route GET /conda/:repo_key metadata-only
 route DELETE /conda/:repo_key/:subdir/:filename write
 route GET /conda/:repo_key/:subdir/:filename serves-bytes probe=/conda/{repo}/linux-64/demo-1.0.0-0.conda
 route PUT /conda/:repo_key/:subdir/:filename write
@@ -824,6 +848,8 @@ route GET /conda/:repo_key/channeldata.json metadata-leading-to-bytes
 route GET /conda/:repo_key/keys/repo.pub metadata-only
 route GET /conda/:repo_key/notices.json metadata-only
 route POST /conda/:repo_key/upload write
+route GET /conda/t/:token/:repo_key/ metadata-only
+route GET /conda/t/:token/:repo_key metadata-only
 route GET /conda/t/:token/:repo_key/:subdir/:filename serves-bytes probe=/conda/t/TOKEN/{repo}/linux-64/demo-1.0.0-0.conda
 route PUT /conda/t/:token/:repo_key/:subdir/:filename write
 route GET /conda/t/:token/:repo_key/:subdir/:filename/attestation metadata-only
@@ -843,12 +869,16 @@ route GET /conda/t/:token/:repo_key/channeldata.json metadata-leading-to-bytes
 route GET /conda/t/:token/:repo_key/keys/repo.pub metadata-only
 route GET /conda/t/:token/:repo_key/notices.json metadata-only
 route POST /conda/t/:token/:repo_key/upload write
+route GET /cran/:repo_key/ metadata-only
+route GET /cran/:repo_key metadata-only
 route GET /cran/:repo_key/bin/macosx/contrib/:rversion/PACKAGES metadata-leading-to-bytes
 route GET /cran/:repo_key/bin/windows/contrib/:rversion/PACKAGES metadata-leading-to-bytes
 route GET /cran/:repo_key/src/contrib/:filename serves-bytes probe=/cran/{repo}/src/contrib/demo_1.0.0.tar.gz
 route PUT /cran/:repo_key/src/contrib/:filename write
 route GET /cran/:repo_key/src/contrib/PACKAGES metadata-leading-to-bytes
 route GET /cran/:repo_key/src/contrib/PACKAGES.gz metadata-leading-to-bytes
+route GET /debian/:repo_key/ metadata-only
+route GET /debian/:repo_key metadata-only
 route GET /debian/:repo_key/:flat serves-bytes probe=/debian/{repo}/demo_1.0.0_amd64.deb
 route GET /debian/:repo_key/:flat/*flat_rest serves-bytes probe=/debian/{repo}/amd64/demo_1.0.0_amd64.deb
 route GET /debian/:repo_key/dists/:distribution/*dists_path serves-bytes probe=/debian/{repo}/dists/stable/main/binary-amd64/demo_1.0.0_amd64.deb
@@ -866,6 +896,8 @@ route GET /device/app.js public-by-design
 route ANY /ext/:format_key/:repo_key serves-bytes probe=/ext/demo/{repo}
 route ANY /ext/:format_key/:repo_key/ serves-bytes probe=/ext/demo/{repo}/
 route ANY /ext/:format_key/:repo_key/*path serves-bytes probe=/ext/demo/{repo}/demo/demo-1.0.0.bin
+route GET /gems/:repo_key/ metadata-only
+route GET /gems/:repo_key metadata-only
 route GET /gems/:repo_key/api/v1/dependencies metadata-leading-to-bytes
 route POST /gems/:repo_key/api/v1/gems write
 route GET /gems/:repo_key/api/v1/gems/:name metadata-leading-to-bytes
@@ -878,22 +910,32 @@ route GET /gems/:repo_key/prerelease_specs.4.8.gz metadata-leading-to-bytes
 route GET /gems/:repo_key/quick/Marshal.4.8/:spec_file metadata-leading-to-bytes
 route GET /gems/:repo_key/specs.4.8.gz metadata-leading-to-bytes
 route GET /gems/:repo_key/versions metadata-leading-to-bytes
+route GET /general/:repo_key/ metadata-only
+route GET /general/:repo_key metadata-only
 route GET /general/:repo_key/*path serves-bytes probe=/general/{repo}/demo/demo-1.0.0.bin
 route OTHER /general/:repo_key/*path write
+route GET /go/:repo_key/ metadata-only
+route GET /go/:repo_key metadata-only
 route GET /go/:repo_key/*path serves-bytes probe=/go/{repo}/example.com/demo/@v/v1.0.0.zip
 route PUT /go/:repo_key/*path write
 route GET /health public-by-design
 route GET /healthz public-by-design
+route GET /helm/:repo_key/ metadata-only
+route GET /helm/:repo_key metadata-only
 route POST /helm/:repo_key/api/charts write
 route DELETE /helm/:repo_key/api/charts/:name/:version write
 route GET /helm/:repo_key/charts/:filename serves-bytes probe=/helm/{repo}/charts/demo-1.0.0.tgz
 route GET /helm/:repo_key/index.yaml metadata-leading-to-bytes
+route GET /hex/:repo_key/ metadata-only
+route GET /hex/:repo_key metadata-only
 route GET /hex/:repo_key/names metadata-leading-to-bytes
 route GET /hex/:repo_key/packages/:name metadata-leading-to-bytes
 route GET /hex/:repo_key/public_key metadata-only
 route POST /hex/:repo_key/publish write
 route GET /hex/:repo_key/tarballs/*tarball_file serves-bytes probe=/hex/{repo}/tarballs/demo-1.0.0.tar
 route GET /hex/:repo_key/versions metadata-leading-to-bytes
+route GET /huggingface/:repo_key/ metadata-only
+route GET /huggingface/:repo_key metadata-only
 route GET /huggingface/:repo_key/:model_id/resolve/:revision/*filename serves-bytes probe=/huggingface/{repo}/demo-model/resolve/main/model.safetensors
 route GET /huggingface/:repo_key/:namespace/:name/resolve/:revision/*filename serves-bytes probe=/huggingface/{repo}/acme/demo/resolve/main/model.safetensors
 route GET /huggingface/:repo_key/api/models metadata-leading-to-bytes
@@ -905,6 +947,8 @@ route GET /huggingface/:repo_key/api/models/:namespace/:name metadata-leading-to
 route GET /huggingface/:repo_key/api/models/:namespace/:name/revision/:revision metadata-leading-to-bytes
 route GET /huggingface/:repo_key/api/models/:namespace/:name/tree/:revision metadata-leading-to-bytes
 route POST /huggingface/:repo_key/api/models/:namespace/:name/upload/:revision write
+route GET /incus/:repo_key/ metadata-only
+route GET /incus/:repo_key metadata-only
 route DELETE /incus/:repo_key/images/:product/:version/:filename write
 route GET /incus/:repo_key/images/:product/:version/:filename serves-bytes probe=/incus/{repo}/images/alpine-3.20/1.0.0/rootfs.squashfs
 route PUT /incus/:repo_key/images/:product/:version/:filename write
@@ -915,14 +959,20 @@ route DELETE /incus/:repo_key/uploads/:uuid write
 route GET /incus/:repo_key/uploads/:uuid metadata-only
 route PATCH /incus/:repo_key/uploads/:uuid write
 route PUT /incus/:repo_key/uploads/:uuid write
+route GET /ivy/:repo_key/ metadata-only
+route GET /ivy/:repo_key metadata-only
 route GET /ivy/:repo_key/*path serves-bytes probe=/ivy/{repo}/acme/demo/1.0.0/jars/demo-1.0.0.jar
 route HEAD /ivy/:repo_key/*path metadata-only
 route PUT /ivy/:repo_key/*path write
+route GET /jetbrains/:repo_key/ metadata-only
+route GET /jetbrains/:repo_key metadata-only
 route GET /jetbrains/:repo_key/plugin/details/:name metadata-leading-to-bytes
 route GET /jetbrains/:repo_key/plugin/download/:name/:version serves-bytes probe=/jetbrains/{repo}/plugin/download/demo/1.0.0
 route POST /jetbrains/:repo_key/plugin/uploadPlugin write
 route GET /jetbrains/:repo_key/plugins/:id/updates metadata-leading-to-bytes
 route GET /jetbrains/:repo_key/plugins/list/ metadata-leading-to-bytes
+route GET /lfs/:repo_key/ metadata-only
+route GET /lfs/:repo_key metadata-only
 route GET /lfs/:repo_key/locks metadata-only
 route POST /lfs/:repo_key/locks write
 route POST /lfs/:repo_key/locks/:lock_id/unlock write
@@ -932,6 +982,8 @@ route PUT /lfs/:repo_key/objects/:oid write
 route POST /lfs/:repo_key/objects/batch metadata-leading-to-bytes
 route POST /lfs/:repo_key/verify write
 route GET /livez public-by-design
+route GET /lxc/:repo_key/ metadata-only
+route GET /lxc/:repo_key metadata-only
 route DELETE /lxc/:repo_key/images/:product/:version/:filename write
 route GET /lxc/:repo_key/images/:product/:version/:filename serves-bytes probe=/lxc/{repo}/images/alpine-3.20/1.0.0/rootfs.squashfs
 route PUT /lxc/:repo_key/images/:product/:version/:filename write
@@ -942,10 +994,12 @@ route DELETE /lxc/:repo_key/uploads/:uuid write
 route GET /lxc/:repo_key/uploads/:uuid metadata-only
 route PATCH /lxc/:repo_key/uploads/:uuid write
 route PUT /lxc/:repo_key/uploads/:uuid write
-route GET /maven/:repo_key metadata-leading-to-bytes
-route GET /maven/:repo_key/ metadata-leading-to-bytes
+route GET /maven/:repo_key metadata-only
+route GET /maven/:repo_key/ metadata-only
 route GET /maven/:repo_key/*path serves-bytes probe=/maven/{repo}/com/acme/demo/1.0.0/demo-1.0.0.jar
 route PUT /maven/:repo_key/*path write
+route GET /mcp/:repo_key/ metadata-only
+route GET /mcp/:repo_key metadata-only
 route ANY /mcp/:repo_key/v0.1/auth/*rest public-by-design
 route POST /mcp/:repo_key/v0.1/auth/github-oidc public-by-design
 route GET /mcp/:repo_key/v0.1/health metadata-only
@@ -1018,6 +1072,8 @@ route PATCH /mcp/:repo_key/v0/servers/:ns/versions/:version/status write
 route POST /mcp/:repo_key/v0/validate metadata-only
 route GET /mcp/:repo_key/v0/version metadata-only
 route GET /mcp/:repo_key/v0/x/com.artifactkeeper/holds metadata-only
+route GET /npm/:repo_key/ metadata-only
+route GET /npm/:repo_key metadata-only
 route GET /npm/:repo_key/-/*rest metadata-only
 route POST /npm/:repo_key/-/npm/v1/security/advisories/bulk metadata-only
 route POST /npm/:repo_key/-/npm/v1/security/audits/quick metadata-only
@@ -1040,6 +1096,8 @@ route PUT /npm/:repo_key/@:scope/:package/-rev/:rev write
 route DELETE /npm/:repo_key/@:scope/:package/:version write
 route GET /npm/:repo_key/@:scope/:package/:version metadata-leading-to-bytes
 route PUT /npm/:repo_key/@:scope/:package/:version write
+route GET /nuget/:repo_key/ metadata-only
+route GET /nuget/:repo_key metadata-only
 route PUT /nuget/:repo_key/api/v2/package write
 route PUT /nuget/:repo_key/api/v2/package/ write
 route GET /nuget/:repo_key/v2 metadata-leading-to-bytes
@@ -1052,10 +1110,14 @@ route GET /nuget/:repo_key/v3/index.json metadata-leading-to-bytes
 route GET /nuget/:repo_key/v3/registration/:id/*subpath metadata-leading-to-bytes
 route GET /nuget/:repo_key/v3/registration/:id/index.json metadata-leading-to-bytes
 route GET /nuget/:repo_key/v3/search metadata-leading-to-bytes
+route GET /pacman/:repo_key/ metadata-only
+route GET /pacman/:repo_key metadata-only
 route DELETE /pacman/:repo_key/:arch/:filename write
 route GET /pacman/:repo_key/:arch/:filename serves-bytes probe=/pacman/{repo}/x86_64/demo-1.0.0-1-x86_64.pkg.tar.zst
 route PUT /pacman/:repo_key/:filename write
 route GET /pacman/:repo_key/gpg-key.asc metadata-only
+route GET /proto/:repo_key/ metadata-only
+route GET /proto/:repo_key metadata-only
 route POST /proto/:repo_key/*bsr_path metadata-leading-to-bytes
 route POST /proto/:repo_key/buf.registry.module.v1.CommitService/GetCommits metadata-only
 route POST /proto/:repo_key/buf.registry.module.v1.CommitService/ListCommits metadata-only
@@ -1070,18 +1132,24 @@ route POST /proto/:repo_key/buf.registry.module.v1.UploadService/Upload write
 route POST /proto/:repo_key/buf.registry.module.v1beta1.DownloadService/Download serves-bytes probe=/proto/{repo}/buf.registry.module.v1beta1.DownloadService/Download
 route POST /proto/:repo_key/buf.registry.module.v1beta1.UploadService/Upload write
 route POST /proto/:repo_key/buf.registry.owner.v1.OwnerService/GetOwners metadata-only
+route GET /pub/:repo_key/ metadata-only
+route GET /pub/:repo_key metadata-only
 route GET /pub/:repo_key/api/packages/:name metadata-leading-to-bytes
 route GET /pub/:repo_key/api/packages/:name/versions/:version metadata-leading-to-bytes
 route GET /pub/:repo_key/api/packages/versions/new write
 route POST /pub/:repo_key/api/packages/versions/newUpload write
 route GET /pub/:repo_key/api/packages/versions/newUploadFinish write
 route GET /pub/:repo_key/packages/*archive_path serves-bytes probe=/pub/{repo}/packages/demo/versions/1.0.0.tar.gz
+route GET /puppet/:repo_key/ metadata-only
+route GET /puppet/:repo_key metadata-only
 route GET /puppet/:repo_key/v3/files/*file_path serves-bytes probe=/puppet/{repo}/v3/files/acme-demo-1.0.0.tar.gz
 route GET /puppet/:repo_key/v3/modules/:owner_name metadata-leading-to-bytes
 route GET /puppet/:repo_key/v3/modules/:owner_name/releases metadata-leading-to-bytes
 route GET /puppet/:repo_key/v3/releases metadata-leading-to-bytes
 route POST /puppet/:repo_key/v3/releases write
 route GET /puppet/:repo_key/v3/releases/:owner_name_version metadata-leading-to-bytes
+route GET /pypi/:repo_key/ metadata-only
+route GET /pypi/:repo_key metadata-only
 route POST /pypi/:repo_key/ write
 route POST /pypi/:repo_key/pypi write
 route POST /pypi/:repo_key/pypi/ write
@@ -1094,6 +1162,8 @@ route GET /pypi/:repo_key/simple/:project/ metadata-leading-to-bytes
 route GET /pypi/:repo_key/simple/:project/:filename serves-bytes probe=/pypi/{repo}/simple/demo/demo-1.0.0-py3-none-any.whl
 route GET /ready public-by-design
 route GET /readyz public-by-design
+route GET /rpm/:repo_key/ metadata-only
+route GET /rpm/:repo_key metadata-only
 route GET /rpm/:repo_key/*upstream_path serves-bytes probe=/rpm/{repo}/Packages/demo-1.0.0-1.x86_64.rpm
 route PUT /rpm/:repo_key/*upstream_path write
 route GET /rpm/:repo_key/packages/*path serves-bytes probe=/rpm/{repo}/packages/demo-1.0.0-1.x86_64.rpm
@@ -1103,10 +1173,14 @@ route POST /rpm/:repo_key/upload write
 route GET /swagger-ui public-by-design
 route GET /swagger-ui/ public-by-design
 route GET /swagger-ui/*rest public-by-design
+route GET /swift/:repo_key/ metadata-only
+route GET /swift/:repo_key metadata-only
 route GET /swift/:repo_key/:scope/:name metadata-leading-to-bytes
 route GET /swift/:repo_key/:scope/:name/*version_path serves-bytes probe=/swift/{repo}/acme/demo/1.0.0.zip
 route PUT /swift/:repo_key/:scope/:name/*version_path write
 route GET /swift/:repo_key/identifiers metadata-only
+route GET /t/:token/conda/:repo_key/ metadata-only
+route GET /t/:token/conda/:repo_key metadata-only
 route GET /t/:token/conda/:repo_key/:subdir/:filename serves-bytes probe=/t/TOKEN/conda/{repo}/linux-64/demo-1.0.0-0.conda
 route PUT /t/:token/conda/:repo_key/:subdir/:filename write
 route GET /t/:token/conda/:repo_key/:subdir/:filename/attestation metadata-only
@@ -1126,6 +1200,8 @@ route GET /t/:token/conda/:repo_key/channeldata.json metadata-leading-to-bytes
 route GET /t/:token/conda/:repo_key/keys/repo.pub metadata-only
 route GET /t/:token/conda/:repo_key/notices.json metadata-only
 route POST /t/:token/conda/:repo_key/upload write
+route GET /terraform/:repo_key/ metadata-only
+route GET /terraform/:repo_key metadata-only
 route GET /terraform/:repo_key/.well-known/terraform.json public-by-design
 route GET /terraform/:repo_key/:hostname/:namespace/:type_name/:version/download/:os/:arch serves-bytes probe=/terraform/{repo}/registry.terraform.io/acme/demo/1.0.0/download/linux/x86_64
 route GET /terraform/:repo_key/:hostname/:namespace/:type_name/:version_file metadata-leading-to-bytes
@@ -1149,6 +1225,8 @@ route FALLBACK /v2/*__fallback serves-bytes probe=/v2/library/demo/blobs/sha256:
 route GET /v2/_catalog metadata-only
 route GET /v2/token public-by-design
 route POST /v2/token public-by-design
+route GET /vscode/:repo_key/ metadata-only
+route GET /vscode/:repo_key metadata-only
 route GET /vscode/:repo_key/api/extensionquery metadata-leading-to-bytes
 route POST /vscode/:repo_key/api/extensions write
 route GET /vscode/:repo_key/api/extensions/:publisher/:name/latest metadata-leading-to-bytes

@@ -1165,6 +1165,7 @@ pub mod remote_instances;
 pub mod repo_tokens;
 pub mod repositories;
 pub mod repository_labels;
+pub mod repository_root;
 pub mod rpm;
 pub mod rubygems;
 pub mod sbom;
