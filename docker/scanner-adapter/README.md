@@ -195,6 +195,11 @@ large ...`, and does not resubmit it.
 A filesystem-scan upload over `SCANNER_FS_MAX_UPLOAD_BYTES` is answered `413`
 with `not scanned: workspace too large` (it was a `400 invalid workspace tar`).
 
+A workspace tar may hold regular files, GNU sparse files (stored whole),
+directories, and entries without file content (symlinks, device nodes, FIFOs),
+which are skipped. Any other entry type, a hard link included, is answered
+`400 invalid workspace tar`, so a file is never left out of a scan unnoticed.
+
 ## Clients, fair queueing and background scans (adapter >= 1.7.0)
 
 Several Artifact Keeper instances or registries can share one adapter. By
