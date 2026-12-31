@@ -187,7 +187,17 @@ where
         .map_or(floor, |(_, end)| end.max(floor));
     let entries = fetch(since).await?;
     let Some(end) = checkpoint(&entries) else {
-        ensure!(entries.is_empty(), "Go index page cannot advance safely");
+        if let Some(first) = entries.first() {
+            // Skipping this timestamp could turn an unseen entry into false
+            // evidence of age. Keep the cursor and retry at the idle interval.
+            tracing::warn!(
+                event = "go_index_cursor_stalled",
+                %since,
+                timestamp = %first.timestamp,
+                page_size = entries.len(),
+                "Go index page shares one timestamp; retaining cursor"
+            );
+        }
         return Ok(false);
     };
     store_page(db, &lease, window, floor, since, end, &entries).await

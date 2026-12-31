@@ -50,6 +50,14 @@ page per second while catching up and poll once a minute when caught up.
 If a worker stops during a fetch, another replica can take over after the
 lease expires. Requests and the background sweep reconcile pending reviews.
 
+Watch for repeated warnings with `event=go_index_cursor_stalled`. If all
+2,000 entries on a full page share a timestamp, more entries may have that
+same timestamp. The worker keeps the previous coverage and retries once a
+minute. Compare the logged `since` and `timestamp` values across retries.
+The worker can resume when the page changes or the rolling window moves
+past that timestamp. Do not advance the cursor manually, as skipped entries
+could make a new version appear old enough.
+
 If coverage is insufficient or the cursor falls more than ten minutes behind,
 the local first observation supplies the fallback clock. A later known
 index timestamp still applies. Blocking access to

@@ -116,6 +116,39 @@ async fn concurrent_and_staggered_pollers_share_the_idle_interval() {
 }
 
 #[tokio::test]
+async fn full_page_with_one_timestamp_preserves_coverage_and_retries_from_same_cursor() {
+    let Some(db) = test_pool().await else {
+        return;
+    };
+    let (_, end, entries) = page(&db).await;
+    assert!(!poll(&db, |_| async { Ok(entries.into()) }).await.unwrap());
+    let before = index_state(&db).await;
+    expire_poll(&db).await;
+    assert!(!poll(&db, |since| async move {
+        assert_eq!(since, end);
+        Ok((0..PAGE)
+            .map(|i| Entry {
+                path: "example.org/M".into(),
+                version: format!("v1.1.{i}"),
+                timestamp: end + TimeDelta::microseconds(1),
+            })
+            .collect())
+    })
+    .await
+    .unwrap());
+    assert_eq!(index_state(&db).await, before);
+    assert!(!poll(&db, unexpected_fetch).await.unwrap());
+
+    expire_poll(&db).await;
+    assert!(!poll(&db, |since| async move {
+        assert_eq!(since, end);
+        Ok(Vec::new())
+    })
+    .await
+    .unwrap());
+}
+
+#[tokio::test]
 async fn failed_and_cancelled_polls_expire_and_late_results_cannot_commit() {
     let Some(db) = test_pool().await else {
         return;
