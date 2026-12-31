@@ -9,6 +9,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 New entries go in [`changes/unreleased/`](changes/unreleased/), one file per PR; see [`changes/README.md`](changes/README.md).
 
+## [1.13.8] - 2026-12-31
+
+**1.13.8 fixes six bugs. It adds no database migrations, no new settings and no security fixes, and you can upgrade directly from any 1.13 release.** If you migrated repositories from Artifactory with an earlier version, compare the file counts after the upgrade and run the migration again (#7622).
+
+### Sponsors
+
+Thank you to our sponsors for supporting ongoing development of Artifact Keeper.
+
+**Backers**
+
+- **Advailo, SIA** ([@advailo](https://github.com/advailo))
+- **Ash A.** ([@dragonpaw](https://github.com/dragonpaw))
+- **Gabriel Rodriguez** ([@injectedfusion](https://github.com/injectedfusion))
+- **Mike** ([@huylv95](https://github.com/huylv95))
+- and one sponsor who chose to stay private
+
+[Become a sponsor](https://github.com/sponsors/artifact-keeper) to support the project and get your name listed here.
+
+### Fixed
+
+- **Pub packages with long file paths are no longer refused by scan-on-proxy** (#7281). Packages with a path of 100 bytes or more, which includes many Flutter plugins, were answered with `423 scan_identity_unestablished` when the Remote scans with `fail_closed`. The scan now reads those paths in full, as the pub client does.
+
+- **Storage by Repository no longer counts container images several times** (#7602). The analytics breakdown and the daily per-repository snapshots added the full image size for every tag, so a container repository could look larger than the whole registry. They now read the same accounting as quotas and the dashboard total, and the breakdown adds up to that total. The metric `ak_storage_used_bytes` does too; with a storage quota set it used to jump between two values. Snapshots taken before the update keep their old figures, so the trend of a container repository can drop once.
+
+- **The dashboard counts people as users, not service accounts** (#7603). `total_users` in `GET /api/v1/admin/stats` and in the daily snapshot, and the metric `ak_users_total`, now match the Users page.
+
+- **The bare URL of a repository answers 200 instead of 404, for every format** (#7621, #7619). Artifactory's Test button on a remote repository requests exactly the configured URL, so an Artifactory with an Artifact Keeper repository as its upstream reported a failed connection although packages could be downloaded. `GET` and `HEAD` on `/<format>/<repo>/`, with or without the last slash, now answer 200 to whoever may read the repository, 401 or 404 otherwise, and 400 when the repository has another format. The upstream is not contacted. This also holds for Maven, where the URL of a Remote used to return the upstream's own index page (#1880). Uploads to `/pypi/<repo>/` are unchanged.
+
+- **A migration from Artifactory no longer stops at the first short page of the listing** (#7622). Artifactory can return fewer files than the requested page size while more follow, because it leaves out the files the migration account cannot read. The migration took such a page for the end and left out the rest of the repository, with nothing recorded as failed or skipped. Only an empty page ends the listing now, and the assessment counts the same way. The listing is also sorted, so files added or deleted in the source during a run no longer shift others past a page; Artifactory OSS cannot sort and is still listed unsorted. If you migrated a repository from Artifactory with an earlier release, compare the file counts and run the migration again: files that are already there are skipped. Contributed by @oleksandrk-gilat.
+
+- **Repositories with the format `opentofu` work** (#7631). Every client request to such a repository was answered with `400 is not a Terraform repository`. They now behave like `terraform` repositories.
+
 ## [1.13.7] - 2026-12-30
 
 **1.13.7 fixes 11 security problems, one of them high, and more than 50 bugs. It has three small migrations and removes no API routes.** You can upgrade directly from any 1.13 release. **Read the [release notes](https://github.com/artifact-keeper/artifact-keeper/blob/v1.13.7/.github/release-notes/1.13.7.md) before upgrading** if you run PyPI, Go or MCP repositories, use `PASSWORD_EXPIRY_DAYS` or `LDAP_SYNC_DEACTIVATE`, or restore backups into another server.
