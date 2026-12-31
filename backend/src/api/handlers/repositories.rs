@@ -15275,11 +15275,10 @@ pub async fn download_artifact(
             id: Uuid,
             storage_key: String,
             size_bytes: i64,
-            checksum_sha256: String,
         }
         if let Some(artifact) = sqlx::query_as::<_, ArtifactRow>(
             r#"
-            SELECT id, storage_key, size_bytes, checksum_sha256
+            SELECT id, storage_key, size_bytes
             FROM artifacts
             WHERE repository_id = $1 AND path = $2 AND is_deleted = false
             "#,
@@ -15309,10 +15308,12 @@ pub async fn download_artifact(
                 // downloads share one behavior and one INSERT (#2260). A HEAD
                 // request issues no real download, so it is not counted (§5).
                 if !is_head {
-                    crate::services::artifact_service::record_download_revision(
+                    // Only the signed object identifies this redirect. A legacy
+                    // non-CAS key cannot prove a revision, even if HEAD has one.
+                    crate::services::artifact_service::record_download_key(
                         artifact.id,
                         &dl_ctx,
-                        Some(&artifact.checksum_sha256),
+                        &artifact.storage_key,
                     );
                 }
 
@@ -19301,6 +19302,42 @@ mod tests {
             .execute(&pool)
             .await
             .ok();
+    }
+
+    #[tokio::test]
+    async fn record_redirect_download_uses_signed_key_not_current_head_7639() {
+        use crate::api::middleware::download_telemetry::DownloadContext;
+        use crate::services::artifact_service::{record_download_key, ArtifactService};
+
+        let Some(pool) = test_pool().await else {
+            return;
+        };
+        let digest = "a".repeat(64);
+        let signed = ArtifactService::storage_key_from_checksum(&digest);
+        let legacy = format!("legacy/{digest}");
+        for (key, expected) in [(signed, Some(digest)), (legacy, None)] {
+            // The seeded row has a different checksum from the signed object.
+            let id = seed_artifact(&pool).await;
+            record_download_key(id, &DownloadContext::default(), &key);
+            assert_eq!(
+                crate::api::handlers::test_db_helpers::download_count_eventually(&pool, id, 1)
+                    .await,
+                1
+            );
+            let actual: Option<String> = sqlx::query_scalar(
+                "SELECT content_sha256 FROM download_statistics WHERE artifact_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(actual, expected);
+            sqlx::query("DELETE FROM artifacts WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
