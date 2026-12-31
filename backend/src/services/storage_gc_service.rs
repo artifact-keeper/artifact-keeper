@@ -2288,29 +2288,25 @@ impl StorageGcService {
         let sql = format!(
             r#"
             SELECT COUNT(*),
-                   COALESCE(EXTRACT(EPOCH FROM NOW() - MIN(c.created_at)), 0)::DOUBLE PRECISION
+                   COALESCE(EXTRACT(EPOCH FROM NOW() - MIN(oci_upload_cleanup_keys.created_at)), 0)::DOUBLE PRECISION
             FROM (
-                SELECT c.repository_id, c.storage_key, c.created_at
+                SELECT c.id, c.repository_id, c.storage_key, c.created_at
                 FROM oci_upload_cleanup_keys c
                 WHERE {completed}
                 UNION ALL
-                SELECT c.repository_id, c.storage_key, c.created_at
+                SELECT c.id, c.repository_id, c.storage_key, c.created_at
                 FROM oci_upload_cleanup_keys c
                 WHERE {pending}
                   AND NOT EXISTS (
                       SELECT 1 FROM oci_upload_sessions s WHERE s.id = c.upload_session_id
                   )
-            ) c
-            JOIN repositories r ON r.id = c.repository_id
+            ) AS oci_upload_cleanup_keys
+            JOIN repositories r ON r.id = oci_upload_cleanup_keys.repository_id
             WHERE NOT EXISTS (
-                SELECT 1 FROM oci_upload_sessions s WHERE s.storage_temp_key = c.storage_key
+                SELECT 1 FROM oci_upload_sessions s
+                WHERE s.storage_temp_key = oci_upload_cleanup_keys.storage_key
             )
-              AND NOT EXISTS (
-                SELECT 1 FROM oci_upload_parts p WHERE p.storage_key = c.storage_key
-            )
-              AND NOT EXISTS (
-                SELECT 1 FROM oci_blobs b WHERE b.storage_key = c.storage_key
-            )
+            {CLEANUP_KEY_SHARED_LIVENESS_SQL}
             "#,
             completed = OciCleanupKeyFamily::Unreferenced.age_predicate_sql(),
             pending = OciCleanupKeyFamily::Pending.age_predicate_sql(),
@@ -13273,6 +13269,7 @@ mod tests {
     async fn cleanup_tombstone_refuses_while_another_repository_has_a_fresh_row() {
         use crate::api::handlers::test_db_helpers as tdh;
 
+        let _storage_guard = storage_gc_test_guard().await;
         let _gc_guard = tdh::blob_gc_serial_lock().await;
         let Some(repo_a) = tdh::Fixture::setup("local", "docker").await else {
             return;
@@ -13304,6 +13301,12 @@ mod tests {
             .find(|k| k.storage_key == key)
             .expect("repository A's aged row is claimable");
 
+        let recorder = crate::services::metrics_service::prometheus_builder().build_recorder();
+        let handle = recorder.handle();
+        let _local = metrics::set_default_local_recorder(&recorder);
+        service.publish_journal_backlog().await;
+        let protected_rows = gc_sample(&handle.render(), UPLOAD_ROWS);
+
         assert!(
             !service
                 .tombstone_cleanup_key_for_delete(&abandoned, CleanupSweepKind::Pending)
@@ -13321,6 +13324,12 @@ mod tests {
         .execute(&repo_a.pool)
         .await
         .expect("clear B's row");
+        // A claim alone does not hide work, but a fresh sibling does.
+        service.publish_journal_backlog().await;
+        assert_eq!(
+            gc_sample(&handle.render(), UPLOAD_ROWS),
+            protected_rows + 1.0
+        );
         assert!(
             service
                 .tombstone_cleanup_key_for_delete(&abandoned, CleanupSweepKind::Pending)

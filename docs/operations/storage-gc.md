@@ -176,6 +176,8 @@ A completed write becomes eligible 24 hours after completion. An incomplete
 write becomes eligible 24 hours after row creation, provided its upload
 session no longer exists. In both cases a session using the temporary key,
 an upload part or a committed blob still using the key protects it.
+A fresh, untombstoned upload journal row in another repository also
+protects the same storage key until that row is cleared or ages out.
 Both upload gauges read zero when nothing is due. A row created 48 hours ago
 and completed 25 hours ago contributes an age of 48 hours, even though it has
 only been eligible for one hour.
