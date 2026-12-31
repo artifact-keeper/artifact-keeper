@@ -47,6 +47,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 
 use sha2::{Digest, Sha256};
 
+use crate::models::repository::RepositoryFormat;
 use crate::services::scanner_service::{
     is_conda_payload_member, kind_read_by_name, max_scan_extracted_bytes, xz_reader,
     MAX_SCAN_EXTRACTED_ENTRIES,
@@ -69,15 +70,27 @@ const ZIP_CENTRAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
 ///
 /// `filename` selects the conda v2 payload walk, as it selects the conda
 /// reader and the conda extractor.
-pub(crate) fn duplicated_entry_path(filename: &str, bytes: &[u8]) -> Option<String> {
+///
+/// `format` is the repository's. Only pub's archives may have long names with the
+/// header pub writes ([`StrictTar::has_pub_long_names`]): its reader looks for
+/// one root `pubspec.yaml`, which such a name cannot hide. The readers of other
+/// formats match more names.
+pub(crate) fn repeated_entry_path(
+    format: &RepositoryFormat,
+    filename: &str,
+    bytes: &[u8],
+) -> Option<String> {
     let budget = max_scan_extracted_bytes();
+    let from_pub = *format == RepositoryFormat::Pub;
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        if let Some(dup) = tar_duplicate(|| GzipMembers::new(bytes), budget) {
+        if let Some(dup) = tar_duplicate(|| GzipMembers::new(bytes), budget, from_pub) {
             return Some(dup);
         }
     }
     if bytes.starts_with(b"BZh") {
-        if let Some(dup) = tar_duplicate(|| bzip2::read::MultiBzDecoder::new(bytes), budget) {
+        if let Some(dup) =
+            tar_duplicate(|| bzip2::read::MultiBzDecoder::new(bytes), budget, from_pub)
+        {
             return Some(dup);
         }
     }
@@ -89,14 +102,19 @@ pub(crate) fn duplicated_entry_path(filename: &str, bytes: &[u8]) -> Option<Stri
                 Err(_) => Box::new(std::io::empty()),
             }
         };
-        if let Some(dup) = tar_duplicate(decode, budget) {
+        if let Some(dup) = tar_duplicate(decode, budget, from_pub) {
             return Some(dup);
         }
     }
-    if let Some(dup) = tar_duplicate(|| bytes, budget) {
+    if let Some(dup) = tar_duplicate(|| bytes, budget, from_pub) {
         return Some(dup);
     }
     zip_duplicate(filename, bytes, budget)
+}
+
+/// [`repeated_entry_path`] for a format that is not pub.
+pub(crate) fn duplicated_entry_path(filename: &str, bytes: &[u8]) -> Option<String> {
+    repeated_entry_path(&RepositoryFormat::Generic, filename, bytes)
 }
 
 /// The most zero bytes [`GzipMembers`] takes as padding after the last
@@ -200,9 +218,9 @@ impl Tree {
 /// are not all the same file (see [`same_file_copy`]), or `None` when there
 /// is none or the stream is not a tar the extractor can walk to the end. The
 /// stream is decoded a second time only when it repeats a path.
-fn tar_duplicate<R: Read>(decode: impl Fn() -> R, budget: u64) -> Option<String> {
+fn tar_duplicate<R: Read>(decode: impl Fn() -> R, budget: u64, from_pub: bool) -> Option<String> {
     let mut dups = Vec::new();
-    let walked = tar_walk(decode(), budget, &mut Tree::new(), &mut dups);
+    let walked = tar_walk(decode(), budget, from_pub, &mut Tree::new(), &mut dups);
     let Some(first) = dups.first().cloned() else {
         return walked.ok().flatten().map(str::to_string);
     };
@@ -210,6 +228,14 @@ fn tar_duplicate<R: Read>(decode: impl Fn() -> R, budget: u64) -> Option<String>
         return Some(first);
     }
     differing_copies(decode(), budget, &dups).unwrap_or(Some(first))
+}
+
+/// Both walks read the archive through this, so they see the same names.
+fn strict_archive<R: Read>(decoded: R, budget: u64) -> tar::Archive<StrictTar<impl Read>> {
+    let decoded = bounded_archive::budgeted_to(decoded, budget);
+    tar::Archive::new(StrictTar::new(decoded, |name| {
+        kind_read_by_name(std::path::Path::new(name))
+    }))
 }
 
 /// What [`duplicated_entry_path`] reports for a tar that goes on past the
@@ -234,13 +260,11 @@ const AMBIGUOUS_TAR_HEADER: &str = "(tar header that readers take differently)";
 fn tar_walk<R: Read>(
     decoded: R,
     budget: u64,
+    from_pub: bool,
     tree: &mut Tree,
     dups: &mut Vec<String>,
 ) -> Result<Option<&'static str>, ()> {
-    let decoded = bounded_archive::budgeted_to(decoded, budget);
-    let mut archive = tar::Archive::new(StrictTar::new(decoded, |name| {
-        kind_read_by_name(std::path::Path::new(name))
-    }));
+    let mut archive = strict_archive(decoded, budget);
     let mut walked = false;
     for entry in archive.entries().map_err(|_| ())? {
         let mut entry = match entry {
@@ -269,7 +293,7 @@ fn tar_walk<R: Read>(
     if walked && !only_zeros_left(&mut rest) {
         return Ok(Some(UNWALKED_TAR_DATA));
     }
-    if walked && !rest.is_plain() {
+    if walked && (!rest.is_plain() || (rest.has_pub_long_names() && !from_pub)) {
         return Ok(Some(AMBIGUOUS_TAR_HEADER));
     }
     Ok(None)
@@ -299,7 +323,7 @@ fn differing_copies<R: Read>(
     let wanted: HashSet<&str> = dups.iter().map(String::as_str).collect();
     let mut copies: HashMap<String, Option<(u32, [u8; 32])>> = HashMap::new();
     let mut entries = 0u64;
-    let mut archive = tar::Archive::new(bounded_archive::budgeted_to(decoded, budget));
+    let mut archive = strict_archive(decoded, budget);
     for entry in archive.entries().map_err(|_| ())? {
         let mut entry = entry.map_err(|_| ())?;
         entries += 1;
@@ -539,7 +563,7 @@ fn conda_payload_duplicate(
     for i in members {
         let member = archive.by_index(i).ok()?;
         let decoder = zstd::Decoder::new(member).ok()?;
-        let walked = tar_walk(decoder, budget, &mut tree, &mut dups);
+        let walked = tar_walk(decoder, budget, false, &mut tree, &mut dups);
         if let Some(dup) = dups.first() {
             return Some(dup.clone());
         }
@@ -1345,6 +1369,36 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "judged wrongly: {wrong:#?}");
+    }
+
+    /// #7281: paths of 100 bytes and more in an archive from `dart pub publish`
+    /// are compared by the whole name, and only for pub.
+    #[test]
+    fn long_names_from_pub_are_not_one_path_7281() {
+        use crate::util::strict_tar::test_archives::from_pub;
+        let long = |file: &str| format!("ios/{}/{file}", "d".repeat(100));
+        let (a, b) = (long("a.plist"), long("b.plist"));
+        let good = gz(&from_pub(&[("pubspec.yaml", GOOD), (&a, GOOD), (&b, EVIL)]));
+        let in_format =
+            |format, bytes: &[u8]| repeated_entry_path(&format, "p-1.0.0.tar.gz", bytes);
+        assert_eq!(in_format(RepositoryFormat::Pub, &good), None);
+        for other in [RepositoryFormat::Npm, RepositoryFormat::Pypi] {
+            assert_eq!(
+                in_format(other, &good).as_deref(),
+                Some(AMBIGUOUS_TAR_HEADER)
+            );
+        }
+
+        let twice = gz(&from_pub(&[("pubspec.yaml", GOOD), (&a, GOOD), (&a, EVIL)]));
+        assert_eq!(in_format(RepositoryFormat::Pub, &twice), Some(a));
+        let manifests = gz(&from_pub(&[
+            ("pubspec.yaml", GOOD),
+            ("./pubspec.yaml", EVIL),
+        ]));
+        assert_eq!(
+            in_format(RepositoryFormat::Pub, &manifests).as_deref(),
+            Some("pubspec.yaml")
+        );
     }
 
     /// An xz sdist is read for its identity and unpacked for the scan too.
