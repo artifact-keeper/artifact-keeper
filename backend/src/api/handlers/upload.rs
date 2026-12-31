@@ -1111,15 +1111,18 @@ async fn complete_session_commit(
     // they fail. On a native-streaming backend with no consumer that needs a
     // file, nothing is written locally: the chunks stream into one staging
     // object on the backend and are promoted from there.
-    let assembled = if stream_assembly {
-        None
+    //
+    // #7684: each of the three ways hashes the bytes once, for all the digests
+    // the artifact row stores.
+    let (assembled, mut digests) = if stream_assembly {
+        (None, None)
     } else {
         let scratch_dir = std::path::PathBuf::from(&state.config.storage_path).join(".uploads");
-        Some(
+        let (assembled, digests) =
             UploadService::assemble_for_commit(&state.db, storage.as_ref(), &session, &scratch_dir)
                 .await
-                .map_err(map_upload_err)?,
-        )
+                .map_err(map_upload_err)?;
+        (Some(assembled), Some(digests))
     };
     let temp_path = assembled.as_ref().map(|assembled| assembled.path());
 
@@ -1228,16 +1231,18 @@ async fn complete_session_commit(
         // stream the chunks into the session's staging object and verify the
         // result, to be promoted server-side to the content-addressed key.
         let staged_key = if content_exists {
-            UploadService::verify_for_commit(&state.db, &storage, &session)
+            let verified = UploadService::verify_for_commit(&state.db, &storage, &session)
                 .await
                 .map_err(map_upload_err)?;
+            digests = Some(verified);
             None
         } else {
-            Some(
+            let (staged_key, streamed) =
                 UploadService::assemble_for_commit_on_backend(&state.db, &storage, &session)
                     .await
-                    .map_err(map_upload_err)?,
-            )
+                    .map_err(map_upload_err)?;
+            digests = Some(streamed);
+            Some(staged_key)
         };
         if let Some(target) = &native_target {
             let source = match target.input {
@@ -1568,12 +1573,14 @@ async fn complete_session_commit(
         let inserted = sqlx::query_scalar::<_, Uuid>(concat!(
             r#"
             INSERT INTO artifacts (repository_id, path, name, version, size_bytes,
-                                   checksum_sha256, content_type, storage_key, uploaded_by)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                                   checksum_sha256, content_type, storage_key, uploaded_by,
+                                   checksum_sha1, checksum_md5)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $17, $18)
             ON CONFLICT (repository_id, path) DO UPDATE SET "#,
             crate::services::quarantine_service::upsert_hold_reset_sql!(),
             r#"
                 name = $3, version = $4, size_bytes = $5, checksum_sha256 = $6,
+                checksum_sha1 = EXCLUDED.checksum_sha1, checksum_md5 = EXCLUDED.checksum_md5,
                 content_type = $7, storage_key = $8, uploaded_by = $9,
                 updated_at = NOW(), is_deleted = false,
                 indexed_at = CASE
@@ -1610,6 +1617,8 @@ async fn complete_session_commit(
         .bind(gate.expect_absent)
         .bind(guard_released_tombstone)
         .bind(released_path)
+        .bind(digests.as_ref().map(|d| d.sha1.as_str()))
+        .bind(digests.as_ref().map(|d| d.md5.as_str()))
         .fetch_optional(&mut *tx)
         .await;
         match inserted {
@@ -7870,6 +7879,91 @@ mod tests {
         let all = expected_revisions(&[b"one", b"unrecorded", b"next"]);
         assert_eq!(history, all);
         assert_eq!(whole, all);
+    }
+
+    type Checksums = (String, Option<String>, Option<String>);
+
+    /// `(sha256, sha1, md5)` of `payload`.
+    fn checksums_of(payload: &[u8]) -> Checksums {
+        let mut hasher = crate::services::artifact_service::MultiHasher::new();
+        hasher.update(payload);
+        let digests = hasher.finalize();
+        (digests.sha256, Some(digests.sha1), Some(digests.md5))
+    }
+
+    /// `(sha256, sha1, md5)` of the artifact row at `path`.
+    async fn stored_checksums(f: &tdh::Fixture, path: &str) -> Checksums {
+        sqlx::query_as(
+            "SELECT checksum_sha256::text, checksum_sha1::text, checksum_md5::text \
+             FROM artifacts WHERE repository_id = $1 AND path = $2",
+        )
+        .bind(f.repo_id)
+        .bind(path)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read checksums")
+    }
+
+    /// #7684: a chunked completion stores the SHA-1 and MD5 of its own bytes,
+    /// for a new file and over one whose digests the row already held.
+    #[tokio::test]
+    async fn chunked_upload_stores_its_own_sha1_and_md5_7684() {
+        let Some(f) = versioned_generic_fixture().await else {
+            return;
+        };
+        upload_chunked_ok(&f, "new.bin", b"chunked and new").await;
+        upload_whole_ok(&f, "demo.bin", "small").await;
+        upload_chunked_ok(&f, "demo.bin", b"chunked over small").await;
+
+        let new = stored_checksums(&f, "new.bin").await;
+        let replaced = stored_checksums(&f, "demo.bin").await;
+        let revision: Checksums = sqlx::query_as(
+            "SELECT checksum_sha256::text, checksum_sha1::text, checksum_md5::text \
+             FROM artifact_versions \
+             WHERE repository_id = $1 AND path = 'demo.bin' AND revision = 2",
+        )
+        .bind(f.repo_id)
+        .fetch_one(&f.pool)
+        .await
+        .expect("read revision");
+        f.teardown().await;
+
+        assert_eq!(new, checksums_of(b"chunked and new"));
+        assert_eq!(replaced, checksums_of(b"chunked over small"));
+        assert_eq!(revision, replaced);
+    }
+
+    /// #7684: the same when the chunks are assembled on an object storage
+    /// backend, and when the object already exists and they are only verified.
+    #[tokio::test]
+    async fn streamed_completion_stores_sha1_and_md5_7684() {
+        let Some(f) = tdh::Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let storage = Arc::new(CompleteRecordingStorage::default());
+        storage.set_streamed_assembly(true);
+        let state = state_with_complete_recording_storage(&f, storage.clone()).await;
+        let payload = b"assembled on the backend";
+
+        let mut stored = Vec::new();
+        for path in ["authz/first.bin", "authz/second.bin"] {
+            let (session_id, staged) =
+                stage_completable_session_in(&f, storage.clone(), payload, path).await;
+            let app =
+                upload_router_with_auth(state.clone(), tdh::make_auth(f.user_id, &f.username));
+            let (status, body) = tdh::send(app, complete_req(session_id)).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            stored.push(stored_checksums(&f, path).await);
+            cleanup_staged_session(&f, session_id, &staged).await;
+        }
+        f.teardown().await;
+
+        assert_eq!(
+            storage.put_stream_calls(),
+            1,
+            "the second completion only verifies its chunks"
+        );
+        assert_eq!(stored, [checksums_of(payload), checksums_of(payload)]);
     }
 
     /// #4791: a non-replication upload completed through `/api/v1/uploads`
