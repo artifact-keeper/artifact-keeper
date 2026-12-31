@@ -3390,8 +3390,8 @@ pub async fn promote_artifacts_bulk(
                     false,
                 ),
                 PromotedInsertError::Held(error) => (error.to_string(), true),
-                PromotedInsertError::Admission(error)
-                | PromotedInsertError::ApprovalNotConsumable(error)
+                PromotedInsertError::Admission(error) => (bulk_copy_failure_message(&error), false),
+                PromotedInsertError::ApprovalNotConsumable(error)
                 | PromotedInsertError::ReleaseFileTaken(error) => (error.to_string(), false),
                 PromotedInsertError::ObjectUnavailable(error @ AppError::ServiceUnavailable(_)) => {
                     (error.to_string(), false)
@@ -12349,6 +12349,36 @@ mod promote_target_overwrite_tests {
             stray.starts_with("<missing"),
             "a refused promotion writes nothing into the target: {stray}"
         );
+    }
+
+    #[tokio::test]
+    async fn instance_quota_blocks_a_copy_to_an_unlimited_repository_6978() {
+        let Some(env) = Env::setup("helm").await else {
+            return;
+        };
+        let bytes = chart("ptoinstance", "1.0.0", "staging");
+        env.helm_upload(&env.src.1, "ptoinstance", "1.0.0", &bytes)
+            .await;
+        let (sid, _, _, _) = env.row(env.src.0, "ptoinstance-1.0.0.tgz").await;
+        // nextest runs each test in its own process. Restore defaults before
+        // assertions so the test also leaves the setting clean on failure.
+        use crate::config::QuotaSettings;
+        use crate::services::quota::storage;
+        storage::install(&QuotaSettings {
+            storage_quota_bytes: 1,
+            ..QuotaSettings::default()
+        });
+        let (status, body) = env.promote_single(admin_ext(env.admin), sid).await;
+        storage::install(&QuotaSettings::default());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+            .bind(env.tgt.0)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+        env.teardown().await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&body).contains("STORAGE_QUOTA_EXCEEDED"));
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]
