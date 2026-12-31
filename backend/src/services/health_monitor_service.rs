@@ -869,6 +869,49 @@ mod tests {
     #[allow(unused_imports)]
     use serde_json::json;
 
+    #[tokio::test]
+    async fn alert_suppression_records_duration_actor_and_reason_5755() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (actor, _) = tdh::create_user(&pool).await;
+        let name = format!("audit-{}", uuid::Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO alert_state (service_name, current_status, consecutive_failures) \
+             VALUES ($1, 'healthy', 0)",
+        )
+        .bind(&name)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let monitor = HealthMonitorService::new(pool.clone(), MonitorConfig::default());
+        let until = Utc::now() + chrono::Duration::minutes(10);
+        monitor
+            .suppress_alerts_as(&name, until, actor, Some("maintenance"))
+            .await
+            .unwrap();
+        let details: serde_json::Value = sqlx::query_scalar(
+            "SELECT details FROM audit_log WHERE user_id = $1 AND action = 'ALERT_SUPPRESSED' \
+             AND details->>'service' = $2",
+        )
+        .bind(actor)
+        .bind(&name)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(details["reason"], "maintenance");
+        assert_eq!(details["until"], json!(until));
+        assert!(details["duration_seconds"].as_i64().unwrap() > 0);
+        sqlx::query("DELETE FROM alert_state WHERE service_name = $1")
+            .bind(&name)
+            .execute(&pool)
+            .await
+            .unwrap();
+        tdh::cleanup_user(&pool, actor).await;
+    }
+
     // -----------------------------------------------------------------------
     // MonitorConfig Default tests
     // -----------------------------------------------------------------------
