@@ -23974,6 +23974,24 @@ echo "{\"matches\":[$matches]}"
         assert!(wrong.is_empty(), "judged wrongly: {wrong:#?}");
     }
 
+    /// #7281: a long name from pub is unpacked under that name, not under the 99
+    /// bytes of it in the next header, so the scan finds a lockfile there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_names_from_pub_are_unpacked_whole_7281() {
+        use crate::util::strict_tar::test_archives::from_pub;
+        let shrinkwrap = format!("package/{}/npm-shrinkwrap.json", "d".repeat(95));
+        let tar = from_pub(&[("package/a", b"x"), (&shrinkwrap, SCAN_GAP_SHRINKWRAP)]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut budget = ExtractionBudget::new(1 << 20, 100);
+        unpack_tar_budgeted(&tar[..], dir.path(), &mut budget, &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join(&shrinkwrap)).unwrap(),
+            SCAN_GAP_SHRINKWRAP
+        );
+        assert_eq!(budget.refused_entries, 0);
+    }
+
     /// A name longer than a disk can hold stops the unpacking, and what follows
     /// it is not read.
     #[cfg(unix)]

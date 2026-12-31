@@ -19,11 +19,25 @@ const MAX_NUMBER: i128 = (1 << 53) - 1;
 /// The kind of file the scan recognises by this name, if any.
 pub type KindOf = fn(&str) -> Option<&'static str>;
 
-/// A reader that passes a decoded tar stream on unchanged and checks its raw
-/// headers on the way, so the archive is decoded only once.
+/// The magic and version pub writes. The version ends in a space where ustar
+/// has a zero, so the `tar` crate does not take the header for a ustar one.
+const PUB_MAGIC: &[u8] = b"ustar\x000 ";
+/// pub cuts a name to this many bytes in the header after its long name.
+const PUB_CUT_NAME: usize = 99;
+
+/// A reader that passes a decoded tar stream on and checks its raw headers on
+/// the way, so the archive is decoded only once.
+///
+/// It changes one thing: the header of a long name written by pub gets the
+/// version of a ustar header. Clients take a long name from any header, the
+/// `tar` crate only from one it recognises, and it would return this one as a
+/// file called `././@LongLink` (#7281).
 pub struct StrictTar<R> {
     inner: R,
     check: Check,
+    /// The header read last, and how much of it was passed on.
+    held: Vec<u8>,
+    passed: usize,
 }
 
 impl<R> StrictTar<R> {
@@ -39,7 +53,11 @@ impl<R> StrictTar<R> {
                 pending: Pending::default(),
                 after_zero_block: false,
                 ended: false,
+                pub_long_name: false,
+                pub_long_names: false,
             },
+            held: Vec::with_capacity(BLOCK),
+            passed: 0,
         }
     }
 
@@ -47,14 +65,55 @@ impl<R> StrictTar<R> {
     pub fn is_plain(&self) -> bool {
         !self.check.refused
     }
+
+    /// Whether a long name read so far has the header pub writes. A reader that
+    /// does not go through this one sees other names in such an archive.
+    pub fn has_pub_long_names(&self) -> bool {
+        self.check.pub_long_names
+    }
 }
 
 impl<R: Read> Read for StrictTar<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.passed == self.held.len() && self.check.at_header() {
+            self.held.clear();
+            self.passed = 0;
+            (&mut self.inner)
+                .take(BLOCK as u64)
+                .read_to_end(&mut self.held)?;
+            self.check.feed(&self.held);
+            if std::mem::take(&mut self.check.pub_long_name) {
+                as_ustar(&mut self.held);
+            }
+        }
+        if self.passed < self.held.len() {
+            let n = buf.len().min(self.held.len() - self.passed);
+            buf[..n].copy_from_slice(&self.held[self.passed..self.passed + n]);
+            self.passed += n;
+            return Ok(n);
+        }
+        let n = match self.check.until_header() {
+            Some(rest) => buf.len().min(usize::try_from(rest).unwrap_or(usize::MAX)),
+            None => buf.len(),
+        };
+        let n = self.inner.read(&mut buf[..n])?;
         self.check.feed(&buf[..n]);
         Ok(n)
     }
+}
+
+/// Turn a header with [`PUB_MAGIC`] into a ustar one. The checksum moves by the
+/// difference, so one that was wrong stays wrong.
+fn as_ustar(h: &mut [u8]) {
+    let Some(sum) = number(&h[148..156]) else {
+        return;
+    };
+    let sum = sum + i128::from(b'0' - b' ');
+    h[264] = b'0';
+    h[148..156].copy_from_slice(format!("{:06o}\0 ", sum & 0o777_777).as_bytes());
 }
 
 struct Check {
@@ -69,6 +128,10 @@ struct Check {
     pending: Pending,
     after_zero_block: bool,
     ended: bool,
+    /// The header read last is a long name with the header pub writes.
+    pub_long_name: bool,
+    /// The archive has such a header.
+    pub_long_names: bool,
 }
 
 /// What the extension headers since the last member say about the next one.
@@ -77,6 +140,8 @@ struct Pending {
     long_name: Option<Vec<u8>>,
     long_link: bool,
     pax: Option<PaxNames>,
+    /// The long name has the header pub writes.
+    from_pub: bool,
 }
 
 impl Pending {
@@ -94,6 +159,23 @@ struct PaxNames {
 }
 
 impl Check {
+    /// Whether the next byte is the first of a header that is still checked.
+    fn at_header(&self) -> bool {
+        self.until_header() == Some(0)
+    }
+
+    /// The bytes left before the next header, or `None` when no more headers are
+    /// checked.
+    fn until_header(&self) -> Option<u64> {
+        if self.refused || self.ended {
+            return None;
+        }
+        let body = self
+            .extension
+            .map_or(0, |(_, size)| size - self.collected.len());
+        Some(self.skip + body as u64)
+    }
+
     fn feed(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() && !self.refused && !self.ended {
             if self.skip > 0 {
@@ -169,9 +251,13 @@ impl Check {
         }
 
         if is_extension {
-            require((ustar || gnu) && link.is_empty())?;
+            let from_pub = kind == b'L' && &h[257..265] == PUB_MAGIC;
+            require((ustar || gnu || from_pub) && link.is_empty())?;
             require((1..=MAX_EXTENSION_BYTES).contains(&size))?;
             self.extension = Some((kind, size as usize));
+            self.pending.from_pub |= from_pub;
+            self.pub_long_name = from_pub;
+            self.pub_long_names |= from_pub;
             return Some(());
         }
 
@@ -187,6 +273,12 @@ impl Check {
             require(link.is_empty() && !pending.long_link && !pax.has_linkpath)?;
         }
         require(pax.size.is_none_or(|s| s == size))?;
+        if pending.from_pub {
+            // The readers of the manifest take the cut name for the whole one. Its
+            // length keeps it from being the name of a manifest at the root.
+            let long = pending.long_name.as_deref().unwrap_or_default();
+            require(full_name.len() == PUB_CUT_NAME && long.starts_with(&full_name))?;
+        }
         let renamed = pending
             .long_name
             .or(pax.path)
@@ -416,6 +508,32 @@ pub(crate) mod test_archives {
     }
 
     fn no_edit(_: &mut [u8]) {}
+
+    pub(crate) fn pub_header(h: &mut [u8]) {
+        h[257..265].copy_from_slice(PUB_MAGIC);
+    }
+
+    /// A tar as `dart pub publish` writes it: a path of 100 bytes and more stands
+    /// before its file, whose own header has the first 99 bytes of it.
+    pub(crate) fn from_pub(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, body) in files {
+            let mut cut = *name;
+            if name.len() > PUB_CUT_NAME {
+                cut = &name[..PUB_CUT_NAME];
+                tar.extend(member(
+                    "././@LongLink",
+                    b'L',
+                    "",
+                    name.as_bytes(),
+                    pub_header,
+                ));
+            }
+            tar.extend(member(cut, b'0', "", body, pub_header));
+        }
+        tar.extend([0; 2 * BLOCK]);
+        tar
+    }
 
     /// One entry with a ustar header, `edit`ed before its checksum is set.
     pub(crate) fn member(
@@ -787,6 +905,7 @@ pub(crate) mod test_archives {
 #[cfg(ak_test_shard = "services-2")]
 #[cfg(test)]
 mod tests {
+    use super::test_archives::{from_pub, member, pub_header};
     use super::*;
 
     fn kind_of(name: &str) -> Option<&'static str> {
@@ -819,6 +938,76 @@ mod tests {
     }
 
     /// Python puts the prefix of a GNU header before the name, others do not.
+    fn names_read(tar: &[u8], chunk: usize) -> (Vec<String>, bool, bool) {
+        struct Chunks<'a>(&'a [u8], usize);
+        impl Read for Chunks<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.1);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let mut archive = tar::Archive::new(StrictTar::new(Chunks(tar, chunk), kind_of));
+        let names = archive
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let mut rest = archive.into_inner();
+        std::io::copy(&mut rest, &mut std::io::sink()).unwrap();
+        (names, rest.is_plain(), rest.has_pub_long_names())
+    }
+
+    /// #7281: `dart pub publish` writes this header for a path of 100 bytes and
+    /// more, and the path again, cut to 99 bytes, in the header of the file.
+    #[test]
+    fn a_long_name_from_pub_is_read_as_the_name_7281() {
+        let long = |file: &str| format!("ios/{}/{file}", "d".repeat(100));
+        let (a, b) = (long("a.plist"), long("b.plist"));
+        let tar = from_pub(&[("pubspec.yaml", b"name: p"), (&a, b"x"), (&b, b"y")]);
+        let names = vec!["pubspec.yaml".to_string(), a, b];
+        for chunk in [1, 7, 511, 512, 513, 1 << 20] {
+            assert_eq!(names_read(&tar, chunk), (names.clone(), true, true));
+        }
+
+        let gnu = |h: &mut [u8]| h[257..265].copy_from_slice(b"ustar  \0");
+        let mut tar = member("././@LongLink", b'L', "", names[1].as_bytes(), gnu);
+        tar.extend(member(&names[1][..99], b'0', "", b"x", gnu));
+        tar.extend([0; 1024]);
+        assert_eq!(names_read(&tar, 512), (names[1..2].to_vec(), true, false));
+    }
+
+    /// Only the names pub itself writes pass: a reader that misses the long name
+    /// must not find another file's name in its place.
+    #[test]
+    fn a_long_name_from_pub_must_continue_the_name_in_the_header_7281() {
+        let long = format!("ios/{}/a.plist", "d".repeat(100));
+        let plain = |kind: u8, header_name: &str, long: &str| {
+            let mut tar = member("././@LongLink", kind, "", long.as_bytes(), pub_header);
+            tar.extend(member(header_name, b'0', "", b"x", pub_header));
+            tar.extend([0; 1024]);
+            let mut strict = StrictTar::new(&tar[..], kind_of);
+            std::io::copy(&mut strict, &mut std::io::sink()).unwrap();
+            strict.is_plain()
+        };
+        assert!(plain(b'L', &long[..99], &long));
+        assert!(!plain(b'L', "pubspec.yaml", &long));
+        assert!(!plain(b'L', &long[..98], &long));
+        assert!(!plain(b'L', &"e".repeat(99), &long));
+        assert!(!plain(b'L', "other.yaml", "pubspec.yaml"));
+        assert!(!plain(b'K', &long[..99], &long));
+        assert!(!plain(b'x', &long[..99], "17 path=pubspec\n"));
+    }
+
+    /// The header's checksum is carried over, not made right.
+    #[test]
+    fn a_wrong_checksum_from_pub_stays_wrong_7281() {
+        let long = format!("ios/{}/a.plist", "d".repeat(100));
+        let mut tar = from_pub(&[(&long, b"x")]);
+        tar[0] = b'/';
+        let mut archive = tar::Archive::new(StrictTar::new(&tar[..], kind_of));
+        assert!(archive.entries().unwrap().next().unwrap().is_err());
+    }
+
     #[test]
     fn a_prefix_in_a_gnu_header_is_not_plain() {
         for (prefix, plain) in [(&b""[..], true), (&b"hidden-0.9.0.dist-info"[..], false)] {
