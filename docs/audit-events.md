@@ -136,7 +136,7 @@ such as `credential_replaced` or `secret_rotated`.
 
 | Action | Resource | `details` |
 | --- | --- | --- |
-| `QUARANTINE_RELEASED` | `artifact` (or `repository` for a held proxy-cache entry) | `artifact_id`, `previous_status`; `released_by: finding_acknowledgement` when an acknowledgement cleared a scan-policy hold; for a proxy-cache entry `repository`, `path`, `proxy_cache: true` |
+| `QUARANTINE_RELEASED` | `artifact` (or `repository` for a held proxy-cache entry) | `artifact_id`, `previous_status`; `released_by: finding_acknowledgement` when an acknowledgement cleared a scan-policy hold, `released_by: policy_change` when a scan policy was changed, disabled or deleted and no enabled policy refuses the artifact any more; for a proxy-cache entry `repository`, `path`, `proxy_cache: true` |
 | `QUARANTINE_REJECTED` | `artifact` | `artifact_id`, `previous_status`, `reason` |
 | `FINDING_ACKNOWLEDGED` | `scan_result` (the decision's id); the actor is the user, on REST and gRPC alike | `acknowledgement_id`, `lineage_id`, `repository_id` (null: every repository), `checksum_sha256`, `finding_class`, `advisory`, `component`, `component_version`, `max_severity`, `reason`, `expires_at`, `created_via`, `revoked_reason` |
 | `FINDING_ACKNOWLEDGEMENT_REVOKED` | `scan_result` (the decision's id); one row per decision the revoke reached, or for the decision a new one superseded (`revoked_reason: superseded`) | as `FINDING_ACKNOWLEDGED`, plus `left_effective` |

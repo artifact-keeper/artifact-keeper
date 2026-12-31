@@ -43,7 +43,6 @@ use crate::models::access_scope::AccessScope;
 use crate::services::audit_service::{
     audit_fire_and_forget, AuditAction, AuditEntry, AuditService, ResourceType,
 };
-use crate::services::policy_service::PolicyService;
 use crate::services::quarantine_service;
 use crate::services::scan_result_service::{ScanResultService, FIND_CARRYABLE_SCAN_SQL};
 use crate::services::scan_state::ScanStateRow;
@@ -180,20 +179,12 @@ const AFFECTED_REPOSITORIES_SQL: &str = "SELECT DISTINCT repository_id FROM arti
      WHERE checksum_sha256 = $1::bpchar AND NOT is_deleted \
        AND ($2::uuid IS NULL OR repository_id = $2)";
 
-/// The rows with these bytes that a scan policy holds. A deleted row counts when
-/// it is an OCI manifest's: its hold still applies to the image's other
-/// references (GHSA-x3pm-8w29-7whr).
+/// The rows with these bytes that a scan policy holds.
 const HELD_ARTIFACTS_SQL: &str = concat!(
     "SELECT a.id, a.repository_id FROM artifacts a \
      WHERE a.checksum_sha256 = $1::bpchar \
-       AND ($2::uuid IS NULL OR a.repository_id = $2) \
-       AND a.quarantine_status = 'quarantined' AND a.quarantine_until IS NULL \
-       AND a.quarantine_source = 'scan_policy' \
-       AND (NOT a.is_deleted OR (",
-    crate::services::oci_manifests::trashed_hold_sql!(),
-    " AND ",
-    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
-    "))"
+       AND ($2::uuid IS NULL OR a.repository_id = $2) AND ",
+    quarantine_service::scan_policy_hold_sql!()
 );
 
 /// Live every-repository decisions on the same identity as this repository-scoped
@@ -1488,52 +1479,18 @@ impl FindingAcknowledgementService {
             }
         };
         for (artifact_id, repository_id) in held {
-            // GHSA-mqh5-628r-f48r: evaluate and release under the artifact's
-            // grading lock, so a rescan that settles a new finding meanwhile
-            // is graded before this release or after it, not in between.
-            let mut grading = match quarantine_service::Grading::begin(&self.db, artifact_id).await
-            {
-                Ok(grading) => grading,
-                Err(e) => {
-                    tracing::warn!(%artifact_id, error = %e, "acknowledgement: grading lock failed; hold kept");
-                    continue;
-                }
-            };
-            // On the locked connection: no second pool connection while
-            // the lock is held. Graded on the bytes the decision covers, the
-            // bytes the release below requires the artifact to hold.
-            let cleared = match PolicyService::evaluate_artifact_on(
-                grading.conn(),
+            // This row only, and only while it holds the bytes the decision
+            // covers: an overwrite meanwhile keeps the hold on the new bytes,
+            // and each deleted row is in `held` itself.
+            quarantine_service::release_scan_policy_hold_if_allowed(
+                &self.db,
                 artifact_id,
                 repository_id,
-                Some(checksum_sha256),
+                checksum_sha256,
+                actor,
+                "finding_acknowledgement",
             )
-            .await
-            {
-                Ok(result) => result.allowed,
-                Err(e) => {
-                    tracing::warn!(%artifact_id, error = %e, "acknowledgement: policy evaluation failed; hold kept");
-                    false
-                }
-            };
-            // This row only, and only while it holds the bytes just evaluated: an
-            // overwrite between that read and this write keeps the hold on the
-            // new bytes, and each deleted row is in `held` itself.
-            let released = if cleared {
-                quarantine_service::release_cleared_scan_policy_hold(
-                    &mut grading,
-                    artifact_id,
-                    actor,
-                    "finding_acknowledgement",
-                    checksum_sha256,
-                )
-                .await
-            } else {
-                Ok(false)
-            };
-            if let Err(e) = grading.finish(released).await {
-                tracing::warn!(%artifact_id, error = %e, "acknowledgement: hold release failed");
-            }
+            .await;
         }
     }
 }
