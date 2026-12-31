@@ -2771,7 +2771,9 @@ mod tests {
             let Some(fx) = Fixture::new().await else {
                 return;
             };
-            let (id, _) = fx.mapping(json!({"project_path": "group/app"}), None, None).await;
+            let (id, _) = fx
+                .mapping(json!({"project_path": "group/app"}), None, None)
+                .await;
             let patch = |body| serde_json::from_value::<UpdateCiOidcMappingRequest>(body).unwrap();
             let read = vec!["read:artifacts".to_string()];
             fx.svc
