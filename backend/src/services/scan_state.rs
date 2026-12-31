@@ -176,6 +176,23 @@ pub(crate) fn any_scanner_failed(latest_per_scan_type: &[ScanStateRow]) -> bool 
         .any(|r| (r.status == "failed" && !r.is_not_applicable()) || r.is_retrying_after_failure())
 }
 
+/// [`any_scanner_failed`] for one artifact, on the scans of the bytes
+/// `checksum` (`None`: the bytes the row holds now): the failed scan
+/// `block_on_fail` refuses, on download and on promotion alike (#7713).
+pub(crate) async fn any_latest_scan_failed<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    artifact_id: uuid::Uuid,
+    checksum: Option<&str>,
+) -> crate::error::Result<bool> {
+    let latest: Vec<ScanStateRow> = sqlx::query_as(LATEST_PER_SCAN_TYPE_SQL)
+        .bind(artifact_id)
+        .bind(checksum)
+        .fetch_all(db)
+        .await
+        .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    Ok(any_scanner_failed(&latest))
+}
+
 /// The latest COMPLETED `scan_results` row per `scan_type` for an artifact: what
 /// each scanner last concluded about it.
 ///
