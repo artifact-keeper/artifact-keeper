@@ -9887,9 +9887,12 @@ mod tests {
     async fn test_maven_publish_lock_timeout_7445() {
         use crate::api::handlers::test_db_helpers as tdh;
 
-        let Some(pool) = tdh::try_pool().await else {
+        // On the shared database another test's DDL can hold a table lock past
+        // the short timeout, which then refuses the wrong upload.
+        let Some(iso) = crate::testing::try_isolated_pool().await else {
             return;
         };
+        let pool = iso.pool.clone();
         let options = (*pool.connect_options())
             .clone()
             .options([("lock_timeout", "500ms")]);
@@ -9962,13 +9965,6 @@ mod tests {
             mem.objects.lock().unwrap().get(&key),
             Some(&Bytes::from_static(b"winner"))
         );
-
-        sqlx::query("DELETE FROM maven_flat_object_owner WHERE repository_id = $1")
-            .bind(repo_id)
-            .execute(&pool)
-            .await
-            .expect("clean up claims");
-        tdh::cleanup(&pool, repo_id, user_id).await;
     }
 
     /// #4892: the publish lock must be taken before the storage write. While a
