@@ -1481,10 +1481,23 @@ fn buildkit_version(info: &str) -> Option<(u64, u64)> {
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
 
+/// `buildctl` without the server's OpenTelemetry settings. With them it builds
+/// an exporter of its own, and a malformed `OTEL_EXPORTER_OTLP_HEADERS` is then
+/// quoted on stderr, which goes into the build log.
+fn buildctl_command(settings: &ImageBuildSettings) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(&settings.buildctl_path);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("OTEL_") {
+            cmd.env_remove(name);
+        }
+    }
+    cmd
+}
+
 /// Refuse a daemon that would ignore a source policy, or whose version is not
 /// known. (A daemon older than 0.11 does not answer `debug info` at all.)
 async fn require_policy_support(settings: &ImageBuildSettings) -> Result<()> {
-    let mut cmd = tokio::process::Command::new(&settings.buildctl_path);
+    let mut cmd = buildctl_command(settings);
     cmd.arg("--addr")
         .arg(settings.buildkit_addr.as_deref().unwrap_or_default())
         .args(["debug", "info"])
@@ -1810,7 +1823,7 @@ async fn build_and_push(
         )
         .await?;
 
-    let mut cmd = tokio::process::Command::new(&settings.buildctl_path);
+    let mut cmd = buildctl_command(settings);
     cmd.args(&args).env("DOCKER_CONFIG", config_dir).env(
         "BUILDKIT_HOST",
         settings.buildkit_addr.as_deref().unwrap_or_default(),
@@ -2249,6 +2262,34 @@ FROM python:3.12-slim
         .await;
         let out = log.lock().unwrap().clone();
         (status, out)
+    }
+
+    /// `env` stands in for buildctl and prints what the child inherits.
+    #[tokio::test]
+    async fn buildctl_does_not_inherit_the_telemetry_settings() {
+        let vars = [
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "Authorization: Bearer x"),
+        ];
+        let previous = vars.map(|(name, _)| (name, std::env::var_os(name)));
+        for (name, value) in vars {
+            std::env::set_var(name, value);
+        }
+        let settings = ImageBuildSettings {
+            buildctl_path: "env".into(),
+            ..settings()
+        };
+        let output = buildctl_command(&settings).output().await;
+        for (name, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+
+        let output = String::from_utf8_lossy(&output.expect("run env").stdout).into_owned();
+        assert!(!output.contains("OTEL_"), "{output}");
+        assert!(output.contains("PATH="), "control: the rest is inherited");
     }
 
     #[tokio::test]
