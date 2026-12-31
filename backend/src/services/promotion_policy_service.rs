@@ -652,12 +652,32 @@ fn evaluate_cves_against_policy(
 }
 
 /// Evaluate licenses against a license policy.
+///
+/// An artifact with no known license is only warned about, whatever the
+/// policy's action (#7692): most SBOMs do not record the license a package
+/// declares, so refusing would stop well licensed packages.
 fn evaluate_licenses_against_policy(
     summary: &LicenseSummary,
     policy: &LicensePolicyConfig,
     violations: &mut Vec<PolicyViolation>,
     action: &mut PolicyAction,
 ) {
+    if summary.licenses_found.is_empty() {
+        if !policy.allow_unknown {
+            *action = escalate_action_by_policy(*action, &PolicyAction::Warn);
+            violations.push(PolicyViolation {
+                rule: "license-compliance".to_string(),
+                severity: "medium".to_string(),
+                message: format!(
+                    "No license is known for the artifact, so it could not be checked against \
+                     license policy '{}'",
+                    policy.name
+                ),
+                details: Some(serde_json::json!({ "policy_name": policy.name })),
+            });
+        }
+        return;
+    }
     let license_violations = evaluate_license_policy(summary, policy);
     for v in license_violations {
         *action = escalate_action_by_policy(*action, &policy.action);
@@ -735,15 +755,29 @@ impl PromotionPolicyService {
             ));
         }
 
-        if let (Some(ref summary), Some(ref policy)) = (&license_summary, &license_policy) {
+        if let Some(ref policy) = license_policy {
+            // Without an SBOM no license is known either.
+            let unknown = LicenseSummary {
+                licenses_found: vec![],
+                denied_licenses: vec![],
+                unknown_licenses: vec![],
+            };
+            let summary = license_summary.as_ref().unwrap_or(&unknown);
             evaluate_licenses_against_policy(summary, policy, &mut violations, &mut action);
             applied.push((
                 "license-compliance".to_string(),
-                format!(
-                    "license(s) {} allowed by policy '{}'",
-                    summary.licenses_found.join(", "),
-                    policy.name
-                ),
+                if summary.licenses_found.is_empty() {
+                    format!(
+                        "no license is known, which policy '{}' accepts",
+                        policy.name
+                    )
+                } else {
+                    format!(
+                        "license(s) {} allowed by policy '{}'",
+                        summary.licenses_found.join(", "),
+                        policy.name
+                    )
+                },
             ));
         }
 
@@ -1794,6 +1828,44 @@ mod tests {
         assert!(violations[1]
             .message
             .contains("2 licenses not in allowed list"));
+    }
+
+    /// #7692: with unknown licenses not allowed, an artifact without a known
+    /// license is reported, as a warning even under the action "block".
+    #[test]
+    fn test_no_known_license_warns_and_never_blocks_7692() {
+        let summary = LicenseSummary {
+            licenses_found: vec![],
+            denied_licenses: vec![],
+            unknown_licenses: vec![],
+        };
+        for policy_action in [
+            PolicyAction::Allow,
+            PolicyAction::Warn,
+            PolicyAction::Block,
+        ] {
+            for allow_unknown in [false, true] {
+                let policy = LicensePolicyConfig {
+                    name: "mit-only".to_string(),
+                    allowed_licenses: vec!["MIT".to_string()],
+                    denied_licenses: vec![],
+                    allow_unknown,
+                    action: policy_action,
+                };
+                let mut violations = Vec::new();
+                let mut action = PolicyAction::Allow;
+                evaluate_licenses_against_policy(&summary, &policy, &mut violations, &mut action);
+                if allow_unknown {
+                    assert!(violations.is_empty());
+                    assert_eq!(action, PolicyAction::Allow);
+                } else {
+                    assert_eq!(violations.len(), 1);
+                    assert_eq!(violations[0].rule, "license-compliance");
+                    assert_eq!(violations[0].severity, "medium");
+                    assert_eq!(action, PolicyAction::Warn);
+                }
+            }
+        }
     }
 
     #[test]

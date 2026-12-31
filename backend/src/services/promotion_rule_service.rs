@@ -57,6 +57,8 @@ pub struct RuleEvaluationResult {
     pub rule_name: String,
     pub passed: bool,
     pub violations: Vec<String>,
+    /// What the rule asks for and could not be checked. Does not fail the rule.
+    pub warnings: Vec<String>,
 }
 
 /// Result of an auto-promotion attempt for one rule.
@@ -68,6 +70,8 @@ pub struct AutoPromotionResult {
     pub promoted: bool,
     pub target_repo_id: Uuid,
     pub violations: Vec<String>,
+    /// See [`RuleEvaluationResult::warnings`].
+    pub warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -384,6 +388,7 @@ impl PromotionRuleService {
         promoter_may_acknowledge: bool,
     ) -> Result<RuleEvaluationResult> {
         let mut violations: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
         let now = Utc::now();
 
         // 0. A reviewer's rejection of these bytes (#7654). The promote routes
@@ -439,14 +444,19 @@ impl PromotionRuleService {
             }
         }
 
-        // 2. License check
+        // 2. License check. An artifact with no known license is only warned
+        // about, as under a license policy (#7692).
         if let Some(ref allowed) = rule.allowed_licenses {
             if !allowed.is_empty() {
                 let licenses = self.get_artifact_licenses(artifact_id).await?;
-                if !licenses.is_empty() {
-                    if let Some(v) = check_allowed_licenses(allowed, &licenses) {
-                        violations.push(v);
-                    }
+                if licenses.is_empty() {
+                    warnings.push(
+                        "No license is known for the artifact, so it could not be checked \
+                         against the allowed licenses"
+                            .to_string(),
+                    );
+                } else if let Some(v) = check_allowed_licenses(allowed, &licenses) {
+                    violations.push(v);
                 }
             }
         }
@@ -519,12 +529,13 @@ impl PromotionRuleService {
             rule_name: rule.name.clone(),
             passed,
             violations,
+            warnings,
         })
     }
 
     /// Evaluate an artifact against every ENABLED promotion rule that governs the
-    /// given (source -> target) repository pair. Returns the aggregated blocking
-    /// violations across all matching rules. An empty result means promotion is
+    /// given (source -> target) repository pair. Returns the failing rules, and
+    /// the passing ones that carry a warning. No failing rule means promotion is
     /// allowed by the rules system (including the no-matching-rule case, which
     /// preserves the historical default-allow behavior for repos with no rules).
     ///
@@ -540,7 +551,7 @@ impl PromotionRuleService {
         source_repo_id: Uuid,
         target_repo_id: Uuid,
         promoter_may_acknowledge: bool,
-    ) -> Result<Vec<RuleEvaluationResult>> {
+    ) -> Result<(Vec<RuleEvaluationResult>, Vec<RuleEvaluationResult>)> {
         let rules: Vec<PromotionRule> = sqlx::query_as::<_, PromotionRule>(
             r#"
             SELECT * FROM promotion_rules
@@ -555,15 +566,18 @@ impl PromotionRuleService {
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         let mut failing = Vec::new();
+        let mut warned = Vec::new();
         for rule in &rules {
             let eval = self
                 .evaluate_artifact(artifact_id, rule, promoter_may_acknowledge)
                 .await?;
             if !eval.passed {
                 failing.push(eval);
+            } else if !eval.warnings.is_empty() {
+                warned.push(eval);
             }
         }
-        Ok(failing)
+        Ok((failing, warned))
     }
 
     /// Find all enabled rules for a source repository, evaluate each against the
@@ -598,6 +612,7 @@ impl PromotionRuleService {
                 promoted: eval.passed,
                 target_repo_id: rule.target_repo_id,
                 violations: eval.violations,
+                warnings: eval.warnings,
             });
         }
 
@@ -1123,6 +1138,7 @@ mod tests {
             rule_name: "test-rule".to_string(),
             passed: true,
             violations: vec![],
+            warnings: vec![],
         };
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["passed"], true);
@@ -1138,6 +1154,7 @@ mod tests {
             promoted: false,
             target_repo_id: Uuid::nil(),
             violations: vec!["CVE threshold exceeded".to_string()],
+            warnings: vec![],
         };
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["promoted"], false);
