@@ -3,7 +3,8 @@
 //! Manages artifact retention policies per repository with support for:
 //! - max_age_days: delete artifacts older than N days
 //! - max_versions: keep only the last N versions per package
-//! - no_downloads_days: delete artifacts not downloaded in N days
+//! - no_downloads_days: delete artifacts not downloaded in N days (in a
+//!   Remote repository, not pulled through the proxy either, #7673)
 //! - tag_pattern_keep: delete artifacts whose name does NOT match a regex
 //!   pattern (the SQL inverse of `tag_pattern_delete`). Despite the "keep"
 //!   name this is a *deletion* policy, NOT a protection rule: it does not
@@ -795,6 +796,23 @@ pub(crate) fn max_age_sql(scoped: bool, min_keep: bool) -> &'static str {
 /// inside the window and was itself created before it. Shared by the
 /// `no_downloads_days` policy and the `no_downloads_days` condition of a
 /// `composite` policy, so the two cannot drift apart.
+///
+/// In a Remote repository it must also have no `proxy_download_statistics`
+/// row inside the window (#7673): a pull through an OCI Remote is recorded
+/// only there, while the manifest it caches has `artifacts` rows. Two rows
+/// describe one pulled tag, one at the tag's path and one at the digest's, so
+/// the pull is matched by digest, and by path as well because a serve that
+/// was never cached carries no digest. The pull is recorded under the
+/// upstream path, where Docker Hub's `app` is `library/app`. A pull of the
+/// same digest under another image name also counts; both rules can only
+/// keep an artifact longer.
+///
+/// The two probes are `EXISTS` operands of an `OR`, so each runs as an index
+/// lookup per candidate of a Remote repository, on `idx_proxy_dl_stats_checksum`
+/// `(checksum_sha256, downloaded_at)` and `idx_proxy_dl_stats_repo_path`
+/// `(repository_id, path, downloaded_at)`. The digest is cast to `text`
+/// (`artifacts.checksum_sha256` is `CHAR(64)`) to keep the first one usable.
+/// Other repositories pay only the `repo_type` test.
 macro_rules! no_downloads_idle {
     ($alias:literal, $days_parameter:literal) => {
         concat!(
@@ -802,7 +820,19 @@ macro_rules! no_downloads_idle {
             $alias,
             "id\n          AND ds.downloaded_at > NOW() - make_interval(days => ",
             $days_parameter,
-            "::INT)\n    )\n    AND ",
+            "::INT)\n    )\n    AND NOT EXISTS (\n        SELECT 1 FROM repositories pr\n        WHERE pr.id = ",
+            $alias,
+            "repository_id\n          AND pr.repo_type = 'remote'\n          AND (EXISTS (\n              SELECT 1 FROM proxy_download_statistics pd\n              WHERE pd.repository_id = pr.id\n                AND pd.checksum_sha256 = ",
+            $alias,
+            "checksum_sha256::TEXT\n                AND pd.downloaded_at > NOW() - make_interval(days => ",
+            $days_parameter,
+            "::INT)\n          ) OR EXISTS (\n              SELECT 1 FROM proxy_download_statistics pd\n              WHERE pd.repository_id = pr.id\n                AND pd.path IN (",
+            $alias,
+            "path, 'v2/library/' || substr(",
+            $alias,
+            "path, 4))\n                AND pd.downloaded_at > NOW() - make_interval(days => ",
+            $days_parameter,
+            "::INT)\n          ))\n    )\n    AND ",
             $alias,
             "created_at < NOW() - make_interval(days => ",
             $days_parameter,
