@@ -2811,7 +2811,10 @@ mod tests {
                 )
                 .await;
             let patch = serde_json::from_value(json!({"scopes": ["read:artifacts"]})).unwrap();
-            fx.svc.update_mapping(fx.provider_id, id, patch).await.unwrap();
+            fx.svc
+                .update_mapping(fx.provider_id, id, patch)
+                .await
+                .unwrap();
             let (user, token) = fx.exchange(gitlab("group/app", "main")).await.unwrap();
             let app = crate::api::routes::create_router(fx.state.clone());
             let request = |method: &str, uri: &str, header: &str| {
@@ -2824,7 +2827,10 @@ mod tests {
             };
             let bearer = format!("Bearer {}", token.access_token);
             let pair = format!("{}:{}", user.username, token.access_token);
-            let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair));
+            let basic = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(pair)
+            );
             let rest = format!("/api/v1/repositories/{key}/artifacts/item");
             let (status, _) = tdh::send(app.clone(), request("PUT", &rest, &bearer)).await;
             assert_eq!(status, StatusCode::FORBIDDEN);
