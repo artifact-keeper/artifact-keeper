@@ -4282,6 +4282,20 @@ pub async fn record_download(_db: &PgPool, artifact_id: Uuid, ctx: &DownloadCont
     record_download_revision(artifact_id, ctx, None);
 }
 
+/// A few legacy format queries select just the storage key. Only the exact
+/// content-addressed layout is evidence. Never re-read a mutable path.
+pub(crate) fn record_download_key(
+    artifact_id: Uuid,
+    ctx: &DownloadContext,
+    key: &str,
+) {
+    let digest = key.rsplit('/').next().filter(|d| {
+        d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit())
+            && ArtifactService::storage_key_from_checksum(d) == key
+    });
+    record_download_revision(artifact_id, ctx, digest);
+}
+
 /// Capture only the digest selected with the storage key. An ID-only
 /// caller cannot reconstruct that identity after an overwrite.
 pub(crate) fn record_download_revision(
@@ -4315,7 +4329,10 @@ pub(crate) fn record_download_revision(
     };
     let _ = try_enqueue(DownloadEvent::Stats(DownloadStatsEvent {
         artifact_id,
-        content_sha256: content_sha256.map(str::to_owned),
+        content_sha256: content_sha256
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase),
         user_id: ctx.user_id,
         ip_address: ctx.client_ip.map(|ip| ip.to_string()),
         user_agent: ctx.user_agent.clone(),

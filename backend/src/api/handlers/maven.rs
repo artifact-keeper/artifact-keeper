@@ -5222,7 +5222,7 @@ async fn serve_artifact(
     .await?;
 
     // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
+    crate::services::artifact_service::record_download_revision(artifact.id, ctx, Some(&artifact.checksum_sha256));
 
     let headers = hosted_artifact_headers(
         path,

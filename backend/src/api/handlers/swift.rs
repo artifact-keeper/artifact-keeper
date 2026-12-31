@@ -858,7 +858,7 @@ async fn download_archive(
     .await?;
 
     // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
+    crate::services::artifact_service::record_download_revision(artifact.id, ctx, Some(&artifact.checksum_sha256));
 
     let checksum = artifact.checksum_sha256.clone();
 

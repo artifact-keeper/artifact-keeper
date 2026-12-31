@@ -1752,7 +1752,7 @@ async fn download_file_impl(
 
     // A refused range served no bytes, so it is not a download.
     if resp.status() != StatusCode::RANGE_NOT_SATISFIABLE {
-        crate::services::artifact_service::record_download(&state.db, artifact_id, &ctx).await;
+        crate::services::artifact_service::record_download_revision(artifact_id, &ctx, checksum.as_deref());
     }
 
     // The shared range builder emits only the range and representation headers,

@@ -270,7 +270,7 @@ async fn download_plugin(
             .await?;
 
     // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+    crate::services::artifact_service::record_download_key(artifact.id, &ctx, &artifact.storage_key);
 
     let filename = format!("{}-{}.zip", name, version);
 

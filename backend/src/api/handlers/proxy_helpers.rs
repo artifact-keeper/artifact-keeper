@@ -8569,7 +8569,7 @@ pub(crate) async fn gated_member_row<K: crate::api::handlers::proxy_scan_archive
         || artifact.path.clone(),
     )
     .await?;
-    crate::services::artifact_service::record_download(&state.db, artifact.id, ctx).await;
+    crate::services::artifact_service::record_download_revision(artifact.id, ctx, Some(&artifact.checksum_sha256));
     let response = stream_fetch_result(
         StreamingFetchResult {
             commit_sha: None,
@@ -8944,7 +8944,7 @@ pub async fn local_fetch_or_redirect(
         }
         Some(row)
     } else {
-        crate::services::artifact_service::record_download(db, artifact.id, ctx).await;
+        crate::services::artifact_service::record_download_revision(artifact.id, ctx, Some(&artifact.checksum_sha256));
         None
     };
 
@@ -9080,7 +9080,7 @@ pub async fn try_hosted_blob_redirect(
     // generic download handler. A body-less redirect otherwise never counts.
     // Only GETs reach here (HEAD returned above), so the recorder's `ctx.is_head`
     // short circuit (#2505) is now belt-and-braces rather than load-bearing.
-    crate::services::artifact_service::record_download(&state.db, artifact_id, ctx).await;
+    crate::services::artifact_service::record_download_key(artifact_id, ctx, storage_key);
     Some(redirect)
 }
 

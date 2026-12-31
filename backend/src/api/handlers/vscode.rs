@@ -4735,7 +4735,7 @@ async fn download_vsix(
         )
         .await?;
 
-    crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+    crate::services::artifact_service::record_download_key(artifact.id, &ctx, &artifact.storage_key);
 
     let mut response = proxy_helpers::StoredRowBody::stamp(
         scan,

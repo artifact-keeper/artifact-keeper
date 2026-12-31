@@ -1869,6 +1869,47 @@ fn read_index_capped<R: Read>(reader: R) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+/// Entries kept across all parsed tables: about ten Debian `main` indexes, or
+/// roughly 140 MiB.
+const PARSED_PACKAGES_MAX_ENTRIES: u64 = 600_000;
+
+const PARSED_PACKAGES_IDLE: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+fn parsed_packages_cache() -> &'static crate::formats::debian::ParsedPackagesCache {
+    static CACHE: std::sync::OnceLock<crate::formats::debian::ParsedPackagesCache> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        crate::formats::debian::ParsedPackagesCache::new(
+            PARSED_PACKAGES_MAX_ENTRIES,
+            PARSED_PACKAGES_IDLE,
+        )
+    })
+}
+
+/// The table of a cached Packages index, decoded as `name` says and parsed
+/// only if `digest`, the SHA-256 of `bytes`, is not in the cache. `Ok(None)`
+/// when the index cannot be decoded; `Err` only when the decode slots are
+/// saturated (#2561).
+async fn parsed_packages_index(
+    digest: &str,
+    name: &str,
+    bytes: &[u8],
+) -> crate::error::Result<Option<std::sync::Arc<crate::formats::debian::PackagesTable>>> {
+    parsed_packages_cache()
+        .get_or_load(digest, name, || async {
+            // #2561: permit-scoped decode on the serve path (each cached index
+            // inflates up to the 128 MiB budget); on saturation it waits
+            // briefly for a slot, then sheds 503 (#6230). The permit is
+            // released before the next cache read.
+            let text = crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
+                decompress_packages_index(name, bytes)
+            })
+            .await?;
+            Ok(text.map(|text| crate::formats::debian::parse_packages_index(&text)))
+        })
+        .await
+}
+
 /// Tier B resolver: find the SHA-256 the cached Packages index records for a
 /// pool artifact, so the streamed `.deb` download can gate its cache commit on
 /// it. Best-effort: `Ok(None)` when no cached Packages index covers the file
@@ -1954,45 +1995,55 @@ async fn pool_entry_in_indexes(
         release,
     } in indexes
     {
-        let cached = if ignore_expiry {
-            proxy
-                .get_cached_artifact_by_path_ignoring_expiry(repo_key, &cache_path)
-                .await
-        } else {
-            // #6650: every pool download checks the same cached indexes, and
-            // with apt fetching indexes by hash they are mostly expired. Read
-            // through the metadata LRU, or each `.deb` waits on one sidecar
-            // read per index before its first byte.
-            proxy
-                .get_cached_artifact_by_path_memoised(repo_key, &cache_path)
-                .await
-        };
-        let Ok(Some(proxy_helpers::CachedBody { content: bytes, .. })) = cached else {
-            continue;
-        };
         // A `by-hash/` entry says what it must hash to, and so does an index
         // the suite's `Release` names (#5695): bytes that are not the ones
         // named decide nothing, however they got into the cache.
-        let actual = crate::services::storage_service::StorageService::calculate_hash(&bytes);
-        let mismatch = |want: &str| !actual.eq_ignore_ascii_case(want);
-        if by_hash_sha256(&cache_path).is_some_and(mismatch)
-            || sha256.as_deref().is_some_and(mismatch)
+        let is_named = |digest: &str| {
+            by_hash_sha256(&cache_path).is_none_or(|want| digest.eq_ignore_ascii_case(want))
+                && sha256
+                    .as_deref()
+                    .is_none_or(|want| digest.eq_ignore_ascii_case(want))
+        };
+        // #7625: a table already parsed from these bytes needs neither the
+        // body nor a hash of it.
+        let held = match proxy
+            .cached_digest(repo_key, &cache_path, ignore_expiry)
+            .await
         {
-            continue;
-        }
-        // #2561: permit-scoped decode on this serve path (each cached index
-        // inflates up to the 128 MiB budget); on saturation it waits briefly for
-        // a slot, then sheds 503 (#6230); the
-        // permit is released before the next cache read.
-        let Some(text) = crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
-            decompress_packages_index(&name, &bytes)
-        })
-        .await?
-        else {
+            Some(digest) if is_named(&digest) => parsed_packages_cache().get(&digest, &name).await,
+            _ => None,
+        };
+        let table = match held {
+            Some(table) => table,
+            None => {
+                let cached = if ignore_expiry {
+                    proxy
+                        .get_cached_artifact_by_path_ignoring_expiry(repo_key, &cache_path)
+                        .await
+                } else {
+                    // #6650: every pool download checks the same cached indexes, and
+                    // with apt fetching indexes by hash they are mostly expired. Read
+                    // through the metadata LRU, or each `.deb` waits on one sidecar
+                    // read per index before its first byte.
+                    proxy
+                        .get_cached_artifact_by_path_memoised(repo_key, &cache_path)
+                        .await
+                };
+                let Ok(Some(proxy_helpers::CachedBody { content: bytes, .. })) = cached else {
+                    continue;
+                };
+                let digest =
+                    crate::services::storage_service::StorageService::calculate_hash(&bytes);
+                if !is_named(&digest) {
+                    continue;
+                }
+                parsed_packages_index(&digest, &name, &bytes).await?
+            }
+        };
+        let Some(table) = table else {
             continue;
         };
-        let map = crate::formats::debian::parse_packages_index(&text);
-        if let Some(sha256) = resolve_pool_deb_checksum(&map, artifact_path) {
+        if let Some(sha256) = resolve_pool_deb_checksum(&table, artifact_path) {
             let distribution =
                 packages_index_distribution(&cache_path, component).unwrap_or_default();
             return Ok(Some(PoolIndexEntry {
@@ -2319,15 +2370,20 @@ async fn release_checked_index(
     // Checked here as well as when it is read, so a suite whose only cached
     // index is not the one named counts as having none, and has the named
     // one fetched (which evicts the stale copy).
-    let cached = proxy
-        .get_cached_artifact_by_path_ignoring_expiry(repo_key, cache_path)
-        .await
-        .ok()
-        .flatten()?;
-    if !crate::services::storage_service::StorageService::calculate_hash(&cached.content)
-        .eq_ignore_ascii_case(sha256)
-    {
-        return None;
+    // The body is read only when its sidecar does not already record the
+    // digest named (#7625).
+    let recorded = proxy.cached_digest(repo_key, cache_path, true).await;
+    if !recorded.is_some_and(|digest| digest.eq_ignore_ascii_case(sha256)) {
+        let cached = proxy
+            .get_cached_artifact_by_path_ignoring_expiry(repo_key, cache_path)
+            .await
+            .ok()
+            .flatten()?;
+        if !crate::services::storage_service::StorageService::calculate_hash(&cached.content)
+            .eq_ignore_ascii_case(sha256)
+        {
+            return None;
+        }
     }
     Some(IndexCandidate {
         sha256: Some(sha256.clone()),
@@ -3829,15 +3885,10 @@ async fn resolve_flat_expected_checksum(
         else {
             continue;
         };
-        // #2561: permit-scoped decode, same as the pool resolver.
-        let Some(text) = crate::util::bounded_archive::with_ingest_extraction_waiting(|| {
-            decompress_packages_index(&cache_path, &bytes)
-        })
-        .await?
-        else {
+        let digest = crate::services::storage_service::StorageService::calculate_hash(&bytes);
+        let Some(map) = parsed_packages_index(&digest, &cache_path, &bytes).await? else {
             continue;
         };
-        let map = crate::formats::debian::parse_packages_index(&text);
         if let Some(sha) = resolve_pool_deb_checksum(&map, package_path)
             .or_else(|| resolve_pool_deb_checksum(&map, &dotted))
         {
@@ -4383,7 +4434,7 @@ async fn pool_download(
         };
 
     // Record download
-    crate::services::artifact_service::record_download(&state.db, artifact.id, &ctx).await;
+    crate::services::artifact_service::record_download_revision(artifact.id, &ctx, Some(&artifact.checksum_sha256));
 
     Ok(proxy_helpers::StoredRowBody::stamp(
         scan,
@@ -8935,6 +8986,43 @@ mod virtual_dists_cap_tests {
         );
     }
 
+    fn packages_text(deb: &str, sha: &str) -> String {
+        format!("Package: p\nFilename: {deb}\nSize: 4\nSHA256: {sha}\n")
+    }
+
+    #[tokio::test]
+    async fn parsed_packages_index_answers_as_a_direct_parse_for_every_encoding() {
+        let deb = "pool/main/e/enc/enc_1_amd64.deb";
+        let text = packages_text(deb, &"e".repeat(64));
+        let plain = text.clone().into_bytes();
+        for (name, bytes) in [
+            ("dists/x/main/binary-amd64/Packages", plain.clone()),
+            ("dists/x/main/binary-amd64/Packages.gz", gzip(&plain)),
+            ("dists/x/main/binary-amd64/Packages.xz", xz(&plain)),
+        ] {
+            let digest = crate::services::storage_service::StorageService::calculate_hash(&bytes);
+            let table = parsed_packages_index(&digest, name, &bytes)
+                .await
+                .expect("decode slot")
+                .expect("decodes");
+            assert_eq!(*table, crate::formats::debian::parse_packages_index(&text));
+        }
+    }
+
+    #[tokio::test]
+    async fn parsed_packages_index_decodes_an_oversized_index_only_once() {
+        let too_big = vec![9u8; MAX_COMPRESSED_INDEX_BYTES + 1];
+        let digest = crate::services::storage_service::StorageService::calculate_hash(&too_big);
+        let name = "dists/x/main/binary-amd64/Packages.gz";
+        let refused = parsed_packages_index(&digest, name, &too_big)
+            .await
+            .expect("decode slot");
+        let again = parsed_packages_index(&digest, name, &gzip(b"Package: p\n"))
+            .await
+            .expect("decode slot");
+        assert!(refused.is_none() && again.is_none());
+    }
+
     #[tokio::test]
     async fn tier_b_reads_index_paths_from_catalog() {
         let Some(pool) = tdh::try_pool().await else {
@@ -9094,6 +9182,171 @@ mod virtual_dists_cap_tests {
 
         assert_eq!(first, Some(sha.clone()));
         assert_eq!(second, Some(sha), "the second lookup re-read the sidecar");
+    }
+
+    /// A Debian remote with `documents` (path, body) fetched into a proxy cache
+    /// under a temporary directory.
+    async fn cached_debian_remote(
+        pool: &sqlx::PgPool,
+        documents: &[(&str, String)],
+    ) -> (
+        std::sync::Arc<ProxyService>,
+        MockServer,
+        Uuid,
+        String,
+        std::path::PathBuf,
+    ) {
+        let server = MockServer::start().await;
+        for (path, body) in documents {
+            Mock::given(method("GET"))
+                .and(wm_path(format!("/{path}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body.clone()))
+                .mount(&server)
+                .await;
+        }
+        let tmp = std::env::temp_dir().join(format!("dbg-parsed-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("tmp");
+        let root = tmp.to_str().unwrap();
+        let proxy = tdh::build_proxy_service_with_fs(pool.clone(), root);
+        let repo_id = insert_remote_debian_member(pool, root, &server.uri()).await;
+        let repo_key: String = sqlx::query_scalar("SELECT key FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .fetch_one(pool)
+            .await
+            .expect("repo key");
+        let repo = proxy_helpers::build_remote_repo_with_format(
+            repo_id,
+            &repo_key,
+            &server.uri(),
+            RepositoryFormat::Debian,
+        );
+        for (path, _) in documents {
+            proxy.fetch_artifact(&repo, path).await.expect("cache");
+        }
+        (proxy, server, repo_id, repo_key, tmp)
+    }
+
+    fn cached_body_file(tmp: &std::path::Path, repo_key: &str, path: &str) -> std::path::PathBuf {
+        let key = crate::services::proxy_service::ProxyService::cache_storage_key(
+            &crate::services::proxy_cache_scope::ProxyCacheScope::unscoped(),
+            repo_key,
+            path,
+        )
+        .expect("body key");
+        tmp.join(key)
+    }
+
+    async fn drop_debian_remote(pool: &sqlx::PgPool, repo_id: Uuid, tmp: &std::path::Path) {
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo_id)
+            .execute(pool)
+            .await;
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// #7625: with the index's body gone from storage, the second lookup can
+    /// only be answered from the parsed table.
+    #[tokio::test]
+    async fn tier_b_answers_a_repeat_lookup_without_reading_the_index_7625() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let index = "dists/noble/main/binary-amd64/Packages";
+        let deb = "pool/main/r/repeat/repeat_1.0_amd64.deb";
+        let sha = "c".repeat(64);
+        let (proxy, _server, repo_id, repo_key, tmp) =
+            cached_debian_remote(&pool, &[(index, packages_text(deb, &sha))]).await;
+
+        let first = resolve_pool_expected_checksum(&pool, &proxy, repo_id, &repo_key, "main", deb)
+            .await
+            .expect("first lookup");
+        std::fs::remove_file(cached_body_file(&tmp, &repo_key, index)).expect("remove body");
+        let second = resolve_pool_expected_checksum(&pool, &proxy, repo_id, &repo_key, "main", deb)
+            .await
+            .expect("second lookup");
+        drop_debian_remote(&pool, repo_id, &tmp).await;
+
+        assert_eq!(first, Some(sha.clone()));
+        assert_eq!(second, Some(sha), "the second lookup read the index again");
+    }
+
+    /// #7625: the scan gate's lookup, whose index the suite's `Release` names.
+    #[tokio::test]
+    async fn gate_answers_a_repeat_lookup_without_reading_the_index_7625() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let index = "dists/noble/main/binary-amd64/Packages";
+        let deb = "pool/main/g/gated/gated_1.0_amd64.deb";
+        let sha = "d".repeat(64);
+        let packages = packages_text(deb, &sha);
+        let digest =
+            crate::services::storage_service::StorageService::calculate_hash(packages.as_bytes());
+        let release = format!(
+            "Origin: Ubuntu\nSuite: noble\nVersion: 24.04\nCodename: noble\nSHA256:\n {digest} {} main/binary-amd64/Packages\n",
+            packages.len()
+        );
+        let (proxy, server, repo_id, repo_key, tmp) = cached_debian_remote(
+            &pool,
+            &[(index, packages), ("dists/noble/Release", release)],
+        )
+        .await;
+        let uri = server.uri();
+        let lookup = || {
+            resolve_gated_pool_index_entry(&pool, &proxy, (repo_id, &repo_key, &uri), "main", deb)
+        };
+
+        let first = lookup().await.expect("first lookup");
+        std::fs::remove_file(cached_body_file(&tmp, &repo_key, index)).expect("remove body");
+        server.reset().await;
+        let second = lookup().await.expect("second lookup");
+        drop_debian_remote(&pool, repo_id, &tmp).await;
+
+        assert_eq!(first.as_ref().map(|(sha, _)| sha), Some(&sha));
+        assert_eq!(second, first, "the second lookup read the index again");
+    }
+
+    /// #7625: an expired index decides nothing on the client path, held table
+    /// or not, while the scan gate still reads it.
+    #[tokio::test]
+    async fn cached_digest_honours_expiry_unless_told_to_ignore_it_7625() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let index = "dists/noble/main/binary-amd64/Packages";
+        let deb = "pool/main/x/expired/expired_1.0_amd64.deb";
+        let packages = packages_text(deb, &"e".repeat(64));
+        let digest =
+            crate::services::storage_service::StorageService::calculate_hash(packages.as_bytes());
+        let (proxy, _server, repo_id, repo_key, tmp) =
+            cached_debian_remote(&pool, &[(index, packages)]).await;
+
+        let fresh = proxy.cached_digest(&repo_key, index, false).await;
+        let held = resolve_pool_expected_checksum(&pool, &proxy, repo_id, &repo_key, "main", deb)
+            .await
+            .expect("fresh lookup");
+        sqlx::query(
+            "INSERT INTO repository_config (repository_id, key, value) \
+             VALUES ($1, 'cache_ttl_secs', '1')",
+        )
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .expect("short ttl");
+        proxy.invalidate_cache_ttl_override(repo_id).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let expired = proxy.cached_digest(&repo_key, index, false).await;
+        let ignoring = proxy.cached_digest(&repo_key, index, true).await;
+        let after = resolve_pool_expected_checksum(&pool, &proxy, repo_id, &repo_key, "main", deb)
+            .await
+            .expect("expired lookup");
+        drop_debian_remote(&pool, repo_id, &tmp).await;
+
+        assert_eq!(fresh.as_deref(), Some(digest.as_str()));
+        assert!(held.is_some());
+        assert_eq!(expired, None);
+        assert_eq!(ignoring.as_deref(), Some(digest.as_str()));
+        assert_eq!(after, None, "an expired index answered from its held table");
     }
 
     #[tokio::test]

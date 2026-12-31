@@ -1244,7 +1244,7 @@ async fn download_image(
     // HEAD over-count in §5). Inline-awaited so the row is committed before the
     // response is built.
     if method != axum::http::Method::HEAD {
-        crate::services::artifact_service::record_download(&state.db, artifact_id, &ctx).await;
+        crate::services::artifact_service::record_download_revision(artifact_id, &ctx, Some(&checksum));
     }
 
     // Pull the artifact through the repo's configured StorageBackend via

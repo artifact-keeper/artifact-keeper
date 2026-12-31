@@ -2507,7 +2507,7 @@ async fn download(
 
         // Record download
         let artifact_id: uuid::Uuid = artifact_row.get("id");
-        crate::services::artifact_service::record_download(&state.db, artifact_id, &ctx).await;
+        crate::services::artifact_service::record_download_revision(artifact_id, &ctx, artifact_row.try_get::<&str, _>("checksum_sha256").ok());
 
         contents.push(DownloadContent { commit, files });
     }
