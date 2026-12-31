@@ -14086,6 +14086,13 @@ mod tests {
         )
         .await;
 
+        // The oldest eligible row starts four days old. Draining a full
+        // batch can take over a minute on a remote test database.
+        let started = std::time::Instant::now();
+        let assert_oldest_age = |age: f64| {
+            let upper = 345_600.0 + started.elapsed().as_secs_f64() + 1.0;
+            assert!((345_600.0..=upper).contains(&age), "oldest age: {age}");
+        };
         sqlx::query(r#"
             INSERT INTO oci_upload_cleanup_keys
                 (repository_id, storage_key, upload_session_id, created_at, storage_write_completed_at)
@@ -14127,7 +14134,7 @@ mod tests {
             gc.publish_journal_backlog().await;
             let body = handle.render();
             assert_eq!(gc_sample(&body, UPLOAD_ROWS), 1.0, "completed={completed}");
-            assert!((345_600.0..345_660.0).contains(&gc_sample(&body, UPLOAD_AGE)));
+            assert_oldest_age(gc_sample(&body, UPLOAD_AGE));
         }
 
         sqlx::query(
@@ -14159,7 +14166,7 @@ mod tests {
         );
         assert!(gc_sample(&body, "ak_storage_gc_journal_oldest_age_seconds") >= 0.0);
         let age = gc_sample(&body, UPLOAD_AGE);
-        assert!((345_600.0..345_660.0).contains(&age));
+        assert_oldest_age(age);
         assert!(!body.contains(UPLOAD_FAILURES));
 
         // Leave the active claim in place and drain one full pending batch.
@@ -14172,7 +14179,7 @@ mod tests {
         let remaining = handle.render();
         assert_eq!(gc_sample(&remaining, UPLOAD_ROWS), 2.0);
         let age = gc_sample(&remaining, UPLOAD_AGE);
-        assert!((345_600.0..345_660.0).contains(&age));
+        assert_oldest_age(age);
         assert!(!remaining.contains(UPLOAD_FAILURES));
 
         // A failed refresh must preserve both values.
