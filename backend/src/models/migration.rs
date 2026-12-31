@@ -137,7 +137,11 @@ pub struct MigrationConfig {
     pub include_groups: bool,
     #[serde(default = "default_true")]
     pub include_permissions: bool,
-    #[serde(default)]
+    /// Whether the files cached in the source's remote (Nexus `proxy`)
+    /// repositories are transferred. With `false` such a repository is only
+    /// created on the target. Defaults to `true` when left out, which is what
+    /// every job did before the field was read (#7687).
+    #[serde(default = "default_true")]
     pub include_cached_remote: bool,
     #[serde(default)]
     pub dry_run: bool,
@@ -751,6 +755,17 @@ mod tests {
         let config: MigrationConfig = serde_json::from_str(json).unwrap();
         assert_eq!(config.conflict_resolution, "overwrite");
         assert!(!config.dry_run);
+    }
+
+    /// #7687: a client that leaves the field out keeps the transfer of cached
+    /// files it always had; one that sends `false` turns it off.
+    #[test]
+    fn test_include_cached_remote_is_on_unless_turned_off_7687() {
+        let config: MigrationConfig = serde_json::from_str("{}").unwrap();
+        assert!(config.include_cached_remote);
+        let config: MigrationConfig =
+            serde_json::from_str(r#"{"include_cached_remote": false}"#).unwrap();
+        assert!(!config.include_cached_remote);
     }
 
     #[test]
