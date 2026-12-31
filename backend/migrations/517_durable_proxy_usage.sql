@@ -21,7 +21,7 @@ FROM (
 ) charges
 GROUP BY repository_id;
 
-CREATE OR REPLACE FUNCTION ak_usage_ledger_proxy_cache() RETURNS trigger AS $$
+CREATE FUNCTION ak_append_proxy_usage_delta() RETURNS trigger AS $$
 BEGIN
     IF TG_OP = 'UPDATE' AND NEW.repository_id = OLD.repository_id THEN
         INSERT INTO proxy_usage_deltas
@@ -69,3 +69,36 @@ BEGIN
         END IF;
     END LOOP;
 END $$;
+
+-- A rolling upgrade can still have readers that only understand migration
+-- 446. Never expose pending charges until the operator retires those readers.
+CREATE TRIGGER ak_proxy_usage_delta_t
+    AFTER INSERT OR DELETE OR UPDATE OF repository_id, size_bytes
+    ON proxy_cache_artifacts
+    FOR EACH ROW EXECUTE FUNCTION ak_append_proxy_usage_delta();
+ALTER TABLE proxy_cache_artifacts DISABLE TRIGGER ak_proxy_usage_delta_t;
+
+-- Invoker rights: only the table owner can switch writers. Serialize against
+-- reconciliation and folds, then fence catalog writers before draining. Both
+-- trigger changes commit together. Never silently skip a rollback drain.
+CREATE FUNCTION ak_set_proxy_usage_deltas(enabled boolean) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF enabled IS NULL OR current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'supply a boolean in a READ COMMITTED transaction';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('ak_proxy_usage_fold'), 0);
+    LOCK TABLE proxy_cache_artifacts IN SHARE ROW EXCLUSIVE MODE;
+    IF enabled THEN
+        ALTER TABLE proxy_cache_artifacts DISABLE TRIGGER ak_usage_ledger_proxy_cache_t;
+        ALTER TABLE proxy_cache_artifacts ENABLE TRIGGER ak_proxy_usage_delta_t;
+    ELSE
+        ALTER TABLE proxy_cache_artifacts DISABLE TRIGGER ak_proxy_usage_delta_t;
+        PERFORM ak_fold_proxy_usage();
+        IF EXISTS (SELECT FROM proxy_usage_deltas) THEN
+            RAISE EXCEPTION 'cannot restore direct proxy accounting with pending charges';
+        END IF;
+        ALTER TABLE proxy_cache_artifacts ENABLE TRIGGER ak_usage_ledger_proxy_cache_t;
+    END IF;
+END $$;
+REVOKE EXECUTE ON FUNCTION ak_set_proxy_usage_deltas(boolean) FROM PUBLIC;

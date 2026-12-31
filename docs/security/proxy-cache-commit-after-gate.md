@@ -123,7 +123,20 @@ do not grant clients read access to the member.
 
 ## Catalog durability
 
-Migration 517 changes how proxy usage is charged. Stop the old backend replicas before migrating and start only upgraded replicas afterwards. Older readers cannot see pending deltas and their reconciler can double count a fill. Rolling back requires a coordinated database restore or a migration that drains all deltas and restores the previous trigger while writes are stopped.
+Migration 517 keeps the direct ledger trigger active so that old replicas can still read and reconcile usage during upgrades. Catalog writes use the database commit policy immediately. Remove the obsolete catalog commit override.
+
+After upgrading **all** readers and workers, including on fresh installs, run the following once as the table owner. Use a short lock timeout and retry if the catalog is busy. Until this step, fills still contend on the ledger row.
+
+```sql
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SELECT ak_set_proxy_usage_deltas(true);
+COMMIT;
+```
+
+Check the active writer with `SELECT tgname, tgenabled FROM pg_trigger WHERE tgrelid = 'proxy_cache_artifacts'::regclass AND tgname IN ('ak_usage_ledger_proxy_cache_t', 'ak_proxy_usage_delta_t')`. Only the delta trigger should report `O` after activation.
+
+Before restarting any older readers, run the same transaction with `false` and verify that it committed. This fences catalog writes, drains pending charges and restores direct accounting. A timeout or failed drain rolls back the switch. Keep the migration installed and the upgraded workers running until the switch succeeds.
 
 The catalog upsert inherits PostgreSQL's commit policy. Keep synchronous commit enabled for durability. A logged delta commits with the catalog row. The scheduler folds charges once per minute. Quota, cache caps and dashboards read the base plus outstanding deltas through `effective_repository_usage_ledger`. Use that view for operational queries. A missed fold increases read cost but leaves the total current.
 
