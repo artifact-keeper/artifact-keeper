@@ -107,6 +107,16 @@ class TreeReading(unittest.TestCase):
         root = make_tree({"hello-1.0-1.x86_64.rpm": "\xed\xab\xee\xdb"})
         self.assertIsNone(w.read_os_release(root))
 
+    def test_oversized_os_release_is_read_up_to_the_limit(self):
+        # The file comes from the image: a line without an end must not be
+        # read into memory whole, nor used once it is cut.
+        filler = "x" * (2 * w.OS_RELEASE_MAX_CHARS)
+        root = make_tree({"etc/os-release": "ID=rhel\nVERSION_ID=9.6\nNAME=" + filler})
+        self.assertEqual(w.read_os_release(root), {"ID": "rhel", "VERSION_ID": "9.6"})
+
+        root = make_tree({"etc/os-release": "ID=" + filler})
+        self.assertIsNone(w.read_os_release(root))
+
 
 class Planning(unittest.TestCase):
     def rhel_tree(self):

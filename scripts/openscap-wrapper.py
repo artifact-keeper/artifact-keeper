@@ -84,6 +84,10 @@ PROFILE_RE = re.compile(r"[a-zA-Z0-9._\-]+")
 # Where an unpacked root filesystem identifies its OS, in lookup order.
 OS_RELEASE_PATHS = ("etc/os-release", "usr/lib/os-release")
 
+# Characters read from an os-release file, which comes from the scanned image.
+# Real files are well under 1 KiB.
+OS_RELEASE_MAX_CHARS = 64 * 1024
+
 # os-release ID -> the SSG content label prefix, where they differ.
 OS_ID_CONTENT_PREFIX = {"centos": "cs", "sles": "sle", "opensuse-leap": "opensuse"}
 
@@ -233,7 +237,8 @@ def resolve_in_root(root, rel_path, max_links=40):
 def read_os_release(scan_path):
     """Parse the unpacked tree's os-release into a dict, or None.
 
-    scan_path must already be validated by validate_scan_path().
+    scan_path must already be validated by validate_scan_path(). At most
+    OS_RELEASE_MAX_CHARS of a file are read; a line cut there is ignored.
     """
     for rel in OS_RELEASE_PATHS:
         path = resolve_in_root(scan_path, rel)
@@ -242,14 +247,18 @@ def read_os_release(scan_path):
         fields = {}
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#") or "=" not in line:
-                        continue
-                    key, value = line.split("=", 1)
-                    fields[key.strip()] = value.strip().strip("\"'")
+                text = f.read(OS_RELEASE_MAX_CHARS + 1)
         except OSError:
             continue
+        lines = text.split("\n")
+        if len(text) > OS_RELEASE_MAX_CHARS:
+            lines.pop()
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            fields[key.strip()] = value.strip().strip("\"'")
         if fields.get("ID"):
             return fields
     return None
