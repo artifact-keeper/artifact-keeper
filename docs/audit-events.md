@@ -250,16 +250,20 @@ finding and malicious counts and the new score.
 
 | Action | Resource | Fires when | `details` |
 | --- | --- | --- | --- |
-| `PROXY_SCAN_BLOCKED` | `repository` (the repository the pull was made through) | The scan-on-proxy gate refuses a proxied download with `403 scan_blocked` (#4777), or a serve path refuses one from a stored verdict outside the gate: a conda `.sigs` sidecar of a blocked package, the NuGet digest-pinned row repair, an OCI blob of a blocked image (#4987). Outcome `denied`. | `repository`, `repository_id`, `path` (the file the 403 names; `<image>@<digest>` for an OCI blob), `checksum_sha256`, `verdict`, `max_severity`, `findings_count`, `scanned_at` (of the verdict), `principal` (the username, `null` for an anonymous pull), `api_token_id` (the API token the pull authenticated with, else `null`), `anonymous`, `attempts`, `aggregated`, `window_seconds`. |
+| `PROXY_SCAN_BLOCKED` | `repository` (the repository the pull was made through) | The scan-on-proxy gate refuses a proxied download with `403 scan_blocked` (#4777) or `403 license_blocked` (#6783), or a serve path refuses one from a stored verdict outside the gate: a conda `.sigs` sidecar of a blocked package, the NuGet digest-pinned row repair, an OCI blob of a blocked image (#4987). Outcome `denied`. | `repository`, `repository_id`, `path` (the file the 403 names; `<image>@<digest>` for an OCI blob), `checksum_sha256`, `verdict`, `max_severity`, `findings_count`, `scanned_at` (of the verdict), `principal` (the username, `null` for an anonymous pull), `api_token_id` (the API token the pull authenticated with, else `null`), `anonymous`, `attempts`, `aggregated`, `window_seconds`. |
+
+For license refusals, `verdict` is `license_blocked` and `license_reason`
+explains the decision. When a file exceeds the scan size limit before it
+can be hashed, `checksum_sha256` is null and grouping uses the requested path.
 
 The row's `user_id` is the authenticated principal (`null` for an anonymous
 pull) and `ip_address` the verified client IP, as for `LOGIN_FAILED`. A client
 retrying a blocked pull would otherwise write one row per retry, so refusals
-are aggregated per (digest, principal, repository) over a 60 second window on
-each replica: the first refusal writes a row at once with `attempts: 1`, and
+are grouped by digest, principal, repository and refusal reason for 60 seconds
+on each replica. The first refusal writes a row at once with `attempts: 1`, and
 the repeats inside the window write one summary row when it closes, with
 `attempts` set to their count and `aggregated: true`. A retry loop therefore
-writes at most two rows a minute per replica. An anonymous principal is keyed
+writes at most two rows per group per minute per replica. An anonymous principal is keyed
 by its client IP, and two API tokens of one user are separate principals.
 `api_token_id` is set when the pull authenticated with an API token (Bearer,
 `X-API-Key`, or the token as a Basic password); a session, a password login

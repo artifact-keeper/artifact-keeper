@@ -28,6 +28,33 @@ The settings live in the repository's scan configuration
 A Virtual repository has its own scan configuration too. See
 [Virtual repositories](#virtual-repositories).
 
+### License policies
+
+For package downloads that use the scan-on-proxy gate, enabled license
+policies apply to both new and cached content. The gate checks the scanner's
+package inventory for the SHA-256 of the response against current global,
+Remote and applicable Virtual policies, including nested Virtuals. Changing
+a policy takes effect on the next gated request without a vulnerability
+rescan. A blocking decision on any applicable policy wins.
+
+Use `record_only` for vulnerability findings if you want to enforce only
+license restrictions. To withhold the first download until scanning finishes,
+use `fail_closed`. With asynchronous scanning, evidence can be missing on
+the first request. Set `allow_unknown` to false on a blocking policy to
+refuse missing licenses, incomplete inventories and licenses outside a
+nonempty allowlist. Explicit denials still apply with `allow_unknown` on.
+The shared SPDX evaluator checks compound declarations, including
+`MIT OR GPL-3.0-only` when GPL-3.0-only is prohibited.
+
+A `warn` rule logs a warning. A `block` violation returns HTTP 403 with
+`license_blocked` and a reason. License refusals appear in
+`PROXY_SCAN_BLOCKED` audit details with a `license_reason`. Repeated denials
+are grouped by reason. For oversized files refused before hashing, the
+event identifies the requested path and the digest is null. An unavailable
+policy store returns 503. These rules do not enable scanning on repositories
+with scanning off or add coverage for unsupported formats. Before upgrading,
+review existing enabled policies, especially global rules.
+
 ### Instance lock
 
 An instance administrator can hold a repository's proxy scan policy
@@ -331,9 +358,9 @@ as "scanning off" (#4365).
   to the hosted artifacts a scan policy refuses (see
   [download holds](download-holds.md)).
 - Each refused pull writes a `PROXY_SCAN_BLOCKED` audit entry with the
-  principal, client IP, repository, path, digest and verdict, aggregated per
-  digest and principal per minute; see
-  [audit events](../audit-events.md#proxy-scan-refusals).
+  principal, client IP, repository, path, available digest and verdict.
+  [Audit events](../audit-events.md#proxy-scan-refusals) describes how
+  repeated refusals are grouped by reason.
 
 The refusals answered outside the shared gate from a stored verdict write the
 same entry and count in `ak_proxy_scan_verdicts_total` the same way: a conda

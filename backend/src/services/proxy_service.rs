@@ -8561,6 +8561,9 @@ impl ProxyService {
         let Some(policy) = self.fast_path_scan_policy(RemoteRef::Key(repo_key)).await? else {
             return Ok(CacheScanGate::Serve);
         };
+        if crate::services::proxy_license::needs_gate(&self.db, policy.repository_id).await? {
+            return Ok(CacheScanGate::NotForFastPath);
+        }
         // #6361: the digest of the body the freshness probe vouched for, not
         // a second read of a sidecar that may be gone by now.
         let digest = entry.metadata.checksum_sha256.as_str();
@@ -8610,9 +8613,10 @@ impl ProxyService {
         crate::services::audit_service::record_proxy_scan_blocked(
             &self.db,
             crate::services::audit_service::ProxyScanBlockEvent {
+                license_reason: None,
                 repository_id,
                 path: file.to_string(),
-                checksum_sha256: digest.to_string(),
+                checksum_sha256: Some(digest.to_string()),
             },
         );
     }

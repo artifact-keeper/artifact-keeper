@@ -11706,7 +11706,7 @@ async fn gate_row_under_policy<K: crate::api::handlers::proxy_scan_archive::Arch
     opened: Option<futures::stream::BoxStream<'static, crate::error::Result<Bytes>>>,
 ) -> Result<StoredRowBody, Response> {
     if stored_row_over_cap(row.size_bytes) {
-        stored_row_over_cap_locks(policy, row.repo, row.filename)?;
+        stored_row_over_cap_locks(&state.db, policy, row.repo, row.filename).await?;
         let body = match opened {
             Some(body) => body,
             None => storage
@@ -11752,7 +11752,7 @@ pub(crate) async fn gate_stored_content<
         return Ok(None);
     };
     if stored_row_over_cap(content.len() as i64) {
-        stored_row_over_cap_locks(&policy, repo, filename)?;
+        stored_row_over_cap_locks(&state.db, &policy, repo, filename).await?;
         crate::services::metrics_service::record_proxy_scan_verdict("inconclusive", "served");
         return Ok(Some("pending"));
     }
@@ -11825,7 +11825,8 @@ fn stored_row_over_cap(size_bytes: i64) -> bool {
 /// The inconclusive branch for a stored row over the scan cap, as for a
 /// proxied file: the `423` under `fail_closed`; otherwise `Ok`, and the
 /// caller serves it `pending` (and counts it once it is served).
-fn stored_row_over_cap_locks(
+async fn stored_row_over_cap_locks(
+    db: &PgPool,
     policy: &StoredRowPolicy,
     repo: &RepoInfo,
     filename: &str,
@@ -11841,6 +11842,7 @@ fn stored_row_over_cap_locks(
             Err(scan_pending_locked_response(filename))
         }
         InconclusiveOutcome::ServePending => {
+            check_oversized_license(db, repo.id, filename).await?;
             tracing::warn!(
                 repo_id = %repo.id, file = %filename,
                 "stored row of a scanning Remote exceeds the scan byte cap; serving it UNSCANNED"
@@ -11880,7 +11882,7 @@ async fn gate_stored_bytes<K: crate::api::handlers::proxy_scan_archive::ArchiveK
 ) -> Result<&'static str, Response> {
     if stored_row_over_cap(bytes.len() as i64) {
         // The row recorded a smaller size than its blob holds.
-        stored_row_over_cap_locks(policy, repo, filename)?;
+        stored_row_over_cap_locks(&state.db, policy, repo, filename).await?;
         crate::services::metrics_service::record_proxy_scan_verdict("inconclusive", "served");
         return Ok("pending");
     }
@@ -13547,6 +13549,18 @@ fn scan_file_in_flight(
                 return;
             }
         };
+        // A waiter may evaluate licenses as soon as it wakes. Finish the
+        // bounded inventory write before reporting a usable scan (#6783).
+        if written
+            && tokio::time::timeout(
+                PROXY_SCAN_RECORD_BUDGET,
+                record_proxy_inventory(&pss, repo_id, &digest, &synthetic.name, &verdict),
+            )
+            .await
+            .is_err()
+        {
+            tracing::warn!(%repo_id, %digest, "proxy inventory write timed out");
+        }
         // Only what the gate's decision reads goes to the requests waiting.
         ticket.report(ScanProgress::Done(Ok(
             crate::services::scanner_service::ProxyScanVerdict {
@@ -13562,14 +13576,14 @@ fn scan_file_in_flight(
 
         if tokio::time::timeout(
             PROXY_SCAN_RECORD_BUDGET,
-            record_verdict_detail(&pss, repo_id, &digest, &synthetic.name, &verdict),
+            record_proxy_findings(&pss, repo_id, &digest, &synthetic.name, &verdict),
         )
         .await
         .is_err()
         {
             tracing::warn!(
                 repo_id = %repo_id, file = %synthetic.name, digest = %digest,
-                "writing the proxy scan inventory and CVE detail took too long; the verdict \
+                "writing the proxy scan CVE detail took too long; the verdict \
                  stands without them"
             );
         }
@@ -14050,7 +14064,8 @@ async fn scan_and_record(
     )
     .await?
     {
-        record_verdict_detail(&pss, repo_id, digest, &filename, &verdict).await;
+        record_proxy_inventory(&pss, repo_id, digest, &filename, &verdict).await;
+        record_proxy_findings(&pss, repo_id, digest, &filename, &verdict).await;
     }
     Ok(verdict)
 }
@@ -14240,18 +14255,14 @@ async fn record_verdict_row(
 }
 
 /// Write the inventory and the CVE detail behind a recorded verdict.
-async fn record_verdict_detail(
+async fn record_proxy_inventory(
     pss: &crate::services::proxy_scan_service::ProxyScanService,
     repo_id: Uuid,
     digest: &str,
     filename: &str,
     verdict: &crate::services::scanner_service::ProxyScanVerdict,
 ) {
-    // Persist the inventory for SBOM generation. Deliberately after the
-    // verdict and independently fallible: the verdict is what gates
-    // distribution, so an inventory write failure must never prevent a
-    // vulnerable artifact from being recorded as vulnerable. The worst case
-    // is that this digest has no SBOM until it is pulled again.
+    // Keep the vulnerability verdict even if inventory storage fails.
     if !verdict.packages.is_empty() {
         match pss
             .record_packages(digest, PROXY_SCAN_TYPE, &verdict.packages)
@@ -14286,7 +14297,15 @@ async fn record_verdict_detail(
             }
         }
     }
+}
 
+async fn record_proxy_findings(
+    pss: &crate::services::proxy_scan_service::ProxyScanService,
+    repo_id: Uuid,
+    digest: &str,
+    filename: &str,
+    verdict: &crate::services::scanner_service::ProxyScanVerdict,
+) {
     // Persist the per-CVE detail (#3395), under exactly the same contract as
     // the inventory above: after the verdict, independently fallible. The
     // verdict is what gates distribution; losing the detail costs the operator
@@ -14559,9 +14578,10 @@ pub(crate) fn note_stored_verdict_block(
     crate::services::audit_service::record_proxy_scan_blocked(
         db,
         crate::services::audit_service::ProxyScanBlockEvent {
+            license_reason: None,
             repository_id,
             path: path.to_string(),
-            checksum_sha256: digest.strip_prefix("sha256:").unwrap_or(digest).to_string(),
+            checksum_sha256: Some(digest.strip_prefix("sha256:").unwrap_or(digest).to_string()),
         },
     );
 }
@@ -15202,7 +15222,7 @@ pub(crate) async fn gate_proxy_scan_serve(
     identity: ProxyScanIdentity,
     mode: ProxyScanMode,
 ) -> ProxyScanServeOutcome {
-    let outcome = decide_proxy_scan_serve(
+    let mut outcome = decide_proxy_scan_serve(
         state,
         repo_id,
         filename,
@@ -15216,7 +15236,32 @@ pub(crate) async fn gate_proxy_scan_serve(
         mode,
     )
     .await;
-    record_proxy_scan_outcome(&outcome);
+    let mut license_reason = None;
+    if let ProxyScanServeOutcome::Serve(served) = &outcome {
+        match crate::services::proxy_license::evaluate(
+            &state.db,
+            repo_id,
+            Some(digest),
+            PROXY_SCAN_TYPE,
+            served.is_pending(),
+        )
+        .await
+        {
+            Ok(Some(violation)) => {
+                license_reason = Some(violation.reason());
+                outcome =
+                    ProxyScanServeOutcome::Deny(license_blocked_response(filename, violation));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%repo_id, %error, "proxy license check unavailable");
+                return ProxyScanServeOutcome::Deny(scan_config_unreadable());
+            }
+        }
+    }
+    if license_reason.is_none() {
+        record_proxy_scan_outcome(&outcome);
+    }
     // #4777: a refused pull (403 scan_blocked) leaves an audit trail with
     // who asked, from where, and for which digest; aggregated per minute.
     if matches!(&outcome, ProxyScanServeOutcome::Deny(resp) if resp.status() == StatusCode::FORBIDDEN)
@@ -15224,9 +15269,10 @@ pub(crate) async fn gate_proxy_scan_serve(
         crate::services::audit_service::record_proxy_scan_blocked(
             &state.db,
             crate::services::audit_service::ProxyScanBlockEvent {
+                license_reason,
                 repository_id: repo_id,
                 path: filename.to_string(),
-                checksum_sha256: digest.to_string(),
+                checksum_sha256: Some(digest.to_string()),
             },
         );
     }
@@ -16098,6 +16144,7 @@ async fn serve_oversized_proxy_file<F: ScannedProxyFile>(
             Err(scan_pending_locked_response(req.filename))
         }
         InconclusiveOutcome::ServePending => {
+            check_oversized_license(&state.db, req.repo_id, req.filename).await?;
             tracing::warn!(
                 repo_id = %req.repo_id, file = %req.filename, format = F::LABEL,
                 "proxy object exceeds scan byte cap; fail-open -> serving UNSCANNED (streaming)"
@@ -16110,6 +16157,39 @@ async fn serve_oversized_proxy_file<F: ScannedProxyFile>(
             Ok(resp)
         }
     }
+}
+
+async fn check_oversized_license(db: &PgPool, repo: Uuid, filename: &str) -> Result<(), Response> {
+    match crate::services::proxy_license::evaluate(db, repo, None, PROXY_SCAN_TYPE, true).await {
+        Ok(Some(violation)) => {
+            crate::services::audit_service::record_proxy_scan_blocked(
+                db,
+                crate::services::audit_service::ProxyScanBlockEvent {
+                    repository_id: repo,
+                    path: filename.to_owned(),
+                    checksum_sha256: None,
+                    license_reason: Some(violation.reason()),
+                },
+            );
+            Err(license_blocked_response(filename, violation))
+        }
+        Ok(None) => Ok(()),
+        Err(_) => Err(scan_config_unreadable()),
+    }
+}
+
+fn license_blocked_response(
+    filename: &str,
+    violation: crate::services::proxy_license::Violation,
+) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        axum::Extension(violation),
+        axum::Json(serde_json::json!({
+            "error": "license_blocked", "file": filename, "reason": violation.reason()
+        })),
+    )
+        .into_response()
 }
 
 /// Test-only entry to the over-cap branch, for format suites (Cargo) that pin
@@ -16289,6 +16369,7 @@ async fn read_chain_scan_configs(
         );
         scan_config_unreadable()
     })?;
+    crate::services::proxy_license::remember_chain(rows.iter().map(|r| (r.0, r.1)));
     Ok(rows
         .into_iter()
         .map(|(member, repo, enabled, action, block, threshold)| {
@@ -17171,8 +17252,9 @@ mod scanned_proxy_file_tests {
 
     #[tokio::test]
     async fn oversized_fail_open_streams_loudly_pending() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = tdh::build_state(tdh::lazy_pool(), dir.path().to_str().unwrap());
+        let Some((fx, state, _proxy, _upstream)) = rig(None).await else {
+            return;
+        };
         let file = FakeFormat::default();
         let req = request(
             Uuid::new_v4(),
@@ -17187,6 +17269,43 @@ mod scanned_proxy_file_tests {
         assert_eq!(resp.headers()["X-AK-Scan"], "pending");
         assert_eq!(&body_of(resp).await[..], b"streamed");
         assert_eq!(file.streamed.load(Ordering::SeqCst), 1);
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_license_refusal_audits_without_a_digest() {
+        let Some((fx, state, _proxy, _upstream)) = rig(None).await else {
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO license_policies (repository_id, name, allow_unknown, action)
+                     VALUES ($1, 'reject missing licenses', false, 'block')",
+        )
+        .bind(fx.repo_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let file = FakeFormat::default();
+        let req = request(
+            fx.repo_id,
+            &fx.repo_key,
+            "http://unused",
+            ProxyScanAction::FailOpen,
+        );
+        let response = serve_oversized_proxy_file(&state, &req, &file)
+            .await
+            .unwrap_err();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(file.streamed.load(Ordering::SeqCst), 0);
+        let row = tdh::audit_row_eventually(&fx.pool, fx.repo_id, "PROXY_SCAN_BLOCKED").await;
+        assert_eq!(row.details["path"], req.filename);
+        assert_eq!(row.details["verdict"], "license_blocked");
+        assert_eq!(
+            row.details["license_reason"],
+            crate::services::proxy_license::Violation::Unknown.reason()
+        );
+        assert!(row.details["checksum_sha256"].is_null());
+        fx.teardown().await;
     }
 
     /// Fail-open first pull of an unknown digest: the BUFFERED bytes are
@@ -17241,6 +17360,95 @@ mod scanned_proxy_file_tests {
         assert_eq!(resp.status(), StatusCode::LOCKED);
         assert_eq!(file.after_fetch.load(Ordering::SeqCst), 1);
         assert_eq!(recorded(&fx).await, 0, "a withheld pull records nothing");
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn proxy_license_clean_digest_rechecks_policy_on_cache_hit_6783() {
+        let bytes = format!("license-{}", Uuid::new_v4()).into_bytes();
+        let Some((fx, state, proxy, upstream)) = rig(Some(bytes.clone())).await else {
+            return;
+        };
+        let digest = tdh::seed_proxy_verdict(&fx.pool, &bytes, fx.repo_id, false).await;
+        sqlx::query(
+            "INSERT INTO proxy_scan_packages (checksum_sha256, scan_type, name, license)
+                     VALUES ($1, $2, 'pkg', 'MIT OR GPL-3.0-only')",
+        )
+        .bind(&digest)
+        .bind(PROXY_SCAN_TYPE)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+        let base = upstream.uri();
+        let file = FakeFormat::default();
+        let req = request(fx.repo_id, &fx.repo_key, &base, ProxyScanAction::FailOpen);
+        let policy = sqlx::query_scalar::<_, Uuid>("INSERT INTO license_policies
+            (repository_id, name, denied_licenses, action) VALUES ($1, 'proxy test', ARRAY['GPL-3.0-only'], 'block') RETURNING id")
+            .bind(fx.repo_id).fetch_one(&fx.pool).await.unwrap();
+        for action in ["block", "warn", "block"] {
+            sqlx::query("UPDATE license_policies SET action = $1 WHERE id = $2")
+                .bind(action)
+                .bind(policy)
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+            let response = serve_scanned_proxy_file(&state, &proxy, &req, &file).await;
+            if action == "block" {
+                let refused = response.unwrap_err();
+                assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+                let body: serde_json::Value =
+                    serde_json::from_slice(&body_of(refused).await).unwrap();
+                assert_eq!(body["error"], "license_blocked");
+            } else {
+                assert_eq!(response.unwrap().status(), StatusCode::OK);
+            }
+        }
+        // A verdict written before the inventory of a rescan is visible
+        // must not serve based on the previous inventory alone.
+        sqlx::query("UPDATE proxy_scan_packages SET recorded_at = now() - interval '1 day' WHERE checksum_sha256 = $1")
+            .bind(&digest).execute(&fx.pool).await.unwrap();
+        let unavailable = serve_scanned_proxy_file(&state, &proxy, &req, &file)
+            .await
+            .unwrap_err();
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        sqlx::query(
+            "UPDATE proxy_scan_packages SET recorded_at = now() WHERE checksum_sha256 = $1",
+        )
+        .bind(&digest)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+        // A Virtual's policy applies to this member only during that walk.
+        let parent = tdh::Fixture::setup("virtual", "generic").await.unwrap();
+        tdh::link_virtual_member(&fx.pool, parent.repo_id, fx.repo_id, 0).await;
+        sqlx::query("UPDATE license_policies SET repository_id = $1 WHERE id = $2")
+            .bind(parent.repo_id)
+            .bind(policy)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        crate::services::proxy_license::request_scope(async {
+            effective_virtual_scan_policy(&fx.pool, parent.repo_id, fx.repo_id)
+                .await
+                .unwrap();
+            let refused = serve_scanned_proxy_file(&state, &proxy, &req, &file)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        })
+        .await;
+        assert!(serve_scanned_proxy_file(&state, &proxy, &req, &file)
+            .await
+            .is_ok());
+        parent.teardown().await;
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+        sqlx::query("DELETE FROM proxy_scan_packages WHERE checksum_sha256 = $1")
+            .bind(&digest)
+            .execute(&fx.pool)
+            .await
+            .unwrap();
+        tdh::drop_proxy_verdicts(&fx.pool, &[digest]).await;
         fx.teardown().await;
     }
 

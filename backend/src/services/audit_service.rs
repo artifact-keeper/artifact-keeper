@@ -260,7 +260,7 @@ pub enum AuditAction {
     /// re-registering imported `.deb` rows from their stored control members.
     DebianBackfillRun,
     /// The scan-on-proxy gate refused a proxied download with `403
-    /// scan_blocked` (#4777). Aggregated per (digest, principal, repository)
+    /// scan_blocked` (#4777). Aggregated per (digest or path, principal, repository, refusal reason)
     /// per minute so a CI loop retrying a blocked pull writes at most two
     /// rows a minute per replica; see [`record_proxy_scan_blocked`].
     ProxyScanBlocked,
@@ -1598,7 +1598,7 @@ macro_rules! audit_log {
 /// The aggregation window for `PROXY_SCAN_BLOCKED`.
 pub const PROXY_SCAN_BLOCK_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Upper bound on the (digest, principal, repository) keys the aggregator
+/// Upper bound on the (digest or path, principal, repository, refusal reason) keys the aggregator
 /// tracks. Past it, expired windows are dropped first; if none have expired
 /// the new key is still recorded (a row is never lost to the bound), it just
 /// is not aggregated.
@@ -1639,19 +1639,17 @@ struct BlockWindow {
     suppressed: u64,
 }
 
+type BlockKey = (String, String, Uuid, Option<&'static str>);
+
 /// Per-replica aggregation state for `PROXY_SCAN_BLOCKED`, keyed by
-/// (digest, principal, repository). Pure apart from the clock it is given.
+/// (digest or path, principal, repository, refusal reason). Pure apart from the clock it is given.
 #[derive(Debug, Default)]
 pub(crate) struct BlockAggregator {
-    windows: std::collections::HashMap<(String, String, Uuid), BlockWindow>,
+    windows: std::collections::HashMap<BlockKey, BlockWindow>,
 }
 
 impl BlockAggregator {
-    pub(crate) fn admit(
-        &mut self,
-        key: (String, String, Uuid),
-        now: std::time::Instant,
-    ) -> BlockAdmission {
+    pub(crate) fn admit(&mut self, key: BlockKey, now: std::time::Instant) -> BlockAdmission {
         let mut closed_repeats = 0;
         if let Some(w) = self.windows.get_mut(&key) {
             if now.duration_since(w.started) < PROXY_SCAN_BLOCK_WINDOW {
@@ -1690,11 +1688,7 @@ impl BlockAggregator {
     /// new window with a fresh row. A newer window under the same key (a
     /// block that arrived after `started`'s window closed and took its
     /// count over) is left alone and yields 0.
-    pub(crate) fn take_suppressed(
-        &mut self,
-        key: &(String, String, Uuid),
-        started: std::time::Instant,
-    ) -> u64 {
+    pub(crate) fn take_suppressed(&mut self, key: &BlockKey, started: std::time::Instant) -> u64 {
         match self.windows.get(key) {
             Some(w) if w.started == started => {
                 self.windows.remove(key).map(|w| w.suppressed).unwrap_or(0)
@@ -1756,7 +1750,7 @@ async fn write_proxy_scan_blocked_bounded(
         // Logged at 1, 2, 4, 8, ... drops so a flood does not flood the log.
         if dropped.is_power_of_two() {
             tracing::warn!(
-                repository_id = %event.repository_id, digest = %event.checksum_sha256,
+                repository_id = %event.repository_id, digest = ?event.checksum_sha256,
                 attempts, dropped_total = dropped,
                 backlog = PROXY_SCAN_BLOCK_WRITE_BACKLOG,
                 "PROXY_SCAN_BLOCKED audit backlog is full; dropping the entry"
@@ -1773,10 +1767,22 @@ fn block_aggregator() -> &'static std::sync::Mutex<BlockAggregator> {
 /// One refused proxied pull, as the gate saw it.
 #[derive(Debug, Clone)]
 pub struct ProxyScanBlockEvent {
+    pub license_reason: Option<&'static str>,
     pub repository_id: Uuid,
     /// The requested file as the gate named it in the 403 body.
     pub path: String,
-    pub checksum_sha256: String,
+    /// Over-cap objects are refused before a digest is available.
+    pub checksum_sha256: Option<String>,
+}
+
+impl ProxyScanBlockEvent {
+    fn aggregation_key(&self, principal: String) -> BlockKey {
+        let identity = self
+            .checksum_sha256
+            .clone()
+            .unwrap_or_else(|| format!("path:{}", self.path));
+        (identity, principal, self.repository_id, self.license_reason)
+    }
 }
 
 /// The request principal of the in-flight request, for attribution: the
@@ -1823,7 +1829,7 @@ impl BlockPrincipal {
 }
 
 /// Record a `PROXY_SCAN_BLOCKED` audit entry for a refused proxied pull
-/// (#4777), aggregated per (digest, principal, repository) per
+/// (#4777), aggregated per (digest or path, principal, repository, refusal reason) per
 /// [`PROXY_SCAN_BLOCK_WINDOW`] on this replica.
 ///
 /// The first block of a key in a window writes a row at once (`attempts: 1`).
@@ -1837,11 +1843,7 @@ impl BlockPrincipal {
 /// the request's own task so the principal can be read.
 pub fn record_proxy_scan_blocked(db: &PgPool, event: ProxyScanBlockEvent) {
     let principal = BlockPrincipal::current();
-    let key = (
-        event.checksum_sha256.clone(),
-        principal.key(),
-        event.repository_id,
-    );
+    let key = event.aggregation_key(principal.key());
     let admission = match block_aggregator().lock() {
         Ok(mut agg) => agg.admit(key.clone(), std::time::Instant::now()),
         Err(poisoned) => poisoned
@@ -1932,7 +1934,8 @@ async fn write_proxy_scan_blocked(
         "repository_id": event.repository_id,
         "path": event.path,
         "checksum_sha256": event.checksum_sha256,
-        "verdict": ctx.verdict.as_deref().unwrap_or("vulnerable"),
+        "verdict": if event.license_reason.is_some() { "license_blocked" } else { ctx.verdict.as_deref().unwrap_or("vulnerable") },
+        "license_reason": event.license_reason,
         "max_severity": crate::services::proxy_scan_service::shown_severity(ctx.max_severity),
         "findings_count": ctx.findings_count,
         "scanned_at": ctx.scanned_at,
@@ -1965,7 +1968,7 @@ async fn write_proxy_scan_blocked(
     }
     if let Err(e) = AuditService::new(db.clone()).log(entry).await {
         tracing::warn!(
-            repository_id = %event.repository_id, digest = %event.checksum_sha256, error = %e,
+            repository_id = %event.repository_id, digest = ?event.checksum_sha256, error = %e,
             "failed to record the PROXY_SCAN_BLOCKED audit entry"
         );
     }
@@ -1977,8 +1980,33 @@ mod proxy_scan_blocked_4777_tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    fn key(digest: &str, who: &str) -> (String, String, Uuid) {
-        (digest.to_string(), who.to_string(), Uuid::nil())
+    fn key(digest: &str, who: &str) -> BlockKey {
+        (digest.to_string(), who.to_string(), Uuid::nil(), None)
+    }
+
+    #[test]
+    fn separate_license_reasons_and_oversized_paths_get_distinct_windows() {
+        let mut event = ProxyScanBlockEvent {
+            license_reason: None,
+            repository_id: Uuid::new_v4(),
+            path: "one.gem".into(),
+            checksum_sha256: Some("a".repeat(64)),
+        };
+        let mut agg = BlockAggregator::default();
+        let now = Instant::now();
+        let mut admit =
+            |e: &ProxyScanBlockEvent| agg.admit(e.aggregation_key("user:ci".into()), now);
+        let write = BlockAdmission::Write { closed_repeats: 0 };
+        assert_eq!(admit(&event), write);
+        event.license_reason = Some("denied");
+        assert_eq!(admit(&event), write);
+        assert!(matches!(admit(&event), BlockAdmission::Suppress { .. }));
+        event.license_reason = Some("unknown");
+        assert_eq!(admit(&event), write);
+        event.checksum_sha256 = None;
+        assert_eq!(admit(&event), write);
+        event.path = "two.gem".into();
+        assert_eq!(admit(&event), write);
     }
 
     /// A retry loop inside one window writes one row now and schedules one
@@ -2180,9 +2208,10 @@ mod proxy_scan_blocked_4777_tests {
         let (repo_id, _key, dir) = tdh::create_repo(&pool, "remote", "npm").await;
         let token = Uuid::new_v4();
         let event = ProxyScanBlockEvent {
+            license_reason: None,
             repository_id: repo_id,
             path: "left-pad-1.0.0.tgz".to_string(),
-            checksum_sha256: format!("{:064x}", Uuid::new_v4().as_u128()),
+            checksum_sha256: Some(format!("{:064x}", Uuid::new_v4().as_u128())),
         };
         let principal = |api_token_id| BlockPrincipal {
             username: None,
