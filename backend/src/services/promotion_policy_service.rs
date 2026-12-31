@@ -307,6 +307,65 @@ const OPEN_CVES_SQL: &str = concat!(
 "#
 );
 
+/// SQL for the reason of the newest rejection that stands for artifact `$1`
+/// (#7654); no row when none does.
+///
+/// A rejection is a decision about bytes: `reject_artifact` records their sha256
+/// as `rejected_checksum_sha256` in the row's `policy_result`. It stands while
+/// the row holds those bytes and lapses when other bytes are uploaded over them. A
+/// rejection recorded before the checksum was kept stands while the row has not
+/// been written since.
+///
+/// For a Docker/OCI manifest the promotion copies the manifests an index names
+/// as well, so a rejection of any of them stands too, under whichever tag or
+/// digest path it was made, as a hold does (#5457).
+const STANDING_REJECTION_SQL: &str = concat!(
+    "WITH RECURSIVE subject AS ( \
+         SELECT a.id, a.repository_id, TRIM(a.checksum_sha256) AS checksum, a.updated_at, ",
+    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("a"),
+    " AS is_manifest \
+           FROM artifacts a WHERE a.id = $1 \
+     ), image(digest) AS ( \
+         SELECT 'sha256:' || s.checksum FROM subject s WHERE s.is_manifest \
+         UNION \
+         SELECT r.child_digest \
+           FROM image i \
+           JOIN oci_manifest_refs r ON r.parent_digest = i.digest \
+           JOIN subject s ON s.repository_id = r.repository_id \
+     ) \
+     SELECT COALESCE(ph.rejection_reason, '') \
+       FROM subject s \
+       JOIN promotion_history ph \
+         ON ph.source_repo_id = s.repository_id AND ph.status = 'rejected' \
+       JOIN artifacts a ON a.id = ph.artifact_id \
+      WHERE (ph.artifact_id = s.id \
+             AND COALESCE(ph.policy_result->>'rejected_checksum_sha256' = s.checksum, \
+                          ph.created_at >= s.updated_at)) \
+         OR (s.is_manifest AND ",
+    crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!("a"),
+    " AND 'sha256:' || (ph.policy_result->>'rejected_checksum_sha256') \
+                    IN (SELECT digest FROM image)) \
+      ORDER BY ph.created_at DESC \
+      LIMIT 1"
+);
+
+/// Why `artifact_id` may not be promoted when a reviewer rejected the bytes it
+/// holds ([`STANDING_REJECTION_SQL`]); `None` when no rejection stands. Read by
+/// the promotion policy, which every promote path runs before the copy and
+/// again where it is recorded, and by the promotion rules.
+pub(crate) async fn standing_rejection(db: &PgPool, artifact_id: Uuid) -> Result<Option<String>> {
+    let reason: Option<String> = sqlx::query_scalar(STANDING_REJECTION_SQL)
+        .bind(artifact_id)
+        .fetch_optional(db)
+        .await?;
+    Ok(reason.map(|reason| {
+        format!(
+            "Artifact was rejected for promotion ({reason}). Upload corrected content, \
+             or have an administrator promote it with skip_policy_check"
+        )
+    }))
+}
+
 /// Build the block-unscanned violation for a genuinely-unscanned artifact.
 /// Pure (no DB): the message is fixed and the detail payload carries the
 /// machine-readable reason token. Caller is responsible for only invoking this
@@ -631,6 +690,17 @@ impl PromotionPolicyService {
         let mut action = PolicyAction::Allow;
         // (rule, why it passes) for every rule this evaluation applies.
         let mut applied: Vec<(String, String)> = Vec::new();
+
+        // #7654: a reviewer's rejection of these bytes refuses the promotion.
+        if let Some(message) = standing_rejection(&self.db, artifact_id).await? {
+            action = PolicyAction::Block;
+            violations.push(PolicyViolation {
+                rule: "artifact-rejected".to_string(),
+                severity: "critical".to_string(),
+                message,
+                details: None,
+            });
+        }
 
         let cve_summary = self.get_cve_summary_for(artifact_id, gate).await?;
         let license_summary = self.get_license_summary(artifact_id).await?;
