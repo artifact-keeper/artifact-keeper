@@ -166,7 +166,7 @@ pub(crate) const REGISTRY_REFRESH_TOKEN_TYPE: &str = "registry_refresh";
 const REFRESH_REPLAY_BENIGN_GRACE_SECS: i64 = 30;
 
 /// Result of API token validation: the user plus the token's constraints.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ApiTokenValidation {
     /// The authenticated user
     pub user: User,
@@ -187,6 +187,14 @@ pub struct ApiTokenValidation {
     /// too (GHSA-756c-4f93-5cmr).
     pub token_id: Uuid,
 }
+
+redacted_debug!(ApiTokenValidation {
+    show user,
+    show scopes,
+    show allowed_repo_ids,
+    show expires_at,
+    show token_id,
+});
 
 /// The credential that presented an API-token mint, as far as it bounds the
 /// minted token (GHSA-756c-4f93-5cmr): the new token expires no later than

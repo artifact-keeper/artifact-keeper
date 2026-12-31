@@ -18,7 +18,7 @@ pub enum AuthProvider {
 }
 
 /// User entity
-#[derive(Debug, Clone, FromRow, Serialize)]
+#[derive(Clone, FromRow, Serialize)]
 pub struct User {
     pub id: Uuid,
     pub username: String,
@@ -44,6 +44,31 @@ pub struct User {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
+
+redacted_debug!(User {
+    show id,
+    show username,
+    show email,
+    redact_option password_hash,
+    show auth_provider,
+    show external_id,
+    show display_name,
+    show is_active,
+    show is_admin,
+    show is_service_account,
+    show must_change_password,
+    redact_option totp_secret,
+    show totp_enabled,
+    redact_option totp_backup_codes,
+    show totp_verified_at,
+    show failed_login_attempts,
+    show locked_until,
+    show last_failed_login_at,
+    show password_changed_at,
+    show last_login_at,
+    show created_at,
+    show updated_at,
+});
 
 /// API token entity
 #[derive(Clone, FromRow, Serialize)]
@@ -76,6 +101,44 @@ redacted_debug!(ApiToken {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_user_debug_redacts_password_and_totp_secrets() {
+        let user = User {
+            id: Uuid::nil(),
+            username: "alice".to_string(),
+            email: "alice@example.com".to_string(),
+            password_hash: Some("$2b$12$password_hash_value".to_string()),
+            auth_provider: AuthProvider::Local,
+            external_id: None,
+            display_name: None,
+            is_active: true,
+            is_admin: false,
+            is_service_account: false,
+            must_change_password: false,
+            totp_secret: Some("TOTPSECRETVALUE".to_string()),
+            totp_enabled: true,
+            totp_backup_codes: Some("backup-code-values".to_string()),
+            totp_verified_at: None,
+            failed_login_attempts: 0,
+            locked_until: None,
+            last_failed_login_at: None,
+            password_changed_at: Utc::now(),
+            last_login_at: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let debug = format!("{:?}", user);
+        assert!(debug.contains("alice"));
+        assert!(debug.contains("[REDACTED]"));
+        for secret in [
+            "password_hash_value",
+            "TOTPSECRETVALUE",
+            "backup-code-values",
+        ] {
+            assert!(!debug.contains(secret), "{debug}");
+        }
+    }
 
     #[test]
     fn test_api_token_debug_redacts_token_hash() {
