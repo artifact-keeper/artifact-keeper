@@ -9178,6 +9178,7 @@ mod tests {
                 "block",
                 10,
                 "version bound",
+                true,
                 "pattern",
                 &serde_json::json!({}),
                 user,
