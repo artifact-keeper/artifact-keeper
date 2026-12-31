@@ -1211,6 +1211,11 @@ impl MigrationWorker {
         let mut offset = 0i64;
         let limit = self.config.batch_size.max(1);
         let mut pages_fetched = 0usize;
+        // Artifactory applies the limit first and then drops the rows the
+        // account cannot read. The offset counts only the rows it returned, so
+        // after a short page the next one can start with rows already listed:
+        // none is missed, some are seen twice (#7622).
+        let mut rows_may_repeat = false;
 
         loop {
             // Safety guard: refuse to keep paginating forever if the source
@@ -1227,9 +1232,12 @@ impl MigrationWorker {
 
             // List artifacts with pagination, optionally filtered to a date
             // window for incremental / delta migration runs.
-            let artifacts = client
+            let mut artifacts = client
                 .list_artifacts_with_date_filter(repo_key, offset, limit, date_from, date_to)
                 .await?;
+            for artifact in &mut artifacts.results {
+                artifact.possible_duplicate |= rows_may_repeat;
+            }
             // A call the source cut short on its fetch budget (#6260) has
             // walked its budget of upstream pages and is followed by a
             // pause/cancel check below, so it is not a runaway: counting it
@@ -1240,6 +1248,7 @@ impl MigrationWorker {
             }
 
             let page_len = artifacts.results.len();
+            rows_may_repeat |= !artifacts.incomplete && (page_len as i64) < limit;
 
             // A source that stopped on its per-call fetch budget (#6260) hands
             // back a short or empty page that is not the end of the listing.
@@ -1317,7 +1326,8 @@ impl MigrationWorker {
                 if self.is_item_already_completed(job_id, &source_path).await? {
                     if artifact.possible_duplicate {
                         // The source listed this row twice in one walk
-                        // (#6360: a Nexus asset walk past its dedupe cap).
+                        // (#6360: a Nexus asset walk past its dedupe cap;
+                        // #7622: Artifactory after a short page).
                         // It is one artifact, already done: take it back out
                         // of the totals instead of counting it as skipped.
                         *discovered -= 1;
@@ -10853,6 +10863,110 @@ mod tests {
             .execute(&pool)
             .await
             .ok();
+    }
+
+    /// #7622: Artifactory applies the limit, then drops the rows the account
+    /// cannot read, so a page can be short while more rows follow. The walk
+    /// has to go on, and the rows the next offset lists again are not counted
+    /// twice. The source here is an open source edition, which refuses
+    /// `.sort()`.
+    #[tokio::test]
+    async fn test_artifactory_short_page_does_not_end_the_walk_7622() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (worker, storage, _tmp, repo_id, target_key) =
+            setup_repo_for_import(&pool, "mig-aql-short", "generic").await;
+        let (_unused_key, conn_id, job_id) = seed_single_repo_job(&pool, "mig-aql-short").await;
+
+        // The server cuts a page at three rows and then drops `hidden.bin`.
+        const FILES: [&str; 5] = ["a.bin", "hidden.bin", "c.bin", "d.bin", "e.bin"];
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/search/aql"))
+            .respond_with(|request: &Request| {
+                let query = String::from_utf8_lossy(&request.body).into_owned();
+                if query.contains(".sort(") {
+                    return ResponseTemplate::new(400).set_body_string(
+                        "Sorting is not supported by AQL in the open source version",
+                    );
+                }
+                let offset: usize = query
+                    .split(".offset(")
+                    .nth(1)
+                    .and_then(|rest| rest.split(')').next())
+                    .and_then(|n| n.parse().ok())
+                    .expect("the query has an offset");
+                let rows: Vec<_> = FILES
+                    .iter()
+                    .skip(offset)
+                    .take(3)
+                    .filter(|name| **name != "hidden.bin")
+                    .map(|name| {
+                        serde_json::json!({
+                            "repo": "test-data", "path": "dir", "name": name, "size": 5
+                        })
+                    })
+                    .collect();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "range": {
+                        "start_pos": offset, "end_pos": offset + rows.len(), "total": rows.len()
+                    },
+                    "results": rows
+                }))
+            })
+            .mount(&server)
+            .await;
+        for name in FILES.iter().filter(|name| **name != "hidden.bin") {
+            Mock::given(method("GET"))
+                .and(path(format!("/test-data/dir/{name}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(*name))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+
+        let keys = RepoKeys {
+            source: "test-data".to_string(),
+            target: target_key.clone(),
+        };
+        let (mut completed, mut failed, mut skipped, mut transferred) = (0i32, 0i32, 0i32, 0i64);
+        let (mut discovered, mut discovered_bytes) = (0i32, 0i64);
+        let outcome = worker
+            .process_repository_artifacts(
+                job_id,
+                Arc::new(
+                    crate::services::artifactory_client::ArtifactoryClient::for_tests(server.uri()),
+                ),
+                storage.clone(),
+                &keys,
+                "generic",
+                None,
+                None,
+                ConflictResolution::Overwrite,
+                false,
+                &mut completed,
+                &mut failed,
+                &mut skipped,
+                &mut transferred,
+                &mut discovered,
+                &mut discovered_bytes,
+                None,
+            )
+            .await;
+        cleanup_repo(&pool, repo_id).await;
+        cleanup_single_repo_job(&pool, job_id, conn_id).await;
+
+        assert!(matches!(outcome, Ok(RepoProcessOutcome::Completed)));
+        assert_eq!(
+            (discovered, discovered_bytes, completed, failed, skipped),
+            (4, 20, 4, 0, 0),
+            "every readable file is migrated, and counted once"
+        );
     }
 
     /// End-to-end #2457 import over the Artifactory source layout: a config

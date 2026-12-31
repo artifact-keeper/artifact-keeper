@@ -2539,8 +2539,8 @@ mod tests {
                 .expect("list a page");
             let page_len = page.results.len();
             seen.extend(page.results.into_iter().map(|r| r.name));
-            // The worker's own termination rule: a short page ends the walk.
-            if page_len < limit as usize {
+            // The worker's own termination rule: an empty page ends the walk.
+            if page_len == 0 {
                 break;
             }
             offset += page_len as i64;
