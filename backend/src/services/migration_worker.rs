@@ -6,7 +6,7 @@
 //! - Progress tracking
 //! - Checkpoint saving for resumability
 
-use crate::models::migration::{MigrationItemType, MigrationJobStatus};
+use crate::models::migration::{path_is_excluded, MigrationItemType, MigrationJobStatus};
 use crate::services::artifact_service::ArtifactService;
 use crate::services::artifactory_client::ArtifactoryClient;
 use crate::services::migration_service::{
@@ -597,6 +597,13 @@ impl MigrationWorker {
             e
         })?;
         let mut plan = resolve_repos_for_provisioning(&repos, &source_repos);
+        let excluded_repos = apply_repo_exclusions(&mut plan, &config);
+        if !excluded_repos.is_empty() {
+            tracing::info!(
+                job_id = %job_id, repos = ?excluded_repos,
+                "Leaving out the repositories named in exclude_repos",
+            );
+        }
         // Honor any source -> target repo renames before provisioning destinations,
         // so the conflict pre-pass below reuses the renamed repo instead of the source.
         if let Err(why) = apply_repo_mappings(&mut plan.resolved, &config.repo_mappings) {
@@ -884,6 +891,7 @@ impl MigrationWorker {
                         package_type,
                         date_from.as_deref(),
                         date_to.as_deref(),
+                        &config.exclude_paths,
                         conflict_resolution,
                         include_metadata,
                         &mut total_completed,
@@ -1215,6 +1223,7 @@ impl MigrationWorker {
         package_type: &str,
         date_from: Option<&str>,
         date_to: Option<&str>,
+        exclude_paths: &[String],
         conflict_resolution: ConflictResolution,
         include_metadata: bool,
         completed: &mut i32,
@@ -1287,6 +1296,22 @@ impl MigrationWorker {
                 break;
             }
 
+            // Excluded paths are not part of the job, so they leave the page
+            // before anything counts them (#7614). `page_len` keeps the rows
+            // the source returned: the cursor and the end of the listing go by
+            // those.
+            if !exclude_paths.is_empty() {
+                artifacts.results.retain(|a| {
+                    !path_is_excluded(exclude_paths, &build_artifact_path(&a.path, &a.name))
+                });
+                // The pause/cancel check below runs per artifact.
+                if artifacts.results.is_empty()
+                    && (self.cancel_token.is_cancelled() || self.is_paused(job_id).await?)
+                {
+                    return Ok(RepoProcessOutcome::Interrupted);
+                }
+            }
+
             // Publish what the source has yielded so far as the job's totals.
             // Neither AQL nor the Nexus component API reports a result-set
             // count, so a denominator is only knowable by enumeration, and the
@@ -1296,7 +1321,7 @@ impl MigrationWorker {
             // loop below skips without ever writing a `migration_items` row --
             // duplicates, dry runs -- still count here, because they are
             // counted in `skipped`/`completed` and the two sides must agree.
-            *discovered += page_len as i32;
+            *discovered += artifacts.results.len() as i32;
             *discovered_bytes += artifacts
                 .results
                 .iter()
@@ -4056,6 +4081,30 @@ pub(crate) fn resolve_repos_for_provisioning(
         }
     }
     plan
+}
+
+/// Take the repositories that `exclude_repos` names out of the plan, and return
+/// their keys (#7614).
+///
+/// It works on the plan and not on the requested keys: an empty request means
+/// every repository, so a job that excludes all it includes would otherwise
+/// migrate the whole source.
+pub(crate) fn apply_repo_exclusions(
+    plan: &mut ResolveRepoPlan,
+    config: &crate::models::migration::MigrationConfig,
+) -> Vec<String> {
+    let mut excluded = Vec::new();
+    let mut keep = |key: &str| {
+        let out = config.excludes_repo(key);
+        if out {
+            excluded.push(key.to_string());
+        }
+        !out
+    };
+    plan.resolved.retain(|c| keep(&c.source_key));
+    plan.unsupported.retain(|u| keep(&u.repo_key));
+    plan.missing.retain(|k| keep(k));
+    excluded
 }
 
 /// Reject a mapped target key that a hand-created repository would never be
@@ -7188,6 +7237,42 @@ mod tests {
         }
     }
 
+    /// #7614: `exclude_repos` wins over an explicit list and over the empty
+    /// list that means everything, and goes by source name.
+    #[test]
+    fn test_exclude_repos_leaves_repositories_out_7614() {
+        let source = vec![
+            mk_source_repo("releases", "LOCAL", "Maven"),
+            mk_source_repo("snap-a", "LOCAL", "Maven"),
+            mk_source_repo("snap-b", "LOCAL", "Npm"),
+        ];
+        let run = |include: &[&str], exclude: &[&str]| {
+            let config = crate::models::migration::MigrationConfig {
+                include_repos: include.iter().map(|s| s.to_string()).collect(),
+                exclude_repos: exclude.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            };
+            let mut plan = resolve_repos_for_provisioning(&config.include_repos, &source);
+            let out = apply_repo_exclusions(&mut plan, &config);
+            let kept: Vec<String> = plan.resolved.into_iter().map(|c| c.source_key).collect();
+            (kept.join(" "), plan.missing.len(), out.len())
+        };
+        assert_eq!(run(&[], &["snap-a"]), ("releases snap-b".into(), 0, 1));
+        assert_eq!(run(&[], &["snap-*"]), ("releases".into(), 0, 2));
+        assert_eq!(
+            run(&["releases", "snap-a"], &["snap-a"]),
+            ("releases".into(), 0, 1)
+        );
+        // Everything included is excluded: nothing is left, not everything.
+        assert_eq!(run(&["snap-a"], &["snap-a"]), (String::new(), 0, 1));
+        // An excluded key the source does not have is not a failure.
+        assert_eq!(
+            run(&["releases", "gone"], &["gone"]),
+            ("releases".into(), 0, 1)
+        );
+        assert_eq!(run(&[], &[]), ("releases snap-a snap-b".into(), 0, 0));
+    }
+
     #[test]
     fn test_resolve_repos_all_present_and_supported() {
         let source = vec![
@@ -7496,7 +7581,11 @@ mod tests {
                 // membership it would have to correlate.
                 let mut group = mk_source_repo("dry-group", "GROUP", "Generic");
                 group.members = vec!["dry-src".to_string()];
-                Ok(vec![mk_source_repo("dry-src", "LOCAL", "Generic"), group])
+                Ok(vec![
+                    mk_source_repo("dry-src", "LOCAL", "Generic"),
+                    mk_source_repo("dry-left-out", "LOCAL", "Generic"),
+                    group,
+                ])
             }
             async fn list_artifacts(
                 &self,
@@ -7504,22 +7593,25 @@ mod tests {
                 offset: i64,
                 limit: i64,
             ) -> Result<AqlResponse, ArtifactoryError> {
-                // One artifact, then an empty page ends pagination; reads
-                // must use the SOURCE key.
+                // One artifact to move and one that exclude_paths leaves out,
+                // then an empty page ends pagination; reads must use the
+                // SOURCE key. The excluded repository must not be read (#7614).
                 assert_eq!(repo_key, "dry-src", "source must be read by source key");
                 let results = if offset == 0 {
-                    vec![AqlResult {
-                        possible_duplicate: false,
-                        repo: repo_key.to_string(),
-                        path: "pkg/1.0".into(),
-                        name: "thing.tar.gz".into(),
-                        size: Some(ARTIFACT_SIZE),
-                        created: None,
-                        modified: None,
-                        last_downloaded: None,
-                        sha256: None,
-                        actual_sha1: None,
-                    }]
+                    ["pkg/1.0", "pkg/snapshots/1.1"]
+                        .map(|path| AqlResult {
+                            possible_duplicate: false,
+                            repo: repo_key.to_string(),
+                            path: path.into(),
+                            name: "thing.tar.gz".into(),
+                            size: Some(ARTIFACT_SIZE),
+                            created: None,
+                            modified: None,
+                            last_downloaded: None,
+                            sha256: None,
+                            actual_sha1: None,
+                        })
+                        .to_vec()
                 } else {
                     vec![]
                 };
@@ -7570,7 +7662,9 @@ mod tests {
         )
         .bind(conn_id)
         .bind(serde_json::json!({
-            "include_repos": ["dry-src", "dry-group"],
+            "include_repos": ["dry-src", "dry-group", "dry-left-out"],
+            "exclude_repos": ["dry-left-*"],
+            "exclude_paths": ["**/snapshots/**"],
             "repo_mappings": { "dry-src": target_key },
             "dry_run": true,
         }))
@@ -10574,6 +10668,7 @@ mod tests {
                 "generic",
                 None,
                 None,
+                &[],
                 ConflictResolution::Skip,
                 false,
                 &mut completed,
@@ -10764,6 +10859,7 @@ mod tests {
                 "generic",
                 Some("2025-01-01T00:00:00+00:00"),
                 None,
+                &[],
                 ConflictResolution::Skip,
                 false,
                 &mut completed,
@@ -10837,6 +10933,7 @@ mod tests {
                 "generic",
                 Some("2025-01-01T00:00:00+00:00"),
                 None,
+                &[],
                 ConflictResolution::Skip,
                 false,
                 &mut completed,
@@ -10960,6 +11057,7 @@ mod tests {
                 "generic",
                 None,
                 None,
+                &[],
                 ConflictResolution::Overwrite,
                 false,
                 &mut completed,
@@ -11086,6 +11184,7 @@ mod tests {
                 "generic",
                 None,
                 None,
+                &[],
                 ConflictResolution::Overwrite,
                 false,
                 &mut completed,

@@ -1,5 +1,6 @@
 //! Migration models for Artifactory to Artifact Keeper migration.
 
+use crate::util::glob::glob_match;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -115,8 +116,13 @@ impl std::fmt::Display for MigrationJobType {
 pub struct MigrationConfig {
     #[serde(default)]
     pub include_repos: Vec<String>,
+    /// Source repositories to leave out, by their key in the source. Wins over
+    /// `include_repos`. `*` matches any characters and `?` exactly one.
     #[serde(default)]
     pub exclude_repos: Vec<String>,
+    /// Paths to leave out, relative to their source repository, such as
+    /// `tmp/**` or `**/snapshots/**`. `*` and `**` both match any characters,
+    /// `/` included, and `?` matches exactly one.
     #[serde(default)]
     pub exclude_paths: Vec<String>,
     /// Rename repos as they migrate: source key -> target key
@@ -165,6 +171,31 @@ pub struct MigrationConfig {
     /// like `date_from` (AQL `$lt`): an artifact modified exactly at `date_to`
     /// is left for the next window, so overlap consecutive windows (#6260).
     pub date_to: Option<DateTime<Utc>>,
+}
+
+impl MigrationConfig {
+    /// Whether `exclude_repos` leaves out this source repository (#7614).
+    pub fn excludes_repo(&self, source_key: &str) -> bool {
+        self.exclude_repos
+            .iter()
+            .any(|pattern| glob_match(pattern, source_key))
+    }
+}
+
+/// Whether one of `patterns` (`MigrationConfig::exclude_paths`) leaves out
+/// `path`, which is relative to its source repository (#7614).
+///
+/// A pattern may start with `/`, and `**/name/**` also covers a `name` at the
+/// top of the repository, so each one is tried with and without the slash.
+pub fn path_is_excluded(patterns: &[String], path: &str) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let relative = path.trim_start_matches('/');
+    let rooted = format!("/{relative}");
+    patterns
+        .iter()
+        .any(|pattern| glob_match(pattern, relative) || glob_match(pattern, &rooted))
 }
 
 fn default_true() -> bool {
@@ -664,6 +695,25 @@ mod tests {
     // MigrationJob::estimated_time_remaining
     // -----------------------------------------------------------------------
 
+    /// #7614: the forms the web UI suggests, and the ways people write a path.
+    #[test]
+    fn test_path_is_excluded_7614() {
+        let hit = |pattern: &str, path: &str| path_is_excluded(&[pattern.to_string()], path);
+        assert!(hit("tmp/**", "tmp/a/b.bin"));
+        assert!(hit("/tmp/*", "tmp/a.bin"));
+        assert!(hit("tmp/**", "/tmp/a.bin"));
+        assert!(!hit("tmp/**", "lib/tmp/a.bin"));
+        assert!(!hit("tmp/**", "tmpfile"));
+        assert!(hit("**/snapshots/**", "a/snapshots/b.jar"));
+        assert!(hit("**/snapshots/**", "snapshots/b.jar"));
+        assert!(!hit("**/snapshots/**", "a/my-snapshots/b.jar"));
+        assert!(hit("*-SNAPSHOT*", "com/x/1.0-SNAPSHOT/x.jar"));
+        // `_` and `%` are plain characters.
+        assert!(!hit("a_b/*", "axb/c"));
+        assert!(!hit("", "a"));
+        assert!(!path_is_excluded(&[], "a"));
+    }
+
     #[test]
     fn test_estimated_time_remaining_no_start() {
         let mut job = make_test_job(100, 50, 0, 0);
@@ -687,6 +737,7 @@ mod tests {
         assert!(config.include_repos.is_empty());
         assert!(config.exclude_repos.is_empty());
         assert!(config.exclude_paths.is_empty());
+        assert!(!config.excludes_repo("any"));
         assert!(!config.include_users); // Default trait default is false
         assert!(!config.include_groups);
         assert!(!config.include_permissions);
