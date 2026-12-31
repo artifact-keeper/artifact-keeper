@@ -3943,7 +3943,7 @@ impl S3Backend {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use rsa::pkcs1v15::SigningKey;
         use rsa::pkcs8::DecodePrivateKey;
-        use rsa::signature::{SignatureEncoding, Signer};
+        use rsa::signature::{RandomizedSigner, SignatureEncoding};
         use rsa::RsaPrivateKey;
         use sha1::Sha1;
 
@@ -3973,7 +3973,7 @@ impl S3Backend {
 
         // Sign the policy with RSA-SHA1 (unprefixed for CloudFront compatibility)
         let signing_key = SigningKey::<Sha1>::new_unprefixed(private_key);
-        let signature = signing_key.sign(policy.as_bytes());
+        let signature = signing_key.sign_with_rng(&mut rsa::rand_core::OsRng, policy.as_bytes());
 
         // Base64 encode and make URL-safe
         let signature_b64 = STANDARD
@@ -5346,6 +5346,53 @@ mod tests {
             "{}",
             presigned.url
         );
+    }
+
+    /// The CloudFront signature verifies against the canned policy.
+    #[tokio::test]
+    async fn test_cloudfront_signature_verifies() {
+        use base64::Engine;
+        use rsa::pkcs8::DecodePrivateKey;
+        use rsa::signature::Verifier;
+        let _env = AnonymousS3TestEnv::enter();
+        let cloudfront = test_cloudfront_config();
+        let backend = S3Backend::new(S3Config::new(
+            "artifacts".into(),
+            "us-east-1".into(),
+            None,
+            None,
+        ))
+        .await
+        .expect("backend builds");
+        let signed = backend
+            .generate_cloudfront_signed_url(&cloudfront, "a.bin", Duration::from_secs(60))
+            .unwrap();
+
+        let url = url::Url::parse(&signed).unwrap();
+        let param = |name: &str| {
+            url.query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default()
+        };
+        let policy = format!(
+            r#"{{"Statement":[{{"Resource":"https://d1234.cloudfront.net/a.bin","Condition":{{"DateLessThan":{{"AWS:EpochTime":{}}}}}}}]}}"#,
+            param("Expires")
+        );
+        let signature = param("Signature")
+            .replace('-', "+")
+            .replace('_', "=")
+            .replace('~', "/");
+        let signature = base64::engine::general_purpose::STANDARD
+            .decode(signature)
+            .unwrap();
+        let private_key = rsa::RsaPrivateKey::from_pkcs8_pem(&cloudfront.private_key).unwrap();
+        rsa::pkcs1v15::VerifyingKey::<sha1::Sha1>::new_unprefixed(private_key.to_public_key())
+            .verify(
+                policy.as_bytes(),
+                &rsa::pkcs1v15::Signature::try_from(signature.as_slice()).unwrap(),
+            )
+            .expect("the signature covers the policy");
     }
 
     /// #6495: a browser download signs `response-content-disposition`, so the
