@@ -1,7 +1,7 @@
 ---
 section: Fixed
 issues: [#6978]
-risk: medium
+risk: behavior-change
 migration: none
 affects: [api, database]
 action_required: false
