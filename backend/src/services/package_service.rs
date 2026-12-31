@@ -2374,13 +2374,7 @@ mod catalog_maintenance_tests {
         for checksum in [&other, &recorded] {
             service
                 .create_or_update_from_artifact(
-                    fx.repo_id,
-                    "demo",
-                    "1.0.0",
-                    1,
-                    checksum,
-                    None,
-                    None,
+                    fx.repo_id, "demo", "1.0.0", 1, checksum, None, None,
                 )
                 .await
                 .expect("register file");
