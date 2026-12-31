@@ -11,14 +11,14 @@
 //!   disables the pass: nothing is ever deleted unless a positive period was
 //!   explicitly stored.
 //! - Rows with `created_at` older than the period are deleted oldest first in
-//!   batches of [`AUDIT_RETENTION_BATCH_SIZE`], one short statement each, so a
+//!   batches of [`AUDIT_RETENTION_BATCH_SIZE`], one short transaction each, so a
 //!   large backlog never holds one long transaction or lock.
 //! - One replica runs a pass at a time (scheduler lease, renewed for the whole
 //!   pass); a lost lease stops the pass between batches.
 //! - Each pass logs one summary line; the period in force is logged once at
 //!   startup.
 //!
-//! The manual cleanup endpoint is unchanged.
+//! Manual and scheduled cleanup commit a deletion record with the rows they remove.
 
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
@@ -68,6 +68,39 @@ pub struct AuditRetentionReport {
     pub interrupted: bool,
 }
 
+/// Keep each deletion and its evidence atomic, even if a later batch fails.
+/// Export only committed events. A quiet scheduler tick must not grow the log.
+pub(super) async fn commit_cleanup(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    days: i32,
+    deleted: u64,
+    actor: Option<uuid::Uuid>,
+) -> Result<()> {
+    use super::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
+
+    let entry = if deleted > 0 {
+        let entry = AuditEntry::new(AuditAction::AuditLogsDeleted, ResourceType::AuditLog)
+            .details(serde_json::json!({"retention_days": days, "rows_deleted": deleted}));
+        let entry = match actor {
+            Some(user_id) => entry.user(user_id),
+            None => entry.system_actor("system:audit_retention"),
+        };
+        AuditService::insert_batch_rows_on(&mut *tx, std::slice::from_ref(&entry))
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Some(entry)
+    } else {
+        None
+    };
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    if let Some(entry) = entry {
+        super::audit_export::emit_entry(&entry);
+    }
+    Ok(())
+}
+
 /// Delete `audit_log` rows older than `retention_days` (when `Some` and
 /// positive) in batches of `batch_size`, oldest first, until none are left or
 /// `lost` is cancelled.
@@ -90,6 +123,10 @@ pub async fn apply_retention(
             report.interrupted = true;
             break;
         }
+        let mut tx = db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         let deleted = sqlx::query(
             "DELETE FROM audit_log WHERE id IN ( \
                  SELECT id FROM audit_log \
@@ -99,10 +136,11 @@ pub async fn apply_retention(
         )
         .bind(days)
         .bind(batch_size)
-        .execute(db)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
         .rows_affected();
+        commit_cleanup(tx, days, deleted, None).await?;
         report.rows_deleted += deleted;
         report.batches += 1;
         if deleted < batch_size as u64 {
@@ -242,5 +280,55 @@ mod tests {
         assert_eq!(zero, AuditRetentionReport::default());
         assert!(interrupted.interrupted);
         assert_eq!(interrupted.rows_deleted, 0);
+    }
+
+    #[tokio::test]
+    async fn audit_cleanup_is_atomic_and_distinguishes_the_caller() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        // One isolated session so faults and retention never touch shared test rows.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TEMP TABLE audit_log (LIKE public.audit_log INCLUDING DEFAULTS, \
+             CONSTRAINT reject_event CHECK (action <> 'AUDIT_LOGS_DELETED'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let marker = Uuid::new_v4();
+        let old = seed_row(&pool, marker, 45).await;
+        assert!(apply_retention(&pool, Some(30), 10, None).await.is_err());
+        assert_eq!(surviving(&pool, &[old]).await, vec![old]);
+        sqlx::query("ALTER TABLE pg_temp.audit_log DROP CONSTRAINT reject_event")
+            .execute(&pool)
+            .await
+            .unwrap();
+        apply_retention(&pool, Some(30), 10, None).await.unwrap();
+        apply_retention(&pool, Some(30), 10, None).await.unwrap();
+        let actor = Uuid::new_v4();
+        seed_row(&pool, marker, 45).await;
+        let service = crate::services::audit_service::AuditService::new(pool.clone());
+        assert_eq!(service.cleanup_as(30, Some(actor)).await.unwrap(), 1);
+        let events: Vec<(Option<Uuid>, serde_json::Value)> = sqlx::query_as(
+            "SELECT user_id, details FROM audit_log WHERE action = 'AUDIT_LOGS_DELETED' \
+             ORDER BY user_id NULLS FIRST",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, None);
+        assert_eq!(events[0].1["actor"], "system:audit_retention");
+        assert_eq!(events[1].0, Some(actor));
+        assert!(events[1].1.get("actor").is_none());
+        for (_, details) in events {
+            assert_eq!(details["retention_days"], 30);
+            assert_eq!(details["rows_deleted"], 1);
+        }
     }
 }
