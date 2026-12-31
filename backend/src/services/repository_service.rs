@@ -2888,7 +2888,7 @@ impl RepositoryService {
             SELECT leaves.root_id,
                    COALESCE(SUM(l.hosted_bytes + l.proxy_bytes + l.oci_bytes), 0)::BIGINT
               FROM leaves
-              LEFT JOIN repository_usage_ledger l ON l.repository_id = leaves.id
+              LEFT JOIN effective_repository_usage_ledger l ON l.repository_id = leaves.id
              GROUP BY leaves.root_id
             "#
         );
@@ -3141,11 +3141,11 @@ impl RepositoryService {
     /// has not lazily seeded it). Display paths keep using the live
     /// [`Self::get_storage_usage`] figure.
     async fn get_ledger_usage(&self, repo_id: Uuid) -> Result<i64> {
-        let total: Option<i64> = sqlx::query_scalar!(
-            r#"SELECT (hosted_bytes + proxy_bytes + oci_bytes)::BIGINT as "total!"
-                 FROM repository_usage_ledger WHERE repository_id = $1"#,
-            repo_id
+        let total: Option<i64> = sqlx::query_scalar(
+            r#"SELECT (hosted_bytes + proxy_bytes + oci_bytes)::BIGINT
+                 FROM effective_repository_usage_ledger WHERE repository_id = $1"#,
         )
+        .bind(repo_id)
         .fetch_optional(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -3378,7 +3378,7 @@ impl RepositoryService {
                 .map_err(|e| AppError::Database(e.to_string()))?;
                 let locked: Option<(i64, i64, i64)> = sqlx::query_as(
                     "SELECT hosted_bytes, proxy_bytes, oci_bytes \
-                       FROM repository_usage_ledger \
+                       FROM effective_repository_usage_ledger \
                       WHERE repository_id = $1",
                 )
                 .bind(repo_id)
@@ -3501,23 +3501,23 @@ impl RepositoryService {
     where
         E: sqlx::PgExecutor<'e>,
     {
-        let row = sqlx::query!(
+        let row: (i64, Vec<Uuid>) = sqlx::query_as(
             r#"
             SELECT COALESCE(SUM(l.hosted_bytes + l.proxy_bytes + l.oci_bytes), 0)::BIGINT
-                       AS "ledger_bytes!",
+                       AS ledger_bytes,
                    COALESCE(ARRAY_AGG(r.id) FILTER (WHERE l.repository_id IS NULL),
-                            '{}'::uuid[]) AS "unseeded!"
+                            '{}'::uuid[]) AS unseeded
               FROM repositories r
-              LEFT JOIN repository_usage_ledger l ON l.repository_id = r.id
+              LEFT JOIN effective_repository_usage_ledger l ON l.repository_id = r.id
              WHERE r.project_id = $1
                AND r.repo_type <> 'virtual'
             "#,
-            project_id
         )
+        .bind(project_id)
         .fetch_one(executor)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-        Ok((row.ledger_bytes, row.unseeded))
+        Ok(row)
     }
 
     /// Sum of this transaction's still-queued ledger deltas for `repo_id`,
@@ -3665,6 +3665,12 @@ impl RepositoryService {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         repo_id: Uuid,
     ) -> Result<(i64, i64, i64)> {
+        // #6430: exclude a fold until the absolute write commits. Fills
+        // continue and are included only if visible to the proxy SUM below.
+        sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtext('ak_proxy_usage_fold'), 0)")
+            .execute(&mut **tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         // #6745: serialize with quota admission using the same advisory
         // lock key domain.
         sqlx::query(
@@ -3758,11 +3764,13 @@ impl RepositoryService {
         .fetch_one(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
-        let proxy: i64 = sqlx::query_scalar!(
-            r#"SELECT COALESCE(SUM(size_bytes), 0)::BIGINT as "bytes!"
+        // The DELETE and SUM must share a READ COMMITTED statement snapshot.
+        let proxy: i64 = sqlx::query_scalar(
+            r#"WITH cleared AS (DELETE FROM proxy_usage_deltas WHERE repository_id = $1)
+               SELECT COALESCE(SUM(size_bytes), 0)::BIGINT
                  FROM proxy_cache_artifacts WHERE repository_id = $1"#,
-            repo_id
         )
+        .bind(repo_id)
         .fetch_one(&mut **tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -3812,9 +3820,9 @@ impl RepositoryService {
                    FROM proxy_cache_artifacts WHERE repository_id = $1),
                 (SELECT COALESCE(SUM(size_bytes), 0)::BIGINT
                    FROM oci_blobs WHERE repository_id = $1),
-                (SELECT hosted_bytes FROM repository_usage_ledger WHERE repository_id = $1),
-                (SELECT proxy_bytes  FROM repository_usage_ledger WHERE repository_id = $1),
-                (SELECT oci_bytes    FROM repository_usage_ledger WHERE repository_id = $1)
+                (SELECT hosted_bytes FROM effective_repository_usage_ledger WHERE repository_id = $1),
+                (SELECT proxy_bytes  FROM effective_repository_usage_ledger WHERE repository_id = $1),
+                (SELECT oci_bytes    FROM effective_repository_usage_ledger WHERE repository_id = $1)
             "#,
         )
         .bind(repo_id)
@@ -3910,11 +3918,11 @@ impl RepositoryService {
 
         let mut report = UsageLedgerReconcileReport::default();
         for id in ids {
-            let before: i64 = sqlx::query_scalar!(
-                r#"SELECT COALESCE(hosted_bytes + proxy_bytes + oci_bytes, 0)::BIGINT as "t!"
-                     FROM repository_usage_ledger WHERE repository_id = $1"#,
-                id
+            let before: i64 = sqlx::query_scalar(
+                r#"SELECT COALESCE(hosted_bytes + proxy_bytes + oci_bytes, 0)::BIGINT
+                     FROM effective_repository_usage_ledger WHERE repository_id = $1"#,
             )
+            .bind(id)
             .fetch_optional(&self.db)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?
@@ -3978,7 +3986,7 @@ impl RepositoryService {
             // it from a genuine zero.
             let before: Option<i64> = sqlx::query_scalar(
                 "SELECT (hosted_bytes + proxy_bytes + oci_bytes)::BIGINT \
-                   FROM repository_usage_ledger WHERE repository_id = $1",
+                   FROM effective_repository_usage_ledger WHERE repository_id = $1",
             )
             .bind(repository_id)
             .fetch_optional(&self.db)
@@ -8716,7 +8724,7 @@ mod tests {
         async fn ledger_row(pool: &PgPool, repo: Uuid) -> (i64, i64, i64) {
             sqlx::query_as::<_, (i64, i64, i64)>(
                 "SELECT hosted_bytes, proxy_bytes, oci_bytes \
-                 FROM repository_usage_ledger WHERE repository_id = $1",
+                 FROM effective_repository_usage_ledger WHERE repository_id = $1",
             )
             .bind(repo)
             .fetch_optional(pool)
@@ -9565,6 +9573,7 @@ mod tests {
                 .expect("create repo");
 
             insert_proxy_cache(&pool, repo.id, "mixed/old", 100).await;
+            service.reconcile_usage_ledger(repo.id).await.unwrap();
             // Simulate a repository that predates the ledger: source rows
             // exist, but no ledger row does.
             sqlx::query("DELETE FROM repository_usage_ledger WHERE repository_id = $1")
@@ -9617,6 +9626,7 @@ mod tests {
 
             insert_artifact(&pool, repo.id, "tu/a", "cas/tu/a", 1_000).await;
             insert_proxy_cache(&pool, repo.id, "tu/p.tgz", 2_500).await;
+            service.reconcile_usage_ledger(repo.id).await.unwrap();
             let digest = format!("sha256:{}", Uuid::new_v4().simple());
             insert_oci_blob(&pool, repo.id, &digest, 4_000).await;
 

@@ -137,7 +137,7 @@ pub async fn save_cap(db: &PgPool, repository_id: Uuid, cap_bytes: Option<i64>) 
 pub async fn usage(db: &PgPool, repository_id: Uuid) -> Result<CacheUsage> {
     let (bytes, entries): (i64, i64) = sqlx::query_as(
         "SELECT COALESCE( \
-             (SELECT proxy_bytes FROM repository_usage_ledger WHERE repository_id = $1), \
+             (SELECT proxy_bytes FROM effective_repository_usage_ledger WHERE repository_id = $1), \
              (SELECT SUM(size_bytes) FROM proxy_cache_artifacts WHERE repository_id = $1), \
              0)::BIGINT, \
          (SELECT COUNT(*) FROM proxy_cache_artifacts \
@@ -156,7 +156,7 @@ pub async fn usage(db: &PgPool, repository_id: Uuid) -> Result<CacheUsage> {
 async fn usage_bytes(db: &PgPool, repository_id: Uuid) -> Result<i64> {
     sqlx::query_scalar(
         "SELECT COALESCE( \
-             (SELECT proxy_bytes FROM repository_usage_ledger WHERE repository_id = $1), \
+             (SELECT proxy_bytes FROM effective_repository_usage_ledger WHERE repository_id = $1), \
              (SELECT SUM(size_bytes) FROM proxy_cache_artifacts WHERE repository_id = $1), \
              0)::BIGINT",
     )

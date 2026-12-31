@@ -1914,7 +1914,7 @@ async fn collect_system_stats(conn: &mut sqlx::PgConnection) -> Result<SystemSta
             (SELECT COUNT(*) FROM sync_tasks WHERE status = 'pending'),
             COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT,
             COALESCE(SUM(proxy_bytes), 0)::BIGINT
-        FROM repository_usage_ledger
+        FROM effective_repository_usage_ledger
         "#,
     )
     .fetch_one(&mut *conn)
@@ -4789,7 +4789,7 @@ mod tests {
             sqlx::query_as(
                 "SELECT \
                    (SELECT COUNT(*) FROM proxy_cache_artifacts WHERE repository_id = $1), \
-                   COALESCE((SELECT proxy_bytes FROM repository_usage_ledger \
+                   COALESCE((SELECT proxy_bytes FROM effective_repository_usage_ledger \
                              WHERE repository_id = $1), 0)::BIGINT",
             )
             .bind(repo_id)
@@ -5397,7 +5397,7 @@ mod tests {
         let (total, proxy): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT, \
                     COALESCE(SUM(proxy_bytes), 0)::BIGINT \
-             FROM repository_usage_ledger WHERE repository_id = $1",
+             FROM effective_repository_usage_ledger WHERE repository_id = $1",
         )
         .bind(unused_repo_id)
         .fetch_one(&pool)
