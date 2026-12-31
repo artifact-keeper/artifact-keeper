@@ -383,6 +383,14 @@ impl PromotionRuleService {
         let mut violations: Vec<String> = Vec::new();
         let now = Utc::now();
 
+        // 0. A reviewer's rejection of these bytes (#7654). The promote routes
+        // already refuse on it through the promotion policy; the automatic path
+        // and the dry run evaluate only the rules.
+        violations.extend(
+            crate::services::promotion_policy_service::standing_rejection(&self.db, artifact_id)
+                .await?,
+        );
+
         // 1. CVE severity check
         //
         // A rule that sets `max_cve_severity` REQUIRES the artifact to be
