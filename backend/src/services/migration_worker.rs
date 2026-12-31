@@ -513,8 +513,9 @@ impl MigrationWorker {
                 .fetch_one(&self.db)
                 .await?;
 
-        let config: crate::models::migration::MigrationConfig =
-            serde_json::from_value(job.0).unwrap_or_default();
+        // Never discard selection, mappings or approvals on a decoding error.
+        let config: crate::models::migration::MigrationConfig = serde_json::from_value(job.0)
+            .map_err(|_| MigrationError::ConfigError("Invalid migration configuration".into()))?;
         let include_artifacts = true;
         let include_metadata = true;
         let repos = config.include_repos.clone();
@@ -615,15 +616,20 @@ impl MigrationWorker {
         if !self.config.dry_run {
             // Validate the entire plan before provisioning even its first new
             // destination. Resuming a job runs this preflight again.
-            for repo in &plan.resolved {
-                check_destination(
-                    &self.db,
-                    &repo.source_key,
-                    &repo.target_key,
-                    approvals.get(&repo.source_key),
-                    true,
-                )
-                .await?;
+            use crate::services::migration_service::{destination_states, verify_destination};
+            let (sources, targets): (Vec<_>, Vec<_>) = plan
+                .resolved
+                .iter()
+                .map(|r| (r.source_key.clone(), r.target_key.clone()))
+                .unzip();
+            let states: std::collections::HashMap<_, _> =
+                destination_states(&self.db, &sources, &targets)
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.source_key.clone(), row))
+                    .collect();
+            for source in sources {
+                verify_destination(&source, states.get(&source), approvals.get(&source), true)?;
             }
         }
         for missing_key in &plan.missing {
@@ -8663,6 +8669,73 @@ mod tests {
         }
     }
 
+    // Existing progress and rerun fixtures intentionally reuse their seeded
+    // target. Approve once per job so a resume still sees the original grant.
+    async fn approve_test_destination(pool: &sqlx::PgPool, job: Uuid, key: &str) {
+        use crate::services::migration_service::destination_states;
+        let keys = [key.to_owned()];
+        let rows = destination_states(pool, &keys, &keys).await.unwrap();
+        sqlx::query(
+            "UPDATE migration_jobs SET config = jsonb_set(config, '{approved_destinations}', \
+             jsonb_build_object($2::text, $3::text)) WHERE id = $1",
+        )
+        .bind(job)
+        .bind(key)
+        .bind(&rows[0].fingerprint)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_job_requires_review_before_reuse_7615() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (key, conn, job) = seed_single_repo_job(&pool, "legacy-7615").await;
+        let tmp = tempfile::tempdir().unwrap();
+        let id = seed_destination_repo(&pool, &key, tmp.path()).await;
+        let source = Arc::new(EnumeratingSource {
+            pool: pool.clone(),
+            job_id: job,
+            repo_key: key,
+            artifacts: vec![("unapproved.tar.gz".into(), 4)],
+            at_first_listing: Arc::new(std::sync::Mutex::new(None)),
+            before_second_page: Arc::new(std::sync::Mutex::new(None)),
+        });
+        let registry = Arc::new(StorageRegistry::new(
+            std::collections::HashMap::new(),
+            "filesystem".to_string(),
+        ));
+        let worker = MigrationWorker::new(
+            pool.clone(),
+            registry,
+            WorkerConfig::default(),
+            CancellationToken::new(),
+        );
+        let result = worker
+            .process_job(job, source.clone(), ConflictResolution::Skip, None)
+            .await;
+        assert!(matches!(result, Err(MigrationError::ConfigError(_))));
+        assert!(source.at_first_listing.lock().unwrap().is_none());
+        assert!(std::fs::read_dir(tmp.path()).unwrap().next().is_none());
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+        sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        cleanup_single_repo_job(&pool, job, conn).await;
+    }
+
     /// Create the destination repository row a non-dry run needs, backed by
     /// `dir` so storage resolution succeeds, and return its id.
     async fn seed_destination_repo(
@@ -8710,6 +8783,7 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "totals-3378").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         seed_destination_repo(&pool, &repo_key, tmp.path()).await;
+        approve_test_destination(&pool, job_id, &repo_key).await;
 
         let samples = run_enumerating_job(
             &pool,
@@ -8776,6 +8850,7 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "origin-4050").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_id = seed_destination_repo(&pool, &repo_key, tmp.path()).await;
+        approve_test_destination(&pool, job_id, &repo_key).await;
 
         let _ = run_enumerating_job(
             &pool,
@@ -8986,6 +9061,7 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "dupprog-3378").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_id = seed_destination_repo(&pool, &repo_key, tmp.path()).await;
+        approve_test_destination(&pool, job_id, &repo_key).await;
 
         // Everything the source is about to list already exists in the
         // destination, so `check_artifact_duplicate` skips all three.
@@ -9081,6 +9157,7 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "doneprog-3378").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         seed_destination_repo(&pool, &repo_key, tmp.path()).await;
+        approve_test_destination(&pool, job_id, &repo_key).await;
 
         // The rows an earlier pass of this job left behind. Nothing else about
         // the destination changes, so the duplicate check cannot be what skips.
@@ -9155,6 +9232,7 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "resume-3378").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         seed_destination_repo(&pool, &repo_key, tmp.path()).await;
+        approve_test_destination(&pool, job_id, &repo_key).await;
 
         // The row an interrupted pass leaves behind: a denominator from the
         // work it enumerated and a numerator from the work it did.
@@ -9393,6 +9471,7 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "clobber-3510").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         seed_destination_repo(&pool, &repo_key, tmp.path()).await;
+        approve_test_destination(&pool, job_id, &repo_key).await;
 
         let artifacts: [(&str, i64); 4] = [
             ("one.tar.gz", 4),
@@ -13870,6 +13949,7 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "mig6519-on").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_id = dated_destination(&pool, &repo_key, tmp.path()).await;
+        approve_test_destination(&pool, job_id, &repo_key).await;
         let source = Arc::new(DatedSource {
             repo_key: repo_key.clone(),
             dates: Default::default(),
@@ -13898,6 +13978,7 @@ mod tests {
         // Delta run: an older creation date and a newer download in the source.
         source.set(Some("2019-01-01T00:00:00Z"), Some("2025-01-01T00:00:00Z"));
         let rerun = rerun_job(&pool, conn_id, &repo_key).await;
+        approve_test_destination(&pool, rerun, &repo_key).await;
         run_job_with_source(&pool, rerun, source.clone(), config.clone()).await;
         let (created, _, markers) = source_dates_state(&pool, repo_id).await;
         assert_eq!(created, at("2019-01-01T00:00:00Z"));
@@ -13910,6 +13991,7 @@ mod tests {
         // An older download and a later creation date move nothing.
         source.set(Some("2021-01-01T00:00:00Z"), Some("2023-01-01T00:00:00Z"));
         let third = rerun_job(&pool, conn_id, &repo_key).await;
+        approve_test_destination(&pool, third, &repo_key).await;
         run_job_with_source(&pool, third, source, config).await;
         let (created, _, markers) = source_dates_state(&pool, repo_id).await;
         assert_eq!(created, at("2019-01-01T00:00:00Z"));
@@ -13936,6 +14018,7 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "mig6519-off").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo_id = dated_destination(&pool, &repo_key, tmp.path()).await;
+        approve_test_destination(&pool, job_id, &repo_key).await;
         let source = Arc::new(DatedSource {
             repo_key: repo_key.clone(),
             dates: Default::default(),
@@ -14273,6 +14356,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("seed maven destination");
+        approve_test_destination(&pool, job_id, &repo_key).await;
 
         let source = Arc::new(MavenSource {
             repo_key: repo_key.clone(),
@@ -14313,6 +14397,7 @@ mod tests {
         .fetch_one(&pool)
         .await
         .expect("seed re-run job");
+        approve_test_destination(&pool, rerun_id, &repo_key).await;
         run_job_with_source(&pool, rerun_id, source, config).await;
 
         let (completed, skipped): (i32, i32) = sqlx::query_as(
@@ -15619,6 +15704,7 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "noop-3590").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         seed_destination_repo(&pool, &repo_key, tmp.path()).await;
+        approve_test_destination(&pool, job_id, &repo_key).await;
 
         // The repository exists and is provisioned; its listing just answers
         // with nothing at all.
@@ -15680,6 +15766,7 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "real-3590").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         seed_destination_repo(&pool, &repo_key, tmp.path()).await;
+        approve_test_destination(&pool, job_id, &repo_key).await;
 
         run_enumerating_job(
             &pool,
@@ -15738,6 +15825,7 @@ mod tests {
         let (repo_key, conn_id, job_id) = seed_single_repo_job(&pool, "report-3512").await;
         let tmp = tempfile::tempdir().expect("tempdir");
         seed_destination_repo(&pool, &repo_key, tmp.path()).await;
+        approve_test_destination(&pool, job_id, &repo_key).await;
 
         let artifacts: [(&str, i64); 4] = [
             ("one.tar.gz", 4),

@@ -252,7 +252,16 @@ pub(crate) async fn check_destination(
     allow_create: bool,
 ) -> Result<(), MigrationError> {
     let current = destination_states(db, &[source.to_owned()], &[target.to_owned()]).await?;
-    match (current.first(), approved) {
+    verify_destination(source, current.first(), approved, allow_create)
+}
+
+pub(crate) fn verify_destination(
+    source: &str,
+    current: Option<&DestinationState>,
+    approved: Option<&String>,
+    allow_create: bool,
+) -> Result<(), MigrationError> {
+    match (current, approved) {
         (None, None) if allow_create => Ok(()),
         (Some(state), Some(expected)) if state.fingerprint == *expected => Ok(()),
         _ => Err(MigrationError::ConfigError(format!(

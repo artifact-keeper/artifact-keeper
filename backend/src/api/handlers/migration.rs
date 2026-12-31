@@ -1956,7 +1956,11 @@ async fn preview_destinations(
     use crate::services::migration_service::RepositoryType;
     use std::collections::HashMap;
 
-    if !auth.is_admin || repos.is_empty() {
+    if repos.is_empty()
+        || auth
+            .require_unscoped_admin("migration destination previews")
+            .is_err()
+    {
         return Ok(());
     }
     let keys: Vec<_> = repos
@@ -2589,6 +2593,13 @@ mod tests {
             .unwrap();
         assert!(repos.iter().all(|r| r.destination.is_none()));
         auth.is_admin = true;
+        use crate::models::access_scope::AccessScope;
+        auth.allowed_repo_ids = AccessScope::Restricted(vec![]);
+        preview_destinations(&pool, &auth, &config, &mut repos)
+            .await
+            .unwrap();
+        assert!(repos.iter().all(|r| r.destination.is_none()));
+        auth.allowed_repo_ids = AccessScope::Admin;
         use crate::services::migration_service::check_destination;
         let mut previous = None;
         for visibility in ["private", "public"] {
