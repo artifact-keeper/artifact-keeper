@@ -12,7 +12,7 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 use uuid::Uuid;
 
 use crate::api::dto::Pagination;
-use crate::api::middleware::auth::AuthExtension;
+use crate::api::middleware::auth::{AuthExtension, InteractiveSession};
 use crate::api::SharedState;
 use crate::error::{AppError, Result};
 use crate::models::user::{AuthProvider, User};
@@ -111,7 +111,10 @@ pub fn self_password_router() -> Router<SharedState> {
 /// [`self_password_router`] so it inherits the password-change rate limit.
 pub fn self_router() -> Router<SharedState> {
     Router::new()
-        .route("/me", get(get_current_user_record))
+        .route(
+            "/me",
+            get(get_current_user_record).patch(update_current_user_profile),
+        )
         .route(
             "/me/tokens",
             get(list_current_user_tokens).post(create_current_user_api_token),
@@ -193,6 +196,16 @@ pub struct UpdateUserRequest {
     pub display_name: Option<String>,
     pub is_active: Option<bool>,
     pub is_admin: Option<bool>,
+}
+
+/// What a user may change on their own record (#7666). Unknown fields are
+/// refused (400) rather than dropped, so a client that sends `email` or
+/// `is_admin` learns that it was not applied.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateProfileRequest {
+    /// New display name, at most 255 characters. A blank one removes it.
+    pub display_name: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -2034,6 +2047,97 @@ pub async fn get_current_user_record(
     get_user_inner(&state, auth.user_id).await
 }
 
+/// The display name to store for a self-service update: trimmed, `None` when
+/// blank, refused when it does not fit the column or has control characters.
+fn normalize_display_name(raw: &str) -> Result<Option<&str>> {
+    const MAX_CHARS: usize = 255;
+    let name = raw.trim();
+    if name.chars().count() > MAX_CHARS {
+        return Err(AppError::Validation(format!(
+            "Display name must be at most {MAX_CHARS} characters"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(AppError::Validation(
+            "Display name must not contain control characters".to_string(),
+        ));
+    }
+    Ok((!name.is_empty()).then_some(name))
+}
+
+/// Change the authenticated caller's own display name.
+///
+/// The email address is not accepted here: it is unique across all accounts and
+/// nothing verifies a new one, so a user could claim the address of somebody
+/// else, whose first SSO sign-in would then fail. An administrator changes it
+/// with `PATCH /users/{id}`.
+///
+/// Accepts only an interactive sign-in session, so no API token gains a write
+/// it did not have. Refused for an account of an identity provider, whose next
+/// sign-in would overwrite the name.
+#[utoipa::path(
+    patch,
+    path = "/me",
+    context_path = "/api/v1/users",
+    tag = "users",
+    operation_id = "update_current_user_profile",
+    request_body = UpdateProfileRequest,
+    responses(
+        (status = 200, description = "The updated user record", body = AdminUserResponse),
+        (status = 400, description = "Unknown field, invalid display name, or an account managed by an identity provider", body = crate::api::openapi::ErrorResponse),
+        (status = 401, description = "Not authenticated", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Not an interactive sign-in session (API token or other credential)", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn update_current_user_profile(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    session: Option<Extension<InteractiveSession>>,
+    // 400, not axum's 422, for a refused unknown field.
+    crate::api::extractors::Json(payload): crate::api::extractors::Json<UpdateProfileRequest>,
+) -> Result<Json<AdminUserResponse>> {
+    auth.require_interactive_session(session.is_some(), "Changing your profile")?;
+    let display_name = normalize_display_name(&payload.display_name)?;
+
+    let updated = sqlx::query(
+        "UPDATE users SET display_name = $2, updated_at = NOW() \
+         WHERE id = $1 AND auth_provider = 'local'",
+    )
+    .bind(auth.user_id)
+    .bind(display_name)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?
+    .rows_affected();
+    // 404 when the account itself is gone.
+    let user = get_user_inner(&state, auth.user_id).await?;
+    if updated == 0 {
+        return Err(AppError::Validation(
+            "This account is managed by your identity provider. Change your name there; it is \
+             updated here at the next sign-in."
+                .to_string(),
+        ));
+    }
+
+    state
+        .event_bus
+        .emit("user.updated", auth.user_id, Some(auth.username.clone()));
+    audit_fire_and_forget(
+        state.db.clone(),
+        AuditEntry::new(AuditAction::UserUpdated, ResourceType::User)
+            .user(auth.user_id)
+            .resource(auth.user_id)
+            .details(serde_json::json!({
+                "actor_id": auth.user_id.to_string(),
+                "fields": ["display_name"],
+            })),
+    )
+    .await;
+
+    Ok(user)
+}
+
 /// List the authenticated caller's own API tokens.
 #[utoipa::path(
     get,
@@ -2155,6 +2259,7 @@ pub async fn change_current_user_password(
         force_password_change,
         reset_totp,
         get_current_user_record,
+        update_current_user_profile,
         list_current_user_tokens,
         create_current_user_api_token,
         revoke_current_user_api_token,
@@ -2164,6 +2269,7 @@ pub async fn change_current_user_password(
         ListUsersQuery,
         CreateUserRequest,
         UpdateUserRequest,
+        UpdateProfileRequest,
         AdminUserResponse,
         CreateUserResponse,
         UserListResponse,
@@ -3975,6 +4081,115 @@ mod router_split_tests {
         );
 
         delete_user_row(&pool, user_id).await;
+    }
+
+    #[test]
+    fn display_name_is_trimmed_and_checked_7666() {
+        assert_eq!(normalize_display_name("  Ada L. ").unwrap(), Some("Ada L."));
+        assert_eq!(normalize_display_name("   ").unwrap(), None);
+        // Characters, as the VARCHAR(255) column counts them, not bytes.
+        assert!(normalize_display_name(&"\u{e9}".repeat(255)).is_ok());
+        assert!(normalize_display_name(&"a".repeat(256)).is_err());
+        assert!(normalize_display_name("a\nb").is_err());
+        assert!(normalize_display_name("a\0b").is_err());
+    }
+
+    /// #7666: through the production router, a user who is not an administrator
+    /// changes their own display name in a sign-in session and nothing else.
+    /// API tokens are refused, whatever their scope, and so is an account that
+    /// an identity provider manages.
+    #[tokio::test]
+    async fn me_patch_changes_only_the_own_display_name_7666() {
+        let Some((pool, state, user_id, _)) = setup().await else {
+            return;
+        };
+        sqlx::query(
+            "UPDATE users SET auth_provider = 'local', display_name = 'Before', is_admin = false, \
+             must_change_password = false WHERE id = $1",
+        )
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .expect("local account");
+        let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&pool)
+            .await
+            .expect("user row");
+        let svc = AuthService::new(pool.clone(), Arc::new(state.config.clone()));
+        let session = svc
+            .generate_session_tokens(&user)
+            .expect("session")
+            .access_token;
+        let (token, _) = svc
+            .generate_api_token(user_id, "t", vec!["write:artifacts".to_string()], Some(1))
+            .await
+            .expect("API token");
+        let app = crate::api::routes::create_router(state);
+        let patch_me = |bearer: &str, body: serde_json::Value| {
+            let req = Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v1/users/me")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {bearer}"))
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            tdh::send(app.clone(), req)
+        };
+
+        let mut refused = Vec::new();
+        for body in [
+            json!({"display_name": "X", "email": "someone@else.example"}),
+            json!({"display_name": "X", "is_admin": true}),
+            json!({"display_name": "X", "is_active": false}),
+            json!({}),
+        ] {
+            refused.push((body.to_string(), patch_me(&session, body).await.0));
+        }
+        let by_token = patch_me(&token, json!({"display_name": "X"})).await.0;
+        let after_refusals: Option<String> =
+            sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("display_name");
+
+        let (status, body) = patch_me(&session, json!({"display_name": " After "})).await;
+        let stored: (Option<String>, String, bool, bool) = sqlx::query_as(
+            "SELECT display_name, email, is_admin, is_active FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("user row");
+
+        sqlx::query("UPDATE users SET auth_provider = 'oidc' WHERE id = $1")
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .expect("SSO account");
+        let (sso_status, sso_body) = patch_me(&session, json!({"display_name": "Sso"})).await;
+        let after_sso: Option<String> =
+            sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .expect("display_name");
+        delete_user_row(&pool, user_id).await;
+
+        for (body, status) in refused {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+        assert_eq!(by_token, StatusCode::FORBIDDEN);
+        assert_eq!(after_refusals.as_deref(), Some("Before"));
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(json["display_name"], "After");
+        assert_eq!(stored, (Some("After".to_string()), user.email, false, true));
+        let sso_body = String::from_utf8_lossy(&sso_body);
+        assert_eq!(sso_status, StatusCode::BAD_REQUEST, "{sso_body}");
+        assert!(sso_body.contains("identity provider"), "{sso_body}");
+        assert_eq!(after_sso.as_deref(), Some("After"));
     }
 
     /// GET /me/tokens resolves to the caller's own tokens.
