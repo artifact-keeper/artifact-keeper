@@ -368,7 +368,12 @@ fn count_json_values(v: &serde_json::Value) -> usize {
     }
 }
 
+/// Parse one selector of a request; `field` names it in the error. An absent
+/// selector is the default. One of the wrong shape is refused: the default
+/// artifact filter matches every artifact, so falling back to it would sync
+/// more than was asked for.
 fn parse_selector<T: serde::de::DeserializeOwned + Default>(
+    field: &str,
     value: Option<serde_json::Value>,
 ) -> Result<T> {
     let parsed = value
@@ -381,7 +386,14 @@ fn parse_selector<T: serde::de::DeserializeOwned + Default>(
                     "Selector too complex ({total} values, max {MAX_SELECTOR_VALUES})"
                 )));
             }
-            Ok(serde_json::from_value(v).unwrap_or_default())
+            // serde also reads a struct from an array.
+            if !v.is_object() {
+                return Err(AppError::Validation(format!(
+                    "Invalid {field}: expected a JSON object"
+                )));
+            }
+            serde_json::from_value(v)
+                .map_err(|e| AppError::Validation(format!("Invalid {field}: {e}")))
         })
         .transpose()?
         .unwrap_or_default();
@@ -495,9 +507,10 @@ async fn create_policy(
     Json(payload): Json<CreateSyncPolicyPayload>,
 ) -> Result<Json<SyncPolicyResponse>> {
     auth.require_admin()?;
-    let repo_selector: RepoSelector = parse_selector(payload.repo_selector)?;
-    let peer_selector: PeerSelector = parse_selector(payload.peer_selector)?;
-    let artifact_filter: ArtifactFilter = parse_selector(payload.artifact_filter)?;
+    let repo_selector: RepoSelector = parse_selector("repo_selector", payload.repo_selector)?;
+    let peer_selector: PeerSelector = parse_selector("peer_selector", payload.peer_selector)?;
+    let artifact_filter: ArtifactFilter =
+        parse_selector("artifact_filter", payload.artifact_filter)?;
     let artifact_filter = apply_filter_shorthand(artifact_filter, payload.filter);
 
     let req = CreateSyncPolicyRequest {
@@ -574,6 +587,7 @@ async fn get_policy(
     request_body = UpdateSyncPolicyPayload,
     responses(
         (status = 200, description = "Sync policy updated", body = SyncPolicyResponse),
+        (status = 400, description = "Validation error"),
         (status = 404, description = "Sync policy not found"),
         (status = 409, description = "Policy name already exists"),
         (status = 500, description = "Internal server error")
@@ -589,15 +603,15 @@ async fn update_policy(
     auth.require_admin()?;
     let repo_selector: Option<RepoSelector> = payload
         .repo_selector
-        .map(|v| parse_selector(Some(v)))
+        .map(|v| parse_selector("repo_selector", Some(v)))
         .transpose()?;
     let peer_selector: Option<PeerSelector> = payload
         .peer_selector
-        .map(|v| parse_selector(Some(v)))
+        .map(|v| parse_selector("peer_selector", Some(v)))
         .transpose()?;
     let artifact_filter: Option<ArtifactFilter> = payload
         .artifact_filter
-        .map(|v| parse_selector(Some(v)))
+        .map(|v| parse_selector("artifact_filter", Some(v)))
         .transpose()?;
 
     let req = UpdateSyncPolicyRequest {
@@ -734,6 +748,7 @@ async fn evaluate_policies(
     request_body = PreviewPolicyPayload,
     responses(
         (status = 200, description = "Preview result", body = PreviewResultResponse),
+        (status = 400, description = "Validation error"),
         (status = 500, description = "Internal server error")
     ),
     security(("bearer_auth" = []))
@@ -744,9 +759,10 @@ async fn preview_policy(
     Json(payload): Json<PreviewPolicyPayload>,
 ) -> Result<Json<PreviewResultResponse>> {
     auth.require_admin()?;
-    let repo_selector: RepoSelector = parse_selector(payload.repo_selector)?;
-    let peer_selector: PeerSelector = parse_selector(payload.peer_selector)?;
-    let artifact_filter: ArtifactFilter = parse_selector(payload.artifact_filter)?;
+    let repo_selector: RepoSelector = parse_selector("repo_selector", payload.repo_selector)?;
+    let peer_selector: PeerSelector = parse_selector("peer_selector", payload.peer_selector)?;
+    let artifact_filter: ArtifactFilter =
+        parse_selector("artifact_filter", payload.artifact_filter)?;
 
     let req = CreateSyncPolicyRequest {
         name: payload.name,
@@ -1059,7 +1075,7 @@ mod tests {
 
     #[test]
     fn test_parse_selector_with_none() {
-        let sel: RepoSelector = parse_selector(None).unwrap();
+        let sel: RepoSelector = parse_selector("repo_selector", None).unwrap();
         assert!(sel.match_labels.is_empty());
         assert!(sel.match_formats.is_empty());
     }
@@ -1067,16 +1083,57 @@ mod tests {
     #[test]
     fn test_parse_selector_with_value() {
         let val = serde_json::json!({"match_formats": ["docker"]});
-        let sel: RepoSelector = parse_selector(Some(val)).unwrap();
+        let sel: RepoSelector = parse_selector("repo_selector", Some(val)).unwrap();
         assert_eq!(sel.match_formats, vec!["docker"]);
     }
 
     #[test]
-    fn test_parse_selector_with_invalid_value() {
-        let val = serde_json::json!("not an object");
-        let sel: RepoSelector = parse_selector(Some(val)).unwrap();
-        // Should fall back to default
-        assert!(sel.match_labels.is_empty());
+    fn test_parse_selector_refuses_the_wrong_shape() {
+        fn refused<T: serde::de::DeserializeOwned + Default>(field: &str, val: serde_json::Value) {
+            let shown = val.to_string();
+            match parse_selector::<T>(field, Some(val)) {
+                Err(AppError::Validation(msg)) => {
+                    assert!(msg.contains(field), "{shown}: {msg}")
+                }
+                Err(other) => panic!("{shown}: not a validation error: {other:?}"),
+                Ok(_) => panic!("{shown}: accepted as the default"),
+            }
+        }
+
+        // A string for a list: the default filter would sync every artifact.
+        refused::<ArtifactFilter>(
+            "artifact_filter",
+            serde_json::json!({"include_paths": "release/*"}),
+        );
+        refused::<ArtifactFilter>("artifact_filter", serde_json::json!([]));
+        refused::<RepoSelector>("repo_selector", serde_json::json!("not an object"));
+        refused::<RepoSelector>(
+            "repo_selector",
+            serde_json::json!({"match_repos": ["not-a-uuid"]}),
+        );
+        refused::<PeerSelector>("peer_selector", serde_json::json!({"all": "yes"}));
+    }
+
+    /// What a stored policy returns can be sent back unchanged.
+    #[test]
+    fn test_parse_selector_accepts_what_policies_store() {
+        let filter = ArtifactFilter {
+            include_paths: vec!["release/*".to_string()],
+            ..Default::default()
+        };
+        let stored = serde_json::to_value(&filter).unwrap();
+        let parsed: ArtifactFilter = parse_selector("artifact_filter", Some(stored)).unwrap();
+        assert_eq!(parsed.include_paths, filter.include_paths);
+
+        let stored = serde_json::to_value(RepoSelector::default()).unwrap();
+        assert!(parse_selector::<RepoSelector>("repo_selector", Some(stored)).is_ok());
+        let stored = serde_json::to_value(PeerSelector::default()).unwrap();
+        assert!(parse_selector::<PeerSelector>("peer_selector", Some(stored)).is_ok());
+        // `{}` is the column default.
+        assert!(
+            parse_selector::<ArtifactFilter>("artifact_filter", Some(serde_json::json!({})))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1084,7 +1141,7 @@ mod tests {
         // 5001 flat values exceeds MAX_SELECTOR_VALUES (5000)
         let items: Vec<serde_json::Value> = (0..5001).map(|i| serde_json::json!(i)).collect();
         let val = serde_json::Value::Array(items);
-        let result: Result<RepoSelector> = parse_selector(Some(val));
+        let result: Result<RepoSelector> = parse_selector("repo_selector", Some(val));
         assert!(result.is_err());
         let err_msg = format!("{}", result.unwrap_err());
         assert!(
@@ -1100,7 +1157,7 @@ mod tests {
             map.insert(format!("key_{i}"), serde_json::json!(i));
         }
         let val = serde_json::Value::Object(map);
-        let result: Result<RepoSelector> = parse_selector(Some(val));
+        let result: Result<RepoSelector> = parse_selector("repo_selector", Some(val));
         assert!(result.is_err());
     }
 
@@ -1114,17 +1171,16 @@ mod tests {
             map.insert(format!("key_{i}"), serde_json::Value::Array(items));
         }
         let val = serde_json::Value::Object(map);
-        let result: Result<RepoSelector> = parse_selector(Some(val));
+        let result: Result<RepoSelector> = parse_selector("repo_selector", Some(val));
         assert!(result.is_err());
     }
 
     #[test]
     fn test_parse_selector_accepts_reasonable_size() {
-        let items: Vec<serde_json::Value> = (0..1000).map(|i| serde_json::json!(i)).collect();
-        let val = serde_json::Value::Array(items);
-        // Array of ints won't deserialize to RepoSelector, so falls back to default
-        let result: RepoSelector = parse_selector(Some(val)).unwrap();
-        assert!(result.match_labels.is_empty());
+        let formats: Vec<String> = (0..1000).map(|i| format!("format-{i}")).collect();
+        let val = serde_json::json!({ "match_formats": formats });
+        let result: RepoSelector = parse_selector("repo_selector", Some(val)).unwrap();
+        assert_eq!(result.match_formats.len(), 1000);
     }
 
     #[test]
