@@ -18,7 +18,6 @@ use uuid::Uuid;
 use crate::error::{AppError, Result};
 use crate::models::security::{
     CondaPolicyPredicates, OriginPolicyPredicates, PolicyPredicates, PolicyResult, ScanPolicy,
-    Severity,
 };
 use crate::services::artifact_origin::{ArtifactOrigin, ALL_KINDS};
 use crate::services::scan_state::ScanState;
@@ -122,10 +121,25 @@ fn post_scan_gates(
 /// constraint in `migrations/022_security_scanning.sql`.
 ///
 /// Note the set deliberately excludes `info` even though the scanner-side
-/// [`Severity`] enum has an `Info` variant: `max_severity` is a blocking
+/// [`Severity`](crate::models::security::Severity) enum has an `Info` variant: `max_severity` is a blocking
 /// threshold, and gating downloads on purely informational findings is never
 /// a meaningful policy, so the schema never allowed it.
 pub const ALLOWED_MAX_SEVERITIES: [&str; 4] = ["critical", "high", "medium", "low"];
+
+/// The severities a policy with this `max_severity` refuses: the threshold and
+/// everything above it, on the download gate and the promotion gate alike
+/// (#7712). A value outside [`ALLOWED_MAX_SEVERITIES`] (which the DB CHECK rules
+/// out) grades against every severity rather than none.
+pub(crate) fn severities_at_or_above(max_severity: &str) -> &'static [&'static str] {
+    const SEVERITIES: &[&str] = &ALLOWED_MAX_SEVERITIES;
+    match SEVERITIES
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case(max_severity))
+    {
+        Some(threshold) => &SEVERITIES[..=threshold],
+        None => SEVERITIES,
+    }
+}
 
 /// Normalize and validate a client-supplied `max_severity` value (#2320).
 ///
@@ -1240,9 +1254,6 @@ impl PolicyService {
 
             // Check: max_severity threshold (non-acknowledged findings only)
             if gates.severity_applies {
-                let _threshold =
-                    Severity::from_str_loose(&policy.max_severity).unwrap_or(Severity::Critical);
-
                 // Count non-acknowledged findings at or above the threshold, over
                 // the artifact's current scans rather than every scan it ever had
                 // (#5153, `artifact_current_scan_ids` in migration 312). A decision
@@ -1255,26 +1266,11 @@ impl PolicyService {
                       AND scan_result_id IN
                           (SELECT scan_result_id FROM artifact_scan_ids_for($1, $3))
                       AND NOT is_acknowledged
-                      AND severity IN (
-                          SELECT unnest(CASE $2
-                              WHEN 'critical' THEN ARRAY['critical']
-                              WHEN 'high' THEN ARRAY['critical', 'high']
-                              WHEN 'medium' THEN ARRAY['critical', 'high', 'medium']
-                              WHEN 'low' THEN ARRAY['critical', 'high', 'medium', 'low']
-                              -- No ELSE would yield NULL -> unnest(NULL) -> zero
-                              -- rows -> IN (<empty>) is false -> the gate passes
-                              -- an artifact it was asked to block. A value
-                              -- outside the four is unreachable today
-                              -- (scan_policies_max_severity_check), so this is
-                              -- defence in depth: an unknown threshold grades
-                              -- against every severity rather than none.
-                              ELSE ARRAY['critical', 'high', 'medium', 'low']
-                          END)
-                      )
+                      AND severity = ANY($2)
                     "#,
                 )
                 .bind(artifact_id)
-                .bind(&policy.max_severity)
+                .bind(severities_at_or_above(&policy.max_severity))
                 .bind(checksum)
                 .fetch_one(&mut *conn)
                 .await
