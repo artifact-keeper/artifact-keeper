@@ -47,6 +47,7 @@ use crate::services::repository_service::{permissions_grant_exists_for, IpCondit
 pub fn router() -> Router<SharedState> {
     Router::new()
         .route("/cve/:cve_id/blast-radius", get(cve_blast_radius))
+        .route("/cve/:cve_id/observations", get(cve_observations))
         .route(
             "/artifact/:artifact_id/blast-radius",
             get(artifact_blast_radius),
@@ -1444,6 +1445,104 @@ pub async fn list_cve_findings(
     }))
 }
 
+#[derive(Debug, Default, Deserialize, IntoParams)]
+pub struct ObservationQuery {
+    pub repository_id: Option<Uuid>,
+    /// current, historical, incomplete, or uncached. Omit for all states.
+    pub state: Option<String>,
+    pub page: Option<u32>,
+    pub per_page: Option<u32>,
+}
+
+#[derive(Debug, Serialize, ToSchema, sqlx::FromRow)]
+pub struct AdvisoryObservation {
+    pub kind: String,
+    pub repository_id: Option<Uuid>,
+    pub path: Option<String>,
+    pub version: Option<String>,
+    pub artifact_id: Option<Uuid>,
+    pub digest: Option<String>,
+    pub component: Option<String>,
+    pub component_version: Option<String>,
+    pub scanner: String,
+    pub source: Option<String>,
+    pub scan_id: Option<Uuid>,
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+    pub acknowledged: Option<bool>,
+    pub completeness: Option<String>,
+    pub state: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AdvisoryPage {
+    pub items: Vec<AdvisoryObservation>,
+    pub has_more: bool,
+    pub coverage: String,
+}
+
+async fn advisory_page(
+    db: &sqlx::PgPool,
+    advisory: &str,
+    query: ObservationQuery,
+) -> Result<AdvisoryPage> {
+    let advisory = advisory.trim();
+    if advisory.is_empty() || advisory.len() > 256 {
+        return Err(AppError::Validation("Invalid advisory identifier".into()));
+    }
+    if let Some(state) = query.state.as_deref() {
+        if !matches!(state, "current" | "historical" | "incomplete" | "uncached") {
+            return Err(AppError::Validation("Unknown observation state".into()));
+        }
+    }
+    let (offset, limit, _, _) = blast_page_bounds(query.page, query.per_page);
+    let mut items = sqlx::query_as::<_, AdvisoryObservation>(include_str!(
+        "advisory_observations.sql"
+    ))
+    .bind(advisory)
+    .bind(query.repository_id)
+    .bind(query.state)
+    .bind(limit + 1)
+    .bind(offset)
+    .fetch_all(db)
+    .await
+    .map_err(db_err)?;
+    let has_more = items.len() > limit as usize;
+    items.truncate(limit as usize);
+    Ok(AdvisoryPage {
+        items,
+        has_more,
+        coverage: "Retained findings only. Hosted paths and versions are current catalog labels. \
+                   Proxy findings cover retained scanner evidence and live cache locations. \
+                   Uncached digests have no verified location and appear only without a repository filter. \
+                   Missing completeness metadata is unknown."
+            .into(),
+    })
+}
+
+/// Scanner observations for an advisory, including artifacts with no pulls.
+#[utoipa::path(
+    get,
+    path = "/cve/{cve_id}/observations",
+    context_path = "/api/v1/admin/security",
+    tag = "admin",
+    params(("cve_id" = String, Path, description = "Advisory identifier"), ObservationQuery),
+    responses(
+        (status = 200, description = "Retained observations", body = AdvisoryPage),
+        (status = 400, description = "Invalid advisory or state"),
+        (status = 403, description = "Unscoped admin required")
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn cve_observations(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(cve_id): Path<String>,
+    Query(query): Query<ObservationQuery>,
+) -> Result<Json<AdvisoryPage>> {
+    auth.require_unscoped_admin("advisory observations")?;
+    Ok(Json(advisory_page(&state.db, &cve_id, query).await?))
+}
+
 #[derive(OpenApi)]
 #[openapi(
     paths(
@@ -1456,6 +1555,7 @@ pub async fn list_cve_findings(
         get_conda_alias_map_status,
         reload_conda_alias_map,
         list_cve_findings,
+        cve_observations,
     ),
     components(schemas(
         BlastRadiusResponse,
@@ -1473,6 +1573,8 @@ pub async fn list_cve_findings(
         CveFindingRow,
         AffectedArtifactRow,
         ListCveFindingsResponse,
+        AdvisoryPage,
+        AdvisoryObservation,
         crate::services::vuln_db_status::VulnDbStatusReport,
         crate::services::vuln_db_status::VulnDbEngineStatus,
         crate::services::vuln_db_status::VulnDbSource,
@@ -1811,6 +1913,90 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("seed proxy_cache_artifacts")
+    }
+
+    #[tokio::test]
+    async fn advisory_locations_survive_paging_and_a_clean_rescan_7640() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-2099-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let (a, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let (b, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let first = seed_artifact_version(&pool, a, "1").await;
+        let second = seed_artifact_version(&pool, b, "1").await;
+        seed_cve_finding(&pool, a, first, &cve).await;
+        seed_cve_finding(&pool, b, second, &cve).await;
+        let page = |page| ObservationQuery {
+            page: Some(page),
+            per_page: Some(1),
+            ..Default::default()
+        };
+        let one = advisory_page(&pool, &cve.to_lowercase(), page(1))
+            .await
+            .unwrap();
+        let two = advisory_page(&pool, &cve, page(2)).await.unwrap();
+        assert!(one.has_more && !two.has_more);
+        assert_ne!(one.items[0].repository_id, two.items[0].repository_id);
+        assert_eq!(one.items[0].digest, two.items[0].digest);
+        assert_eq!(one.items[0].state, "current");
+        sqlx::query(
+            "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+             findings_count, started_at, completed_at) \
+             VALUES ($1, $2, 'dependency', 'completed', 0, NOW(), NOW() + INTERVAL '1 second')",
+        )
+        .bind(first)
+        .bind(a)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let scoped = ObservationQuery {
+            repository_id: Some(a),
+            state: Some("historical".into()),
+            ..Default::default()
+        };
+        let old = advisory_page(&pool, &cve, scoped).await.unwrap();
+        assert_eq!(old.items.len(), 1);
+        assert_eq!(old.items[0].artifact_id, Some(first));
+    }
+
+    #[tokio::test]
+    async fn proxy_observations_keep_locations_separate_7640() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let cve = format!("CVE-2099-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let digest = Uuid::new_v4().simple().to_string().repeat(2);
+        let (a, _, _) = tdh::create_repo(&pool, "remote", "generic").await;
+        let (b, _, _) = tdh::create_repo(&pool, "remote", "generic").await;
+        seed_proxy_cache_row(&pool, a, &digest).await;
+        seed_proxy_cache_row(&pool, b, &digest).await;
+        sqlx::query(
+            "INSERT INTO proxy_scan_findings (checksum_sha256, scan_type, cve_id, severity) \
+             VALUES ($1, 'grype', $2, 'high'), ($1, 'trivy', $2, 'high')",
+        )
+        .bind(&digest)
+        .bind(&cve)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let all = advisory_page(&pool, &cve, Default::default()).await.unwrap();
+        assert_eq!(all.items.len(), 4);
+        assert!(all.items.iter().all(|r| r.artifact_id.is_none()));
+        sqlx::query("DELETE FROM proxy_cache_artifacts WHERE checksum_sha256 = $1")
+            .bind(&digest)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let evicted = advisory_page(&pool, &cve, Default::default()).await.unwrap();
+        assert_eq!(evicted.items.len(), 2);
+        assert!(evicted.items.iter().all(|r| r.state == "uncached"));
+        let scoped = ObservationQuery {
+            repository_id: Some(a),
+            ..Default::default()
+        };
+        let filtered = advisory_page(&pool, &cve, scoped).await.unwrap();
+        assert!(filtered.items.is_empty());
     }
 
     /// #4542: proxy pulls stay attributed to their digest after the cache
@@ -2807,7 +2993,10 @@ mod router_tests {
         };
         tdh::assert_admin_routes_refuse_repo_scoped_tokens(
             &fx,
-            &["/api/v1/admin/security/findings"],
+            &[
+                "/api/v1/admin/security/findings",
+                "/api/v1/admin/security/cve/CVE-2099-1234/observations",
+            ],
         )
         .await;
         fx.teardown().await;
