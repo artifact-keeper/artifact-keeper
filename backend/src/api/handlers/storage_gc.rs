@@ -102,7 +102,9 @@ pub async fn run_storage_gc(
     // after reclaim (scheduler_service), but the admin-triggered pass left
     // them stale until the next cron tick. Mirror the scheduler here so an
     // operator-initiated GC settles the reported numbers too.
-    service.audit_run(&result, Some(auth.user_id), None, "storage").await;
+    service
+        .audit_run(&result, Some(auth.user_id), None, "storage")
+        .await;
     refresh_stats_after_live_gc(&state, payload.dry_run).await;
 
     Ok(Json(result))
@@ -215,7 +217,9 @@ pub async fn run_repository_storage_gc(
     // Mirror the admin endpoint (#2056/#2601): settle the materialized
     // storage stats after a live pass instead of leaving them stale until
     // the next cron tick. Best-effort — the GC already ran.
-    service.audit_run(&result, Some(auth.user_id), Some(repo.id), "storage").await;
+    service
+        .audit_run(&result, Some(auth.user_id), Some(repo.id), "storage")
+        .await;
     refresh_stats_after_live_gc(&state, payload.dry_run).await;
 
     Ok(Json(result))

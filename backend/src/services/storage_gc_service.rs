@@ -1416,13 +1416,14 @@ impl StorageGcService {
         phase: &'static str,
     ) {
         use super::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
-        let entry = AuditEntry::new(AuditAction::StorageGcRun, ResourceType::Storage)
-            .details(serde_json::json!({
+        let entry = AuditEntry::new(AuditAction::StorageGcRun, ResourceType::Storage).details(
+            serde_json::json!({
                 "phase": phase, "repository_id": repository, "dry_run": result.dry_run,
                 "storage_keys_deleted": result.storage_keys_deleted,
                 "artifacts_removed": result.artifacts_removed, "bytes_freed": result.bytes_freed,
                 "error_count": result.errors.len(), "budget_exhausted": result.budget_exhausted,
-            }));
+            }),
+        );
         let entry = match actor {
             Some(id) => entry.user(id),
             None => entry.system_actor("system:storage_gc"),

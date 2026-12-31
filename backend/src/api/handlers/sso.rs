@@ -2734,7 +2734,11 @@ pub(crate) async fn sync_federated_groups_to_local_groups(
     .await
     .map_err(|e| AppError::Database(e.to_string()))?;
 
-    events.extend(removed.into_iter().map(|group| event(AuditAction::GroupMembersRemoved, group)));
+    events.extend(
+        removed
+            .into_iter()
+            .map(|group| event(AuditAction::GroupMembersRemoved, group)),
+    );
     AuditService::insert_batch_rows_on(&mut *tx, &events).await?;
     tx.commit()
         .await

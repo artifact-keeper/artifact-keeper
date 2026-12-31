@@ -1305,15 +1305,15 @@ impl AuditService {
         self.cleanup_as(retention_days, None).await
     }
 
-    pub(crate) async fn cleanup_as(
-        &self,
-        retention_days: i32,
-        actor: Option<Uuid>,
-    ) -> Result<u64> {
+    pub(crate) async fn cleanup_as(&self, retention_days: i32, actor: Option<Uuid>) -> Result<u64> {
         if retention_days <= 0 {
             return Ok(0);
         }
-        let mut tx = self.db.begin().await.map_err(|e| AppError::Database(e.to_string()))?;
+        let mut tx = self
+            .db
+            .begin()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
         let result = sqlx::query!(
             "DELETE FROM audit_log WHERE created_at < NOW() - make_interval(days => $1)",
             retention_days

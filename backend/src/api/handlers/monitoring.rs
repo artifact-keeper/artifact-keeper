@@ -128,7 +128,12 @@ pub async fn suppress_alert(
     }
     let monitor = HealthMonitorService::new(state.db.clone(), MonitorConfig::default());
     monitor
-        .suppress_alerts_as(&payload.service_name, payload.until, auth.user_id, payload.reason.as_deref())
+        .suppress_alerts_as(
+            &payload.service_name,
+            payload.until,
+            auth.user_id,
+            payload.reason.as_deref(),
+        )
         .await?;
     Ok(())
 }
@@ -158,12 +163,17 @@ pub async fn run_health_check(
         .check_all_services(&state.config, Some(&state.storage))
         .await?;
     use crate::services::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
-    let statuses: Vec<_> = results.iter().map(|r| (&r.service_name, &r.status)).collect();
-    AuditService::new(state.db.clone()).log(
-        AuditEntry::new(AuditAction::HealthCheckRun, ResourceType::Monitoring)
-            .user(auth.user_id)
-            .details(serde_json::json!({"service_statuses": statuses})),
-    ).await?;
+    let statuses: Vec<_> = results
+        .iter()
+        .map(|r| (&r.service_name, &r.status))
+        .collect();
+    AuditService::new(state.db.clone())
+        .log(
+            AuditEntry::new(AuditAction::HealthCheckRun, ResourceType::Monitoring)
+                .user(auth.user_id)
+                .details(serde_json::json!({"service_statuses": statuses})),
+        )
+        .await?;
     Ok(Json(results))
 }
 

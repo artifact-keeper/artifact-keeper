@@ -753,14 +753,17 @@ impl HealthMonitorService {
         use super::audit_service::{AuditAction, AuditEntry, AuditService, ResourceType};
         let reason = reason.map(str::trim).filter(|r| !r.is_empty());
         if reason.is_some_and(|r| r.chars().count() > 512) {
-            return Err(AppError::Validation("Suppression reason exceeds 512 characters".into()));
+            return Err(AppError::Validation(
+                "Suppression reason exceeds 512 characters".into(),
+            ));
         }
         let mut tx = self.db.begin().await?;
-        let changed = sqlx::query("UPDATE alert_state SET suppressed_until = $2 WHERE service_name = $1")
-            .bind(service_name)
-            .bind(until)
-            .execute(&mut *tx)
-            .await?;
+        let changed =
+            sqlx::query("UPDATE alert_state SET suppressed_until = $2 WHERE service_name = $1")
+                .bind(service_name)
+                .bind(until)
+                .execute(&mut *tx)
+                .await?;
         if changed.rows_affected() == 0 {
             return Ok(());
         }
