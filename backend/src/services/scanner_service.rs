@@ -2035,7 +2035,22 @@ impl ScanWorkspace {
         }
 
         if let Some(pin) = pin {
-            Self::write_component_pin(workspace, &extract_root, pin, unread).await?;
+            let bundled = if pin.ecosystem == ComponentEcosystem::Npm {
+                let found = Self::bundled_npm_packages(&extract_root).await?;
+                if let Some(reason) = found.incomplete {
+                    // What npm installs with this package is not all known, so
+                    // the scan must not count as complete (#7652).
+                    unread = true;
+                    warn!(
+                        "Not every package bundled in {} can be graded: {}",
+                        artifact.name, reason
+                    );
+                }
+                found.packages
+            } else {
+                BTreeSet::new()
+            };
+            Self::write_component_pin(workspace, &extract_root, pin, unread, &bundled).await?;
         }
 
         Ok(unread)
@@ -2055,16 +2070,20 @@ impl ScanWorkspace {
     /// failure this closes. (The caller's assessment gate would also catch it,
     /// but failing here keeps the reason precise.)
     ///
-    /// `archive_unread`: part of the archive is missing from `extract_root`.
+    /// `archive_unread`: part of the archive is missing from `extract_root`, or
+    /// could not be read there. `bundled`: the `(name, version)` pairs an npm
+    /// tarball ships under `node_modules`, empty for every other ecosystem.
     async fn write_component_pin(
         workspace: &Path,
         extract_root: &Path,
         pin: &ExpectedComponent,
         archive_unread: bool,
+        bundled: &BTreeSet<(String, String)>,
     ) -> Result<()> {
         match pin.ecosystem {
             ComponentEcosystem::Npm => {
-                Self::write_npm_lock_pin(workspace, extract_root, pin, archive_unread).await
+                Self::write_npm_lock_pin(workspace, extract_root, pin, archive_unread, bundled)
+                    .await
             }
             // Python: syft catalogs `*.dist-info/METADATA` and
             // `*.egg-info/PKG-INFO`, but NOT the root `PKG-INFO` an sdist
@@ -2261,6 +2280,10 @@ impl ScanWorkspace {
     /// * **Top-level identity pin** — always written to
     ///   [`SCAN_PIN_SUBDIR`], never at a path an archive can occupy, so a decoy
     ///   can neither shadow nor suppress it.
+    /// * **Bundled `node_modules`** (`bundleDependencies`): npm installs these
+    ///   packages from the tarball itself, and the engine does not catalog a
+    ///   standalone `package.json`, so they are listed in the pin next to the
+    ///   package ([`collect_bundled_npm_packages`], #7652).
     ///
     /// The engine globs `package-lock.json` at any depth and grades every one
     /// it finds (verified: shipped lock + shrinkwrap copy + pin are all
@@ -2270,6 +2293,7 @@ impl ScanWorkspace {
         extract_root: &Path,
         pin: &ExpectedComponent,
         archive_unread: bool,
+        bundled: &BTreeSet<(String, String)>,
     ) -> Result<()> {
         Self::stage_shrinkwraps_for_grading(workspace, extract_root).await?;
         // After staging: a shipped `npm-shrinkwrap.json` is never dropped, and
@@ -2286,9 +2310,19 @@ impl ScanWorkspace {
         Self::write_pin_file(
             workspace,
             &PathBuf::from(SCAN_PIN_SUBDIR).join(NPM_LOCKFILE_NAME),
-            npm_package_lock_pin_json(&pin.name, &pin.version),
+            npm_package_lock_pin_json(&pin.name, &pin.version, bundled),
         )
         .await
+    }
+
+    /// [`collect_bundled_npm_packages`] off the async workers.
+    async fn bundled_npm_packages(extract_root: &Path) -> Result<BundledNpmPackages> {
+        let root = extract_root.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            collect_bundled_npm_packages(&root, &BUNDLED_NPM_LIMITS)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("Bundled npm package listing failed: {}", e)))
     }
 
     /// Copy any shipped `npm-shrinkwrap.json` to a `package-lock.json` the CVE
@@ -2453,8 +2487,8 @@ impl ScanWorkspace {
     ///   cannot be read or does not match the pin, and the caller does not
     ///   call this at all when part of the archive was not unpacked.
     /// * bundled `node_modules` (`bundleDependencies`): those packages ARE
-    ///   installed, and they are cataloged from their own `package.json`, not
-    ///   from a lockfile, so no name on the list removes them.
+    ///   installed. The engine does not catalog their `package.json` files, so
+    ///   the generated pin lists them ([`collect_bundled_npm_packages`], #7652).
     ///
     /// Nothing is rewritten (the #3004 follow-up 2 constraint): a file is either
     /// left exactly as shipped or not graded. As with crates
@@ -3221,6 +3255,203 @@ fn npm_package_runs_code_at_install(extract_root: &Path, pin: &ExpectedComponent
     false
 }
 
+/// Bounds for [`collect_bundled_npm_packages`]. The tarball is untrusted, so
+/// each of them is a hard stop, and reaching one leaves the listing incomplete.
+struct BundledNpmLimits {
+    /// Package directories looked at.
+    packages: usize,
+    /// Size of one `package.json`.
+    manifest_bytes: u64,
+    /// Size of all of them together.
+    total_bytes: u64,
+    /// `node_modules` directories nested in each other.
+    depth: usize,
+}
+
+/// Far above what real packages bundle (npm itself: about 200 packages, a few
+/// levels deep).
+const BUNDLED_NPM_LIMITS: BundledNpmLimits = BundledNpmLimits {
+    packages: 10_000,
+    manifest_bytes: 1024 * 1024,
+    total_bytes: 64 * 1024 * 1024,
+    depth: 32,
+};
+
+/// The packages an npm tarball ships under `node_modules` (#7652).
+#[derive(Debug, Default)]
+struct BundledNpmPackages {
+    /// Distinct `(name, version)` pairs, as their `package.json` files say.
+    packages: BTreeSet<(String, String)>,
+    /// Why the list may lack a bundled package; `None` when it does not.
+    incomplete: Option<&'static str>,
+}
+
+/// List the packages bundled in an unpacked npm tarball (#7652): the ones in
+/// the package's own `node_modules`, scoped or not, and in the `node_modules`
+/// of each of those, which is where npm puts `bundleDependencies`.
+///
+/// Every top-level directory counts as the package root, because npm drops the
+/// first path component whatever it is called (see
+/// [`ScanWorkspace::stage_shrinkwraps_for_grading`]). Other `package.json` files
+/// (a `dist/esm/package.json`, a test fixture) are not installed packages and
+/// are not read. Dot entries (`.bin`) are not packages either.
+///
+/// Symlinks are not followed. A package whose manifest is missing, unreadable,
+/// too large or without a valid name and version, and any exceeded limit, sets
+/// [`BundledNpmPackages::incomplete`]; the rest is still listed. Blocking; run
+/// it off the async workers.
+fn collect_bundled_npm_packages(
+    extract_root: &Path,
+    limits: &BundledNpmLimits,
+) -> BundledNpmPackages {
+    const UNREADABLE: &str = "a directory under node_modules cannot be read";
+
+    let mut found = BundledNpmPackages::default();
+    let mut bytes_left = limits.total_bytes;
+    let mut visited = 0usize;
+    // A package directory and how many `node_modules` it is below.
+    let mut pending: Vec<(PathBuf, usize)> = match child_directories(extract_root) {
+        Ok(dirs) => dirs.into_iter().map(|(_, dir)| (dir, 0)).collect(),
+        Err(_) => {
+            found.incomplete = Some("the unpacked package cannot be read");
+            return found;
+        }
+    };
+
+    while let Some((package_dir, level)) = pending.pop() {
+        if level > 0 {
+            if visited == limits.packages {
+                found.incomplete = Some("it bundles too many packages");
+                break;
+            }
+            visited += 1;
+            match bundled_npm_identity(&package_dir, limits, &mut bytes_left) {
+                Ok(Some(identity)) => {
+                    found.packages.insert(identity);
+                }
+                Ok(None) => {}
+                Err(reason) => found.incomplete = Some(reason),
+            }
+        }
+
+        let modules = package_dir.join("node_modules");
+        match std::fs::symlink_metadata(&modules) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                found.incomplete = Some(UNREADABLE);
+                continue;
+            }
+        }
+        if level == limits.depth {
+            found.incomplete = Some("its node_modules are nested too deeply");
+            continue;
+        }
+        let Ok(children) = child_directories(&modules) else {
+            found.incomplete = Some(UNREADABLE);
+            continue;
+        };
+        for (name, dir) in children {
+            if name.starts_with('.') {
+                continue;
+            }
+            if !name.starts_with('@') {
+                pending.push((dir, level + 1));
+                continue;
+            }
+            match child_directories(&dir) {
+                Ok(scoped) => pending.extend(
+                    scoped
+                        .into_iter()
+                        .filter(|(name, _)| !name.starts_with('.'))
+                        .map(|(_, dir)| (dir, level + 1)),
+                ),
+                Err(_) => found.incomplete = Some(UNREADABLE),
+            }
+        }
+    }
+    found
+}
+
+/// The directories directly in `dir`, by name. Symlinks are left out.
+fn child_directories(dir: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            dirs.push((name, entry.path()));
+        }
+    }
+    Ok(dirs)
+}
+
+/// The name and version one bundled package's `package.json` declares, or why
+/// they cannot be told. `None` for a directory that only holds a nested
+/// `node_modules`, which is no package itself.
+fn bundled_npm_identity(
+    package_dir: &Path,
+    limits: &BundledNpmLimits,
+    bytes_left: &mut u64,
+) -> std::result::Result<Option<(String, String)>, &'static str> {
+    use std::io::Read;
+    const UNREADABLE: &str = "a bundled package.json cannot be read";
+
+    let manifest = package_dir.join("package.json");
+    match std::fs::symlink_metadata(&manifest) {
+        Ok(meta) if meta.is_file() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut entries = std::fs::read_dir(package_dir).map_err(|_| UNREADABLE)?;
+            let only_nested =
+                entries.all(|entry| entry.is_ok_and(|e| e.file_name() == "node_modules"));
+            return if only_nested {
+                Ok(None)
+            } else {
+                Err("a bundled package has no package.json")
+            };
+        }
+        _ => return Err(UNREADABLE),
+    }
+
+    let limit = limits.manifest_bytes.min(*bytes_left);
+    let mut body = Vec::new();
+    std::fs::File::open(&manifest)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut body))
+        .map_err(|_| UNREADABLE)?;
+    let read = body.len() as u64;
+    if read > limit {
+        return Err("its bundled package.json files are too large");
+    }
+    *bytes_left -= read;
+
+    // npm accepts a byte order mark here.
+    let json = body
+        .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+        .unwrap_or(body.as_slice());
+    let parsed: serde_json::Value = serde_json::from_slice(json).map_err(|_| UNREADABLE)?;
+    let field = |key: &str| parsed.get(key).and_then(serde_json::Value::as_str);
+    field("name")
+        .zip(field("version"))
+        .and_then(|(name, version)| valid_bundled_npm_identity(name, version))
+        .map(Some)
+        .ok_or("a bundled package.json has no valid name and version")
+}
+
+/// `name` and `version` as they go into the pin, or `None` when they are not an
+/// npm package name and a semantic version. Old packages have capitals in their
+/// name (`JSONStream`) or a `v` or `=` before the version. Both engines take the
+/// name after the last `node_modules` of a lockfile path, so a name that
+/// contains it (which npm allows) cannot be written there.
+fn valid_bundled_npm_identity(name: &str, version: &str) -> Option<(String, String)> {
+    let version = version.trim().trim_start_matches(['=', 'v']).trim_start();
+    let valid = crate::formats::npm::is_valid_npm_name(&name.to_ascii_lowercase())
+        && !name.contains("node_modules")
+        && version.len() <= 256
+        && semver::Version::parse(version).is_ok();
+    valid.then(|| (name.to_string(), version.to_string()))
+}
+
 /// Whether one `package.json` declares a `preinstall`, `install` or
 /// `postinstall` script, or cannot be read as JSON (which counts as yes).
 fn manifest_declares_install_script(manifest: &Path) -> bool {
@@ -3556,17 +3787,35 @@ pub(crate) fn fold_apk_origin_record(output: &mut ScanOutput, pin: Option<&Expec
     }
 }
 
-/// The `package-lock.json` (lockfileVersion 3) body that pins exactly one
-/// installed npm package, so the CVE engine catalogs and grades it (#3003).
+/// The `package-lock.json` (lockfileVersion 3) body that pins one installed npm
+/// package and the packages it bundles, so the CVE engine catalogs and grades
+/// them (#3003, #7652).
 ///
 /// Pure and total: the identity comes from the request coordinate, which the
-/// serve path has already validated, so there is nothing to fail on here.
-pub(crate) fn npm_package_lock_pin_json(name: &str, version: &str) -> String {
+/// serve path has already validated, and `bundled` from
+/// [`collect_bundled_npm_packages`], which validates each entry, so there is
+/// nothing to fail on here. A package can bundle several versions of one name,
+/// so each bundled entry gets a `node_modules` path of its own; the engines read
+/// the name after the last `node_modules`.
+pub(crate) fn npm_package_lock_pin_json(
+    name: &str,
+    version: &str,
+    bundled: &BTreeSet<(String, String)>,
+) -> String {
     let mut packages = serde_json::Map::new();
     packages.insert(
         format!("node_modules/{name}"),
         serde_json::json!({ "version": version }),
     );
+    for (n, (dep, dep_version)) in bundled.iter().enumerate() {
+        if dep == name && dep_version == version {
+            continue;
+        }
+        packages.insert(
+            format!("node_modules/{name}/bundled/{n}/node_modules/{dep}"),
+            serde_json::json!({ "version": dep_version }),
+        );
+    }
     serde_json::json!({
         "name": name,
         "version": version,
@@ -19714,13 +19963,21 @@ mod tests {
     /// a v3 lockfile pinning one installed package, and a PEP 566 METADATA.
     #[test]
     fn test_component_pin_bodies() {
-        let v: serde_json::Value =
-            serde_json::from_str(&npm_package_lock_pin_json("lodash", "4.17.11")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&npm_package_lock_pin_json(
+            "lodash",
+            "4.17.11",
+            &BTreeSet::new(),
+        ))
+        .unwrap();
         assert_eq!(v["lockfileVersion"], 3);
         assert_eq!(v["packages"]["node_modules/lodash"]["version"], "4.17.11");
         // Scoped names key the node_modules path with the full @scope/name.
-        let v: serde_json::Value =
-            serde_json::from_str(&npm_package_lock_pin_json("@acme/widget", "2.0.0")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&npm_package_lock_pin_json(
+            "@acme/widget",
+            "2.0.0",
+            &BTreeSet::new(),
+        ))
+        .unwrap();
         assert_eq!(
             v["packages"]["node_modules/@acme/widget"]["version"],
             "2.0.0"
@@ -20903,8 +21160,202 @@ mod tests {
             archive
                 .join("package/node_modules/helper/package.json")
                 .exists(),
-            "the bundled dependency itself stays, graded from its own manifest"
+            "the bundled dependency itself stays"
         );
+    }
+
+    /// The `(name, version)` pairs in the generated pin, the package's own
+    /// first, read the way the engines do: the name after the last
+    /// `node_modules/`.
+    async fn pinned_npm_packages_7652(workspace: &Path) -> Vec<(String, String)> {
+        let body = tokio::fs::read(workspace.join(SCAN_PIN_SUBDIR).join(NPM_LOCKFILE_NAME))
+            .await
+            .expect("pin");
+        let pin: serde_json::Value = serde_json::from_slice(&body).expect("pin is JSON");
+        let mut packages: Vec<(String, String)> = pin["packages"]
+            .as_object()
+            .expect("packages")
+            .iter()
+            .map(|(path, entry)| {
+                let (_, name) = path.rsplit_once("node_modules/").expect("lockfile path");
+                (
+                    name.to_string(),
+                    entry["version"].as_str().expect("version").to_string(),
+                )
+            })
+            .collect();
+        packages.sort();
+        packages
+    }
+
+    fn pairs_7652(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// #7652: the packages a tarball bundles under `node_modules` are in the
+    /// lockfile the engine catalogs: scoped, nested, two versions of one name.
+    /// A `package.json` that is not the root of an installed package is not.
+    #[tokio::test]
+    async fn test_prepare_pinned_lists_bundled_npm_packages_7652() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let manifest = br#"{"name":"widget","version":"1.0.0","bundleDependencies":["lodash"]}"#;
+        let entries: &[(&str, &[u8])] = &[
+            (
+                "package/node_modules/lodash/package.json",
+                br#"{"name":"lodash","version":"4.17.4"}"#,
+            ),
+            (
+                "package/node_modules/@acme/util/package.json",
+                br#"{"name":"@acme/util","version":"2.0.0-rc.1"}"#,
+            ),
+            (
+                "package/node_modules/@acme/util/node_modules/lodash/package.json",
+                br#"{"name":"lodash","version":"3.10.1"}"#,
+            ),
+            (
+                "package/node_modules/JSONStream/package.json",
+                b"\xEF\xBB\xBF{\"name\":\"JSONStream\",\"version\":\"v1.3.5\"}",
+            ),
+            // Not installed packages.
+            (
+                "package/node_modules/lodash/esm/package.json",
+                br#"{"type":"module"}"#,
+            ),
+            ("package/node_modules/.bin/x/package.json", b"{}"),
+            (
+                "package/test/fixture/package.json",
+                br#"{"name":"fixture","version":"1.0.0"}"#,
+            ),
+        ];
+        let workspace = prepare_pinned_npm(tmp.path(), manifest, entries, "widget", "1.0.0").await;
+
+        assert_eq!(
+            pinned_npm_packages_7652(&workspace).await,
+            pairs_7652(&[
+                ("@acme/util", "2.0.0-rc.1"),
+                ("JSONStream", "1.3.5"),
+                ("lodash", "3.10.1"),
+                ("lodash", "4.17.4"),
+                ("widget", "1.0.0"),
+            ])
+        );
+        assert!(!workspace.archive_unread(), "everything was listed");
+    }
+
+    /// #7652: a bundled package that cannot be identified leaves the scan
+    /// incomplete, and the ones that can be are still graded.
+    #[tokio::test]
+    async fn test_prepare_pinned_unidentified_bundled_package_is_incomplete_7652() {
+        let too_large = format!(
+            r#"{{"name":"bad","version":"1.0.0","x":"{}"}}"#,
+            "x".repeat(1024 * 1024)
+        );
+        let bad = "package/node_modules/bad/package.json";
+        let cases: [(&str, &str, &[u8]); 9] = [
+            ("not JSON", bad, b"{not json"),
+            ("no version", bad, br#"{"name":"bad"}"#),
+            ("no name", bad, br#"{"version":"1.0.0"}"#),
+            (
+                "path in the name",
+                bad,
+                br#"{"name":"../../etc","version":"1.0.0"}"#,
+            ),
+            (
+                "node_modules in the name",
+                bad,
+                br#"{"name":"x-node_modules","version":"1.0.0"}"#,
+            ),
+            (
+                "not a version",
+                bad,
+                br#"{"name":"bad","version":"latest"}"#,
+            ),
+            (
+                "version is no string",
+                bad,
+                br#"{"name":"bad","version":1}"#,
+            ),
+            ("too large", bad, too_large.as_bytes()),
+            (
+                "no manifest",
+                "package/node_modules/bad/index.js",
+                b"module.exports = 1;",
+            ),
+        ];
+        for (label, path, body) in cases {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let workspace = prepare_pinned_npm(
+                tmp.path(),
+                br#"{"name":"widget","version":"1.0.0"}"#,
+                &[
+                    (
+                        "package/node_modules/lodash/package.json",
+                        br#"{"name":"lodash","version":"4.17.4"}"#,
+                    ),
+                    (path, body),
+                ],
+                "widget",
+                "1.0.0",
+            )
+            .await;
+            assert!(workspace.archive_unread(), "{label}: not complete");
+            assert_eq!(
+                pinned_npm_packages_7652(&workspace).await,
+                pairs_7652(&[("lodash", "4.17.4"), ("widget", "1.0.0")]),
+                "{label}"
+            );
+        }
+    }
+
+    /// #7652: the number of packages, the bytes read and the nesting are
+    /// bounded, exactly at the limit is complete, and symlinks are not followed.
+    #[test]
+    fn test_collect_bundled_npm_packages_is_bounded_7652() {
+        fn add(dir: &Path, name: &str) -> PathBuf {
+            let dir = dir.join("node_modules").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let body = format!(r#"{{"name":"{name}","version":"1.0.0"}}"#);
+            std::fs::write(dir.join("package.json"), body).unwrap();
+            dir
+        }
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("archive");
+        let package = root.join("package");
+        let a = add(&package, "a");
+        let b = add(&a, "b");
+        add(&b, "c");
+        let size = std::fs::metadata(a.join("package.json")).unwrap().len();
+
+        let limits = |packages, total_bytes, depth| BundledNpmLimits {
+            packages,
+            manifest_bytes: size,
+            total_bytes,
+            depth,
+        };
+        let listed = |limits: BundledNpmLimits| {
+            let found = collect_bundled_npm_packages(&root, &limits);
+            (found.packages.len(), found.incomplete.is_some())
+        };
+        assert_eq!(listed(limits(3, size * 3, 3)), (3, false), "at the limits");
+        assert_eq!(listed(limits(2, size * 3, 3)), (2, true), "packages");
+        assert_eq!(listed(limits(3, size * 2, 3)), (2, true), "total size");
+        assert_eq!(listed(limits(3, size * 3, 2)), (2, true), "depth");
+
+        #[cfg(unix)]
+        {
+            let outside = add(&tmp.path().join("outside"), "secret");
+            std::os::unix::fs::symlink(&outside, package.join("node_modules/secret")).unwrap();
+            assert_eq!(listed(limits(9, size * 9, 9)), (3, false), "linked dir");
+
+            let linked = package.join("node_modules/linked");
+            std::fs::create_dir_all(&linked).unwrap();
+            std::os::unix::fs::symlink(outside.join("package.json"), linked.join("package.json"))
+                .unwrap();
+            assert_eq!(listed(limits(9, size * 9, 9)), (3, true), "linked manifest");
+        }
     }
 
     /// #7414: when the manifest cannot be shown to be the pinned package's, or
