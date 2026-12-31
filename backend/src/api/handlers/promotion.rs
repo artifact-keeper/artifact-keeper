@@ -12351,6 +12351,46 @@ mod promote_target_overwrite_tests {
         );
     }
 
+    #[tokio::test]
+    async fn quota_refusal_preserves_pending_approval_and_rejects_bulk_item_6978() {
+        let Some(mut env) = Env::setup("helm").await else {
+            return;
+        };
+        let bytes = chart("ptoquota", "1.0.0", "staging");
+        env.helm_upload(&env.src.1, "ptoquota", "1.0.0", &bytes)
+            .await;
+        let (sid, _, _, _) = env.row(env.src.0, "ptoquota-1.0.0.tgz").await;
+        sqlx::query("UPDATE repositories SET quota_bytes = 1 WHERE id = $1")
+            .bind(env.tgt.0)
+            .execute(&env.pool)
+            .await
+            .unwrap();
+
+        let (bulk, body) = env.promote_bulk(sid).await;
+        let (approval, refusal) = env.approve(sid).await;
+        let (pending, artifacts, history): (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM promotion_approvals \
+                      WHERE artifact_id = $1 AND target_repo_id = $2 AND status = 'pending'), \
+                    (SELECT COUNT(*) FROM artifacts WHERE repository_id = $2), \
+                    (SELECT COUNT(*) FROM promotion_history WHERE target_repo_id = $2)",
+        )
+        .bind(sid)
+        .bind(env.tgt.0)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        env.teardown().await;
+
+        assert_eq!(bulk, StatusCode::OK);
+        let batch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(batch["promoted"], 0, "{batch}");
+        assert_eq!(batch["failed"], 1, "{batch}");
+        assert!(batch.to_string().contains("QUOTA_EXCEEDED"), "{batch}");
+        assert_eq!(approval, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&refusal).contains("QUOTA_EXCEEDED"));
+        assert_eq!((pending, artifacts, history), (1, 0, 0));
+    }
+
     /// A target without the version takes the copy and serves it.
     #[tokio::test]
     async fn promote_into_a_target_without_the_version_serves_the_copy() {
