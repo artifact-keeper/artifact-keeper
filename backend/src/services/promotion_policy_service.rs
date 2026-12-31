@@ -382,6 +382,17 @@ fn build_unscanned_violation(state: ScanState) -> PolicyViolation {
     }
 }
 
+/// The `block_on_fail` violation (#7713): graded `high` like
+/// `block-unscanned`, so it blocks.
+fn build_scan_failed_violation() -> PolicyViolation {
+    PolicyViolation {
+        rule: "block-on-fail".to_string(),
+        severity: "high".to_string(),
+        message: "The latest security scan of the artifact failed".to_string(),
+        details: None,
+    }
+}
+
 /// The `block_uncataloged` violation (#4994): graded `high` like
 /// `block-unscanned`, so it blocks.
 fn build_uncataloged_violation() -> PolicyViolation {
@@ -751,6 +762,21 @@ impl PromotionPolicyService {
                 applied.push((
                     "block-unscanned".to_string(),
                     "a security scan has completed".to_string(),
+                ));
+            }
+
+            // #7713: the same `block_on_fail` the download gate enforces.
+            if policy.block_on_fail {
+                if crate::services::scan_state::any_latest_scan_failed(&self.db, artifact_id, None)
+                    .await?
+                {
+                    let violation = build_scan_failed_violation();
+                    action = escalate_action_by_severity(action, &violation.severity);
+                    violations.push(violation);
+                }
+                applied.push((
+                    "block-on-fail".to_string(),
+                    "no scanner's latest scan failed".to_string(),
                 ));
             }
 
@@ -3053,6 +3079,84 @@ mod tests {
             .execute(&pool)
             .await;
         assert_eq!(refused, [true, true, true]);
+    }
+
+    /// #7713: `block_on_fail` refuses a promotion on the failed scan the
+    /// download gate refuses on: some scanner's latest scan failed, whatever
+    /// another scanner concluded, and not a scanner that does not apply.
+    #[tokio::test]
+    async fn block_on_fail_refuses_a_promotion_like_a_download_7713() {
+        let Some(pool) = sig_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let svc = PromotionPolicyService::new(pool.clone());
+        let repo = seed_repo(&pool).await;
+        sqlx::query(
+            "INSERT INTO scan_policies \
+                (name, repository_id, max_severity, block_unscanned, block_on_fail, \
+                 is_enabled, require_signature) \
+             VALUES ($1, $2, 'critical', false, true, true, false)",
+        )
+        .bind(format!("7713-{repo}"))
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("seed block_on_fail policy");
+
+        let mut decisions = Vec::new();
+        // (scan type, status, age in seconds) of each scan of the artifact.
+        let cases: [&[(&str, &str, f64)]; 4] = [
+            &[("grype", "failed", 0.0)],
+            &[("grype", "failed", 60.0), ("dependency", "completed", 0.0)],
+            &[("grype", "failed", 60.0), ("grype", "completed", 0.0)],
+            &[("grype", "not_applicable", 0.0)],
+        ];
+        for scans in cases {
+            let artifact = seed_artifact(&pool, repo).await;
+            for (scan_type, status, age) in scans {
+                sqlx::query(
+                    "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
+                         started_at, completed_at, created_at, checksum_sha256) \
+                     SELECT id, $2, $3, $4, \
+                            NOW() - make_interval(secs => $5::double precision), \
+                            NOW() - make_interval(secs => $5::double precision), \
+                            NOW() - make_interval(secs => $5::double precision), \
+                            checksum_sha256 \
+                     FROM artifacts WHERE id = $1",
+                )
+                .bind(artifact)
+                .bind(repo)
+                .bind(*scan_type)
+                .bind(*status)
+                .bind(*age)
+                .execute(&pool)
+                .await
+                .expect("seed scan");
+            }
+            let promotion = svc
+                .evaluate_artifact(artifact, repo)
+                .await
+                .expect("promotion gate");
+            let download = PolicyService::new(pool.clone())
+                .evaluate_artifact(artifact, repo)
+                .await
+                .expect("download gate");
+            let refused = promotion.action == PolicyAction::Block
+                && promotion
+                    .violations
+                    .iter()
+                    .any(|v| v.rule == "block-on-fail");
+            decisions.push((refused, !download.allowed));
+        }
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+        assert_eq!(
+            decisions,
+            [(true, true), (true, true), (false, false), (false, false)]
+        );
     }
 
     /// Insert a minimal signing_keys row (no real key material is needed: the
