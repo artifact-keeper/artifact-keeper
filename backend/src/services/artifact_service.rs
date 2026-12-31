@@ -8041,8 +8041,14 @@ mod tests {
             crate::storage::filesystem::FilesystemStorage::new(dir.path()),
         );
         let original_key = selected.artifact().storage_key.clone();
-        storage.put(&original_key, Bytes::from_static(b"A")).await.unwrap();
-        storage.put("replacement", Bytes::from_static(b"B")).await.unwrap();
+        storage
+            .put(&original_key, Bytes::from_static(b"A"))
+            .await
+            .unwrap();
+        storage
+            .put("replacement", Bytes::from_static(b"B"))
+            .await
+            .unwrap();
         sqlx::query(
             "UPDATE artifacts SET quarantine_status = 'rejected', storage_key = 'replacement', \
              checksum_sha256 = repeat('1', 64) WHERE id = $1",
@@ -8059,10 +8065,16 @@ mod tests {
             is_head: false,
         };
         let service = ArtifactService::new(pool.clone(), storage);
-        let (opened, mut body) = service.download_stream_prepared(selected, &ctx).await.unwrap();
+        let (opened, mut body) = service
+            .download_stream_prepared(selected, &ctx)
+            .await
+            .unwrap();
         assert_eq!(opened.storage_key, original_key);
         use futures::StreamExt;
-        assert_eq!(body.next().await.unwrap().unwrap(), Bytes::from_static(b"A"));
+        assert_eq!(
+            body.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"A")
+        );
         assert!(body.next().await.is_none());
         assert!(matches!(
             ArtifactService::prepare_path_download(&pool, repo, "data.bin").await,
