@@ -185,13 +185,29 @@ fn every_statement_pair_carries_the_shared_filters_2024() {
                 sql.contains("version, '') = ANY("),
                 "missing exclusion:\n{sql}"
             );
+            // `exclude.labels` and `match.labels` bind after
+            // `match.version_pattern` (#7223).
+            let at = |offset: u8| format!("${}", prefix[1..].parse::<u8>().unwrap() + offset);
+            assert!(
+                sql.contains(&format!(
+                    "({}::JSONB = '{{}}'::JSONB OR a.id NOT IN (",
+                    at(2)
+                )),
+                "exclude.labels must bind at {}:\n{sql}",
+                at(2)
+            );
+            assert!(
+                sql.contains(&format!("({}::JSONB = '{{}}'::JSONB OR a.id IN (", at(3))),
+                "match.labels must bind at {}:\n{sql}",
+                at(3)
+            );
         }
     }
 }
 
 #[test]
 fn min_keep_sql_ranks_like_max_versions_and_ages_like_max_age_2024() {
-    for (scoped, keep_param) in [(true, "$7"), (false, "$6")] {
+    for (scoped, keep_param) in [(true, "$9"), (false, "$8")] {
         let (select, update) = (max_age_sql(scoped, true), max_age_sql(scoped, true));
         for sql in [select, update] {
             assert!(sql.contains(retention_rank!()), "{sql}");
@@ -567,4 +583,366 @@ async fn match_format_limits_execution_to_matching_repositories_2024() {
         .execute(&pool)
         .await
         .expect("delete repositories");
+}
+
+// ── labels (#7223) ────────────────────────────────────────────────────────
+
+async fn label(conn: &mut sqlx::PgConnection, artifact_id: Uuid, key: &str, value: &str) {
+    sqlx::query(
+        "INSERT INTO artifact_labels (artifact_id, label_key, label_value) VALUES ($1, $2, $3)",
+    )
+    .bind(artifact_id)
+    .bind(key)
+    .bind(value)
+    .execute(&mut *conn)
+    .await
+    .expect("insert artifact label");
+}
+
+#[tokio::test]
+async fn label_selector_validation_7223() {
+    let service = make_service_for_validation();
+    let long_key = "k".repeat(128);
+    let long_value = "v".repeat(256);
+    // An empty `exclude.labels` protects nothing. An empty `match.labels`
+    // would scope the policy to everything, so it is refused like an empty
+    // `match.path_prefix`.
+    service
+        .validate_policy_config(
+            "max_age_days",
+            &json!({"days": 14, "exclude": {"labels": {}}}),
+        )
+        .expect("an empty exclude.labels is accepted");
+    let err = service
+        .validate_policy_config(
+            "max_age_days",
+            &json!({"days": 14, "match": {"labels": {}}}),
+        )
+        .expect_err("an empty match.labels must be rejected");
+    assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+    assert!(
+        err.to_string().contains("match.labels must not be empty"),
+        "{err}"
+    );
+    for block in ["exclude", "match"] {
+        for labels in [
+            json!({"retain": "true"}),
+            json!({"retain": ""}),
+            json!({"env": "ci", "team": "web"}),
+            json!({ long_key.as_str(): long_value.as_str() }),
+        ] {
+            service
+                .validate_policy_config(
+                    "max_age_days",
+                    &json!({"days": 14, block: {"labels": labels}}),
+                )
+                .unwrap_or_else(|e| panic!("{block}.labels {labels} must be accepted: {e}"));
+        }
+        let too_many: serde_json::Map<String, serde_json::Value> = (0..=MAX_LABEL_SELECTORS)
+            .map(|i| (format!("k{i}"), json!("")))
+            .collect();
+        for labels in [
+            json!("retain"),
+            json!(["retain"]),
+            json!([{"key": "retain", "value": "true"}]),
+            json!(null),
+            json!({"retain": true}),
+            json!({"retain": 1}),
+            json!({"retain": null}),
+            json!({"retain": ["true"]}),
+            json!({"": "x"}),
+            json!({ "k".repeat(129): "x" }),
+            json!({"retain": "v".repeat(257)}),
+            serde_json::Value::Object(too_many),
+        ] {
+            let err = service
+                .validate_policy_config(
+                    "max_age_days",
+                    &json!({"days": 14, block: {"labels": labels}}),
+                )
+                .expect_err(&format!("{block}.labels {labels} must be rejected"));
+            assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+            assert!(
+                err.to_string().contains(&format!("{block}.labels")),
+                "{err}"
+            );
+        }
+    }
+    let filters = parse_policy_filters(
+        &json!({"exclude": {"labels": {"a": "1"}}, "match": {"labels": {"b": ""}}}),
+    )
+    .unwrap();
+    assert_eq!(
+        filters.exclusions.labels,
+        LabelSelectors::from([("a".into(), "1".into())])
+    );
+    assert_eq!(
+        filters.labels,
+        LabelSelectors::from([("b".into(), String::new())])
+    );
+}
+
+/// The issue's case through the service: two 20-day-old artifacts, one
+/// labelled `retain=true`, and a 14-day `max_age_days` policy excluding that
+/// label. The preview and the run take only the unlabelled one; once the
+/// label is removed the next run takes the other.
+#[tokio::test]
+async fn exclude_labels_keeps_labelled_artifacts_until_unlabelled_7223() {
+    let Some(pool) = crate::testing::try_pool_with(2).await else {
+        return;
+    };
+    let svc = LifecycleService::new(pool.clone());
+    let labels = crate::services::artifact_label_service::ArtifactLabelService::new(pool.clone());
+    let mut conn = pool.acquire().await.expect("acquire");
+    let repo = insert_max_age_test_repository(&mut conn).await;
+    let mut ids = Vec::new();
+    for name in ["kept", "swept"] {
+        let key = format!("generic/{}", Uuid::new_v4());
+        let path = format!("{name}-{repo}");
+        ids.push(insert_max_age_test_artifact(&mut conn, repo, &path, "1", &key, 20).await);
+    }
+    let (kept, swept) = (ids[0], ids[1]);
+    labels
+        .add_label(kept, "retain", "true")
+        .await
+        .expect("label");
+
+    let policy = svc
+        .create_policy(CreateLifecyclePolicyRequest {
+            name: format!("exclude-labels-7223-{}", Uuid::new_v4()),
+            policy_type: "max_age_days".into(),
+            config: json!({"days": 14, "exclude": {"labels": {"retain": "true"}}}),
+            repository_ids: Some(vec![repo]),
+            ..Default::default()
+        })
+        .await
+        .expect("create policy with exclude.labels");
+
+    let preview = svc.execute_policy(policy.id, true).await.expect("preview");
+    assert_eq!(
+        (preview.artifacts_matched, preview.bytes_matched),
+        (1, 123),
+        "{preview:?}"
+    );
+    let run = svc.execute_policy(policy.id, false).await.expect("run");
+    assert_eq!(run.artifacts_removed, 1, "{run:?}");
+    assert!(is_deleted(&mut conn, swept).await);
+    assert!(
+        !is_deleted(&mut conn, kept).await,
+        "the retain=true artifact must survive"
+    );
+
+    // Another value of the key does not protect it.
+    labels
+        .add_label(kept, "retain", "false")
+        .await
+        .expect("relabel");
+    let preview = svc.execute_policy(policy.id, true).await.expect("preview");
+    assert_eq!(preview.artifacts_matched, 1, "{preview:?}");
+    labels.remove_label(kept, "retain").await.expect("unlabel");
+    let run = svc.execute_policy(policy.id, false).await.expect("run");
+    assert_eq!(run.artifacts_removed, 1, "{run:?}");
+    assert!(
+        is_deleted(&mut conn, kept).await,
+        "unlabelled, it ages out like any other"
+    );
+
+    sqlx::query("DELETE FROM lifecycle_policies WHERE id = $1")
+        .bind(policy.id)
+        .execute(&pool)
+        .await
+        .expect("delete policy");
+    sqlx::query("DELETE FROM repositories WHERE id = $1")
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("delete repository");
+}
+
+/// `exclude.labels` protects and `match.labels` scopes in every policy type,
+/// in the preview and the live run: `size_quota_bytes` evicts around a
+/// protected artifact, `max_versions` and `min_keep` rank only what is left.
+#[tokio::test]
+async fn label_selectors_apply_to_every_policy_type_7223() {
+    let Some(pool) = crate::testing::try_pool_with(1).await else {
+        return;
+    };
+    let cases = [
+        ("max_age_days", json!({"days": 1})),
+        ("max_age_days", json!({"days": 1, "min_keep": 1})),
+        ("no_downloads_days", json!({"days": 1})),
+        ("tag_pattern_delete", json!({"pattern": "^labels-7223"})),
+        ("tag_pattern_keep", json!({"pattern": "^nothing-matches"})),
+        ("max_versions", json!({"keep": 0})),
+        // 4 x 123 bytes against 100: every evictable artifact goes.
+        ("size_quota_bytes", json!({"quota_bytes": 100})),
+        (
+            "composite",
+            json!({"conditions": [{"type": "max_age_days", "value": 1}]}),
+        ),
+    ];
+    for (policy_type, base) in cases {
+        for (selector, survivors) in [
+            // `ci` and `ci-2` carry env=ci, `bare` nothing, `prod` env=prod,
+            // oldest first.
+            (
+                json!({"match": {"labels": {"env": "ci"}}}),
+                &["bare", "prod"][..],
+            ),
+            (
+                json!({"exclude": {"labels": {"env": "ci"}}}),
+                &["ci", "ci-2"][..],
+            ),
+            // The excluded row is the newest. It must not take the min_keep
+            // slot, so min_keep keeps `bare`.
+            (
+                json!({"exclude": {"labels": {"env": "prod"}}}),
+                &["prod"][..],
+            ),
+        ] {
+            let mut tx = pool.begin().await.expect("begin test transaction");
+            let repo = insert_max_age_test_repository(&mut tx).await;
+            let mut ids = Vec::new();
+            for (index, (name, env)) in
+                [("ci", "ci"), ("ci-2", "ci"), ("bare", ""), ("prod", "prod")]
+                    .into_iter()
+                    .enumerate()
+            {
+                // One retention group, distinct ages, so min_keep 1 keeps the
+                // newest in-scope row and max_versions keep 0 takes all.
+                let id = artifact_named(
+                    &mut tx,
+                    repo,
+                    &format!("labels-7223-{repo}"),
+                    &format!("{name}-{repo}"),
+                    &format!("1.{index}"),
+                    400 - index as i32,
+                )
+                .await;
+                if !env.is_empty() {
+                    label(&mut tx, id, "env", env).await;
+                }
+                ids.push((name, id));
+            }
+            let mut config = base.clone();
+            for (key, value) in selector.as_object().unwrap() {
+                config[key] = value.clone();
+            }
+            let result =
+                preview_then_run(&mut tx, &policy(policy_type, Some(repo), config.clone())).await;
+            let min_keep = config.get("min_keep").is_some();
+            let expected = (ids.len() - survivors.len()) as i64 - i64::from(min_keep);
+            assert_eq!(
+                result.artifacts_matched, expected,
+                "{policy_type} {config}: {result:?}"
+            );
+            // min_keep 1 keeps the newest in-scope row, the last one seeded.
+            let newest_in_scope = ids
+                .iter()
+                .rev()
+                .find(|(name, _)| !survivors.contains(name))
+                .map(|(name, _)| *name);
+            for (name, id) in &ids {
+                let survives =
+                    survivors.contains(name) || (min_keep && Some(*name) == newest_in_scope);
+                assert_eq!(
+                    is_deleted(&mut tx, *id).await,
+                    !survives,
+                    "{policy_type} {config}: {name}"
+                );
+            }
+            tx.rollback().await.expect("rollback test transaction");
+        }
+    }
+}
+
+/// Every listed label is required (AND), and an empty value matches the key
+/// with any value. The global (unassigned repository) statements bind the
+/// selectors at their own positions: preview only, a live global run would
+/// touch every repository in the shared test database.
+#[tokio::test]
+async fn label_selectors_and_every_label_empty_value_matches_any_7223() {
+    let Some(pool) = crate::testing::try_pool_with(1).await else {
+        return;
+    };
+    let mut tx = pool.begin().await.expect("begin test transaction");
+    let repo = insert_max_age_test_repository(&mut tx).await;
+    let mark = format!("run-{repo}");
+    let mut ids = std::collections::BTreeMap::new();
+    for (name, labels) in [
+        ("both", vec![("env", "ci"), ("team", "x")]),
+        ("other-env", vec![("env", "prod"), ("team", "x")]),
+        ("team-only", vec![("team", "x")]),
+        ("env-only", vec![("env", "ci")]),
+    ] {
+        let key = format!("generic/{}", Uuid::new_v4());
+        let id =
+            insert_max_age_test_artifact(&mut tx, repo, &format!("{name}-{repo}"), "1", &key, 30)
+                .await;
+        for (k, v) in labels {
+            label(&mut tx, id, k, v).await;
+        }
+        label(&mut tx, id, "mark", &mark).await;
+        ids.insert(name, id);
+    }
+    let previews = [
+        // env with any value AND team=x: `both` and `other-env`.
+        (
+            json!({"match": {"labels": {"env": "", "team": "x", "mark": mark}}}),
+            2,
+        ),
+        // Protected only with both labels: `both` survives, `env-only` and
+        // `team-only` do not.
+        (
+            json!({"match": {"labels": {"mark": mark}}, "exclude": {"labels": {"env": "ci", "team": "x"}}}),
+            3,
+        ),
+        (
+            json!({"match": {"labels": {"mark": mark}}, "exclude": {"labels": {"env": ""}}}),
+            1,
+        ),
+        (
+            json!({"match": {"labels": {"mark": mark, "absent": ""}}}),
+            0,
+        ),
+    ];
+    for (selector, expected) in previews {
+        for (repository_id, min_keep) in [(Some(repo), false), (None, false), (None, true)] {
+            let mut config = json!({"days": 1});
+            for (key, value) in selector.as_object().unwrap() {
+                config[key] = value.clone();
+            }
+            if min_keep {
+                config["min_keep"] = json!(1);
+            }
+            let preview = LifecycleService::dispatch_execute(
+                &mut tx,
+                &policy("max_age_days", repository_id, config.clone()),
+                true,
+            )
+            .await
+            .expect("preview");
+            // Every row has its own retention group (unique names), so
+            // min_keep 1 keeps all of them.
+            let expected = if min_keep { 0 } else { expected };
+            assert_eq!(
+                preview.artifacts_matched, expected,
+                "{config} in {repository_id:?}"
+            );
+        }
+    }
+    let run = preview_then_run(
+        &mut tx,
+        &policy(
+            "max_age_days",
+            Some(repo),
+            json!({"days": 1, "exclude": {"labels": {"env": "ci", "team": "x"}}}),
+        ),
+    )
+    .await;
+    assert_eq!(run.artifacts_matched, 3, "{run:?}");
+    for (name, id) in ids {
+        assert_eq!(is_deleted(&mut tx, id).await, name != "both", "{name}");
+    }
+    tx.rollback().await.expect("rollback test transaction");
 }

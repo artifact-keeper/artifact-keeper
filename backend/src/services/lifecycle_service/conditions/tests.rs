@@ -193,7 +193,7 @@ fn composite_sql_ands_the_single_condition_predicates_2024() {
             );
             assert_eq!(sql.contains("row_number()"), min_keep, "{sql}");
             if min_keep {
-                assert!(sql.contains("expired AND rn > $8::BIGINT"), "{sql}");
+                assert!(sql.contains("expired AND rn > $10::BIGINT"), "{sql}");
                 assert!(sql.contains("::INT))) AS expired"), "{sql}");
             }
         }

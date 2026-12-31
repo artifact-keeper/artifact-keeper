@@ -92,6 +92,16 @@ fn proxy_cache_arm_refuses_what_it_cannot_evaluate_3734() {
         ),
         (
             "max_age_days",
+            json!({"days": 1, "exclude": {"labels": {"retain": "true"}}}),
+            "exclude",
+        ),
+        (
+            "no_downloads_days",
+            json!({"days": 1, "match": {"labels": {"env": ""}}}),
+            "match.labels",
+        ),
+        (
+            "max_age_days",
             json!({"days": 1, "min_keep": 3}),
             "min_keep",
         ),
@@ -766,6 +776,17 @@ async fn inert_policy_on_remote_repository_is_refused_3734() {
             .await,
         "an exclude list on a pypi remote",
     );
+    for config in [
+        json!({"days": 1, "exclude": {"labels": {"retain": "true"}}}),
+        json!({"days": 1, "match": {"labels": {"retain": ""}}}),
+    ] {
+        assert_inert(
+            service
+                .create_policy(create("max_age_days", config, vec![remote]))
+                .await,
+            "a label selector on a pypi remote (#7223)",
+        );
+    }
 
     let idle = service
         .create_policy(create(
