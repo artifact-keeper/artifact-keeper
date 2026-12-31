@@ -34,18 +34,19 @@ pub struct CreatePromotionRuleInput {
     pub accepted_grade_status: AcceptedGradeStatus,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// For the criteria, `None` keeps the stored value and `Some(None)` removes it
+/// (#7690).
+#[derive(Debug, Clone)]
 pub struct UpdatePromotionRuleInput {
     pub name: Option<String>,
     pub is_enabled: Option<bool>,
-    pub max_cve_severity: Option<String>,
-    pub allowed_licenses: Option<Vec<String>>,
+    pub max_cve_severity: Option<Option<String>>,
+    pub allowed_licenses: Option<Option<Vec<String>>>,
     pub require_signature: Option<bool>,
-    pub min_staging_hours: Option<i32>,
-    pub max_artifact_age_days: Option<i32>,
-    pub min_health_score: Option<i32>,
+    pub min_staging_hours: Option<Option<i32>>,
+    pub max_artifact_age_days: Option<Option<i32>>,
+    pub min_health_score: Option<Option<i32>>,
     pub auto_promote: Option<bool>,
-    #[serde(default)]
     pub accepted_grade_status: Option<AcceptedGradeStatus>,
 }
 
@@ -319,17 +320,19 @@ impl PromotionRuleService {
 
         let name = input.name.unwrap_or(existing.name);
         let is_enabled = input.is_enabled.unwrap_or(existing.is_enabled);
-        let max_cve_severity = input.max_cve_severity.or(existing.max_cve_severity);
+        let max_cve_severity = input.max_cve_severity.unwrap_or(existing.max_cve_severity);
         let require_signature = input
             .require_signature
             .unwrap_or(existing.require_signature);
-        let min_staging_hours = input.min_staging_hours.or(existing.min_staging_hours);
+        let min_staging_hours = input
+            .min_staging_hours
+            .unwrap_or(existing.min_staging_hours);
         let max_artifact_age_days = input
             .max_artifact_age_days
-            .or(existing.max_artifact_age_days);
-        let min_health_score = input.min_health_score.or(existing.min_health_score);
+            .unwrap_or(existing.max_artifact_age_days);
+        let min_health_score = input.min_health_score.unwrap_or(existing.min_health_score);
         let auto_promote = input.auto_promote.unwrap_or(existing.auto_promote);
-        let allowed_licenses = input.allowed_licenses.or(existing.allowed_licenses);
+        let allowed_licenses = input.allowed_licenses.unwrap_or(existing.allowed_licenses);
         let accepted_grade_status = input
             .accepted_grade_status
             .unwrap_or_else(|| AcceptedGradeStatus::from_db(&existing.accepted_grade_status));
