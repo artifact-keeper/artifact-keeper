@@ -28,6 +28,8 @@ use uuid::Uuid;
 static BLOCKED_COUNT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 use artifact_keeper_backend::models::security::{RawFinding, Severity};
+use artifact_keeper_backend::services::open_findings::{severity_counts, FindingScope};
+use artifact_keeper_backend::services::sbom_service::SbomService;
 use artifact_keeper_backend::services::scan_result_service::ScanResultService;
 
 async fn connect_db() -> PgPool {
@@ -292,6 +294,71 @@ async fn rescan_does_not_inflate_dashboard_finding_counts() {
         "recalculate_score.high_count should be 4 (latest scan only)"
     );
 
+    cleanup(&pool, repo_id).await;
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL; run with --ignored"]
+async fn docker_findings_group_by_image_and_digest_across_tags() {
+    let pool = connect_db().await;
+    let svc = ScanResultService::new(pool.clone());
+    let repo_id = create_test_repo(&pool).await;
+    sqlx::query("UPDATE repositories SET format = 'docker' WHERE id = $1")
+        .bind(repo_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let shared = "a".repeat(64);
+    let other = "b".repeat(64);
+    let mut tag_ids = Vec::new();
+    for (path, checksum, findings) in [
+        ("v2/team/demo/manifests/1.0", &shared, 1),
+        ("v2/team/demo/manifests/stable", &shared, 2),
+        ("v2/team/other/manifests/stable", &shared, 1),
+        ("v2/team/demo/manifests/2.0", &other, 1),
+    ] {
+        let artifact_id = create_test_artifact(&pool, repo_id).await;
+        sqlx::query(
+            "UPDATE artifacts SET path = $2, checksum_sha256 = $3, storage_key = $4 WHERE id = $1",
+        )
+        .bind(artifact_id)
+        .bind(path)
+        .bind(checksum)
+        .bind(format!("oci-manifests/sha256:{checksum}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        create_scans_with_findings(&svc, &pool, artifact_id, repo_id, "dependency", 1, findings)
+            .await;
+        tag_ids.push(artifact_id);
+    }
+
+    let score = svc.recalculate_score(repo_id).await.unwrap();
+    assert_eq!(score.total_findings, 4);
+    assert_eq!(score.critical_count, 3);
+    let one_tag = severity_counts(&pool, FindingScope::Artifact(tag_ids[0]))
+        .await
+        .unwrap();
+    assert_eq!(one_tag.total(), 1);
+    let sbom = SbomService::new(pool.clone());
+    let (findings, total) = sbom
+        .list_cve_findings(Some(repo_id), None, None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(total, 4);
+    let alias_only_finding = findings.iter().find(|f| f.severity == "high").unwrap();
+    assert_eq!(alias_only_finding.artifact_id, tag_ids[1]);
+    assert_eq!(
+        alias_only_finding.affected_component.as_deref(),
+        Some("libtest")
+    );
+    let (affected, total) = sbom
+        .list_affected_artifacts(Some(repo_id), None, None, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(affected[0].critical, 1);
+    assert_eq!(affected[0].high, 1);
     cleanup(&pool, repo_id).await;
 }
 

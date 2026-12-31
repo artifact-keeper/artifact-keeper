@@ -24,8 +24,10 @@
 //!    keeps a complete scan's verdict past a later incomplete or crashed scan
 //!    (`artifact_current_scan_ids`); these counts do not, so in that one case a
 //!    tile can read clear while the gate refuses.
-//! 2. **What is counted.** One vulnerability per (artifact, advisory). The
-//!    advisory is the CVE id, case-insensitively, or the finding title when a
+//! 2. **What is counted.** One vulnerability per (artifact, advisory). OCI
+//!    manifest tags in the same repository with the same image name and
+//!    digest share one vulnerability per advisory. The advisory is the
+//!    CVE id, case-insensitively, or the finding title when a
 //!    scanner reported no CVE id (GHSA/OSV-only advisories, OpenSCAP rules).
 //!    The same advisory reported for several packages of one artifact, or by
 //!    several scanners, is one vulnerability.
@@ -96,16 +98,24 @@ pub(crate) const SEVERITY_RANK_SQL: &str = "CASE LOWER(sf.severity) \
 pub(crate) const ADVISORY_KEY_SQL: &str = "COALESCE(NULLIF(UPPER(BTRIM(sf.cve_id)), ''), sf.title)";
 
 /// `WITH latest_scans AS (...), vulnerabilities AS (...)` for `scope`: one row
-/// per (artifact, advisory) with its `severity_rank` (4 critical .. 0 info)
-/// and whether it is `acknowledged`. Bind the scope's id as `$1` when it has
-/// one (see [`FindingScope`]).
+/// per advisory for each artifact or OCI manifest with its `severity_rank`
+/// (4 critical .. 0 info) and whether it is `acknowledged`. Bind the scope's
+/// id as `$1` when it has one (see [`FindingScope`]).
 pub fn vulnerabilities_cte(scope: FindingScope) -> String {
     format!(
         r#"WITH latest_scans AS (
     SELECT DISTINCT ON (sr.artifact_id, sr.scan_type,
-                        CASE WHEN sr.scan_type = 'external' THEN sr.id END) sr.id
+                        CASE WHEN sr.scan_type = 'external' THEN sr.id END)
+           sr.id,
+           a.repository_id,
+           a.checksum_sha256,
+           CASE WHEN r.format IN ('docker', 'podman', 'buildx', 'oras', 'wasm_oci', 'helm_oci')
+                     AND a.checksum_sha256 <> ''
+                THEN substring(a.path FROM '^v2/(?:-/)?(.+)/manifests/[^/]+$')
+           END AS oci_image
     FROM scan_results sr
     JOIN artifacts a ON a.id = sr.artifact_id
+    JOIN repositories r ON r.id = a.repository_id
     WHERE sr.status = 'completed'
       AND NOT a.is_deleted
       {filter}
@@ -114,14 +124,18 @@ pub fn vulnerabilities_cte(scope: FindingScope) -> String {
              sr.completed_at DESC NULLS LAST, sr.created_at DESC
 ),
 vulnerabilities AS (
-    SELECT sf.artifact_id,
+    SELECT MIN(sf.artifact_id::text)::uuid AS artifact_id,
+           ls.oci_image,
+           CASE WHEN ls.oci_image IS NOT NULL THEN ls.checksum_sha256 END AS oci_checksum,
+           ARRAY_AGG(DISTINCT sf.artifact_id) AS finding_artifact_ids,
            {key} AS advisory,
            MAX({rank}) AS severity_rank,
            BOOL_AND(sf.is_acknowledged) AS acknowledged
     FROM scan_findings_effective sf
     JOIN latest_scans ls ON ls.id = sf.scan_result_id
     {findings_filter}
-    GROUP BY sf.artifact_id, {key}
+    GROUP BY ls.repository_id, ls.oci_image, oci_checksum,
+             CASE WHEN ls.oci_image IS NULL THEN sf.artifact_id END, {key}
 )"#,
         filter = scope.filter(),
         findings_filter = scope.findings_filter(),
@@ -206,9 +220,12 @@ mod tests {
     }
 
     #[test]
-    fn one_vulnerability_per_artifact_and_advisory_at_its_highest_severity() {
+    fn one_vulnerability_per_artifact_or_oci_manifest_and_advisory_at_its_highest_severity() {
         let sql = severity_counts_sql(FindingScope::All);
-        assert!(sql.contains(&format!("GROUP BY sf.artifact_id, {ADVISORY_KEY_SQL}")));
+        assert!(sql.contains("GROUP BY ls.repository_id, ls.oci_image, oci_checksum,"));
+        assert!(sql.contains(&format!(
+            "CASE WHEN ls.oci_image IS NULL THEN sf.artifact_id END, {ADVISORY_KEY_SQL}"
+        )));
         assert!(sql.contains(&format!("MAX({SEVERITY_RANK_SQL})")));
         assert!(sql.contains("BOOL_AND(sf.is_acknowledged)"));
         for (label, rank) in [("critical", 4), ("high", 3), ("medium", 2), ("low", 1)] {

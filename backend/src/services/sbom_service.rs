@@ -465,7 +465,7 @@ fn cve_drilldown_sql(scope: FindingScope) -> String {
     format!(
         r#"{cte}
 , page AS (
-    SELECT v.artifact_id, v.advisory, v.severity_rank, v.acknowledged,
+    SELECT v.artifact_id, v.finding_artifact_ids, v.advisory, v.severity_rank, v.acknowledged,
            a.path AS artifact_path, a.repository_id,
            COUNT(*) OVER () AS total
     FROM vulnerabilities v
@@ -522,13 +522,13 @@ LEFT JOIN LATERAL (
            MIN(sf.created_at) AS first_in_latest
     FROM scan_findings_effective sf
     JOIN latest_scans ls ON ls.id = sf.scan_result_id
-    WHERE sf.artifact_id = pg.artifact_id
+    WHERE sf.artifact_id = ANY(pg.finding_artifact_ids)
       AND {key} = pg.advisory
 ) d ON TRUE
 LEFT JOIN LATERAL (
     SELECT MIN(sf.created_at) AS first_seen
     FROM scan_findings sf
-    WHERE sf.artifact_id = pg.artifact_id
+    WHERE sf.artifact_id = ANY(pg.finding_artifact_ids)
       AND {key} = pg.advisory
 ) fs ON TRUE
 LEFT JOIN users u ON u.id = d.acknowledged_by_id
@@ -544,28 +544,40 @@ ORDER BY pg.severity_rank DESC, pg.artifact_path, pg.advisory, pg.artifact_id
 }
 
 /// `group_by=artifact` roll-up of [`cve_drilldown_sql`]: same CTE, same
-/// filters, same binds, one row per affected artifact. `total` counts
-/// artifacts here, because that is what the page is over.
+/// filters, same binds, one row per affected artifact or OCI manifest.
 fn cve_drilldown_by_artifact_sql(scope: FindingScope) -> String {
     let n = usize::from(!matches!(scope, FindingScope::All));
     format!(
         r#"{cte}
+, grouped AS (
+    SELECT
+        MIN(v.artifact_id::text)::uuid AS artifact_id,
+        a.repository_id,
+        COUNT(*) FILTER (WHERE v.severity_rank = 4) AS critical,
+        COUNT(*) FILTER (WHERE v.severity_rank = 3) AS high,
+        COUNT(*) FILTER (WHERE v.severity_rank = 2) AS medium,
+        COUNT(*) FILTER (WHERE v.severity_rank = 1) AS low,
+        COUNT(*) AS artifact_total
+    FROM vulnerabilities v
+    JOIN artifacts a ON a.id = v.artifact_id
+    WHERE (${rank}::int IS NULL OR v.severity_rank = ${rank})
+      AND (${ack}::bool IS NULL OR v.acknowledged = ${ack})
+    GROUP BY a.repository_id, v.oci_image, v.oci_checksum,
+             CASE WHEN v.oci_image IS NULL THEN v.artifact_id END
+)
 SELECT
-    v.artifact_id,
+    g.artifact_id,
     a.path AS artifact_path,
-    a.repository_id,
-    COUNT(*) FILTER (WHERE v.severity_rank = 4) AS critical,
-    COUNT(*) FILTER (WHERE v.severity_rank = 3) AS high,
-    COUNT(*) FILTER (WHERE v.severity_rank = 2) AS medium,
-    COUNT(*) FILTER (WHERE v.severity_rank = 1) AS low,
-    COUNT(*) AS artifact_total,
+    g.repository_id,
+    g.critical,
+    g.high,
+    g.medium,
+    g.low,
+    g.artifact_total,
     COUNT(*) OVER () AS total
-FROM vulnerabilities v
-JOIN artifacts a ON a.id = v.artifact_id
-WHERE (${rank}::int IS NULL OR v.severity_rank = ${rank})
-  AND (${ack}::bool IS NULL OR v.acknowledged = ${ack})
-GROUP BY v.artifact_id, a.path, a.repository_id
-ORDER BY critical DESC, high DESC, medium DESC, low DESC, a.path, v.artifact_id
+FROM grouped g
+JOIN artifacts a ON a.id = g.artifact_id
+ORDER BY critical DESC, high DESC, medium DESC, low DESC, a.path, g.artifact_id
 LIMIT ${limit} OFFSET ${offset}
 "#,
         cte = vulnerabilities_cte(scope),
@@ -2220,7 +2232,7 @@ mod tests {
             "ORDER BY v.severity_rank DESC, a.path, v.advisory, v.artifact_id\n    LIMIT"
         ));
         assert!(cve_drilldown_by_artifact_sql(FindingScope::All)
-            .contains("low DESC, a.path, v.artifact_id\nLIMIT"));
+            .contains("low DESC, a.path, g.artifact_id\nLIMIT"));
     }
 
     // -----------------------------------------------------------------------
