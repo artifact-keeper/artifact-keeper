@@ -471,6 +471,52 @@ mod tests {
     use super::parse_manifest_artifact_path;
 
     #[tokio::test]
+    async fn promotion_counts_only_new_blob_bytes_in_target_6978() {
+        use super::{BlobRow, PreparedOciImage};
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(fx) = tdh::Fixture::setup("local", "docker").await else {
+            return;
+        };
+        let blob = |hex: &str, size_bytes| BlobRow {
+            digest: format!("sha256:{}", hex.repeat(64)),
+            storage_key: format!("oci-blobs/sha256:{}", hex.repeat(64)),
+            size_bytes,
+        };
+        let image = PreparedOciImage {
+            image: "team/probe".into(),
+            reference: "test".into(),
+            manifests: Vec::new(),
+            blobs: vec![blob("a", 8192), blob("b", 128)],
+        };
+        let mut tx = fx.pool.begin().await.unwrap();
+        for (i, expected) in [8320, 128, 0].into_iter().enumerate() {
+            assert_eq!(
+                image
+                    .additional_blob_bytes(&mut tx, fx.repo_id)
+                    .await
+                    .unwrap(),
+                expected
+            );
+            if let Some(b) = image.blobs.get(i) {
+                sqlx::query(
+                    "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(fx.repo_id)
+                .bind(&b.digest)
+                .bind(b.size_bytes)
+                .bind(&b.storage_key)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+        }
+        tx.rollback().await.unwrap();
+        fx.teardown().await;
+    }
+
+    #[tokio::test]
     async fn registers_promoted_oci_tag_sizes_without_cataloging_digest_aliases() {
         use super::{ManifestClass, PreparedOciImage, WalkedManifest};
         use crate::api::handlers::test_db_helpers as tdh;
