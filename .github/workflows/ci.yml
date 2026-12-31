@@ -380,7 +380,8 @@ jobs:
               scripts/ci/check-duplicate-migrations.sh|\
               scripts/ci/memory-watch.sh|\
               scripts/ci/apt-install-bounded.sh|\
-              scripts/ci/memory-cap.sh)
+              scripts/ci/memory-cap.sh|\
+              scripts/ci/add-swap.sh)
                 code=true
                 rust=true
                 ;;
@@ -736,17 +737,7 @@ jobs:
       # kernel somewhere to put cold pages instead. Best effort: a failure
       # here is a ::warning::, never a red job.
       - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
+        run: bash scripts/ci/add-swap.sh
 
       # Samples MemAvailable, swap in use and the compiler processes' RSS
       # every 5s until the job ends (#6242); "Memory and disk report"
@@ -1121,17 +1112,7 @@ jobs:
       # check-rust, whose cgroup peaks at ~15 GiB on the same VM. Same
       # best-effort swapfile; it costs seconds.
       - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
+        run: bash scripts/ci/add-swap.sh
 
       - name: Check the backend compiles for Windows
         env:
@@ -1332,17 +1313,7 @@ jobs:
       # kernel somewhere to put cold pages instead. Best effort: a failure
       # here is a ::warning::, never a red job.
       - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
+        run: bash scripts/ci/add-swap.sh
 
       # Same sampler as Check Rust (#6242): MemAvailable, swap in use and
       # the compiler's RSS every 5 s, summarised in "Disk usage". The peak
@@ -1768,17 +1739,7 @@ jobs:
       # swapfile, the build in a memory.high cgroup, and a 30-minute step
       # timeout turn that into a slow step or a red step with a log.
       - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
+        run: bash scripts/ci/add-swap.sh
 
       - name: Build pure integration targets
         id: build
@@ -2232,17 +2193,7 @@ jobs:
       # The lib-test rustc peaks near the hosted VM's 15 GiB, as in the unit
       # legs; see the note on their swap step.
       - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
+        run: bash scripts/ci/add-swap.sh
 
       - name: Build the contract test binaries
         id: build
@@ -4008,17 +3959,7 @@ jobs:
       # Rust jobs. Best effort: a failure here is a ::warning::, never a
       # red job.
       - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
+        run: bash scripts/ci/add-swap.sh
 
       # memory / memory-swap: buildkitd (and so the cargo build inside it)
       # runs in a container with 12 GiB of RAM and up to 15 GiB of swap on

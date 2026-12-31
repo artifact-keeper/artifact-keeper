@@ -87,6 +87,11 @@ jobs:
         timeout-minutes: 12
         run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
 
+      # The lib-test rustc below peaks near this VM's RAM: the v1.13.6 and
+      # v1.13.7 syncs lost the runner here with exit 143.
+      - name: Add swap
+        run: bash scripts/ci/add-swap.sh
+
       - name: Export OpenAPI spec
         env:
           SQLX_OFFLINE: true

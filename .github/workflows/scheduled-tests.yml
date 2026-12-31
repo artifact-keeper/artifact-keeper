@@ -266,17 +266,7 @@ jobs:
       # a smaller tree, built every target. Same remedy as ci.yml's unit
       # legs ("Add swap"): a 12 GiB swapfile on the ~80 GB disk. Best effort.
       - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
+        run: bash scripts/ci/add-swap.sh
 
       - name: Build Windows binary (cross-compile)
         env:
@@ -386,17 +376,7 @@ jobs:
       # 2026-12-01 (runs 46715135679 through 47507426190). Best effort: a
       # failed swapfile is a ::warning::, never a red job.
       - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
+        run: bash scripts/ci/add-swap.sh
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
