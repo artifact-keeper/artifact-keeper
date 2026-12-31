@@ -518,6 +518,8 @@ async fn replay_preserves_redirect_https_and_timeout_configuration() {
         assert_eq!(
             client
                 .get(server.url().replace("/ok", "/redirect"))
+                // The client timeout is tested separately against the stalled listener.
+                .timeout(Duration::from_secs(5))
                 .send()
                 .await
                 .unwrap()
