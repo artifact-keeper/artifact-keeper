@@ -255,6 +255,7 @@ async fn exchange_validated_claims(
             credentials,
             CredentialShape::for_provider(provider),
             mapping.allowed_repo_ids.clone(),
+            mapping.scopes.clone(),
             mapping.group_binding_ids.is_some().then_some(mapping.id),
             assertion_exp,
         )
@@ -320,7 +321,7 @@ const ABSENT_CLAIM: &str = "(absent)";
 /// What an exchange mints, decided by the provider alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CredentialShape {
-    /// Action-unrestricted access token plus a persisted (never returned)
+    /// Optionally scoped access token plus a persisted (never returned)
     /// refresh JTI, as every CI exchange has minted since #2430. The access
     /// token lives exactly `ttl`, the provider's `token_ttl_secs` (at most
     /// one hour, `ci_oidc_service::MAX_TOKEN_TTL_SECS`), and is NOT capped at
@@ -333,7 +334,7 @@ enum CredentialShape {
     /// and every re-mint downstream (`/v2/token`, Conan) capped at this
     /// token's own `exp` (#3460/#3625). This token is not accepted as a CI
     /// assertion, so it cannot be exchanged into a later one either.
-    Unrestricted { ttl: chrono::Duration },
+    ProviderTtl { ttl: chrono::Duration },
     /// [`KUBERNETES_SCOPES`] only, no refresh token at all, and the access
     /// token's `exp` capped at the assertion's (#3820).
     ReadOnlyNoRefresh,
@@ -344,7 +345,7 @@ impl CredentialShape {
         if provider.provider_type == KUBERNETES_PROVIDER_TYPE {
             Self::ReadOnlyNoRefresh
         } else {
-            Self::Unrestricted {
+            Self::ProviderTtl {
                 ttl: provider.minted_token_ttl(),
             }
         }
@@ -353,7 +354,7 @@ impl CredentialShape {
     /// The default-provider shape (900 s), for tests.
     #[cfg(test)]
     fn unrestricted_default() -> Self {
-        Self::Unrestricted {
+        Self::ProviderTtl {
             ttl: chrono::Duration::seconds(i64::from(
                 crate::services::ci_oidc_service::DEFAULT_TOKEN_TTL_SECS,
             )),
@@ -373,12 +374,14 @@ impl CredentialShape {
 /// that method's own public parts, so the SSO callers keep their minter
 /// untouched while this one picks the lifetime. Either way `assertion_exp`
 /// must still have validity left when the token is minted (#4663).
+#[allow(clippy::too_many_arguments)]
 async fn mint_ci_session(
     svc: &CiOidcService,
     auth_service: &AuthService,
     credentials: FederatedCredentials,
     shape: CredentialShape,
     allowed_repo_ids: Option<Vec<Uuid>>,
+    scopes: Option<Vec<String>>,
     bound_mapping_id: Option<Uuid>,
     assertion_exp: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<(User, AccessToken)> {
@@ -463,13 +466,15 @@ async fn mint_ci_session(
     mintable_expiry(assertion_exp, chrono::Utc::now())?;
 
     let tokens = match shape {
-        // `scopes: None` — a CI exchange mints an action-unrestricted token,
-        // as the federated path always has (#2430); the repository allow-list
-        // comes from the resolved identity mapping. The lifetime is the
-        // provider's, not the assertion's (#5054); see `CredentialShape`.
-        CredentialShape::Unrestricted { ttl } => {
-            let tokens =
-                auth_service.generate_tokens_with_scope_ttl(&user, None, allowed_repo_ids, ttl)?;
+        // A mapping may narrow actions independently of its repository list.
+        // CI refresh remains disabled. The provider still decides the lifetime.
+        CredentialShape::ProviderTtl { ttl } => {
+            let tokens = auth_service.generate_tokens_with_scope_ttl(
+                &user,
+                scopes,
+                allowed_repo_ids,
+                ttl,
+            )?;
             refuse_zero_lifetime(tokens.expires_in)?;
             auth_service
                 .persist_session_refresh_jti(&tokens, &user)
@@ -484,10 +489,6 @@ async fn mint_ci_session(
         // can pull and nothing else (whatever the account's groups would
         // allow), and it cannot be renewed: no refresh JWT is even signed.
         // The mapping's repository ceiling and the expiry cap still apply.
-        //
-        // Other provider types still mint action-unrestricted tokens. The
-        // general fix, action scopes on a mapping or finer-grained grants
-        // alongside the mapping's group binding, is tracked in #4132.
         CredentialShape::ReadOnlyNoRefresh => {
             let token = auth_service.generate_access_token_capped(
                 &user,
@@ -946,6 +947,7 @@ mod tests {
             super::CredentialShape::unrestricted_default(),
             None,
             None,
+            None,
             assertion_expiry(&json!({ "exp": github_exp })),
         )
         .await
@@ -975,7 +977,8 @@ mod tests {
             &svc,
             &auth_service,
             creds(&format!("hr{tag}")),
-            super::CredentialShape::Unrestricted { ttl: hour },
+            super::CredentialShape::ProviderTtl { ttl: hour },
+            None,
             None,
             None,
             assertion_expiry(&json!({ "exp": github_exp })),
@@ -1016,6 +1019,7 @@ mod tests {
             super::CredentialShape::ReadOnlyNoRefresh,
             None,
             None,
+            None,
             assertion_expiry(&json!({ "exp": soon })),
         )
         .await
@@ -1042,6 +1046,7 @@ mod tests {
                 &auth_service,
                 creds(&format!("past{tag}")),
                 shape,
+                None,
                 None,
                 None,
                 assertion_expiry(&json!({ "exp": past })),
@@ -1097,7 +1102,7 @@ mod tests {
             static_jwks: None,
             token_ttl_secs,
         };
-        let ttl = |secs: i64| super::CredentialShape::Unrestricted {
+        let ttl = |secs: i64| super::CredentialShape::ProviderTtl {
             ttl: chrono::Duration::seconds(secs),
         };
         use super::CredentialShape as S;
@@ -1194,6 +1199,7 @@ mod tests {
                             claim_filters,
                             allowed_repo_ids: None,
                             is_enabled: None,
+                            scopes: None,
                             group_binding_ids: None,
                         },
                     )
@@ -1725,6 +1731,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .expect_err("nothing may be minted for a deactivated account");
@@ -1945,6 +1952,7 @@ mod tests {
                             claim_filters,
                             allowed_repo_ids,
                             is_enabled: None,
+                            scopes: None,
                             group_binding_ids,
                         },
                     )
@@ -1964,6 +1972,7 @@ mod tests {
                             claim_filters: None,
                             allowed_repo_ids: None,
                             is_enabled: None,
+                            scopes: None,
                             group_binding_ids: Some(group_binding_ids),
                         },
                     )
@@ -2547,6 +2556,7 @@ mod tests {
                 credentials,
                 CredentialShape::unrestricted_default(),
                 None,
+                None,
                 Some(mapping_id),
                 None,
             )
@@ -2581,6 +2591,7 @@ mod tests {
                 &auth_service,
                 credentials,
                 CredentialShape::unrestricted_default(),
+                None,
                 None,
                 mapping.group_binding_ids.is_some().then_some(mapping.id),
                 None,
@@ -2624,6 +2635,7 @@ mod tests {
                 credentials,
                 CredentialShape::unrestricted_default(),
                 stale.allowed_repo_ids.clone(),
+                None,
                 stale.group_binding_ids.is_some().then_some(stale.id),
                 None,
             )
@@ -2670,6 +2682,7 @@ mod tests {
                 &auth_service,
                 credentials,
                 CredentialShape::unrestricted_default(),
+                None,
                 None,
                 Some(mapping_id),
                 None,
@@ -2750,6 +2763,30 @@ mod tests {
             let (user, tokens) = fx.exchange(gitlab("group/app", "main")).await.unwrap();
             assert_eq!(access_claims(&fx, &tokens).scopes, None);
             assert_eq!(refresh_jtis(&fx.pool, user.id).await, 1);
+            fx.cleanup().await;
+        }
+
+        #[tokio::test]
+        async fn mapping_ceiling_survives_exchange_and_unrelated_patch_4132() {
+            let Some(fx) = Fixture::new().await else {
+                return;
+            };
+            let (id, _) = fx.mapping(json!({"project_path": "group/app"}), None, None).await;
+            let patch = |body| serde_json::from_value::<UpdateCiOidcMappingRequest>(body).unwrap();
+            let read = vec!["read:artifacts".to_string()];
+            fx.svc
+                .update_mapping(fx.provider_id, id, patch(json!({"scopes": read})))
+                .await
+                .unwrap();
+            fx.set_binding(id, None).await;
+            let (_, token) = fx.exchange(gitlab("group/app", "main")).await.unwrap();
+            assert_eq!(access_claims(&fx, &token).scopes, Some(read));
+            fx.svc
+                .update_mapping(fx.provider_id, id, patch(json!({"scopes": null})))
+                .await
+                .unwrap();
+            let (_, token) = fx.exchange(gitlab("group/app", "main")).await.unwrap();
+            assert_eq!(access_claims(&fx, &token).scopes, None);
             fx.cleanup().await;
         }
 
