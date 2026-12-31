@@ -13661,7 +13661,11 @@ async fn record_oci_manifest_download(
     .await
     {
         Ok(Some(artifact_id)) => {
-            crate::services::artifact_service::record_download_revision(artifact_id, ctx, manifest_digest.strip_prefix("sha256:"));
+            crate::services::artifact_service::record_download_revision(
+                artifact_id,
+                ctx,
+                manifest_digest.strip_prefix("sha256:"),
+            );
         }
         Ok(None) => {}
         Err(e) => {

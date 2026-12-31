@@ -499,7 +499,11 @@ async fn serve_download(
         stream,
     )
     .await?;
-    crate::services::artifact_service::record_download_revision(artifact.id, &ctx, Some(&artifact.checksum_sha256));
+    crate::services::artifact_service::record_download_revision(
+        artifact.id,
+        &ctx,
+        Some(&artifact.checksum_sha256),
+    );
     Ok(response.body(Body::from_stream(stream)).unwrap())
 }
 

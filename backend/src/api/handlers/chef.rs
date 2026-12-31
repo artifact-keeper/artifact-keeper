@@ -370,7 +370,11 @@ async fn download_cookbook(
         proxy_helpers::verify_opened_row(&state.db, &repo, artifact.id, ctx.is_head, stream)
             .await?;
 
-    crate::services::artifact_service::record_download_key(artifact.id, &ctx, &artifact.storage_key);
+    crate::services::artifact_service::record_download_key(
+        artifact.id,
+        &ctx,
+        &artifact.storage_key,
+    );
 
     let filename = format!("{}-{}.tar.gz", name, version);
 

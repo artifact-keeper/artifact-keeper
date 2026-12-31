@@ -2282,7 +2282,11 @@ async fn serve_stored_conan_file(
         }
     };
 
-    crate::services::artifact_service::record_download_revision(file.artifact_id, ctx, Some(file.checksum_sha256));
+    crate::services::artifact_service::record_download_revision(
+        file.artifact_id,
+        ctx,
+        Some(file.checksum_sha256),
+    );
 
     Ok(proxy_helpers::StoredRowBody::stamp(
         opened.scan,

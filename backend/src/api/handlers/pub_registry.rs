@@ -623,7 +623,11 @@ async fn download_archive(
     .await?;
 
     // Record download
-    crate::services::artifact_service::record_download_key(artifact.id, &ctx, &artifact.storage_key);
+    crate::services::artifact_service::record_download_key(
+        artifact.id,
+        &ctx,
+        &artifact.storage_key,
+    );
 
     Ok(proxy_helpers::StoredRowBody::stamp(
         scan,

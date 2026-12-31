@@ -4284,13 +4284,10 @@ pub async fn record_download(_db: &PgPool, artifact_id: Uuid, ctx: &DownloadCont
 
 /// A few legacy format queries select just the storage key. Only the exact
 /// content-addressed layout is evidence. Never re-read a mutable path.
-pub(crate) fn record_download_key(
-    artifact_id: Uuid,
-    ctx: &DownloadContext,
-    key: &str,
-) {
+pub(crate) fn record_download_key(artifact_id: Uuid, ctx: &DownloadContext, key: &str) {
     let digest = key.rsplit('/').next().filter(|d| {
-        d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit())
+        d.len() == 64
+            && d.bytes().all(|c| c.is_ascii_hexdigit())
             && ArtifactService::storage_key_from_checksum(d) == key
     });
     record_download_revision(artifact_id, ctx, digest);

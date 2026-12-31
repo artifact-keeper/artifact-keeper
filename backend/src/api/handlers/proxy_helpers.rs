@@ -8569,7 +8569,11 @@ pub(crate) async fn gated_member_row<K: crate::api::handlers::proxy_scan_archive
         || artifact.path.clone(),
     )
     .await?;
-    crate::services::artifact_service::record_download_revision(artifact.id, ctx, Some(&artifact.checksum_sha256));
+    crate::services::artifact_service::record_download_revision(
+        artifact.id,
+        ctx,
+        Some(&artifact.checksum_sha256),
+    );
     let response = stream_fetch_result(
         StreamingFetchResult {
             commit_sha: None,
@@ -8944,7 +8948,11 @@ pub async fn local_fetch_or_redirect(
         }
         Some(row)
     } else {
-        crate::services::artifact_service::record_download_revision(artifact.id, ctx, Some(&artifact.checksum_sha256));
+        crate::services::artifact_service::record_download_revision(
+            artifact.id,
+            ctx,
+            Some(&artifact.checksum_sha256),
+        );
         None
     };
 

@@ -3686,7 +3686,11 @@ async fn download_package(
     .await?;
 
     // Record download
-    crate::services::artifact_service::record_download_revision(artifact.id, &ctx, Some(&artifact.checksum_sha256));
+    crate::services::artifact_service::record_download_revision(
+        artifact.id,
+        &ctx,
+        Some(&artifact.checksum_sha256),
+    );
 
     Ok(proxy_helpers::StoredRowBody::stamp(
         scan,
