@@ -6958,6 +6958,68 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn concurrent_promotions_cannot_both_spend_the_remaining_quota_6978() {
+            let Some(pool) = tdh::try_pool().await else {
+                return;
+            };
+            let sdir = std::env::temp_dir().join(format!("pr-src-{}", Uuid::new_v4()));
+            let tdir = std::env::temp_dir().join(format!("pr-tgt-{}", Uuid::new_v4()));
+            let src_key = make_repo_key(&pool, "quota-s", &sdir).await;
+            let tgt_key = make_repo_key(&pool, "quota-t", &tdir).await;
+            let src = repo_id_for_key(&pool, &src_key).await;
+            let tgt = repo_id_for_key(&pool, &tgt_key).await;
+            let user = make_admin(&pool, "quota").await;
+            let state = tdh::build_state(pool.clone(), sdir.to_str().unwrap());
+            let storage = storage_for(&state, &pool, src).await;
+            let one = make_artifact(&pool, src, &storage, "one").await;
+            let two = make_artifact(&pool, src, &storage, "two").await;
+            // One copy fits. Drive two different keys against the same target.
+            sqlx::query("UPDATE repositories SET quota_bytes = 23 WHERE id = $1")
+                .bind(tgt)
+                .execute(&pool)
+                .await
+                .unwrap();
+            let promote = |id| {
+                promote_artifact(
+                    State(state.clone()),
+                    Extension(admin_ext(user)),
+                    Path((src_key.clone(), id)),
+                    Json(PromoteArtifactRequest {
+                        target_repository: Some(tgt_key.clone()),
+                        skip_policy_check: true,
+                        notes: None,
+                    }),
+                )
+            };
+            let (left, right) = tokio::join!(promote(one), promote(two));
+            let (winner, loser) = if left.is_ok() {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            assert!(winner.unwrap().0.promoted);
+            assert!(matches!(loser, Err(AppError::QuotaRefused(_))));
+            let charged: i64 = sqlx::query_scalar(
+                "SELECT hosted_bytes FROM repository_usage_ledger WHERE repository_id = $1",
+            )
+            .bind(tgt)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(charged, 23);
+            let count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                    .bind(tgt)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 1);
+            cleanup(&pool, &[src, tgt], user).await;
+            let _ = std::fs::remove_dir_all(&sdir);
+            let _ = std::fs::remove_dir_all(&tdir);
+        }
+
+        #[tokio::test]
         async fn promotion_charges_target_and_journals_before_copy_6978() {
             let Some(pool) = tdh::try_pool().await else {
                 return;
@@ -6988,7 +7050,23 @@ mod tests {
                 .await
                 .unwrap();
             assert!(matches!(reserved, TargetReservation::Free(_)));
+            // Simulate worker loss after the storage write, before the row
+            // is published. Only the independent journal should survive.
+            let destination = storage_for(&state, &pool, tgt).await;
+            stream_copy_artifact(&*storage, &*destination, &key)
+                .await
+                .unwrap();
             drop(reserved);
+            assert!(destination.exists(&key).await.unwrap());
+            let missing: bool = sqlx::query_scalar(
+                "SELECT NOT EXISTS(SELECT 1 FROM artifacts WHERE repository_id = $1 AND path = $2)",
+            )
+            .bind(tgt)
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(missing);
             let durable: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM oci_gc_candidates WHERE source_repository_id = $1 \
                  AND storage_key = $2 AND leased_at IS NULL)",
