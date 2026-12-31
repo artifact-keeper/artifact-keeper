@@ -12370,11 +12370,12 @@ mod promote_target_overwrite_tests {
         });
         let (status, body) = env.promote_single(admin_ext(env.admin), sid).await;
         storage::install(&QuotaSettings::default());
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
-            .bind(env.tgt.0)
-            .fetch_one(&env.pool)
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE repository_id = $1")
+                .bind(env.tgt.0)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
         env.teardown().await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(String::from_utf8_lossy(&body).contains("STORAGE_QUOTA_EXCEEDED"));
