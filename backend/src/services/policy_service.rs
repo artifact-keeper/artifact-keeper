@@ -877,7 +877,7 @@ impl PolicyService {
         sqlx::query_as(
             r#"
             SELECT id, name, repository_id, max_severity, block_unscanned,
-                   block_on_fail, block_uncataloged, is_enabled, min_staging_hours, max_artifact_age_days,
+                   block_on_fail, block_uncataloged, block_on_severity, is_enabled, min_staging_hours, max_artifact_age_days,
                    require_signature, predicates, created_at, updated_at
             FROM scan_policies
             WHERE is_enabled = true
@@ -1218,8 +1218,11 @@ impl PolicyService {
                 continue;
             }
 
-            // Check: max_severity threshold (non-acknowledged findings only)
-            if gates.severity_applies {
+            // Check: max_severity threshold (non-acknowledged findings only).
+            // #7472: a policy with `block_on_severity` off reports these
+            // findings on promotion as a warning and does not refuse the
+            // download.
+            if gates.severity_applies && policy.block_on_severity {
                 let _threshold =
                     Severity::from_str_loose(&policy.max_severity).unwrap_or(Severity::Critical);
 
@@ -1495,6 +1498,7 @@ impl PolicyService {
             block_unscanned,
             block_on_fail,
             false,
+            true,
             min_staging_hours,
             max_artifact_age_days,
             require_signature,
@@ -1503,7 +1507,8 @@ impl PolicyService {
         .await
     }
 
-    /// [`Self::create_policy`] with `block_uncataloged` (#4994).
+    /// [`Self::create_policy`] with `block_uncataloged` (#4994) and
+    /// `block_on_severity` (#7472).
     #[allow(clippy::too_many_arguments)]
     pub async fn create_policy_with_uncataloged(
         &self,
@@ -1513,6 +1518,7 @@ impl PolicyService {
         block_unscanned: bool,
         block_on_fail: bool,
         block_uncataloged: bool,
+        block_on_severity: bool,
         min_staging_hours: Option<i32>,
         max_artifact_age_days: Option<i32>,
         require_signature: bool,
@@ -1538,10 +1544,10 @@ impl PolicyService {
             r#"
             INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, block_on_fail,
                                        min_staging_hours, max_artifact_age_days, require_signature, predicates,
-                                       block_uncataloged)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                                       block_uncataloged, block_on_severity)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
             RETURNING id, name, repository_id, max_severity, block_unscanned,
-                      block_on_fail, block_uncataloged, is_enabled, min_staging_hours, max_artifact_age_days,
+                      block_on_fail, block_uncataloged, block_on_severity, is_enabled, min_staging_hours, max_artifact_age_days,
                       require_signature, predicates, created_at, updated_at
             "#,
         )
@@ -1555,6 +1561,7 @@ impl PolicyService {
         .bind(require_signature)
         .bind(&predicates)
         .bind(block_uncataloged)
+        .bind(block_on_severity)
         .fetch_one(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
@@ -1566,7 +1573,7 @@ impl PolicyService {
         let policies: Vec<ScanPolicy> = sqlx::query_as(
             r#"
             SELECT id, name, repository_id, max_severity, block_unscanned,
-                   block_on_fail, block_uncataloged, is_enabled, min_staging_hours, max_artifact_age_days,
+                   block_on_fail, block_uncataloged, block_on_severity, is_enabled, min_staging_hours, max_artifact_age_days,
                    require_signature, predicates, created_at, updated_at
             FROM scan_policies
             ORDER BY created_at DESC
@@ -1583,7 +1590,7 @@ impl PolicyService {
         sqlx::query_as::<_, ScanPolicy>(
             r#"
             SELECT id, name, repository_id, max_severity, block_unscanned,
-                   block_on_fail, block_uncataloged, is_enabled, min_staging_hours, max_artifact_age_days,
+                   block_on_fail, block_uncataloged, block_on_severity, is_enabled, min_staging_hours, max_artifact_age_days,
                    require_signature, predicates, created_at, updated_at
             FROM scan_policies
             WHERE id = $1
@@ -1626,6 +1633,7 @@ impl PolicyService {
             block_unscanned,
             block_on_fail,
             None,
+            None,
             is_enabled,
             min_staging_hours,
             max_artifact_age_days,
@@ -1635,8 +1643,8 @@ impl PolicyService {
         .await
     }
 
-    /// [`Self::update_policy`] with `block_uncataloged` (#4994); `None`
-    /// leaves it as it is.
+    /// [`Self::update_policy`] with `block_uncataloged` (#4994) and
+    /// `block_on_severity` (#7472); `None` leaves each as it is.
     #[allow(clippy::too_many_arguments)]
     pub async fn update_policy_with_uncataloged(
         &self,
@@ -1646,6 +1654,7 @@ impl PolicyService {
         block_unscanned: Option<bool>,
         block_on_fail: Option<bool>,
         block_uncataloged: Option<bool>,
+        block_on_severity: Option<bool>,
         is_enabled: Option<bool>,
         min_staging_hours: Option<i32>,
         max_artifact_age_days: Option<i32>,
@@ -1690,10 +1699,11 @@ impl PolicyService {
                 require_signature = COALESCE($9, require_signature),
                 predicates = COALESCE($10, predicates),
                 block_uncataloged = COALESCE($11, block_uncataloged),
+                block_on_severity = COALESCE($12, block_on_severity),
                 updated_at = NOW()
             WHERE id = $1
             RETURNING id, name, repository_id, max_severity, block_unscanned,
-                      block_on_fail, block_uncataloged, is_enabled, min_staging_hours, max_artifact_age_days,
+                      block_on_fail, block_uncataloged, block_on_severity, is_enabled, min_staging_hours, max_artifact_age_days,
                       require_signature, predicates, created_at, updated_at
             "#,
         )
@@ -1708,6 +1718,7 @@ impl PolicyService {
         .bind(require_signature)
         .bind(&predicates)
         .bind(block_uncataloged)
+        .bind(block_on_severity)
         .fetch_optional(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
@@ -3206,6 +3217,7 @@ mod tests {
             block_unscanned: true,
             block_on_fail: true,
             block_uncataloged: false,
+            block_on_severity: true,
             is_enabled: true,
             min_staging_hours: Some(24),
             max_artifact_age_days: Some(365),
@@ -3233,6 +3245,7 @@ mod tests {
             block_unscanned: false,
             block_on_fail: false,
             block_uncataloged: false,
+            block_on_severity: true,
             is_enabled: true,
             min_staging_hours: None,
             max_artifact_age_days: None,
@@ -3255,6 +3268,7 @@ mod tests {
             block_unscanned: true,
             block_on_fail: false,
             block_uncataloged: false,
+            block_on_severity: true,
             is_enabled: true,
             min_staging_hours: Some(48),
             max_artifact_age_days: None,
