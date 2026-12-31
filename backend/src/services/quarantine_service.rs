@@ -1809,6 +1809,106 @@ pub async fn release_cleared_scan_policy_hold(
     Ok(released)
 }
 
+/// The rows `a` that a scan policy holds. A deleted row counts when it is an
+/// OCI manifest's: its hold still applies to the image's other references
+/// (GHSA-x3pm-8w29-7whr).
+macro_rules! scan_policy_hold_sql {
+    () => {
+        concat!(
+            "(a.quarantine_status = 'quarantined' AND a.quarantine_until IS NULL \
+              AND a.quarantine_source = 'scan_policy' \
+              AND (NOT a.is_deleted OR (",
+            $crate::services::oci_manifests::trashed_hold_sql!(),
+            " AND ",
+            $crate::services::oci_migration_reindex::reindex_manifest_path_shape_sql!(),
+            ")))"
+        )
+    };
+}
+pub(crate) use scan_policy_hold_sql;
+
+/// Evaluate the enabled scan policies for one artifact that a policy holds, and
+/// release the hold when none of them refuses the bytes `checksum` (sha256 hex)
+/// any more. Returns whether a hold was released.
+///
+/// GHSA-mqh5-628r-f48r: evaluated and released under the artifact's grading
+/// lock, so a rescan that settles a new finding meanwhile is graded before this
+/// release or after it, not in between. The hold is kept when the lock, the
+/// evaluation or the write fails, and when the row no longer holds these bytes.
+/// `released_by` goes into the audit row.
+pub async fn release_scan_policy_hold_if_allowed(
+    db: &PgPool,
+    artifact_id: Uuid,
+    repository_id: Uuid,
+    checksum: &str,
+    actor: Option<Uuid>,
+    released_by: &str,
+) -> bool {
+    let mut grading = match Grading::begin(db, artifact_id).await {
+        Ok(grading) => grading,
+        Err(e) => {
+            tracing::warn!(%artifact_id, released_by, error = %e, "grading lock failed; hold kept");
+            return false;
+        }
+    };
+    // On the locked connection: no second pool connection while the lock is
+    // held. Graded on the bytes the release below requires the row to hold.
+    let evaluated = crate::services::policy_service::PolicyService::evaluate_artifact_on(
+        grading.conn(),
+        artifact_id,
+        repository_id,
+        Some(checksum),
+    )
+    .await;
+    let released = match evaluated {
+        Ok(result) if result.allowed => {
+            release_cleared_scan_policy_hold(
+                &mut grading,
+                artifact_id,
+                actor,
+                released_by,
+                checksum,
+            )
+            .await
+        }
+        Ok(_) => Ok(false),
+        Err(e) => Err(e),
+    };
+    match grading.finish(released).await {
+        Ok(released) => released,
+        Err(e) => {
+            tracing::warn!(%artifact_id, released_by, error = %e, "policy evaluation or release failed; hold kept");
+            false
+        }
+    }
+}
+
+/// How many holds [`scan_policy_holds_after`] returns at once.
+const SCAN_POLICY_HOLD_BATCH: i64 = 500;
+
+/// The next batch of artifacts that a scan policy holds in `repository_id`
+/// (`None`: in every repository), in id order after `after`: artifact,
+/// repository and sha256 hex of the bytes the row holds. Empty at the end.
+pub async fn scan_policy_holds_after(
+    db: &PgPool,
+    repository_id: Option<Uuid>,
+    after: Option<Uuid>,
+) -> Result<Vec<(Uuid, Uuid, String)>> {
+    sqlx::query_as(concat!(
+        "SELECT a.id, a.repository_id, LOWER(TRIM(a.checksum_sha256)) FROM artifacts a \
+         WHERE ($1::uuid IS NULL OR a.repository_id = $1) \
+           AND ($2::uuid IS NULL OR a.id > $2) AND ",
+        scan_policy_hold_sql!(),
+        " ORDER BY a.id LIMIT $3"
+    ))
+    .bind(repository_id)
+    .bind(after)
+    .bind(SCAN_POLICY_HOLD_BATCH)
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))
+}
+
 /// The scan-policy holds of the deleted rows of the OCI image `artifact_id`
 /// names, released when the policy allows a new scan of the same bytes `seen`
 /// (GHSA-x3pm-8w29-7whr): they still count for the image, and no new scan runs on

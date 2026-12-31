@@ -26,7 +26,12 @@ rescan that clears the findings, an acknowledgement (see
 [Acknowledging a finding](#acknowledging-a-finding)), or a policy change. The
 `403` body is the same neutral text the scan-policy gate already used
 ("Artifact download is blocked by the repository's scan policy"); it names no
-policy or finding. A Maven checksum (`.sha1`, `.md5`, `.sha256`, `.sha512`)
+policy or finding. After a scan policy is changed, disabled or deleted, the
+server re-evaluates the scan-policy holds in its scope in the background and
+releases those that no enabled policy refuses any more, each with a
+`QUARANTINE_RELEASED` audit row (`released_by: policy_change`). With many held
+files this takes a while. If the server restarts meanwhile, or for a hold left
+over from an older version, save a policy with the same scope again. A Maven checksum (`.sha1`, `.md5`, `.sha256`, `.sha512`)
 of a refused artifact answers `404`.
 
 ## Turning on the upload-time quarantine period

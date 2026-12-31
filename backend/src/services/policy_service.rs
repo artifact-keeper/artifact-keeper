@@ -1768,18 +1768,17 @@ impl PolicyService {
         Ok(())
     }
 
-    pub async fn delete_policy(&self, id: Uuid) -> Result<()> {
-        let result = sqlx::query("DELETE FROM scan_policies WHERE id = $1")
-            .bind(id)
-            .execute(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?;
-
-        if result.rows_affected() == 0 {
-            return Err(AppError::NotFound("Policy not found".to_string()));
-        }
-
-        Ok(())
+    /// Delete a policy. Returns the repository it applied to, `None` for a
+    /// global one.
+    pub async fn delete_policy(&self, id: Uuid) -> Result<Option<Uuid>> {
+        sqlx::query_scalar::<_, Option<Uuid>>(
+            "DELETE FROM scan_policies WHERE id = $1 RETURNING repository_id",
+        )
+        .bind(id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .ok_or_else(|| AppError::NotFound("Policy not found".to_string()))
     }
 }
 
