@@ -751,11 +751,12 @@ async fn require_visible_with(
         (ReadBaseline::Allow, _) => Ok(()),
         (ReadBaseline::Hidden, _) | (ReadBaseline::IfGranted, None) => Err(not_found()),
         // Per-repo authorization: a grant on this repo (or a global
-        // assignment) that carries `read`.
+        // assignment) that carries `read`. The set form checks membership
+        // and the requested action together in one pool turn (#6631).
         (ReadBaseline::IfGranted, Some(a)) => {
             if repo_service
-                .user_can_access_repo(
-                    repo.id,
+                .repo_ids_user_can_access(
+                    &[repo.id],
                     a.user_id,
                     // CONTENT (#3331). Every production caller of
                     // `require_visible` is a read of the repository's
@@ -769,6 +770,7 @@ async fn require_visible_with(
                     crate::services::repository_service::RepoAccess::READ,
                 )
                 .await?
+                .contains(&repo.id)
             {
                 Ok(())
             } else {
