@@ -1291,11 +1291,7 @@ impl AuditService {
         self.cleanup_as(retention_days, None).await
     }
 
-    pub(crate) async fn cleanup_as(
-        &self,
-        retention_days: i32,
-        actor: Option<Uuid>,
-    ) -> Result<u64> {
+    pub(crate) async fn cleanup_as(&self, retention_days: i32, actor: Option<Uuid>) -> Result<u64> {
         if retention_days <= 0 {
             return Ok(0);
         }
