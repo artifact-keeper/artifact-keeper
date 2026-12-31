@@ -2954,8 +2954,8 @@ impl ArtifactService {
         Ok((artifact, artifact_info))
     }
 
-    async fn lookup_download(
-        db: &PgPool,
+    async fn lookup_download<'e>(
+        db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
         repository_id: Uuid,
         path: &str,
     ) -> Result<Option<Artifact>> {
@@ -2988,10 +2988,15 @@ impl ArtifactService {
     ) -> Result<Option<PreparedDownload>> {
         use crate::services::{oci_manifests, quarantine_service as qs};
 
-        let Some(artifact) = Self::lookup_download(db, repository_id, path).await? else {
+        let mut conn = db
+            .acquire()
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        let Some(artifact) = Self::lookup_download(&mut *conn, repository_id, path).await? else {
             return Ok(None);
         };
         if oci_manifests::is_manifest_path(path) {
+            drop(conn);
             oci_manifests::enforce_path_download_gate(db, artifact.id, path).await?;
         } else {
             let row = qs::GateRow {
@@ -3000,9 +3005,7 @@ impl ArtifactService {
                 quarantine_status: artifact.quarantine_status.as_deref(),
                 quarantine_until: artifact.quarantine_until,
             };
-            qs::enforce_download_gate_rows(db, &[row])
-                .await
-                .map_err(|(_, e)| e)?;
+            qs::enforce_selected_download_gate(db, conn, &row).await?;
         }
         Ok(Some(PreparedDownload(artifact)))
     }
@@ -8017,6 +8020,74 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("seed artifact returning id")
+    }
+
+    #[tokio::test]
+    async fn single_connection_downloads_recheck_policy_and_release_before_refusal_6631() {
+        use crate::api::handlers::test_db_helpers::Fixture;
+
+        let Some(fx) = Fixture::setup("local", "generic").await else {
+            return;
+        };
+        let repo = fx.repo_id;
+        let id = seed_dl_artifact(&fx.pool, repo, "data.bin").await;
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect_with(fx.pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let select = || ArtifactService::prepare_path_download(&db, repo, "data.bin");
+        assert!(select().await.unwrap().is_some());
+
+        // The policy was enabled after the first read. All readers must
+        // reject unscanned content, even with a single shared connection.
+        sqlx::query(
+            "INSERT INTO scan_policies (name, repository_id, max_severity, block_unscanned, \
+             block_on_fail, is_enabled) VALUES ($1, $2, 'high', true, true, true)",
+        )
+        .bind(format!("download-{repo}"))
+        .bind(repo)
+        .execute(&db)
+        .await
+        .unwrap();
+        for result in futures::future::join_all((0..12).map(|_| select())).await {
+            assert!(matches!(result, Err(AppError::Authorization(_))));
+        }
+
+        // A hold without a recorded source consults the live policy (403).
+        // A timed upload hold answers 409 even under that same policy.
+        // Both refusal paths may need a checkout on this single-slot pool.
+        sqlx::query(
+            "UPDATE artifacts SET quarantine_status = 'quarantined', quarantine_source = NULL, \
+             quarantine_until = NOW() + INTERVAL '1 hour' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(matches!(select().await, Err(AppError::Authorization(_))));
+        sqlx::query("UPDATE artifacts SET quarantine_source = 'upload' WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(matches!(select().await, Err(AppError::Conflict(_))));
+        sqlx::query("DELETE FROM scan_policies WHERE repository_id = $1")
+            .bind(repo)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE artifacts SET quarantine_status = 'released' WHERE id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        for result in futures::future::join_all((0..12).map(|_| select())).await {
+            assert_eq!(result.unwrap().unwrap().artifact().id, id);
+        }
+        db.close().await;
+        fx.teardown().await;
     }
 
     #[tokio::test]

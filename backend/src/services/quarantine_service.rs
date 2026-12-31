@@ -2456,6 +2456,28 @@ pub async fn enforce_download_gate_rows(
     Ok(())
 }
 
+/// Keep the lookup checkout for the live policy read. Return it before
+/// any code that might need another checkout, including refusal refinement.
+pub(crate) async fn enforce_selected_download_gate(
+    db: &PgPool,
+    mut conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    row: &GateRow<'_>,
+) -> Result<()> {
+    if let Err(e) = check_download_allowed(row.quarantine_status, row.quarantine_until, Utc::now())
+    {
+        drop(conn);
+        return Err(refine_hold_refusal(db, row.artifact_id, row.repository_id, e).await);
+    }
+    let applies = scan_policy_applies_on(&mut conn, row.repository_id)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    drop(conn);
+    if applies {
+        enforce_scan_policy_gate(db, row.artifact_id, row.repository_id).await?;
+    }
+    Ok(())
+}
+
 /// Whether any enabled scan policy (repository-specific or global) applies to
 /// `repository_id`: the predicate `PolicyService::evaluate_artifact` loads its
 /// policies with.

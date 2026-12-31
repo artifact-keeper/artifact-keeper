@@ -32785,7 +32785,7 @@ mod tests {
             .expect("download_artifact local-serve must respond");
         let checkouts = count.load(Ordering::SeqCst);
         assert!(
-            (1..=4).contains(&checkouts),
+            (1..=3).contains(&checkouts),
             "hosted GET made {checkouts} checkouts before headers"
         );
         let status = resp.status();
