@@ -19,7 +19,8 @@ use crate::models::user::{AuthProvider, User};
 use crate::services::audit_export::details as audit_details;
 use crate::services::audit_service::{
     api_token_mint_audit_entry, audit_fire_and_forget, password_change_audit_entry,
-    sessions_invalidated_audit_entry, AuditAction, AuditEntry, ResourceType,
+    sessions_invalidated_audit_entry, totp_reset_audit_entry, AuditAction, AuditEntry,
+    ResourceType,
 };
 use crate::services::auth_service::{
     invalidate_user_token_cache_entries, invalidate_user_tokens, AuthService,
@@ -121,7 +122,8 @@ pub fn self_router() -> Router<SharedState> {
         )
 }
 
-/// Admin-only password administration routes (reset, force-change).
+/// Admin-only credential administration routes (password reset and
+/// force-change, TOTP reset).
 ///
 /// These remain behind `admin_middleware` because they let an
 /// administrator mutate someone else's credentials without proving
@@ -132,6 +134,7 @@ pub fn admin_password_router() -> Router<SharedState> {
     Router::new()
         .route("/:id/password/reset", post(reset_password))
         .route("/:id/force-password-change", post(force_password_change))
+        .route("/:id/totp/reset", post(reset_totp))
 }
 
 #[derive(Debug, Deserialize, IntoParams, ToSchema)]
@@ -1720,6 +1723,95 @@ pub async fn reset_password(
     }))
 }
 
+/// Turn off two-factor authentication for another user (admin only)
+///
+/// For a user who lost the authenticator and the backup codes. Removes the
+/// secret and the backup codes and ends the user's sessions; the user can enrol
+/// again after the next sign-in. Accepts only an interactive sign-in session:
+/// together with a password reset this takes over an account, so an API token
+/// must not be enough.
+#[utoipa::path(
+    post,
+    path = "/{id}/totp/reset",
+    context_path = "/api/v1/users",
+    tag = "users",
+    operation_id = "reset_user_totp",
+    params(
+        ("id" = Uuid, Path, description = "User ID"),
+    ),
+    responses(
+        (status = 200, description = "Two-factor authentication turned off for the user"),
+        (status = 400, description = "Own account, or TOTP is not enabled for the user", body = crate::api::openapi::ErrorResponse),
+        (status = 403, description = "Not an administrator, or not an interactive sign-in session (API token or other credential)", body = crate::api::openapi::ErrorResponse),
+        (status = 404, description = "User not found", body = crate::api::openapi::ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn reset_totp(
+    State(state): State<SharedState>,
+    Extension(auth): Extension<AuthExtension>,
+    Path(id): Path<Uuid>,
+) -> Result<()> {
+    auth.require_admin()?;
+    // `admin_middleware` sets no `InteractiveSession` marker, but it records
+    // the one kind of JWT only that marker tells apart from a sign-in.
+    let exchanged = crate::api::middleware::request_span::presented_exchanged_jwt();
+    auth.require_interactive_session(!exchanged, "Resetting TOTP")?;
+
+    // One's own 2FA goes through `/auth/totp/disable`, which asks for the code.
+    if auth.user_id == id {
+        return Err(AppError::Validation(
+            "Cannot reset your own two-factor authentication. Disable it in your profile instead."
+                .to_string(),
+        ));
+    }
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    let enabled: bool =
+        sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?
+            .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+    if !enabled {
+        return Err(AppError::Validation("TOTP is not enabled".to_string()));
+    }
+    super::totp::clear_totp(&mut tx, id).await?;
+    // The stored watermark that ends the user's sessions on every replica, as
+    // `password_changed_at` does for a password reset. `totp_verified_at`, the
+    // one enabling TOTP moves, was just cleared.
+    sqlx::query("UPDATE users SET privileges_changed_at = NOW(), updated_at = NOW() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+    // Same session handling as `reset_password`.
+    invalidate_user_token_cache_entries(id);
+    invalidate_user_tokens(id);
+    let auth_service = AuthService::new(state.db.clone(), Arc::new(state.config.clone()));
+    if let Err(e) = auth_service.revoke_all_refresh_token_families(id).await {
+        tracing::warn!(user_id = %id, error = %e, "Failed to revoke refresh-token families after TOTP reset");
+    }
+
+    audit_fire_and_forget(state.db.clone(), totp_reset_audit_entry(id, auth.user_id)).await;
+    audit_fire_and_forget(
+        state.db.clone(),
+        sessions_invalidated_audit_entry(id, auth.user_id, "totp_reset"),
+    )
+    .await;
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Password history helpers
 // ---------------------------------------------------------------------------
@@ -2061,6 +2153,7 @@ pub async fn change_current_user_password(
         change_password,
         reset_password,
         force_password_change,
+        reset_totp,
         get_current_user_record,
         list_current_user_tokens,
         create_current_user_api_token,
