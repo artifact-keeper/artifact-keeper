@@ -548,7 +548,7 @@ pub(crate) fn resolve_version_selector(
 /// the prior state must be captured first for idempotency and
 /// backfill-on-write.
 #[derive(Debug, sqlx::FromRow)]
-struct PriorHeadRow {
+pub(crate) struct PriorHeadRow {
     name: String,
     version: Option<String>,
     size_bytes: i64,
@@ -1911,11 +1911,6 @@ impl ArtifactService {
         commit_metadata: Option<CommitMetadata<'_>>,
         replicated_indexed_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<Artifact> {
-        // #2367: for versioning-enabled Generic/Mlmodel repos, capture the
-        // pre-upsert HEAD state so the history append below can (a) stay
-        // idempotent on identical-bytes re-uploads and (b) backfill the
-        // pre-existing HEAD as revision 1 on the first versioned write to a
-        // coordinate that predates the feature.
         let versioning_active = repo_for_upload
             .as_ref()
             .is_some_and(|r| versioning_applies(&r.format, r.versioning_enabled));
@@ -1924,21 +1919,6 @@ impl ArtifactService {
         let safetensors_eligible = repo_for_upload.as_ref().is_some_and(|r| {
             crate::formats::mlmodel::safetensors_metadata_eligible(&r.format, path)
         });
-        let prior_head = if versioning_active {
-            sqlx::query_as::<_, PriorHeadRow>(
-                "SELECT name, version, size_bytes, checksum_sha256, checksum_sha1, \
-                        checksum_md5, content_type, storage_key, uploaded_by \
-                 FROM artifacts \
-                 WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
-            )
-            .bind(repository_id)
-            .bind(path)
-            .fetch_optional(&self.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?
-        } else {
-            None
-        };
 
         // #6525: a hosted conda package's upload hold, applied in the row's
         // own transaction below (`index_time::settle_written_row`). Only read
@@ -1988,6 +1968,16 @@ impl ArtifactService {
             // if this upload orphaned it, storage GC reclaims it.
             return Err(denial.into_error());
         }
+
+        // #2367: for versioning-enabled Generic/Mlmodel repos, capture the
+        // pre-upsert HEAD state so the history append below can (a) stay
+        // idempotent on identical-bytes re-uploads and (b) backfill a
+        // pre-existing HEAD that no revision records.
+        let prior_head = if versioning_active {
+            Self::lock_prior_head(&mut tx, repository_id, path).await?
+        } else {
+            None
+        };
 
         // #4186: a conditional write re-evaluates its precondition here, with
         // the target row (live or tombstone) locked, so the decision and the
@@ -2551,20 +2541,43 @@ impl ArtifactService {
         Ok(artifact)
     }
 
+    /// Read the live HEAD at a coordinate, locked for the rest of `tx`, before
+    /// an upsert overwrites it: the `prior_head` of
+    /// [`Self::record_version_in_tx`].
+    pub(crate) async fn lock_prior_head(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        repository_id: Uuid,
+        path: &str,
+    ) -> Result<Option<PriorHeadRow>> {
+        sqlx::query_as::<_, PriorHeadRow>(
+            "SELECT name, version, size_bytes, checksum_sha256, checksum_sha1, \
+                    checksum_md5, content_type, storage_key, uploaded_by \
+             FROM artifacts \
+             WHERE repository_id = $1 AND path = $2 AND is_deleted = false \
+             FOR UPDATE",
+        )
+        .bind(repository_id)
+        .bind(path)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
     /// Append an immutable revision for a freshly-upserted HEAD artifact
     /// (#2367). Only called for versioning-enabled Generic/Mlmodel repos.
     ///
     /// * Idempotency: when the incoming bytes hash identically to the prior
     ///   HEAD, no new revision is created (retract/republish stays a no-op).
-    /// * Backfill-on-write: the first versioned upload over a HEAD that
-    ///   predates the feature (zero `artifact_versions` rows) records that
-    ///   prior HEAD as revision 1 before appending the new upload.
+    /// * Backfill-on-write: a prior HEAD that no revision records is recorded
+    ///   before the new upload is appended. It predates the feature, or was
+    ///   uploaded in chunks before those were recorded (#7653), possibly over
+    ///   a coordinate that already had revisions.
     ///
     /// Runs in the transaction that upserted the HEAD row (#6383), so the
     /// revision commits with it or not at all. That transaction holds the
     /// HEAD row's lock, which serializes concurrent uploads to one coordinate
     /// here, so `MAX(revision) + 1` is not raced by another upload.
-    async fn record_version_in_tx(
+    pub(crate) async fn record_version_in_tx(
         tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
         artifact: &Artifact,
         prior_head: Option<PriorHeadRow>,
@@ -2581,19 +2594,20 @@ impl ArtifactService {
             }
         }
 
-        let current_max: Option<i32> = sqlx::query_scalar::<_, Option<i32>>(
-            "SELECT MAX(revision) FROM artifact_versions \
-             WHERE repository_id = $1 AND path = $2",
-        )
-        .bind(artifact.repository_id)
-        .bind(&artifact.path)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?;
-
-        // Backfill-on-write: preserve the pre-feature HEAD as revision 1.
-        if current_max.is_none() {
-            if let Some(prior) = prior_head {
+        // Backfill-on-write: preserve a HEAD that no revision records.
+        if let Some(prior) = prior_head {
+            let recorded = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM artifact_versions \
+                 WHERE repository_id = $1 AND path = $2 \
+                   AND LOWER(checksum_sha256) = LOWER($3))",
+            )
+            .bind(artifact.repository_id)
+            .bind(&artifact.path)
+            .bind(prior.checksum_sha256.trim())
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+            if !recorded {
                 Self::insert_revision_row(
                     tx,
                     artifact.repository_id,
