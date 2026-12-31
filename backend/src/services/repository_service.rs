@@ -1237,6 +1237,70 @@ pub struct RepositoryService {
     search_service: Option<Arc<OpenSearchService>>,
 }
 
+/// `desired`, the member list a caller sent, plus the `current` members (in
+/// priority order) it leaves out and the caller cannot see (#7693).
+///
+/// Such a member keeps its place: it stays behind the members that came before
+/// it and are still wanted, by number, so swapping two members around it leaves
+/// it between them. The supplied priorities are kept wherever they leave room
+/// for it, and the ones after it move up just enough where they do not. With
+/// nothing to keep, the result is `desired`.
+fn keep_unseen_members(
+    current: &[(Uuid, i32)],
+    desired: &[(Uuid, i32)],
+    visible: &[Uuid],
+) -> Vec<(Uuid, i32)> {
+    // (wanted members before it, id, priority) of each member to keep.
+    let mut kept: Vec<(usize, Uuid, i32)> = Vec::new();
+    let mut wanted_before = 0;
+    for (id, priority) in current {
+        if desired.iter().any(|(wanted, _)| wanted == id) {
+            wanted_before += 1;
+        } else if !visible.contains(id) {
+            kept.push((wanted_before, *id, *priority));
+        }
+    }
+    if kept.is_empty() {
+        return desired.to_vec();
+    }
+
+    let mut ordered = desired.to_vec();
+    ordered.sort_by_key(|(_, priority)| *priority);
+    let mut result: Vec<(Uuid, i32)> = Vec::with_capacity(ordered.len() + kept.len());
+
+    // Ahead of every supplied member: below the first supplied priority.
+    let leading = kept.iter().take_while(|(before, ..)| *before == 0).count();
+    let mut below = ordered.first().map(|(_, first)| *first);
+    for (_, id, priority) in kept[..leading].iter().rev() {
+        let priority = below.map_or(*priority, |b| (*priority).min(b.saturating_sub(1)));
+        below = below.map(|_| priority);
+        result.push((*id, priority));
+    }
+    result.reverse();
+
+    let mut behind = kept[leading..].iter().peekable();
+    let mut wanted_seen = 0;
+    let mut shift = 0_i32;
+    let mut floor = i32::MIN;
+    for (id, supplied) in ordered {
+        let mut priority = supplied.saturating_add(shift);
+        if priority < floor {
+            shift = shift.saturating_add(floor.saturating_sub(priority));
+            priority = floor;
+        }
+        result.push((id, priority));
+        if current.iter().any(|(member, _)| *member == id) {
+            wanted_seen += 1;
+        }
+        while let Some((_, unseen, _)) = behind.next_if(|(before, ..)| *before <= wanted_seen) {
+            priority = priority.saturating_add(1);
+            result.push((*unseen, priority));
+            floor = priority.saturating_add(1);
+        }
+    }
+    result
+}
+
 impl RepositoryService {
     /// Create a new repository service
     pub fn new(db: PgPool) -> Self {
@@ -2936,6 +3000,11 @@ impl RepositoryService {
     /// removal arm is covered by
     /// `test_set_virtual_members_edits_after_create_2785`.
     ///
+    /// `visible` is the current members the caller can see. Only those are
+    /// removed by leaving them out of `desired`: the caller cannot know that it
+    /// left out any other, so such a member stays, in its place among the rest
+    /// ([`keep_unseen_members`], #7693).
+    ///
     /// Caller-side authorization (repo-admin on the virtual parent +
     /// token-scope / cycle / format checks per member) is enforced by the
     /// handler before this runs.
@@ -2943,10 +3012,8 @@ impl RepositoryService {
         &self,
         virtual_repo_id: Uuid,
         desired: &[(Uuid, i32)],
+        visible: &[Uuid],
     ) -> Result<()> {
-        let member_ids: Vec<Uuid> = desired.iter().map(|(id, _)| *id).collect();
-        let priorities: Vec<i32> = desired.iter().map(|(_, p)| *p).collect();
-
         let mut tx = self
             .db
             .begin()
@@ -2958,6 +3025,18 @@ impl RepositoryService {
             .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+
+        let current: Vec<(Uuid, i32)> = sqlx::query_as(
+            "SELECT member_repo_id, priority FROM virtual_repo_members \
+             WHERE virtual_repo_id = $1 ORDER BY priority",
+        )
+        .bind(virtual_repo_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+        let desired = keep_unseen_members(&current, desired, visible);
+        let member_ids: Vec<Uuid> = desired.iter().map(|(id, _)| *id).collect();
+        let priorities: Vec<i32> = desired.iter().map(|(_, p)| *p).collect();
 
         // Remove members that are no longer in the desired set. `<> ALL($2)`
         // over an empty array is TRUE for every row, so an empty desired set
@@ -4296,6 +4375,43 @@ mod action_gate_structural_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7693: members the caller cannot see keep their place; without any, the
+    /// supplied list is the result.
+    #[test]
+    fn keep_unseen_members_keeps_their_place_7693() {
+        let [a, b, c, x, y] = [1, 2, 3, 4, 5].map(Uuid::from_u128);
+        let current = [(x, 1), (a, 2), (y, 3), (b, 4)];
+        let seen = [a, b];
+
+        // All visible: exactly what was sent, whatever it leaves out.
+        assert_eq!(
+            keep_unseen_members(&current, &[(b, 7), (a, 7)], &[a, b, x, y]),
+            [(b, 7), (a, 7)]
+        );
+        // Swapped around y, with no room for it between 1 and 2.
+        assert_eq!(
+            keep_unseen_members(&current, &[(b, 1), (a, 2)], &seen),
+            [(x, 0), (b, 1), (y, 2), (a, 3)]
+        );
+        // Sent back as listed: nothing changes.
+        assert_eq!(
+            keep_unseen_members(&current, &[(a, 2), (b, 4)], &seen),
+            current
+        );
+        // A visible member removed and another added.
+        assert_eq!(
+            keep_unseen_members(&current, &[(b, 1), (c, 2)], &seen),
+            [(x, -1), (y, 0), (b, 1), (c, 2)]
+        );
+        // Everything visible removed.
+        assert_eq!(keep_unseen_members(&current, &[], &seen), [(x, 1), (y, 3)]);
+        // A hidden member the caller names is theirs to place.
+        assert_eq!(
+            keep_unseen_members(&[(x, 1), (a, 2)], &[(a, 1), (x, 2)], &[a]),
+            [(a, 1), (x, 2)]
+        );
+    }
 
     struct Rng(u64);
     impl Rng {
@@ -8417,10 +8533,12 @@ mod tests {
                 .expect("add a");
 
             let ids = |repos: &[Repository]| repos.iter().map(|r| r.id).collect::<Vec<_>>();
+            // The caller sees every member, so each call is a full replace.
+            let visible = [a.id, b.id, c.id];
 
             // Edit: add B and reprioritise A. get_virtual_members orders by priority.
             service
-                .set_virtual_members(virt.id, &[(a.id, 5), (b.id, 2)])
+                .set_virtual_members(virt.id, &[(a.id, 5), (b.id, 2)], &visible)
                 .await
                 .expect("reconcile add");
             assert_eq!(
@@ -8434,7 +8552,7 @@ mod tests {
             // C is absent from the request, so C must be removed: a caller
             // that sends a subset to reorder loses the members it omitted.
             service
-                .set_virtual_members(virt.id, &[(a.id, 1), (b.id, 2), (c.id, 3)])
+                .set_virtual_members(virt.id, &[(a.id, 1), (b.id, 2), (c.id, 3)], &visible)
                 .await
                 .expect("reconcile to A, B, C");
             assert_eq!(
@@ -8444,7 +8562,7 @@ mod tests {
             );
 
             service
-                .set_virtual_members(virt.id, &[(a.id, 1), (b.id, 2)])
+                .set_virtual_members(virt.id, &[(a.id, 1), (b.id, 2)], &visible)
                 .await
                 .expect("reconcile to the partial list A, B");
             let after_partial = service.get_virtual_members(virt.id).await.expect("list");
@@ -8461,7 +8579,7 @@ mod tests {
 
             // Edit: replace the whole set with C only (removes A and B).
             service
-                .set_virtual_members(virt.id, &[(c.id, 1)])
+                .set_virtual_members(virt.id, &[(c.id, 1)], &visible)
                 .await
                 .expect("reconcile replace");
             assert_eq!(
@@ -8472,7 +8590,7 @@ mod tests {
 
             // Edit: empty set clears every member.
             service
-                .set_virtual_members(virt.id, &[])
+                .set_virtual_members(virt.id, &[], &visible)
                 .await
                 .expect("reconcile empty");
             assert!(
