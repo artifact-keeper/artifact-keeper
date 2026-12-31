@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::models::sbom::PolicyAction;
 use crate::models::security::ScanPolicy;
-use crate::services::policy_service::{PolicyService, ALLOWED_MAX_SEVERITIES};
+use crate::services::policy_service::{severities_at_or_above, PolicyService};
 use crate::services::scan_state::{ScanState, ScanStateRow, SCAN_STATE_SQL};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -424,49 +424,41 @@ fn build_cve_summary(scan: ScanRow, open_cves: Vec<String>) -> CveSummary {
     }
 }
 
-/// Evaluate CVE counts against a severity threshold, returning violations for
-/// any severity level that exceeds the implied limit.
+/// Evaluate CVE counts against a severity threshold, returning a violation for
+/// each severity at or above it that has findings.
 fn evaluate_cve_thresholds(
     summary: &CveSummary,
     max_severity: &str,
     block_on_fail: bool,
 ) -> Vec<PolicyViolation> {
-    let (max_critical, max_high, max_medium) = match max_severity.to_lowercase().as_str() {
-        "critical" => (0, i32::MAX, i32::MAX),
-        "high" => (0, 0, i32::MAX),
-        "medium" | "low" => (0, 0, 0),
-        _ => (0, 0, i32::MAX),
-    };
-
-    let checks: &[(&str, i32, i32)] = &[
-        ("critical", summary.critical_count, max_critical),
-        ("high", summary.high_count, max_high),
-        ("medium", summary.medium_count, max_medium),
-    ];
-
-    checks
-        .iter()
-        .filter(|(_, count, max)| count > max)
-        .map(|(severity, count, max)| PolicyViolation {
-            rule: "cve-severity-threshold".to_string(),
-            severity: severity.to_string(),
-            message: format!(
-                "Found {} {} vulnerabilities (max allowed: {})",
-                count,
-                if *severity == "high" {
-                    "high severity"
-                } else {
-                    severity
-                },
-                max
-            ),
-            details: Some(serde_json::json!({
-                "count": count,
-                "max_allowed": max,
-                "block_on_fail": block_on_fail
-            })),
-        })
-        .collect()
+    let refused = severities_at_or_above(max_severity);
+    [
+        ("critical", summary.critical_count),
+        ("high", summary.high_count),
+        ("medium", summary.medium_count),
+        ("low", summary.low_count),
+    ]
+    .into_iter()
+    .filter(|(severity, count)| *count > 0 && refused.contains(severity))
+    .map(|(severity, count)| PolicyViolation {
+        rule: "cve-severity-threshold".to_string(),
+        severity: severity.to_string(),
+        message: format!(
+            "Found {} {} vulnerabilities (max allowed: 0)",
+            count,
+            if severity == "high" {
+                "high severity"
+            } else {
+                severity
+            },
+        ),
+        details: Some(serde_json::json!({
+            "count": count,
+            "max_allowed": 0,
+            "block_on_fail": block_on_fail
+        })),
+    })
+    .collect()
 }
 
 /// Evaluate age-based promotion gates, returning violations when the artifact
@@ -1198,11 +1190,11 @@ struct ScanPolicyConfig {
 /// the strictest value of each setting. `None` when no policy applies. Their
 /// predicates are evaluated per policy (`evaluate_policy_predicates`).
 fn strictest_policy(policies: &[ScanPolicy]) -> Option<ScanPolicyConfig> {
-    // `ALLOWED_MAX_SEVERITIES` runs from the loosest threshold to the strictest.
+    // The strictest threshold is the one that refuses the most severities.
     let max_severity = policies
         .iter()
         .map(|p| p.max_severity.as_str())
-        .max_by_key(|severity| ALLOWED_MAX_SEVERITIES.iter().position(|s| s == severity))?;
+        .max_by_key(|severity| severities_at_or_above(severity).len())?;
     Some(ScanPolicyConfig {
         max_severity: max_severity.to_string(),
         block_unscanned: policies.iter().any(|p| p.block_unscanned),
@@ -1365,7 +1357,6 @@ mod tests {
             open_cves: vec![],
         };
 
-        // medium/low threshold: max_critical=0, max_high=0, max_medium=0
         let violations = evaluate_cve_thresholds(&summary, "medium", true);
         assert_eq!(violations.len(), 3);
 
@@ -1375,8 +1366,9 @@ mod tests {
         assert!(severities.contains(&"medium"));
     }
 
+    /// #7712: the "low" threshold counts low findings too; "medium" does not.
     #[test]
-    fn test_cve_threshold_low_same_as_medium() {
+    fn test_cve_threshold_low_counts_low_findings_7712() {
         let summary = CveSummary {
             critical_count: 1,
             high_count: 1,
@@ -1386,9 +1378,14 @@ mod tests {
             open_cves: vec![],
         };
 
-        // "low" maps to same thresholds as "medium": (0, 0, 0)
-        let violations = evaluate_cve_thresholds(&summary, "low", false);
-        assert_eq!(violations.len(), 3);
+        let severities = |max_severity: &str| -> Vec<String> {
+            evaluate_cve_thresholds(&summary, max_severity, false)
+                .into_iter()
+                .map(|v| v.severity)
+                .collect()
+        };
+        assert_eq!(severities("low"), ["critical", "high", "medium", "low"]);
+        assert_eq!(severities("medium"), ["critical", "high", "medium"]);
     }
 
     #[test]
@@ -1402,11 +1399,8 @@ mod tests {
             open_cves: vec![],
         };
 
-        // Unknown max_severity string defaults to (0, 0, i32::MAX)
+        // An unknown max_severity counts every severity, as on the download gate.
         let violations = evaluate_cve_thresholds(&summary, "foobar", true);
-        // critical=1 > max_critical=0 => violation
-        // high=1 > max_high=0 => violation
-        // medium=0 <= i32::MAX => no violation
         assert_eq!(violations.len(), 2);
     }
 
@@ -1445,7 +1439,6 @@ mod tests {
             open_cves: vec![],
         };
 
-        // The function uses .to_lowercase() on max_severity
         let violations = evaluate_cve_thresholds(&summary, "CRITICAL", true);
         assert_eq!(violations.len(), 1);
 
@@ -1529,7 +1522,6 @@ mod tests {
 
     #[test]
     fn test_cve_threshold_critical_only_checks_critical() {
-        // "critical" threshold: (0, i32::MAX, i32::MAX)
         // Only critical CVEs cause violations
         let summary = CveSummary {
             critical_count: 0,
@@ -3079,6 +3071,78 @@ mod tests {
             .execute(&pool)
             .await;
         assert_eq!(refused, [true, true, true]);
+    }
+
+    /// #7712: for every threshold, the promotion gate reports a finding exactly
+    /// when the download gate refuses it. Low and medium ones only warn there.
+    #[tokio::test]
+    async fn promotion_counts_the_findings_a_download_is_refused_for_7712() {
+        let Some(pool) = sig_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let svc = PromotionPolicyService::new(pool.clone());
+        let repo = seed_repo(&pool).await;
+        sqlx::query(
+            "INSERT INTO scan_policies \
+                (name, repository_id, max_severity, block_unscanned, block_on_fail, \
+                 is_enabled, require_signature) \
+             VALUES ($1, $2, 'low', false, false, true, false)",
+        )
+        .bind(format!("7712-{repo}"))
+        .bind(repo)
+        .execute(&pool)
+        .await
+        .expect("seed policy");
+
+        let mut decisions = Vec::new();
+        for severity in ["critical", "high", "medium", "low", "info"] {
+            let artifact = seed_artifact(&pool, repo).await;
+            let scan = seed_scan_with_counts(&pool, artifact, repo, "grype", 0, 0, None, 60).await;
+            sqlx::query(
+                "INSERT INTO scan_findings (scan_result_id, artifact_id, severity, title, source) \
+                 VALUES ($1, $2, $3, 'seeded', 'test')",
+            )
+            .bind(scan)
+            .bind(artifact)
+            .bind(severity)
+            .execute(&pool)
+            .await
+            .expect("seed finding");
+            for threshold in ["critical", "high", "medium", "low"] {
+                sqlx::query("UPDATE scan_policies SET max_severity = $2 WHERE repository_id = $1")
+                    .bind(repo)
+                    .bind(threshold)
+                    .execute(&pool)
+                    .await
+                    .expect("set the threshold");
+                let promotion = svc
+                    .evaluate_artifact(artifact, repo)
+                    .await
+                    .expect("promotion gate");
+                let download = PolicyService::new(pool.clone())
+                    .evaluate_artifact(artifact, repo)
+                    .await
+                    .expect("download gate");
+                decisions.push((
+                    format!("{severity} finding, threshold {threshold}"),
+                    promotion.passed,
+                    download.allowed,
+                    promotion.action,
+                ));
+            }
+        }
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+
+        for (case, promotion, download, _) in &decisions {
+            assert_eq!(promotion, download, "{case}");
+        }
+        let (case, passed, _, action) = &decisions[15];
+        assert_eq!(case, "low finding, threshold low");
+        assert_eq!((*passed, *action), (false, PolicyAction::Warn));
     }
 
     /// #7713: `block_on_fail` refuses a promotion on the failed scan the
