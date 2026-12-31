@@ -85,8 +85,8 @@ type Config struct {
 	// walk than a registry image pull.
 	FsScanTimeout time.Duration
 	// FsMaxUploadBytes caps the tar workspace body accepted by
-	// POST /api/v1/filesystem/scan. The body is an UNCOMPRESSED tar, so this
-	// also bounds the extracted tree (no decompression amplification).
+	// POST /api/v1/filesystem/scan, and the total size of the files
+	// extracted from it.
 	FsMaxUploadBytes int64
 	// MaxConcurrentScans (SCANNER_MAX_CONCURRENT_SCANS) bounds how many trivy
 	// scans (image and filesystem together) run at once in this adapter

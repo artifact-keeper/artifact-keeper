@@ -14,6 +14,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,19 +49,22 @@ type FsScanResult struct {
 //     at its own path);
 //   - any other entry type is an error. Skipping it would leave a file out of
 //     the scan, and the scan would look clean;
-//   - the stream is size-bounded upstream by http.MaxBytesReader, and since
-//     the tar is uncompressed the extracted tree cannot exceed the body cap.
+//   - the file contents may not exceed maxBytes in total. The cap on the body
+//     does not bound them: a sparse entry of a few bytes can stand for a file
+//     of any size.
 //
 // It extracts everything, as before #5943; the handler calls
 // untarWorkspaceOpts so registry partition mode can drop a root .git.
 func untarWorkspace(r io.Reader, dst string) error {
-	return untarWorkspaceOpts(r, dst, false)
+	return untarWorkspaceOpts(r, dst, false, math.MaxInt64)
 }
 
 // untarWorkspaceOpts is untarWorkspace; with dropRootGit (registry partition
-// mode, #5943) a root .git is not extracted.
-func untarWorkspaceOpts(r io.Reader, dst string, dropRootGit bool) error {
+// mode, #5943) a root .git is not extracted. More than maxBytes of file
+// content is an *http.MaxBytesError, as for a body over the cap.
+func untarWorkspaceOpts(r io.Reader, dst string, dropRootGit bool, maxBytes int64) error {
 	tr := tar.NewReader(r)
+	remaining := maxBytes
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -94,6 +99,11 @@ func untarWorkspaceOpts(r io.Reader, dst string, dropRootGit bool) error {
 		// Backends before the whole-file upload send a file with holes as a GNU
 		// sparse entry; the reader fills the holes with zeros.
 		case tar.TypeReg, tar.TypeGNUSparse:
+			// hdr.Size counts the holes, and the reader returns no more than it.
+			if hdr.Size > remaining {
+				return fmt.Errorf("extract %q: %w", name, &http.MaxBytesError{Limit: maxBytes})
+			}
+			remaining -= hdr.Size
 			if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 				return fmt.Errorf("create parent of %q: %w", name, err)
 			}
@@ -101,8 +111,6 @@ func untarWorkspaceOpts(r io.Reader, dst string, dropRootGit bool) error {
 			if err != nil {
 				return fmt.Errorf("create file %q: %w", name, err)
 			}
-			// The body reader is already capped by MaxBytesReader; no per-file
-			// LimitReader is needed on top of an uncompressed stream.
 			if _, err := io.Copy(f, tr); err != nil { //nolint:gosec
 				f.Close()
 				return fmt.Errorf("write file %q: %w", name, err)
