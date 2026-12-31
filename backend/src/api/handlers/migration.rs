@@ -451,6 +451,9 @@ pub struct AssessmentResult {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct RepositoryAssessment {
+    /// Live target state at assessment read time, only for administrators.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<DestinationPreview>,
     pub key: String,
     #[serde(rename = "type")]
     pub repo_type: String,
@@ -1927,6 +1930,71 @@ async fn run_assessment(
     Ok((StatusCode::ACCEPTED, Json(job.into())))
 }
 
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DestinationPreview {
+    pub key: String,
+    /// create, reuse, or conflict. Reuse describes the current worker decision.
+    pub decision: String,
+    pub visibility: String,
+    /// Matching type and format say nothing about effective ACLs.
+    pub permissions_verified: bool,
+}
+
+/// Resolve all destinations in one read. Keep installation metadata out of
+/// stored job JSON and out of responses to non-administrator job owners.
+async fn preview_destinations(
+    db: &sqlx::PgPool,
+    auth: &AuthExtension,
+    config: &MigrationConfig,
+    repos: &mut [RepositoryAssessment],
+) -> Result<()> {
+    use crate::services::migration_service::RepositoryType;
+    use std::collections::HashMap;
+
+    if !auth.is_admin || repos.is_empty() {
+        return Ok(());
+    }
+    let keys: Vec<_> = repos
+        .iter()
+        .map(|r| config.repo_mappings.get(&r.key).unwrap_or(&r.key).clone())
+        .collect();
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT key, repo_type::text, format::text, visibility::text \
+         FROM repositories WHERE key = ANY($1::text[])",
+    )
+    .bind(&keys)
+    .fetch_all(db)
+    .await?;
+    let existing: HashMap<_, _> = rows
+        .into_iter()
+        .map(|(key, kind, format, visibility)| (key, (kind, format, visibility)))
+        .collect();
+    for (repo, key) in repos.iter_mut().zip(keys) {
+        let target_type = RepositoryType::from_artifactory(&repo.repo_type);
+        let (decision, visibility) = match existing.get(&key) {
+            Some((kind, format, visibility)) => {
+                let compatible = target_type
+                    .is_some_and(|t| t.to_artifact_keeper() == kind.as_str())
+                    && MigrationService::target_repository_format(&repo.package_type)
+                        == format.to_lowercase();
+                let decision = if compatible { "reuse" } else { "conflict" };
+                (decision, visibility.clone())
+            }
+            None if target_type.is_none() || repo.compatibility == "unsupported" => {
+                ("conflict", "unknown".to_string())
+            }
+            None => ("create", "private".to_string()),
+        };
+        repo.destination = Some(DestinationPreview {
+            key,
+            decision: decision.into(),
+            visibility,
+            permissions_verified: false,
+        });
+    }
+    Ok(())
+}
+
 /// Get assessment results
 #[utoipa::path(
     get,
@@ -1958,23 +2026,28 @@ async fn get_assessment(
             crate::services::migration_service::AssessmentResult,
         >(assessment.clone())
         {
+            let mut repositories: Vec<_> = service_result
+                .repositories
+                .into_iter()
+                .map(|r| RepositoryAssessment {
+                    destination: None,
+                    key: r.key,
+                    repo_type: r.repo_type,
+                    package_type: r.package_type,
+                    artifact_count: r.artifact_count,
+                    artifact_count_exact: r.artifact_count_exact,
+                    total_size_bytes: r.total_size_bytes,
+                    compatibility: r.compatibility,
+                    warnings: r.warnings,
+                })
+                .collect();
+            let config = serde_json::from_value(job.config.clone())
+                .map_err(|_| AppError::Internal("Invalid migration configuration".into()))?;
+            preview_destinations(&state.db, &auth, &config, &mut repositories).await?;
             return Ok(Json(AssessmentResult {
                 job_id: job.id,
                 status: job.status,
-                repositories: service_result
-                    .repositories
-                    .into_iter()
-                    .map(|r| RepositoryAssessment {
-                        key: r.key,
-                        repo_type: r.repo_type,
-                        package_type: r.package_type,
-                        artifact_count: r.artifact_count,
-                        artifact_count_exact: r.artifact_count_exact,
-                        total_size_bytes: r.total_size_bytes,
-                        compatibility: r.compatibility,
-                        warnings: r.warnings,
-                    })
-                    .collect(),
+                repositories,
                 users_count: service_result.users_count,
                 groups_count: service_result.groups_count,
                 permissions_count: service_result.permissions_count,
@@ -2485,9 +2558,63 @@ mod tests {
         assert!(json["warnings"].as_array().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn destination_preview_follows_renames_and_visibility_7615() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (id, key, _dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let mut config = MigrationConfig::default();
+        config.repo_mappings.insert("old".into(), key.clone());
+        let source = |key| RepositoryAssessment {
+            destination: None,
+            key,
+            repo_type: "hosted".into(),
+            package_type: "generic".into(),
+            artifact_count: 0,
+            artifact_count_exact: true,
+            total_size_bytes: 0,
+            compatibility: "full".into(),
+            warnings: vec![],
+        };
+        let mut repos = [source("old".into()), source(Uuid::new_v4().to_string())];
+        let mut auth = auth_for(Uuid::new_v4(), false);
+        preview_destinations(&pool, &auth, &config, &mut repos)
+            .await
+            .unwrap();
+        assert!(repos.iter().all(|r| r.destination.is_none()));
+        auth.is_admin = true;
+        for visibility in ["private", "public"] {
+            sqlx::query("UPDATE repositories SET visibility = $1::text::repository_visibility WHERE id = $2")
+                .bind(visibility)
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            preview_destinations(&pool, &auth, &config, &mut repos)
+                .await
+                .unwrap();
+            let reused = repos[0].destination.as_ref().unwrap();
+            assert_eq!(reused.key, key);
+            assert_eq!(reused.decision, "reuse");
+            assert_eq!(reused.visibility, visibility);
+            assert!(!reused.permissions_verified);
+            let new = repos[1].destination.as_ref().unwrap();
+            assert_eq!(new.decision, "create");
+            assert_eq!(new.visibility, "private");
+        }
+        repos[0].key = key;
+        repos[0].repo_type = "proxy".into();
+        preview_destinations(&pool, &auth, &config, &mut repos)
+            .await
+            .unwrap();
+        assert_eq!(repos[0].destination.as_ref().unwrap().decision, "conflict");
+    }
+
     #[test]
     fn test_repository_assessment() {
         let assessment = RepositoryAssessment {
+            destination: None,
             key: "npm-local".to_string(),
             repo_type: "local".to_string(),
             package_type: "npm".to_string(),
