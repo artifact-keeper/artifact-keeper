@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use crate::error::Result;
 use crate::models::sbom::PolicyAction;
-use crate::services::policy_service::PolicyService;
+use crate::models::security::ScanPolicy;
+use crate::services::policy_service::{PolicyService, ALLOWED_MAX_SEVERITIES};
 use crate::services::scan_state::{ScanState, ScanStateRow, SCAN_STATE_SQL};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1114,22 +1115,13 @@ impl PromotionPolicyService {
         Ok(signed)
     }
 
+    /// The scan policy a promotion out of `repository_id` answers to: every
+    /// enabled policy the download gate applies there, as one ([`strictest_policy`]).
     async fn get_scan_policy(&self, repository_id: Uuid) -> Result<Option<ScanPolicyConfig>> {
-        let policy: Option<ScanPolicyConfig> = sqlx::query_as(
-            r#"
-            SELECT max_severity, block_unscanned, block_on_fail, block_uncataloged,
-                   min_staging_hours, max_artifact_age_days, require_signature
-            FROM scan_policies
-            WHERE (repository_id = $1 OR repository_id IS NULL) AND is_enabled = true
-            ORDER BY repository_id DESC NULLS LAST
-            LIMIT 1
-            "#,
-        )
-        .bind(repository_id)
-        .fetch_optional(&self.db)
-        .await?;
-
-        Ok(policy)
+        let policies = PolicyService::new(self.db.clone())
+            .applicable_policies(repository_id)
+            .await?;
+        Ok(strictest_policy(&policies))
     }
 
     async fn get_license_policy(&self, repository_id: Uuid) -> Result<Option<LicensePolicyConfig>> {
@@ -1147,7 +1139,7 @@ impl PromotionPolicyService {
             SELECT name, allowed_licenses, denied_licenses, allow_unknown, action
             FROM license_policies
             WHERE (repository_id = $1 OR repository_id IS NULL) AND is_enabled = true
-            ORDER BY repository_id DESC NULLS LAST
+            ORDER BY repository_id DESC NULLS LAST, created_at DESC, id
             LIMIT 1
             "#,
         )
@@ -1165,7 +1157,8 @@ impl PromotionPolicyService {
     }
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+/// What a promotion requires of an artifact under the scan policies that apply.
+#[derive(Debug, Clone)]
 struct ScanPolicyConfig {
     max_severity: String,
     block_unscanned: bool,
@@ -1174,6 +1167,29 @@ struct ScanPolicyConfig {
     min_staging_hours: Option<i32>,
     max_artifact_age_days: Option<i32>,
     require_signature: bool,
+}
+
+/// `policies` as the one policy that refuses exactly what any of them refuses:
+/// the strictest value of each setting. `None` when no policy applies. Their
+/// predicates are evaluated per policy (`evaluate_policy_predicates`).
+fn strictest_policy(policies: &[ScanPolicy]) -> Option<ScanPolicyConfig> {
+    // `ALLOWED_MAX_SEVERITIES` runs from the loosest threshold to the strictest.
+    let max_severity = policies
+        .iter()
+        .map(|p| p.max_severity.as_str())
+        .max_by_key(|severity| ALLOWED_MAX_SEVERITIES.iter().position(|s| s == severity))?;
+    Some(ScanPolicyConfig {
+        max_severity: max_severity.to_string(),
+        block_unscanned: policies.iter().any(|p| p.block_unscanned),
+        block_on_fail: policies.iter().any(|p| p.block_on_fail),
+        block_uncataloged: policies.iter().any(|p| p.block_uncataloged),
+        min_staging_hours: policies.iter().filter_map(|p| p.min_staging_hours).max(),
+        max_artifact_age_days: policies
+            .iter()
+            .filter_map(|p| p.max_artifact_age_days)
+            .min(),
+        require_signature: policies.iter().any(|p| p.require_signature),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -2632,22 +2648,55 @@ mod tests {
         );
     }
 
+    /// Every enabled policy counts, whatever order the rows come back in
+    /// (#7691): the result is the strictest value of each setting.
     #[test]
-    fn test_get_scan_policy_sql_selects_block_unscanned() {
-        // The resolved-policy read must include block_unscanned; without it the
-        // gate would deserialize a default and the toggle would be inert again.
-        // (We assert on the SQL string used by get_scan_policy via the column
-        // list embedded in ScanPolicyConfig's FromRow usage below.)
-        let cfg = ScanPolicyConfig {
-            max_severity: "critical".to_string(),
-            block_unscanned: true,
+    fn strictest_policy_does_not_depend_on_row_order_7691() {
+        let policy = |max_severity: &str| ScanPolicy {
+            id: Uuid::new_v4(),
+            name: max_severity.to_string(),
+            repository_id: None,
+            max_severity: max_severity.to_string(),
+            block_unscanned: false,
             block_on_fail: false,
             block_uncataloged: false,
+            is_enabled: true,
             min_staging_hours: None,
             max_artifact_age_days: None,
             require_signature: false,
+            predicates: serde_json::json!({}),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
         };
-        assert!(cfg.block_unscanned);
+        let mut policies = [
+            ScanPolicy {
+                block_unscanned: true,
+                min_staging_hours: Some(24),
+                max_artifact_age_days: Some(90),
+                ..policy("critical")
+            },
+            ScanPolicy {
+                require_signature: true,
+                min_staging_hours: Some(48),
+                max_artifact_age_days: Some(30),
+                ..policy("medium")
+            },
+            ScanPolicy {
+                block_on_fail: true,
+                block_uncataloged: true,
+                ..policy("high")
+            },
+        ];
+        for _ in 0..policies.len() {
+            policies.rotate_left(1);
+            let merged = strictest_policy(&policies).expect("a policy applies");
+            assert_eq!(merged.max_severity, "medium");
+            assert!(merged.block_unscanned && merged.block_on_fail && merged.block_uncataloged);
+            assert!(merged.require_signature);
+            assert_eq!(merged.min_staging_hours, Some(48));
+            assert_eq!(merged.max_artifact_age_days, Some(30));
+        }
+        assert!(strictest_policy(&[]).is_none());
     }
 
     // =======================================================================
@@ -2948,6 +2997,63 @@ mod tests {
             .and_then(|v| v.details.as_ref())
             .map(|d| d["scan_state"].clone());
         assert_eq!(unscanned, Some(serde_json::json!("os_release_unknown")));
+    }
+
+    /// #7691: a promotion answers to every enabled policy of the source
+    /// repository, and saving one of them again does not change the answer.
+    #[tokio::test]
+    async fn promotion_evaluates_every_enabled_scan_policy_7691() {
+        let Some(pool) = sig_test_pool().await else {
+            eprintln!("skipping: DATABASE_URL not set");
+            return;
+        };
+        let svc = PromotionPolicyService::new(pool.clone());
+        let repo = seed_repo(&pool).await;
+        let artifact = seed_artifact(&pool, repo).await;
+        seed_scan_with_counts(&pool, artifact, repo, "grype", 0, 1, None, 60).await;
+        for severity in ["high", "critical"] {
+            sqlx::query(
+                "INSERT INTO scan_policies \
+                    (name, repository_id, max_severity, block_unscanned, block_on_fail, \
+                     is_enabled, require_signature) \
+                 VALUES ($1, $2, $3, false, false, true, false)",
+            )
+            .bind(format!("7691-{severity}-{repo}"))
+            .bind(repo)
+            .bind(severity)
+            .execute(&pool)
+            .await
+            .expect("seed policy");
+        }
+        let mut refused = Vec::new();
+        // Saving a policy again moves its row, which is what used to decide.
+        for resaved in ["none", "high", "critical"] {
+            sqlx::query(
+                "UPDATE scan_policies SET updated_at = NOW() \
+                 WHERE repository_id = $1 AND max_severity = $2",
+            )
+            .bind(repo)
+            .bind(resaved)
+            .execute(&pool)
+            .await
+            .expect("save the policy again");
+            let result = svc
+                .evaluate_artifact(artifact, repo)
+                .await
+                .expect("evaluate");
+            refused.push(
+                result.action == PolicyAction::Block
+                    && result
+                        .violations
+                        .iter()
+                        .any(|v| v.rule == "cve-severity-threshold"),
+            );
+        }
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(repo)
+            .execute(&pool)
+            .await;
+        assert_eq!(refused, [true, true, true]);
     }
 
     /// Insert a minimal signing_keys row (no real key material is needed: the

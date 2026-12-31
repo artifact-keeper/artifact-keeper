@@ -891,6 +891,13 @@ impl PolicyService {
         .map_err(|e| AppError::Database(e.to_string()))
     }
 
+    /// [`Self::load_applicable_policies`] on a pool connection, for the
+    /// promotion gate, so both gates answer to the same policies (#7691).
+    pub(crate) async fn applicable_policies(&self, repository_id: Uuid) -> Result<Vec<ScanPolicy>> {
+        let mut conn = self.acquire().await?;
+        Self::load_applicable_policies(&mut conn, repository_id).await
+    }
+
     /// Evaluate ONLY the `scan_policies.predicates` blocks — the #4058 conda
     /// predicates and the #4050 origin predicates — for one artifact under one
     /// repository's applicable policies, returning the violation messages.
@@ -906,12 +913,10 @@ impl PolicyService {
     /// trust level. This entry point exists so the second gate evaluates the
     /// predicate half of the same policy rather than reimplementing it.
     ///
-    /// Note the deliberate scope difference from `PromotionPolicyService`'s
-    /// own `get_scan_policy`, which takes the single most specific enabled
-    /// policy: predicates are evaluated across EVERY applicable policy, repo
-    /// and global, exactly as the download gate does. A global predicate is
-    /// an organisation-wide rule, and honouring it on one gate but not the
-    /// other is the class of split this fix removes.
+    /// Predicates are evaluated across EVERY applicable policy, repo and
+    /// global, exactly as the download gate does. A global predicate is an
+    /// organisation-wide rule, and honouring it on one gate but not the other
+    /// is the class of split this fix removes.
     pub async fn evaluate_predicates(
         &self,
         artifact_id: Uuid,
