@@ -9,7 +9,10 @@ use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::Read;
+use std::sync::Arc;
+use std::time::Duration;
 use xz2::read::XzDecoder;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
@@ -921,7 +924,7 @@ fn parse_release_hash_line(line: &str) -> Option<ReleaseHash> {
 /// Stanzas are separated by blank lines; a stanza missing any of `Filename`,
 /// `SHA256`, or `Size` (or with a non-numeric size) is skipped. Malformed or
 /// empty input yields an empty map.
-pub fn parse_packages_index(packages_text: &str) -> HashMap<String, (String, u64)> {
+pub fn parse_packages_index(packages_text: &str) -> PackagesTable {
     let mut out = HashMap::new();
     let mut filename: Option<String> = None;
     let mut sha256: Option<String> = None;
@@ -959,6 +962,65 @@ fn insert_package_stanza(
         filename.take();
         sha256.take();
         size.take();
+    }
+}
+
+/// A parsed `Packages` index: each `Filename` with its SHA-256 and size.
+pub type PackagesTable = HashMap<String, (String, u64)>;
+
+/// Parsed `Packages` tables, keyed by the SHA-256 of the index bytes and the
+/// name they were decoded as, so an index that changes is parsed afresh and no
+/// entry needs invalidating.
+///
+/// An index that cannot be decoded (a decompression bomb, a corrupt stream) is
+/// remembered as such; a load that fails (the decode slots are saturated) is
+/// not. Concurrent misses on one key each load: the decode slots already bound
+/// that work.
+pub struct ParsedPackagesCache {
+    tables: moka::future::Cache<(String, String), Option<Arc<PackagesTable>>>,
+}
+
+impl ParsedPackagesCache {
+    /// A cache of at most `max_entries` index entries across all tables, each
+    /// table dropped once it has gone `idle` without a lookup.
+    pub fn new(max_entries: u64, idle: Duration) -> Self {
+        Self {
+            tables: moka::future::Cache::builder()
+                .weigher(|_, table: &Option<Arc<PackagesTable>>| {
+                    let entries = table.as_ref().map_or(1, |t| t.len().max(1));
+                    u32::try_from(entries).unwrap_or(u32::MAX)
+                })
+                .max_capacity(max_entries)
+                .time_to_idle(idle)
+                .build(),
+        }
+    }
+
+    /// The table held for `digest` decoded as `name`: `None` when there is none,
+    /// `Some(None)` for an index known to be undecodable.
+    pub async fn get(&self, digest: &str, name: &str) -> Option<Option<Arc<PackagesTable>>> {
+        self.tables
+            .get(&(digest.to_ascii_lowercase(), name.to_string()))
+            .await
+    }
+
+    /// [`Self::get`], filled from `load` on a miss.
+    pub async fn get_or_load<E, Fut>(
+        &self,
+        digest: &str,
+        name: &str,
+        load: impl FnOnce() -> Fut,
+    ) -> std::result::Result<Option<Arc<PackagesTable>>, E>
+    where
+        Fut: Future<Output = std::result::Result<Option<PackagesTable>, E>>,
+    {
+        let key = (digest.to_ascii_lowercase(), name.to_string());
+        if let Some(table) = self.tables.get(&key).await {
+            return Ok(table);
+        }
+        let table = load().await?.map(Arc::new);
+        self.tables.insert(key, table.clone()).await;
+        Ok(table)
     }
 }
 
@@ -2046,5 +2108,188 @@ Size: 100
         // Now select-all again for components.
         assert!(merged.components.is_empty());
         assert!(merged.component_selected("contrib"));
+    }
+
+    fn table_of(entries: usize) -> PackagesTable {
+        (0..entries)
+            .map(|i| {
+                (
+                    format!("pool/main/p/p{i}/p{i}_1_amd64.deb"),
+                    ("a".repeat(64), 1),
+                )
+            })
+            .collect()
+    }
+
+    /// A loader that counts its runs and answers `answer`.
+    async fn counted(
+        runs: &std::sync::atomic::AtomicUsize,
+        answer: std::result::Result<Option<PackagesTable>, ()>,
+    ) -> std::result::Result<Option<PackagesTable>, ()> {
+        runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        answer
+    }
+
+    fn parsed_cache(max_entries: u64) -> ParsedPackagesCache {
+        ParsedPackagesCache::new(max_entries, Duration::from_secs(3600))
+    }
+
+    #[tokio::test]
+    async fn parsed_cache_loads_an_index_once_per_digest() {
+        let cache = parsed_cache(1000);
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let first = cache
+            .get_or_load("d1", "x/Packages.gz", || {
+                counted(&runs, Ok(Some(table_of(3))))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let second = cache
+            .get_or_load("d1", "x/Packages.gz", || {
+                counted(&runs, Ok(Some(table_of(9))))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(second.len(), 3, "the second lookup got the first's table");
+    }
+
+    #[tokio::test]
+    async fn parsed_cache_get_answers_without_loading() {
+        let cache = parsed_cache(1000);
+        assert!(cache.get("d", "x/Packages").await.is_none());
+        cache
+            .get_or_load("d", "x/Packages", || async {
+                Ok::<_, ()>(Some(table_of(2)))
+            })
+            .await
+            .unwrap();
+        cache
+            .get_or_load("bomb", "x/Packages.gz", || async { Ok::<_, ()>(None) })
+            .await
+            .unwrap();
+        assert_eq!(
+            cache.get("D", "x/Packages").await.unwrap().unwrap().len(),
+            2
+        );
+        assert!(cache.get("bomb", "x/Packages.gz").await.unwrap().is_none());
+        assert!(cache.get("d", "x/Packages.gz").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn parsed_cache_treats_a_digest_in_either_case_as_one_key() {
+        let cache = parsed_cache(1000);
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        for digest in ["ABCDEF", "abcdef"] {
+            cache
+                .get_or_load(digest, "x/Packages", || {
+                    counted(&runs, Ok(Some(table_of(1))))
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn parsed_cache_parses_a_changed_index_afresh() {
+        let cache = parsed_cache(1000);
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let old = cache
+            .get_or_load("old", "x/Packages", || {
+                counted(&runs, Ok(Some(table_of(2))))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let new = cache
+            .get_or_load("new", "x/Packages", || {
+                counted(&runs, Ok(Some(table_of(5))))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!((old.len(), new.len()), (2, 5));
+    }
+
+    #[tokio::test]
+    async fn parsed_cache_keeps_one_table_per_decode_name() {
+        // The same bytes decoded as `.gz` and as plain text are different
+        // tables (one of them is garbage), so the name is part of the key.
+        let cache = parsed_cache(1000);
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        cache
+            .get_or_load("d", "x/Packages.gz", || {
+                counted(&runs, Ok(Some(table_of(4))))
+            })
+            .await
+            .unwrap();
+        let plain = cache
+            .get_or_load("d", "x/Packages", || counted(&runs, Ok(None)))
+            .await
+            .unwrap();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(plain.is_none());
+    }
+
+    #[tokio::test]
+    async fn parsed_cache_remembers_an_index_that_cannot_be_decoded() {
+        let cache = parsed_cache(1000);
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..3 {
+            let table = cache
+                .get_or_load("bomb", "x/Packages.gz", || counted(&runs, Ok(None)))
+                .await
+                .unwrap();
+            assert!(table.is_none());
+        }
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a bomb is inflated to its cap once, not on every request"
+        );
+    }
+
+    #[tokio::test]
+    async fn parsed_cache_does_not_remember_a_failed_load() {
+        // A load fails when the decode slots are saturated (503): the next
+        // request must try again, not be served the failure.
+        let cache = parsed_cache(1000);
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let failed = cache
+            .get_or_load("d", "x/Packages", || counted(&runs, Err(())))
+            .await;
+        assert!(failed.is_err());
+        let retried = cache
+            .get_or_load("d", "x/Packages", || counted(&runs, Ok(Some(table_of(2)))))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(retried.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn parsed_cache_is_bounded_by_the_entries_it_holds() {
+        let cache = parsed_cache(10);
+        for i in 0..20 {
+            cache
+                .get_or_load(&format!("d{i}"), "x/Packages", || async {
+                    Ok::<_, ()>(Some(table_of(4)))
+                })
+                .await
+                .unwrap();
+        }
+        cache.tables.run_pending_tasks().await;
+        assert!(
+            cache.tables.weighted_size() <= 10,
+            "held {} entries against a limit of 10",
+            cache.tables.weighted_size()
+        );
+        assert!(cache.tables.entry_count() < 20);
     }
 }
