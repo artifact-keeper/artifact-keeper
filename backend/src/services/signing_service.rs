@@ -19,7 +19,7 @@ use pgp::types::{KeyVersion, PublicKeyTrait, PublicParams};
 use pgp::ArmorOptions;
 use rsa::pkcs1v15::SigningKey as RsaSigningKey;
 use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
-use rsa::signature::{SignatureEncoding, Signer};
+use rsa::signature::{RandomizedSigner, SignatureEncoding};
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use sha2::{Digest, Sha256, Sha512};
 use sqlx::PgPool;
@@ -1840,6 +1840,10 @@ created_at:{created_at}\n",
     ///
     /// The digest is a parameter rather than a constant because the verifying
     /// client fixes it per format — see [`RsaDigest`].
+    ///
+    /// The random source blinds the private-key operation, so its timing
+    /// reveals nothing useful about the key. The signature bytes are the same
+    /// with or without it.
     pub fn sign_with_key_digest(
         &self,
         key: &SigningKey,
@@ -1849,10 +1853,10 @@ created_at:{created_at}\n",
         let private_key = self.load_rsa_private_key(key)?;
         let signature = match digest {
             RsaDigest::Sha256 => RsaSigningKey::<Sha256>::new(private_key)
-                .sign(data)
+                .sign_with_rng(&mut rsa::rand_core::OsRng, data)
                 .to_bytes(),
             RsaDigest::Sha512 => RsaSigningKey::<Sha512>::new(private_key)
-                .sign(data)
+                .sign_with_rng(&mut rsa::rand_core::OsRng, data)
                 .to_bytes(),
         };
         Ok(signature.to_vec())
@@ -2939,6 +2943,7 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use rsa::pkcs8::{DecodePublicKey, EncodePrivateKey, EncodePublicKey};
+    use rsa::signature::Signer;
     use uuid::Uuid;
 
     /// The keyring a repository's metadata verifies against, built the way the
@@ -3719,6 +3724,30 @@ mod tests {
 
         // PKCS#1 v1.5 is deterministic (unlike PSS)
         assert_eq!(sig1.to_bytes(), sig2.to_bytes());
+    }
+
+    /// Blinding must not change the signature: clients hold public keys and
+    /// signatures from before it was used.
+    #[tokio::test]
+    async fn test_blinded_signatures_equal_the_unblinded_ones() {
+        let passphrase = "blinded-sign";
+        let key = generate_test_signing_key(passphrase);
+        let pool = sqlx::PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let service = SigningService::new(pool, passphrase);
+        let private_key = service.load_rsa_private_key(&key).unwrap();
+
+        let data = b"repository metadata";
+        let sha256 = RsaSigningKey::<Sha256>::new(private_key.clone()).sign(data);
+        let sha512 = RsaSigningKey::<Sha512>::new(private_key).sign(data);
+
+        assert_eq!(
+            service.sign_with_key(&key, data).unwrap(),
+            sha256.to_bytes().to_vec()
+        );
+        assert_eq!(
+            service.sign_hex_registry(&key, data).unwrap(),
+            sha512.to_bytes().to_vec()
+        );
     }
 
     // -----------------------------------------------------------------------
