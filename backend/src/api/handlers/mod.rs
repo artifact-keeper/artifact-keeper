@@ -1078,6 +1078,7 @@ pub mod artifact_presence;
 pub mod artifacts;
 pub mod attestations;
 pub mod auth;
+pub mod auto_promotion;
 pub mod banners;
 pub mod bazel;
 pub mod builds;
