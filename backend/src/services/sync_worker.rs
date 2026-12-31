@@ -10,6 +10,7 @@
 //! when syncing large artifacts. OCI layers use their own streaming path.
 
 use crate::services::cluster_work::{Claimed, WorkerIdentity};
+use crate::services::http_client::{ReloadableClient, ReloadableClientBuilder};
 use crate::services::peer_instance_service::RETRACT_TASK;
 use crate::services::upstream_pause::{self, UpstreamPauseGate};
 use crate::storage::{StorageLocation, StorageRegistry};
@@ -381,7 +382,7 @@ pub async fn spawn_sync_worker(db: PgPool, storage_registry: Arc<StorageRegistry
         );
         // Heartbeat probes are GETs and may follow redirects; transfers use
         // the same settings without them (#6724).
-        let client = crate::services::http_client::base_client_builder()
+        let client = crate::services::http_client::reloadable_base_client_builder()
             .timeout(Duration::from_secs(300))
             // Bound the connect phase so an unreachable peer in a fan-out
             // fails fast instead of holding a transfer slot for the full
@@ -623,7 +624,7 @@ async fn run_stale_peer_detection(db: &PgPool, threshold_minutes: i32) {
 
 async fn run_peer_heartbeat_probes(
     db: &PgPool,
-    client: &reqwest::Client,
+    client: &ReloadableClient,
     request_timeout: Duration,
 ) {
     let peers: Vec<PeerHeartbeatRow> = match sqlx::query_as(
@@ -652,7 +653,7 @@ async fn run_peer_heartbeat_probes(
 /// reset, or one more consecutive failure (and a demotion at the threshold).
 async fn probe_and_record_peer(
     db: &PgPool,
-    client: &reqwest::Client,
+    client: &ReloadableClient,
     peer: &PeerHeartbeatRow,
     request_timeout: Duration,
 ) {
@@ -678,7 +679,7 @@ async fn probe_and_record_peer(
 }
 
 async fn probe_peer(
-    client: &reqwest::Client,
+    client: &ReloadableClient,
     peer: &PeerHeartbeatRow,
     request_timeout: Duration,
 ) -> Result<(), String> {
@@ -1361,8 +1362,8 @@ async fn extend_sync_task_claim(db: &PgPool, task: &Claimed<TaskRow>, claim_ttl_
 /// Process all eligible peers and their pending sync tasks.
 async fn process_pending_tasks(
     db: &PgPool,
-    client: &reqwest::Client,
-    oci_client: &reqwest::Client,
+    client: &ReloadableClient,
+    oci_client: &ReloadableClient,
     storage_registry: Arc<StorageRegistry>,
     retry_policy: SyncRetryPolicy,
 ) -> Result<(), String> {
@@ -1385,8 +1386,8 @@ async fn process_pending_tasks(
 /// handles of the spawned transfers.
 async fn dispatch_pending_tasks(
     db: &PgPool,
-    client: &reqwest::Client,
-    oci_client: &reqwest::Client,
+    client: &ReloadableClient,
+    oci_client: &ReloadableClient,
     storage_registry: Arc<StorageRegistry>,
     retry_policy: SyncRetryPolicy,
     only_peer: Option<Uuid>,
@@ -1850,8 +1851,8 @@ async fn oci_children_download_gate(db: &PgPool, task: &TaskRow) -> crate::error
 #[allow(clippy::too_many_arguments)]
 async fn execute_transfer(
     db: &PgPool,
-    client: &reqwest::Client,
-    oci_client: &reqwest::Client,
+    client: &ReloadableClient,
+    oci_client: &ReloadableClient,
     storage_registry: Arc<StorageRegistry>,
     task: &Claimed<TaskRow>,
     peer_endpoint: &str,
@@ -2077,7 +2078,7 @@ async fn execute_transfer(
 /// fails, a different digest, a task with no checksum — is not applied, and
 /// the caller keeps the failure.
 async fn peer_already_holds_pushed_bytes(
-    client: &reqwest::Client,
+    client: &ReloadableClient,
     peer_endpoint: &str,
     peer_api_key: &str,
     task: &TaskRow,
@@ -2289,7 +2290,7 @@ async fn child_manifest_content_type(db: &PgPool, repo_id: Uuid, digest: &str) -
 /// by the peer, so a partially transferred image never becomes pullable.
 async fn execute_oci_transfer(
     db: &PgPool,
-    client: &reqwest::Client,
+    client: &ReloadableClient,
     storage_registry: &StorageRegistry,
     task: &Claimed<TaskRow>,
     peer_endpoint: &str,
@@ -2504,8 +2505,9 @@ fn peer_redirect_failure(
 /// and a target answering that GET with 2xx would count as delivered with
 /// nothing uploaded; a 307 or 308 cannot replay a streamed body. A peer is
 /// registered with the URL it serves on, so any 3xx is reported instead.
-pub(crate) fn replication_client_builder() -> reqwest::ClientBuilder {
-    crate::services::http_client::base_client_builder().redirect(reqwest::redirect::Policy::none())
+fn replication_client_builder() -> ReloadableClientBuilder {
+    crate::services::http_client::reloadable_base_client_builder()
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 /// Longest `Location` kept in a stored failure message.
@@ -2690,7 +2692,7 @@ fn oci_manifest_replication_headers(
 /// artifact row + storage object on completion.
 async fn execute_chunked_transfer(
     db: &PgPool,
-    client: &reqwest::Client,
+    client: &ReloadableClient,
     storage_registry: &StorageRegistry,
     task: &Claimed<TaskRow>,
     peer_endpoint: &str,
@@ -2928,7 +2930,7 @@ async fn execute_chunked_transfer(
 /// Execute a delete task: tell the remote peer to remove an artifact.
 async fn execute_delete(
     db: &PgPool,
-    client: &reqwest::Client,
+    client: &ReloadableClient,
     task: &Claimed<TaskRow>,
     peer_endpoint: &str,
     peer_api_key: &str,
@@ -3010,7 +3012,7 @@ async fn execute_delete(
 /// the task failed with the reason.
 async fn execute_retract(
     db: &PgPool,
-    client: &reqwest::Client,
+    client: &ReloadableClient,
     task: &Claimed<TaskRow>,
     peer_endpoint: &str,
     peer_api_key: &str,
@@ -3154,7 +3156,7 @@ async fn retraction_paths(db: &PgPool, task: &TaskRow) -> Result<Vec<String>, sq
 #[allow(clippy::too_many_arguments)]
 async fn send_retraction(
     db: &PgPool,
-    client: &reqwest::Client,
+    client: &ReloadableClient,
     task: &Claimed<TaskRow>,
     peer_endpoint: &str,
     peer_api_key: &str,
@@ -4541,7 +4543,7 @@ pub(crate) fn build_content_range(byte_offset: i64, byte_length: i32, total_size
 }
 
 async fn cancel_chunked_upload_session(
-    client: &reqwest::Client,
+    client: &ReloadableClient,
     peer_endpoint: &str,
     peer_api_key: &str,
     session_id: &Uuid,
@@ -7751,8 +7753,8 @@ mod tests {
         ));
         execute_transfer(
             &f.pool,
-            &reqwest::Client::new(),
-            &reqwest::Client::new(),
+            &ReloadableClient::new(),
+            &ReloadableClient::new(),
             registry,
             &claimed[0],
             &server.uri(),
@@ -7998,8 +8000,8 @@ mod tests {
         Some(
             execute_transfer(
                 &f.pool,
-                &reqwest::Client::new(),
-                &reqwest::Client::new(),
+                &ReloadableClient::new(),
+                &ReloadableClient::new(),
                 registry,
                 task,
                 endpoint,
@@ -8524,7 +8526,7 @@ mod tests {
             peer_looks_up_6134(&f).await;
             let task = claim_one(&f).await;
             let is_delete = task.task_type == "delete";
-            let result = transfer_with(&f, &reqwest::Client::new(), &task, &server.uri()).await;
+            let result = transfer_with(&f, &ReloadableClient::new(), &task, &server.uri()).await;
             let status: String =
                 sqlx::query_scalar("SELECT status::TEXT FROM sync_tasks WHERE id = $1")
                     .bind(task.id)
@@ -8586,8 +8588,8 @@ mod tests {
         let server = accepting_peer("DELETE").await;
         let result = execute_transfer(
             &outage.pool,
-            &reqwest::Client::new(),
-            &reqwest::Client::new(),
+            &ReloadableClient::new(),
+            &ReloadableClient::new(),
             fs_registry(),
             &task,
             &server.uri(),
@@ -10050,7 +10052,7 @@ mod tests {
         let claimed = claim_pending_sync_tasks(pool, peer_id, 5, 5, 3, "worker-5699", 60.0)
             .await
             .expect("claim");
-        let client = reqwest::Client::new();
+        let client = ReloadableClient::new();
         let runs = claimed.iter().map(|task| {
             execute_transfer(
                 pool,
@@ -10229,7 +10231,7 @@ mod tests {
 
     async fn transfer_with(
         f: &ClaimFixture,
-        client: &reqwest::Client,
+        client: &ReloadableClient,
         task: &Claimed<TaskRow>,
         endpoint: &str,
     ) -> Result<(), String> {
@@ -10288,8 +10290,8 @@ mod tests {
     async fn dispatch_fixture_peer(f: &ClaimFixture) -> usize {
         let transfers = dispatch_pending_tasks(
             &f.pool,
-            &reqwest::Client::new(),
-            &reqwest::Client::new(),
+            &ReloadableClient::new(),
+            &ReloadableClient::new(),
             fs_registry(),
             fast_retry_policy(),
             Some(f.peer_id),
@@ -11668,7 +11670,7 @@ mod tests {
                 .await
                 .expect("claim taken over");
             let server = mock_upload_peer(200, "{}").await;
-            let result = transfer_with(&f, &reqwest::Client::new(), &task, &server.uri()).await;
+            let result = transfer_with(&f, &ReloadableClient::new(), &task, &server.uri()).await;
             let sent: Vec<String> = server
                 .received_requests()
                 .await
@@ -11820,7 +11822,7 @@ mod tests {
         };
         let server = wiremock::MockServer::start().await;
         let task = claim_one(&f).await;
-        let result = transfer_with(&f, &reqwest::Client::new(), &task, &server.uri()).await;
+        let result = transfer_with(&f, &ReloadableClient::new(), &task, &server.uri()).await;
         let state = task_state(&f, f.task_ids[0]).await;
         let requests = methods_received(&server).await;
         teardown_claim_fixture(&f).await;
@@ -11854,7 +11856,7 @@ mod tests {
             .expect("unlisted artifact");
             let task = with_row(&claimed, |row| row.artifact_index_pending = true);
             let server = accepting_peer("PUT").await;
-            let result = transfer_with(&f, &reqwest::Client::new(), &task, &server.uri()).await;
+            let result = transfer_with(&f, &ReloadableClient::new(), &task, &server.uri()).await;
             let state = task_state(&f, f.task_ids[0]).await;
             let (index_pending, indexed): (bool, bool) = sqlx::query_as(
                 "SELECT index_pending, indexed_at IS NOT NULL FROM artifacts WHERE id = $1",
@@ -11980,7 +11982,7 @@ mod tests {
         let image = oci_fixture(&f, true).await;
         let server = accepting_peer("PUT").await;
         let task = claim_one(&f).await;
-        let result = transfer_with(&f, &reqwest::Client::new(), &task, &server.uri()).await;
+        let result = transfer_with(&f, &ReloadableClient::new(), &task, &server.uri()).await;
         let state = task_state(&f, f.task_ids[0]).await;
         let requests = server.received_requests().await.expect("requests");
         teardown_claim_fixture(&f).await;
@@ -12084,7 +12086,7 @@ mod tests {
         });
         let result = execute_oci_transfer(
             &f.pool,
-            &reqwest::Client::new(),
+            &ReloadableClient::new(),
             &registry,
             &task,
             &server.uri(),
@@ -12173,7 +12175,7 @@ mod tests {
         });
         let result = execute_oci_transfer(
             &f.pool,
-            &reqwest::Client::new(),
+            &ReloadableClient::new(),
             &registry,
             &task,
             endpoint,
@@ -12598,7 +12600,7 @@ mod tests {
                 None => refusing_endpoint_6134(),
             };
             let task = claim_one(&f).await;
-            let err = transfer_with(&f, &reqwest::Client::new(), &task, &endpoint)
+            let err = transfer_with(&f, &ReloadableClient::new(), &task, &endpoint)
                 .await
                 .expect_err(case);
             let state = task_state(&f, f.task_ids[0]).await;
@@ -12643,7 +12645,7 @@ mod tests {
                     .await;
             }
             let task = claim_one(&f).await;
-            let result = transfer_with(&f, &reqwest::Client::new(), &task, &server.uri()).await;
+            let result = transfer_with(&f, &ReloadableClient::new(), &task, &server.uri()).await;
             let state = task_state(&f, f.task_ids[0]).await;
             let peer: (i32, bool) = sqlx::query_as(
                 "SELECT consecutive_failures, backoff_until IS NOT NULL \
@@ -12683,7 +12685,7 @@ mod tests {
             row.repository_storage_backend = "no-such-backend".into()
         });
         let registry = fs_registry();
-        let client = reqwest::Client::new();
+        let client = ReloadableClient::new();
         let mut errors = Vec::new();
         for task in [&unparseable, &no_storage] {
             errors.push(
@@ -12847,10 +12849,11 @@ mod tests {
                 cancelled: true,
             },
         ];
-        let client = reqwest::Client::builder()
+        let client: ReloadableClient = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(2))
             .build()
-            .unwrap();
+            .unwrap()
+            .into();
         for case in cases {
             let Some(f) = setup_claim_fixture(1).await else {
                 return;
@@ -12923,7 +12926,7 @@ mod tests {
                 None => refusing_endpoint_6134(),
             };
             let task = claim_one(&f).await;
-            let err = transfer_with(&f, &reqwest::Client::new(), &task, &endpoint)
+            let err = transfer_with(&f, &ReloadableClient::new(), &task, &endpoint)
                 .await
                 .expect_err(case);
             let state = task_state(&f, f.task_ids[0]).await;
@@ -12984,7 +12987,7 @@ mod tests {
             };
             probe_and_record_peer(
                 &pool,
-                &reqwest::Client::new(),
+                &ReloadableClient::new(),
                 &peer,
                 Duration::from_secs(5),
             )
@@ -13137,8 +13140,8 @@ mod tests {
         assert_eq!(date_pending_for_push(&db, &task).await, None);
         let err = execute_transfer(
             &db,
-            &reqwest::Client::new(),
-            &reqwest::Client::new(),
+            &ReloadableClient::new(),
+            &ReloadableClient::new(),
             fs_registry(),
             &with_row(&task, |row| row.artifact_index_pending = false),
             "http://peer.invalid",
