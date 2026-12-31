@@ -179,6 +179,9 @@ pub struct ArtifactEvalEntry {
     pub artifact_id: Uuid,
     pub passed: bool,
     pub violations: Vec<String>,
+    /// What the rule asks for and could not be checked, such as the license of
+    /// an artifact for which none is known. Does not fail the rule.
+    pub warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -503,6 +506,7 @@ async fn evaluate_rule(
             artifact_id: *artifact_id,
             passed: eval.passed,
             violations: eval.violations,
+            warnings: eval.warnings,
         });
     }
 
@@ -793,11 +797,13 @@ mod tests {
                     artifact_id: Uuid::nil(),
                     passed: true,
                     violations: vec![],
+                    warnings: vec![],
                 },
                 ArtifactEvalEntry {
                     artifact_id: Uuid::nil(),
                     passed: false,
                     violations: vec!["too old".to_string()],
+                    warnings: vec![],
                 },
             ],
         };
@@ -840,6 +846,7 @@ mod tests {
             rule_name: "eval-test".to_string(),
             passed: false,
             violations: vec!["v1".to_string(), "v2".to_string()],
+            warnings: vec![],
         };
         let resp = eval_to_response(&eval);
         assert_eq!(resp.rule_name, "eval-test");
