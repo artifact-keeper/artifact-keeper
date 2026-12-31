@@ -1877,9 +1877,13 @@ async fn run_assessment(
     let db = state.db.clone();
     let job_id = job.id;
     let connection_id = job.source_connection_id;
+    let config: MigrationConfig = serde_json::from_value(job.config.clone()).unwrap_or_default();
     tokio::spawn(async move {
         let service = MigrationService::new(db.clone());
-        let err = match service.run_assessment(connection_id, &*client).await {
+        let err = match service
+            .run_assessment(connection_id, &*client, &config)
+            .await
+        {
             Ok(result) => match service.save_assessment(job_id, &result).await {
                 Ok(()) => None,
                 Err(e) => {
