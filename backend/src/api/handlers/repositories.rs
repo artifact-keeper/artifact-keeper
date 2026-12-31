@@ -15275,10 +15275,11 @@ pub async fn download_artifact(
             id: Uuid,
             storage_key: String,
             size_bytes: i64,
+            checksum_sha256: String,
         }
         if let Some(artifact) = sqlx::query_as::<_, ArtifactRow>(
             r#"
-            SELECT id, storage_key, size_bytes
+            SELECT id, storage_key, size_bytes, checksum_sha256
             FROM artifacts
             WHERE repository_id = $1 AND path = $2 AND is_deleted = false
             "#,
@@ -15308,12 +15309,11 @@ pub async fn download_artifact(
                 // downloads share one behavior and one INSERT (#2260). A HEAD
                 // request issues no real download, so it is not counted (§5).
                 if !is_head {
-                    crate::services::artifact_service::record_download(
-                        &state.db,
+                    crate::services::artifact_service::record_download_revision(
                         artifact.id,
                         &dl_ctx,
-                    )
-                    .await;
+                        Some(&artifact.checksum_sha256),
+                    );
                 }
 
                 tracing::info!(

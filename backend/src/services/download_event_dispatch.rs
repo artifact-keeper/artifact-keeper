@@ -72,6 +72,7 @@ pub const FLUSH_BATCH_MAX: usize = 256;
 #[derive(Debug)]
 pub struct DownloadStatsEvent {
     pub artifact_id: Uuid,
+    pub content_sha256: Option<String>,
     pub user_id: Option<Uuid>,
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
@@ -425,12 +426,14 @@ async fn insert_stats_batch(
     db: &PgPool,
     stats: &[DownloadStatsEvent],
 ) -> sqlx::Result<DownloadCounts> {
+    let mut digests = Vec::with_capacity(stats.len());
     let mut artifact_ids: Vec<Uuid> = Vec::with_capacity(stats.len());
     let mut user_ids: Vec<Option<Uuid>> = Vec::with_capacity(stats.len());
     let mut ip_addresses: Vec<Option<&str>> = Vec::with_capacity(stats.len());
     let mut user_agents: Vec<Option<String>> = Vec::with_capacity(stats.len());
     for s in stats {
         artifact_ids.push(s.artifact_id);
+        digests.push(s.content_sha256.as_deref());
         user_ids.push(s.user_id);
         ip_addresses.push(s.ip_address.as_deref());
         user_agents.push(s.user_agent.clone().map(clamp_user_agent));
@@ -438,9 +441,9 @@ async fn insert_stats_batch(
     sqlx::query_as(
         r#"
         WITH inserted AS (
-            INSERT INTO download_statistics (artifact_id, user_id, ip_address, user_agent)
-            SELECT * FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::text[])
-                AS t(artifact_id, user_id, ip_address, user_agent)
+            INSERT INTO download_statistics (artifact_id, user_id, ip_address, user_agent, content_sha256)
+            SELECT * FROM UNNEST($1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::text[])
+                AS t(artifact_id, user_id, ip_address, user_agent, content_sha256)
             RETURNING artifact_id
         )
         SELECT r.key, r.format::text, COUNT(*)::int8
@@ -454,6 +457,7 @@ async fn insert_stats_batch(
     .bind(user_ids)
     .bind(ip_addresses)
     .bind(user_agents)
+    .bind(digests)
     .fetch_all(db)
     .await
 }
@@ -467,6 +471,7 @@ mod tests {
     fn stats_event(artifact_id: Uuid) -> DownloadEvent {
         DownloadEvent::Stats(DownloadStatsEvent {
             artifact_id,
+            content_sha256: None,
             user_id: None,
             ip_address: Some("203.0.113.9".to_string()),
             user_agent: Some("dispatch-test/1.0".to_string()),
@@ -669,6 +674,39 @@ mod tests {
         .expect("seed artifact")
     }
 
+    #[tokio::test]
+    async fn hosted_revision_survives_replacement_before_flush_7639() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let artifact_id = seed_flush_artifact(&pool, "com/acme/revision.jar").await;
+        let event = |digest| DownloadStatsEvent {
+            artifact_id,
+            content_sha256: digest,
+            user_id: None,
+            ip_address: None,
+            user_agent: None,
+        };
+        let first = event(Some("b".repeat(64)));
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = repeat('a', 64) WHERE id = $1")
+            .bind(artifact_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let events = vec![first, event(None), event(Some("a".repeat(64)))];
+        assert_eq!(flush_stats_with_fallback(&pool, events).await, 0);
+        let saved: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT content_sha256::text FROM download_statistics \
+             WHERE artifact_id = $1 ORDER BY content_sha256 NULLS LAST",
+        )
+        .bind(artifact_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(saved, vec![Some("a".repeat(64)), Some("b".repeat(64)), None]);
+    }
+
     /// A 601-char User-Agent among co-batched rows must NOT fail the batch:
     /// the UA is clamped to the column width at insert build time, the batch
     /// INSERT succeeds, every co-batched row persists, and the long-UA row
@@ -684,6 +722,7 @@ mod tests {
         let mut events: Vec<DownloadStatsEvent> = (0..3)
             .map(|_| DownloadStatsEvent {
                 artifact_id,
+                content_sha256: None,
                 user_id: None,
                 ip_address: Some("203.0.113.10".to_string()),
                 user_agent: Some("legit/1.0".to_string()),
@@ -691,6 +730,7 @@ mod tests {
             .collect();
         events.push(DownloadStatsEvent {
             artifact_id,
+            content_sha256: None,
             user_id: None,
             ip_address: Some("203.0.113.66".to_string()),
             user_agent: Some("P".repeat(601)), // > VARCHAR(512): the poison
@@ -730,6 +770,7 @@ mod tests {
         let mut events: Vec<DownloadStatsEvent> = (0..3)
             .map(|_| DownloadStatsEvent {
                 artifact_id,
+                content_sha256: None,
                 user_id: None,
                 ip_address: None,
                 user_agent: Some("innocent/1.0".to_string()),
@@ -737,6 +778,7 @@ mod tests {
             .collect();
         events.push(DownloadStatsEvent {
             artifact_id: Uuid::new_v4(), // no such artifact: FK-violating poison
+            content_sha256: None,
             user_id: None,
             ip_address: None,
             user_agent: Some("poison/1.0".to_string()),
@@ -764,6 +806,7 @@ mod tests {
         use metrics_util::debugging::DebugValue;
         let event = |artifact_id| DownloadStatsEvent {
             artifact_id,
+            content_sha256: None,
             user_id: None,
             ip_address: None,
             user_agent: Some("metrics/1.0".to_string()),
@@ -835,12 +878,14 @@ mod tests {
         let mut batch: Vec<DownloadEvent> = vec![
             DownloadEvent::Stats(DownloadStatsEvent {
                 artifact_id,
+                content_sha256: None,
                 user_id: None,
                 ip_address: None,
                 user_agent: None,
             }),
             DownloadEvent::Stats(DownloadStatsEvent {
                 artifact_id: Uuid::new_v4(), // FK-violating poison row
+                content_sha256: None,
                 user_id: None,
                 ip_address: None,
                 user_agent: None,
