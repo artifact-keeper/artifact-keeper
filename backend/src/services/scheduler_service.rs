@@ -3012,19 +3012,28 @@ fn compute_next_run(cron_expr: &str) -> Option<chrono::DateTime<Utc>> {
 }
 
 /// Update Prometheus gauge metrics from database state.
-async fn update_gauge_metrics(db: &PgPool) -> crate::error::Result<()> {
-    let stats = sqlx::query_as::<_, GaugeStats>(
+/// The figures the dashboard shows: bytes from the ledger behind quotas, which
+/// counts an image once however many tags it has (#7602), and people, not
+/// service accounts (#7603). The storage quota refresh sets the same storage
+/// gauge from the same ledger.
+async fn gauge_stats(db: &PgPool) -> crate::error::Result<GaugeStats> {
+    sqlx::query_as::<_, GaugeStats>(
         r#"
         SELECT
             (SELECT COUNT(*) FROM repositories) as repos,
             (SELECT COUNT(*) FROM artifacts WHERE is_deleted = false) as artifacts,
-            (SELECT COALESCE(SUM(size_bytes), 0)::BIGINT FROM artifacts WHERE is_deleted = false) as storage,
-            (SELECT COUNT(*) FROM users) as users
+            (SELECT COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT
+                FROM repository_usage_ledger) as storage,
+            (SELECT COUNT(*) FROM users WHERE is_service_account = false) as users
         "#,
     )
     .fetch_one(db)
     .await
-    .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    .map_err(|e| crate::error::AppError::Database(e.to_string()))
+}
+
+async fn update_gauge_metrics(db: &PgPool) -> crate::error::Result<()> {
+    let stats = gauge_stats(db).await?;
 
     metrics_service::set_storage_gauge(stats.storage, stats.artifacts, stats.repos);
     metrics_service::set_user_gauge(stats.users);
@@ -8200,6 +8209,56 @@ mod tests {
             .bind(user_id)
             .execute(&pool)
             .await;
+    }
+
+    /// #7602, #7603: an image under two tags counts once, and a service account
+    /// is not a user.
+    #[tokio::test]
+    async fn gauges_count_an_image_once_and_people_only_7602_7603() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(iso) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        const LAYERS: i64 = 7_000_003;
+        let before = gauge_stats(&pool).await.expect("gauge figures");
+
+        tdh::create_user(&pool).await;
+        let (robot, _) = tdh::create_user(&pool).await;
+        sqlx::query("UPDATE users SET is_service_account = true WHERE id = $1")
+            .bind(robot)
+            .execute(&pool)
+            .await
+            .expect("make a service account");
+        let (repo, _, _) = tdh::create_repo(&pool, "local", "docker").await;
+        for tag in ["v1", "latest"] {
+            sqlx::query(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                 checksum_sha256, content_type, storage_key) \
+                 VALUES ($1, $2, $2, $3, repeat('d', 64), 'application/json', \
+                         'oci-manifests/sha256:' || repeat('d', 64))",
+            )
+            .bind(repo)
+            .bind(tag)
+            .bind(LAYERS)
+            .execute(&pool)
+            .await
+            .expect("insert manifest row");
+        }
+        sqlx::query(
+            "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
+             VALUES ($1, 'sha256:' || repeat('e', 64), $2, 'oci-blobs/gauge-7602')",
+        )
+        .bind(repo)
+        .bind(LAYERS)
+        .execute(&pool)
+        .await
+        .expect("insert layer");
+
+        let after = gauge_stats(&pool).await.expect("gauge figures");
+        assert_eq!(after.storage - before.storage, LAYERS);
+        assert_eq!(after.users - before.users, 1);
+        assert_eq!(after.artifacts - before.artifacts, 2);
     }
 
     /// Read-only and settings-gated jobs complete against a live database:

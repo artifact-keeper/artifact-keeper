@@ -1800,6 +1800,7 @@ pub struct SystemStats {
     /// disjoint bucket (the same relation `proxy_storage_bytes` has to
     /// `total_storage_bytes`): hosted downloads are the difference (#4539).
     pub proxy_download_count: i64,
+    /// People, as on the Users page. Service accounts are not counted (#7603).
     pub total_users: i64,
     pub active_peers: i64,
     pub pending_sync_tasks: i64,
@@ -1909,7 +1910,7 @@ async fn collect_system_stats(conn: &mut sqlx::PgConnection) -> Result<SystemSta
         r#"
         SELECT
             (SELECT COUNT(*) FROM repositories),
-            (SELECT COUNT(*) FROM users),
+            (SELECT COUNT(*) FROM users WHERE is_service_account = false),
             (SELECT COUNT(*) FROM peer_instances WHERE status = 'online'),
             (SELECT COUNT(*) FROM sync_tasks WHERE status = 'pending'),
             COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)::BIGINT,
@@ -5235,6 +5236,15 @@ mod tests {
         .await
         .unwrap();
 
+        // #7603: a person counts as a user, a service account does not.
+        tdh::create_user(&pool).await;
+        let (robot, _) = tdh::create_user(&pool).await;
+        sqlx::query("UPDATE users SET is_service_account = true WHERE id = $1")
+            .bind(robot)
+            .execute(&pool)
+            .await
+            .expect("make a service account");
+
         let digest_shared = format!("sha256:{:0>64}", Uuid::new_v4().simple());
         let digest_solo = format!("sha256:{:0>64}", Uuid::new_v4().simple());
 
@@ -5344,6 +5354,11 @@ mod tests {
         .await
         .unwrap();
 
+        assert_eq!(
+            after.total_users - before.total_users,
+            1,
+            "service accounts are not users (#7603)"
+        );
         assert_eq!(
             after.total_storage_bytes - before.total_storage_bytes,
             EXPECTED_TOTAL_DELTA,
