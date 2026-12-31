@@ -3005,6 +3005,10 @@ impl RepositoryService {
     /// left out any other, so such a member stays, in its place among the rest
     /// ([`keep_unseen_members`], #7693).
     ///
+    /// `not_attachable` is the desired members the caller may move but not
+    /// attach. When one of them is no longer a member, someone else removed it
+    /// meanwhile, and the update is refused rather than putting it back (#7716).
+    ///
     /// Caller-side authorization (repo-admin on the virtual parent +
     /// token-scope / cycle / format checks per member) is enforced by the
     /// handler before this runs.
@@ -3013,6 +3017,7 @@ impl RepositoryService {
         virtual_repo_id: Uuid,
         desired: &[(Uuid, i32)],
         visible: &[Uuid],
+        not_attachable: &[Uuid],
     ) -> Result<()> {
         let mut tx = self
             .db
@@ -3034,6 +3039,15 @@ impl RepositoryService {
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
+        if not_attachable
+            .iter()
+            .any(|id| !current.iter().any(|(member, _)| member == id))
+        {
+            return Err(AppError::Conflict(
+                "The member list changed while it was being updated. Load it again and retry"
+                    .to_string(),
+            ));
+        }
         let desired = keep_unseen_members(&current, desired, visible);
         let member_ids: Vec<Uuid> = desired.iter().map(|(id, _)| *id).collect();
         let priorities: Vec<i32> = desired.iter().map(|(_, p)| *p).collect();
@@ -8538,7 +8552,7 @@ mod tests {
 
             // Edit: add B and reprioritise A. get_virtual_members orders by priority.
             service
-                .set_virtual_members(virt.id, &[(a.id, 5), (b.id, 2)], &visible)
+                .set_virtual_members(virt.id, &[(a.id, 5), (b.id, 2)], &visible, &[])
                 .await
                 .expect("reconcile add");
             assert_eq!(
@@ -8552,7 +8566,7 @@ mod tests {
             // C is absent from the request, so C must be removed: a caller
             // that sends a subset to reorder loses the members it omitted.
             service
-                .set_virtual_members(virt.id, &[(a.id, 1), (b.id, 2), (c.id, 3)], &visible)
+                .set_virtual_members(virt.id, &[(a.id, 1), (b.id, 2), (c.id, 3)], &visible, &[])
                 .await
                 .expect("reconcile to A, B, C");
             assert_eq!(
@@ -8562,7 +8576,7 @@ mod tests {
             );
 
             service
-                .set_virtual_members(virt.id, &[(a.id, 1), (b.id, 2)], &visible)
+                .set_virtual_members(virt.id, &[(a.id, 1), (b.id, 2)], &visible, &[])
                 .await
                 .expect("reconcile to the partial list A, B");
             let after_partial = service.get_virtual_members(virt.id).await.expect("list");
@@ -8579,7 +8593,7 @@ mod tests {
 
             // Edit: replace the whole set with C only (removes A and B).
             service
-                .set_virtual_members(virt.id, &[(c.id, 1)], &visible)
+                .set_virtual_members(virt.id, &[(c.id, 1)], &visible, &[])
                 .await
                 .expect("reconcile replace");
             assert_eq!(
@@ -8590,7 +8604,7 @@ mod tests {
 
             // Edit: empty set clears every member.
             service
-                .set_virtual_members(virt.id, &[], &visible)
+                .set_virtual_members(virt.id, &[], &visible, &[])
                 .await
                 .expect("reconcile empty");
             assert!(
