@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -241,7 +242,7 @@ func TestUntarWorkspaceDropsRootGit(t *testing.T) {
 		".github/workflows/a.yml": "on: push\n",
 		".gitignore":              "node_modules\n",
 	})
-	if err := untarWorkspaceOpts(bytes.NewReader(data), dst, true); err != nil {
+	if err := untarWorkspaceOpts(bytes.NewReader(data), dst, true, math.MaxInt64); err != nil {
 		t.Fatalf("untar: %v", err)
 	}
 	for _, gone := range []string{".git"} {
@@ -257,7 +258,7 @@ func TestUntarWorkspaceDropsRootGit(t *testing.T) {
 
 	// A root .git given as a file (a gitdir pointer) is dropped too.
 	dst2 := t.TempDir()
-	if err := untarWorkspaceOpts(bytes.NewReader(tarOf(t, map[string]string{".git": "gitdir: /elsewhere\n", "a": "b"})), dst2, true); err != nil {
+	if err := untarWorkspaceOpts(bytes.NewReader(tarOf(t, map[string]string{".git": "gitdir: /elsewhere\n", "a": "b"})), dst2, true, math.MaxInt64); err != nil {
 		t.Fatalf("untar: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dst2, ".git")); !os.IsNotExist(err) {
