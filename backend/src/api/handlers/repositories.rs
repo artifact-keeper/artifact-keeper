@@ -16183,11 +16183,15 @@ pub struct AddVirtualMemberRequest {
 /// are inserted or have their priority updated. An empty `members` array
 /// removes every member.
 ///
+/// A member the caller cannot see is the exception (#7693): the member list
+/// does not show it to them, so leaving it out does not remove it.
+///
 /// WARNING: sending a partial list to reorder priorities deletes the omitted
 /// members. Clients must always send the full member list.
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateVirtualMembersRequest {
-    /// The complete desired member set. Members not listed here are removed.
+    /// The complete desired member set. Members not listed here are removed,
+    /// except those the caller cannot see, which are kept.
     pub members: Vec<VirtualMemberPriority>,
 }
 
@@ -16538,6 +16542,10 @@ pub async fn remove_virtual_member(
 ///     UPDATED to the supplied value;
 ///   * an empty `members` array removes every member.
 ///
+/// A member the caller cannot see is never in the list they were shown, so its
+/// absence from the body does not remove it (#7693): it stays in its place
+/// among the others, and the response, like the listing, does not include it.
+///
 /// WARNING: sending a partial list to reorder priorities will DELETE the
 /// members you omitted. Always send the complete member list, including the
 /// members whose priority is unchanged.
@@ -16557,9 +16565,12 @@ pub async fn remove_virtual_member(
         complete desired member list. Any existing member that is not present in the \
         body is removed. Members present in the body are inserted if missing, or have \
         their priority updated if already present. An empty `members` array removes \
-        every member. Warning: sending a partial list in order to reorder priorities \
-        will delete the members omitted from that list, so clients must always send \
-        the complete member list. These semantics were introduced in PR #2795 \
+        every member. A member that the caller cannot see is not in the list the \
+        caller is shown, so it is kept, in its place among the others, and the \
+        priorities after it move up where they leave no room for it. Warning: \
+        sending a partial list in order to reorder priorities will delete the \
+        members omitted from that list, so clients must always send the complete \
+        member list. These semantics were introduced in PR #2795 \
         (issue #2785) and ratified in issue #2899.",
     params(
         ("key" = String, Path, description = "Repository key"),
@@ -16669,12 +16680,21 @@ pub async fn update_virtual_members(
         desired.push((member_repo.id, member.priority));
     }
 
-    // Reconcile the membership to exactly `desired` in one advisory-locked
+    // #7693: a member hidden from the caller cannot be left out on purpose, so
+    // the service keeps every member that is not in this list.
+    let visible: Vec<Uuid> = visible_virtual_members(&state, &auth, &key)
+        .await?
+        .0
+        .iter()
+        .map(|member| member.member_repo_id)
+        .collect();
+
+    // Reconcile the membership to `desired` in one advisory-locked
     // transaction (remove absent, insert new, refresh priorities). The service
     // takes the process-wide member-graph advisory lock so this never contends
     // with a concurrent add/remove/reorder.
     service
-        .set_virtual_members(virtual_repo.id, &desired)
+        .set_virtual_members(virtual_repo.id, &desired, &visible)
         .await?;
 
     // Return updated list. Pass the same auth context so the listing is
@@ -45414,6 +45434,91 @@ mod virtual_member_visibility_tests {
             }
             let _ = std::fs::remove_dir_all(&self.storage_dir);
         }
+    }
+
+    /// #7693: a caller who edits the member list of a virtual repository does
+    /// not remove a member hidden from them, nor learn of it. A caller who sees
+    /// every member still replaces the full set.
+    #[tokio::test]
+    async fn update_members_keeps_a_member_hidden_from_the_caller_7693() {
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let fx = Fixture::seed(&pool, "generic").await;
+        // public (0), private (1), last (2): the hidden member sits between.
+        let (last_id, last_key, last_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        sqlx::query("UPDATE repositories SET is_public = true WHERE id = $1")
+            .bind(last_id)
+            .execute(&pool)
+            .await
+            .expect("publish the last member");
+        sqlx::query(
+            "UPDATE virtual_repo_members SET priority = 0 \
+             WHERE virtual_repo_id = $1 AND member_repo_id = $2",
+        )
+        .bind(fx.virt_id)
+        .bind(fx.public_id)
+        .execute(&pool)
+        .await
+        .expect("move the public member first");
+        link_member(&pool, fx.virt_id, last_id, 2).await;
+        tdh::grant_repo_role(&pool, fx.virt_id, fx.viewer.0, "repository-owner").await;
+
+        let fixture = &fx;
+        let put = |auth: AuthExtension, keys: Vec<String>| {
+            let members: Vec<_> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| serde_json::json!({ "member_key": key, "priority": i + 1 }))
+                .collect();
+            let request = axum::http::Request::builder()
+                .method("PUT")
+                .uri(format!("/{}/members", fixture.virt_key))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::json!({ "members": members }).to_string(),
+                ))
+                .expect("build request");
+            let router = tdh::router_with_auth(super::router(), fixture.state.clone(), auth);
+            async move {
+                let (status, body) = tdh::send(router, request).await;
+                let stored: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT member_repo_id FROM virtual_repo_members \
+                     WHERE virtual_repo_id = $1 ORDER BY priority",
+                )
+                .bind(fixture.virt_id)
+                .fetch_all(&fixture.pool)
+                .await
+                .expect("read membership");
+                (status, String::from_utf8_lossy(&body).into_owned(), stored)
+            }
+        };
+
+        let swapped = put(
+            fx.session(&fx.viewer),
+            vec![last_key.clone(), fx.public_key.clone()],
+        )
+        .await;
+        let emptied = put(fx.session(&fx.viewer), Vec::new()).await;
+        let replaced = put(fx.admin_session(), vec![last_key.clone()]).await;
+
+        let (private_id, private_key, public_id) =
+            (fx.private_id, fx.private_key.clone(), fx.public_id);
+        let _ = sqlx::query("DELETE FROM repositories WHERE id = $1")
+            .bind(last_id)
+            .execute(&pool)
+            .await;
+        let _ = std::fs::remove_dir_all(&last_dir);
+        fx.cleanup().await;
+
+        assert_eq!(swapped.0, StatusCode::OK, "{}", swapped.1);
+        assert_eq!(swapped.2, [last_id, private_id, public_id]);
+        assert!(!swapped.1.contains(&private_key), "{}", swapped.1);
+        assert_eq!(emptied.0, StatusCode::OK, "{}", emptied.1);
+        assert_eq!(emptied.2, [private_id], "only the visible ones are removed");
+        assert!(!emptied.1.contains(&private_key), "{}", emptied.1);
+        assert_eq!(replaced.0, StatusCode::OK, "{}", replaced.1);
+        assert_eq!(replaced.2, [last_id], "an admin replaces the full set");
     }
 
     /// #3163 site 1: `GET /{key}/members` must list only the members the
