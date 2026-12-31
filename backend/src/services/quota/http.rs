@@ -83,7 +83,7 @@ fn is_metadata_format_write(method: &Method, path: &str) -> bool {
     match format {
         // Git LFS locks and the post-upload verify callback.
         "lfs" => {
-            tail.first() == Some(&"locks")
+            matches!(tail.first(), Some(&"locks") | Some(&"verify"))
                 || (tail.first() == Some(&"objects") && tail.last() == Some(&"verify"))
         }
         // Cargo `unyank` and owner changes.
@@ -523,15 +523,19 @@ fn render(refusal: &QuotaRefusal, envelope: Envelope) -> Response {
 
 /// Whether a plain `413` on `path` comes from `MAX_UPLOAD_SIZE` (the body
 /// limit every upload route applies) rather than from a smaller limit of its
-/// own (the OCI token exchange, the Protobuf routes). On the management API
-/// only the artifact upload surfaces have `MAX_UPLOAD_SIZE`; every other
-/// `/api/v1` route has the control-route default or a limit of its own
-/// (GHSA-4qv6-f2v2-mx56).
+/// own (the OCI token exchange, the Protobuf routes, a native write that
+/// stores no artifact bytes). On the management API only the artifact upload
+/// surfaces have `MAX_UPLOAD_SIZE`; every other `/api/v1` route has the
+/// control-route default or a limit of its own (GHSA-4qv6-f2v2-mx56).
 fn upload_limit_413(method: &Method, path: &str) -> bool {
     if path.starts_with("/api/v1/") {
         return write_target(method, path).is_some_and(|t| t.size_limited);
     }
-    !(path.starts_with("/proto/") || path == "/v2/token")
+    let own_limit = path.starts_with("/proto/")
+        || path == "/v2/token"
+        || path.ends_with("/attestation")
+        || (path.starts_with("/npm/") && path.contains("/-/package/"));
+    !(own_limit || is_metadata_format_write(method, path))
 }
 
 /// The JSON `413` for a management API body over its route's limit, in the
@@ -640,6 +644,7 @@ mod tests {
             (&post, "/lfs/big/locks", None),
             (&post, "/lfs/big/locks/1/unlock", None),
             (&post, "/lfs/big/objects/verify", None),
+            (&post, "/lfs/big/verify", None),
             (&put_, "/cargo/crates/api/v1/crates/foo/1.0.0/unyank", None),
             (&put_, "/cargo/crates/api/v1/crates/foo/owners", None),
             (&patch, "/mcp/servers/v0/servers/x/status", None),
@@ -977,6 +982,18 @@ mod tests {
         let (status, _, body) = call(&app, Method::PUT, "/proto/p/big").await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(&body[..], b"length limit exceeded");
+
+        // Nor does a small document on a format route claim MAX_UPLOAD_SIZE.
+        for (method, path, upload) in [
+            (Method::POST, "/lfs/r/verify", false),
+            (Method::POST, "/npm/r/-/npm/v1/security/audits/quick", false),
+            (Method::PUT, "/npm/r/-/package/p/dist-tags/beta", false),
+            (Method::PUT, "/conda/r/noarch/a.conda/attestation", false),
+            (Method::PUT, "/conda/r/noarch/a.conda", true),
+            (Method::PUT, "/npm/r/p", true),
+        ] {
+            assert_eq!(upload_limit_413(&method, path), upload, "{method} {path}");
+        }
 
         // The repository artifact API is an upload surface: MAX_UPLOAD_SIZE.
         let (status, _, body) = call(

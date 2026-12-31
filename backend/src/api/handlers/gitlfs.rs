@@ -34,11 +34,10 @@ use crate::models::repository::RepositoryType;
 
 const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
 
-/// Ceiling on a batch request body. A batch is JSON naming objects by oid and
-/// size (about 100 bytes each, git-lfs sends 100 per request by default), and
-/// an anonymous caller reaches it on a public repository (#6757), so it must
-/// not inherit the 2 GB object ceiling before `Bytes` buffers it.
-const BATCH_BODY_MAX_BYTES: usize = 1024 * 1024;
+/// Ceiling on every JSON request body (batch, verify, locks). A batch names
+/// objects by oid and size (about 100 bytes each, git-lfs sends 100 per
+/// request by default); the others name one object or lock.
+const JSON_BODY_MAX_BYTES: usize = 1024 * 1024;
 
 /// Objects per batch request. Each one costs a database lookup and the body
 /// cap alone still lets an anonymous caller name about ten thousand. Ten times
@@ -52,10 +51,7 @@ const BATCH_MAX_OBJECTS: usize = 1000;
 pub fn router() -> Router<SharedState> {
     Router::new()
         // Batch API
-        .route(
-            "/:repo_key/objects/batch",
-            post(batch).layer(DefaultBodyLimit::max(BATCH_BODY_MAX_BYTES)),
-        )
+        .route("/:repo_key/objects/batch", post(batch))
         // Object upload and download
         .route(
             "/:repo_key/objects/:oid",
@@ -69,7 +65,7 @@ pub fn router() -> Router<SharedState> {
         .route("/:repo_key/locks/:lock_id/unlock", post(delete_lock))
         // Bounds only the buffered JSON bodies (batch, verify, locks). Object
         // uploads stream and are bounded by `MAX_UPLOAD_SIZE` (#4595).
-        .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)) // 2 GB
+        .layer(DefaultBodyLimit::max(JSON_BODY_MAX_BYTES))
 }
 
 // ---------------------------------------------------------------------------

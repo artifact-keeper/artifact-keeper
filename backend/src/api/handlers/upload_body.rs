@@ -33,6 +33,12 @@
 //! because the disk is full is `507 Insufficient Storage` with `Retry-After`,
 //! and any other spool I/O failure is `503` with `Retry-After`.
 //!
+//! [`UploadBody`] and [`UploadMultipart`] are also what gives a route
+//! `MAX_UPLOAD_SIZE`: the routers default to the control-route limit
+//! (`CONTROL_BODY_LIMIT_BYTES`), which every plain `Bytes`, `Json` or
+//! `Multipart` extractor obeys, so a handler that receives artifact bytes
+//! takes one of these two (or streams `Body` under a cap of its own).
+//!
 //! The budget is `UPLOAD_MEMORY_BUDGET_BYTES`: unset means half the memory
 //! limit of the container's cgroup when there is one (no cap otherwise), `0`
 //! disables it, and any other value is the cap in bytes.
@@ -40,7 +46,8 @@
 use std::io;
 use std::sync::{Arc, OnceLock};
 
-use axum::extract::{FromRequest, Request};
+use axum::extract::multipart::{MultipartError, MultipartRejection};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{async_trait, Json};
@@ -519,6 +526,9 @@ where
 /// How [`receive_body`] names its cap in a 413.
 const MAX_UPLOAD_SIZE_LIMIT: &str = "maximum upload size (MAX_UPLOAD_SIZE)";
 
+/// How [`UploadBody::receive`] names a route's own cap in a 413.
+const ROUTE_LIMIT: &str = "size limit of this endpoint";
+
 /// How [`plugin_input_cap`] names the plugin's own input limit in a 413.
 pub const PLUGIN_INPUT_LIMIT: &str =
     "input limit of the repository's format plugin (its memory_mb)";
@@ -793,19 +803,81 @@ where
 /// `Extension(Arc<UploadMemoryBudget>)`.
 pub struct UploadBody(pub Bytes);
 
+impl UploadBody {
+    /// Receive `req`'s body as the extractor does, but at most `max_bytes` of
+    /// it. For a handler that has to authorize the caller or look at the path
+    /// before it knows how much to accept.
+    pub async fn receive(req: Request, max_bytes: u64) -> Result<Bytes, Response> {
+        let declared = declared_content_length(req.headers());
+        let budget = request_upload_budget(req.extensions());
+        receive_body_within(req.into_body(), declared, max_bytes, ROUTE_LIMIT, &budget)
+            .await
+            .map_err(IntoResponse::into_response)
+    }
+}
+
 #[async_trait]
 impl FromRequest<SharedState> for UploadBody {
     type Rejection = Response;
 
     async fn from_request(req: Request, state: &SharedState) -> Result<Self, Self::Rejection> {
-        use axum::RequestExt;
         let declared = declared_content_length(req.headers());
         let budget = request_upload_budget(req.extensions());
         let max = state.config.max_upload_size_bytes;
-        receive_body(req.into_limited_body(), declared, max, &budget)
+        // `into_body`, not `into_limited_body`: the router's default limit is
+        // for control requests; `receive_body` enforces `max`.
+        receive_body(req.into_body(), declared, max, &budget)
             .await
             .map(UploadBody)
             .map_err(IntoResponse::into_response)
+    }
+}
+
+/// axum's `Multipart` for a form that carries an artifact: limited by
+/// `MAX_UPLOAD_SIZE` instead of the router's default limit.
+pub struct UploadMultipart(pub Multipart);
+
+#[async_trait]
+impl FromRequest<SharedState> for UploadMultipart {
+    type Rejection = MultipartRejection;
+
+    async fn from_request(req: Request, state: &SharedState) -> Result<Self, Self::Rejection> {
+        let limit = crate::api::routes::upload_body_limit(state.config.max_upload_size_bytes);
+        Multipart::from_request(with_body_limit(req, limit).await, state)
+            .await
+            .map(UploadMultipart)
+    }
+}
+
+/// The response for an [`UploadMultipart`] form that could not be read: `413`
+/// when it is over the limit, else what `malformed` makes of the error. A form
+/// that arrives whole fails in `next_field`, before a part is staged, so that
+/// call needs this as much as reading a part does.
+pub(crate) fn form_read_error(
+    e: MultipartError,
+    malformed: impl FnOnce(MultipartError) -> Response,
+) -> Response {
+    if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Upload exceeds the {MAX_UPLOAD_SIZE_LIMIT}"),
+        )
+            .into_response();
+    }
+    malformed(e)
+}
+
+/// `req` with `limit` in place of the limit its router set. axum 0.7 sets the
+/// limit only through the `DefaultBodyLimit` layer, so this puts the layer
+/// around a service that hands the request back.
+async fn with_body_limit(req: Request, limit: DefaultBodyLimit) -> Request {
+    use tower::{Layer, ServiceExt};
+    let hand_back = limit.layer(tower::service_fn(|req: Request| {
+        std::future::ready(Ok::<_, std::convert::Infallible>(req))
+    }));
+    match hand_back.oneshot(req).await {
+        Ok(req) => req,
+        Err(never) => match never {},
     }
 }
 
