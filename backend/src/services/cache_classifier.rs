@@ -1149,7 +1149,9 @@ pub fn is_version_listing(format: &RepositoryFormat, path: &str) -> bool {
         RepositoryFormat::Nuget | RepositoryFormat::Chocolatey | RepositoryFormat::Powershell => {
             is_nuget_listing_path(&lower)
         }
-        RepositoryFormat::Terraform => is_terraform_listing_path(&lower),
+        RepositoryFormat::Terraform | RepositoryFormat::Opentofu => {
+            is_terraform_listing_path(&lower)
+        }
         RepositoryFormat::Go
         | RepositoryFormat::Composer
         | RepositoryFormat::Rubygems
@@ -1690,6 +1692,10 @@ mod tests {
                 "v1/providers/hashicorp/azurerm/versions",
             ),
             (
+                RepositoryFormat::Opentofu,
+                "v1/providers/hashicorp/azurerm/versions",
+            ),
+            (
                 RepositoryFormat::Terraform,
                 "mirror/v1/providers/hashicorp/azurerm/5.16.0/download/linux/amd64",
             ),
@@ -1906,7 +1912,6 @@ mod tests {
             (RepositoryFormat::Terraform, "v1/providers/acme//versions"),
             (RepositoryFormat::Terraform, "v1/providers/acme/demo-1.0.0.zip"),
             (RepositoryFormat::Terraform, "hashicorp/azurerm/versions"),
-            (RepositoryFormat::Opentofu, "v1/providers/hashicorp/azurerm/versions"),
             (
                 RepositoryFormat::Terraform,
                 "v1/providers/hashicorp/azurerm/5.16.0/download/linux/amd64",
