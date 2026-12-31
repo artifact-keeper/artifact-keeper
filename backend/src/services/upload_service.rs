@@ -29,10 +29,11 @@ use futures::StreamExt;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+use crate::services::artifact_service::{ContentDigests, MultiHasher};
 use crate::storage::StorageBackend;
 
 // ---------------------------------------------------------------------------
@@ -890,13 +891,14 @@ impl UploadService {
     ///
     /// The returned file lives in `scratch_dir` (local, per replica, and only
     /// for the duration of this request) and is removed when the
-    /// [`AssembledUpload`] is dropped, on every path.
+    /// [`AssembledUpload`] is dropped, on every path. The digests are those of
+    /// its bytes, computed while they were written (#7684).
     pub async fn assemble_for_commit(
         db: &PgPool,
         storage: &dyn StorageBackend,
         session: &UploadSession,
         scratch_dir: &Path,
-    ) -> Result<AssembledUpload, UploadError> {
+    ) -> Result<(AssembledUpload, ContentDigests), UploadError> {
         match assemble_staged_chunks(storage, session, scratch_dir).await {
             Ok(assembled) => Ok(assembled),
             Err(e @ UploadError::ChecksumMismatch { .. }) => {
@@ -924,14 +926,15 @@ impl UploadService {
     ///
     /// The returned key is a staging object the caller promotes with
     /// `StorageBackend::copy` and then deletes. Leaving it behind is safe: the
-    /// session purge (and the hourly reaper) removes it with the chunks.
+    /// session purge (and the hourly reaper) removes it with the chunks. The
+    /// digests are computed from the same stream (#7684).
     pub async fn assemble_for_commit_on_backend(
         db: &PgPool,
         storage: &Arc<dyn StorageBackend>,
         session: &UploadSession,
-    ) -> Result<String, UploadError> {
+    ) -> Result<(String, ContentDigests), UploadError> {
         match assemble_staged_chunks_on_backend(storage, session).await {
-            Ok(key) => Ok(key),
+            Ok(assembled) => Ok(assembled),
             Err(e) => Err(Self::settle_assembly_failure(db, session, e).await),
         }
     }
@@ -946,9 +949,9 @@ impl UploadService {
         db: &PgPool,
         storage: &Arc<dyn StorageBackend>,
         session: &UploadSession,
-    ) -> Result<(), UploadError> {
+    ) -> Result<ContentDigests, UploadError> {
         match verify_staged_chunks(storage, session).await {
-            Ok(()) => Ok(()),
+            Ok(digests) => Ok(digests),
             Err(e) => Err(Self::settle_assembly_failure(db, session, e).await),
         }
     }
@@ -1535,14 +1538,14 @@ async fn assemble_staged_chunks(
     storage: &dyn StorageBackend,
     session: &UploadSession,
     scratch_dir: &Path,
-) -> Result<AssembledUpload, UploadError> {
+) -> Result<(AssembledUpload, ContentDigests), UploadError> {
     tokio::fs::create_dir_all(scratch_dir).await?;
     // Owned by the guard before the first write so an early return removes it.
     let assembled = AssembledUpload {
         path: scratch_dir.join(format!("assemble-{}-{}", session.id, Uuid::new_v4())),
     };
     let mut file = tokio::fs::File::create(&assembled.path).await?;
-    let mut hasher = Sha256::new();
+    let mut hasher = MultiHasher::new();
     let mut size: i64 = 0;
 
     for index in 0..session.total_chunks {
@@ -1567,14 +1570,14 @@ async fn assemble_staged_chunks(
             actual: size,
         });
     }
-    let actual = format!("{:x}", hasher.finalize());
-    if actual != session.checksum_sha256 {
+    let digests = hasher.finalize();
+    if digests.sha256 != session.checksum_sha256 {
         return Err(UploadError::ChecksumMismatch {
             expected: session.checksum_sha256.clone(),
-            actual,
+            actual: digests.sha256,
         });
     }
-    Ok(assembled)
+    Ok((assembled, digests))
 }
 
 /// Stream every staged chunk, in order, from the repository's backend: the
@@ -1604,12 +1607,23 @@ pub fn staged_chunk_stream(
 /// native `put_stream`, then verify the byte count and SHA-256 against the
 /// session. On any verification failure the staging object is deleted so the
 /// bad bytes never survive; the caller settles the lease.
+///
+/// The backend reports a SHA-256 only, so the stream is hashed on its way there
+/// for the SHA-1 and MD5 (#7684).
 async fn assemble_staged_chunks_on_backend(
     storage: &Arc<dyn StorageBackend>,
     session: &UploadSession,
-) -> Result<String, UploadError> {
+) -> Result<(String, ContentDigests), UploadError> {
     let key = staged_assembly_key(session.id);
-    let stream = staged_chunk_stream(storage.clone(), session.id, session.total_chunks);
+    let hasher = Arc::new(Mutex::new(MultiHasher::new()));
+    let tap = hasher.clone();
+    let stream = staged_chunk_stream(storage.clone(), session.id, session.total_chunks)
+        .inspect(move |block| {
+            if let Ok(block) = block {
+                tap.lock().unwrap_or_else(|p| p.into_inner()).update(block);
+            }
+        })
+        .boxed();
 
     let put = match storage.put_stream(&key, stream).await {
         Ok(put) => put,
@@ -1639,7 +1653,8 @@ async fn assemble_staged_chunks_on_backend(
         });
     }
 
-    Ok(key)
+    let digests = std::mem::take(&mut *hasher.lock().unwrap_or_else(|p| p.into_inner())).finalize();
+    Ok((key, digests))
 }
 
 /// Verify a session's staged chunks by streaming them once, without writing
@@ -1648,9 +1663,9 @@ async fn assemble_staged_chunks_on_backend(
 async fn verify_staged_chunks(
     storage: &Arc<dyn StorageBackend>,
     session: &UploadSession,
-) -> Result<(), UploadError> {
+) -> Result<ContentDigests, UploadError> {
     let mut stream = staged_chunk_stream(storage.clone(), session.id, session.total_chunks);
-    let mut hasher = Sha256::new();
+    let mut hasher = MultiHasher::new();
     let mut size: i64 = 0;
 
     while let Some(block) = stream.next().await {
@@ -1665,14 +1680,14 @@ async fn verify_staged_chunks(
             actual: size,
         });
     }
-    let actual = format!("{:x}", hasher.finalize());
-    if actual != session.checksum_sha256 {
+    let digests = hasher.finalize();
+    if digests.sha256 != session.checksum_sha256 {
         return Err(UploadError::ChecksumMismatch {
             expected: session.checksum_sha256.clone(),
-            actual,
+            actual: digests.sha256,
         });
     }
-    Ok(())
+    Ok(digests)
 }
 
 /// Delete a session's staged chunk objects and any streamed assembly object; an
@@ -3935,7 +3950,7 @@ mod tests {
         let claimed = UploadService::complete_session(&pool, session.id, user_id)
             .await
             .expect("complete on replica B");
-        let assembled = UploadService::assemble_for_commit(
+        let (assembled, _) = UploadService::assemble_for_commit(
             &pool,
             &replica_b.storage,
             &claimed,
@@ -4693,7 +4708,7 @@ mod streamed_assembly_live {
 
         // Happy path: assemble on the backend and verify; the staging object
         // must hold exactly the staged bytes.
-        let staged = assemble_staged_chunks_on_backend(&storage, &good)
+        let (staged, _) = assemble_staged_chunks_on_backend(&storage, &good)
             .await
             .expect("assemble on backend");
         assert_eq!(staged, staged_assembly_key(id));
