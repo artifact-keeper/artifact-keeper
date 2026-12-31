@@ -359,6 +359,62 @@ async fn docker_findings_group_by_image_and_digest_across_tags() {
     assert_eq!(total, 3);
     assert_eq!(affected[0].critical, 1);
     assert_eq!(affected[0].high, 1);
+
+    // Force the lower UUID to be an acknowledged alias. A UUID-only choice
+    // would send the operator to a tag that cannot acknowledge the open CVE.
+    let low = tag_ids[0].min(tag_ids[1]);
+    let critical = tag_ids[0].max(tag_ids[1]);
+    sqlx::query(
+        "UPDATE scan_findings SET severity = 'low', affected_component = 'old-lib'
+         WHERE artifact_id = $1 AND cve_id = 'CVE-2024-0000'",
+    )
+    .bind(low)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let acknowledge = |tag: Uuid, expiry: chrono::DateTime<chrono::Utc>| {
+        sqlx::query(
+            "INSERT INTO finding_acknowledgements
+           (lineage_id, repository_id, checksum_sha256, finding_class, advisory_key,
+            component_key, component_version_key, max_severity_rank, created_via, expires_at)
+         SELECT gen_random_uuid(), $1, $2, finding_class, finding_advisory_key(cve_id, title),
+                finding_component_key(affected_component), finding_component_key(affected_version),
+                finding_severity_rank(severity), 'api', $4
+         FROM scan_findings WHERE artifact_id = $3 AND cve_id = 'CVE-2024-0000'",
+        )
+        .bind(repo_id)
+        .bind(&shared)
+        .bind(tag)
+        .bind(expiry)
+        .execute(&pool)
+    };
+    let first_expiry = chrono::Utc::now() + chrono::Duration::days(1);
+    acknowledge(low, first_expiry).await.unwrap();
+    let (open, _) = sbom
+        .list_cve_findings(Some(repo_id), None, Some(false), 10, 0)
+        .await
+        .unwrap();
+    let row = open
+        .iter()
+        .find(|f| f.severity == "critical" && tag_ids[..2].contains(&f.artifact_id))
+        .unwrap();
+    assert_eq!(row.artifact_id, critical);
+    assert_eq!(row.affected_component.as_deref(), Some("libtest"));
+
+    // Once both are acknowledged, the lower-severity alias reopens first.
+    acknowledge(critical, first_expiry + chrono::Duration::days(1))
+        .await
+        .unwrap();
+    let (ack, _) = sbom
+        .list_cve_findings(Some(repo_id), None, Some(true), 10, 0)
+        .await
+        .unwrap();
+    let row = ack.iter().find(|f| f.artifact_id == critical).unwrap();
+    assert_eq!(
+        row.acknowledgement_expires_at.unwrap().timestamp(),
+        first_expiry.timestamp()
+    );
+
     cleanup(&pool, repo_id).await;
 }
 

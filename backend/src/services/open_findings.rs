@@ -124,7 +124,9 @@ pub fn vulnerabilities_cte(scope: FindingScope) -> String {
              sr.completed_at DESC NULLS LAST, sr.created_at DESC
 ),
 vulnerabilities AS (
-    SELECT MIN(sf.artifact_id::text)::uuid AS artifact_id,
+    -- Link to an actionable tag even when its alias was already acknowledged.
+    SELECT (ARRAY_AGG(sf.artifact_id ORDER BY sf.is_acknowledged, {rank} DESC,
+                      sf.artifact_id))[1] AS artifact_id,
            ls.oci_image,
            CASE WHEN ls.oci_image IS NOT NULL THEN ls.checksum_sha256 END AS oci_checksum,
            ARRAY_AGG(DISTINCT sf.artifact_id) AS finding_artifact_ids,

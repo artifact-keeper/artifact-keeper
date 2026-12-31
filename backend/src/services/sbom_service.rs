@@ -504,14 +504,21 @@ SELECT
 FROM page pg
 JOIN repositories r ON r.id = pg.repository_id
 LEFT JOIN LATERAL (
-    SELECT (ARRAY_AGG(sf.title ORDER BY sf.created_at DESC))[1] AS title,
-           (ARRAY_AGG(sf.affected_component ORDER BY sf.created_at DESC))[1]
+    -- Show the linked tag's component but keep the earliest expiry across
+    -- the whole advisory, since any alias can reopen it.
+    SELECT (ARRAY_AGG(sf.title ORDER BY sf.created_at DESC)
+               FILTER (WHERE sf.artifact_id = pg.artifact_id))[1] AS title,
+           (ARRAY_AGG(sf.affected_component ORDER BY sf.created_at DESC)
+               FILTER (WHERE sf.artifact_id = pg.artifact_id))[1]
                AS affected_component,
-           (ARRAY_AGG(sf.affected_version ORDER BY sf.created_at DESC))[1]
+           (ARRAY_AGG(sf.affected_version ORDER BY sf.created_at DESC)
+               FILTER (WHERE sf.artifact_id = pg.artifact_id))[1]
                AS affected_version,
-           (ARRAY_AGG(sf.fixed_version ORDER BY sf.created_at DESC))[1]
+           (ARRAY_AGG(sf.fixed_version ORDER BY sf.created_at DESC)
+               FILTER (WHERE sf.artifact_id = pg.artifact_id))[1]
                AS fixed_version,
-           (ARRAY_AGG(sf.source_url ORDER BY sf.created_at DESC))[1] AS source_url,
+           (ARRAY_AGG(sf.source_url ORDER BY sf.created_at DESC)
+               FILTER (WHERE sf.artifact_id = pg.artifact_id))[1] AS source_url,
            (ARRAY_AGG(sf.acknowledged_by ORDER BY sf.acknowledged_at DESC NULLS LAST)
                FILTER (WHERE sf.is_acknowledged))[1] AS acknowledged_by_id,
            (ARRAY_AGG(sf.acknowledged_reason ORDER BY sf.acknowledged_at DESC NULLS LAST)
