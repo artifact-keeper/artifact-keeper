@@ -4203,9 +4203,11 @@ mod tests {
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert!(check_destination(&pool, "source", &cfg.target_key, approval, false)
-            .await
-            .is_err());
+        assert!(
+            check_destination(&pool, "source", &cfg.target_key, approval, false)
+                .await
+                .is_err()
+        );
         let preserved = sqlx::query("DELETE FROM permissions WHERE id = $1")
             .bind(grant)
             .execute(&pool)
