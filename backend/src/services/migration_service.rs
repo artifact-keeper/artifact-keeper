@@ -1871,6 +1871,7 @@ impl MigrationService {
         &self,
         _connection_id: Uuid,
         client: &dyn SourceRegistry,
+        config: &crate::models::migration::MigrationConfig,
     ) -> Result<AssessmentResult, MigrationError> {
         let mut repositories = Vec::new();
         let mut total_artifacts = 0i64;
@@ -1880,7 +1881,16 @@ impl MigrationService {
         let mut blockers = Vec::new();
 
         // List and assess repositories
-        let repos = client.list_repositories().await?;
+        let mut repos = client.list_repositories().await?;
+        // Assess what the job will migrate (#7614).
+        repos.retain(|repo| !config.excludes_repo(&repo.key));
+        if !config.exclude_paths.is_empty() {
+            warnings.push(
+                "The artifact counts include the paths that exclude_paths leaves out of the \
+                 migration"
+                    .into(),
+            );
+        }
 
         // Repositories that will land as a file copy with an empty index, so
         // the limitation can also be rolled up into the assessment's top-level
@@ -4537,7 +4547,7 @@ mod tests {
         ];
         let svc = MigrationService::new(pool.clone());
         let result = svc
-            .run_assessment(Uuid::new_v4(), &ListingSource(listing))
+            .run_assessment(Uuid::new_v4(), &ListingSource(listing), &Default::default())
             .await
             .expect("assessment runs");
 
@@ -4551,6 +4561,32 @@ mod tests {
         }
         assert_eq!(result.total_artifacts, 0);
         assert!(result.total_artifacts_exact);
+    }
+
+    /// #7614: the assessment leaves out what the job leaves out.
+    #[tokio::test]
+    async fn test_assessment_honours_exclude_repos_7614() {
+        use crate::api::handlers::test_db_helpers as tdh;
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let listing = vec![
+            ("libs-release".to_string(), "maven".to_string()),
+            ("libs-snapshot".to_string(), "maven".to_string()),
+        ];
+        let config = crate::models::migration::MigrationConfig {
+            exclude_repos: vec!["*-snapshot".to_string()],
+            exclude_paths: vec!["tmp/**".to_string()],
+            ..Default::default()
+        };
+        let result = MigrationService::new(pool)
+            .run_assessment(Uuid::new_v4(), &ListingSource(listing), &config)
+            .await
+            .expect("assessment runs");
+        let keys: Vec<&str> = result.repositories.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["libs-release"]);
+        assert!(result.warnings.iter().any(|w| w.contains("exclude_paths")));
     }
 
     /// The pre-migration assessment must name the limitation per repository,
@@ -4577,7 +4613,7 @@ mod tests {
 
         let svc = MigrationService::new(pool.clone());
         let result = svc
-            .run_assessment(Uuid::new_v4(), &ListingSource(listing))
+            .run_assessment(Uuid::new_v4(), &ListingSource(listing), &Default::default())
             .await
             .expect("assessment runs");
 
