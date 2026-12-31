@@ -39,6 +39,7 @@ pub struct StorageSnapshot {
     /// once per repository, matching the per-repo storage column and quota.
     pub total_storage_bytes: i64,
     pub total_downloads: i64,
+    /// People. Service accounts are not counted (#7603).
     pub total_users: i64,
     /// Proxy-cached objects at snapshot time (migration 210). They carry no
     /// `artifacts` row (#1280), so this is disjoint from `total_artifacts`.
@@ -69,6 +70,9 @@ pub struct RepositorySnapshot {
     pub repository_key: Option<String>,
     pub snapshot_date: NaiveDate,
     pub artifact_count: i64,
+    /// Stored bytes without the proxy cache, like
+    /// `RepositoryStorageBreakdown::storage_bytes`. Snapshots of container
+    /// repositories taken before #7602 counted each tag at its image size.
     pub storage_bytes: i64,
     pub download_count: i64,
 }
@@ -81,6 +85,10 @@ pub struct RepositoryStorageBreakdown {
     pub repository_name: String,
     pub format: String,
     pub artifact_count: i64,
+    /// Stored bytes without the proxy cache: `hosted_bytes + oci_bytes` of
+    /// `repository_usage_ledger`, so that this and `proxy_storage_bytes` add up
+    /// to the repository's share of the dashboard total. An image is counted by
+    /// its stored layers, not once per tag (#7602).
     pub storage_bytes: i64,
     pub download_count: i64,
     /// The proxy-cache half of `artifact_count` / `storage_bytes`, read from
@@ -185,7 +193,8 @@ impl AnalyticsService {
                 (SELECT COALESCE(SUM(hosted_bytes + proxy_bytes + oci_bytes), 0)
                  FROM repository_usage_ledger),
                 (SELECT COUNT(*) FROM download_statistics),
-                (SELECT COUNT(*) FROM users),
+                -- People only, as on the Users page (#7603).
+                (SELECT COUNT(*) FROM users WHERE is_service_account = false),
                 (SELECT COUNT(*) FROM proxy_cache_artifacts),
                 (SELECT COALESCE(SUM(size_bytes), 0) FROM proxy_cache_artifacts),
                 (SELECT COUNT(*) FROM proxy_download_statistics)
@@ -226,13 +235,16 @@ impl AnalyticsService {
                 r.id,
                 CURRENT_DATE,
                 COUNT(a.id),
-                COALESCE(SUM(a.size_bytes), 0),
+                -- The ledger, not `artifacts.size_bytes`: see
+                -- `get_storage_breakdown` (#7602).
+                COALESCE(l.hosted_bytes + l.oci_bytes, 0),
                 (SELECT COUNT(*) FROM download_statistics ds
                  JOIN artifacts a2 ON a2.id = ds.artifact_id
                  WHERE a2.repository_id = r.id)
             FROM repositories r
+            LEFT JOIN repository_usage_ledger l ON l.repository_id = r.id
             LEFT JOIN artifacts a ON a.repository_id = r.id AND a.is_deleted = false
-            GROUP BY r.id
+            GROUP BY r.id, l.hosted_bytes, l.oci_bytes
             ON CONFLICT (repository_id, snapshot_date) DO UPDATE SET
                 artifact_count = EXCLUDED.artifact_count,
                 storage_bytes = EXCLUDED.storage_bytes,
@@ -330,7 +342,7 @@ impl AnalyticsService {
                 r.name as repository_name,
                 r.format::TEXT as format,
                 COUNT(a.id) as artifact_count,
-                COALESCE(SUM(a.size_bytes), 0)::BIGINT as storage_bytes,
+                COALESCE(l.hosted_bytes + l.oci_bytes, 0)::BIGINT as storage_bytes,
                 (SELECT COUNT(*) FROM download_statistics ds
                  JOIN artifacts a2 ON a2.id = ds.artifact_id
                  WHERE a2.repository_id = r.id)::BIGINT as download_count,
@@ -350,17 +362,20 @@ impl AnalyticsService {
                 FROM proxy_cache_artifacts p
                 WHERE p.repository_id = r.id
             ) pc ON TRUE
+            -- Bytes come from the ledger that quota and the dashboard total
+            -- read. `artifacts.size_bytes` is no basis for them: the row of a
+            -- container manifest carries the whole image size, once per tag,
+            -- and the layers are in `oci_blobs` (#4483, #7602).
+            LEFT JOIN repository_usage_ledger l ON l.repository_id = r.id
             -- Legacy backfilled `proxy-cache/%` rows describe objects the
-            -- proxy catalog above already counts (#1280), so excluding them
-            -- keeps this half hosted-only — the same predicate
-            -- `repository_usage_ledger.hosted_bytes` uses (migration 182) —
-            -- and stops those bytes being counted twice in the ordering.
+            -- proxy catalog above already counts (#1280).
             LEFT JOIN artifacts a ON a.repository_id = r.id AND a.is_deleted = false
                 AND a.storage_key NOT LIKE 'proxy-cache/%'
-            GROUP BY r.id, r.key, r.name, r.format, pc.artifact_count, pc.storage_bytes
+            GROUP BY r.id, r.key, r.name, r.format, pc.artifact_count, pc.storage_bytes,
+                l.hosted_bytes, l.oci_bytes
             -- Order by the total the UI shows: a remote repository holds all of
             -- its bytes in proxy_cache_artifacts and would otherwise sort last.
-            ORDER BY COALESCE(SUM(a.size_bytes), 0) + pc.storage_bytes DESC
+            ORDER BY COALESCE(l.hosted_bytes + l.oci_bytes, 0) + pc.storage_bytes DESC
             "#,
         )
         .fetch_all(&self.db)
@@ -1246,6 +1261,118 @@ mod tests {
              ({HOSTED} bytes) ranked {hosted_rank:?}, remote repo ({CACHED} bytes) \
              {remote_rank:?}"
         );
+    }
+
+    /// #7602: an image pushed under two tags is stored once. Its bytes are the
+    /// layers in `oci_blobs`; the manifest rows carry the whole image size and
+    /// must not be added, neither in the breakdown nor in the daily snapshot.
+    /// The breakdown must also add up to the dashboard total.
+    /// #7603: the snapshot counts people, not service accounts.
+    #[tokio::test]
+    async fn container_images_and_service_accounts_are_not_overcounted_7602_7603() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        let Some(iso) = crate::testing::try_isolated_pool().await else {
+            return;
+        };
+        let pool = iso.pool.clone();
+        let service = AnalyticsService::new(pool.clone());
+        const LAYERS: i64 = 7_000_003;
+        const IMAGE: i64 = LAYERS + 5;
+        const CACHED: i64 = 3_000_001;
+        const PLAIN: i64 = 8_000_009;
+
+        let users_before = service
+            .capture_daily_snapshot()
+            .await
+            .expect("baseline snapshot")
+            .total_users;
+        tdh::create_user(&pool).await;
+        let (robot, _) = tdh::create_user(&pool).await;
+        sqlx::query("UPDATE users SET is_service_account = true WHERE id = $1")
+            .bind(robot)
+            .execute(&pool)
+            .await
+            .expect("make a service account");
+
+        let (hosted, _, _) = tdh::create_repo(&pool, "local", "docker").await;
+        let (remote, _, _) = tdh::create_repo(&pool, "remote", "docker").await;
+        let (plain, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let manifest = |n: u8| format!("oci-manifests/sha256:{n:064}");
+        for (repo, name, size, storage_key) in [
+            (hosted, "v1", IMAGE, manifest(1)),
+            (hosted, "latest", IMAGE, manifest(1)),
+            (remote, "v1", IMAGE, manifest(2)),
+            (
+                plain,
+                "plain.bin",
+                PLAIN,
+                "local/plain-7602.bin".to_string(),
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO artifacts (repository_id, path, name, size_bytes, \
+                 checksum_sha256, content_type, storage_key) \
+                 VALUES ($1, $2, $2, $3, repeat('d', 64), 'application/octet-stream', $4)",
+            )
+            .bind(repo)
+            .bind(name)
+            .bind(size)
+            .bind(storage_key)
+            .execute(&pool)
+            .await
+            .expect("insert artifact row");
+        }
+        sqlx::query(
+            "INSERT INTO oci_blobs (repository_id, digest, size_bytes, storage_key) \
+             VALUES ($1, 'sha256:' || repeat('e', 64), $2, 'oci-blobs/7602')",
+        )
+        .bind(hosted)
+        .bind(LAYERS)
+        .execute(&pool)
+        .await
+        .expect("insert layer");
+        sqlx::query(
+            "INSERT INTO proxy_cache_artifacts \
+             (repository_id, path, storage_key, metadata_key, size_bytes) \
+             VALUES ($1, 'layer', 'proxy-cache/7602/__content__', \
+                     'proxy-cache/7602/__meta__', $2)",
+        )
+        .bind(remote)
+        .bind(CACHED)
+        .execute(&pool)
+        .await
+        .expect("insert cached layer");
+
+        let breakdown = service.get_storage_breakdown().await.expect("breakdown");
+        let row = |id: Uuid| {
+            let b = breakdown.iter().find(|b| b.repository_id == id).unwrap();
+            (b.artifact_count, b.storage_bytes, b.proxy_storage_bytes)
+        };
+        assert_eq!(row(hosted), (2, LAYERS, 0), "two tags of one image");
+        assert_eq!(row(remote), (1, 0, CACHED), "cached layers only");
+        assert_eq!(row(plain), (1, PLAIN, 0), "other formats are unchanged");
+        let order: Vec<Uuid> = breakdown.iter().map(|b| b.repository_id).collect();
+        assert_eq!(order[..3], [plain, hosted, remote], "largest first");
+
+        let daily = service.capture_daily_snapshot().await.expect("snapshot");
+        let sum: i64 = breakdown
+            .iter()
+            .map(|b| b.storage_bytes + b.proxy_storage_bytes)
+            .sum();
+        assert_eq!(sum, daily.total_storage_bytes, "adds up to the total");
+        assert_eq!(daily.total_users - users_before, 1, "one person was added");
+
+        let snapshots = service
+            .capture_repository_snapshots()
+            .await
+            .expect("repository snapshots");
+        let snapshot = |id: Uuid| {
+            let s = snapshots.iter().find(|s| s.repository_id == id).unwrap();
+            (s.artifact_count, s.storage_bytes)
+        };
+        assert_eq!(snapshot(hosted), (2, LAYERS));
+        assert_eq!(snapshot(remote), (1, 0));
+        assert_eq!(snapshot(plain), (1, PLAIN));
     }
 
     /// Migration 215 must fill the proxy halves of a snapshot captured before
