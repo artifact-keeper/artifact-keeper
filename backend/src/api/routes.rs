@@ -250,6 +250,8 @@ pub fn create_router(state: SharedState) -> Router {
         // served via this prefix currently references `/incus/...` download
         // URLs; making those URLs prefix-aware is tracked as a follow-up.
         .nest("/lxc", handlers::incus::router())
+        // `/<format>/<repo_key>/` itself, for every format above (#7621)
+        .merge(handlers::repository_root::router())
         .merge(wasm_proxy_routes)
         // Instance quotas (storage, upload size, download transfer): an
         // upload is refused before its body is read, a download is counted

@@ -1632,7 +1632,7 @@ pub(crate) fn stale_since_of(response: &Response) -> Option<DateTime<Utc>> {
 }
 
 /// Build the 200 response for buffered upstream metadata that is forwarded
-/// VERBATIM (#3260, the shared form of Maven's #3211 `forward_root_verbatim`).
+/// VERBATIM (#3260).
 ///
 /// The body is exactly the bytes the upstream (or the proxy cache) produced,
 /// so the upstream `Content-Encoding` must be re-declared when present
