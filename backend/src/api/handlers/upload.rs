@@ -24,6 +24,7 @@ use crate::api::handlers::proxy_helpers;
 use crate::api::handlers::repositories::{require_repo_action, require_repo_write_access};
 use crate::api::middleware::auth::AuthExtension;
 use crate::api::SharedState;
+use crate::services::artifact_service::{ArtifactService, PriorHeadRow};
 use crate::services::package_service::PackageService;
 use crate::services::repository_service::RepositoryService;
 use crate::services::upload_service::{self, UploadError, UploadService};
@@ -1517,7 +1518,7 @@ async fn complete_session_commit(
         crate::services::cache_classifier::classify_stored(&repo.format, &session.artifact_path)
             .is_immutable();
     let mut attempt = 0;
-    let (inserted_artifact_id, replaced) = loop {
+    let (inserted_artifact_id, replaced, prior_head) = loop {
         attempt += 1;
         let gate = match &precondition {
             Some(precondition) => {
@@ -1544,6 +1545,25 @@ async fn complete_session_commit(
                 }
             }
             None => LockedPreconditionGate::default(),
+        };
+        // #7653: the live row the upsert overwrites, for the revision
+        // history of a versioned repository.
+        let prior_head = if versioning_active {
+            match ArtifactService::lock_prior_head(
+                &mut tx,
+                session.repository_id,
+                &session.artifact_path,
+            )
+            .await
+            {
+                Ok(prior_head) => prior_head,
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(release_after_precommit_failure(&state.db, &session, e).await);
+                }
+            }
+        } else {
+            None
         };
         let inserted = sqlx::query_scalar::<_, Uuid>(concat!(
             r#"
@@ -1594,7 +1614,7 @@ async fn complete_session_commit(
         .await;
         match inserted {
             Ok(None) if gate.expect_absent && attempt == 1 => continue,
-            other => break (other, gate.replaced_key),
+            other => break (other, gate.replaced_key, prior_head),
         }
     };
     // Storage GC may have removed the trashed row and recorded the release
@@ -1722,6 +1742,14 @@ async fn complete_session_commit(
         if let Err(e) =
             crate::services::index_time::adopt_replicated(&mut tx, artifact_id, at).await
         {
+            let _ = tx.rollback().await;
+            return Err(release_after_precommit_failure(&state.db, &session, e).await);
+        }
+    }
+    // #7653: append the revision in the row's own transaction, as
+    // `finalize_upload` does for the whole-body PUT.
+    if versioning_active {
+        if let Err(e) = record_revision(&mut tx, artifact_id, prior_head, artifact_version).await {
             let _ = tx.rollback().await;
             return Err(release_after_precommit_failure(&state.db, &session, e).await);
         }
@@ -2207,6 +2235,26 @@ async fn locked_precondition_gate(
         expect_absent: live.is_none(),
         replaced_key: live.filter(|_| replaces_current).map(|(_, key, _)| key),
     }))
+}
+
+/// Append the revision of the row this completion has just written (#7653).
+async fn record_revision(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    artifact_id: Uuid,
+    prior_head: Option<PriorHeadRow>,
+    version_label: Option<&str>,
+) -> crate::error::Result<()> {
+    let artifact = sqlx::query_as::<_, crate::models::artifact::Artifact>(
+        "SELECT id, repository_id, path, name, version, size_bytes, checksum_sha256, \
+                checksum_md5, checksum_sha1, content_type, storage_key, is_deleted, \
+                uploaded_by, quarantine_status, quarantine_until, created_at, updated_at \
+         FROM artifacts WHERE id = $1",
+    )
+    .bind(artifact_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| crate::error::AppError::Database(e.to_string()))?;
+    ArtifactService::record_version_in_tx(tx, &artifact, prior_head, version_label).await
 }
 
 /// Whether a live artifact at `(repository_id, path)` already holds exactly
@@ -7693,6 +7741,135 @@ mod tests {
             [("legacy/v1/file".into(), "legacy".into(), "v1".into())]
         );
         assert_eq!(catalog.unwrap().versions, ["v1"]);
+    }
+
+    async fn versioned_generic_fixture() -> Option<tdh::Fixture> {
+        let f = tdh::Fixture::setup("local", "generic").await?;
+        sqlx::query("UPDATE repositories SET versioning_enabled = true WHERE id = $1")
+            .bind(f.repo_id)
+            .execute(&f.pool)
+            .await
+            .expect("enable versioning");
+        Some(f)
+    }
+
+    /// `(revision, sha256, storage_key)` of every revision at `path`, oldest
+    /// first.
+    async fn revisions_at(f: &tdh::Fixture, path: &str) -> Vec<(i32, String, String)> {
+        sqlx::query_as(
+            "SELECT revision, checksum_sha256::text, storage_key FROM artifact_versions \
+             WHERE repository_id = $1 AND path = $2 ORDER BY revision",
+        )
+        .bind(f.repo_id)
+        .bind(path)
+        .fetch_all(&f.pool)
+        .await
+        .expect("read revisions")
+    }
+
+    async fn upload_chunked_ok(f: &tdh::Fixture, path: &str, payload: &[u8]) {
+        let (status, body) = f
+            .chunked_upload(path, payload, serde_json::json!({}), false)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    }
+
+    async fn upload_whole_ok(f: &tdh::Fixture, path: &str, payload: &'static str) {
+        let (status, body) = tdh::send(
+            f.router_with_auth(crate::api::handlers::repositories::router()),
+            tdh::put(
+                format!("/{}/artifacts/{}", f.repo_key, path),
+                payload.into(),
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    /// The revisions `payloads` must have left, numbered from 1.
+    fn expected_revisions(payloads: &[&[u8]]) -> Vec<(i32, String, String)> {
+        payloads
+            .iter()
+            .zip(1..)
+            .map(|(payload, revision)| {
+                let sha256 = sha256_hex(payload);
+                let key = ArtifactService::storage_key_from_checksum(&sha256);
+                (revision, sha256, key)
+            })
+            .collect()
+    }
+
+    /// #7653: a chunked completion in a versioned repository records its
+    /// revision, alone and after whole-body uploads to the same path. The
+    /// same bytes again add none.
+    #[tokio::test]
+    async fn chunked_uploads_are_recorded_as_revisions_7653() {
+        let Some(f) = versioned_generic_fixture().await else {
+            return;
+        };
+        for payload in [&b"big one"[..], b"big two", b"big two"] {
+            upload_chunked_ok(&f, "big.bin", payload).await;
+        }
+        upload_whole_ok(&f, "mix.bin", "small one").await;
+        upload_whole_ok(&f, "mix.bin", "small two").await;
+        upload_chunked_ok(&f, "mix.bin", b"large three").await;
+
+        let big = revisions_at(&f, "big.bin").await;
+        let mix = revisions_at(&f, "mix.bin").await;
+        let first_kept = f.storage_dir.join(&expected_revisions(&[b"big one"])[0].2);
+        let first_kept = first_kept.exists();
+        f.teardown().await;
+
+        assert_eq!(big, expected_revisions(&[b"big one", b"big two"]));
+        assert_eq!(
+            mix,
+            expected_revisions(&[b"small one", b"small two", b"large three"])
+        );
+        assert!(first_kept, "the replaced revision keeps its bytes");
+    }
+
+    /// #7653: a live file that no revision records (it was uploaded in chunks
+    /// before those were recorded) is recorded when it is replaced, also on a
+    /// path that already has a history, and by either upload route.
+    #[tokio::test]
+    async fn replacing_an_unrecorded_live_file_records_it_first_7653() {
+        let Some(f) = versioned_generic_fixture().await else {
+            return;
+        };
+        for path in ["none.bin", "history.bin", "whole.bin"] {
+            if path != "none.bin" {
+                upload_chunked_ok(&f, path, b"one").await;
+            }
+            upload_chunked_ok(&f, path, b"unrecorded").await;
+            sqlx::query(
+                "DELETE FROM artifact_versions \
+                 WHERE repository_id = $1 AND path = $2 AND checksum_sha256 = $3",
+            )
+            .bind(f.repo_id)
+            .bind(path)
+            .bind(sha256_hex(b"unrecorded"))
+            .execute(&f.pool)
+            .await
+            .expect("forget the live file's revision");
+        }
+        upload_chunked_ok(&f, "none.bin", b"next").await;
+        upload_chunked_ok(&f, "history.bin", b"next").await;
+        upload_whole_ok(&f, "whole.bin", "next").await;
+
+        let none = revisions_at(&f, "none.bin").await;
+        let history = revisions_at(&f, "history.bin").await;
+        let whole = revisions_at(&f, "whole.bin").await;
+        f.teardown().await;
+
+        assert_eq!(none, expected_revisions(&[b"unrecorded", b"next"]));
+        let all = expected_revisions(&[b"one", b"unrecorded", b"next"]);
+        assert_eq!(history, all);
+        assert_eq!(whole, all);
     }
 
     /// #4791: a non-replication upload completed through `/api/v1/uploads`
