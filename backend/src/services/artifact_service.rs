@@ -1222,6 +1222,15 @@ impl ArtifactSort {
     }
 }
 
+/// Only the download gate can issue this request-local storage selection.
+pub(crate) struct PreparedDownload(Artifact);
+
+impl PreparedDownload {
+    pub(crate) fn artifact(&self) -> &Artifact {
+        &self.0
+    }
+}
+
 /// Artifact service
 pub struct ArtifactService {
     db: PgPool,
@@ -2924,26 +2933,9 @@ impl ArtifactService {
         repository_id: Uuid,
         path: &str,
     ) -> Result<(Artifact, ArtifactInfo)> {
-        // Find artifact
-        let artifact = sqlx::query_as!(
-            Artifact,
-            r#"
-            SELECT
-                id, repository_id, path, name, version, size_bytes,
-                checksum_sha256, checksum_md5, checksum_sha1,
-                content_type, storage_key, is_deleted, uploaded_by,
-                quarantine_status, quarantine_until,
-                created_at, updated_at
-            FROM artifacts
-            WHERE repository_id = $1 AND path = $2 AND is_deleted = false
-            "#,
-            repository_id,
-            path
-        )
-        .fetch_optional(&self.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        .ok_or_else(|| AppError::NotFound("Artifact not found".to_string()))?;
+        let artifact = Self::lookup_download(&self.db, repository_id, path)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Artifact not found".to_string()))?;
 
         // Enforce quarantine AND the repository's scan policy before serving.
         //
@@ -2960,6 +2952,59 @@ impl ArtifactService {
 
         let artifact_info = ArtifactInfo::from(&artifact);
         Ok((artifact, artifact_info))
+    }
+
+    async fn lookup_download(
+        db: &PgPool,
+        repository_id: Uuid,
+        path: &str,
+    ) -> Result<Option<Artifact>> {
+        sqlx::query_as!(
+            Artifact,
+            r#"
+            SELECT
+                id, repository_id, path, name, version, size_bytes,
+                checksum_sha256, checksum_md5, checksum_sha1,
+                content_type, storage_key, is_deleted, uploaded_by,
+                quarantine_status, quarantine_until,
+                created_at, updated_at
+            FROM artifacts
+            WHERE repository_id = $1 AND path = $2 AND is_deleted = false
+            "#,
+            repository_id,
+            path
+        )
+        .fetch_optional(db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))
+    }
+
+    /// Keep the gate and the selected storage key together for a single
+    /// request. A later HEAD lookup could select an entirely different body.
+    pub(crate) async fn prepare_path_download(
+        db: &PgPool,
+        repository_id: Uuid,
+        path: &str,
+    ) -> Result<Option<PreparedDownload>> {
+        use crate::services::{oci_manifests, quarantine_service as qs};
+
+        let Some(artifact) = Self::lookup_download(db, repository_id, path).await? else {
+            return Ok(None);
+        };
+        if oci_manifests::is_manifest_path(path) {
+            oci_manifests::enforce_path_download_gate(db, artifact.id, path).await?;
+        } else {
+            let row = qs::GateRow {
+                artifact_id: artifact.id,
+                repository_id: artifact.repository_id,
+                quarantine_status: artifact.quarantine_status.as_deref(),
+                quarantine_until: artifact.quarantine_until,
+            };
+            qs::enforce_download_gate_rows(db, &[row])
+                .await
+                .map_err(|(_, e)| e)?;
+        }
+        Ok(Some(PreparedDownload(artifact)))
     }
 
     /// Shared download epilogue: record best-effort download statistics and fire
@@ -3075,8 +3120,44 @@ impl ArtifactService {
         user_agent: Option<&str>,
         count_download: bool,
     ) -> Result<(Artifact, BoxStream<'static, Result<Bytes>>)> {
-        let (artifact, artifact_info) = self.prepare_download(repository_id, path).await?;
+        let (artifact, info) = self.prepare_download(repository_id, path).await?;
+        self.open_download(
+            artifact,
+            info,
+            user_id,
+            ip_address,
+            user_agent,
+            count_download,
+        )
+            .await
+    }
 
+    pub(crate) async fn download_stream_prepared(
+        &self,
+        prepared: PreparedDownload,
+        ctx: &DownloadContext,
+    ) -> Result<(Artifact, BoxStream<'static, Result<Bytes>>)> {
+        let info = ArtifactInfo::from(prepared.artifact());
+        self.open_download(
+            prepared.0,
+            info,
+            ctx.user_id,
+            ctx.client_ip.map(|ip| ip.to_string()),
+            ctx.user_agent.as_deref(),
+            !ctx.is_head,
+        )
+        .await
+    }
+
+    async fn open_download(
+        &self,
+        artifact: Artifact,
+        artifact_info: ArtifactInfo,
+        user_id: Option<Uuid>,
+        ip_address: Option<String>,
+        user_agent: Option<&str>,
+        count_download: bool,
+    ) -> Result<(Artifact, BoxStream<'static, Result<Bytes>>)> {
         // Open the body as a stream so large artifacts never buffer in memory.
         // `get_stream` resolves a missing key eagerly to `AppError::NotFound`,
         // matching the buffered `get` path's NotFound contract.
@@ -7936,6 +8017,50 @@ mod tests {
         .fetch_one(pool)
         .await
         .expect("seed artifact returning id")
+    }
+
+    #[tokio::test]
+    async fn prepared_path_reuses_gate_and_storage_selection_6631() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (repo, _, _) = tdh::create_repo(&pool, "local", "generic").await;
+        let id = seed_dl_artifact(&pool, repo, "data.bin").await;
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .min_connections(1)
+            .max_connections(1)
+            .before_acquire(move |_, _| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(true) })
+            })
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let selected = ArtifactService::prepare_path_download(&db, repo, "data.bin")
+            .await
+            .unwrap()
+            .unwrap();
+        // One lookup and a policy applicability check on a policy-free repo.
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(selected.artifact().id, id);
+        sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            ArtifactService::prepare_path_download(&db, repo, "data.bin").await,
+            Err(AppError::Authorization(_))
+        ));
+        assert!(ArtifactService::prepare_path_download(&db, repo, "absent")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// Poll `download_statistics` for `artifact_id` until it reaches `expected`

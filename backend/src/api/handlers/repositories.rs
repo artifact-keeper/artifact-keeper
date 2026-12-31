@@ -15145,46 +15145,29 @@ pub async fn download_artifact(
     // the 403, and a row nothing vouches for is not served from storage, so
     // a Remote answers through its proxy path below as for a missing row.
     let mut cache_row_declined = false;
-    {
-        if let Some((artifact_id, storage_key, size_bytes)) =
-            sqlx::query_as::<_, (Uuid, String, i64)>(
-                "SELECT id, storage_key, size_bytes \
-                 FROM artifacts \
-                 WHERE repository_id = $1 AND path = $2 AND is_deleted = false",
-            )
-            .bind(repo.id)
-            .bind(&path)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| AppError::Database(e.to_string()))?
+    let prepared = ArtifactService::prepare_path_download(&state.db, repo.id, &path).await?;
+    if let Some(selected) = &prepared {
+        let artifact = selected.artifact();
+        let row = Some((artifact.storage_key.clone(), artifact.size_bytes));
+        cache_row_declined = match proxy_helpers::vouched_row(&state, repo.id, row, |(k, n)| {
+            proxy_helpers::ServedRowRef::new(k, Some(*n))
+        })
+        .await
         {
-            crate::services::oci_manifests::enforce_path_download_gate(
-                &state.db,
-                artifact_id,
-                &path,
-            )
-            .await?;
-            let row = Some((storage_key, size_bytes));
-            cache_row_declined = match proxy_helpers::vouched_row(&state, repo.id, row, |(k, n)| {
-                proxy_helpers::ServedRowRef::new(k, Some(*n))
-            })
-            .await
+            Ok(vouched) => vouched.is_none(),
+            // The hold's 409, a refusal's 403.
+            Err(refusal) => return Ok(refusal),
+        };
+        // #5076: a Remote that scans on proxy can hold rows of its own
+        // (replication, a publish into the remote). This route cannot
+        // grade them as their format route does, so, as for its Remote
+        // miss (#4442), such a row of an enforced format is served only
+        // through the format route. Before the presigned redirect and the
+        // storage read, so neither serves it.
+        if repo.repo_type == RepositoryType::Remote {
+            if let Some(refusal) = generic_route_remote_refusal(&state.db, &repo, &path).await?
             {
-                Ok(vouched) => vouched.is_none(),
-                // The hold's 409, a refusal's 403.
-                Err(refusal) => return Ok(refusal),
-            };
-            // #5076: a Remote that scans on proxy can hold rows of its own
-            // (replication, a publish into the remote). This route cannot
-            // grade them as their format route does, so, as for its Remote
-            // miss (#4442), such a row of an enforced format is served only
-            // through the format route. Before the presigned redirect and the
-            // storage read, so neither serves it.
-            if repo.repo_type == RepositoryType::Remote {
-                if let Some(refusal) = generic_route_remote_refusal(&state.db, &repo, &path).await?
-                {
-                    return Ok(refusal);
-                }
+                return Ok(refusal);
             }
         }
     }
@@ -15269,26 +15252,8 @@ pub async fn download_artifact(
     // fall through to the streamed path below, which already builds the correct
     // headers with an empty body for a HEAD.
     if presigned_enabled && !is_head && !cache_row_declined {
-        // Get artifact metadata first using query_as for runtime checking
-        #[derive(sqlx::FromRow)]
-        struct ArtifactRow {
-            id: Uuid,
-            storage_key: String,
-            size_bytes: i64,
-        }
-        if let Some(artifact) = sqlx::query_as::<_, ArtifactRow>(
-            r#"
-            SELECT id, storage_key, size_bytes
-            FROM artifacts
-            WHERE repository_id = $1 AND path = $2 AND is_deleted = false
-            "#,
-        )
-        .bind(repo.id)
-        .bind(&path)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        {
+        if let Some(selected) = &prepared {
+            let artifact = selected.artifact();
             let expiry = Duration::from_secs(state.config.presigned_download_expiry_secs);
             // Try to get presigned URL from the shared storage backend. The
             // key is a digest, so the URL carries the artifact's file name for
@@ -15432,6 +15397,15 @@ pub async fn download_artifact(
 
     let download_result = if cache_row_declined {
         Err(AppError::NotFound("Artifact not found".to_string()))
+    } else if repo.repo_type == RepositoryType::Local && repo.format == RepositoryFormat::Generic {
+        match prepared {
+            Some(selected) => {
+                artifact_service
+                    .download_stream_prepared(selected, &dl_ctx)
+                    .await
+            }
+            None => Err(AppError::NotFound("Artifact not found".to_string())),
+        }
     } else {
         artifact_service
             .download_stream(
