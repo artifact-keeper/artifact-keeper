@@ -32752,7 +32752,27 @@ mod tests {
         )
         .await;
 
-        let router = fx.router_with_auth(download_router());
+        // #6631: count actual handler checkouts after pool initialization.
+        // Auth is injected, as in the other route tests. The repository
+        // membership check and every operation up to headers are included.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .min_connections(1)
+            .max_connections(1)
+            .before_acquire(move |_, _| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(true) })
+            })
+            .connect_with(fx.pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let state = tdh::build_state(db.clone(), fx.storage_dir.to_str().unwrap());
+        let auth = tdh::make_auth(fx.user_id, &fx.username);
+        let router = tdh::router_with_auth(download_router(), state, auth);
+        drop(db.acquire().await.unwrap());
+        count.store(0, Ordering::SeqCst);
         let req = tdh::get(format!("/{}/download/foo/bar.bin", fx.repo_key));
 
         // Send manually so we can inspect headers before draining the body.
@@ -32761,6 +32781,11 @@ mod tests {
             .oneshot(req)
             .await
             .expect("download_artifact local-serve must respond");
+        let checkouts = count.load(Ordering::SeqCst);
+        assert!(
+            (1..=4).contains(&checkouts),
+            "hosted GET made {checkouts} checkouts before headers"
+        );
         let status = resp.status();
         let headers = resp.headers().clone();
         let collected = axum::body::to_bytes(resp.into_body(), usize::MAX)

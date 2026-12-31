@@ -8022,31 +8022,16 @@ mod tests {
     #[tokio::test]
     async fn prepared_path_reuses_gate_and_storage_selection_6631() {
         use crate::api::handlers::test_db_helpers as tdh;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let Some(pool) = tdh::try_pool().await else {
             return;
         };
         let (repo, _, _) = tdh::create_repo(&pool, "local", "generic").await;
         let id = seed_dl_artifact(&pool, repo, "data.bin").await;
-        let count = Arc::new(AtomicUsize::new(0));
-        let observed = count.clone();
-        let db = sqlx::postgres::PgPoolOptions::new()
-            .min_connections(1)
-            .max_connections(1)
-            .before_acquire(move |_, _| {
-                observed.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(true) })
-            })
-            .connect_with(pool.connect_options().as_ref().clone())
-            .await
-            .unwrap();
-        let selected = ArtifactService::prepare_path_download(&db, repo, "data.bin")
+        let selected = ArtifactService::prepare_path_download(&pool, repo, "data.bin")
             .await
             .unwrap()
             .unwrap();
-        // One lookup and a policy applicability check on a policy-free repo.
-        assert_eq!(count.load(Ordering::SeqCst), 2);
         assert_eq!(selected.artifact().id, id);
         sqlx::query("UPDATE artifacts SET quarantine_status = 'rejected' WHERE id = $1")
             .bind(id)
@@ -8054,10 +8039,10 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            ArtifactService::prepare_path_download(&db, repo, "data.bin").await,
+            ArtifactService::prepare_path_download(&pool, repo, "data.bin").await,
             Err(AppError::Authorization(_))
         ));
-        assert!(ArtifactService::prepare_path_download(&db, repo, "absent")
+        assert!(ArtifactService::prepare_path_download(&pool, repo, "absent")
             .await
             .unwrap()
             .is_none());
