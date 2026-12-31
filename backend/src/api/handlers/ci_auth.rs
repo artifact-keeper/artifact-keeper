@@ -2792,6 +2792,55 @@ mod tests {
             fx.cleanup().await;
         }
 
+        #[tokio::test]
+        async fn read_mapping_restricts_rest_and_oci_after_swap_4132() {
+            use axum::http::{Request, StatusCode};
+            use base64::Engine;
+
+            let Some(mut fx) = Fixture::new().await else {
+                return;
+            };
+            let (repo, key, dir) = tdh::create_repo(&fx.pool, "local", "docker").await;
+            fx.repos.push((repo, dir));
+            let grant = fx.group_granting(repo, &["read", "write"]).await;
+            let (id, _) = fx
+                .mapping(
+                    json!({"project_path": "group/app"}),
+                    Some(vec![repo]),
+                    Some(vec![grant]),
+                )
+                .await;
+            let patch = serde_json::from_value(json!({"scopes": ["read:artifacts"]})).unwrap();
+            fx.svc.update_mapping(fx.provider_id, id, patch).await.unwrap();
+            let (user, token) = fx.exchange(gitlab("group/app", "main")).await.unwrap();
+            let app = crate::api::routes::create_router(fx.state.clone());
+            let request = |method: &str, uri: &str, header: &str| {
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("Authorization", header)
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            };
+            let bearer = format!("Bearer {}", token.access_token);
+            let pair = format!("{}:{}", user.username, token.access_token);
+            let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair));
+            let rest = format!("/api/v1/repositories/{key}/artifacts/item");
+            let (status, _) = tdh::send(app.clone(), request("PUT", &rest, &bearer)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            let uri = format!("/v2/token?scope=repository:{key}/image:pull,push");
+            let (status, body) = tdh::send(app.clone(), request("GET", &uri, &bearer)).await;
+            assert_eq!(status, StatusCode::OK);
+            let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let swapped = format!("Bearer {}", response["token"].as_str().unwrap());
+            let push = format!("/v2/{key}/image/blobs/uploads/");
+            for credential in [bearer, basic, swapped] {
+                let (status, _) = tdh::send(app.clone(), request("POST", &push, &credential)).await;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+            }
+            fx.cleanup().await;
+        }
+
         /// No exchanged credential can mint an API token for its account: a
         /// pull-only, non-renewable Kubernetes credential would otherwise
         /// turn into a permanent one, and a GitHub/GitLab credential would
