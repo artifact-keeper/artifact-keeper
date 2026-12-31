@@ -73,7 +73,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use artifact_keeper_backend::api::SharedState;
 use artifact_keeper_backend::services::audit_service::AuditService;
 use artifact_keeper_backend::services::auth_config_service::{
-    AuthConfigService, CreateOidcConfigRequest,
+    AuthConfigService, CreateOidcConfigRequest, UpdateOidcConfigRequest,
 };
 
 use common::sso_support::{
@@ -108,6 +108,11 @@ impl MockIdp {
     /// Returns `None` when there is no non-loopback local IP (isolated runner),
     /// so the caller can skip the test the same way it skips on missing DB.
     async fn start() -> Option<Self> {
+        Self::start_with_jwk_alg(Some("RS256")).await
+    }
+
+    /// [`Self::start`] publishing the JWK with this `alg`, or none (#6810).
+    async fn start_with_jwk_alg(jwk_alg: Option<&str>) -> Option<Self> {
         let ip = non_loopback_bind_ip()?;
         // Opt the mock IdP's IP into the SSRF private-IP allowlist so the
         // handler's discovery/token/JWKS fetches are permitted.
@@ -125,14 +130,16 @@ impl MockIdp {
         let public_key = RsaPublicKey::from(&private_key);
         let n = URL_SAFE_NO_PAD.encode(public_key.n().to_bytes_be());
         let e = URL_SAFE_NO_PAD.encode(public_key.e().to_bytes_be());
-        let jwk = json!({
+        let mut jwk = json!({
             "kty": "RSA",
             "use": "sig",
-            "alg": "RS256",
             "kid": TEST_KID,
             "n": n,
             "e": e,
         });
+        if let Some(alg) = jwk_alg {
+            jwk["alg"] = json!(alg);
+        }
 
         let issuer = server.uri();
         let discovery = json!({
@@ -175,6 +182,17 @@ impl MockIdp {
     /// [`Self::sign_id_token`] with the named default claims removed, for the
     /// cases where a claim must be absent rather than overridden (#5482).
     fn sign_id_token_omitting(&self, nonce: &str, extra_claims: Value, omit: &[&str]) -> String {
+        self.sign_id_token_as(jsonwebtoken::Algorithm::RS256, nonce, extra_claims, omit)
+    }
+
+    /// [`Self::sign_id_token_omitting`] with another RSA algorithm (#6810).
+    fn sign_id_token_as(
+        &self,
+        alg: jsonwebtoken::Algorithm,
+        nonce: &str,
+        extra_claims: Value,
+        omit: &[&str],
+    ) -> String {
         let now = chrono::Utc::now().timestamp();
         let mut claims = json!({
             "iss": self.issuer(),
@@ -192,7 +210,7 @@ impl MockIdp {
         for key in omit {
             claims.as_object_mut().unwrap().remove(*key);
         }
-        let mut header = Header::new(jsonwebtoken::Algorithm::RS256);
+        let mut header = Header::new(alg);
         header.kid = Some(TEST_KID.to_string());
         encode(&header, &claims, &self.encoding_key).expect("sign id token")
     }
@@ -1720,6 +1738,232 @@ async fn test_oidc_callback_blank_sub_returns_401() {
     }
 
     delete_provider(&pool, provider_id).await;
+}
+
+// ===========================================================================
+// #6810: allowed_signing_algs
+// ===========================================================================
+
+/// One login + callback with an ID token signed with `alg` for a fresh
+/// subject: the callback status and whether an account was provisioned.
+async fn callback_signed_as(
+    pool: &PgPool,
+    idp: &MockIdp,
+    provider_id: Uuid,
+    alg: jsonwebtoken::Algorithm,
+) -> (StatusCode, bool) {
+    let sub = format!("oidc-sub-6810-{}", Uuid::new_v4().as_simple());
+    let status = callback_with_id_token(pool, idp, provider_id, |nonce| {
+        idp.sign_id_token_as(alg, nonce, json!({ "sub": sub }), &[])
+    })
+    .await;
+    let provisioned = get_user(pool, &sub).await.is_some();
+    delete_user_by_sub(pool, &sub).await;
+    (status, provisioned)
+}
+
+async fn signing_alg_refusal_audited(pool: &PgPool, provider_id: Uuid, reason: &str) -> bool {
+    let audit = AuditService::new(pool.clone());
+    let provider_id = provider_id.to_string();
+    audit_row_eventually(&audit, None, "LOGIN_FAILED", |r| {
+        let details = r.details.as_ref();
+        details
+            .and_then(|d| d.get("provider_id"))
+            .and_then(Value::as_str)
+            == Some(provider_id.as_str())
+            && details
+                .and_then(|d| d.get("provider"))
+                .and_then(Value::as_str)
+                == Some("oidc")
+            && details
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str)
+                == Some(reason)
+    })
+    .await
+}
+
+fn with_allowed_algs(algs: Value) -> ProviderOpts {
+    ProviderOpts {
+        attr_extra: json!({ "allowed_signing_algs": algs }),
+        ..ProviderOpts::default()
+    }
+}
+
+/// A token signed with an algorithm outside the list is refused before its
+/// signature is checked, with a LOGIN_FAILED audit row, and one inside it
+/// signs in.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_oidc_callback_refuses_alg_outside_allowed_signing_algs_6810() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let Some(idp) = MockIdp::start_with_jwk_alg(None).await else {
+        return;
+    };
+    let provider_id = create_provider_with(&pool, &idp, with_allowed_algs(json!(["RS384"]))).await;
+
+    let refused =
+        callback_signed_as(&pool, &idp, provider_id, jsonwebtoken::Algorithm::RS256).await;
+    let audited = signing_alg_refusal_audited(&pool, provider_id, "signing_alg_not_allowed").await;
+    let accepted =
+        callback_signed_as(&pool, &idp, provider_id, jsonwebtoken::Algorithm::RS384).await;
+    delete_provider(&pool, provider_id).await;
+
+    assert_eq!(
+        refused,
+        (StatusCode::UNAUTHORIZED, false),
+        "RS256 outside [RS384]"
+    );
+    assert!(
+        audited,
+        "a LOGIN_FAILED row with reason signing_alg_not_allowed"
+    );
+    assert_eq!(
+        accepted,
+        (StatusCode::TEMPORARY_REDIRECT, true),
+        "RS384 inside [RS384]"
+    );
+}
+
+/// The JWK the header selects carries `alg: RS256`. With [RS384] allowed an
+/// RS384 token on that key is refused: the key's `alg` can only refuse, and
+/// the header cannot reuse a key published for another algorithm.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_oidc_callback_refuses_key_published_for_another_alg_6810() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let Some(idp) = MockIdp::start_with_jwk_alg(Some("RS256")).await else {
+        return;
+    };
+    let provider_id = create_provider_with(&pool, &idp, with_allowed_algs(json!(["RS384"]))).await;
+
+    let refused =
+        callback_signed_as(&pool, &idp, provider_id, jsonwebtoken::Algorithm::RS384).await;
+    let audited = signing_alg_refusal_audited(&pool, provider_id, "signing_key_alg_mismatch").await;
+    delete_provider(&pool, provider_id).await;
+
+    assert_eq!(refused, (StatusCode::UNAUTHORIZED, false));
+    assert!(
+        audited,
+        "a LOGIN_FAILED row with reason signing_key_alg_mismatch"
+    );
+}
+
+/// No `allowed_signing_algs` keeps the previous behaviour: any supported
+/// algorithm, whatever the JWK `alg` says.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_oidc_callback_without_allowed_signing_algs_is_unchanged_6810() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let Some(idp) = MockIdp::start_with_jwk_alg(Some("RS256")).await else {
+        return;
+    };
+    let provider_id = create_provider(&pool, &idp).await;
+
+    let rs256 = callback_signed_as(&pool, &idp, provider_id, jsonwebtoken::Algorithm::RS256).await;
+    let rs384 = callback_signed_as(&pool, &idp, provider_id, jsonwebtoken::Algorithm::RS384).await;
+    delete_provider(&pool, provider_id).await;
+
+    assert_eq!(rs256, (StatusCode::TEMPORARY_REDIRECT, true));
+    assert_eq!(rs384, (StatusCode::TEMPORARY_REDIRECT, true));
+}
+
+/// Unknown or malformed values are refused when the provider is saved, on
+/// create and on a PATCH-style update, and the stored mapping is kept.
+#[tokio::test]
+#[ignore = "requires DATABASE_URL + non-loopback IP"]
+async fn test_allowed_signing_algs_is_validated_on_save_6810() {
+    let Some(pool) = try_pool().await else {
+        return;
+    };
+    let Some(idp) = MockIdp::start().await else {
+        return;
+    };
+    ensure_sso_encryption_key();
+    let create = |algs: Value| CreateOidcConfigRequest {
+        name: format!("e2e-oidc-6810-{}", Uuid::new_v4().as_simple()),
+        issuer_url: idp.issuer(),
+        client_id: TEST_CLIENT_ID.to_string(),
+        client_secret: "mock-client-secret".to_string(),
+        scopes: None,
+        attribute_mapping: Some(json!({ "allowed_signing_algs": algs })),
+        is_enabled: Some(true),
+        auto_create_users: Some(true),
+        pkce_enabled: Some(true),
+        map_groups_to_groups: None,
+        admin_group: None,
+        allow_legacy_rsa_keys: None,
+    };
+
+    let bad = [
+        json!([]),
+        json!("RS256"),
+        json!(["rs256"]),
+        json!(["RS256", "HS256"]),
+        json!(["none"]),
+        json!(["EdDSA"]),
+        json!(["RS256", "RS256"]),
+        json!([256]),
+    ];
+    let mut created = Vec::new();
+    let mut accepted_bad = Vec::new();
+    for algs in bad {
+        match AuthConfigService::create_oidc(&pool, create(algs.clone())).await {
+            Ok(cfg) => {
+                created.push(cfg.id);
+                accepted_bad.push(algs);
+            }
+            Err(e) => assert!(
+                matches!(e, artifact_keeper_backend::error::AppError::Validation(_)),
+                "{algs}: {e}"
+            ),
+        }
+    }
+
+    let good = AuthConfigService::create_oidc(&pool, create(json!(["PS384", "ES384"])))
+        .await
+        .expect("a valid list saves");
+    created.push(good.id);
+    let patch = |algs: Value| UpdateOidcConfigRequest {
+        name: None,
+        issuer_url: None,
+        client_id: None,
+        client_secret: None,
+        scopes: None,
+        attribute_mapping: Some(json!({ "allowed_signing_algs": algs })),
+        attribute_mapping_replace: None,
+        is_enabled: None,
+        auto_create_users: None,
+        pkce_enabled: None,
+        map_groups_to_groups: None,
+        admin_group: None,
+        allow_legacy_rsa_keys: None,
+    };
+    let bad_update = AuthConfigService::update_oidc(&pool, good.id, patch(json!(["XS256"]))).await;
+    let kept = AuthConfigService::get_oidc(&pool, good.id).await.unwrap();
+    let cleared = AuthConfigService::update_oidc(&pool, good.id, patch(Value::Null))
+        .await
+        .expect("null clears it");
+
+    for id in created {
+        delete_provider(&pool, id).await;
+    }
+    assert!(accepted_bad.is_empty(), "saved: {accepted_bad:?}");
+    assert!(bad_update.is_err(), "an unknown name on update");
+    assert_eq!(
+        kept.attribute_mapping["allowed_signing_algs"],
+        json!(["PS384", "ES384"])
+    );
+    assert!(cleared
+        .attribute_mapping
+        .get("allowed_signing_algs")
+        .is_none());
 }
 
 async fn set_oidc_enabled(pool: &PgPool, id: Uuid, enabled: bool) {
