@@ -1895,6 +1895,59 @@ pub(crate) async fn guard_promoted_object(
     }
 }
 
+/// Acquire the storage guards in deterministic order, including OCI
+/// children whose original catalog rows may be concurrently collected.
+pub(crate) async fn guard_promoted_objects(
+    conn: &mut sqlx::PgConnection,
+    target: &dyn crate::storage::StorageBackend,
+    location: &crate::storage::StorageLocation,
+    root: &str,
+    image: Option<&crate::services::oci_promotion::PreparedOciImage>,
+) -> Result<()> {
+    let Some(image) = image else {
+        return guard_promoted_object(conn, target, location, root).await;
+    };
+    let mut keys = image.storage_keys();
+    keys.push(root.to_string());
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        guard_promoted_object(conn, target, location, &key).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn admit_promotion(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    db: &sqlx::PgPool,
+    target: Uuid,
+    artifact: &crate::models::artifact::Artifact,
+    image: Option<&crate::services::oci_promotion::PreparedOciImage>,
+) -> Result<()> {
+    // Match migration 446. Tags and child manifests describe image sizes,
+    // but their bytes are charged by distinct oci_blobs rows.
+    let mut bytes = if artifact.storage_key.starts_with("oci-manifests/")
+        || artifact.storage_key.starts_with("proxy-cache/")
+    {
+        0
+    } else {
+        artifact.size_bytes
+    };
+    if let Some(image) = image {
+        let extra = image.additional_blob_bytes(tx, target).await?;
+        bytes = bytes
+            .checked_add(extra)
+            .ok_or_else(|| AppError::Validation("Promotion size exceeds the limit".into()))?;
+    }
+    let admission = RepositoryService::new(db.clone())
+        .check_quota_locked(tx, target, &artifact.path, bytes)
+        .await?;
+    if let Some(denial) = admission.denied_by {
+        return Err(denial.into_error());
+    }
+    Ok(())
+}
+
 /// GHSA-wprr-wrrq-4m66: a PyPI release file keeps one set of bytes in the
 /// target repository too. Called by every promote path once the copy's row is
 /// written ([`claim_pypi_file`](crate::services::artifact_service::claim_pypi_file)).
@@ -1971,7 +2024,7 @@ async fn insert_promoted_artifact_row(
         .map_err(PromotedInsertError::ApprovalNotConsumable)?;
     }
     if let Some((target, location)) = stored {
-        guard_promoted_object(&mut tx, target, location, &artifact.storage_key)
+        guard_promoted_objects(&mut tx, target, location, &artifact.storage_key, oci_image)
             .await
             .map_err(PromotedInsertError::ObjectUnavailable)?;
     }
@@ -1990,13 +2043,9 @@ async fn insert_promoted_artifact_row(
     // Both single and bulk promotions charge the destination. Use the same
     // locked admission as an upload, in the transaction that accounts for
     // this row. A refusal also rolls back approval consumption.
-    let admission = RepositoryService::new(db.clone())
-        .check_quota_locked(&mut tx, target_repo_id, &artifact.path, artifact.size_bytes)
+    admit_promotion(&mut tx, db, target_repo_id, artifact, oci_image)
         .await
         .map_err(PromotedInsertError::Admission)?;
-    if let Some(denial) = admission.denied_by {
-        return Err(PromotedInsertError::Admission(denial.into_error()));
-    }
     // NO-SCAN-ON-UPLOAD: promotion copies an existing artifact whose own scans
     // gated the promotion; it is not an upload (#4166 scope). Those scans and the
     // acknowledgements on them travel with the copy (#5153), and a copy they
@@ -2627,6 +2676,7 @@ pub async fn promote_artifact(
         &state.db,
         &*source_storage,
         &*target_storage,
+        &target_repo,
         source_repo.id,
         &artifact.path,
     )
@@ -3246,6 +3296,7 @@ pub async fn promote_artifacts_bulk(
             &state.db,
             &*source_storage,
             &*target_storage,
+            &target_repo,
             source_repo.id,
             &artifact.path,
         )

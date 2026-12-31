@@ -89,6 +89,7 @@ pub(crate) async fn prepare(
     db: &PgPool,
     source: &dyn StorageBackend,
     target: &dyn StorageBackend,
+    target_repo: &crate::models::repository::Repository,
     source_repo_id: Uuid,
     artifact_path: &str,
 ) -> Result<Option<PreparedOciImage>> {
@@ -202,16 +203,6 @@ pub(crate) async fn prepare(
     crate::services::oci_manifests::enforce_parent_hold_gate(db, source_repo_id, &root_digest)
         .await?;
 
-    for m in &manifests {
-        copy_object_if_missing(
-            source,
-            target,
-            &manifest_storage_key(&m.digest),
-            Some(m.body.clone()),
-        )
-        .await?;
-    }
-
     let rows: Vec<(String, i64, String)> = sqlx::query_as(
         "SELECT digest, size_bytes, storage_key FROM oci_blobs \
          WHERE repository_id = $1 AND digest = ANY($2)",
@@ -231,12 +222,45 @@ pub(crate) async fn prepare(
                 "Blob {digest} of {image}:{reference} is missing from the source repository"
             )));
         };
-        copy_object_if_missing(source, target, &storage_key, None).await?;
         blobs.push(BlobRow {
             digest,
             size_bytes,
             storage_key,
         });
+    }
+
+    // Resolve the entire source graph before the first child write.
+    // A worker loss anywhere in the copy then leaves durable candidates.
+    let mut keys: Vec<_> = manifests
+        .iter()
+        .map(|m| manifest_storage_key(&m.digest))
+        .chain(blobs.iter().map(|b| b.storage_key.clone()))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let mut journal = db.begin().await?;
+    for key in keys {
+        crate::services::artifact_service::record_unrecorded_copy_gc_candidate(
+            &mut journal,
+            target_repo,
+            &key,
+        )
+        .await?;
+    }
+    journal.commit().await?;
+
+    for m in &manifests {
+        copy_object_if_missing(
+            source,
+            target,
+            &manifest_storage_key(&m.digest),
+            Some(m.body.clone()),
+        )
+        .await?;
+    }
+
+    for blob in &blobs {
+        copy_object_if_missing(source, target, &blob.storage_key, None).await?;
     }
 
     Ok(Some(PreparedOciImage {
@@ -275,6 +299,33 @@ async fn copy_object_if_missing(
 }
 
 impl PreparedOciImage {
+    /// Hold existing rows until registration so an eviction cannot turn
+    /// a deduplicated layer into an uncharged insertion. The walk already
+    /// deduplicates digests. A concurrent insertion can only overestimate.
+    pub(crate) async fn additional_blob_bytes(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        target: Uuid,
+    ) -> Result<i64> {
+        let digests: Vec<_> = self.blobs.iter().map(|b| b.digest.as_str()).collect();
+        let present: Vec<String> = sqlx::query_scalar(
+            "SELECT digest FROM oci_blobs WHERE repository_id = $1 AND digest = ANY($2) \
+             ORDER BY digest FOR KEY SHARE",
+        )
+        .bind(target)
+        .bind(&digests)
+        .fetch_all(conn)
+        .await?;
+        let present: HashSet<_> = present.into_iter().collect();
+        self.blobs
+            .iter()
+            .filter(|b| !present.contains(&b.digest))
+            .try_fold(0i64, |sum, b| {
+                sum.checked_add(b.size_bytes)
+                    .ok_or_else(|| AppError::Validation("Image size exceeds the limit".into()))
+            })
+    }
+
     /// Match native OCI pushes: catalog tags only, and include the child
     /// manifests in the displayed size of a multi-platform index.
     pub(crate) async fn register_package(
