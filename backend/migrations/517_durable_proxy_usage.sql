@@ -10,14 +10,16 @@ CREATE INDEX ON proxy_usage_deltas (repository_id) INCLUDE (bytes);
 -- snapshot sees either the charge or its folded value, never both.
 CREATE VIEW effective_repository_usage_ledger AS
 SELECT repository_id,
-       coalesce(l.hosted_bytes, 0)::bigint AS hosted_bytes,
-       greatest(coalesce(l.proxy_bytes, 0) + coalesce(d.pending, 0), 0)::bigint AS proxy_bytes,
-       coalesce(l.oci_bytes, 0)::bigint AS oci_bytes
-FROM repository_usage_ledger l
-FULL JOIN (
-    SELECT repository_id, sum(bytes) AS pending
-    FROM proxy_usage_deltas GROUP BY repository_id
-) d USING (repository_id);
+       max(hosted_bytes) AS hosted_bytes,
+       greatest(sum(proxy_bytes), 0)::bigint AS proxy_bytes,
+       max(oci_bytes) AS oci_bytes
+FROM (
+    SELECT repository_id, hosted_bytes, proxy_bytes, oci_bytes
+      FROM repository_usage_ledger
+    UNION ALL
+    SELECT repository_id, 0::bigint, bytes, 0::bigint FROM proxy_usage_deltas
+) charges
+GROUP BY repository_id;
 
 CREATE OR REPLACE FUNCTION ak_usage_ledger_proxy_cache() RETURNS trigger AS $$
 BEGIN

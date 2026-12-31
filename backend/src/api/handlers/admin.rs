@@ -5055,7 +5055,7 @@ mod tests {
         // rather than to a figure recomputed by the code under test.
         let control: (i64, i64, i64) = sqlx::query_as(
             "SELECT hosted_bytes, proxy_bytes, oci_bytes \
-               FROM repository_usage_ledger WHERE repository_id = $1",
+               FROM effective_repository_usage_ledger WHERE repository_id = $1",
         )
         .bind(fx.repo_id)
         .fetch_one(&fx.pool)
@@ -5064,6 +5064,11 @@ mod tests {
 
         // Restore shape: identical rows, no ledger row. (A restore never
         // writes one because the triggers only fire on live INSERTs.)
+        sqlx::query("DELETE FROM proxy_usage_deltas WHERE repository_id = $1")
+            .bind(restored_repo)
+            .execute(&fx.pool)
+            .await
+            .expect("drop charges absent in the restored database");
         sqlx::query("DELETE FROM repository_usage_ledger WHERE repository_id = $1")
             .bind(restored_repo)
             .execute(&fx.pool)
