@@ -1839,11 +1839,7 @@ mod tests {
             denied_licenses: vec![],
             unknown_licenses: vec![],
         };
-        for policy_action in [
-            PolicyAction::Allow,
-            PolicyAction::Warn,
-            PolicyAction::Block,
-        ] {
+        for policy_action in [PolicyAction::Allow, PolicyAction::Warn, PolicyAction::Block] {
             for allow_unknown in [false, true] {
                 let policy = LicensePolicyConfig {
                     name: "mit-only".to_string(),

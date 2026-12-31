@@ -11598,13 +11598,11 @@ mod tests {
                 )
                 .await;
             assert_eq!(status, StatusCode::OK, "{single}");
-            sqlx::query(
-                "UPDATE artifacts SET path = 'app/1.0/moved.bin' WHERE repository_id = $1",
-            )
-            .bind(f.release.0)
-            .execute(&f.pool)
-            .await
-            .expect("make room for the second copy");
+            sqlx::query("UPDATE artifacts SET path = 'app/1.0/moved.bin' WHERE repository_id = $1")
+                .bind(f.release.0)
+                .execute(&f.pool)
+                .await
+                .expect("make room for the second copy");
             let (status, bulk) = f
                 .send_json(
                     "POST",
