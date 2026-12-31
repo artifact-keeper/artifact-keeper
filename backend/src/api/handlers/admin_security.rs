@@ -1940,6 +1940,33 @@ mod tests {
         assert_eq!(one.items[0].digest, two.items[0].digest);
         assert_eq!(one.items[0].state, "current");
         sqlx::query(
+            "INSERT INTO finding_acknowledgements (lineage_id, repository_id, checksum_sha256, \
+             finding_class, advisory_key, component_key, component_version_key, max_severity_rank, created_via) \
+             SELECT gen_random_uuid(), $1, a.checksum_sha256, sf.finding_class, \
+             finding_advisory_key(sf.cve_id, sf.title), finding_component_key(sf.affected_component), \
+             finding_component_key(sf.affected_version), finding_severity_rank(sf.severity), 'api' \
+             FROM artifacts a JOIN scan_findings sf ON sf.artifact_id = a.id WHERE a.id = $2",
+        )
+        .bind(a)
+        .bind(first)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE scan_results SET scan_completeness = 'partial' WHERE artifact_id = $1")
+            .bind(second)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let scoped = ObservationQuery {
+            repository_id: Some(b),
+            per_page: Some(1),
+            ..Default::default()
+        };
+        let partial = advisory_page(&pool, &cve, scoped).await.unwrap();
+        assert!(!partial.has_more);
+        assert_eq!(partial.items[0].state, "incomplete");
+        assert_eq!(partial.items[0].acknowledged, Some(false));
+        sqlx::query(
             "INSERT INTO scan_results (artifact_id, repository_id, scan_type, status, \
              findings_count, started_at, completed_at) \
              VALUES ($1, $2, 'dependency', 'completed', 0, NOW(), NOW() + INTERVAL '1 second')",
@@ -1957,6 +1984,7 @@ mod tests {
         let old = advisory_page(&pool, &cve, scoped).await.unwrap();
         assert_eq!(old.items.len(), 1);
         assert_eq!(old.items[0].artifact_id, Some(first));
+        assert_eq!(old.items[0].acknowledged, Some(true));
     }
 
     #[tokio::test]

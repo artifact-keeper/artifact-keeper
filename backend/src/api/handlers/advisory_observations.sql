@@ -6,7 +6,18 @@ WITH hosted AS (
            sf.affected_component::text AS component, sf.affected_version::text AS component_version,
            sr.scan_type::text AS scanner, sf.source::text AS source, sr.id AS scan_id,
            COALESCE(sr.completed_at, sr.created_at) AS observed_at,
-           sf.is_acknowledged AS acknowledged, sr.scan_completeness::text AS completeness,
+           -- Acknowledgements follow the scanned bytes, even after a path overwrite.
+           EXISTS (
+               SELECT FROM finding_acknowledgements fa
+                WHERE fa.checksum_sha256 = sr.checksum_sha256
+                  AND (fa.repository_id = a.repository_id OR fa.repository_id IS NULL)
+                  AND fa.revoked_at IS NULL AND (fa.expires_at IS NULL OR fa.expires_at > now())
+                  AND fa.finding_class = sf.finding_class
+                  AND fa.advisory_key = finding_advisory_key(sf.cve_id, sf.title)
+                  AND fa.component_key = finding_component_key(sf.affected_component)
+                  AND fa.component_version_key = finding_component_key(sf.affected_version)
+                  AND fa.max_severity_rank >= finding_severity_rank(sf.severity)
+           ) AS acknowledged, sr.scan_completeness::text AS completeness,
            CASE
              WHEN a.is_deleted OR sr.checksum_sha256 IS DISTINCT FROM a.checksum_sha256
                THEN 'historical'
@@ -15,13 +26,14 @@ WITH hosted AS (
                  SELECT 1 FROM scan_results newer
                   WHERE newer.artifact_id = a.id AND newer.scan_type = sr.scan_type
                     AND newer.checksum_sha256 = sr.checksum_sha256 AND newer.status = 'completed'
+                    AND coalesce(newer.scan_completeness, 'complete') = 'complete'
                     AND (COALESCE(newer.completed_at, '-infinity'), newer.created_at, newer.id)
                       > (COALESCE(sr.completed_at, '-infinity'), sr.created_at, sr.id)
              ) THEN 'historical'
              WHEN sr.scan_completeness IN ('partial', 'not_cataloged') THEN 'incomplete'
              ELSE 'current'
            END AS state
-      FROM scan_findings_effective sf
+      FROM scan_findings sf
       JOIN scan_results sr ON sr.id = sf.scan_result_id AND sr.artifact_id = sf.artifact_id
       JOIN artifacts a ON a.id = sr.artifact_id AND a.repository_id = sr.repository_id
      WHERE UPPER(BTRIM(sf.cve_id)) = UPPER($1)
