@@ -658,3 +658,89 @@ async fn version_pattern_is_validated_by_postgres_2024() {
     );
     tx.rollback().await.expect("rollback test transaction");
 }
+
+/// #7673: a pull through a Remote Docker repository is recorded only in
+/// `proxy_download_statistics`, under the upstream path and the digest. It
+/// keeps both rows of the pulled image, the tag's and the digest's.
+#[tokio::test]
+async fn no_downloads_counts_pulls_through_a_remote_7673() {
+    let Some(pool) = crate::testing::try_pool_with(1).await else {
+        return;
+    };
+    let mut tx = pool.begin().await.expect("begin test transaction");
+    let repo = insert_max_age_test_repository(&mut tx).await;
+    let other = insert_max_age_test_repository(&mut tx).await;
+    sqlx::query(
+        "UPDATE repositories SET repo_type = 'remote', \
+         upstream_url = 'https://registry-1.docker.io' WHERE id = ANY($1)",
+    )
+    .bind(vec![repo, other])
+    .execute(&mut *tx)
+    .await
+    .expect("make the fixtures remote");
+
+    let sha = |digit: &str| digit.repeat(64);
+    let digest_reference = format!("sha256:{}", sha("b"));
+    let mut ids = Vec::new();
+    for (image, reference, checksum) in [
+        ("hello", "latest", sha("b")),
+        ("hello", digest_reference.as_str(), sha("b")),
+        ("uncached", "latest", sha("c")),
+        ("stale", "latest", sha("d")),
+        ("elsewhere", "latest", sha("e")),
+    ] {
+        let path = format!("v2/{image}/manifests/{reference}");
+        let name = format!("{image}:{reference}");
+        let id = artifact_named(&mut tx, repo, &name, &path, reference, 40).await;
+        sqlx::query("UPDATE artifacts SET checksum_sha256 = $2 WHERE id = $1")
+            .bind(id)
+            .bind(checksum)
+            .execute(&mut *tx)
+            .await
+            .expect("set fixture digest");
+        ids.push(id);
+    }
+    for (repository, image, checksum, days_ago) in [
+        (repo, "hello", Some(sha("b")), 1),
+        // A serve that was never cached has no digest: matched by path.
+        (repo, "uncached", None, 1),
+        (repo, "stale", Some(sha("d")), 35),
+        // The same digest and path pulled through another repository.
+        (other, "elsewhere", Some(sha("e")), 1),
+    ] {
+        sqlx::query(
+            "INSERT INTO proxy_download_statistics \
+             (repository_id, path, checksum_sha256, downloaded_at) \
+             VALUES ($1, $2, $3, NOW() - make_interval(days => $4::INT))",
+        )
+        .bind(repository)
+        .bind(format!("v2/library/{image}/manifests/latest"))
+        .bind(checksum)
+        .bind(days_ago)
+        .execute(&mut *tx)
+        .await
+        .expect("insert proxy pull");
+    }
+
+    let expected = std::collections::BTreeSet::from([ids[3], ids[4]]);
+    for (policy_type, config) in [
+        ("no_downloads_days", json!({"days": 30})),
+        (
+            "composite",
+            conditions(json!([{"type": "no_downloads_days", "value": 30}])),
+        ),
+    ] {
+        preview_then_run(&mut tx, &policy(policy_type, Some(repo), config)).await;
+        assert_eq!(
+            deleted_ids(&mut tx, repo).await,
+            expected,
+            "{policy_type}: only the images nobody pulled may go"
+        );
+        sqlx::query("UPDATE artifacts SET is_deleted = false WHERE repository_id = $1")
+            .bind(repo)
+            .execute(&mut *tx)
+            .await
+            .expect("restore fixture");
+    }
+    tx.rollback().await.expect("rollback test transaction");
+}
