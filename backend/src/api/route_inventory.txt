@@ -1548,8 +1548,6 @@ grpc /grpc.reflection.v1.ServerReflection/ServerReflectionInfo metadata-only
 # ---- Storage reads outside the HTTP layer -------------------------------------
 
 egress api/handlers/promotion.rs::stream_copy_artifact cross-repo-copy
-egress formats/debian.rs::get not-a-storage-read
-egress formats/debian.rs::get_or_load not-a-storage-read
 egress formats/mlmodel.rs::read_safetensors_summary internal-read
 egress services/age_gate_maven.rs::memo_listing not-a-storage-read
 egress services/age_gate_maven.rs::memo_publish_time not-a-storage-read
